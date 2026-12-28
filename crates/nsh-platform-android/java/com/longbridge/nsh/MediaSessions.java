@@ -188,7 +188,7 @@ final class MediaSessions {
             String title = model.title != null && !model.title.isEmpty() ? model.title : appLabel();
             String subtitle = model.subtitle();
             Notification.Builder builder = new Notification.Builder(appContext, CHANNEL)
-                    .setSmallIcon(SmallIcon.of(appContext, android.R.drawable.ic_media_play))
+                    .setSmallIcon(Notifications.smallIcon(appContext, android.R.drawable.ic_media_play))
                     .setContentTitle(title)
                     .setVisibility(Notification.VISIBILITY_PUBLIC)
                     .setCategory(Notification.CATEGORY_TRANSPORT)

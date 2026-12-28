@@ -1295,7 +1295,7 @@ Rust 代码（[nshm](./nshm.md) 或应用自己的代码）调用 `UIApplication
 
 - `foreground`：透明底的 SVG 或正方形 PNG，PNG 最好是 432×432 或更大。
 - `background`：颜色（`"#rrggbb"`、`"#rrggbbaa"`）或一张正方形的 SVG 或 PNG。
-- `monochrome`（可选）：透明底上单色图案的 SVG 或正方形 PNG，Android 13 及以上的主题图标会给它着色。它也是应用通知在状态栏里的小图标；没有它，或系统低于 Android 13 时，用前景层的轮廓。
+- `monochrome`（可选）：透明底上单色图案的 SVG 或正方形 PNG，Android 13 及以上的主题图标会给它着色。它的轮廓也是应用通知在状态栏里的小图标；没有它时，用前景层的轮廓。
 
 只有 `icon.android` 接受这种写法。
 

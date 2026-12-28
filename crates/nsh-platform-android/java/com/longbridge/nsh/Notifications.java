@@ -61,6 +61,10 @@ final class Notifications {
     private static final String MARK = "mark";
     /** The id of every notification, the app's id being its tag. */
     private static final int NOTIFICATION_ID = 1;
+    /** The drawable `nsh package` draws from an adaptive launcher icon's artwork ({@code NOTIFICATION_ICON} there). */
+    private static final String SMALL_ICON = "nsh_notification_icon";
+    /** Its resource once looked up: 0 for an app without it, -1 before. */
+    private static int smallIcon = -1;
     /** The group of silent notifications, which has no summary to alert. */
     private static final String SILENT_GROUP = "com.longbridge.nsh.silent";
 
@@ -352,6 +356,21 @@ final class Notifications {
         return mark;
     }
 
+    /**
+     * The small icon of the app's notifications. The system draws it in one color where it is opaque, and an adaptive
+     * launcher icon is opaque all over, a filled circle: `nsh package` makes one of its artwork alone. An app without
+     * it (its icon is one picture, or another build made it) shows its launcher icon, and one without an icon
+     * {@code fallback}. UI thread.
+     */
+    static int smallIcon(Context context, int fallback) {
+        if (smallIcon < 0) {
+            smallIcon = context.getResources().getIdentifier(SMALL_ICON, "drawable", context.getPackageName());
+        }
+        if (smallIcon != 0) return smallIcon;
+        int launcher = context.getApplicationInfo().icon;
+        return launcher != 0 ? launcher : fallback;
+    }
+
     @SuppressWarnings("deprecation")
     private static boolean show(Context context, String id, String title, String body, boolean silent, String sound,
             String[][] actions, Bitmap largeIcon) {
@@ -399,7 +418,7 @@ final class Notifications {
             // only for its summary makes neither, as NotificationCompat's setSilent does it.
             builder.setGroup(SILENT_GROUP).setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY);
         }
-        builder.setSmallIcon(SmallIcon.of(context, android.R.drawable.ic_dialog_info))
+        builder.setSmallIcon(smallIcon(context, android.R.drawable.ic_dialog_info))
                 .setContentTitle(title)
                 .setAutoCancel(true)
                 .setShowWhen(true);
