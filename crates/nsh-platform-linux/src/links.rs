@@ -28,9 +28,10 @@
 //! - one a development run of the app left behind (`nsh run`, ended before
 //!   it could remove it): it is NSH's, and goes ([`remove_leftover`]);
 //! - one (in `$XDG_DATA_HOME` or `$XDG_DATA_DIRS`) that starts another
-//!   executable (another copy of the app): it is left alone. The copies share
-//!   the application id, so whichever runs gets the other's links through
-//!   GApplication.
+//!   executable (another copy of the app): it is left alone (and any stale
+//!   NSH-generated user entry shadowing a system one is removed without
+//!   changing default handlers). The copies share the application id, so
+//!   whichever runs gets the other's links through GApplication.
 //!
 //! An entry changes as a whole (a temporary file renamed into place). A
 //! scheme becomes the app's by default (`xdg-mime default`) only when no
@@ -67,10 +68,22 @@ pub fn set_exec_args(args: Vec<String>) {
     *EXEC_ARGS.lock().unwrap_or_else(|e| e.into_inner()) = args;
 }
 
+/// Whether `app_id` can safely name a desktop entry file and `xdg-mime`
+/// argument (non-empty, not starting with `.` or `-`, and free of path
+/// separators and control characters).
+fn valid_app_id(app_id: &str) -> bool {
+    !app_id.is_empty()
+        && !app_id.starts_with(['.', '-'])
+        && !app_id.contains(|c: char| matches!(c, '/' | '\\') || c.is_control())
+}
+
 /// Removes the hidden entry of an earlier `nsh run` of the app that was
 /// killed: it comes before the one its package installed, and so hides the
 /// app from launchers.
 pub(crate) fn remove_leftover(app_id: &str) {
+    if !valid_app_id(app_id) {
+        return;
+    }
     let Ok(exe) = nsh_core::restart::program_path() else {
         return;
     };
@@ -121,6 +134,9 @@ struct DesktopEnv<'a> {
 /// app the default for the schemes no application handles yet (for files
 /// it is one of the apps in Open With: the user picks the default).
 pub(crate) fn register(app_id: &str, name: &str, schemes: &[String], mime_types: &[String]) {
+    if !valid_app_id(app_id) {
+        return;
+    }
     let Ok(exe) = nsh_core::restart::program_path() else {
         return;
     };
@@ -152,7 +168,7 @@ pub(crate) fn register(app_id: &str, name: &str, schemes: &[String], mime_types:
         Plan::Current => {
             set_unhandled_defaults(&file, &types.schemes);
         }
-        Plan::Remove => {
+        Plan::Remove { set_defaults } => {
             match std::fs::remove_file(&path) {
                 Ok(()) => update_mime_cache(&dir),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -161,7 +177,14 @@ pub(crate) fn register(app_id: &str, name: &str, schemes: &[String], mime_types:
                     return;
                 }
             }
-            set_unhandled_defaults(&file, &types.schemes);
+            if set_defaults {
+                set_unhandled_defaults(&file, &types.schemes);
+            } else {
+                log::info!(
+                    "nsh: removed stale {} shadowing another copy of the app",
+                    path.display()
+                );
+            }
         }
         Plan::Write(text) => {
             // Asked before the entry changes: once it lists a scheme, GIO
@@ -185,7 +208,8 @@ pub(crate) fn register(app_id: &str, name: &str, schemes: &[String], mime_types:
 }
 
 /// Computes the [`Plan`] for `app_id` against the user and system XDG data
-/// directories on disk. Returns `None` if the user entry cannot be read.
+/// directories on disk. Returns `None` if `app_id` is invalid or the user
+/// entry cannot be read.
 fn plan_in(
     app_id: &str,
     name: &str,
@@ -195,6 +219,9 @@ fn plan_in(
     development: bool,
     env: &DesktopEnv<'_>,
 ) -> Option<Plan> {
+    if !valid_app_id(app_id) {
+        return None;
+    }
     let file = format!("{app_id}.desktop");
     let path = env.user_data_dir.join("applications").join(&file);
     let current = match read(&path) {
@@ -212,19 +239,19 @@ fn plan_in(
     if development && installed(current.as_deref(), app_id, starts_this) {
         return Some(Plan::Foreign);
     }
-    let ours = || {
-        let icon = (!development)
-            .then(|| resolve_icon(exe, app_id, env.user_data_dir, env.system_dirs))
-            .flatten();
-        entry(app_id, name, exe, args, types, icon.as_deref())
+    let own = OwnEntry {
+        build: |icon: Option<&str>| entry(app_id, name, exe, args, types, icon),
+        adjacent_icon: || adjacent_icon(exe, app_id),
+        has_theme_icon: || has_theme_icon(app_id, env.user_data_dir, env.system_dirs),
+        development,
     };
     Some(plan(
         current.as_deref(),
         system.as_deref(),
-        ours,
         app_id,
         types,
         starts_this,
+        own,
     ))
 }
 
@@ -293,30 +320,27 @@ fn system_entry(user_data_dir: &Path, system_dirs: &[PathBuf], file: &str) -> Op
     None
 }
 
-/// The `Icon` value for an entry NSH writes: `<app_id>.png` next to the
-/// executable when a portable package placed it there, else the icon theme
-/// name `<app_id>` when an XDG icon directory holds an icon for it.
-fn resolve_icon(
-    exe: &Path,
-    app_id: &str,
-    user_data_dir: &Path,
-    system_dirs: &[PathBuf],
-) -> Option<String> {
-    if app_id.is_empty() || app_id.starts_with('.') || app_id.contains(['/', '\\', '\0']) {
+/// `<app_id>.png` beside `exe` when a portable package placed it there.
+fn adjacent_icon(exe: &Path, app_id: &str) -> Option<String> {
+    if !valid_app_id(app_id) {
         return None;
     }
-    if let Some(adjacent) = exe
-        .parent()
+    exe.parent()
         .map(|dir| dir.join(format!("{app_id}.png")))
         .filter(|icon| icon.is_file())
-    {
-        return Some(adjacent.to_string_lossy().into_owned());
+        .map(|icon| icon.to_string_lossy().into_owned())
+}
+
+/// Whether an absolute XDG data directory in `user_data_dir` or `system_dirs`
+/// contains an icon named `app_id`.
+fn has_theme_icon(app_id: &str, user_data_dir: &Path, system_dirs: &[PathBuf]) -> bool {
+    if !valid_app_id(app_id) {
+        return false;
     }
-    let has_theme_icon = std::iter::once(user_data_dir)
+    std::iter::once(user_data_dir)
         .chain(system_dirs.iter().map(PathBuf::as_path))
         .filter(|dir| dir.is_absolute())
-        .any(|data_dir| has_xdg_icon(data_dir, app_id));
-    has_theme_icon.then(|| app_id.to_owned())
+        .any(|data_dir| has_xdg_icon(data_dir, app_id))
 }
 
 /// Whether `data_dir` (an XDG data directory, such as `$XDG_DATA_HOME` or
@@ -329,10 +353,22 @@ fn has_xdg_icon(data_dir: &Path, app_id: &str) -> bool {
             .any(|ext| dir.join(format!("{app_id}.{ext}")).is_file())
     };
     let hicolor = data_dir.join("icons/hicolor");
+    // Fast path for the two most common install locations (`nsh package` writes
+    // `256x256/apps/<app_id>.png`), avoiding `read_dir` on `hicolor` when hit.
+    if hicolor.join(format!("256x256/apps/{app_id}.png")).is_file()
+        || hicolor
+            .join(format!("scalable/apps/{app_id}.svg"))
+            .is_file()
+    {
+        return true;
+    }
     if let Ok(entries) = std::fs::read_dir(&hicolor) {
         for entry in entries.flatten() {
-            let apps = entry.path().join("apps");
-            if apps.is_dir() && exists_in(&apps) {
+            if entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_dir() || kind.is_symlink())
+                && exists_in(&entry.path().join("apps"))
+            {
                 return true;
             }
         }
@@ -411,11 +447,20 @@ enum Plan {
     Current,
     /// This text opens them.
     Write(String),
-    /// A system entry already opens them; remove the NSH-generated user
-    /// entry so it stops shadowing the system one.
-    Remove,
+    /// Remove the NSH-generated user entry so it stops shadowing a system
+    /// entry. `set_defaults` is true only when that system entry starts this
+    /// executable and already opens all required types.
+    Remove { set_defaults: bool },
     /// It starts another executable: left alone.
     Foreign,
+}
+
+/// Builders and lazy icon probes for NSH's own generated user entry.
+struct OwnEntry<B, A, I> {
+    build: B,
+    adjacent_icon: A,
+    has_theme_icon: I,
+    development: bool,
 }
 
 /// Whether the desktop entry `text`'s `Exec` starts this executable
@@ -447,25 +492,32 @@ fn installed(current: Option<&str>, app_id: &str, starts_this: impl Fn(&str) -> 
 ///   otherwise it is left alone ([`Plan::Foreign`]);
 /// - otherwise (no user entry, or one NSH wrote), if an active system entry
 ///   exists:
-///   - one whose `Exec` starts another executable is left alone
-///     ([`Plan::Foreign`]);
+///   - one whose `Exec` starts another executable is left unshadowed:
+///     [`Plan::Foreign`] when there is no user entry, or
+///     [`Plan::Remove`] (`set_defaults: false`) to clear a stale NSH-generated
+///     user entry that would otherwise shadow the working system entry;
 ///   - one whose `Exec` starts this executable and already opens all `types`
 ///     with a URL field code needs no user entry ([`Plan::Current`], or
-///     [`Plan::Remove`] to clear a stale NSH-generated user entry that would
-///     shadow it);
+///     [`Plan::Remove`] with `set_defaults: true` to clear a stale
+///     NSH-generated user entry that would shadow it);
 ///   - one whose `Exec` starts this executable but lacks types or a URL
 ///     field code is merged with the missing types and marked
 ///     `X-NSH-Generated=true` in `$XDG_DATA_HOME` so system metadata (`Icon`,
 ///     `Categories`, localized keys, actions) is preserved and the override is
 ///     removed once the system entry catches up;
-/// - otherwise, NSH's own entry `ours` is written (or kept when unchanged).
+/// - otherwise, NSH's own entry is written (or kept when unchanged, without
+///   walking XDG icon directories when `current` is already up to date).
 fn plan(
     current: Option<&str>,
     system: Option<&str>,
-    ours: impl FnOnce() -> String,
     app_id: &str,
     types: &Types,
     starts_this: impl Fn(&str) -> bool,
+    own: OwnEntry<
+        impl Fn(Option<&str>) -> String,
+        impl FnOnce() -> Option<String>,
+        impl FnOnce() -> bool,
+    >,
 ) -> Plan {
     if let Some(current) = current
         && !written_by_nsh(current, app_id)
@@ -480,12 +532,18 @@ fn plan(
     }
     if let Some(system) = system.filter(|text| boolean(text, "Hidden") != Some(true)) {
         if !starts_entry(system, starts_this) {
-            return Plan::Foreign;
+            return if current.is_some() {
+                Plan::Remove {
+                    set_defaults: false,
+                }
+            } else {
+                Plan::Foreign
+            };
         }
         return match merge(system, types) {
             None => {
                 if current.is_some() {
-                    Plan::Remove
+                    Plan::Remove { set_defaults: true }
                 } else {
                     Plan::Current
                 }
@@ -499,11 +557,30 @@ fn plan(
             }
         };
     }
-    let ours = ours();
-    match current {
-        Some(current) if current == ours => Plan::Current,
-        _ => Plan::Write(ours),
+    if !own.development
+        && let Some(icon) = (own.adjacent_icon)()
+    {
+        let desired = (own.build)(Some(&icon));
+        return match current {
+            Some(current) if current == desired => Plan::Current,
+            _ => Plan::Write(desired),
+        };
     }
+    let without_icon = (own.build)(None);
+    if let Some(current) = current {
+        if current == without_icon {
+            return Plan::Current;
+        }
+        if !own.development && current == (own.build)(Some(app_id)) {
+            return Plan::Current;
+        }
+    }
+    let desired = if !own.development && (own.has_theme_icon)() {
+        (own.build)(Some(app_id))
+    } else {
+        without_icon
+    };
+    Plan::Write(desired)
 }
 
 /// Adds or updates `X-NSH-Generated=true` inside the `[Desktop Entry]` group
@@ -966,10 +1043,21 @@ mod tests {
 
     /// `plan` for `com.a.b` with both user (`current`) and system entries.
     fn plan_with_system(current: Option<&str>, system: Option<&str>, types: &Types) -> Plan {
-        let ours = || entry("com.a.b", "B", Path::new("/opt/b/b"), &[], types, None);
-        plan(current, system, ours, "com.a.b", types, |program| {
-            program == "/opt/b/b" || program == "b"
-        })
+        plan(
+            current,
+            system,
+            "com.a.b",
+            types,
+            |program| program == "/opt/b/b" || program == "b",
+            OwnEntry {
+                build: |icon: Option<&str>| {
+                    entry("com.a.b", "B", Path::new("/opt/b/b"), &[], types, icon)
+                },
+                adjacent_icon: || None,
+                has_theme_icon: || false,
+                development: false,
+            },
+        )
     }
 
     #[test]
@@ -1184,14 +1272,21 @@ mod tests {
     fn a_system_entry_that_opens_the_types_needs_no_user_entry() {
         let one = types(&["b"], &[]);
         // Complete system entry and no user entry: nothing is written, and
-        // generating NSH's own entry is skipped.
+        // generating NSH's own entry or probing icons is skipped.
         let planned = plan(
             None,
             Some(INSTALLED),
-            || panic!("ours should not be built when a system entry is current"),
             "com.a.b",
             &one,
             |program| program == "/opt/b/b" || program == "b",
+            OwnEntry {
+                build: |_: Option<&str>| {
+                    panic!("ours should not be built when a system entry is current")
+                },
+                adjacent_icon: || panic!("adjacent_icon should not run"),
+                has_theme_icon: || panic!("has_theme_icon should not run"),
+                development: false,
+            },
         );
         assert_eq!(planned, Plan::Current);
         assert_eq!(
@@ -1204,14 +1299,14 @@ mod tests {
         let generated = entry("com.a.b", "B", Path::new("/old/b"), &[], &one, None);
         assert_eq!(
             plan_with_system(Some(&generated), Some(INSTALLED), &one),
-            Plan::Remove
+            Plan::Remove { set_defaults: true }
         );
         let unmarked = "[Desktop Entry]\nType=Application\nName=B\nExec=\"/old/b\" %u\n\
                         StartupWMClass=com.a.b\nTerminal=false\nNoDisplay=true\n\
                         MimeType=x-scheme-handler/b;\n";
         assert_eq!(
             plan_with_system(Some(unmarked), Some(INSTALLED), &one),
-            Plan::Remove
+            Plan::Remove { set_defaults: true }
         );
 
         // A user-authored entry in $XDG_DATA_HOME is never removed even when
@@ -1241,10 +1336,17 @@ mod tests {
         let Plan::Write(written_two) = plan(
             None,
             Some(INSTALLED),
-            || panic!("ours should not be built when deriving from a system entry"),
             "com.a.b",
             &two,
             |program| program == "/opt/b/b" || program == "b",
+            OwnEntry {
+                build: |_: Option<&str>| {
+                    panic!("ours should not be built when deriving from a system entry")
+                },
+                adjacent_icon: || panic!("adjacent_icon should not run"),
+                has_theme_icon: || panic!("has_theme_icon should not run"),
+                development: false,
+            },
         ) else {
             panic!("expected Plan::Write when system entry lacks a scheme");
         };
@@ -1262,7 +1364,7 @@ mod tests {
         );
         assert_eq!(
             plan_with_system(Some(&written_two), Some(&updated_system), &two),
-            Plan::Remove
+            Plan::Remove { set_defaults: true }
         );
 
         let no_url_code = INSTALLED.replace("Exec=b %u\n", "Exec=b\n");
@@ -1284,7 +1386,11 @@ mod tests {
             "[Desktop Entry]\nExec=b %u\nX-NSH-Generated=true\n"
         );
 
-        // A system entry for another copy of the app is left unshadowed.
+        // A system entry for another copy of the app is left unshadowed:
+        // with no user entry it stays Foreign; with a stale NSH-generated
+        // user entry (e.g. a portable copy that moved while a distro package
+        // is installed), the stale user entry is removed without touching
+        // default handlers so the working system entry shows through.
         let other_system = INSTALLED.replace("Exec=b %u", "Exec=/usr/lib/com.a.b/B %u");
         assert_eq!(
             plan_with_system(None, Some(&other_system), &one),
@@ -1292,7 +1398,9 @@ mod tests {
         );
         assert_eq!(
             plan_with_system(Some(&generated), Some(&other_system), &one),
-            Plan::Foreign
+            Plan::Remove {
+                set_defaults: false
+            }
         );
 
         // A Hidden=true system entry (in [Desktop Entry]) is treated as deleted.
@@ -1303,6 +1411,166 @@ mod tests {
             plan_with_system(None, Some(&hidden_system), &one),
             Plan::Write(ours_one)
         );
+    }
+
+    #[test]
+    fn steady_state_starts_do_not_probe_xdg_icon_directories() {
+        let one = types(&["b"], &[]);
+        let build =
+            |icon: Option<&str>| entry("com.a.b", "B", Path::new("/opt/b/b"), &[], &one, icon);
+        let without_icon = build(None);
+        let with_theme = build(Some("com.a.b"));
+        let with_adjacent = build(Some("/opt/b/com.a.b.png"));
+
+        // Steady-state start with no icon: never probes XDG icon directories.
+        assert_eq!(
+            plan(
+                Some(&without_icon),
+                None,
+                "com.a.b",
+                &one,
+                |p| p == "/opt/b/b",
+                OwnEntry {
+                    build,
+                    adjacent_icon: || None,
+                    has_theme_icon: || panic!("must not walk hicolor on steady-state start"),
+                    development: false,
+                },
+            ),
+            Plan::Current
+        );
+
+        // Steady-state start with theme Icon=<app_id>: never probes XDG icon directories.
+        assert_eq!(
+            plan(
+                Some(&with_theme),
+                None,
+                "com.a.b",
+                &one,
+                |p| p == "/opt/b/b",
+                OwnEntry {
+                    build,
+                    adjacent_icon: || None,
+                    has_theme_icon: || panic!("must not walk hicolor on steady-state start"),
+                    development: false,
+                },
+            ),
+            Plan::Current
+        );
+
+        // Adjacent portable PNG found in 1 stat: never probes XDG icon directories,
+        // and upgrades a previous theme-icon entry to the adjacent PNG.
+        assert_eq!(
+            plan(
+                Some(&with_adjacent),
+                None,
+                "com.a.b",
+                &one,
+                |p| p == "/opt/b/b",
+                OwnEntry {
+                    build,
+                    adjacent_icon: || Some("/opt/b/com.a.b.png".to_owned()),
+                    has_theme_icon: || panic!("must not walk hicolor when adjacent PNG exists"),
+                    development: false,
+                },
+            ),
+            Plan::Current
+        );
+        assert_eq!(
+            plan(
+                Some(&with_theme),
+                None,
+                "com.a.b",
+                &one,
+                |p| p == "/opt/b/b",
+                OwnEntry {
+                    build,
+                    adjacent_icon: || Some("/opt/b/com.a.b.png".to_owned()),
+                    has_theme_icon: || panic!("must not walk hicolor when adjacent PNG exists"),
+                    development: false,
+                },
+            ),
+            Plan::Write(with_adjacent.clone())
+        );
+
+        // When a previously adjacent PNG disappears (stale path in current),
+        // the entry must be rewritten and XDG icon lookup runs once.
+        assert_eq!(
+            plan(
+                Some(&with_adjacent),
+                None,
+                "com.a.b",
+                &one,
+                |p| p == "/opt/b/b",
+                OwnEntry {
+                    build,
+                    adjacent_icon: || None,
+                    has_theme_icon: || true,
+                    development: false,
+                },
+            ),
+            Plan::Write(with_theme.clone())
+        );
+
+        // First launch (missing current) probes XDG icon directories once.
+        assert_eq!(
+            plan(
+                None,
+                None,
+                "com.a.b",
+                &one,
+                |p| p == "/opt/b/b",
+                OwnEntry {
+                    build,
+                    adjacent_icon: || None,
+                    has_theme_icon: || true,
+                    development: false,
+                },
+            ),
+            Plan::Write(with_theme)
+        );
+
+        // Development runs never probe either adjacent or theme icons.
+        assert_eq!(
+            plan(
+                None,
+                None,
+                "com.a.b",
+                &one,
+                |p| p == "/opt/b/b",
+                OwnEntry {
+                    build,
+                    adjacent_icon: || panic!("development run must not probe adjacent icon"),
+                    has_theme_icon: || panic!("development run must not probe theme icon"),
+                    development: true,
+                },
+            ),
+            Plan::Write(without_icon)
+        );
+    }
+
+    #[test]
+    fn invalid_app_ids_are_refused() {
+        for good in ["com.example.demo", "a", "org.example.my-app_1"] {
+            assert!(valid_app_id(good), "{good:?}");
+        }
+        let root = std::env::temp_dir().join(format!("nsh-links-id-{}", std::process::id()));
+        let env = DesktopEnv {
+            user_data_dir: &root,
+            system_dirs: &[],
+            path: None,
+        };
+        let one = types(&["b"], &[]);
+        for bad in [
+            "", ".hidden", "-flag", "../evil", "a/b", "a\\b", "a\nb", "a\0b",
+        ] {
+            assert!(!valid_app_id(bad), "{bad:?}");
+            assert_eq!(
+                plan_in(bad, "B", &one, Path::new("/opt/b/b"), &[], false, &env),
+                None,
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -1368,76 +1636,62 @@ mod tests {
 
         let sys_dirs = vec![sys_share.clone()];
         // No icon anywhere.
-        assert_eq!(resolve_icon(&exe, "com.a.b", &user_data, &sys_dirs), None);
+        assert_eq!(adjacent_icon(&exe, "com.a.b"), None);
+        assert!(!has_theme_icon("com.a.b", &user_data, &sys_dirs));
         // Invalid app ids are ignored.
-        assert_eq!(resolve_icon(&exe, "", &user_data, &sys_dirs), None);
-        assert_eq!(resolve_icon(&exe, "../b", &user_data, &sys_dirs), None);
+        assert_eq!(adjacent_icon(&exe, ""), None);
+        assert!(!has_theme_icon("../b", &user_data, &sys_dirs));
 
         // Relative XDG data dirs are invalid per spec and must be ignored.
         let rel_dirs = vec![PathBuf::from("."), PathBuf::from("relative/share")];
-        assert_eq!(
-            resolve_icon(&exe, "com.a.b", Path::new("relative/home"), &rel_dirs),
-            None
-        );
+        assert!(!has_theme_icon(
+            "com.a.b",
+            Path::new("relative/home"),
+            &rel_dirs
+        ));
 
-        // System hicolor PNG -> theme icon name.
-        let hicolor_256 = sys_share.join("icons/hicolor/256x256/apps");
+        // System hicolor 256x256 PNG fast path.
+        let hicolor = sys_share.join("icons/hicolor");
+        let hicolor_256 = hicolor.join("256x256/apps");
         std::fs::create_dir_all(&hicolor_256).unwrap();
+        std::fs::write(hicolor.join("index.theme"), b"[Icon Theme]\n").unwrap();
         let sys_png = hicolor_256.join("com.a.b.png");
         std::fs::write(&sys_png, b"png").unwrap();
-        assert_eq!(
-            resolve_icon(&exe, "com.a.b", &user_data, &sys_dirs).as_deref(),
-            Some("com.a.b")
-        );
+        assert!(has_theme_icon("com.a.b", &user_data, &sys_dirs));
 
-        // Adjacent portable PNG takes precedence over theme icon.
+        // Adjacent portable PNG is found directly.
         let adjacent = exe_dir.join("com.a.b.png");
         std::fs::write(&adjacent, b"png").unwrap();
-        assert_eq!(
-            resolve_icon(&exe, "com.a.b", &user_data, &sys_dirs).as_deref(),
-            adjacent.to_str()
-        );
+        assert_eq!(adjacent_icon(&exe, "com.a.b").as_deref(), adjacent.to_str());
         std::fs::remove_file(&adjacent).unwrap();
         std::fs::remove_file(&sys_png).unwrap();
 
-        // Scalable SVG in hicolor.
-        let scalable = sys_share.join("icons/hicolor/scalable/apps");
+        // Scalable SVG fast path in hicolor.
+        let scalable = hicolor.join("scalable/apps");
         std::fs::create_dir_all(&scalable).unwrap();
         let svg = scalable.join("com.a.b.svg");
         std::fs::write(&svg, b"<svg/>").unwrap();
-        assert_eq!(
-            resolve_icon(&exe, "com.a.b", &user_data, &sys_dirs).as_deref(),
-            Some("com.a.b")
-        );
+        assert!(has_theme_icon("com.a.b", &user_data, &sys_dirs));
         std::fs::remove_file(&svg).unwrap();
 
-        // User XDG hicolor icon.
+        // Other hicolor size directory (read_dir fallback) in user data dir.
         let user_hicolor = user_data.join("icons/hicolor/128x128/apps");
         std::fs::create_dir_all(&user_hicolor).unwrap();
         let user_png = user_hicolor.join("com.a.b.png");
         std::fs::write(&user_png, b"png").unwrap();
-        assert_eq!(
-            resolve_icon(&exe, "com.a.b", &user_data, &sys_dirs).as_deref(),
-            Some("com.a.b")
-        );
+        assert!(has_theme_icon("com.a.b", &user_data, &sys_dirs));
         std::fs::remove_file(&user_png).unwrap();
 
         // Top-level icons/ and pixmaps/ fallbacks.
         let top_icon = sys_share.join("icons/com.a.b.png");
         std::fs::write(&top_icon, b"png").unwrap();
-        assert_eq!(
-            resolve_icon(&exe, "com.a.b", &user_data, &sys_dirs).as_deref(),
-            Some("com.a.b")
-        );
+        assert!(has_theme_icon("com.a.b", &user_data, &sys_dirs));
         std::fs::remove_file(&top_icon).unwrap();
 
         let pixmaps = sys_share.join("pixmaps");
         std::fs::create_dir_all(&pixmaps).unwrap();
         std::fs::write(pixmaps.join("com.a.b.xpm"), b"xpm").unwrap();
-        assert_eq!(
-            resolve_icon(&exe, "com.a.b", &user_data, &sys_dirs).as_deref(),
-            Some("com.a.b")
-        );
+        assert!(has_theme_icon("com.a.b", &user_data, &sys_dirs));
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1495,7 +1749,40 @@ mod tests {
         .unwrap();
         assert_eq!(
             plan_in("com.example.demo", "Demo", &one, &exe, &[], false, &env),
-            Some(Plan::Remove)
+            Some(Plan::Remove { set_defaults: true })
+        );
+
+        // A moved portable copy (`b-1.1`) running alongside an installed
+        // system package removes the stale NSH-generated entry of `b-1.0`
+        // without changing default handlers so the system entry shows through.
+        let portable_new = root.join("home/b-1.1/Demo");
+        std::fs::create_dir_all(portable_new.parent().unwrap()).unwrap();
+        std::fs::write(&portable_new, b"portable").unwrap();
+        std::fs::write(
+            &user_entry,
+            entry(
+                "com.example.demo",
+                "Demo",
+                &root.join("home/b-1.0/Demo"),
+                &[],
+                &one,
+                None,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            plan_in(
+                "com.example.demo",
+                "Demo",
+                &one,
+                &portable_new,
+                &[],
+                false,
+                &env
+            ),
+            Some(Plan::Remove {
+                set_defaults: false
+            })
         );
         std::fs::remove_file(&user_entry).unwrap();
 
@@ -1771,6 +2058,37 @@ mod tests {
         std::fs::write(&user_entry, custom).unwrap();
         register("com.example.demo", "Demo", &["demo".to_owned()], &[]);
         assert_eq!(std::fs::read_to_string(&user_entry).unwrap(), custom);
+
+        // 6. A stale NSH-generated user entry beside a foreign system entry
+        // is removed without changing mimeapps.list.
+        let foreign_bin = root.join("usr/bin/ForeignDemo");
+        std::fs::write(&foreign_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            &sys_entry,
+            "[Desktop Entry]\nType=Application\nName=Demo\nExec=ForeignDemo %u\n\
+             Icon=com.example.demo\nStartupWMClass=com.example.demo\n\
+             Terminal=false\nCategories=Utility;\nMimeType=x-scheme-handler/demo;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &user_entry,
+            "[Desktop Entry]\nType=Application\nName=Demo\nExec=/gone/Demo %u\n\
+             TryExec=/gone/Demo\nStartupWMClass=com.example.demo\nTerminal=false\n\
+             MimeType=x-scheme-handler/demo;\nX-NSH-Generated=true\n",
+        )
+        .unwrap();
+        let before_mimeapps = std::fs::read_to_string(&mimeapps).unwrap();
+        register(
+            "com.example.demo",
+            "Demo",
+            &["demo".to_owned(), "demo3".to_owned()],
+            &[],
+        );
+        assert!(
+            !user_entry.exists(),
+            "stale NSH-generated user entry beside foreign system entry was not removed"
+        );
+        assert_eq!(std::fs::read_to_string(&mimeapps).unwrap(), before_mimeapps);
 
         println!("{REGISTER_REPRO_DONE}");
     }
