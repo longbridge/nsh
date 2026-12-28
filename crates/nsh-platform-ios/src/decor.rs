@@ -73,6 +73,10 @@ pub(crate) struct Decor {
     /// Image content (image views only): clips the picture to the view's
     /// shape.
     image: Option<Retained<CALayer>>,
+    /// Clip shape of [`Decor::image`] for corners of different radii, kept
+    /// across sizes: a resize UIKit animates only moves layers that were
+    /// there before it ([`Decor::apply_along`]).
+    image_mask: Option<Retained<CAShapeLayer>>,
     /// The image itself, inside [`Decor::image`], framed where the resize
     /// mode and the position put it.
     picture: Option<Retained<CALayer>>,
@@ -520,6 +524,10 @@ impl Decor {
             if same {
                 continue;
             }
+            let Some((from, to)) = crate::interaction::between(from, to) else {
+                l.removeAnimationForKey(key);
+                continue;
+            };
             // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
             let a: Retained<CABasicAnimation> = unsafe { msg_send![&*timing, copy] };
             a.setKeyPath(Some(key));
@@ -907,10 +915,10 @@ impl Decor {
             if shared.is_some() {
                 // SAFETY: clearing the mask.
                 unsafe { image.setMask(None) };
+                self.image_mask = None;
             } else {
-                let m = CAShapeLayer::new();
-                m.setPath(Some(&rounded(local, radii)));
-                // SAFETY: a fresh mask layer, owned by the image layer.
+                let m = shape_mask(&mut self.image_mask, local, radii);
+                // SAFETY: a mask layer owned by this decoration.
                 unsafe { image.setMask(Some(&m)) };
             }
             if image.superlayer().is_none() {
@@ -2012,6 +2020,122 @@ mod tests {
                 (-10.0..-0.005).contains(&v),
                 "{key} goes on where it went: {v}"
             );
+        }
+    }
+
+    /// An image whose corners differ is cut to its shape by a mask, which
+    /// moves with a resize UIKit animates as the image does. It took the new
+    /// size at once and cut off a part of an image that was still shrinking.
+    #[test]
+    fn the_corners_of_an_image_move_with_a_resize_uikit_animates() {
+        // SAFETY: the view and its layers live on this test thread alone,
+        // in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let view = UIView::new(mtm);
+        let tree = TestTree::new();
+        tree.hold(&view.layer());
+        let (old, new) = (CGSize::new(200.0, 160.0), CGSize::new(200.0, 80.0));
+        view.setBounds(CGRect::new(CGPoint::ZERO, old));
+        let mut style = Style::default();
+        style.set("borderRadius", StyleValue::Number(24.0)).unwrap();
+        style
+            .set("borderBottomRightRadius", StyleValue::Number(4.0))
+            .unwrap();
+        let mut decor = Decor::for_image();
+        decor.apply(&view, Kind::Image, &style.view, Color::TRANSPARENT, mtm);
+
+        view.setBounds(CGRect::new(CGPoint::ZERO, new));
+        let key = ns_string!("bounds.size");
+        let resize = CABasicAnimation::animationWithKeyPath(Some(key));
+        resize.setDuration(100.0);
+        view.layer().addAnimation_forKey(&resize, Some(key));
+        decor.apply_along(&view, Kind::Image, &style.view, Color::TRANSPARENT, mtm);
+
+        let image = decor.image.as_ref().expect("the image");
+        let mask = image.mask().expect("the image's mask");
+        for (layer, key) in [
+            (&**image, ns_string!("bounds")),
+            (&*mask, ns_string!("path")),
+        ] {
+            // SAFETY: a plain getter.
+            let a = unsafe { layer.animationForKey(key) }
+                .and_then(|a| a.downcast::<CABasicAnimation>().ok())
+                .unwrap_or_else(|| panic!("{key} moves with the view"));
+            let (from, to) = (a.fromValue(), a.toValue());
+            let (from, to) = (from.expect("from"), to.expect("to"));
+            assert_eq!(size_of(&from, key), old, "{key} starts at the old size");
+            assert_eq!(size_of(&to, key), new, "{key} ends at the new size");
+        }
+    }
+
+    /// The outlines of a collapsed box leave out the curves of its corners
+    /// and the inner edge of its border, which have no length there. Core
+    /// Animation cannot move an outline to one with other segments: a row
+    /// with a line below was filled with the line's color as it collapsed.
+    #[test]
+    fn a_box_that_collapses_keeps_its_shape() {
+        // SAFETY: the view and its layers live on this test thread alone,
+        // in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        // To its line below, or to nothing.
+        for line in [4.0, 0.0] {
+            let view = UIView::new(mtm);
+            let tree = TestTree::new();
+            tree.hold(&view.layer());
+            let mut style = Style::default();
+            style.set("borderRadius", StyleValue::Number(12.0)).unwrap();
+            style
+                .set("borderBottomWidth", StyleValue::Number(line))
+                .unwrap();
+            style.view.effects = Some(Arc::new(Effects {
+                box_shadows: vec![BoxShadow {
+                    blur: px(12.0),
+                    color: Color::rgba(0, 0, 0, 80),
+                    ..BoxShadow::default()
+                }],
+                ..Effects::default()
+            }));
+            let size = |height| CGRect::new(CGPoint::ZERO, CGSize::new(200.0, height));
+            view.setBounds(size(160.0));
+            let mut decor = Decor::default();
+            decor.apply(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
+
+            view.setBounds(size(f64::from(line)));
+            let key = ns_string!("bounds.size");
+            let resize = CABasicAnimation::animationWithKeyPath(Some(key));
+            resize.setDuration(100.0);
+            view.layer().addAnimation_forKey(&resize, Some(key));
+            decor.apply_along(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
+
+            let ends = |layer: &CALayer, key: &'static NSString| {
+                // SAFETY: a plain getter.
+                let a = unsafe { layer.animationForKey(key) }
+                    .and_then(|a| a.downcast::<CABasicAnimation>().ok())
+                    .unwrap_or_else(|| panic!("{key} moves with the view"));
+                (a.fromValue().expect("from"), a.toValue().expect("to"))
+            };
+            // SAFETY: a plain getter.
+            let layers = unsafe { view.layer().sublayers() }
+                .expect("layers")
+                .to_vec();
+            let shadow = layers.iter().find(|l| l.shadowOpacity() > 0.0).unwrap();
+            let mask = shadow.mask().expect("the shadow's mask");
+            let mut outlines = vec![
+                (&**shadow, ns_string!("shadowPath")),
+                (&*mask, ns_string!("path")),
+            ];
+            outlines.extend(decor.ring.iter().map(|r| (&***r, ns_string!("path"))));
+            assert_eq!(outlines.len(), if line > 0.0 { 3 } else { 2 });
+            for (layer, key) in outlines {
+                let (from, to) = ends(layer, key);
+                // Outlines with the same segments come back as they are.
+                let same =
+                    crate::interaction::between(from.clone(), to.clone()).expect("the same shape");
+                assert!(
+                    std::ptr::eq(&*from, &*same.0) && std::ptr::eq(&*to, &*same.1),
+                    "{key} goes between outlines with other segments"
+                );
+            }
         }
     }
 

@@ -4,6 +4,10 @@
 //! package (a `#[path]` into a sibling crate does not ship with it).
 #![cfg(any(target_os = "macos", target_os = "ios"))]
 
+// Outlines with the same segments, for the iOS backend's animations, no API of
+// apps': hidden from the docs, so it stays out of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod animated_path;
 pub mod audio;
 // `backgroundClip: "text"` painting of the macOS and iOS text views, no API
 // of apps': hidden from the docs, so it stays out of what NSH keeps

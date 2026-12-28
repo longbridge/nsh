@@ -16,7 +16,8 @@ use nsh_core::{
 use objc2::{
     MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained, runtime::AnyObject, sel,
 };
-use objc2_core_foundation::CGFloat;
+use objc2_core_foundation::{CFRetained, CGFloat};
+use objc2_core_graphics::CGPath;
 use objc2_foundation::{NSArray, NSNumber, NSRunLoop, NSRunLoopCommonModes, NSString, ns_string};
 use objc2_quartz_core::{
     CABasicAnimation, CADisplayLink, CAKeyframeAnimation, CALayer, CAMediaTiming,
@@ -96,6 +97,25 @@ fn keys(props: TransitionProps) -> Vec<&'static NSString> {
 pub(crate) fn value(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObject>> {
     // SAFETY: key-value coding of animatable CALayer properties.
     unsafe { msg_send![layer, valueForKey: key] }
+}
+
+/// `from` and `to`, two values of a property, for an animation between them:
+/// Core Animation needs two paths to have the same segments. `None` for
+/// paths of different shapes, which can only change at once.
+pub(crate) fn between(
+    from: Retained<AnyObject>,
+    to: Retained<AnyObject>,
+) -> Option<(Retained<AnyObject>, Retained<AnyObject>)> {
+    let path = |value| crate::spring::foundation(value).downcast_ref::<CGPath>();
+    let (Some(a), Some(b)) = (path(&from), path(&to)) else {
+        return Some((from, to));
+    };
+    let (a, b) = nsh_platform_apple::animated_path::matched(a, b)?;
+    let object = |path: CFRetained<CGPath>| {
+        // SAFETY: a path is an Objective-C object, and its reference moves.
+        unsafe { Retained::from_raw(CFRetained::into_raw(path).as_ptr().cast()) }.expect("a path")
+    };
+    Some((object(a), object(b)))
 }
 
 /// A press and its release can arrive before the first frame. Even if
@@ -182,6 +202,10 @@ pub(crate) fn animate_geometry(layer: &CALayer, key: &NSString, apply: impl FnOn
     if !needs_change(layer, key, &from, &to) {
         return;
     }
+    let Some((from, to)) = between(from, to) else {
+        layer.removeAnimationForKey(key);
+        return;
+    };
     let animation = match SPRING.get() {
         Some(spring) => {
             let velocity = crate::spring::carried(layer, key, &from, &to);

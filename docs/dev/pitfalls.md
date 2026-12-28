@@ -488,6 +488,12 @@ Things that were found the hard way. Read the section of the area you change bef
   The fallback is white in either appearance, since default text is black.
 - **iOS clamps shared corner radii itself** (`rounded-full` is 9999): Core Animation does not reliably clamp a `cornerRadius`
   over half the short side, so `decor.rs` clamps it and clamps again when the size changes.
+- **iOS, an animated path needs the same segments at both ends**: Core Animation moves a path point by point, and
+  between two paths that differ it shows the shape of neither. The outlines of `nsh_core::shape` leave out what has no
+  length (the curve of a corner without a radius, the transitions of a continuous corner without room for them, the inner
+  edge of a border that fills its box), so a row with a line below was filled with the line's color as it collapsed, and
+  the shadow of a card was twisted. `interaction::between` gives an animation both outlines with the same segments
+  (`animated_path.rs` in `nsh-platform-apple`). What is drawn at rest keeps the short ones.
 - **iOS, a side bar's safe area reaches past the bar**: a strip the device keeps along one side of the screen (a
   foldable's vertical bar) is an inset of the window, and `UINavigationController` passes that inset to the screens it
   shows without asking whether the stack still reaches the bar, so a stack laid out in a column well clear of it gives
