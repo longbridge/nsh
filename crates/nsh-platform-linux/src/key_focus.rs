@@ -35,8 +35,7 @@ use std::{
 
 use gtk4::{self as gtk, gdk, glib, graphene, prelude::*};
 use nsh_core::{
-    EventKind, EventPayload, ROOT_ID, ViewKind,
-    element::LayoutDirection,
+    EventKind, EventPayload, ROOT_ID, ViewKind, ViewProps,
     geometry::{Points, point},
     input as core_input,
     keymap::Key,
@@ -53,6 +52,18 @@ thread_local! {
     static TYPE_INTO: RefCell<Option<gtk::Widget>> = const { RefCell::new(None) };
 }
 
+thread_local! {
+    /// Whether a view said it is laid out left to right, and right to left
+    /// ([`told`]).
+    static TOLD: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+    /// Whether some view may be laid out the other way than the desktop's
+    /// language goes, so that the Tab moving the focus right now looks at
+    /// their directions ([`directed`]).
+    static DIRECTED: Cell<bool> = const { Cell::new(false) };
+    /// The direction of the view that Tab is in.
+    static AROUND: Cell<Option<gtk::TextDirection>> = const { Cell::new(None) };
+}
+
 /// Whether a Tab key is moving the focus right now.
 pub(crate) fn tabbing() -> bool {
     TABBING.get()
@@ -62,7 +73,11 @@ pub(crate) fn tabbing() -> bool {
 /// traversal ([`offer`]).
 pub(crate) fn tab_with<R>(f: impl FnOnce() -> R) -> R {
     let was = TABBING.replace(true);
+    let was_directed = DIRECTED.replace(any_directed());
+    let around = AROUND.take();
     let res = f();
+    AROUND.set(around);
+    DIRECTED.set(was_directed);
     TABBING.set(was);
     res
 }
@@ -150,7 +165,11 @@ pub(crate) fn tab_through_overlays(root: &NshView, direction: gtk::DirectionType
         if passed.contains(view) {
             false
         } else if hosts_controls(view) {
-            view.child_focus(direction)
+            // Entered from here, not through the views around it.
+            let around = AROUND.take();
+            let moved = view.child_focus(direction);
+            AROUND.set(around);
+            moved
         } else {
             offer(view);
             let moved = view.is_focusable() && view.grab_focus();
@@ -164,42 +183,122 @@ pub(crate) fn tab_through_overlays(root: &NshView, direction: gtk::DirectionType
     Some(moved)
 }
 
-/// GTK's Tab goes through the children in a row in the direction of the
-/// widget they are in, the desktop language's unless it has its own: a view
-/// Tab goes into gets the one it is laid out in. Done as Tab arrives, not as
-/// the view mounts: few views ever hear of a Tab.
-pub(crate) fn direct(view: &NshView) {
-    let in_a_row = || {
-        view.first_child()
-            .is_some_and(|c| c.next_sibling().is_some())
-    };
-    if TABBING.get() && in_a_row() {
-        let direction = laid_out(view);
-        if view.direction() != direction {
-            view.set_direction(direction);
-        }
+/// A view says which way it is laid out (`ViewProps::right_to_left`).
+pub(crate) fn told(props: &ViewProps) {
+    if let Some(rtl) = props.right_to_left {
+        let (left, right) = TOLD.get();
+        // A right-to-left list may place its cells from the left.
+        let from_left = !rtl || props.screen_order.is_some();
+        TOLD.set((left || from_left, right || rtl));
     }
 }
 
-/// The direction `view` is laid out in: its own, or that of the nearest view
-/// around it that the core says is laid out another way
-/// (`ViewProps::direction`), else the surface's, which its root view has
-/// (`MountItem::LayoutDirection`).
+/// Whether some view may be laid out the other way than the desktop's
+/// language goes: an app is, or a view said so.
+fn any_directed() -> bool {
+    let desktop = gtk::Widget::default_direction();
+    let (left, right) = TOLD.get();
+    let told = if desktop == gtk::TextDirection::Rtl {
+        left
+    } else {
+        right
+    };
+    if !told && !Surface::any(|surface| surface.root.direction() != desktop) {
+        return false;
+    }
+    // From now on, as views keep the direction a Tab gives them.
+    TOLD.set((true, true));
+    true
+}
+
+/// Runs `focus`, GTK's own traversal of `view`. A Tab may stop at the view
+/// itself ([`offer`]).
+pub(crate) fn traverse(view: &NshView, focus: impl Fn() -> bool) -> bool {
+    if !TABBING.get() {
+        return focus();
+    }
+    view.set_focusable(is_stop(view) && has_area(view));
+    let moved = if DIRECTED.get() {
+        directed(view, &focus)
+    } else {
+        focus()
+    };
+    if !view.is_focus() {
+        view.set_focusable(false);
+    }
+    moved
+}
+
+/// Runs `focus`, GTK's Tab through `view`. It goes through the children in a
+/// row in the direction of the widget they are in, the desktop language's
+/// unless it has its own: a view Tab goes into gets the one its children are
+/// placed in. Done as Tab arrives, not as the view mounts: few views ever
+/// hear of a Tab. The direction is handed down as GTK goes through the views,
+/// and while all of them have the desktop's nothing is looked at.
+#[inline(never)]
+pub(crate) fn directed(view: &NshView, focus: &dyn Fn() -> bool) -> bool {
+    if !DIRECTED.get() {
+        return focus();
+    }
+    // SAFETY: a getter of a live widget.
+    let first =
+        unsafe { gtk::ffi::gtk_widget_get_first_child(view.upcast_ref::<gtk::Widget>().as_ptr()) };
+    if first.is_null() {
+        return focus();
+    }
+    let around = AROUND.get();
+    let direction = own_direction(view)
+        .or(around)
+        .unwrap_or_else(|| laid_out(view));
+    let placed = placed(view, direction);
+    if view.direction() != placed
+        // SAFETY: `first` is a child of the live `view`.
+        && !unsafe { gtk::ffi::gtk_widget_get_next_sibling(first) }.is_null()
+    {
+        view.set_direction(placed);
+    }
+    AROUND.set(Some(direction));
+    let moved = focus();
+    AROUND.set(around);
+    moved
+}
+
+/// The direction `view` says it is laid out in (`ViewProps::right_to_left`),
+/// or that of its surface, which its root view has
+/// (`MountItem::LayoutDirection`); `None` is as the view around it.
+fn own_direction(view: &NshView) -> Option<gtk::TextDirection> {
+    let state = view.state();
+    match state.props.right_to_left {
+        Some(true) => Some(gtk::TextDirection::Rtl),
+        Some(false) => Some(gtk::TextDirection::Ltr),
+        None => (state.id == ROOT_ID).then(|| view.direction()),
+    }
+}
+
+/// The direction the children of `view`, laid out in `direction`, are placed
+/// in: a list's cells go from the left, unless it is mirrored.
+fn placed(view: &NshView, direction: gtk::TextDirection) -> gtk::TextDirection {
+    let state = view.state();
+    let mirrored = state.scroll.as_ref().is_some_and(|s| s.mirrored);
+    if state.props.screen_order.is_some() && !mirrored {
+        gtk::TextDirection::Ltr
+    } else {
+        direction
+    }
+}
+
+/// The direction `view` is laid out in: its own, else that of the nearest
+/// view around it that has one, else the surface's.
 fn laid_out(view: &NshView) -> gtk::TextDirection {
     let mut at = view.clone();
     loop {
-        match at.state().props.direction {
-            LayoutDirection::Ltr => return gtk::TextDirection::Ltr,
-            LayoutDirection::Rtl => return gtk::TextDirection::Rtl,
-            LayoutDirection::Inherit => {}
+        if let Some(direction) = own_direction(&at) {
+            return direction;
         }
         match at.parent_view() {
-            Some(around) if at.id() != ROOT_ID => at = around,
-            _ => break,
+            Some(around) => at = around,
+            None => break,
         }
-    }
-    if at.id() == ROOT_ID {
-        return at.direction();
     }
     // The root view of a window of the app's own.
     Surface::all()
@@ -257,7 +356,12 @@ fn children_on_screen(view: &NshView) -> Vec<NshView> {
             (middle.y(), middle.x(), child)
         })
         .collect();
-    let rtl = laid_out(view) == gtk::TextDirection::Rtl;
+    let direction = if DIRECTED.get() && children.len() > 1 {
+        placed(view, laid_out(view))
+    } else {
+        view.direction()
+    };
+    let rtl = direction == gtk::TextDirection::Rtl;
     children.sort_by(|a, b| {
         let along = a.1.total_cmp(&b.1);
         a.0.total_cmp(&b.0)
@@ -1086,7 +1190,11 @@ fn is_tab(keyval: gdk::Key) -> bool {
 
 fn arm_tab() {
     TABBING.set(true);
-    glib::idle_add_local_once(|| TABBING.set(false));
+    DIRECTED.set(any_directed());
+    glib::idle_add_local_once(|| {
+        TABBING.set(false);
+        DIRECTED.set(false);
+    });
 }
 
 /// The defaults of a focused stop: Tab's traversal, a context menu on
@@ -3245,7 +3353,7 @@ mod tests {
     /// Tab goes through a row the way it is laid out, from its right when
     /// that is right to left, whatever the desktop's language: the app's
     /// direction, or one of its own around the row
-    /// (`ViewProps::direction`). Also where the views are walked here, for
+    /// (`ViewProps::right_to_left`). Also where the views are walked here, for
     /// an overlay.
     #[test]
     fn tab_goes_through_a_row_as_it_is_laid_out() {
@@ -3316,15 +3424,11 @@ mod tests {
                 apply(&surface, &items);
                 if rtl != app_rtl {
                     props(&surface, 8, |props| {
-                        props.direction = if rtl {
-                            LayoutDirection::Rtl
-                        } else {
-                            LayoutDirection::Ltr
-                        };
+                        props.right_to_left = Some(rtl);
                     });
                 }
                 if row == Row::Scroll && rtl {
-                    props(&surface, 3, |props| props.right_to_left = true);
+                    props(&surface, 3, |props| props.right_to_left = Some(true));
                 }
                 if overlay {
                     props(&surface, 7, |props| props.tab_after = Some(2));
@@ -3364,6 +3468,91 @@ mod tests {
             }
             gtk::Widget::set_default_direction(default);
             assert!(wrong.is_empty(), "{wrong:#?}");
+        });
+    }
+
+    /// A right-to-left list that is not mirrored (one of several columns, and
+    /// a horizontal one that scrolls with the view around it) places its
+    /// cells from the left, and what they hold from the right: Tab goes
+    /// through both as they are placed, whatever the desktop's language, as
+    /// screen readers do.
+    #[test]
+    fn tab_goes_through_a_right_to_left_list_as_it_is_placed() {
+        use nsh_core::prelude::*;
+        static ORDER: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        fn stop(name: String) -> impl IntoElement {
+            view()
+                .w(px(40.0))
+                .h(px(30.0))
+                .on_press(|| {})
+                .on_focus(move || ORDER.lock().unwrap().push(name.clone()))
+        }
+        #[component]
+        fn Page() -> impl IntoElement {
+            let cell = |name: String| {
+                view()
+                    .flex_row()
+                    .w(px(100.0))
+                    .child(stop(format!("{name}a")))
+                    .child(stop(format!("{name}b")))
+            };
+            view()
+                .size_full()
+                .direction(nsh_core::element::LayoutDirection::Rtl)
+                .child(
+                    list(6, move |at| cell(format!("G{}", at.index() + 1)))
+                        .columns(3)
+                        .w(px(300.0))
+                        .h(px(100.0)),
+                )
+                .child(
+                    scroll().horizontal().w(px(300.0)).h(px(40.0)).child(
+                        list(3, move |at| cell(format!("H{}", at.index() + 1)))
+                            .horizontal()
+                            .viewport(nsh_core::ListViewport::Parent)
+                            .estimated_item_size(px(100.0))
+                            .h(px(40.0)),
+                    ),
+                )
+        }
+        run(|| {
+            let expected = [
+                "G1a", "G1b", "G2a", "G2b", "G3a", "G3b", "G4a", "G4b", "G5a", "G5b", "G6a", "G6b",
+                "H1a", "H1b", "H2a", "H2b", "H3a", "H3b",
+            ];
+            let default = gtk::Widget::default_direction();
+            let mut orders = Vec::new();
+            for desktop in [gtk::TextDirection::Ltr, gtk::TextDirection::Rtl] {
+                gtk::Widget::set_default_direction(desktop);
+                let app = crate::AppView::new(crate::AppOptions {
+                    size: (400, 300),
+                    ..Default::default()
+                });
+                let window = gtk::Window::new();
+                window.set_default_size(400, 300);
+                window.set_child(Some(&app.widget()));
+                window.present();
+                app.load(nsh_engine::App::Rust(nsh_engine::Root::of::<Page>()));
+                // The last stop shows once the lists have their cells.
+                ORDER.lock().unwrap().clear();
+                assert!(wait_until(|| {
+                    tab_with(|| window.child_focus(gtk::DirectionType::TabBackward));
+                    ORDER.lock().unwrap().iter().any(|name| name == "H3b")
+                }));
+                GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+                let settled = std::time::Instant::now() + std::time::Duration::from_millis(200);
+                wait_until(|| std::time::Instant::now() >= settled);
+                ORDER.lock().unwrap().clear();
+                for at in 1..=expected.len() {
+                    tab_with(|| window.child_focus(gtk::DirectionType::TabForward));
+                    wait_until(|| ORDER.lock().unwrap().len() >= at);
+                }
+                orders.push(std::mem::take(&mut *ORDER.lock().unwrap()));
+                app.stop();
+                window.destroy();
+            }
+            gtk::Widget::set_default_direction(default);
+            assert_eq!(orders, [expected, expected]);
         });
     }
 

@@ -1212,7 +1212,7 @@ fn props_json(p: &ViewProps) -> String {
         None => {}
     }
     // A horizontal scroll view read from its right (`orderReading`).
-    if p.right_to_left {
+    if p.right_to_left == Some(true) {
         s.push_str(",\"rightToLeft\":true");
     }
     s.push('}');
@@ -3016,7 +3016,7 @@ mod tests {
     fn a_scroll_view_read_from_the_right_tells_the_player() {
         let mut props = ViewProps::default();
         assert!(!props_json(&props).contains("rightToLeft"));
-        props.right_to_left = true;
+        props.right_to_left = Some(true);
         assert!(props_json(&props).contains(r#","rightToLeft":true"#));
     }
 

@@ -2284,17 +2284,17 @@ mod tests {
         Surface::detached_for_tests(mtm, Environment::default())
     }
 
-    /// A view that only says its direction (`ViewProps::direction`) stays a
-    /// leaf, as one without props does, and takes no props of its own.
+    /// A view that only says its direction (`ViewProps::right_to_left`) stays
+    /// a leaf, as one without props does, and takes no props of its own.
     #[test]
     fn a_direction_leaves_a_view_a_leaf() {
-        use nsh_core::{ViewProps, element::LayoutDirection};
+        use nsh_core::ViewProps;
         let _guard = detached_views_lock();
         let surface = detached_surface();
         let props = |direction, id: Option<&str>| MountItem::ViewProps {
             id: 11,
             props: Box::new(ViewProps {
-                direction,
+                right_to_left: direction,
                 test_id: id.map(Into::into),
                 ..Default::default()
             }),
@@ -2311,26 +2311,26 @@ mod tests {
                 before: None,
             });
         }
-        items.push(props(LayoutDirection::Rtl, None));
+        items.push(props(Some(true), None));
         surface.apply(&MountBatch { items });
         let view = surface.mounter.borrow().views[&11].clone();
         let is = |leaf, direction, own| {
             let state = view.state();
-            assert_eq!(state.direction, direction);
+            assert_eq!(state.right_to_left, direction);
             assert_eq!(state.props.is_some(), own);
-            assert_eq!(state.props().direction, LayoutDirection::Inherit);
+            assert_eq!(state.props().right_to_left, None);
             assert_eq!(view.is_leaf_layer(), leaf);
         };
-        is(true, LayoutDirection::Rtl, false);
+        is(true, Some(true), false);
         let apply = |item| surface.apply(&MountBatch { items: vec![item] });
-        apply(props(LayoutDirection::Ltr, None));
-        is(true, LayoutDirection::Ltr, false);
-        apply(props(LayoutDirection::Inherit, None));
-        is(true, LayoutDirection::Inherit, false);
-        apply(props(LayoutDirection::Rtl, Some("row")));
-        is(false, LayoutDirection::Rtl, true);
-        apply(props(LayoutDirection::Inherit, Some("row")));
-        is(false, LayoutDirection::Inherit, true);
+        apply(props(Some(false), None));
+        is(true, Some(false), false);
+        apply(props(None, None));
+        is(true, None, false);
+        apply(props(Some(true), Some("row")));
+        is(false, Some(true), true);
+        apply(props(None, Some("row")));
+        is(false, None, true);
     }
 
     fn hide_bound_view(surface: &Rc<Surface>) {

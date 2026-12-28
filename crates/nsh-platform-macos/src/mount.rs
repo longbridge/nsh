@@ -10,7 +10,7 @@ use std::{
 
 use nsh_core::{
     Command, EventKind, EventPayload, LayoutAnimation, MountItem, NodeId, ROOT_ID, ViewKind,
-    ViewProps, canvas::Damage, element::LayoutDirection,
+    ViewProps, canvas::Damage,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -477,14 +477,14 @@ impl Mounter {
                             props.accessibility = Default::default();
                             props.test_id = None;
                             props.selection_margins = Default::default();
-                            props.direction = Default::default();
+                            props.right_to_left = None;
                             props != Default::default()
                         } else if props.selection_margins != Default::default()
-                            || props.direction != Default::default()
+                            || props.right_to_left.is_some()
                         {
                             let mut props = (**props).clone();
                             props.selection_margins = Default::default();
-                            props.direction = Default::default();
+                            props.right_to_left = None;
                             props != Default::default()
                         } else {
                             **props != Default::default()
@@ -1081,19 +1081,20 @@ impl Mounter {
             }
             MountItem::ViewProps { id, props } => {
                 let Some(view) = self.get(*id) else { return };
-                let inherit = LayoutDirection::Inherit;
                 let own;
-                let props = if props.direction == inherit && view.state().direction == inherit {
+                let was = view.state().right_to_left;
+                let props = if props.right_to_left.is_none() && was.is_none() {
                     &**props
                 } else {
                     // Kept beside the props: most views with a direction have
                     // no others, so they stay as cheap as any (and leaves).
                     own = ViewProps {
-                        direction: inherit,
+                        right_to_left: None,
                         ..(**props).clone()
                     };
-                    let was = std::mem::replace(&mut view.state_mut().direction, props.direction);
-                    if was != props.direction && *view.state().props() == own {
+                    crate::text_input::told(props);
+                    view.state_mut().right_to_left = props.right_to_left;
+                    if was != props.right_to_left && *view.state().props() == own {
                         return;
                     }
                     &own

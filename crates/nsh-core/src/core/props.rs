@@ -1777,9 +1777,14 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::Columns(columns) => {
+                let rtl = node.rtl;
                 if let Some(list) = node.list.as_mut()
                     && list.set_columns(columns)
                 {
+                    if rtl && style::TELLS_DIRECTION {
+                        // Whether its cells go from the left.
+                        flags |= dirty::VIEW_PROPS;
+                    }
                     // Its cells are laid out again at the new width, even
                     // when nothing else in the turn lays anything out.
                     self.needs_layout = true;

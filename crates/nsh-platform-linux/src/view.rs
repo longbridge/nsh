@@ -1051,14 +1051,12 @@ mod imp {
             }
             match crate::native::traverse(&view, direction) {
                 crate::native::Traversal::Default => {}
-                crate::native::Traversal::Within => return self.parent_focus(direction),
+                crate::native::Traversal::Within => {
+                    return crate::key_focus::directed(&view, &|| self.parent_focus(direction));
+                }
                 crate::native::Traversal::Done(moved) => return moved,
             }
-            crate::key_focus::offer(&view);
-            crate::key_focus::direct(&view);
-            let moved = self.parent_focus(direction);
-            crate::key_focus::offered(&view);
-            moved
+            crate::key_focus::traverse(&view, || self.parent_focus(direction))
         }
 
         fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
@@ -1338,7 +1336,13 @@ impl NshView {
                 return entry.order.as_ref().map(f);
             }
         }
-        let from_right = self.state().props.right_to_left;
+        let from_right = {
+            // A list's cells count from its start either way.
+            let props = &self.state().props;
+            props.right_to_left == Some(true)
+                && props.screen_order.is_none()
+                && axis == nsh_core::geometry::Axis::Horizontal
+        };
         let mut kids = Vec::new();
         let mut child = self.first_child();
         let mut all_views = true;
@@ -1939,9 +1943,9 @@ mod tests {
                 cell.insert_before(&row, None::<&gtk::Widget>);
             }
             assert_eq!(read(&row), [10, 8, 6, 4]);
-            row.state_mut().props.right_to_left = true;
+            row.state_mut().props.right_to_left = Some(true);
             assert_eq!(read(&row), [4, 6, 8, 10]);
-            row.state_mut().props.right_to_left = false;
+            row.state_mut().props.right_to_left = None;
             assert_eq!(read(&row), [10, 8, 6, 4]);
         });
     }

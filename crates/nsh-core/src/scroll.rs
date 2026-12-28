@@ -687,7 +687,8 @@ pub fn spokes(progress: Percentage, spin: Radians) -> impl Iterator<Item = (Radi
 /// right edge: `origin` gives `-(edge + 196_608.0)` as `x`. An edge is a
 /// rounded left plus a rounded width, so those of two views one above the
 /// other can be a hair apart; that far from zero (3 << 16) an `f32` holds
-/// 64ths of a point, so they come out the same.
+/// 64ths of a point, so they come out the same (an edge on a device pixel is
+/// not midway between two of those, at 1.25, 1.5, 3 or any such scale).
 pub fn reading_order<T>(axis: Axis, children: &mut [T], origin: impl Fn(&T) -> Point<Points>) {
     if children.len() < 2 {
         return;

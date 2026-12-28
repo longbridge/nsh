@@ -6,7 +6,7 @@ use super::*;
 /// the view around them ([`Core::sync_told_direction`]). GTK and AppKit alone
 /// order Tab by it; elsewhere such a view stays as cheap as any (no
 /// `ViewProps`, and no native view on Android for one that draws nothing).
-const TELLS_DIRECTION: bool = cfg!(any(
+pub(super) const TELLS_DIRECTION: bool = cfg!(any(
     test,
     target_os = "macos",
     all(target_os = "linux", not(target_env = "ohos"))
@@ -149,8 +149,12 @@ impl<M: TextEngine> Core<M> {
         }
         let mut directed = false;
         if key != self.root {
-            let was = std::mem::replace(&mut self.nodes[key as usize].direction, direction);
-            directed = was != direction;
+            let node = &mut self.nodes[key as usize];
+            if node.direction != direction {
+                node.direction = direction;
+                directed = true;
+                self.directed = true;
+            }
         }
         let rtl = self.resolved_rtl(key);
         let mut pending = pending;
@@ -181,7 +185,7 @@ impl<M: TextEngine> Core<M> {
             },
         );
         if directed {
-            self.sync_told_direction(key);
+            self.sync_told_direction(key, true);
         }
         Ok(())
     }
@@ -754,35 +758,49 @@ impl<M: TextEngine> Core<M> {
     /// and of the nodes inheriting it.
     pub(super) fn update_direction(&mut self, key: Key) {
         let rtl = self.resolved_rtl(key);
+        if TELLS_DIRECTION && self.directed {
+            self.update_told_direction(key, rtl);
+        } else if self.nodes[key as usize].rtl != rtl {
+            self.flip_direction(key, rtl);
+            self.direction_changed(key);
+        }
+    }
+
+    /// [`Self::update_direction`] once a view has a `direction`: what the
+    /// platform hears of is worked out too.
+    #[inline(never)]
+    fn update_told_direction(&mut self, key: Key, rtl: bool) {
+        self.apart_directions_stale |= self.may_hold_apart(key);
         let node = &self.nodes[key as usize];
+        let turned = node.rtl != rtl;
         // Laid out as before, the view around it may not be. One told of
         // before may have nothing more to say: it was `position: fixed`.
         let directed = node.direction.is_some()
             || node.shows_apart()
             || node.prop_bits & prop_bit::TOLD_DIRECTION != 0;
-        if node.rtl == rtl {
-            if directed {
-                self.sync_told_direction(key);
-            }
-            return;
+        if turned {
+            self.flip_direction(key, rtl);
         }
-        self.flip_direction(key, rtl);
         if directed {
-            self.sync_told_direction(key);
+            self.sync_told_direction(key, turned);
         }
-        self.direction_changed(key);
+        if turned {
+            self.direction_changed(key);
+        }
     }
 
     /// Works out whether the platform hears of `key`'s direction
-    /// (`ViewProps::direction`): it does where a `direction` lays it out the
-    /// other way than its parent. What shows in a root view or a window of
-    /// its own is in another view there: it says its direction wherever the
-    /// app wrote one around it.
+    /// (`ViewProps::right_to_left`): it does where a `direction` lays it out
+    /// the other way than its parent. What shows in a root view or a window
+    /// of its own is in another view there: it does where it is laid out the
+    /// other way than the app, or than another such view around it. `turned`
+    /// where `key` may be laid out the other way than when this last ran.
     #[inline(never)]
-    fn sync_told_direction(&mut self, key: Key) {
-        if !TELLS_DIRECTION || key == self.root {
+    fn sync_told_direction(&mut self, key: Key, turned: bool) {
+        if !TELLS_DIRECTION || !self.directed || key == self.root {
             return;
         }
+        self.apart_directions_stale |= self.may_hold_apart(key);
         let node = &self.nodes[key as usize];
         let told = match node.kind {
             // Nothing in them for Tab to order (a text's inline views aside).
@@ -792,9 +810,10 @@ impl<M: TextEngine> Core<M> {
                     NO_KEY => None,
                     parent => Some(parent),
                 };
-                std::iter::successors(Some(key), parent)
-                    .take_while(|&k| k != self.root)
-                    .any(|k| self.nodes[k as usize].direction.is_some())
+                let shows_it = |k: Key| k == self.root || self.nodes[k as usize].shows_apart();
+                node.rtl != self.nodes[self.root as usize].rtl
+                    || std::iter::successors(parent(&key), parent)
+                        .any(|k| shows_it(k) && self.nodes[k as usize].rtl != node.rtl)
             }
             _ => {
                 let around = match node.parent {
@@ -805,7 +824,7 @@ impl<M: TextEngine> Core<M> {
             }
         };
         let was = node.prop_bits & prop_bit::TOLD_DIRECTION != 0;
-        if told || was {
+        if told != was || told && turned {
             let node = &mut self.nodes[key as usize];
             node.prop_bits &= !prop_bit::TOLD_DIRECTION;
             if told {
@@ -815,7 +834,35 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether something that shows apart is in `key`, or may be: laid out as
+    /// before, it is not reached when `key` moves or gets a `direction`.
+    fn may_hold_apart(&self, key: Key) -> bool {
+        TELLS_DIRECTION && (self.nodes[key as usize].subtree_overlays > 0 || self.modal_count > 0)
+    }
+
+    /// Works out again what every view that shows apart says of its
+    /// direction: one laid out as before is not reached when what it shows
+    /// in turns around it, or gets the `direction` it has already.
+    pub(super) fn sync_apart_directions(&mut self) {
+        self.apart_directions_stale = false;
+        let modals = self.roots.iter().copied();
+        let apart: Vec<Key> = self.overlays.iter().copied().chain(modals).collect();
+        for key in apart {
+            if self
+                .nodes
+                .get(key as usize)
+                .is_some_and(|n| n.shows_apart())
+            {
+                self.sync_told_direction(key, false);
+            }
+        }
+        self.apart_directions_stale = false;
+    }
+
     pub(super) fn direction_changed(&mut self, key: Key) {
+        self.apart_directions_stale |= TELLS_DIRECTION
+            && self.directed
+            && (key == self.root || self.nodes[key as usize].shows_apart());
         self.components
             .executor
             .watches
@@ -884,6 +931,7 @@ impl<M: TextEngine> Core<M> {
         if let Some(list) = node.list.as_mut() {
             list.set_mirrored(rtl && list.horizontal);
         }
+        let from_left = node.list.as_ref().is_some_and(|l| l.cells_from_left());
         let (id, kind, layout, created) = (node.id, node.kind, node.layout, node.created);
         if let Some(scroll) = node.scroll.as_mut()
             && scroll.horizontal
@@ -917,6 +965,10 @@ impl<M: TextEngine> Core<M> {
                 self.mark(key, dirty::VIEW_PROPS);
             }
             self.mark(key, dirty::SCROLL);
+        }
+        if TELLS_DIRECTION && from_left {
+            // It says so right to left.
+            self.mark(key, dirty::VIEW_PROPS);
         }
     }
 }

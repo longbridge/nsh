@@ -317,6 +317,9 @@ impl<M: TextEngine> Core<M> {
         if !self.font_sized_pending.is_empty() {
             self.sync_font_sized_canvases();
         }
+        if self.apart_directions_stale {
+            self.sync_apart_directions();
+        }
         if let Some(animation) = self.layout_animation.take() {
             self.note_list_motion(animation);
             self.mount.insert(0, MountItem::LayoutAnimation(animation));

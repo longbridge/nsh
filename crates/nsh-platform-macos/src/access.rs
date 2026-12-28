@@ -355,7 +355,11 @@ pub(crate) fn in_reading_order(
             Some(_) => Axis::Vertical,
             None => s.props().screen_order?,
         };
-        Some((axis, s.props().right_to_left))
+        // A list's cells count from its start either way.
+        let from_right = s.right_to_left == Some(true)
+            && s.props().screen_order.is_none()
+            && matches!(axis, Axis::Horizontal);
+        Some((axis, from_right))
     });
     let (Some((axis, from_right)), Some(list)) = (along, children.as_ref()) else {
         return children;

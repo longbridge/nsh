@@ -3229,7 +3229,9 @@ fn a_right_to_left_scroll_view_is_read_from_the_right() {
     let read = |c: &mut Core<FakeEngine>, id: NodeId| {
         c.commit().and_then(|batch| {
             batch.items.iter().rev().find_map(|i| match i {
-                MountItem::ViewProps { id: i, props } if *i == id => Some(props.right_to_left),
+                MountItem::ViewProps { id: i, props } if *i == id => {
+                    Some(props.right_to_left == Some(true) && props.screen_order.is_none())
+                }
                 _ => None,
             })
         })
@@ -3270,14 +3272,14 @@ fn a_right_to_left_scroll_view_is_read_from_the_right() {
     assert_eq!(read(&mut c, 2), Some(true));
     let horizontal = |on| {
         vec![Op::SetProp {
-            id: 2,
+            id: 6,
             prop: Prop::Horizontal(on),
         }]
     };
     apply(&mut c, horizontal(false));
-    assert_eq!(read(&mut c, 2), Some(false));
+    assert_eq!(read(&mut c, 6), Some(false));
     apply(&mut c, horizontal(true));
-    assert_eq!(read(&mut c, 2), Some(true));
+    assert_eq!(read(&mut c, 6), Some(true));
 }
 
 /// The platform hears of a view laid out another way than the view around it,
@@ -3285,13 +3287,14 @@ fn a_right_to_left_scroll_view_is_read_from_the_right() {
 /// that changes nothing, however either comes to be.
 #[test]
 fn a_view_laid_out_the_other_way_says_its_direction() {
-    use crate::element::LayoutDirection::{self, Inherit, Ltr, Rtl};
-    fn told(c: &mut Core<FakeEngine>) -> Vec<(NodeId, LayoutDirection)> {
+    const RTL: Option<bool> = Some(true);
+    const LTR: Option<bool> = Some(false);
+    fn told(c: &mut Core<FakeEngine>) -> Vec<(NodeId, Option<bool>)> {
         let items = c.commit().map(|batch| batch.items).unwrap_or_default();
         let mut told: Vec<_> = items
             .iter()
             .filter_map(|i| match i {
-                MountItem::ViewProps { id, props } => Some((*id, props.direction)),
+                MountItem::ViewProps { id, props } => Some((*id, props.right_to_left)),
                 _ => None,
             })
             .collect();
@@ -3324,16 +3327,16 @@ fn a_view_laid_out_the_other_way_says_its_direction() {
         .collect();
     ops.extend([direct(2, "rtl"), direct(4, "ltr"), direct(5, "ltr")]);
     apply(&mut c, ops);
-    assert_eq!(told(&mut c), [(2, Rtl), (4, Ltr)]);
+    assert_eq!(told(&mut c), [(2, RTL), (4, LTR)]);
     apply(&mut c, vec![app(true)]);
-    assert_eq!(told(&mut c), [(2, Inherit), (5, Ltr)]);
+    assert_eq!(told(&mut c), [(2, None), (5, LTR)]);
     // Its own, the same as what it is in, goes; then what it is in turns.
     apply(&mut c, vec![direct(2, "")]);
     assert_eq!(told(&mut c), []);
     apply(&mut c, vec![app(false)]);
-    assert_eq!(told(&mut c), [(4, Inherit), (5, Inherit)]);
+    assert_eq!(told(&mut c), [(4, None), (5, None)]);
     apply(&mut c, vec![direct(3, "rtl")]);
-    assert_eq!(told(&mut c), [(3, Rtl), (4, Ltr)]);
+    assert_eq!(told(&mut c), [(3, RTL), (4, LTR)]);
     // Moved out of it.
     apply(
         &mut c,
@@ -3343,9 +3346,9 @@ fn a_view_laid_out_the_other_way_says_its_direction() {
             before: None,
         }],
     );
-    assert_eq!(told(&mut c), [(4, Inherit)]);
-    // A dialog shows in the root view: it says the direction written around
-    // it, also one that is the app's, and in a view inserted after it (9).
+    assert_eq!(told(&mut c), [(4, None)]);
+    // A dialog shows in the root view: it says a direction that is not the
+    // app's, also in a view inserted after it (9).
     let dialog = |id, parent| {
         [
             Op::Create {
@@ -3375,13 +3378,13 @@ fn a_view_laid_out_the_other_way_says_its_direction() {
     apply(&mut c, ops);
     let props = told(&mut c);
     assert!(
-        [(6, Ltr), (7, Rtl), (9, Rtl), (10, Rtl)]
+        [(7, RTL), (9, RTL), (10, RTL)]
             .iter()
             .all(|p| props.contains(p)),
         "{props:?}"
     );
     assert!(
-        !props.iter().any(|p| p.0 == 8 && p.1 != Inherit),
+        !props.iter().any(|p| matches!(p.0, 6 | 8) && p.1.is_some()),
         "{props:?}"
     );
     // So does a view while it is `position: fixed`, and no longer.
@@ -3393,10 +3396,162 @@ fn a_view_laid_out_the_other_way_says_its_direction() {
     ops.extend([direct(11, "rtl"), fix("fixed")]);
     apply(&mut c, ops);
     let props = told(&mut c);
-    assert!(props.contains(&(12, Rtl)), "{props:?}");
+    assert!(props.contains(&(12, RTL)), "{props:?}");
     apply(&mut c, vec![fix("relative")]);
     let props = told(&mut c);
-    assert!(props.contains(&(12, Inherit)), "{props:?}");
+    assert!(props.contains(&(12, None)), "{props:?}");
+}
+
+/// What shows apart from the view it is in (a dialog, an overlay, a
+/// `position: fixed` view) says its direction where that is not the one of
+/// what it shows in, in whatever order the two came to be so.
+#[test]
+fn a_dialog_says_a_direction_that_is_not_the_apps() {
+    let made = |id, tag, parent| {
+        [
+            Op::Create { id, tag },
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]
+    };
+    let direct = |id, to: &'static str| style_op(id, &[("direction", StyleValue::Str(to))]);
+    let fixed = |id| style_op(id, &[("position", StyleValue::Str("fixed"))]);
+    let app = |rtl| Op::SetProp {
+        id: ROOT_ID,
+        prop: Prop::LayoutDirection(rtl),
+    };
+    // 2 holds 3, which holds the dialog, the overlay and the fixed view.
+    let inside = || {
+        let mut ops = Vec::new();
+        for (id, tag) in [(4, Tag::Modal), (5, Tag::Overlay), (6, Tag::View)] {
+            ops.extend(made(id, tag, 3));
+        }
+        ops.push(fixed(6));
+        ops
+    };
+    // The direction last, first, and from the inside out.
+    let order = |at| -> [Vec<Op>; 4] {
+        let [create_2, insert_2] = made(2, Tag::View, ROOT_ID);
+        let [create_3, insert_3] = made(3, Tag::View, 2);
+        let direct_2 = direct(2, "ltr");
+        match at {
+            0 => [
+                vec![create_2, insert_2],
+                vec![create_3, insert_3],
+                inside(),
+                vec![direct_2],
+            ],
+            1 => [
+                vec![create_2, insert_2, direct_2],
+                vec![create_3, insert_3],
+                inside(),
+                Vec::new(),
+            ],
+            _ => [
+                vec![create_2, create_3, direct_2],
+                inside(),
+                vec![insert_3],
+                vec![insert_2],
+            ],
+        }
+    };
+    let shown = [4, 5, 6];
+    for at in 0..3 {
+        for steps in [true, false] {
+            let mut c = core();
+            let mut said = std::collections::BTreeMap::new();
+            let mut hear = |c: &mut Core<FakeEngine>, ids: &[NodeId]| -> Vec<Option<bool>> {
+                for item in c.commit().map(|batch| batch.items).unwrap_or_default() {
+                    if let MountItem::ViewProps { id, props } = item {
+                        said.insert(id, props.right_to_left);
+                    }
+                }
+                ids.iter()
+                    .map(|id| said.get(id).copied().flatten())
+                    .collect()
+            };
+            for ops in order(at) {
+                apply(&mut c, ops);
+                if steps {
+                    hear(&mut c, &[]);
+                }
+            }
+            assert_eq!(hear(&mut c, &shown), [None; 3], "{at}, {steps}");
+            apply(&mut c, vec![app(true)]);
+            assert_eq!(hear(&mut c, &shown), [Some(false); 3], "{at}, {steps}");
+            apply(&mut c, vec![app(false)]);
+            assert_eq!(hear(&mut c, &shown), [None; 3], "{at}, {steps}");
+            // In a dialog of the other direction, as the app or not.
+            apply(&mut c, vec![app(true)]);
+            hear(&mut c, &[]);
+            let mut ops = Vec::from(made(7, Tag::Modal, ROOT_ID));
+            ops.push(direct(7, "ltr"));
+            ops.extend(made(8, Tag::View, 7));
+            ops.extend(made(9, Tag::Overlay, 8));
+            ops.push(direct(8, "rtl"));
+            apply(&mut c, ops);
+            assert_eq!(hear(&mut c, &[7, 9]), [Some(false), Some(true)]);
+            // An overlay in a view made apart, then put into that dialog.
+            let [create, insert] = made(10, Tag::View, 8);
+            let mut ops = vec![create];
+            ops.extend(made(11, Tag::Overlay, 10));
+            apply(&mut c, ops);
+            assert_eq!(hear(&mut c, &[11]), [None]);
+            apply(&mut c, vec![insert]);
+            assert_eq!(hear(&mut c, &[11]), [Some(true)]);
+        }
+    }
+}
+
+/// A list that is not mirrored places its cells from the left also right to
+/// left, unlike what they hold: it says so, with `screen_order`.
+#[test]
+fn a_right_to_left_list_that_is_not_mirrored_says_so() {
+    let set = |prop| Op::SetProp { id: 3, prop };
+    let made = |tag| {
+        vec![
+            Op::Create { id: 3, tag },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+        ]
+    };
+    let app = |rtl| Op::SetProp {
+        id: ROOT_ID,
+        prop: Prop::LayoutDirection(rtl),
+    };
+    let last = |c: &mut Core<FakeEngine>| {
+        let items = c.commit().map(|batch| batch.items).unwrap_or_default();
+        items.into_iter().rev().find_map(|i| match i {
+            MountItem::ViewProps { id: 3, props } => {
+                Some((props.right_to_left, props.screen_order))
+            }
+            _ => None,
+        })
+    };
+    let says = Some((Some(true), Some(crate::geometry::Axis::Vertical)));
+    let nothing = Some((None, None));
+    let mut c = core();
+    let mut ops = made(Tag::List);
+    ops.push(set(Prop::Columns(3)));
+    apply(&mut c, ops);
+    assert_eq!(last(&mut c), None, "left to right");
+    apply(&mut c, vec![app(true)]);
+    assert_eq!(last(&mut c), says);
+    apply(&mut c, vec![set(Prop::Columns(1))]);
+    assert_eq!(last(&mut c), nothing, "one a row");
+    apply(&mut c, vec![set(Prop::Columns(2))]);
+    assert_eq!(last(&mut c), says);
+    // Horizontal, it is mirrored.
+    apply(&mut c, vec![set(Prop::Horizontal(true))]);
+    assert_eq!(last(&mut c), nothing);
+    apply(&mut c, vec![set(Prop::Horizontal(false)), app(false)]);
+    assert_eq!(last(&mut c), nothing);
 }
 
 /// A list in its parent's viewport is a plain view: its props tell the

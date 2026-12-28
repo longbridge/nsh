@@ -2363,6 +2363,12 @@ impl ListState {
         }
     }
 
+    /// Whether it has cells side by side that go from the left also right to
+    /// left: it is not mirrored. One cell a row has no order.
+    pub(super) fn cells_from_left(&self) -> bool {
+        self.parent || !self.horizontal && self.columns > 1
+    }
+
     /// Whether it shows mirrored (horizontal, right to left): its left and
     /// right content padding keep their sides on screen.
     pub(super) fn set_mirrored(&mut self, mirrored: bool) {

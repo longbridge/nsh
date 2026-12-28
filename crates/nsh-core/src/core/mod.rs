@@ -241,7 +241,7 @@ mod prop_bit {
     /// more cache line.
     pub(super) const OWN_SMOOTH_WHEEL: u8 = 2;
     /// The platform hears which direction it is laid out in
-    /// (`ViewProps::direction`, [`super::Core::sync_told_direction`]).
+    /// (`ViewProps::right_to_left`, [`super::Core::sync_told_direction`]).
     pub(super) const TOLD_DIRECTION: u8 = 4;
 }
 
@@ -1493,12 +1493,23 @@ impl Node {
             .is_some_and(|overlay| overlay.native_anchor.is_some() || overlay.tab_after.is_some())
     }
 
-    /// Whether it is a horizontal scroll view laid out right to left
-    /// (`ViewProps::right_to_left`).
-    fn content_from_right(&self) -> bool {
-        self.rtl
-            && self.kind == Kind::Scroll
-            && self.scroll.as_ref().is_some_and(|scroll| scroll.horizontal)
+    /// What the platform hears of its direction
+    /// (`ViewProps::right_to_left`): of a view laid out the other way than
+    /// the one around it ([`Core::sync_told_direction`]), of a horizontal
+    /// scroll view, and of a list whose cells go from the left all the same.
+    #[inline(never)]
+    fn told_right_to_left(&self) -> Option<bool> {
+        let told = self.prop_bits & prop_bit::TOLD_DIRECTION != 0
+            || self.rtl
+                && match self.kind {
+                    Kind::Scroll => self.scroll.as_ref().is_some_and(|s| s.horizontal),
+                    Kind::List => {
+                        style::TELLS_DIRECTION
+                            && self.list.as_ref().is_some_and(|l| l.cells_from_left())
+                    }
+                    _ => false,
+                };
+        told.then_some(self.rtl)
     }
 
     /// The touch, accessibility and test properties as platforms take
@@ -1535,19 +1546,17 @@ impl Node {
         if self.spare || self.hidden_in_text || self.left_behind {
             props.accessibility.hidden = true;
         }
-        if let Some(list) = self.list.as_ref().filter(|l| l.parent) {
+        props.right_to_left = self.told_right_to_left();
+        if let Some(list) = self
+            .list
+            .as_ref()
+            .filter(|l| l.parent || props.right_to_left.is_some())
+        {
             props.screen_order = Some(if list.horizontal {
                 crate::geometry::Axis::Horizontal
             } else {
                 crate::geometry::Axis::Vertical
             });
-        }
-        props.right_to_left = self.content_from_right();
-        if self.prop_bits & prop_bit::TOLD_DIRECTION != 0 {
-            props.direction = match self.rtl {
-                true => crate::element::LayoutDirection::Rtl,
-                false => crate::element::LayoutDirection::Ltr,
-            };
         }
         props
     }
@@ -2350,6 +2359,12 @@ pub struct Core<M: TextEngine> {
     font_sized_pending: Vec<Key>,
     /// Live canvases with [`Rare::canvas_font_size`] set.
     font_sized_readers: usize,
+    /// A view got a `direction` of its own: until then every view is laid
+    /// out in the root's, and none tells the platform.
+    directed: bool,
+    /// What shows apart from the view it is in may be laid out the other way
+    /// than what it shows in now ([`Core::sync_apart_directions`]).
+    apart_directions_stale: bool,
     /// Scroll views and lists that show a built-in bar.
     decorated: Vec<Key>,
     /// Sticky views came, went or moved: their ranges are worked out

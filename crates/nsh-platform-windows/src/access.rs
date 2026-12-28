@@ -2321,7 +2321,7 @@ mod tests {
             cell.insert_before(&row, None);
         }
         assert_eq!(ids(&element_children(&row, false)), [10, 8, 6, 4]);
-        row.state_mut().props.right_to_left = true;
+        row.state_mut().props.right_to_left = Some(true);
         assert_eq!(ids(&element_children(&row, false)), [4, 6, 8, 10]);
     }
 

@@ -503,18 +503,20 @@ pub struct ViewProps {
     /// on screen, along this axis and then across it, instead of in tree
     /// order. The core sets it on a list in its parent's viewport: a list
     /// recycles its cells, so in the tree they are not in their rows'
-    /// order. Scroll views read their content so without it.
+    /// order. Scroll views read their content so without it; a list that is
+    /// one has it only to say that `right_to_left` is about its cells'
+    /// content.
     pub screen_order: Option<crate::geometry::Axis>,
-    /// A horizontal scroll view laid out right to left: its content is read
-    /// from the right. Its children's frames count from the left either way
-    /// (a list's from its start). Set by the core.
+    /// Whether the view is laid out right to left, where the platform cannot
+    /// know: `None` is as the view around it. A horizontal scroll view laid
+    /// out so says it everywhere, and its content is read from the right
+    /// (its children's frames count from the left either way). On Linux and
+    /// macOS so does a view laid out the other way than the one around it:
+    /// GTK and AppKit order Tab by a view's direction. A list, which says
+    /// `screen_order` too, places its own cells from the left unless its
+    /// `ScrollConfig` is `mirrored`. Set by the core.
     #[doc(hidden)]
-    pub right_to_left: bool,
-    /// The direction the view is laid out in, where that is not the one of
-    /// the view around it (`Inherit`). Set by the core, on Linux and macOS
-    /// only: GTK and AppKit order Tab by a view's direction.
-    #[doc(hidden)]
-    pub direction: crate::element::LayoutDirection,
+    pub right_to_left: Option<bool>,
     /// The `disabled` prop. `accessibility.state.disabled` says it too, but
     /// also what the app only tells assistive technologies
     /// (`accessibilityState`). Set by the core.

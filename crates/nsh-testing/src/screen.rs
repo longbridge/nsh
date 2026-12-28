@@ -1034,7 +1034,9 @@ impl Screen {
                 view.pointer_events = props.pointer_events;
                 view.hit_slop = props.hit_slop;
                 view.screen_order = props.screen_order;
-                view.right_to_left = props.right_to_left;
+                // A list's cells count from its start either way.
+                view.right_to_left =
+                    props.right_to_left == Some(true) && props.screen_order.is_none();
                 view.beyond_root = props.beyond_root;
             }
             MountItem::Keymap(keymap) => self.keymap = Some(keymap.clone()),
@@ -2107,7 +2109,7 @@ impl Screen {
         if let Some(horizontal) = horizontal
             && children.len() > 1
         {
-            let from_right = self.nodes.get(&id).is_some_and(|v| v.right_to_left);
+            let from_right = horizontal && self.nodes.get(&id).is_some_and(|v| v.right_to_left);
             let start = |child: &NodeId| {
                 let frame = self.nodes.get(child).map(|v| v.frame).unwrap_or_default();
                 let (main, cross) = if from_right {

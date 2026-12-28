@@ -66,8 +66,7 @@ use std::{
 use block2::RcBlock;
 use nsh_core::{
     Bounds, Color, EventKind, EventPayload, FontSmoothing, InputConfig, Matrix, PayloadValue,
-    Points, SubmitBehavior, TextAlign, ViewKind,
-    element::LayoutDirection,
+    Points, SubmitBehavior, TextAlign, ViewKind, ViewProps,
     geometry::{Point, Size, px},
     platform::Os,
     tailwind::state,
@@ -103,6 +102,7 @@ use objc2_foundation::{
     NSUndoManagerDidRedoChangeNotification, NSUndoManagerDidUndoChangeNotification, NSValue,
 };
 use objc2_quartz_core::{CALayer, CAShapeLayer};
+use rustc_hash::FxHashMap;
 
 use crate::{
     surface::Surface,
@@ -1311,69 +1311,125 @@ impl Ctx {
 }
 
 /// What AppKit asks of the views of ours while it sorts a window's stops.
-#[derive(Clone, Copy)]
 struct Sorting {
     /// The direction the app is laid out in.
     app: NSUserInterfaceLayoutDirection,
-    /// The view it asked last and the answer: it asks for each pair of the
-    /// stops in a view.
-    last: (*const NSView, NSUserInterfaceLayoutDirection),
+    /// The answers it got: it asks for each pair of the stops in a view.
+    placed: FxHashMap<*const NSView, NSUserInterfaceLayoutDirection>,
+    /// The direction each view of ours looked at is laid out in, so that
+    /// the ones around the rows of a deep page are gone through once.
+    laid_out: FxHashMap<*const NSView, NSUserInterfaceLayoutDirection>,
 }
 
 thread_local! {
-    /// Set while AppKit sorts ([`recalculate`]).
-    static SORTING: Cell<Option<Sorting>> = const { Cell::new(None) };
+    /// Set while AppKit sorts ([`recalculate`]), if some view may be laid out
+    /// the other way than AppKit takes it to be.
+    static SORTING: RefCell<Option<Sorting>> = const { RefCell::new(None) };
+    /// Whether a view said it is laid out left to right, and right to left
+    /// ([`told`]).
+    static TOLD: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+}
+
+/// A view says which way it is laid out (`ViewProps::right_to_left`).
+pub(crate) fn told(props: &ViewProps) {
+    if let Some(rtl) = props.right_to_left {
+        let (left, right) = TOLD.get();
+        // A right-to-left list may place its cells from the left.
+        let from_left = !rtl || props.screen_order.is_some();
+        TOLD.set((left || from_left, right || rtl));
+    }
 }
 
 /// Has AppKit sort `window`'s key view loop: by position, and along a row in
 /// the `userInterfaceLayoutDirection` of the view the stops are in, for which
-/// ours then give [`sorting_direction`].
+/// ours then give [`sorting_direction`]. While all of them are laid out in
+/// AppKit's own direction, it is left to that.
 fn recalculate(surface: &Surface, window: &objc2_app_kit::NSWindow) {
-    let app = if surface.mounter.try_borrow().is_ok_and(|m| m.rtl) {
-        NSUserInterfaceLayoutDirection::RightToLeft
+    let app = direction(surface.mounter.try_borrow().is_ok_and(|m| m.rtl));
+    let appkit = NSApplication::sharedApplication(surface.mtm).userInterfaceLayoutDirection();
+    let (left, right) = TOLD.get();
+    let told = if appkit == NSUserInterfaceLayoutDirection::RightToLeft {
+        left
     } else {
-        NSUserInterfaceLayoutDirection::LeftToRight
+        right
     };
-    let last = (std::ptr::null(), app);
-    SORTING.set(Some(Sorting { app, last }));
+    if app == appkit && !told {
+        window.recalculateKeyViewLoop();
+        return;
+    }
+    SORTING.set(Some(Sorting {
+        app,
+        placed: FxHashMap::default(),
+        laid_out: FxHashMap::default(),
+    }));
     window.recalculateKeyViewLoop();
     SORTING.set(None);
 }
 
+fn direction(rtl: bool) -> NSUserInterfaceLayoutDirection {
+    if rtl {
+        NSUserInterfaceLayoutDirection::RightToLeft
+    } else {
+        NSUserInterfaceLayoutDirection::LeftToRight
+    }
+}
+
 /// While AppKit sorts the stops, the direction the children of `view` (a view
-/// of ours or its container) are laid out in: that of the nearest view around
-/// them the core says is laid out another way (`ViewProps::direction`), else
-/// the app's. `None` at any other time: Auto Layout reads a view's direction
-/// too, for what a native component pins to it.
+/// of ours or its container) are placed in: the one they are laid out in, but
+/// for a list's cells, which go from the left unless it is mirrored. `None`
+/// at any other time: Auto Layout reads a view's direction too, for what a
+/// native component pins to it.
 pub(crate) fn sorting_direction(view: &NSView) -> Option<NSUserInterfaceLayoutDirection> {
-    let sorting = SORTING.get()?;
-    if std::ptr::eq(sorting.last.0, view) {
-        return Some(sorting.last.1);
-    }
-    let mut native = Retained::from(view);
-    let mut at = loop {
-        match NshView::from_ns(&native) {
-            Some(ours) => break Some(ours),
-            None => native = crate::view::superview(&native)?,
+    SORTING.with_borrow_mut(|sorting| {
+        let sorting = sorting.as_mut()?;
+        if let Some(placed) = sorting.placed.get(&std::ptr::from_ref(view)) {
+            return Some(*placed);
         }
-    };
-    let mut direction = sorting.app;
-    while let Some(view) = at {
-        match view.try_state()?.direction {
-            LayoutDirection::Inherit => at = view.parent_view(),
-            LayoutDirection::Ltr => {
-                direction = NSUserInterfaceLayoutDirection::LeftToRight;
-                break;
+        let mut native = Retained::from(view);
+        let ours = loop {
+            match NshView::from_ns(&native) {
+                Some(ours) => break ours,
+                None => native = crate::view::superview(&native)?,
             }
-            LayoutDirection::Rtl => {
-                direction = NSUserInterfaceLayoutDirection::RightToLeft;
-                break;
+        };
+        let from_left = {
+            let state = ours.try_state()?;
+            state.props().screen_order.is_some()
+                && !state.scroll.as_ref().is_some_and(|s| s.mirrored)
+        };
+        let placed = if from_left {
+            NSUserInterfaceLayoutDirection::LeftToRight
+        } else {
+            sorting.laid_out(ours)?
+        };
+        sorting.placed.insert(std::ptr::from_ref(view), placed);
+        Some(placed)
+    })
+}
+
+impl Sorting {
+    /// The direction `view` is laid out in: that of the nearest view around
+    /// it that says so (`ViewProps::right_to_left`), itself first, else the
+    /// app's.
+    fn laid_out(&mut self, view: NshView) -> Option<NSUserInterfaceLayoutDirection> {
+        let mut passed = Vec::new();
+        let mut at = Some(view);
+        let laid_out = loop {
+            let Some(view) = at else { break self.app };
+            let key = std::ptr::from_ref(view.ns());
+            if let Some(laid_out) = self.laid_out.get(&key) {
+                break *laid_out;
             }
-        }
+            passed.push(key);
+            if let Some(rtl) = view.try_state()?.right_to_left {
+                break direction(rtl);
+            }
+            at = view.parent_view();
+        };
+        self.laid_out
+            .extend(passed.into_iter().map(|key| (key, laid_out)));
+        Some(laid_out)
     }
-    let last = (std::ptr::from_ref(view), direction);
-    SORTING.set(Some(Sorting { last, ..sorting }));
-    Some(direction)
 }
 
 /// AppKit has a separate key view loop for each window. Join a popover's

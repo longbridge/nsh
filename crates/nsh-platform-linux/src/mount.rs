@@ -398,7 +398,7 @@ impl Mounter {
             }
             MountItem::LayoutDirection { rtl } => {
                 self.rtl = *rtl;
-                // What Tab goes by in it (`key_focus::direct`).
+                // What Tab goes by in it (`key_focus::directed`).
                 self.root.set_direction(if *rtl {
                     gtk::TextDirection::Rtl
                 } else {
@@ -479,9 +479,10 @@ impl Mounter {
             }
             MountItem::ViewProps { id, props } => {
                 let Some(view) = self.get(*id) else { return };
-                if view.state().props.direction != props.direction {
+                if view.state().props.right_to_left != props.right_to_left {
+                    crate::key_focus::told(props);
                     let mut state = view.state_mut();
-                    state.props.direction = props.direction;
+                    state.props.right_to_left = props.right_to_left;
                     if state.props == *props {
                         // All that a row with a `direction` has to say.
                         return;

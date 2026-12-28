@@ -87,6 +87,38 @@ fn Page() -> impl IntoElement {
                 .w(px(300.0))
                 .h(px(28.0)),
         )
+        // Lists that are not mirrored: `G` has two rows of two, `H` scrolls
+        // with the view around it. Their items go from the left also right to
+        // left, what an item holds from the right.
+        .child(
+            view().direction(LayoutDirection::Rtl).child(
+                list(4, |at| {
+                    let name = format!("G{}", at.index() + 1);
+                    view()
+                        .flex_row()
+                        .child(stop(format!("{name}a")))
+                        .child(stop(format!("{name}b")))
+                })
+                .columns(2)
+                .estimated_item_size(px(28.0))
+                .w(px(300.0))
+                .h(px(56.0)),
+            ),
+        )
+        .child(
+            scroll()
+                .horizontal()
+                .direction(LayoutDirection::Rtl)
+                .w(px(300.0))
+                .h(px(28.0))
+                .child(
+                    list(3, |at| stop(format!("H{}", at.index() + 1)))
+                        .horizontal()
+                        .viewport(nsh_core::ListViewport::Parent)
+                        .estimated_item_size(px(60.0))
+                        .h(px(28.0)),
+                ),
+        )
 }
 
 fn find(view: &NSView, id: &str) -> Option<Retained<NSView>> {
@@ -154,7 +186,7 @@ pub(super) fn run() {
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::new(100.0, 100.0), NSSize::new(360.0, 320.0)),
+            NSRect::new(NSPoint::new(100.0, 100.0), NSSize::new(360.0, 440.0)),
             NSWindowStyleMask::Titled,
             NSBackingStoreType::Buffered,
             false,
@@ -165,7 +197,7 @@ pub(super) fn run() {
     let view = platform::AppView::new(
         mtm,
         platform::AppOptions {
-            size: (360, 320),
+            size: (360, 440),
             ..Default::default()
         },
     );
@@ -174,14 +206,18 @@ pub(super) fn run() {
     TURNED.store(false, Ordering::SeqCst);
     view.load(platform::App::Rust(platform::Root::of::<Page>()));
     window.makeKeyAndOrderFront(None);
-    until("the page mounts", || find(&root, "M3").is_some());
+    until("the page mounts", || {
+        ["M3", "G4b", "H3"]
+            .iter()
+            .all(|id| find(&root, id).is_some())
+    });
     pump(100);
 
     // From the first stop through the others and around to it.
     let walk = |backward: bool| -> String {
         let first = find(&root, "L1").unwrap();
         assert!(window.makeFirstResponder(Some(&first)));
-        let ids: Vec<_> = (0..24)
+        let ids: Vec<_> = (0..35)
             .map(|_| {
                 tab(&window, backward);
                 focused(&window).unwrap_or_else(|| "none".into())
@@ -204,8 +240,10 @@ pub(super) fn run() {
 
     // The same both times: the first item comes first either way.
     let expected = [
-        "L2 L3 R1 R2 R3 T1 T2 T3 P1 P2 P3 Q1 Q2 Q3 U1 U2 U3 N1 N2 N3 M1 M2 M3 L1",
-        "M3 M2 M1 N3 N2 N1 U3 U2 U1 Q3 Q2 Q1 P3 P2 P1 T3 T2 T1 R3 R2 R1 L3 L2 L1",
+        "L2 L3 R1 R2 R3 T1 T2 T3 P1 P2 P3 Q1 Q2 Q3 U1 U2 U3 N1 N2 N3 M1 M2 M3 \
+         G1a G1b G2a G2b G3a G3b G4a G4b H1 H2 H3 L1",
+        "H3 H2 H1 G4b G4a G3b G3a G2b G2a G1b G1a \
+         M3 M2 M1 N3 N2 N1 U3 U2 U1 Q3 Q2 Q1 P3 P2 P1 T3 T2 T1 R3 R2 R1 L3 L2 L1",
     ];
     assert_eq!(open, expected, "Tab and Shift+Tab");
     assert_eq!(

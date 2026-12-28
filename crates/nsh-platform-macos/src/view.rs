@@ -46,7 +46,6 @@ use nsh_core::{
     ViewStyle,
     animation::AnimValues,
     desktop::MenuRole,
-    element::LayoutDirection,
     geometry::{Point, point},
 };
 use objc2::{
@@ -181,11 +180,12 @@ pub(crate) struct ViewState {
     /// Events JS listens to.
     pub(crate) events: EventMask,
     /// Touch, accessibility and test properties (`None` while default),
-    /// without `direction`.
+    /// without `right_to_left`.
     pub(crate) props: Option<Box<ViewProps>>,
-    /// `ViewProps::direction`: the one it is laid out in, where that is not
-    /// its parent's. Tab goes by it (`text_input::sorting_direction`).
-    pub(crate) direction: LayoutDirection,
+    /// `ViewProps::right_to_left`: which way it is laid out, where it says
+    /// so. Tab goes by it (`text_input::sorting_direction`), and what reads
+    /// a scroll view (`access::in_reading_order`).
+    pub(crate) right_to_left: Option<bool>,
     /// States to report (`TrackStates`), and the current ones.
     pub(crate) tracked: u16,
     /// Current interaction states (pressed, hovered, focused).
@@ -250,7 +250,7 @@ impl ViewState {
             anim: None,
             events: EventMask::default(),
             props: None,
-            direction: LayoutDirection::Inherit,
+            right_to_left: None,
             tracked: 0,
             states: 0,
             shift: (0.0, 0.0),

@@ -1067,9 +1067,12 @@ the same links in reverse. AppKit's own links stay unchanged.
 The order is AppKit's: by position, and along a row in the
 `userInterfaceLayoutDirection` of the view the stops are in. A view does not
 inherit that, and AppKit reads it as it sorts the loop, so views of ours give
-the direction they are laid out in then and only then
-(`text_input::sorting_direction`): the app's, or that of the nearest view the
-core says is laid out the other way (`ViewProps::direction`). Nothing is set as
+the direction their children are placed in then and only then
+(`text_input::sorting_direction`): the app's, or that of the nearest view that
+says it is laid out the other way (`ViewProps::right_to_left`); the cells of a
+list that is not mirrored, one of several columns, go from the left whichever
+it is. While no view said so and the app's direction is AppKit's, AppKit's own
+answer stands. Nothing is set as
 views mount. At other times they keep AppKit's answer, by which Auto Layout
 places what a native component pins to them. Where AppKit moves the focus by
 itself (from a host's own control into an `AppView`), it still sorts by its own

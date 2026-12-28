@@ -1746,7 +1746,7 @@ mod tests {
         }
         let read = || node(&built(&root), 2).children().to_vec();
         assert_eq!(read(), [10, 8, 6, 4].map(|id| node_id(7, id)));
-        row.state_mut().props.right_to_left = true;
+        row.state_mut().props.right_to_left = Some(true);
         assert_eq!(read(), [4, 6, 8, 10].map(|id| node_id(7, id)));
     }
 
