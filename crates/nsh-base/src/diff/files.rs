@@ -22,7 +22,7 @@
 //! the patch, so neither a file's nor a hunk's syntax state runs into the
 //! next one's.
 
-use std::ops::Range;
+use std::{cell::OnceCell, ops::Range};
 
 use nsh_core::prelude::*;
 use ropey::Rope;
@@ -206,8 +206,6 @@ pub(crate) struct FileSection {
     new_at: usize,
     /// The index of its first hunk header among all the files'.
     header_at: usize,
-    /// How many files before it have its path.
-    occurrence: u32,
 }
 
 /// A patch's files joined into two texts.
@@ -240,8 +238,6 @@ pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) 
     };
     let mut out = Joined::default();
     let mut hunks = Vec::new();
-    let mut paths: FxHashMap<SharedString, u32> =
-        FxHashMap::with_capacity_and_hasher(files.len(), Default::default());
     let (mut old_at, mut new_at, mut header_at) = (0, 0, 0);
     for (index, file) in files.iter().enumerate() {
         let (old, new, firsts) = file.texts();
@@ -297,14 +293,10 @@ pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) 
         let (added, deleted) = model.stats();
         let moved = file.renamed || file.copied;
         let status = status(file);
-        let shown_path = SharedString::from(path.clone().unwrap_or_default());
-        let count = paths.entry(shown_path.clone()).or_default();
-        let occurrence = *count;
-        *count += 1;
         let section = FileSection {
             file: DiffFile {
                 index: index as u32,
-                path: shown_path,
+                path: path.clone().unwrap_or_default().into(),
                 old_path: file
                     .old_path
                     .clone()
@@ -323,7 +315,6 @@ pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) 
             old_at,
             new_at,
             header_at,
-            occurrence,
             model,
             old: old_bytes,
             new: new_bytes,
@@ -431,6 +422,9 @@ pub(crate) struct Files {
     /// The paths of the collapsed files: they stay collapsed when a new
     /// patch still has them.
     collapsed: FxHashSet<String>,
+    /// How many files before each have its path, counted once asked: only
+    /// the rows NSH draws itself ([`Self::id`]) need it.
+    occurrences: OnceCell<Vec<u32>>,
 }
 
 impl Files {
@@ -441,6 +435,7 @@ impl Files {
             self.collapsed.retain(|path| paths.contains(path.as_str()));
         }
         self.sections = sections;
+        self.occurrences = OnceCell::new();
     }
 
     /// Whether the texts are a patch's files.
@@ -630,11 +625,21 @@ impl Files {
 
     /// What tells file `index` from the others, wherever it is in the patch.
     pub(crate) fn id(&self, index: usize) -> Option<FileId> {
-        let f = self.sections.get(index)?;
-        Some(FileId {
-            path: f.file.path.clone(),
-            occurrence: f.occurrence,
-        })
+        let path = self.sections.get(index)?.file.path.clone();
+        let occurrences = self.occurrences.get_or_init(|| {
+            let mut seen: FxHashMap<&str, u32> =
+                FxHashMap::with_capacity_and_hasher(self.sections.len(), Default::default());
+            let files = self.sections.iter();
+            files
+                .map(|f| {
+                    let count = seen.entry(f.file.path.as_str()).or_default();
+                    *count += 1;
+                    *count - 1
+                })
+                .collect()
+        });
+        let occurrence = occurrences[index];
+        Some(FileId { path, occurrence })
     }
 
     /// The file hunk header `gap` belongs to and the header's index in it;
