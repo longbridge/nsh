@@ -523,8 +523,8 @@ link cannot be activated. `AXPress` uses the current event listeners and modal
 scope, as keyboard input does. Secondary clicks target the innermost inline
 span listening to `onContextMenu`, preserving selection and surrounding listeners.
 Clicking an input ends a drawn-text selection; programmatic focus keeps it. Headings and app-labelled text keep their name
-and expose only link children. Selectable drawn text whose accessibility value
-is its text, and its link elements, expose `AXSelectedTextRange` and
+and expose only link children. Selectable drawn text read as its text (its
+accessibility value, or the label of a heading with a level), and its link elements, expose `AXSelectedTextRange` and
 `AXSelectedText` through the same enclosing selection.
 
 ## First native views
