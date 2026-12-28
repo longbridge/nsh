@@ -166,11 +166,12 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
         )
 }
 
-fn line_height(dv: &Dv) -> impl Fn() -> Points + Clone + 'static {
-    let dv = dv.clone();
+/// The height of a line. Each row takes a clone: it holds only what it reads.
+pub(super) fn line_height(dv: &Dv) -> impl Fn() -> Points + Clone + 'static {
+    let (rev, st) = (dv.rev, dv.st.clone());
     move || {
-        dv.rev.get();
-        dv.st.borrow().font.line_height
+        rev.get();
+        st.borrow().font.line_height
     }
 }
 
@@ -205,23 +206,24 @@ fn cell_memo(dv: &Dv, row: usize, column: Column) -> Memo<Option<RowCell>> {
     })
 }
 
-/// The width of a number column.
+/// The width of a number column, found once for all the rows: it looks at
+/// every hunk of the patch.
 fn number_width(dv: &Dv) -> impl Fn() -> Points + Clone + 'static {
     let dv = dv.clone();
-    move || {
+    let width = computed(move || {
         dv.rev.get();
         dv.st.borrow().number_width()
-    }
+    });
+    move || width.get()
 }
 
 /// The width of the `+` / `−` column (`indicators="classic"`).
 fn sign_width(dv: &Dv) -> impl Fn() -> Points + Clone + 'static {
-    let dv = dv.clone();
-    let props = dv.props;
+    let (rev, st, props) = (dv.rev, dv.st.clone(), dv.props);
     move || {
-        dv.rev.get();
+        rev.get();
         if props.indicators.get() == DiffIndicators::Classic {
-            dv.st.borrow().column * 2.0
+            st.borrow().column * 2.0
         } else {
             px(0.0)
         }
@@ -800,47 +802,48 @@ fn separators(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
             dv.rev.get();
             let custom = dv.props.render_separator.with_untracked(Option::is_some);
             let st = dv.st.borrow();
-            rows.get()
-                .into_iter()
-                .filter_map(|row| {
-                    let Row::Separator {
-                        gap,
-                        lines,
-                        first,
-                        last,
-                        header,
-                    } = st.rows.get(row)?
-                    else {
-                        return None;
-                    };
-                    let header = header.clone();
-                    let content = if custom {
-                        SeparatorRow::Custom(DiffSeparator {
-                            gap: *gap as u32,
-                            lines: *lines as u32,
-                            first: *first,
-                            last: *last,
+            rows.with(|rows| {
+                rows.iter()
+                    .filter_map(|&row| {
+                        let Row::Separator {
+                            gap,
+                            lines,
+                            first,
+                            last,
                             header,
-                        })
-                    } else {
-                        let (file, index) = match st.files.header_of(*gap) {
-                            Some((file, index)) => (Some(file), index),
-                            None => (None, *gap),
+                        } = st.rows.get(row)?
+                        else {
+                            return None;
                         };
-                        SeparatorRow::Default {
-                            file,
-                            index,
-                            lines: *lines,
-                            header,
-                        }
-                    };
-                    Some(SeparatorItem {
-                        row,
-                        gap: *gap,
-                        content,
+                        let header = header.clone();
+                        let content = if custom {
+                            SeparatorRow::Custom(DiffSeparator {
+                                gap: *gap as u32,
+                                lines: *lines as u32,
+                                first: *first,
+                                last: *last,
+                                header,
+                            })
+                        } else {
+                            let (file, index) = match st.files.header_of(*gap) {
+                                Some((file, index)) => (Some(file), index),
+                                None => (None, *gap),
+                            };
+                            SeparatorRow::Default {
+                                file,
+                                index,
+                                lines: *lines,
+                                header,
+                            }
+                        };
+                        Some(SeparatorItem {
+                            row,
+                            gap: *gap,
+                            content,
+                        })
                     })
-                })
-                .collect::<Vec<_>>()
+                    .collect::<Vec<_>>()
+            })
         })
     };
     each(

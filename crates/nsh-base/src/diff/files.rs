@@ -745,24 +745,25 @@ pub(crate) fn headers(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
             dv.rev.get();
             let custom = dv.props.render_file_header.with_untracked(Option::is_some);
             let st = dv.st.borrow();
-            rows.get()
-                .into_iter()
-                .filter_map(|row| match st.rows.get(row)? {
-                    Row::File { file } if custom => {
-                        Some((row, FileRow::Custom(st.files.file(*file)?)))
-                    }
-                    Row::File { file } => Some((row, st.files.header(*file)?)),
-                    Row::Summary { text } => {
-                        let id = match row.checked_sub(1).and_then(|above| st.rows.get(above)) {
-                            Some(Row::File { file }) => st.files.id(*file),
-                            _ => None,
-                        };
-                        let text = text.clone();
-                        Some((row, FileRow::Summary { id, text }))
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
+            rows.with(|rows| {
+                rows.iter()
+                    .filter_map(|&row| match st.rows.get(row)? {
+                        Row::File { file } if custom => {
+                            Some((row, FileRow::Custom(st.files.file(*file)?)))
+                        }
+                        Row::File { file } => Some((row, st.files.header(*file)?)),
+                        Row::Summary { text } => {
+                            let id = match row.checked_sub(1).and_then(|above| st.rows.get(above)) {
+                                Some(Row::File { file }) => st.files.id(*file),
+                                _ => None,
+                            };
+                            let text = text.clone();
+                            Some((row, FileRow::Summary { id, text }))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
         })
     };
     each(
@@ -774,13 +775,7 @@ pub(crate) fn headers(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
 
 fn header(dv: Dv, item: ReadSignal<(usize, FileRow)>) -> AnyElement {
     let props = dv.props;
-    let lh = {
-        let dv = dv.clone();
-        move || {
-            dv.rev.get();
-            dv.st.borrow().font.line_height
-        }
-    };
+    let lh = super::view::line_height(&dv);
     let top = {
         let dv = dv.clone();
         move || dv.row_top(item.with(|(row, _)| *row))
