@@ -22,7 +22,12 @@
 //! the patch, so neither a file's nor a hunk's syntax state runs into the
 //! next one's.
 
-use std::{cell::OnceCell, ops::Range};
+use std::{
+    cell::OnceCell,
+    hash::{Hash, Hasher},
+    ops::Range,
+    sync::Arc,
+};
 
 use nsh_core::prelude::*;
 use ropey::Rope;
@@ -254,7 +259,7 @@ pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) 
             headers.push(Header {
                 old: old_line,
                 new: new_line,
-                text: hunk.header.trim().to_string(),
+                text: Arc::<str>::from(hunk.header.trim()).into(),
             });
             // The files' lines count from 0 here, the numbers from 1.
             out.numbers.0.push((old_at + old_line, old_first + 1));
@@ -701,7 +706,7 @@ pub(crate) struct FileId {
 /// keeps the rows that show the same, moved to where they are now, and
 /// makes the others again with plain texts. It has nothing else about the
 /// file, or a change above the file would make its row again.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 enum FileRow {
     Header {
         id: FileId,
@@ -717,6 +722,19 @@ enum FileRow {
         id: Option<FileId>,
         text: SharedString,
     },
+}
+
+/// Only what tells the rows apart: the rest is compared anyway, and hashing
+/// it for every row in view costs more than it saves.
+impl Hash for FileRow {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Header { id, .. } => (0u8, id).hash(state),
+            Self::Custom(file) => (1u8, file.index).hash(state),
+            Self::Summary { id: Some(id), .. } => (2u8, id).hash(state),
+            Self::Summary { id: None, text } => (3u8, text).hash(state),
+        }
+    }
 }
 
 /// File headers and summaries in view, across both sides.
@@ -1086,7 +1104,7 @@ rename to e
                 lines: 0,
                 first: true,
                 last: false,
-                header: Some(String::new()),
+                header: Some("".into()),
             }
         );
         assert_eq!(

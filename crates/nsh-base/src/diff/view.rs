@@ -9,7 +9,7 @@
 //! wrapped lines and the annotations under them. Only the rows in view
 //! (and a few around them) are made.
 
-use std::sync::Arc;
+use std::hash::{Hash, Hasher};
 
 use nsh_core::{
     element::{EventKind, EventPayload},
@@ -760,7 +760,7 @@ fn look<E: Element>(mut el: E, look: Look) -> E {
 }
 
 /// What a separator shows, which is also its key (see `files::FileRow`).
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 enum SeparatorRow {
     Default {
         /// Its file, in a patch.
@@ -772,6 +772,15 @@ enum SeparatorRow {
     },
     /// The app's: its renderer gets the whole separator.
     Custom(DiffSeparator),
+}
+
+impl Hash for SeparatorRow {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Default { file, index, .. } => (file, index).hash(state),
+            Self::Custom(separator) => separator.gap.hash(state),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -804,7 +813,7 @@ fn separators(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
                     else {
                         return None;
                     };
-                    let header = header.as_deref().map(|h| SharedString::from(Arc::from(h)));
+                    let header = header.clone();
                     let content = if custom {
                         SeparatorRow::Custom(DiffSeparator {
                             gap: *gap as u32,
