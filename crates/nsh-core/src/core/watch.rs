@@ -130,7 +130,13 @@ impl<M: TextEngine> Core<M> {
             if !watches.borrow().measures.iter().any(|k| k.id == w.id) {
                 continue;
             }
-            let now = untracked(|| (w.target)()).and_then(|id| self.measure_in_root(id));
+            let target_id = untracked(|| (w.target)());
+            if target_id
+                .is_some_and(|id| self.key(id).is_ok_and(|key| self.has_frozen_ancestor(key)))
+            {
+                continue;
+            }
+            let now = target_id.and_then(|id| self.measure_in_root(id));
             if now == w.last {
                 continue;
             }

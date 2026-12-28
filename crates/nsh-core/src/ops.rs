@@ -4669,6 +4669,13 @@ pub enum Prop {
     /// editor's edit menu). Kept in the core, not mounted. Set by
     /// components (`Element::__context_menu_fallback`), never by JS.
     ContextMenuFallback(bool),
+    /// While a pointer-driven resize drag (`Action::LiveResize`) is active
+    /// and this node has no visible descendant with the same flag, skip
+    /// laying out and emitting frames for its children while its own box
+    /// resizes and clips them, then settle once the drag ends. Set by
+    /// components (`Element::__freeze_on_live_resize`), never by JS.
+    #[doc(hidden)]
+    FreezeOnLiveResize(bool),
     /// `allowFontScaling`: follow the system text size (default true).
     #[prop(js = "allowFontScaling", default = true, on = TEXT | INPUT)]
     AllowFontScaling(bool),

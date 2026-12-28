@@ -81,6 +81,9 @@ use super::{
 };
 use crate::chunked_slab::Slab;
 
+const FLAG_QUEUED: u8 = 1;
+const FLAG_FREEZE_CHILDREN: u8 = 2;
+
 /// A node: its style, place in the tree, cache and layout, and what
 /// measures it when it is a leaf.
 struct LayoutNode<C> {
@@ -130,8 +133,9 @@ struct LayoutNode<C> {
     /// its cache answers that layout with while it stands
     /// ([`LayoutCache::get`]), so the output is kept once.
     last: Option<(LayoutInput, LayoutOutput)>,
-    /// It is a boundary waiting in [`LayoutTree::dirty_boundaries`].
-    queued: bool,
+    /// Bit flags for queued boundary (`FLAG_QUEUED`) and live-resize freeze
+    /// (`FLAG_FREEZE_CHILDREN`).
+    flags: u8,
     /// A holder of the app's JSX ([`LayoutTree::set_holder`]).
     holder: bool,
     /// Its style is a view's that nothing styles ([`unstyled`]); kept for
@@ -195,7 +199,7 @@ impl<C> LayoutNode<C> {
             context: context.map(Box::new),
             tag: None,
             last: None,
-            queued: false,
+            flags: 0,
             holder: false,
             unstyled: false,
             boxed: false,
@@ -535,7 +539,7 @@ impl<C> LayoutTree<C> {
             }
             self.mark_dirty(parent);
         }
-        if self.nodes[key(node)].queued {
+        if self.nodes[key(node)].flags & FLAG_QUEUED != 0 {
             self.dirty_boundaries.retain(|&b| b != node);
         }
         let link = Link::to(node);
@@ -1032,8 +1036,8 @@ impl<C> LayoutTree<C> {
             self.nodes[key(node)].clear_cache();
             if self.is_boundary(node) {
                 let n = &mut self.nodes[key(node)];
-                if !n.queued {
-                    n.queued = true;
+                if n.flags & FLAG_QUEUED == 0 {
+                    n.flags |= FLAG_QUEUED;
                     self.dirty_boundaries.push(node);
                 }
                 return;
@@ -1049,6 +1053,34 @@ impl<C> LayoutTree<C> {
             n.unrounded = layout;
             self.mark_stale(node);
         }
+    }
+
+    /// Freezes or unfreezes `node`'s children during a live resize drag.
+    /// Unfreezing marks `node` dirty so its subtree re-lays out on the next commit.
+    pub(crate) fn set_freeze_children(&mut self, node: NodeId, freeze: bool) -> bool {
+        let n = &mut self.nodes[key(node)];
+        let was = n.flags & FLAG_FREEZE_CHILDREN != 0;
+        if was == freeze {
+            return false;
+        }
+        if freeze {
+            n.flags |= FLAG_FREEZE_CHILDREN;
+        } else {
+            n.flags &= !FLAG_FREEZE_CHILDREN;
+            self.mark_dirty(node);
+        }
+        true
+    }
+
+    fn has_frozen_ancestor(&self, node: NodeId) -> bool {
+        let mut at = self.nodes[key(node)].parent.get();
+        while let Some(p) = at {
+            if self.nodes[key(p)].flags & FLAG_FREEZE_CHILDREN != 0 {
+                return true;
+            }
+            at = self.nodes[key(p)].parent.get();
+        }
+        false
     }
 
     /// `node`'s frame, and those of the nodes above it, are to be emitted
@@ -1315,9 +1347,14 @@ impl<C> LayoutTree<C> {
             nest: 0,
             flexed: None,
         };
+        let mut deferred = Vec::new();
         while let Some(node) = view.tree.dirty_boundaries.pop() {
+            if view.tree.has_frozen_ancestor(node) {
+                deferred.push(node);
+                continue;
+            }
             let n = &mut view.tree.nodes[key(node)];
-            n.queued = false;
+            n.flags &= !FLAG_QUEUED;
             let parent = n.parent.get();
             // Moved or restyled since: no longer one on its own.
             if !view.tree.is_boundary(node) {
@@ -1345,6 +1382,7 @@ impl<C> LayoutTree<C> {
                 view.tree.mark_dirty(parent);
             }
         }
+        view.tree.dirty_boundaries = deferred;
         relaid
     }
 
@@ -2787,23 +2825,30 @@ where
             let around = view.nest;
             view.nest = view.nest_in(node, around);
             let display = view.node(node).style.display;
+            let frozen = view.node(node).flags & FLAG_FREEZE_CHILDREN != 0;
             let has_children = !view.node(node).children.is_empty();
-            let mut output = match (display, has_children) {
-                (Display::None, _) => compute_hidden_layout(view, node),
-                (Display::Block, true) => compute_block_layout(view, node, inputs, block),
-                (Display::FlowRoot, true) => compute_block_layout(view, node, inputs, None),
-                (Display::Flex, true) => compute_flex_layout(view, node, inputs, around),
-                (Display::Grid, true) => compute_grid_layout(view, node, inputs),
-                (_, false) => view.measure_leaf(node, inputs, false),
-                // `Display::GridLanes`, which exists once any crate in the
-                // build turns on taffy's `grid_lanes` (#8052). Nothing in NSH
-                // sets it.
-                #[allow(unreachable_patterns)]
-                (_, true) => compute_grid_layout(view, node, inputs),
+            let mut output = if display == Display::None {
+                compute_hidden_layout(view, node)
+            } else if frozen {
+                let prev = view.node(node).unrounded;
+                compute_frozen_layout(&view.node(node).style, inputs, &prev)
+            } else {
+                match (display, has_children) {
+                    (Display::Block, true) => compute_block_layout(view, node, inputs, block),
+                    (Display::FlowRoot, true) => compute_block_layout(view, node, inputs, None),
+                    (Display::Flex, true) => compute_flex_layout(view, node, inputs, around),
+                    (Display::Grid, true) => compute_grid_layout(view, node, inputs),
+                    (_, false) => view.measure_leaf(node, inputs, false),
+                    // `Display::GridLanes`, which exists once any crate in the
+                    // build turns on taffy's `grid_lanes` (#8052). Nothing in NSH
+                    // sets it.
+                    #[allow(unreachable_patterns)]
+                    (_, true) => compute_grid_layout(view, node, inputs),
+                }
             };
             // The out-of-flow nodes this one is the containing block of, in
             // full layout passes only, as Taffy's tree does.
-            if inputs.run_mode == RunMode::PerformLayout {
+            if inputs.run_mode == RunMode::PerformLayout && !frozen {
                 compute_oof_layout(view, node, &mut output);
             }
             view.nest = around;
@@ -2821,6 +2866,34 @@ where
         }
         output
     }
+}
+
+/// Computes a frozen container's own box without laying out its children,
+/// keeping its previous content size when an axis is not definite.
+fn compute_frozen_layout(style: &Style, inputs: LayoutInput, prev: &Layout) -> LayoutOutput {
+    let prev_content = Size {
+        width: (prev.size.width
+            - prev.padding.left
+            - prev.padding.right
+            - prev.border.left
+            - prev.border.right)
+            .max(0.0),
+        height: (prev.size.height
+            - prev.padding.top
+            - prev.padding.bottom
+            - prev.border.top
+            - prev.border.bottom)
+            .max(0.0),
+    };
+    taffy::compute_leaf_layout(
+        inputs,
+        style,
+        |_, _| 0.0,
+        |known, _available| Size {
+            width: known.width.unwrap_or(prev_content.width),
+            height: known.height.unwrap_or(prev_content.height),
+        },
+    )
 }
 
 impl<C, M> terminal_layout::Tree for View<'_, C, M>

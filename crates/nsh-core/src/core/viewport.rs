@@ -1,5 +1,7 @@
 //! Resizing, kept text, viewport, scrolling, list keys and event queues.
 
+use rustc_hash::FxHashSet;
+
 use super::*;
 
 impl<M: TextEngine> Core<M> {
@@ -16,9 +18,91 @@ impl<M: TextEngine> Core<M> {
         self.sync_resizing();
     }
 
+    /// Returns whether any strict ancestor of `key` currently freezes its
+    /// children during a live resize drag.
+    pub(super) fn has_frozen_ancestor(&self, key: Key) -> bool {
+        if self.frozen_nodes.is_empty() {
+            return false;
+        }
+        let mut cur = self.nodes[key as usize].parent;
+        while cur != NO_KEY {
+            if self.nodes[cur as usize].children_frozen() {
+                return true;
+            }
+            cur = self.nodes[cur as usize].parent;
+        }
+        false
+    }
+
+    pub(super) fn unfreeze_node(&mut self, key: Key) {
+        self.nodes[key as usize].set_children_frozen(false);
+        if let Some(layout) = self.nodes[key as usize].layout {
+            self.layout.set_freeze_children(layout, false);
+        }
+        if !self.nodes[key as usize].view_style.overflow_hidden {
+            self.mark(key, dirty::VIEW);
+        }
+        self.needs_layout = true;
+        self.resize_settling = true;
+    }
+
+    fn sync_frozen_subtrees(&mut self) {
+        let freeze_active = self.drag_resizes > 0 && self.layout.grid().is_none();
+        if freeze_active && self.frozen_nodes.is_empty() && !self.freeze_candidates.is_empty() {
+            let candidates: Vec<(NodeId, Key)> = self
+                .freeze_candidates
+                .iter()
+                .filter_map(|&id| {
+                    let key = self.key(id).ok()?;
+                    let node = &self.nodes[key as usize];
+                    (node.created
+                        && node.layout.is_some()
+                        && !node.frame.origin.x.0.is_nan()
+                        && !self.displays_none(key))
+                    .then_some((id, key))
+                })
+                .collect();
+            let active_keys: FxHashSet<Key> = candidates.iter().map(|&(_, key)| key).collect();
+            let mut non_leaf = FxHashSet::default();
+            for &(_, key) in &candidates {
+                let mut cur = self.nodes[key as usize].parent;
+                while cur != NO_KEY {
+                    if active_keys.contains(&cur) {
+                        non_leaf.insert(cur);
+                    }
+                    cur = self.nodes[cur as usize].parent;
+                }
+            }
+            for (id, key) in candidates {
+                if non_leaf.contains(&key) {
+                    continue;
+                }
+                self.nodes[key as usize].set_children_frozen(true);
+                self.frozen_nodes.insert(id);
+                if let Some(layout) = self.nodes[key as usize].layout {
+                    self.layout.set_freeze_children(layout, true);
+                }
+                if !self.nodes[key as usize].view_style.overflow_hidden {
+                    self.mark(key, dirty::VIEW);
+                }
+            }
+        } else if !freeze_active && !self.frozen_nodes.is_empty() {
+            let frozen = std::mem::take(&mut self.frozen_nodes);
+            for id in frozen {
+                if let Ok(key) = self.key(id) {
+                    self.unfreeze_node(key);
+                }
+            }
+            if !self.culling.is_empty() {
+                self.cull_dirty = true;
+            }
+        }
+    }
+
     /// Applies the combined window-resize and drag-resize state to
     /// `measure_cache.resizing`, settling deferred text once both end.
     pub(super) fn sync_resizing(&mut self) {
+        self.sync_frozen_subtrees();
         let resizing = self.window_resizing || self.drag_resizes > 0;
         if resizing == self.measure_cache.resizing.is_some() {
             return;
@@ -145,7 +229,9 @@ impl<M: TextEngine> Core<M> {
                 x -= scroll.offset.0;
                 y -= scroll.offset.1;
             }
-            stack.extend(node.children.iter().map(|&child| (child, x, y, child_clip)));
+            if !node.children_frozen() {
+                stack.extend(node.children.iter().map(|&child| (child, x, y, child_clip)));
+            }
             if let Some(layout) = node.layout
                 && let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout)
             {

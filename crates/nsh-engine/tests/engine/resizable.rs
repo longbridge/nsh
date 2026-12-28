@@ -248,12 +248,13 @@ fn collect_stats(batches: &[nsh_core::MountBatch]) -> DragStats {
     stats
 }
 
-const DRAG_BENCH_RESIZABLE_APP: &str = r#"import { mount, Scroll, Text, View } from "nsh";
+fn drag_bench_resizable_app(para_count: usize) -> String {
+    r#"import { mount, Scroll, Text, View } from "nsh";
 import { ResizablePanel, ResizablePanelGroup, TitleBar } from "nsh/base";
 import { Window } from "nsh/desktop";
 
 const PARAS = Array.from(
-  { length: 30 },
+  { length: __PARAS__ },
   (_, i) => `Paragraph ${i + 1}: Wrapping long text inside a scrolled split pane to measure relayout and offscreen text updates during a live resize drag.`,
 );
 
@@ -311,14 +312,17 @@ mount(() => (
     </ResizablePanelGroup>
   </View>
 ));
-"#;
+"#
+    .replace("__PARAS__", &para_count.to_string())
+}
 
-const DRAG_BENCH_DOCK_APP: &str = r#"import { mount, Scroll, signal, Text, View } from "nsh";
+fn drag_bench_dock_app(para_count: usize) -> String {
+    r#"import { mount, Scroll, signal, Text, View } from "nsh";
 import { DockArea, type DockAreaLayout } from "nsh/base";
 import { Window } from "nsh/desktop";
 
 const PARAS = Array.from(
-  { length: 30 },
+  { length: __PARAS__ },
   (_, i) => `Paragraph ${i + 1}: Wrapping long text inside a scrolled dock pane to measure relayout and offscreen text updates during a live resize drag.`,
 );
 
@@ -366,7 +370,9 @@ mount(() => {
     </View>
   );
 });
-"#;
+"#
+    .replace("__PARAS__", &para_count.to_string())
+}
 
 fn run_drag_bench(app: &str, label: &str, marker: &str) {
     use nsh_core::TouchPhase;
@@ -393,6 +399,7 @@ fn run_drag_bench(app: &str, label: &str, marker: &str) {
     let start_x = frame.origin.x.0 + 4.0;
     let y = frame.origin.y.0 + 100.0;
 
+    let steps = 20usize;
     let started = std::time::Instant::now();
     engine.control().dispatch_event(
         nsh_core::ROOT_ID,
@@ -400,7 +407,7 @@ fn run_drag_bench(app: &str, label: &str, marker: &str) {
         touch_on(&path, TouchPhase::Start, start_x, y, 0.0),
     );
     let mut drag_batches = Vec::new();
-    for step in 1..=20 {
+    for step in 1..=steps {
         let dx = step as f32 * 4.0;
         // Send a burst of 4 sub-step moves per turn, matching queued drag events under load.
         for sub in 0..4 {
@@ -423,8 +430,8 @@ fn run_drag_bench(app: &str, label: &str, marker: &str) {
             }
         }
     }
+    let active_elapsed = started.elapsed();
     drag_batches.extend(crate::components::settle(&rx));
-    let drag_elapsed = started.elapsed();
 
     let end_started = std::time::Instant::now();
     engine.control().dispatch_event(
@@ -432,19 +439,24 @@ fn run_drag_bench(app: &str, label: &str, marker: &str) {
         EventKind::Touch,
         touch_on(&path, TouchPhase::End, start_x + 80.0, y, 400.0),
     );
-    let end_batches = crate::components::settle(&rx);
-    let end_elapsed = end_started.elapsed();
+    let mut end_batches = Vec::new();
+    if let Ok(first) = rx.recv_timeout(std::time::Duration::from_millis(2000)) {
+        end_batches.push(first);
+    }
+    let end_first_elapsed = end_started.elapsed();
+    end_batches.extend(crate::components::settle(&rx));
 
     let drag_stats = collect_stats(&drag_batches);
     let end_stats = collect_stats(&end_batches);
+    let per_step_ms = active_elapsed.as_secs_f64() * 1000.0 / steps as f64;
     eprintln!(
-        "[{label}] handle={handle} frame={frame:?} | drag: {:?}, batches={}, mount_items={}, text_items={}, frame_items={} | end: {:?}, batches={}, text_items={}",
-        drag_elapsed,
+        "[{label}] handle={handle} frame={frame:?} | drag active: {:?} (avg={per_step_ms:.3}ms/step), batches={}, mount_items={}, text_items={}, frame_items={} | end first: {:?}, batches={}, text_items={}",
+        active_elapsed,
         drag_stats.batches,
         drag_stats.mount_items,
         drag_stats.text_items,
         drag_stats.frame_items,
-        end_elapsed,
+        end_first_elapsed,
         end_stats.batches,
         end_stats.text_items
     );
@@ -510,6 +522,10 @@ fn live_drag_coalesces_moves_and_defers_offscreen_scroll_text() {
             drag_stats.batches < 8,
             "[{label}] expected queued TouchPhase::Move events to coalesce, got {drag_stats:?}"
         );
+        assert_eq!(
+            drag_stats.text_items, 0,
+            "[{label}] expected frozen leaf panels to emit zero text items during live drag, got {drag_stats:?}"
+        );
 
         engine.control().dispatch_event(
             nsh_core::ROOT_ID,
@@ -521,18 +537,25 @@ fn live_drag_coalesces_moves_and_defers_offscreen_scroll_text() {
         if expect_end_text {
             assert!(
                 end_stats.text_items > 0,
-                "[{label}] expected deferred offscreen text to settle on TouchPhase::End: drag={drag_stats:?}, end={end_stats:?}"
+                "[{label}] expected deferred text to settle on TouchPhase::End: drag={drag_stats:?}, end={end_stats:?}"
             );
         }
     };
 
-    check(DRAG_BENCH_RESIZABLE_APP, "resizable", "Inspector", true);
-    check(DRAG_BENCH_DOCK_APP, "dock", "inspector", true);
+    check(
+        &drag_bench_resizable_app(30),
+        "resizable",
+        "Inspector",
+        true,
+    );
+    check(&drag_bench_dock_app(30), "dock", "inspector", true);
 }
 
 #[test]
 #[ignore]
 fn bench_resizable_and_dock_live_drag() {
-    run_drag_bench(DRAG_BENCH_RESIZABLE_APP, "resizable", "Inspector");
-    run_drag_bench(DRAG_BENCH_DOCK_APP, "dock", "inspector");
+    run_drag_bench(&drag_bench_resizable_app(30), "resizable-30", "Inspector");
+    run_drag_bench(&drag_bench_resizable_app(200), "resizable-200", "Inspector");
+    run_drag_bench(&drag_bench_dock_app(30), "dock-30", "inspector");
+    run_drag_bench(&drag_bench_dock_app(200), "dock-200", "inspector");
 }

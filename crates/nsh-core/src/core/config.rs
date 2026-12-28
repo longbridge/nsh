@@ -235,6 +235,8 @@ impl<M: TextEngine> Core<M> {
             positional_parents: Default::default(),
             spacing_moved: Vec::new(),
             context_menu_fallbacks: Default::default(),
+            freeze_candidates: Default::default(),
+            frozen_nodes: Default::default(),
             needs_layout: true,
             tailwind: Tailwind::new(),
             resolved_styles: rustc_hash::FxHashMap::default(),

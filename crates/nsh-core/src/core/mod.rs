@@ -240,6 +240,9 @@ mod prop_bit {
     /// setting any prop writes: in [`super::ScrollState`] it would be one
     /// more cache line.
     pub(super) const OWN_SMOOTH_WHEEL: u8 = 2;
+    /// Children stay frozen while a live resize drag is active
+    /// (`Prop::FreezeOnLiveResize`).
+    pub(super) const CHILDREN_FROZEN: u8 = 4;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each
@@ -1485,6 +1488,20 @@ impl Node {
         (self.z_index, self.rare().sticky.is_some())
     }
 
+    #[inline]
+    pub(super) fn children_frozen(&self) -> bool {
+        self.prop_bits & prop_bit::CHILDREN_FROZEN != 0
+    }
+
+    #[inline]
+    pub(super) fn set_children_frozen(&mut self, frozen: bool) {
+        if frozen {
+            self.prop_bits |= prop_bit::CHILDREN_FROZEN;
+        } else {
+            self.prop_bits &= !prop_bit::CHILDREN_FROZEN;
+        }
+    }
+
     /// The view style as platforms take it: translations by a fraction of
     /// the size resolved with the current frame, a spare list cell hidden.
     fn mounted_view_style(&self) -> Box<ViewStyle> {
@@ -1495,7 +1512,7 @@ impl Node {
         style.windows_backdrop = self.rare().windows_backdrop;
         // A list in its parent's viewport is a plain view clipping its
         // cells (a scroll view clips its content).
-        if self.list.as_ref().is_some_and(|l| l.parent) {
+        if self.list.as_ref().is_some_and(|l| l.parent) || self.children_frozen() {
             style.overflow_hidden = true;
         }
         if self.spare || self.hidden_in_text {
@@ -2749,6 +2766,11 @@ pub struct Core<M: TextEngine> {
     /// Views whose `onContextMenu` yields to one around them
     /// ([`Prop::ContextMenuFallback`]).
     context_menu_fallbacks: rustc_hash::FxHashSet<NodeId>,
+    /// Views eligible to freeze their children during live resize drags
+    /// ([`Prop::FreezeOnLiveResize`]).
+    freeze_candidates: rustc_hash::FxHashSet<NodeId>,
+    /// Leaf candidate views currently frozen by an active live resize drag.
+    frozen_nodes: rustc_hash::FxHashSet<NodeId>,
     needs_layout: bool,
     /// Parsed classes and the theme.
     tailwind: Tailwind,

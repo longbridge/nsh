@@ -37,6 +37,9 @@ impl<M: TextEngine> Core<M> {
                     return None;
                 }
                 let view = view as Key;
+                if self.has_frozen_ancestor(view) {
+                    return None;
+                }
                 let (anchor, at) = self.first_shown(view, offset)?;
                 Some(ResizeAnchor {
                     view,

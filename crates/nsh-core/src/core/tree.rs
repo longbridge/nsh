@@ -1222,6 +1222,12 @@ impl<M: TextEngine> Core<M> {
         self.font_sized_readers -= usize::from(node.rare().canvas_font_size.is_some());
         self.left_containers -= usize::from(node.left_container());
         self.slots.remove(id as usize);
+        if !self.freeze_candidates.is_empty() {
+            self.freeze_candidates.remove(&id);
+        }
+        if !self.frozen_nodes.is_empty() {
+            self.frozen_nodes.remove(&id);
+        }
         if node.rare().parent_corners {
             self.parent_cornered.remove(&id);
         }

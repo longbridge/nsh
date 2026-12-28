@@ -214,6 +214,7 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId) -> AnyElement {
                 .flex_1()
                 .min_h(px(0.0))
                 .overflow_hidden()
+                .__freeze_on_live_resize(true)
                 .element_ref(&content)
                 .app_class(a.props.content_class)
                 .inline_style(a.props.content_style)

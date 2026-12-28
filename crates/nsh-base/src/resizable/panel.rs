@@ -441,6 +441,7 @@ pub fn ResizablePanel(
         })
     };
     view()
+        .__freeze_on_live_resize(true)
         .style_with(move |s| flex.get().apply(s))
         .on_layout(move |frame: &Bounds<Points>| {
             group.edit_notify(|m| ((), m.set_frame(id, *frame)))

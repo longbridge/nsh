@@ -1397,6 +1397,18 @@ impl<M: TextEngine> Core<M> {
                 }
                 return Ok(());
             }
+            Prop::FreezeOnLiveResize(on) => {
+                let id = self.nodes[key as usize].id;
+                if on {
+                    self.freeze_candidates.insert(id);
+                } else {
+                    self.freeze_candidates.remove(&id);
+                    if self.frozen_nodes.remove(&id) {
+                        self.unfreeze_node(key);
+                    }
+                }
+                return Ok(());
+            }
             Prop::FollowTransition(transition) => {
                 self.set_follow_transition(key, transition);
                 return Ok(());

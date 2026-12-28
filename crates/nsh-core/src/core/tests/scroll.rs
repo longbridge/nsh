@@ -5367,3 +5367,320 @@ fn mark_near_screen_clips_to_short_scroll_pane_and_catches_up() {
         "deferred text catches up once the resize burst ends"
     );
 }
+
+#[test]
+fn freeze_on_live_resize_clips_container_and_defers_children_until_end() {
+    let mut c = Core::new(
+        WordsEngine {
+            greedy: true,
+            ..WordsEngine::default()
+        },
+        size_pt(320.0, 200.0),
+    );
+    c.set_content_culling(false);
+    let long = "aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd";
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("width", StyleValue::Number(240.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::FreezeOnLiveResize(true),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Scroll,
+            },
+            style_op(3, &[("height", StyleValue::Number(100.0))]),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 5,
+                text: long.into(),
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    let panel_before = c.measure(2).unwrap().frame;
+    let text_before = c.measure(4).unwrap().frame;
+
+    c.drag_resizes = 1;
+    c.sync_resizing();
+    apply(
+        &mut c,
+        vec![style_op(2, &[("width", StyleValue::Number(90.0))])],
+    );
+    let drag_batch = c.commit().unwrap();
+    assert_eq!(
+        frame_of(&drag_batch, 2).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((90.0, panel_before.size.height.0)),
+        "frozen container resizes on the main axis without collapsing its auto cross axis"
+    );
+    assert!(
+        drag_batch.items.iter().any(|item| matches!(
+            item,
+            MountItem::ViewStyle { id: 2, style } if style.overflow_hidden
+        )),
+        "frozen container temporarily clips overflowing children"
+    );
+    assert_eq!(
+        frame_of(&drag_batch, 3),
+        None,
+        "child scroll frame is skipped while frozen"
+    );
+    assert_eq!(
+        frame_of(&drag_batch, 4),
+        None,
+        "child text frame is skipped while frozen"
+    );
+    assert!(
+        !drag_batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Text { id: 4, .. })),
+        "child text is not re-measured or emitted while frozen"
+    );
+    assert_eq!(c.measure(4).unwrap().frame, text_before);
+
+    c.drag_resizes = 0;
+    c.sync_resizing();
+    let end_batch = c.commit().unwrap();
+    assert!(
+        end_batch.items.iter().any(|item| matches!(
+            item,
+            MountItem::ViewStyle { id: 2, style } if !style.overflow_hidden
+        )),
+        "unfreezing restores original overflow_hidden"
+    );
+    assert!(
+        end_batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Text { id: 4, .. })),
+        "child text catches up on unfreeze"
+    );
+    assert!(
+        c.measure(4).unwrap().frame.size.height > text_before.size.height,
+        "child text wraps to the new container width after unfreeze"
+    );
+}
+
+#[test]
+fn freeze_on_live_resize_freezes_only_visible_leaf_candidates() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            // Outer visible candidate containing a visible inner candidate and a hidden candidate.
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(
+                2,
+                &[
+                    ("width", StyleValue::Number(240.0)),
+                    ("height", StyleValue::Number(200.0)),
+                ],
+            ),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::FreezeOnLiveResize(true),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(
+                3,
+                &[
+                    ("width", StyleValue::Number(120.0)),
+                    ("height", StyleValue::Number(100.0)),
+                ],
+            ),
+            Op::SetProp {
+                id: 3,
+                prop: Prop::FreezeOnLiveResize(true),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            // Separate outer candidate whose only descendant candidate is display: none.
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(
+                4,
+                &[
+                    ("width", StyleValue::Number(240.0)),
+                    ("height", StyleValue::Number(100.0)),
+                ],
+            ),
+            Op::SetProp {
+                id: 4,
+                prop: Prop::FreezeOnLiveResize(true),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 4,
+                before: None,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            style_op(5, &[("display", StyleValue::Str("none"))]),
+            Op::SetProp {
+                id: 5,
+                prop: Prop::FreezeOnLiveResize(true),
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+
+    c.drag_resizes = 1;
+    c.sync_resizing();
+    assert!(
+        !c.frozen_nodes.contains(&2),
+        "outer candidate with visible child stays live"
+    );
+    assert!(
+        c.frozen_nodes.contains(&3),
+        "visible inner leaf candidate freezes"
+    );
+    assert!(
+        c.frozen_nodes.contains(&4),
+        "outer candidate with only hidden child freezes"
+    );
+    assert!(
+        !c.frozen_nodes.contains(&5),
+        "display: none candidate does not freeze"
+    );
+
+    c.drag_resizes = 0;
+    c.sync_resizing();
+    assert!(c.frozen_nodes.is_empty());
+}
+
+#[test]
+fn freeze_on_live_resize_defers_dirty_relayout_boundaries_until_end() {
+    let mut c = Core::new(
+        WordsEngine {
+            greedy: true,
+            ..WordsEngine::default()
+        },
+        size_pt(320.0, 200.0),
+    );
+    c.set_content_culling(false);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(
+                2,
+                &[
+                    ("width", StyleValue::Number(240.0)),
+                    ("height", StyleValue::Number(120.0)),
+                ],
+            ),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::FreezeOnLiveResize(true),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            // Fixed-size boundary inside the frozen container.
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(
+                3,
+                &[
+                    ("width", StyleValue::Number(100.0)),
+                    ("height", StyleValue::Number(40.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(4, &[("height", StyleValue::Number(10.0))]),
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    assert_eq!(c.measure(4).unwrap().frame.size.height.0, 10.0);
+
+    c.drag_resizes = 1;
+    c.sync_resizing();
+    apply(
+        &mut c,
+        vec![style_op(4, &[("height", StyleValue::Number(25.0))])],
+    );
+    let drag_batch = c.commit();
+    assert!(
+        drag_batch.as_ref().is_none_or(|b| frame_of(b, 4).is_none()),
+        "dirty boundary inside frozen container is deferred during drag"
+    );
+    assert_eq!(c.measure(4).unwrap().frame.size.height.0, 10.0);
+
+    c.drag_resizes = 0;
+    c.sync_resizing();
+    let end_batch = c.commit().unwrap();
+    assert_eq!(frame_of(&end_batch, 4).map(|f| f.size.height.0), Some(25.0));
+}

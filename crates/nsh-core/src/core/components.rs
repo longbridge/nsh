@@ -3779,6 +3779,12 @@ impl<M: TextEngine> Core<M> {
         if !self.context_menu_fallbacks.is_empty() {
             self.context_menu_fallbacks.remove(&id);
         }
+        if !self.freeze_candidates.is_empty() {
+            self.freeze_candidates.remove(&id);
+        }
+        if !self.frozen_nodes.is_empty() {
+            self.frozen_nodes.remove(&id);
+        }
         if !self.components.app_classes.is_empty() {
             self.components.app_classes.remove(&id);
         }

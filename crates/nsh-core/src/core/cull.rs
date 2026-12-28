@@ -479,7 +479,7 @@ impl<M: TextEngine> Core<M> {
         // showing, and be made at once (thousands of them in a long list,
         // given up again once it shows). What it culls waits, as it does
         // far away; shown again, a relayout looks again.
-        if self.displays_none(scope) {
+        if self.displays_none(scope) || self.has_frozen_ancestor(scope) {
             return (false, true);
         }
         let (x, y) = scroll.edge_offset();

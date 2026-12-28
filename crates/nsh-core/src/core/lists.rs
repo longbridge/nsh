@@ -239,6 +239,7 @@ impl<M: TextEngine> Core<M> {
                 .list
                 .as_ref()
                 .is_some_and(|l| l.parent)
+                || self.has_frozen_ancestor(key)
             {
                 continue;
             }
@@ -250,7 +251,7 @@ impl<M: TextEngine> Core<M> {
             }
             for i in 0..self.parent_lists.len() {
                 let key = self.parent_lists[i];
-                if !self.nodes[key as usize].created {
+                if !self.nodes[key as usize].created || self.has_frozen_ancestor(key) {
                     continue;
                 }
                 // Out of the tree, or not placed yet.
