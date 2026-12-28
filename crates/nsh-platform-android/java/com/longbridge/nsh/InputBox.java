@@ -751,7 +751,7 @@ final class InputBox extends FrameLayout implements Node {
         // Submitting ends the composition: what was composed stays and is
         // sent, and a value JS sets in reply (clearing the box after a send)
         // applies at once rather than waiting for an end the keyboard may
-        // never report (a dictation panel, or return committed as "\n").
+        // never report (a dictation panel).
         Editable text = edit.getText();
         if (text != null) BaseInputConnection.removeComposingSpans(text);
         syncComposition();
@@ -926,12 +926,9 @@ final class InputBox extends FrameLayout implements Node {
             composing = null;
             if (added.equals("\n")) key("Enter");
             else if (!added.isEmpty()) key(added);
-            // Keyboards that type return as a line break rather than as the
-            // action key: an input that submits takes no line break.
-            if (multiline && submit != NEWLINE && text.toString().equals("\n")) {
-                submit();
-                return true;
-            }
+            // A line break is text even where return submits: the action key
+            // is an editor action, and a keyboard that commits "\n" (for a
+            // return with Shift) means the line break a hardware one inserts.
             boolean done = super.commitText(text, position);
             syncComposition();
             return done;
