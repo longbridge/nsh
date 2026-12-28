@@ -229,6 +229,8 @@ class Checks:
 
         page = waiting()
         self.press(to_wall)
+        # A slow machine has not begun to fade by then.
+        page.wait_for_function("getComputedStyle(document.querySelector('#main > .effect > header')).opacity === '0'")
         seen = page.evaluate("""async () => {
           const about = document.querySelector('#main > .effect > header');
           let most = 0;
