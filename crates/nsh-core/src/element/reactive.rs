@@ -1637,16 +1637,13 @@ impl Owner {
         parent.0.map(|_| parent)
     }
 
-    /// Whether it is `other` or was made in it.
-    pub(crate) fn is_within(&self, other: Owner) -> bool {
-        let mut at = Some(*self);
-        while let Some(owner) = at {
-            if owner == other {
-                return true;
-            }
-            at = owner.parent();
+    /// Whether it is `other`, or goes whenever `other` does. Not so when
+    /// either went.
+    pub(crate) fn goes_with(&self, other: Owner) -> bool {
+        match (self.0, other.0) {
+            (Some(h), Some(other)) if h.live() && other.live() => graph().goes_with(h.id, other.id),
+            _ => false,
         }
-        false
     }
 
     /// Names the context this owner sees: two live owners have the same mark

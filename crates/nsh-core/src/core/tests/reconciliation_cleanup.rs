@@ -1357,6 +1357,40 @@ fn members_of_a_wrapped_group_that_goes_update_its_signal() {
     }
 }
 
+/// Has groups in its view, one of them in another component's.
+#[component]
+fn Panel() -> impl IntoElement {
+    view()
+        .child(group().child(when(|| true, member)))
+        .child(wrapped_group().child(when(|| true, member)))
+}
+
+#[component]
+fn PanelHost() -> impl IntoElement {
+    let shown = signal(true);
+    view()
+        .on_press(move || shown.update(|shown| *shown = !*shown))
+        .child(plain().child(when(shown, panel)))
+}
+
+/// The same when the component whose view has the groups is itself placed in
+/// a component another run made: it goes with its run, not with its place.
+#[test]
+fn members_in_a_component_placed_in_another_update_their_signal() {
+    let mut c = core();
+    c.mount_root(&Root::of::<PanelHost>());
+    let host = commit_pressables(&mut c)[0];
+    // Two members in either group.
+    for _ in 0..2 {
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert_eq!(left(), [0, 0, 1, 1]);
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert!(left().is_empty());
+    }
+}
+
 /// Logs 9 when it goes, and uses no group.
 #[component]
 fn Guest() -> impl IntoElement {

@@ -371,8 +371,8 @@ impl OnceState {
             && !in_order
             // Made in the view of `around`, it goes before what that made.
             && self.parent != made
-            && made.is_within(around.run)
-            && !made.is_within(around.view);
+            && made.goes_with(around.run)
+            && !made.goes_with(around.view);
         let (run, run_early) = if made == around.view || made == around.lifetime {
             (around.run, around.run_early)
         } else {
@@ -418,9 +418,14 @@ impl OnceState {
         // Preserve a caller's more specific scope (including error boundaries)
         // when it is already under the placement owner. Otherwise the child
         // belongs under the provider where its receiving component placed it.
-        if !self.parent.is_within(parent) {
-            self.parent = parent;
+        let mut at = Some(self.parent);
+        while let Some(owner) = at {
+            if owner == parent {
+                return;
+            }
+            at = owner.parent();
         }
+        self.parent = parent;
     }
 
     fn above_content(&self, owner: Owner) -> Above {

@@ -205,7 +205,9 @@ struct Node<H: Host> {
     owner_generation: u32,
     /// For a signal, the effect that keeps writing it what the effect reads
     /// ([`Graph::set_copied_by`]), or [`NONE`]. Made under the signal's own
-    /// owner, so it names no other node while the signal lives.
+    /// owner, so it names no other node while the signal lives. For a root,
+    /// the first owner it goes with ([`dispose_with`]), or [`NONE`]: that
+    /// one, too, lives for as long as the root does.
     copied_by: u32,
     /// Structural work to settle before this owner's computations start:
     /// a list moves or removes its cells before a row reads its data.
@@ -718,6 +720,24 @@ impl<H: Host> Graph<H> {
     /// named was freed, compacted, or reused by another generation.
     pub fn parent(&self, id: u32) -> u32 {
         self.owner_of(id)
+    }
+
+    /// Whether live node `id` is `other`, or goes whenever `other` does. A
+    /// root is followed to what it goes with, not to what it was made under
+    /// as [`Self::parent`] is; one that goes with nothing is a run's of a
+    /// region, which disposes it.
+    pub(crate) fn goes_with(&self, mut id: u32, other: u32) -> bool {
+        while id != other {
+            let Some(n) = self.slot(id) else {
+                return false;
+            };
+            id = if n.kind == Kind::Root && n.copied_by != NONE {
+                n.copied_by
+            } else {
+                self.owner_of(id)
+            };
+        }
+        true
     }
 
     /// Node `id`'s owner for `runTop`, or [`NONE`] once the slot it named
@@ -1309,6 +1329,10 @@ impl<H: Host> Graph<H> {
         // but not before the values around `owner`.
         if self.nodes[owner as usize].kind != Kind::Root {
             self.mark_cleans(owner);
+        }
+        let node = &mut self.nodes[root as usize];
+        if node.copied_by == NONE {
+            node.copied_by = owner;
         }
         let list = self.companions.entry(owner).or_default();
         // Those that went on their own are dropped as the list grows.
