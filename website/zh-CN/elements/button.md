@@ -66,11 +66,12 @@ fn counter() -> impl IntoElement {
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 不响应按压，也没有按压反馈；`disabled:` 样式生效，屏幕阅读器会报告它不可用。 |
 | `selected` | `.selected(..)` | `boolean` | `false` | 选中：当前项（文件夹、筛选条件）或菜单打开期间的触发按钮。开或关的东西用 `Toggle`。屏幕阅读器会报告。值由应用持有，样式也由应用决定。 |
 | `selectedStyle` | `.selected_style(\|s\| ..)` | `StyleProp<ViewStyle>` | 无 | `selected` 且未禁用时的样式，与 `selected:` 类相同。 |
-| `busy` | `.busy(..)` | `boolean` | `false` | 忙碌：它的操作正在进行，比如“保存中…”按钮。屏幕阅读器会报告。按压仍然有效；要拒绝按压，同时设置 `disabled`。 |
+| `busy` | `.busy(..)` | `boolean` | `false` | 忙碌：它的操作正在进行，比如“保存中…”按钮。屏幕阅读器会报告。按钮保留键盘焦点，按压仍然有效：可以在 `onPress` 里忽略按压；同时设置 `disabled` 也会拒绝按压，但按钮会失去焦点。 |
 | `expanded` | `.expanded(..)` | `boolean` | 无 | 展开或收起，用于会打开内容的按钮：打开的内容显示时为 `true`。屏幕阅读器会报告；不设置表示按钮不打开任何内容。 |
 | `hasPopup` | `.has_popup(..)` | `boolean` | `false` | 打开弹出层：应用自己显示的菜单或浮层，是否打开由 `expanded` 表示。不设置时，带 `expanded` 的按钮是就地显示内容的展开按钮。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 内容不足以说明时（比如只有图标），屏幕阅读器读出的文字。 |
 | `accessibilityHint` | `.accessibility_hint(..)` | `string` | 无 | 向屏幕阅读器说明激活按钮会做什么，与视图的 `accessibilityHint` 相同。 |
+| `accessibilityState` | `.accessibility_state(..)` | `AccessibilityState` | 无 | 提供给屏幕阅读器、本表其他属性没有的状态，同视图的 `accessibilityState`：`pressed`、`checked`、`current`。其中的 `disabled` 不起作用，请用 `disabled` 属性。 |
 | `role` | `.role(..)` | `AccessibilityRole` | `"button"` | 当 `nsh/base` 没有对应的组件时，它对屏幕阅读器而言是什么：`"link"`（打开一个 URL）等。 |
 | `hitSlop` | `.hit_slop(..)` | `number \| Partial<Edges>` | 无 | 按压在边界之外多远仍然算数，单位为点：一个数字表示每一边，或分别指定各边。与视图的 `hitSlop` 相同。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 内容：文字、图标或任意布局。 |

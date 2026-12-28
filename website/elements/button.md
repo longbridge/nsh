@@ -71,11 +71,12 @@ the typed style methods (`.px_4()`, `.bg(..)`) for its look, the state methods (
 | `disabled` | `.disabled(..)` | `boolean` | `false` | No presses and no press feedback; `disabled:` styles apply and screen readers say it is dimmed. |
 | `selected` | `.selected(..)` | `boolean` | `false` | Selected: the current item (a folder, a filter) or the trigger of an open menu. Something on or off is a `Toggle`. Screen readers say so. The app owns the value and styles it. |
 | `selectedStyle` | `.selected_style(\|s\| ..)` | `StyleProp<ViewStyle>` | none | The style while `selected` and not disabled, as `selected:` classes. |
-| `busy` | `.busy(..)` | `boolean` | `false` | Busy: its action is running, as a "Saving…" button. Screen readers say so. Presses still count; set `disabled` too to refuse them. |
+| `busy` | `.busy(..)` | `boolean` | `false` | Busy: its action is running, as a "Saving…" button. Screen readers say so. The button keeps the keyboard focus and presses still count: ignore them in `onPress`, or set `disabled` too to refuse them, which also gives the focus up. |
 | `expanded` | `.expanded(..)` | `boolean` | none | Expanded or collapsed, for a button that opens something: `true` while what it opens is shown. Screen readers say so; left out, the button opens nothing. |
 | `hasPopup` | `.has_popup(..)` | `boolean` | `false` | Opens a popup: a menu or a popover the app shows itself, whose being open `expanded` says. Without it, an `expanded` button is a disclosure that shows its content in place. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers say when the content is not enough, as for an icon. |
 | `accessibilityHint` | `.accessibility_hint(..)` | `string` | none | Explains what activating the button does, as a view's `accessibilityHint`. |
+| `accessibilityState` | `.accessibility_state(..)` | `AccessibilityState` | none | State for screen readers that no prop here gives, as a view's `accessibilityState`: `pressed`, `checked`, `current`. Its `disabled` has no effect: use the `disabled` prop. |
 | `role` | `.role(..)` | `AccessibilityRole` | `"button"` | What it is for screen readers when no `nsh/base` component is that control: `"link"` (it opens a URL), ... |
 | `hitSlop` | `.hit_slop(..)` | `number \| Partial<Edges>` | none | How far outside its bounds presses still count, in points: one number for every side, or the sides named. As a view's `hitSlop`. |
 | `children` | `.child(..)` | `JSX.Element` | none | The content: text, an icon, any layout. |
