@@ -96,7 +96,8 @@ live, or ship the installer. `nsh package` also writes `.nsh\out\<Name>.iss`, an
 script, and compiles it to `.nsh\out\<Name>-setup.exe` when Inno Setup 6 is installed (`winget install
 JRSoftware.InnoSetup`). The installer needs no administrator rights: it installs for the current user in
 `%LOCALAPPDATA%\Programs\<Name>`, adds a Start menu shortcut (with the app id, which the taskbar and notifications use)
-and an entry in Installed apps that uninstalls it. Its AppId is the app id, so the installer of a newer version
+and an entry in Installed apps that uninstalls it and shows the installed version, also after an
+[app update](./app-updates.md). Its AppId is the app id, so the installer of a newer version
 upgrades the installed one in place, closing the app first; the app's data is kept, by upgrades and by the
 uninstaller, except what `nsh.json` `windows.removeOnUninstall` names: paths in the app's data directory (`%APPDATA%\<id>`,
 or `"dataDir"`) that the uninstaller deletes, such as files the app unpacks or caches there
