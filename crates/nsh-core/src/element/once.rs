@@ -363,7 +363,6 @@ impl OnceState {
         let in_order =
             made == around.lifetime && !around.early || made == around.run && !around.run_early;
         // Another run did, in a `when` among the children of `around`. When
-        // Another run did, in a `when` among the children of `around`. When
         // the run around both ends, `around` goes first, though this view's
         // cleanups use what it provides: so the view goes with it. Not if
         // `around` can go while the run that made this one stays, as in a
