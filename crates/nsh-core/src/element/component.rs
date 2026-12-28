@@ -585,6 +585,34 @@ pub(crate) fn export_name(type_name: &str) -> &str {
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Seen(super::reactive::ContextMark, Option<crate::NodeId>);
 
+/// A component others are placed in, and what its view goes with.
+#[derive(Clone, Copy)]
+pub(crate) struct Around {
+    pub(crate) view: super::Owner,
+    /// The run that made it: the view goes with it.
+    pub(crate) lifetime: super::Owner,
+    /// The view may go before [`Self::lifetime`] ends: with the component
+    /// around it.
+    pub(crate) early: bool,
+    /// The outermost run that ends whenever the view goes: that of the
+    /// component whose view has it, if that one makes it for good.
+    pub(crate) run: super::Owner,
+    /// The view may go before [`Self::run`] ends.
+    pub(crate) run_early: bool,
+}
+
+impl Default for Around {
+    fn default() -> Self {
+        Self {
+            view: super::Owner::detached(),
+            lifetime: super::Owner::detached(),
+            early: false,
+            run: super::Owner::detached(),
+            run_early: false,
+        }
+    }
+}
+
 /// What a component finds above it where it is placed.
 #[derive(Clone, Copy)]
 pub(crate) struct Above {
@@ -593,6 +621,8 @@ pub(crate) struct Above {
     /// What a view JS made there cannot outlive: the view providing what it
     /// may read. Detached when nothing does.
     pub(crate) keeper: super::Owner,
+    /// The component it is placed in, for one a Rust run made.
+    pub(crate) around: Around,
     /// `keeper` keeps all that is seen there: nothing between the two
     /// provides more (a region of a view may, and goes before the view),
     /// but for a window's ref, which may be read once the window went.
@@ -611,6 +641,7 @@ impl Above {
         Self {
             owner,
             keeper,
+            around: Around::default(),
             keeps_all: keeper.is_live() && owner.context_mark() == keeper.context_mark(),
             window: None,
             place: owner,

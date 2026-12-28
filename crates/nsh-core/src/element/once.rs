@@ -14,7 +14,7 @@ use std::{any::Any, marker::PhantomData};
 use super::{
     AnyValue, Component, Event, IntoElement, JsResult, MethodCall, Owner, PropError, Props,
     builder::{AnyEvent, ElNode},
-    component::{Above, Seen},
+    component::{Above, Around, Seen},
     reactive::ContextMark,
 };
 use crate::NodeId;
@@ -177,14 +177,36 @@ struct OnceState {
     keeps_all: bool,
     /// The context its view was made in, before what the view provides.
     given: ContextMark,
-    /// For a JS host: where it is placed ([`Above::place`]), and what it saw
-    /// there when its view was made.
-    place: Owner,
-    seen: Seen,
+    placed: Placed,
     /// Where a Rust element of it was built: its view reads what that code
     /// sees and [`Self::parent`] does not.
     caller: Owner,
     host: NodeId,
+}
+
+/// Where an instance is placed.
+enum Placed {
+    /// For a JS host: where ([`Above::place`]), and what it saw there when
+    /// its view was made.
+    Js { place: Owner, seen: Seen },
+    /// For one a Rust run made.
+    Run {
+        /// The view of the component around it, when its own goes with that
+        /// one too. Detached otherwise.
+        with: Owner,
+        /// As [`Around::run`] and [`Around::run_early`].
+        run: Owner,
+        run_early: bool,
+    },
+}
+
+impl Placed {
+    fn nowhere() -> Self {
+        Self::Js {
+            place: Owner::detached(),
+            seen: Seen::default(),
+        }
+    }
 }
 
 impl<C: Component> OnceInstance<C> {
@@ -200,8 +222,7 @@ impl<C: Component> OnceInstance<C> {
                 keeper: Owner::detached(),
                 keeps_all: true,
                 given: ContextMark::default(),
-                place: Owner::detached(),
-                seen: Seen::default(),
+                placed: Placed::nowhere(),
                 caller: Owner::detached(),
                 host: 0,
             },
@@ -250,6 +271,9 @@ impl OnceState {
         if !by_js {
             if self.lifetime.is_live() {
                 owner.dispose_with(self.lifetime);
+                if let Placed::Run { with, .. } = self.placed {
+                    owner.dispose_with(with);
+                }
             } else {
                 owner.dispose();
             }
@@ -281,15 +305,22 @@ impl OnceState {
     /// the core looks at it again once that went ([`Self::moved`]). Not so
     /// in a list cell's row, which is made again in place.
     fn watch_place(&self, view: Owner) {
-        if self.keeps_all && self.place != self.keeper {
-            super::reactive::report_displaced(self.host, view, self.place);
+        if let Placed::Js { place, .. } = self.placed
+            && self.keeps_all
+            && place != self.keeper
+        {
+            super::reactive::report_displaced(self.host, view, place);
         }
     }
 
     fn moved(&mut self, above: Above) {
         let Some(view) = self.owner else { return };
-        if above.seen() == self.seen {
-            self.place = above.place;
+        let now = above.seen();
+        if matches!(self.placed, Placed::Js { seen, .. } if seen == now) {
+            self.placed = Placed::Js {
+                place: above.place,
+                seen: now,
+            };
             self.watch_place(view);
         } else {
             view.dispose();
@@ -303,8 +334,7 @@ impl OnceState {
         self.parent = Owner::detached();
         self.keeper = Owner::detached();
         self.keeps_all = true;
-        self.place = Owner::detached();
-        self.seen = Seen::default();
+        self.placed = Placed::nowhere();
     }
 
     fn adopt(&mut self, above: Above) {
@@ -313,10 +343,74 @@ impl OnceState {
             return;
         }
         self.keeper = above.keeper;
-        self.place = above.place;
-        self.seen = above.seen();
         self.enter(parent);
+        self.placed = if self.lifetime == Owner::detached() {
+            Placed::Js {
+                place: above.place,
+                seen: above.seen(),
+            }
+        } else {
+            self.placed_in(above.around, above.keeper.is_live())
+        };
         self.keeps_all = above.keeps_all && self.parent.context_mark() == parent.context_mark();
+    }
+
+    /// Where one that a Rust run made is, placed in `around`, where a
+    /// component provides something if `provided`.
+    fn placed_in(&self, around: Around, provided: bool) -> Placed {
+        let made = self.lifetime;
+        // The same run made both: this view, made later, goes first.
+        let in_order =
+            made == around.lifetime && !around.early || made == around.run && !around.run_early;
+        // Another run did, in a `when` among the children of `around`. When
+        // Another run did, in a `when` among the children of `around`. When
+        // the run around both ends, `around` goes first, though this view's
+        // cleanups use what it provides: so the view goes with it. Not if
+        // `around` can go while the run that made this one stays, as in a
+        // `when` around the children it is given: those show again later.
+        let early = provided
+            && !in_order
+            // Made in the view of `around`, it goes before what that made.
+            && self.parent != made
+            && made.is_within(around.run)
+            && !made.is_within(around.view);
+        let (run, run_early) = if made == around.view || made == around.lifetime {
+            (around.run, around.run_early)
+        } else {
+            (made, early)
+        };
+        Placed::Run {
+            with: if early {
+                around.view
+            } else {
+                Owner::detached()
+            },
+            run,
+            run_early,
+        }
+    }
+
+    /// This component, for what is placed in its view.
+    fn as_around(&self) -> Around {
+        let view = self.owner.unwrap_or(Owner::detached());
+        match self.placed {
+            Placed::Run {
+                with,
+                run,
+                run_early,
+            } => Around {
+                view,
+                lifetime: self.lifetime,
+                early: with != Owner::detached(),
+                run,
+                run_early,
+            },
+            Placed::Js { .. } => Around {
+                view,
+                run: view,
+                ..Around::default()
+            },
+        }
     }
 
     /// Its view is made under `parent`, or where it was built when that is
@@ -325,28 +419,28 @@ impl OnceState {
         // Preserve a caller's more specific scope (including error boundaries)
         // when it is already under the placement owner. Otherwise the child
         // belongs under the provider where its receiving component placed it.
-        let mut at = Some(self.parent);
-        while let Some(owner) = at {
-            if owner == parent {
-                return;
-            }
-            at = owner.parent();
+        if !self.parent.is_within(parent) {
+            self.parent = parent;
         }
-        self.parent = parent;
     }
 
     fn above_content(&self, owner: Owner) -> Above {
         // JS keeps the content, and may place it elsewhere once this view is
         // gone. It goes with this view only when it may read what this view
         // provides, or what the run that made the view did.
+        let around = self.as_around();
         if self.keeps_all && owner.context_mark() == self.given {
             Above {
                 keeper: self.keeper,
+                around,
                 keeps_all: true,
                 ..Above::new(owner, owner)
             }
         } else {
-            Above::new(owner, self.owner.unwrap_or(owner))
+            Above {
+                around,
+                ..Above::new(owner, self.owner.unwrap_or(owner))
+            }
         }
     }
 
@@ -354,6 +448,13 @@ impl OnceState {
         self.host = host;
         self.parent = parent;
         self.lifetime = parent;
+        if parent != Owner::detached() {
+            self.placed = Placed::Run {
+                with: Owner::detached(),
+                run: parent,
+                run_early: false,
+            };
+        }
         // Until it is adopted: what a run provides goes with that run, and
         // JS provides nothing.
         self.keeps_all = parent == Owner::detached();

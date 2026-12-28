@@ -1637,6 +1637,18 @@ impl Owner {
         parent.0.map(|_| parent)
     }
 
+    /// Whether it is `other` or was made in it.
+    pub(crate) fn is_within(&self, other: Owner) -> bool {
+        let mut at = Some(*self);
+        while let Some(owner) = at {
+            if owner == other {
+                return true;
+            }
+            at = owner.parent();
+        }
+        false
+    }
+
     /// Names the context this owner sees: two live owners have the same mark
     /// when neither sees anything provided that the other does not.
     pub(crate) fn context_mark(&self) -> ContextMark {
