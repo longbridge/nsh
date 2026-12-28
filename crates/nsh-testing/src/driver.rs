@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use nsh_core::{
     AlertDialogRequest, ResolvedTextStyle,
-    element::{ClipboardImage, ClipboardItem},
+    element::ClipboardItem,
     geometry::{Point, Points, Size},
     platform::{ColorScheme, Lifecycle, ReservedRegion, ReservedRegions},
 };
@@ -276,8 +276,6 @@ pub(crate) trait Driver: Send {
     fn clipboard(&mut self) -> Result<Option<String>, String>;
     /// The item on the clipboard, every format (`app.clipboardItem`).
     fn clipboard_item(&mut self) -> Result<Option<ClipboardItem>, String>;
-    /// The image on the clipboard (`app.clipboardImage`).
-    fn clipboard_image(&mut self) -> Result<Option<ClipboardImage>, String>;
     /// The embedding app sends event `name` with `data` to the app
     /// (`app.host.send`), which then settles.
     fn send_host_event(&mut self, name: &str, data: Value) -> Result<(), String>;
@@ -612,10 +610,6 @@ impl Driver for Headless {
     fn clipboard_item(&mut self) -> Result<Option<ClipboardItem>, String> {
         self.catch_up();
         Ok(self.screen().clipboard_item().cloned())
-    }
-    fn clipboard_image(&mut self) -> Result<Option<ClipboardImage>, String> {
-        self.catch_up();
-        Ok(self.screen().clipboard_image().cloned())
     }
     fn send_host_event(&mut self, name: &str, data: Value) -> Result<(), String> {
         Headless::send_host_event(self, name, data)
@@ -1215,10 +1209,6 @@ impl Driver for Remote {
             item.html = wire.html;
             item
         }))
-    }
-    fn clipboard_image(&mut self) -> Result<Option<ClipboardImage>, String> {
-        let url: Option<String> = self.query(TestStep::ClipboardImage)?;
-        Ok(url.and_then(|url| nsh_core::platform::clipboard::kept_image(&url)))
     }
     fn send_host_event(&mut self, name: &str, data: Value) -> Result<(), String> {
         self.action(TestStep::HostSend {

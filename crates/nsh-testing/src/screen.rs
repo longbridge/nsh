@@ -2656,7 +2656,7 @@ impl Screen {
     }
 
     /// The image on the clipboard (`Clipboard.writeImage`).
-    pub fn clipboard_image(&self) -> Option<&ClipboardImage> {
+    pub(crate) fn clipboard_image(&self) -> Option<&ClipboardImage> {
         self.clipboard_image.as_ref()
     }
 

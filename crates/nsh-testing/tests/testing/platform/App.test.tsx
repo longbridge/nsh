@@ -68,11 +68,11 @@ test("the clipboard holds an image that was copied", async () => {
   await app.waitFor("Pasted: no image");
   await app.press("Copy image");
   expect(app.clipboard()).toBe(null);
-  expect(app.clipboardImage()?.size).toEqual({ width: 1, height: 1 });
   await app.press("Paste image");
   await app.waitFor("Pasted: 1x1");
   await app.press("Copy");
-  expect(app.clipboardImage()).toBe(null);
+  await app.press("Paste image");
+  await app.waitFor("Pasted: no image");
 });
 
 test("native animations run to their end", async () => {

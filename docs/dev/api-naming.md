@@ -1230,15 +1230,6 @@ Rust's `Screen::texts` keeps its released signature; `Screen::match_texts(select
 selector, as `Headless::press_with` is `press`'s for a point. A test-driver extension without a corresponding GPUI
 control API.
 
-## Test clipboard image
-
-`app.clipboardImage()` reads the image on the test's clipboard, `null` without one. It is `Clipboard.readImage()` seen
-from the test, with the same `ClipboardImage` (`{ url, size }`), as `app.clipboard()` is `readText()`. It is not a
-field of `app.clipboardItem()`: that is the `ClipboardItem` an app gives to `Clipboard.write`, where an `image` would
-promise a write of text and image together, and `writeImage` replaces the item. Rust's is `Screen::clipboard_image`,
-and `TestStep::ClipboardImage` brings the image's `data:` URL from a real host. A test-driver extension without a
-corresponding GPUI control API.
-
 ## Test press position
 
 `app.press` takes `PressOptions.position`, a point in points from the view's top left corner (its middle when

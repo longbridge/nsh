@@ -19,8 +19,8 @@ use std::{
 use nsh_core::{
     JsonValue,
     element::{
-        Arg, CallbackRet, ClipboardImage, Exception, JsClass, JsError, JsHost, JsIn, JsKind,
-        JsOwned, JsValue, PropError, Registry, TsTypes,
+        Arg, CallbackRet, Exception, JsClass, JsError, JsHost, JsIn, JsKind, JsOwned, JsValue,
+        PropError, Registry, TsTypes,
     },
     host_channel::ModuleFake,
     prelude::*,
@@ -3622,13 +3622,6 @@ impl App {
     /// text alone has no `html`), `null` when it holds none.
     pub fn clipboard_item(&self) -> Result<Option<ClipboardItem>, JsError> {
         self.with(|app| app.clipboard_item())
-    }
-
-    /// The image on the clipboard now, as `Clipboard.readImage` gives it
-    /// (`url` is the `data:` URL the app copied it with), `null` when it holds
-    /// none.
-    pub fn clipboard_image(&self) -> Result<Option<ClipboardImage>, JsError> {
-        self.with(|app| app.clipboard_image())
     }
 
     /// `f` with the app as it is now (the batches that came applied); a

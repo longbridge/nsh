@@ -835,13 +835,6 @@ impl Model {
         setup.as_ref().and_then(|s| s.clipboard.item())
     }
 
-    /// The image on the test's clipboard (after [`Model::set_up`]).
-    pub fn clipboard_image(&self) -> Option<nsh_core::element::ClipboardImage> {
-        use nsh_core::clipboard::ClipboardBackend as _;
-        let setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
-        setup.as_ref().and_then(|s| s.clipboard.image())
-    }
-
     /// The picks the app asked for, in order (`app.picks`, after [`Model::set_up`]).
     pub fn picks(&self) -> Vec<nsh_core::picker::Pick> {
         let picker = self
@@ -1029,11 +1022,6 @@ pub trait Scene: Send + Sync {
         Ok(self
             .clipboard()?
             .map(|text| TestClipboardItem::new(text, None)))
-    }
-    /// The `data:` URL of the image on the test's clipboard; none in a scene
-    /// that keeps text only.
-    fn clipboard_image(&self) -> Result<Option<String>, String> {
-        Ok(None)
     }
     /// The app's storage's entries.
     fn storage(&self) -> Result<std::collections::BTreeMap<String, String>, String>;
@@ -1325,9 +1313,6 @@ impl Scene for Model {
     fn clipboard_item(&self) -> Result<Option<TestClipboardItem>, String> {
         Ok(Model::clipboard_item(self).map(|item| TestClipboardItem::new(item.text, item.html)))
     }
-    fn clipboard_image(&self) -> Result<Option<String>, String> {
-        Ok(Model::clipboard_image(self).map(|image| image.url))
-    }
     fn storage(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
         Ok(self.storage_entries())
     }
@@ -1546,7 +1531,6 @@ pub fn answer(model: &Model, step: &TestStep) -> Option<Result<serde_json::Value
             SceneQuery::ClipboardItem => {
                 Scene::clipboard_item(model).and_then(|item| json(to_value(item)))
             }
-            SceneQuery::ClipboardImage => Scene::clipboard_image(model).map(Value::from),
             SceneQuery::Storage => json(to_value(model.storage_entries())),
             SceneQuery::SetViewport { width, height } => model
                 .set_viewport(Size::new(Points(*width), Points(*height)))
@@ -1756,9 +1740,6 @@ impl Scene for RemoteScene {
     }
     fn clipboard_item(&self) -> Result<Option<TestClipboardItem>, String> {
         self.query(SceneQuery::ClipboardItem)
-    }
-    fn clipboard_image(&self) -> Result<Option<String>, String> {
-        self.query(SceneQuery::ClipboardImage)
     }
     fn storage(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
         self.query(SceneQuery::Storage)
@@ -2577,7 +2558,6 @@ impl Agent {
             TestStep::ClipboardItem => {
                 serde_json::to_value(self.scene.clipboard_item()?).map_err(|e| e.to_string())
             }
-            TestStep::ClipboardImage => self.scene.clipboard_image().map(Value::from),
             TestStep::HostSend { name, data } => done(
                 self.scene
                     .send_host_event(&name, data)
@@ -2839,7 +2819,6 @@ impl Agent {
             SceneQuery::ClipboardItem => {
                 scene.clipboard_item().and_then(|item| json(to_value(item)))
             }
-            SceneQuery::ClipboardImage => scene.clipboard_image().map(Value::from),
             SceneQuery::Storage => scene.storage().and_then(|e| json(to_value(e))),
             SceneQuery::SetViewport { width, height } => scene
                 .set_viewport(Size::new(Points(width), Points(height)))
@@ -5814,9 +5793,6 @@ mod tests {
         fn clipboard_item(&self) -> Result<Option<TestClipboardItem>, String> {
             Scene::clipboard_item(&*self.inner)
         }
-        fn clipboard_image(&self) -> Result<Option<String>, String> {
-            Scene::clipboard_image(&*self.inner)
-        }
         fn storage(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
             self.inner.storage()
         }
@@ -6723,10 +6699,7 @@ mod tests {
         drop(engine);
     }
 
-    /// A 3×2 PNG's signature and header.
-    const COPIED: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAAA=";
-
-    /// Buttons that copy text with its HTML, text only, and an image.
+    /// A button that copies text with its HTML, and one that copies text only.
     #[component]
     fn ClipboardCopier() -> impl IntoElement {
         view()
@@ -6745,15 +6718,10 @@ mod tests {
                     .on_press(|| drop(set_clipboard_text("plain")))
                     .child(text("Plain")),
             )
-            .child(
-                view()
-                    .on_press(|| set_clipboard_image(COPIED))
-                    .child(text("Image")),
-            )
     }
 
     #[test]
-    fn the_clipboard_reports_what_it_holds_in_local_and_remote_scenes() {
+    fn clipboard_item_reports_none_plain_text_and_html_in_local_and_remote_scenes() {
         let model = Arc::new(Model::default());
         let remote_model = model.clone();
         let remote = Arc::new(RemoteScene::new(move |step| {
@@ -6871,23 +6839,6 @@ mod tests {
                     value: serde_json::json!({ "text": "plain" }),
                 }
             );
-        }
-
-        // An image replaces the text, and is no item.
-        assert_eq!(
-            local_agent.take(TestStep::Press {
-                selector: "Image".into(),
-            }),
-            ok
-        );
-        for agent in [&local_agent, &remote_agent] {
-            assert_eq!(agent.take(TestStep::ClipboardItem), ok);
-            let image = StepOutcome::Done {
-                value: serde_json::json!(COPIED),
-            };
-            let query = SceneQuery::ClipboardImage;
-            assert_eq!(agent.take(TestStep::ClipboardImage), image);
-            assert_eq!(agent.take(TestStep::Scene { query }), image);
         }
 
         // Seeded via `TestEnvironment::clipboard`, the item holds that text alone.

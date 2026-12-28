@@ -998,9 +998,6 @@ pub enum TestStep {
     /// The item on the test's clipboard (`app.clipboardItem`): a
     /// [`TestClipboardItem`], or `null` when it holds none.
     ClipboardItem,
-    /// The image on the test's clipboard (`app.clipboardImage`): the `data:`
-    /// URL it was copied with, or `null` when it holds none.
-    ClipboardImage,
     /// The embedding app sends event `name` with `data` to the app
     /// (`app.host.send`; `nsh/host`'s `host.on`), then the app settles.
     HostSend {
@@ -1305,8 +1302,6 @@ pub enum SceneQuery {
     Clipboard,
     /// The item on the test's clipboard ([`TestClipboardItem`]), or `null`.
     ClipboardItem,
-    /// The `data:` URL of the image on the test's clipboard, or `null`.
-    ClipboardImage,
     /// The embedding app sends event `name` with `data` to the app
     /// ([`TestStep::HostSend`]).
     HostSend {

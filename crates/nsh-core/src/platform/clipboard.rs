@@ -146,6 +146,7 @@ pub fn decode_data_uri(uri: &str) -> Option<(&str, Vec<u8>)> {
 /// that keeps it as it is, a test's. `None`, with a warning, when it is not
 /// the base64 `data:` URI of an image, which platforms put on no clipboard
 /// either, or one of a format whose size [`image_size`] does not read (TIFF).
+#[doc(hidden)]
 pub fn kept_image(uri: &str) -> Option<ClipboardImage> {
     let bytes = decode_data_uri(uri)
         .filter(|(mime, _)| mime.starts_with("image/"))
@@ -168,6 +169,7 @@ pub fn kept_image(uri: &str) -> Option<ClipboardImage> {
 /// The answer to image read `id` ([`image_answer`]) of a clipboard that holds
 /// `image` as [`kept_image`] gave it; `has_only`: only whether it holds one
 /// was asked.
+#[doc(hidden)]
 pub fn kept_image_answer(id: u32, image: Option<&ClipboardImage>, has_only: bool) -> EventPayload {
     let mut fields = vec![
         ("id", PayloadValue::Number(f64::from(id))),

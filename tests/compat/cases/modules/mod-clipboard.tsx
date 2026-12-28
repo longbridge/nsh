@@ -5,9 +5,6 @@
 import { Text, View, signal } from "nsh";
 import { Clipboard } from "nsh";
 
-const DOT =
-  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
-
 function App() {
   const calls = signal("not called");
   const failed = signal("none");
@@ -21,7 +18,9 @@ function App() {
         testID="copy"
         onPress={() => {
           Clipboard.writeText("Copied text");
-          Clipboard.writeImage(DOT);
+          Clipboard.writeImage(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+          );
           const reads = [Clipboard.readText(), Clipboard.hasText(), Clipboard.readImage(), Clipboard.hasImage(), Clipboard.readFiles()];
           for (const read of reads) read.catch((e) => failed.set(String(e)));
           calls.set(`${reads.filter((r) => typeof r.then === "function").length} promises`);
@@ -39,9 +38,6 @@ function App() {
         }}
       >
         <Text>Copy HTML</Text>
-      </View>
-      <View testID="copy-image" onPress={() => Clipboard.writeImage(DOT)}>
-        <Text>Copy image</Text>
       </View>
     </View>
   );
