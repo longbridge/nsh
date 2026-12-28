@@ -297,6 +297,12 @@ class Node {
     this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1);
     this.parentNode = null;
   }
+  appendChild(child) {
+    this.append(child);
+  }
+  replaceChild(node, child) {
+    child.replaceWith(node);
+  }
   replaceWith(other) {
     this.parentNode.insertBefore(other, this);
     this.remove();

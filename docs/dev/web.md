@@ -1084,7 +1084,7 @@ browsers' touches into what phones report:
   size, which hides nothing in a browser, so such a view is no stop (`tabindex=-1` where the browser would stop at it
   without one: a link's `<a href>`, a `web={{ element }}` button), nor is an input's field there (`fieldStop`:
   `tabindex=-1` while its view or its content box has no area), as on macOS (`NshView::seen_by_keys`). A view that is
-  shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a view a `zIndex` moved after its siblings in the DOM, which keeps its place in the core's tree order (`MountItem::TreeOrder`, `op_tord`, #6276), for a shown overlay's content, which follows the view the core places it after (`tabAfter`, `overlayTab`, as `nsh_core::input::tab_order` does: a popover's content right after its trigger), and a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
+  shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a view a `zIndex` moved after its siblings in the DOM, which keeps its place in the core's tree order (`MountItem::TreeOrder`, `op_tord`, #6276), for a shown overlay's content, which follows the view the core places it after (`tabAfter`, `overlayTab`, as `nsh_core::input::tab_order` does: a popover's content right after its trigger; as the focus leaves the page, the stops the DOM still has on the way are `inert`, or the outermost scroll view around them, which a browser would stop at once it has no stop in it, and so are the scroll views without a stop that the tree has on its other side), and a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
   `screenOrder`): where the browser takes
   `reading-flow` (Chromium), it is read in the order it is on screen (`orderReading`: `reading-order` on its children,
   the DOM, which is also their paint order, left alone but in a selectable view as a selection starts, `orderSelecting`), as a list's recycled cells are not in their rows' order in it; `focus:` states follow the keyboard focus (`focus-visible:` while it shows, as the browser's `:focus-visible`), and
@@ -1353,7 +1353,8 @@ as the scroll bar is; a shift set from `scroll` events would trail it by a frame
 range of travel, with no breadth across it, so it takes no pointer events, at `z-index: 5` above the other cells. The
 list isolates that z-index (`nsh-sticky`): as natively, a sticky cell never covers the views after the list, such as a
 bar the content scrolls under. The next sticky cell's track starts where it pushes the cell out, the last one's ends
-with the content, and a cell no longer sticky goes back to its frame. A `bottom` / `right` sticky cell's track instead
+with the content, and a cell no longer sticky goes back to its frame (a cell with the focus in it keeps it both ways:
+`placeFocused`, which also puts the offsets back where Chromium's `moveBefore` scrolled to the focus). A `bottom` / `right` sticky cell's track instead
 runs from its containing block's start to its place, led by a spacer to that place, and the cell sticks with
 `bottom` / `right`; its range travels backwards (`placeTrack`). Entering a track cancels any frame
 animation already running on the cell, so its content coordinates cannot override the sticky insets. The cells of a
