@@ -14827,23 +14827,33 @@ class Player {
    * `onMouseMove` of the views under the mouse and the views they are in
    * (inside out), with or without a button down. Mouse motion follows the
    * hit view, even during pointer capture. The engine keeps the latest
-   * per view for the frame. A view the content brought under the mouse
-   * (`_brought`; `brought`: there is one) hears its first move whether or not
-   * it listens: a tooltip waits for that (`MouseRest` on the desktops).
+   * per view for the frame.
    */
   mouseMoved(e) {
     if (e.pointerType !== "mouse" || !(this.mouseTracked.size || this.brought)) return;
     const target = document.elementFromPoint(e.clientX, e.clientY);
     if (!target || !this.root.contains(target)) return;
-    const moved = !this.atRest(e);
+    if (this.brought && !this.atRest(e)) this.firstMove(e, target);
     for (const el of this.ancestors(this.viewOf(target))) {
-      const first = moved && !!el._brought;
-      if (first) el._brought = false;
-      else if (!el._events?.has("onMouseMove")) continue;
-      const payload = this.mouseEvent(el, e, first);
+      if (!el._events?.has("onMouseMove")) continue;
+      const payload = this.mouseEvent(el, e);
       if (payload) this.event(el._id, "onMouseMove", payload);
     }
-    if (moved) this.brought = false;
+  }
+
+  /**
+   * The mouse's first move, over `target`, since the content brought views
+   * under it (`_brought`; `brought`: there is one): they hear it also when they
+   * do not listen to moves, for a tooltip waits for it (`MouseRest` on the
+   * desktops).
+   */
+  firstMove(e, target) {
+    this.brought = false;
+    for (const el of this.ancestors(this.viewOf(target))) {
+      if (!el._brought) continue;
+      el._brought = false;
+      if (!el._events.has("onMouseMove")) this.event(el._id, "onMouseMove", this.mouseEvent(el, e, true));
+    }
   }
 
   /**

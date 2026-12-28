@@ -4189,6 +4189,7 @@ fn set_hovered(
         surface.input.hover_target.borrow_mut().take();
     }
     let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
+    surface.input.rest.hovered(&old, &views, listening);
     let (left, entered) = input::hover_changes(&old, &views);
     for v in left {
         set_state(surface, v, HOVERED, false);
@@ -4302,14 +4303,20 @@ fn hover_event(
     button: Option<MouseButton>,
     pen: Option<PenPointer>,
 ) {
-    let (id, hears) = {
+    let (id, listens) = {
         let s = view.state();
-        (s.id, surface.input.rest.hears(s.id, s.events, kind))
+        (s.id, s.events.contains(kind))
     };
-    if hears {
+    if listens {
         let payload = mouse_payload(surface, view, at, modifiers, button, pen);
         surface.event(id, kind, payload);
     }
+}
+
+/// `view`'s id and what it listens to.
+fn listening(view: &NshView) -> (NodeId, nsh_core::EventMask) {
+    let s = view.state();
+    (s.id, s.events)
 }
 
 /// `onMouseMove` of the views under the pointer at `(x, y)` (root
@@ -4324,8 +4331,15 @@ fn mouse_moved(
     button: Option<MouseButton>,
     pen: Option<PenPointer>,
 ) {
-    let rest = &surface.input.rest;
-    if surface.input.mouse_tracked.borrow().is_empty() && !rest.is_awaited() {
+    let input = &surface.input;
+    if input.rest.is_first_move() {
+        let brought = input.rest.first_move(&input.hovered.borrow(), listening);
+        for view in &brought {
+            let payload = mouse_payload(surface, view, (x, y), modifiers, button, pen);
+            surface.event(view.state().id, EventKind::MouseMove, payload);
+        }
+    }
+    if surface.input.mouse_tracked.borrow().is_empty() {
         return;
     }
     let Some(hit) = pick(&surface.input_root(), x, y, true) else {
@@ -4334,7 +4348,7 @@ fn mouse_moved(
     for view in chain(&hit.view) {
         let id = {
             let state = view.state();
-            if !rest.hears(state.id, state.events, EventKind::MouseMove) {
+            if !state.events.contains(EventKind::MouseMove) {
                 continue;
             }
             state.id
@@ -4342,7 +4356,6 @@ fn mouse_moved(
         let payload = mouse_payload(surface, &view, (x, y), modifiers, button, pen);
         surface.event(id, EventKind::MouseMove, payload);
     }
-    rest.told();
 }
 
 /// `onMouseUp` of the views under the pointer at `(x, y)` (root coordinates)

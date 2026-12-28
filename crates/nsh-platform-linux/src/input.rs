@@ -3550,6 +3550,7 @@ fn thumb_cursor(surface: &Surface, view: Option<&NshView>, on_thumb: bool) {
 /// `pointerleave` / `pointerenter`.
 fn set_hovered(surface: &Surface, views: Vec<NshView>, x: f32, y: f32) {
     let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
+    surface.input.rest.hovered(&old, &views, listening);
     let (left, entered) = input::hover_changes(&old, &views);
     let state = surface
         .input
@@ -3721,14 +3722,20 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
 /// position just before (listening to `onMouseMove` makes a view
 /// hoverable), so a move does not pick again.
 fn mouse_moved(surface: &Surface, x: f32, y: f32, state: gdk::ModifierType) {
-    if surface.input.mouse_tracked.borrow().is_empty() && !surface.input.rest.is_awaited() {
+    let input = &surface.input;
+    if input.rest.is_first_move() {
+        let brought = input.rest.first_move(&input.hovered.borrow(), listening);
+        for view in &brought {
+            tell_mouse(surface, view, EventKind::MouseMove, x, y, state);
+        }
+    }
+    if surface.input.mouse_tracked.borrow().is_empty() {
         return;
     }
     let hovered = surface.input.hovered.borrow().clone();
     for view in &hovered {
         mouse_event(surface, view, EventKind::MouseMove, x, y, state);
     }
-    surface.input.rest.told();
 }
 
 /// `onMouseUp` of the views under the mouse at `(x, y)` (root coordinates)
@@ -3883,17 +3890,30 @@ fn mouse_event(
     y: f32,
     state: gdk::ModifierType,
 ) {
-    let rest = &surface.input.rest;
-    let (id, hears) = {
-        let s = view.state();
-        (s.id, rest.hears(s.id, s.events, kind))
-    };
-    if !hears {
-        return;
+    let listens = view.state().events.contains(kind);
+    if listens {
+        tell_mouse(surface, view, kind, x, y, state);
     }
+}
+
+/// `view`'s id and what it listens to.
+fn listening(view: &NshView) -> (NodeId, nsh_core::EventMask) {
+    let s = view.state();
+    (s.id, s.events)
+}
+
+fn tell_mouse(
+    surface: &Surface,
+    view: &NshView,
+    kind: EventKind,
+    x: f32,
+    y: f32,
+    state: gdk::ModifierType,
+) {
     let button = pressed_button(surface, state);
     let event = mouse_at(&event_root(surface), view, (x, y), modifiers(state), button)
-        .at_rest(rest.is_at_rest());
+        .at_rest(surface.input.rest.is_at_rest());
+    let id = view.state().id;
     surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
 }
 

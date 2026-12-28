@@ -1006,58 +1006,96 @@ pub fn hover_changes<'a, V: PartialEq>(
 /// content brought under it. Such a view hears the mouse's first move on it
 /// whether or not it listens to moves, for the tooltip that waits for one:
 /// asking for it would mount events for every trigger a scroll takes through
-/// under the mouse. For the backends.
+/// under the mouse. For the backends; while the mouse moves on from view to
+/// view, each call here is one comparison.
 #[doc(hidden)]
 #[derive(Default)]
 pub struct MouseRest {
-    at_rest: Cell<bool>,
+    last: Cell<LastMoved>,
+    /// Empty after [`LastMoved::Mouse`].
     brought: RefCell<Vec<NodeId>>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum LastMoved {
+    #[default]
+    Mouse,
+    Content,
+    /// The mouse, for the first time since the content brought views under it.
+    MouseFirst,
 }
 
 impl MouseRest {
     /// The content moved, or an event tells of the mouse where it is already.
     pub fn rest(&self) {
-        self.at_rest.set(true);
+        self.last.set(LastMoved::Content);
     }
 
     /// The mouse moved.
+    #[inline]
     pub fn moved(&self) {
-        self.at_rest.set(false);
+        if self.is_at_rest() {
+            self.last.set(match self.brought.borrow().is_empty() {
+                true => LastMoved::Mouse,
+                false => LastMoved::MouseFirst,
+            });
+        }
     }
 
     /// Whether the content moved last.
+    #[inline]
     pub fn is_at_rest(&self) -> bool {
-        self.at_rest.get()
+        self.last.get() == LastMoved::Content
     }
 
-    /// Whether a view may hear a move without listening.
-    pub fn is_awaited(&self) -> bool {
-        !self.brought.borrow().is_empty()
+    /// Whether the mouse's move is its first since the content brought views
+    /// under it ([`first_move`](Self::first_move)). Not while the mouse rests:
+    /// a modifier key is told as a move.
+    #[inline]
+    pub fn is_first_move(&self) -> bool {
+        self.last.get() == LastMoved::MouseFirst
     }
 
-    /// Whether view `id`, which listens to `events`, hears `kind`:
-    /// `onMouseEnter`, `onMouseMove` or `onMouseLeave`.
-    pub fn hears(&self, id: NodeId, events: EventMask, kind: EventKind) -> bool {
-        let listens = events.contains(kind);
+    /// The views under the mouse went from `old` to `new`; `listening` gives a
+    /// view's id and what it listens to.
+    #[inline]
+    pub fn hovered<V: PartialEq>(
+        &self,
+        old: &[V],
+        new: &[V],
+        listening: impl Fn(&V) -> (NodeId, EventMask),
+    ) {
+        if self.last.get() == LastMoved::Mouse {
+            return;
+        }
         let mut brought = self.brought.borrow_mut();
-        let known = brought.iter().position(|&b| b == id);
-        match (kind, known) {
-            (EventKind::MouseEnter, None) if listens && self.is_at_rest() => brought.push(id),
-            (EventKind::MouseLeave, Some(i)) => {
-                brought.swap_remove(i);
-            }
-            (EventKind::MouseMove, Some(_)) => return listens || !self.is_at_rest(),
-            _ => {}
+        brought.retain(|&id| new.iter().any(|view| listening(view).0 == id));
+        if self.is_at_rest() {
+            let came = new
+                .iter()
+                .filter(|view| !old.contains(view))
+                .map(&listening);
+            let heard = came.filter(|(_, events)| events.contains(EventKind::MouseEnter));
+            brought.extend(heard.map(|(id, _)| id));
         }
-        listens
     }
 
-    /// Every view under the mouse was asked whether it hears a move: no
-    /// other waits for one, also none that went without a word.
-    pub fn told(&self) {
-        if !self.is_at_rest() {
-            self.brought.borrow_mut().clear();
-        }
+    /// Those of the views under the mouse (`hovered`) that hear its first move
+    /// ([`is_first_move`](Self::is_first_move)) without listening to moves.
+    pub fn first_move<V: Clone>(
+        &self,
+        hovered: &[V],
+        listening: impl Fn(&V) -> (NodeId, EventMask),
+    ) -> Vec<V> {
+        self.last.set(LastMoved::Mouse);
+        let mut brought = self.brought.borrow_mut();
+        let first = |view: &&V| {
+            let (id, events) = listening(view);
+            brought.contains(&id) && !events.contains(EventKind::MouseMove)
+        };
+        let first = hovered.iter().filter(first).cloned().collect();
+        brought.clear();
+        first
     }
 }
 
@@ -2588,31 +2626,38 @@ mod tests {
 
     #[test]
     fn a_view_the_content_brings_hears_the_mouses_first_move() {
-        use EventKind::{MouseEnter, MouseLeave, MouseMove};
-        let mut events = EventMask::default();
-        events.set(MouseEnter, true);
+        // View 8 listens to moves as well, and 9 to none of the mouse's events.
+        let listening = |&id: &NodeId| {
+            let mut events = EventMask::default();
+            events.set(EventKind::MouseEnter, id != 9);
+            events.set(EventKind::MouseMove, id == 8);
+            (id, events)
+        };
         let rest = MouseRest::default();
         // The mouse came itself: only what the view listens to.
-        assert!(rest.hears(2, events, MouseEnter));
-        assert!(!rest.hears(2, events, MouseMove));
+        rest.hovered(&[], &[2], listening);
+        assert!(!rest.is_first_move());
         rest.rest();
-        for id in [3, 4, 5] {
-            assert!(rest.hears(id, events, MouseEnter));
-        }
-        assert!(!rest.hears(4, events, MouseLeave));
+        rest.hovered(&[2], &[3, 4, 8, 9, 2], listening);
         // A modifier key is told as a move where the mouse rests.
-        assert!(!rest.hears(3, events, MouseMove));
-        rest.told();
-        // The content moved again before the mouse's move was told.
+        assert!(!rest.is_first_move());
+        // The content moved again before the mouse's move was told: 4 went.
         rest.moved();
+        assert!(rest.is_first_move());
         rest.rest();
+        rest.hovered(&[3, 4, 8, 9, 2], &[3, 8, 9, 2], listening);
         rest.moved();
-        assert!(rest.hears(3, events, MouseMove));
-        assert!(!rest.hears(4, events, MouseMove));
-        // 5 is not under the mouse any more.
-        rest.told();
-        assert!(!rest.is_awaited());
-        assert!(!rest.hears(3, events, MouseMove));
+        // The mouse's own move may take it to 4.
+        rest.hovered(&[3, 8, 9, 2], &[4, 3, 8, 9, 2], listening);
+        assert!(rest.is_first_move());
+        assert_eq!(rest.first_move(&[4, 3, 8, 9, 2], listening), [3]);
+        assert!(!rest.is_first_move());
+        // The content moved, and brought no view that listens.
+        rest.rest();
+        rest.hovered(&[4, 3, 8, 9, 2], &[3, 8, 2], listening);
+        rest.hovered(&[3, 8, 2], &[9, 3, 8, 2], listening);
+        rest.moved();
+        assert!(!rest.is_first_move());
     }
 
     #[test]

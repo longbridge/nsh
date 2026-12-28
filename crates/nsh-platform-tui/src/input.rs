@@ -588,11 +588,13 @@ impl Pointer {
                 if view.tracked & bit != 0 {
                     cx.control.set_states(id, view.states);
                 }
-                if self.rest.hears(id, view.events, event) && heard {
+                if heard && view.events.contains(event) {
                     cx.control.dispatch_event(id, event, payload);
                 }
             }
         }
+        self.rest
+            .hovered(&self.hovered, &hovered, listening(cx.tree));
         self.hovered = hovered;
         changed
     }
@@ -707,17 +709,22 @@ impl Pointer {
         self.rest.moved();
         let rehovered = self.hover_under(&mut cx);
         if matches!(mouse.kind, MouseKind::Move) {
+            if self.rest.is_first_move() {
+                for id in self.rest.first_move(&self.hovered, listening(cx.tree)) {
+                    let payload = self.mouse_event(id, &cx);
+                    cx.control.dispatch_event(id, EventKind::MouseMove, payload);
+                }
+            }
             for &id in &self.hovered {
                 if cx
                     .tree
                     .get(id)
-                    .is_some_and(|view| self.rest.hears(id, view.events, EventKind::MouseMove))
+                    .is_some_and(|view| view.events.contains(EventKind::MouseMove))
                 {
                     let payload = self.mouse_event(id, &cx);
                     cx.control.dispatch_event(id, EventKind::MouseMove, payload);
                 }
             }
-            self.rest.told();
         }
         let PointerContext {
             area,
@@ -1087,6 +1094,17 @@ pub(crate) fn dispatch(
             clicks: press.clicks,
         }),
     );
+}
+
+/// A view's id and what it listens to.
+fn listening(tree: &Mounter) -> impl Fn(&NodeId) -> (NodeId, nsh_core::EventMask) {
+    |&id| {
+        (
+            id,
+            tree.get(id)
+                .map_or_else(Default::default, |view| view.events),
+        )
+    }
 }
 
 fn pan_event(tree: &Mounter, control: &EngineControl, id: NodeId, kind: EventKind, drag: &Drag) {

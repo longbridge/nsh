@@ -3264,7 +3264,14 @@ fn mouse_moved(
     modifiers: Modifiers,
     button: Option<nsh_core::MouseButton>,
 ) {
-    if surface.input.mouse_tracked.borrow().is_empty() && !surface.input.rest.is_awaited() {
+    let input = &surface.input;
+    if input.rest.is_first_move() {
+        let brought = input.rest.first_move(&input.hovered.borrow(), listening);
+        for view in &brought {
+            tell_mouse(surface, view, EventKind::MouseMove, at, modifiers, button);
+        }
+    }
+    if surface.input.mouse_tracked.borrow().is_empty() {
         return;
     }
     let Some(hit) = hit else {
@@ -3273,7 +3280,6 @@ fn mouse_moved(
     for view in chain(&hit.view) {
         mouse_event(surface, &view, EventKind::MouseMove, at, modifiers, button);
     }
-    surface.input.rest.told();
 }
 
 /// `kind` (`onMouseEnter`, `onMouseLeave`, `onMouseMove`) of `view`, if it
@@ -3282,18 +3288,30 @@ fn mouse_event(
     surface: &Surface,
     view: &NshView,
     kind: EventKind,
+    at: (f32, f32),
+    modifiers: Modifiers,
+    button: Option<nsh_core::MouseButton>,
+) {
+    let listens = view.state().events.contains(kind);
+    if listens {
+        tell_mouse(surface, view, kind, at, modifiers, button);
+    }
+}
+
+/// `view`'s id and what it listens to.
+fn listening(view: &NshView) -> (NodeId, nsh_core::EventMask) {
+    let s = view.state();
+    (s.id, s.events)
+}
+
+fn tell_mouse(
+    surface: &Surface,
+    view: &NshView,
+    kind: EventKind,
     (x, y): (f32, f32),
     modifiers: Modifiers,
     button: Option<nsh_core::MouseButton>,
 ) {
-    let rest = &surface.input.rest;
-    let id = {
-        let s = view.state();
-        if !rest.hears(s.id, s.events, kind) {
-            return;
-        }
-        s.id
-    };
     let (location_x, location_y) = local(view, x, y);
     let event = nsh_core::MouseEvent::new(
         nsh_core::geometry::point(Points(location_x), Points(location_y)),
@@ -3301,7 +3319,8 @@ fn mouse_event(
         modifiers.core(),
         button,
     )
-    .at_rest(rest.is_at_rest());
+    .at_rest(surface.input.rest.is_at_rest());
+    let id = view.state().id;
     surface.event(id, kind, EventPayload::Mouse(event));
 }
 
@@ -3464,6 +3483,7 @@ fn set_hovered(
     button: Option<nsh_core::MouseButton>,
 ) {
     let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
+    surface.input.rest.hovered(&old, &views, listening);
     let (left, entered) = input::hover_changes(&old, &views);
     for v in left {
         set_state(surface, v, HOVERED, false);
