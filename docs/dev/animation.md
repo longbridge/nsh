@@ -125,6 +125,8 @@
   the content of those that changed size). The platforms know nothing of the scope: before handing out the batch,
   the core leads each run of frames with the layout animation it takes, an empty one for the rest
   (`core/layout_scope.rs`), as the platforms animate a frame with the last `MountItem::LayoutAnimation` before it.
+  Views that were out of the tree and come back in that commit (a reveal's content opening again) take their frames
+  at once, as new views do; views that move in the tree animate.
   With reduced motion the core plays neither kind, except on `LayoutCurve::Keyboard`: the system still slides its
   keyboard in, and what makes room for it moves along (`Core::layout_animates`). A commit's animation then goes out
   without its phases, as the browser runtime ends `configureNext` (`onEnd`) with the batch it comes in.

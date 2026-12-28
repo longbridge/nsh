@@ -2572,6 +2572,9 @@ pub struct Core<M: TextEngine> {
     resized: Vec<Key>,
     /// Nodes that lost a child while `scoped_layout` waits.
     restructured: Vec<Key>,
+    /// Nodes inserted with a view made before, from outside the tree, while
+    /// `scoped_layout` waits or is about to.
+    put_back: Vec<Key>,
     /// The nodes whose padding or margin uses `env()` (`Node::env`).
     env_styled: rustc_hash::FxHashSet<NodeId>,
     /// The nodes whose corners follow their parent's (`Node::parent_corners`).

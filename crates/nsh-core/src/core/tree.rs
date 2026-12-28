@@ -746,6 +746,9 @@ impl<M: TextEngine> Core<M> {
                     self.hold_back(scope, child)
                 }
             {
+                if old_parent == NO_KEY {
+                    self.note_put_back(child);
+                }
                 self.ensure_created(child);
                 self.note_created_child(parent, child, pos);
                 if self.hold_hidden_modal(child) {

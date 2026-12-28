@@ -18,8 +18,11 @@
 //! move its children. A view that gained or lost a child in that commit
 //! does not carry the change into its content: its children moved because
 //! of that (a list that updates under a header that collapses), not
-//! because of the scoped node. Insertions and removals are not scoped: a scoped
-//! animation animates frames only (its `update`). A commit that also
+//! because of the scoped node. Nor do those of a view put back into the tree
+//! with what is in it (a reveal's content, out while the region was closed):
+//! the frames they have are from before they left, and what changed since is
+//! not this change's doing (#8703). Insertions and removals are not scoped: a
+//! scoped animation animates frames only (its `update`). A commit that also
 //! animates its whole layout (a layout animation at the root) animates
 //! every frame with that one.
 //!
@@ -32,9 +35,11 @@ use crate::{LayoutAnimation, LayoutCurve, LayoutTransition, MountItem, NodeId, t
 
 /// A node whose change animates the frames it moves, with `transition`.
 struct Scope {
+    /// `NO_KEY` when it was put back in this commit, or is in a view that
+    /// was: nothing in it animates.
     key: Key,
-    /// Its ancestors, nearest first; none when it animates its own frame
-    /// alone.
+    /// Its ancestors, nearest first, from the parent of the outermost view
+    /// put back; none when it animates its own frame alone.
     ancestors: Vec<Key>,
     transition: LayoutTransition,
 }
@@ -54,12 +59,14 @@ impl<M: TextEngine> Core<M> {
     /// Node `id`'s change animates the frames it moves in the next commit
     /// with `transition`.
     pub(super) fn scope_layout_animation(&mut self, id: NodeId, transition: LayoutTransition) {
+        self.expect_layout_animation();
         self.scoped_layout.push((id, transition, false));
     }
 
     /// Node `id`'s own frame (and its subtree's) animates in the next
     /// commit with `transition`, and nothing it moves.
     pub(super) fn scope_frame_animation(&mut self, id: NodeId, transition: LayoutTransition) {
+        self.expect_layout_animation();
         self.scoped_layout.push((id, transition, true));
     }
 
@@ -81,15 +88,64 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// The ops about to be applied animate a layout
+    /// ([`crate::TakenOps::animates_layout`]), maybe after what they insert.
+    #[doc(hidden)]
+    pub fn expect_layout_animation(&self) {
+        self.components.executor.layout_asked.set(true);
+    }
+
+    /// Node `key`, in no native view, is about to be put in one: noted
+    /// when it has a view already and this commit has a layout animation,
+    /// waiting or still in line.
+    #[inline]
+    pub(super) fn note_put_back(&mut self, key: Key) {
+        if self.components.executor.layout_asked.get() {
+            self.note_put_back_animated(key);
+        }
+    }
+
+    /// Out of line: every insert goes through [`Self::note_put_back`].
+    #[cold]
+    #[inline(never)]
+    fn note_put_back_animated(&mut self, key: Key) {
+        if self.nodes[key as usize].created {
+            self.put_back.push(key);
+        }
+    }
+
+    /// Takes the nodes put back into the tree in this commit, sorted: those
+    /// noted, but the ones that showed until it (it took them out and
+    /// inserted them elsewhere), which move from where they were.
+    fn take_put_back(&mut self) -> Vec<Key> {
+        let mut put_back = std::mem::take(&mut self.put_back);
+        if put_back.is_empty() {
+            return put_back;
+        }
+        let mut taken_out: Vec<Key> = (self.mount.iter())
+            .filter_map(|item| match item {
+                MountItem::Remove { id } => self.key(*id).ok(),
+                _ => None,
+            })
+            .collect();
+        taken_out.sort_unstable();
+        put_back.retain(|key| taken_out.binary_search(key).is_err());
+        put_back.sort_unstable();
+        put_back
+    }
+
     /// Leads each run of frames in the batch with the layout animation it
     /// takes: a scope's for the frames its node moves, an empty one for
     /// the others. Nothing while no scope waits, or when the batch animates
     /// all of its layout already.
     pub(super) fn split_scoped_frames(&mut self) {
+        self.components.executor.layout_asked.set(false);
         if self.scoped_layout.is_empty() {
+            self.put_back.clear();
             return;
         }
         let requested = std::mem::take(&mut self.scoped_layout);
+        let mut put_back = self.take_put_back();
         let mut resized = std::mem::take(&mut self.resized);
         let mut restructured = std::mem::take(&mut self.restructured);
         if self
@@ -101,17 +157,27 @@ impl<M: TextEngine> Core<M> {
             self.resized = resized;
             restructured.clear();
             self.restructured = restructured;
+            put_back.clear();
+            self.put_back = put_back;
             return;
         }
         let scopes: Vec<Scope> = requested
             .into_iter()
             .filter_map(|(id, transition, own)| {
-                let key = self.key(id).ok()?;
+                let mut key = self.key(id).ok()?;
                 let mut ancestors = Vec::new();
-                let mut k = self.nodes[key as usize].parent;
-                while !own && k != NO_KEY {
-                    ancestors.push(k);
-                    k = self.nodes[k as usize].parent;
+                let mut k = key;
+                while k != NO_KEY && !(own && put_back.is_empty()) {
+                    let parent = self.nodes[k as usize].parent;
+                    // In what is put back, only what that moves animates.
+                    if put_back.binary_search(&k).is_ok() {
+                        key = NO_KEY;
+                        ancestors.clear();
+                    }
+                    if !own && parent != NO_KEY {
+                        ancestors.push(parent);
+                    }
+                    k = parent;
                 }
                 Some(Scope {
                     key,
@@ -144,7 +210,7 @@ impl<M: TextEngine> Core<M> {
                     let wanted = self.key(id).ok().and_then(|key| {
                         scopes
                             .iter()
-                            .find(|s| self.moves(s, key, &resized))
+                            .find(|s| self.moves(s, key, &resized, &put_back))
                             .map(|s| s.transition)
                     });
                     if wanted != current {
@@ -168,18 +234,24 @@ impl<M: TextEngine> Core<M> {
         self.resized = resized;
         restructured.clear();
         self.restructured = restructured;
+        put_back.clear();
+        self.put_back = put_back;
     }
 
     /// Whether `scope`'s change moves the frame of `key`: `key` is in its
     /// subtree, or reached from one of its ancestors' children through
-    /// views that changed size and kept their children.
-    fn moves(&self, scope: &Scope, key: Key, resized: &[Key]) -> bool {
+    /// views that changed size and kept their children. Neither for a view
+    /// put back into the tree in this commit, or one in it.
+    fn moves(&self, scope: &Scope, key: Key, resized: &[Key], put_back: &[Key]) -> bool {
         let mut k = key;
         // Every view between `key` and `k` changed size.
         let mut carried = true;
         loop {
             if k == scope.key {
                 return true;
+            }
+            if put_back.binary_search(&k).is_ok() {
+                return false;
             }
             let parent = self.nodes[k as usize].parent;
             if parent == NO_KEY {

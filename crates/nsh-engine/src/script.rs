@@ -788,14 +788,19 @@ mod imp {
             self.host.animations_finished(finished);
         }
 
-        pub(crate) fn take_ops(&self, out: &mut Vec<Op>, runs: &mut Vec<std::ops::Range<usize>>) {
-            crate::append_taken(out, runs, self.host.take_ops());
+        pub(crate) fn take_ops(
+            &self,
+            out: &mut Vec<Op>,
+            runs: &mut Vec<std::ops::Range<usize>>,
+        ) -> bool {
+            let animates = crate::append_taken(out, runs, self.host.take_ops());
             if self.exit_requested.replace(false) {
                 out.push(Op::Command {
                     id: nsh_core::ROOT_ID,
                     command: nsh_core::Command::ExitApp,
                 });
             }
+            animates
         }
 
         pub(crate) fn run_posted(&self) {
@@ -1009,7 +1014,11 @@ mod stub {
             match *self {}
         }
 
-        pub(crate) fn take_ops(&self, _: &mut Vec<Op>, _: &mut Vec<std::ops::Range<usize>>) {
+        pub(crate) fn take_ops(
+            &self,
+            _: &mut Vec<Op>,
+            _: &mut Vec<std::ops::Range<usize>>,
+        ) -> bool {
             match *self {}
         }
 

@@ -327,8 +327,12 @@ impl Script {
     pub(crate) fn animations_finished(&self, finished: &[nsh_core::animation::Finished]) {
         self.0.animations_finished(finished);
     }
-    pub(crate) fn take_ops(&self, out: &mut Vec<Op>, runs: &mut Vec<std::ops::Range<usize>>) {
-        crate::append_taken(out, runs, self.0.take_ops());
+    pub(crate) fn take_ops(
+        &self,
+        out: &mut Vec<Op>,
+        runs: &mut Vec<std::ops::Range<usize>>,
+    ) -> bool {
+        crate::append_taken(out, runs, self.0.take_ops())
     }
     pub(crate) fn run_posted(&self) {
         self.0.run_posted();

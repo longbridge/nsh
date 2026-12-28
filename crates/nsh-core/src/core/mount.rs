@@ -268,6 +268,7 @@ impl<M: TextEngine> Core<M> {
             for (idx, &child) in children.iter().enumerate() {
                 let c = &self.nodes[child as usize];
                 if c.layout.is_some() && !c.is_overlay() && !self.hold_back(scope, child) {
+                    self.note_put_back(child);
                     self.ensure_created(child);
                     if self.nodes[child as usize].created {
                         created_end = idx as u32 + 1;
@@ -289,6 +290,7 @@ impl<M: TextEngine> Core<M> {
             for (idx, child) in ordered {
                 let c = &self.nodes[child as usize];
                 if c.layout.is_some() && !c.is_overlay() && !self.hold_back(scope, child) {
+                    self.note_put_back(child);
                     self.ensure_created(child);
                     let c = &self.nodes[child as usize];
                     if c.created && c.stack_rank() == (0, false) {

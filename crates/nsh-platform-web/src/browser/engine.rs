@@ -69,6 +69,7 @@ impl Host for Runtime {
             .borrow_mut()
             .take(0, &mut taken.runs);
         taken.ops = std::mem::take(&mut *self.bindings.ops.borrow_mut());
+        taken.animates_layout = self.bindings.animates_layout.take();
         taken
     }
     fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload) {

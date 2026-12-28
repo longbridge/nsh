@@ -40,6 +40,8 @@ pub(super) struct Bindings {
     pub(super) ops: RefCell<Vec<Op>>,
     /// Where in `ops` each run of one component's props begins and ends.
     pub(super) prop_runs: RefCell<nsh_core::PropRuns>,
+    /// Whether `ops` has a layout animation.
+    pub(super) animates_layout: Cell<bool>,
     pub(super) posts: RefCell<Posts>,
     pub(super) system: RefCell<System>,
     pub(super) classes: RefCell<Vec<&'static ClassDef>>,
@@ -81,6 +83,7 @@ impl Bindings {
             frames: RefCell::default(),
             ops: RefCell::default(),
             prop_runs: RefCell::default(),
+            animates_layout: Cell::default(),
             posts: RefCell::new(Posts::new()),
             system: RefCell::default(),
             classes: RefCell::default(),

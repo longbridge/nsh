@@ -609,6 +609,10 @@ pub(crate) struct Executor {
     pub(crate) quit: Rc<RefCell<super::quit::QuitListeners>>,
     /// The quit listeners' work still running ([`crate::Core::start_quit`]).
     pub(crate) quitting: Rc<std::cell::Cell<usize>>,
+    /// The next commit has a layout animation: one that waits, or one asked
+    /// for whose command is still in line
+    /// ([`super::ElementRef::animate_layout`]), behind what it animates.
+    pub(crate) layout_asked: Cell<bool>,
     /// The JS calls of an `async fn` into Rust still running (a native
     /// module's or a class's): what they wait on answers from elsewhere.
     pub(crate) calls: Rc<std::cell::Cell<usize>>,

@@ -47,6 +47,8 @@ pub(crate) struct Shared {
     /// Where in `ops` each run of one component's props begins and ends:
     /// the ops one element update wrote together, as only the writer knows.
     pub(crate) prop_runs: RefCell<nsh_core::PropRuns>,
+    /// Whether `ops` has a layout animation.
+    pub(crate) animates_layout: Cell<bool>,
     /// Whether the app may answer an input's edit by writing the text the
     /// input had, which queues no op ([`Host::take_ops`] looks for it).
     pub(crate) watches_texts: Cell<bool>,
@@ -1030,6 +1032,7 @@ impl Host {
         let mut taken = nsh_core::TakenOps::default();
         self.shared.prop_runs.borrow_mut().take(0, &mut taken.runs);
         self.move_ops(&mut taken.ops);
+        taken.animates_layout = self.shared.animates_layout.take();
         taken
     }
 
@@ -3359,7 +3362,7 @@ const report = (v) => text(String(v));
             !taken.borrow().0.is_empty(),
             "the handler took the ops queued so far"
         );
-        let nsh_core::TakenOps { ops, runs } = host.take_ops();
+        let nsh_core::TakenOps { ops, runs, .. } = host.take_ops();
         assert_eq!(
             runs.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(),
             [(0, 2)],
