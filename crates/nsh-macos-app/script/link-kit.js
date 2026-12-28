@@ -30,11 +30,18 @@ const cc = all.findIndex(a => a === 'cc' || a.endsWith('/cc') || a.endsWith('/cl
 if (cc < 0) { console.error('no cc command in', cmdFile); process.exit(1); }
 const ccArgs = all.slice(cc + 1);
 
-// The deployment target and SDK version the runner was linked with: the
-// app's runner is linked the same, so the system treats it alike.
+// The deployment target, platform and SDK version the runner was linked
+// with: the app's runner is linked the same, so the system treats it alike.
+// Works for macOS (`MACOS`), iOS devices (`IOS`), and iOS simulator (`IOSSIMULATOR`).
 const build = llvm('llvm-objdump', ['--macho', '--private-headers', runner]);
 const minos = /\bminos (\S+)/.exec(build), sdkVersion = /\bsdk (\S+)/.exec(build);
 if (!minos || !sdkVersion) { console.error('no LC_BUILD_VERSION in', runner); process.exit(1); }
+const platMatch = /\bplatform (\S+)/.exec(build);
+const platKey = platMatch ? platMatch[1].toLowerCase() : 'macos';
+const ldPlatform = ({ macos: 'macos', ios: 'ios', iossimulator: 'ios-simulator', '1': 'macos', '2': 'ios', '7': 'ios-simulator' })[platKey];
+if (!ldPlatform) { console.error('unsupported LC_BUILD_VERSION platform in', runner, platKey); process.exit(1); }
+const arch = /\bcputype\s+X86_64\b/.test(build) ? 'x86_64' : 'arm64';
+const tapiTarget = `${arch}-${ldPlatform}`;
 
 fs.rmSync(kit, { recursive: true, force: true });
 const lib = path.join(kit, 'lib');
@@ -57,13 +64,13 @@ const take = src => {
 
 // The driver's arguments as ld64's: what `cc` passes on to `ld`, and what
 // it adds itself (the platform, the SDK, libSystem).
-const ld = ['-arch', 'arm64', '-platform_version', 'macos', minos[1], sdkVersion[1],
+const ld = ['-arch', arch, '-platform_version', ldPlatform, minos[1], sdkVersion[1],
   '-syslibroot', '${KIT}/sdk', '-lSystem', '-S', '-x'];
 const dirs = [];
 for (let i = 0; i < ccArgs.length; i++) {
   const a = ccArgs[i];
   if (a === '-o' || a === '-arch' || a === '-isysroot' || a === '-target') { i++; continue; }
-  if (/^-m(macosx|macos)-version-min=/.test(a) || a === '-nodefaultlibs' || a.startsWith('-fuse-ld')) continue;
+  if (/^-m(macosx|macos|iphoneos|ios-simulator)-version-min=/.test(a) || a === '-nodefaultlibs' || a.startsWith('-fuse-ld')) continue;
   if (a === '-L') { dirs.push(ccArgs[++i]); continue; }
   if (a.startsWith('-L')) { dirs.push(a.slice(2)); continue; }
   if (a.startsWith('-Wl,')) {
@@ -115,6 +122,10 @@ for (const l of llvm('llvm-nm', ['-m', '-u', runner]).split('\n')) {
   if (!syms.has(m[2])) { console.error('a symbol from a library the runner does not load:', m[1], m[2]); process.exit(1); }
   syms.get(m[2]).add(m[1]);
 }
+// `rust-lld` emits classic lazy-binding stubs referencing `dyld_stub_binder`
+// on targets whose minimum OS precedes chained fixups (e.g. iOS 15), even when
+// Apple's `ld64` linked the reference binary with chained fixups.
+if (syms.has('libSystem')) syms.get('libSystem').add('dyld_stub_binder');
 // Re-exports the link names only through their parent library.
 const REEXPORTS = { Carbon: ['CoreServices'] };
 let symbols = 0;
@@ -127,9 +138,9 @@ for (const d of dylibs) {
     : path.join(sdk, path.dirname(d), path.basename(d).replace(/(\.[A-Z])?(\.\d+)*\.dylib$/, '') + '.tbd');
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const list = s.map(x => `'${x}'`).join(', ');
-  fs.writeFileSync(file, `--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '${d}'\n${versions.get(d)}` +
-    (re.length ? `reexported-libraries:\n  - targets: [ arm64-macos ]\n    libraries: [ ${re.map(x => `'${x}'`).join(', ')} ]\n` : '') +
-    (s.length ? `exports:\n  - targets: [ arm64-macos ]\n    symbols: [ ${list} ]\n` : '') + '...\n');
+  fs.writeFileSync(file, `--- !tapi-tbd\ntbd-version: 4\ntargets: [ ${tapiTarget} ]\ninstall-name: '${d}'\n${versions.get(d)}` +
+    (re.length ? `reexported-libraries:\n  - targets: [ ${tapiTarget} ]\n    libraries: [ ${re.map(x => `'${x}'`).join(', ')} ]\n` : '') +
+    (s.length ? `exports:\n  - targets: [ ${tapiTarget} ]\n    symbols: [ ${list} ]\n` : '') + '...\n');
   // At its install name too: where the linker looks for a re-exported one.
   if (d.startsWith('/System/')) {
     const at = path.join(sdk, d + '.tbd');

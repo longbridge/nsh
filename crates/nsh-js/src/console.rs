@@ -94,6 +94,8 @@ fn caught<T>(cx: &Ctx<'_>, result: Result<T>) -> Result<Option<T>> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering::Relaxed;
+
     use rquickjs::{Context, Runtime};
 
     use super::*;
@@ -114,9 +116,10 @@ mod tests {
     #[test]
     fn a_stopped_script_stays_stopped() {
         let rt = Runtime::new().unwrap();
-        let stop = std::rc::Rc::new(std::cell::Cell::new(false));
+        // Atomic: the handler is `Send` with `quickjs-jit`'s `parallel` feature.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopped = stop.clone();
-        rt.set_interrupt_handler(Some(Box::new(move || stopped.get())));
+        rt.set_interrupt_handler(Some(Box::new(move || stopped.load(Relaxed))));
         let cx = Context::full(&rt).unwrap();
         cx.with(|cx| {
             for src in [
@@ -125,9 +128,9 @@ mod tests {
                 "Object.defineProperty(() => 1, 'name', { get() { for (;;); } })",
             ] {
                 let value: Value = cx.eval(src).unwrap();
-                stop.set(true);
+                stop.store(true, Relaxed);
                 assert!(format_value(&value, &mut String::new()).is_err(), "{src}");
-                stop.set(false);
+                stop.store(false, Relaxed);
                 assert!(cx.catch().is_uncatchable_error(), "{src}");
             }
         });

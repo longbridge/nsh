@@ -253,6 +253,107 @@ scroll()
 
 Lists take the same snapping props, which makes them the better choice for a long carousel.
 
+### Rows that swipe open
+
+A row that swipes open to its buttons is a horizontal scroll view with two stops: closed, and open by the buttons' width. A scroll view that snaps does not share a diagonal touchpad scroll with the views around it. So scrolling the list never moves a row, and swiping a row never moves the list.
+
+```tsx tabs
+import { computed, effect, List, mount, Scroll, type ScrollRef, signal, Text, View } from "nsh";
+import { Window } from "nsh/desktop";
+
+type Message = { id: number; title: string };
+
+const messages = signal<Message[]>(Array.from({ length: 100 }, (_, i) => ({ id: i, title: `Message ${i + 1}` })));
+const remove = (id: number) => messages.update((all) => all.filter((message) => message.id !== id));
+const width = signal(0);
+
+function Row(props: { message: Message }) {
+  let row!: ScrollRef;
+  const id = computed(() => props.message.id);
+  // The list reuses the row for another message, which starts closed.
+  effect(() => {
+    id();
+    row.scrollTo({ x: 0, animated: false });
+  });
+  return (
+    <Scroll ref={row} horizontal snapToOffsets={[0, 80]} disableIntervalMomentum scrollbar={false}>
+      <View style={{ flexDirection: "row", height: 56 }}>
+        <View style={{ width: width(), justifyContent: "center", paddingHorizontal: 16 }}>
+          <Text>{props.message.title}</Text>
+        </View>
+        <View
+          onPress={() => remove(id())}
+          style={{ width: 80, alignItems: "center", justifyContent: "center", backgroundColor: "#cf222e" }}
+        >
+          <Text style={{ color: "#ffffff" }}>Delete</Text>
+        </View>
+      </View>
+    </Scroll>
+  );
+}
+
+mount(() => (
+  <Window id="main">
+    <List
+      each={messages()}
+      estimatedItemSize={56}
+      style={{ flex: 1, backgroundColor: "#ffffff" }}
+      onLayout={({ bounds }) => width.set(bounds.size.width)}
+    >
+      {(message) => <Row message={message()} />}
+    </List>
+  </Window>
+));
+```
+
+```rust tabs
+#[derive(Clone, PartialEq)]
+struct Message {
+    id: u32,
+    title: String,
+}
+
+fn inbox(messages: Signal<Vec<Message>>) -> impl IntoElement {
+    let width = signal(Points::ZERO);
+    list(move || messages.with(Vec::len), move |at| {
+        let message = computed(move || messages.with(|all| all[at.index()].clone()));
+        let id = computed(move || message.with(|m| m.id));
+        let title = view()
+            .w(move || width.get())
+            .justify_center()
+            .px_4()
+            .child(text(move || message.with(|m| m.title.clone())));
+        let delete = view()
+            .on_press(move || messages.update(|all| all.retain(|m| m.id != id.get_untracked())))
+            .w(px(80.0))
+            .items_center()
+            .justify_center()
+            .bg(rgb(0xcf222e))
+            .child(text("Delete").text_color(white()));
+        let row = element_ref();
+        let swipe = scroll()
+            .element_ref(&row)
+            .horizontal()
+            .snap_offsets(vec![px(0.0), px(80.0)])
+            .disable_interval_momentum(true)
+            .scrollbar(false)
+            .child(view().flex_row().h(px(56.0)).child(title).child(delete));
+        // The list reuses the row for another message, which starts closed.
+        effect(move || {
+            id.get();
+            row.scroll_to(point(px(0.0), px(0.0)), false);
+        });
+        swipe
+    })
+    .estimated_item_size(px(56.0))
+    .flex_1()
+    .bg(white())
+    .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width))
+}
+```
+
+A list [reuses its rows](./lists.md#how-recycling-works), and a reused row keeps its offset. That is why the example closes a row whose message changes. The example is for left-to-right layouts. Offsets count from the left, so [right to left](./device-and-environment.md#right-to-left) a row is closed at 80 and open at 0, and the effect has to scroll to 80.
+
 ## Scroll events
 
 | Prop | Rust | Payload | When |

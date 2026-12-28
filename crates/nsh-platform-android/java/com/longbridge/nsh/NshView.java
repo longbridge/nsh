@@ -1155,7 +1155,9 @@ public class NshView extends FrameLayout {
 
     @Override
     public WindowInsets onApplyWindowInsets(WindowInsets insets) {
-        publishEnvironment(insets);
+        // The window's, not these: a parent that keeps clear of a bar (the decor view, above the navigation bar) takes
+        // it out of them, the keyboard's too, and {@link #gaps} would take it out again.
+        publishEnvironment(getRootWindowInsets());
         return super.onApplyWindowInsets(insets);
     }
 

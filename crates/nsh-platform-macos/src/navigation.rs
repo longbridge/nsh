@@ -1303,9 +1303,12 @@ impl Nav {
     /// Where the keyboard focus may go in the window of `root`
     /// ([`focus_scope`]).
     fn scope(&self, root: &NshView) -> Retained<NSView> {
-        self.newest_in(root)
-            .and_then(|id| self.modals.get(&id)?.view.as_ref())
-            .map_or_else(|| Retained::from(root.ns()), |v| Retained::from(v.ns()))
+        Retained::from(self.modal_over(root).unwrap_or(root).ns())
+    }
+
+    /// The view of the newest modal presented over `root`.
+    fn modal_over(&self, root: &NshView) -> Option<&NshView> {
+        self.modals.get(&self.newest_in(root)?)?.view.as_ref()
     }
 
     /// The newest modal presented over `root`.
@@ -1581,6 +1584,19 @@ pub(crate) fn focus_scope(surface: &Surface) -> Retained<NSView> {
     }
 }
 
+/// The newest modal over the content of window root `root`: accessibility
+/// clients reach it alone, as the keyboard focus does.
+pub(crate) fn modal_over(surface: &Surface, root: &NshView) -> Option<NshView> {
+    surface.nav.try_borrow().ok()?.modal_over(root).cloned()
+}
+
+/// Whether a modal is over `view` in its window.
+pub(crate) fn is_behind_modal(surface: &Surface, view: &NSView) -> bool {
+    view.window()
+        .and_then(|window| modal_over(surface, &crate::input::root_in(surface, &window)))
+        .is_some_and(|modal| !crate::view::is_descendant(view, modal.ns()))
+}
+
 /// Goes back (the newest modal, the innermost stack or the app's
 /// `onBackPress`): whether something took it. The mouse's back button
 /// calls it too.
@@ -1642,11 +1658,7 @@ fn focus_in_modal(surface: &Surface, root: &NshView) -> bool {
     let Some(focus) = focus.downcast_ref::<NSView>() else {
         return false;
     };
-    surface.nav.try_borrow().is_ok_and(|nav| {
-        nav.newest_in(root)
-            .and_then(|id| nav.modals.get(&id)?.view.as_ref())
-            .is_some_and(|modal| focus.isDescendantOf(modal.ns()))
-    })
+    modal_over(surface, root).is_some_and(|modal| focus.isDescendantOf(modal.ns()))
 }
 
 thread_local! {
