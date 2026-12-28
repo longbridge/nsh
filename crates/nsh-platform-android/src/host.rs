@@ -2164,9 +2164,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_press(
 const TOUCH_STRIDE: usize = 10;
 
 /// Doubles per merged sample in `Native.touch`'s `samples`: the finger's
-/// index, pageX, pageY, pressure, tiltX, tiltY, time (uptime ms, the clock
-/// of the event's `time`).
-const SAMPLE_STRIDE: usize = 7;
+/// index, pageX, pageY, locationX, locationY, pressure, tiltX, tiltY, time
+/// (uptime ms, the clock of the event's `time`).
+const SAMPLE_STRIDE: usize = 9;
 
 /// Touches for the JS responder system (see `Native.touch`).
 #[unsafe(no_mangle)]
@@ -2255,11 +2255,15 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
         if let Some(p) = points.get_mut(s[0] as usize) {
             p.push_coalesced(
                 point(px(s[1] as f32), px(s[2] as f32)),
-                (s[3] as f32).clamp(0.0, 1.0),
-                s[4] as f32,
-                s[5] as f32,
-                s[6],
+                (s[5] as f32).clamp(0.0, 1.0),
+                s[6] as f32,
+                s[7] as f32,
+                s[8],
             );
+            // Not this point's offset: in a scaled view the two differ.
+            if let Some(sample) = p.coalesced.last_mut() {
+                sample.location = point(px(s[3] as f32), px(s[4] as f32));
+            }
         }
     }
     if phase == 0 {

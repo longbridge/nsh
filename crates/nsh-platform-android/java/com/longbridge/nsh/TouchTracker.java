@@ -57,6 +57,8 @@ final class TouchTracker {
          * the root), pressure, tiltX, tiltY and time (uptime ms); empty once reported.
          */
         double[] history = NO_HISTORY;
+        /** Takes a point of the root into {@code view}; set by each report. */
+        final Matrix into = new Matrix();
     }
 
     /** Doubles per merged sample in {@link Tracked#history}. */
@@ -213,8 +215,7 @@ final class TouchTracker {
      * when the view is no longer under this root.
      */
     private boolean toView(View view, MotionEvent e) {
-        toView.reset();
-        if (!toRoot(view, toView) || !toView.invert(toView)) return false;
+        if (!into(root, view, toView)) return false;
         point[0] = e.getX();
         point[1] = e.getY();
         toView.mapPoints(point);
@@ -222,13 +223,30 @@ final class TouchTracker {
         return true;
     }
 
-    /** Maps a descendant's coordinates to this root using APIs available on Android 9. */
-    private boolean toRoot(View view, Matrix transform) {
+    /**
+     * Sets {@code into} to what takes a point of {@code root} into {@code view}, through the scrolls and transforms
+     * between them; false when the view is not under that root, or a transform flattens it.
+     */
+    private static boolean into(View root, View view, Matrix into) {
+        into.reset();
+        return toRoot(root, view, into) && into.invert(into);
+    }
+
+    /** Takes {@code point} of {@code root} into {@code view} ({@link #into}), or leaves it and returns false. */
+    static boolean toLocal(View root, View view, float[] point) {
+        Matrix into = new Matrix();
+        if (!into(root, view, into)) return false;
+        into.mapPoints(point);
+        return true;
+    }
+
+    /** Maps a descendant's coordinates to {@code root}'s using APIs available on Android 9. */
+    private static boolean toRoot(View root, View view, Matrix transform) {
         if (view == root) return true;
         ViewParent parent = view.getParent();
         if (!(parent instanceof View)) return false;
         View p = (View) parent;
-        if (!toRoot(p, transform)) return false;
+        if (!toRoot(root, p, transform)) return false;
         transform.preTranslate(view.getLeft() - p.getScrollX(), view.getTop() - p.getScrollY());
         transform.preConcat(Skew.matrix(view));
         return true;
@@ -527,11 +545,18 @@ final class TouchTracker {
                 pathLengths[i] = t.path.length;
                 pathTotal += t.path.length;
             }
-            t.view.getLocationInWindow(at);
+            if (!into(root, t.view, t.into)) {
+                // The view left the root under the finger: from where its corner is.
+                t.view.getLocationInWindow(at);
+                t.into.setTranslate(rootAt[0] - at[0], rootAt[1] - at[1]);
+            }
+            point[0] = t.x;
+            point[1] = t.y;
+            t.into.mapPoints(point);
             coords[i * 10] = t.x / d;
             coords[i * 10 + 1] = t.y / d;
-            coords[i * 10 + 2] = (t.x + rootAt[0] - at[0]) / d;
-            coords[i * 10 + 3] = (t.y + rootAt[1] - at[1]) / d;
+            coords[i * 10 + 2] = point[0] / d;
+            coords[i * 10 + 3] = point[1] / d;
             coords[i * 10 + 4] = t.pressure;
             coords[i * 10 + 5] = t.tiltX;
             coords[i * 10 + 6] = t.tiltY;
@@ -540,20 +565,25 @@ final class TouchTracker {
             coords[i * 10 + 9] = t.barrel ? 1 : 0;
             if (isChanged[i]) sampleTotal += t.history.length / SAMPLE;
         }
-        // Each changed finger's merged samples, oldest first: its index, pageX, pageY (dp), pressure, tiltX, tiltY
-        // and time (uptime ms, as doubles: floats lose the milliseconds).
-        double[] samples = new double[sampleTotal * 7];
+        // Each changed finger's merged samples, oldest first: its index, pageX, pageY, locationX, locationY (dp),
+        // pressure, tiltX, tiltY and time (uptime ms, as doubles: floats lose the milliseconds).
+        double[] samples = new double[sampleTotal * 9];
         for (int i = 0, k = 0; i < n; i++) {
             Tracked t = tracked.get(i);
             if (isChanged[i]) {
-                for (int s = 0; s < t.history.length; s += SAMPLE, k += 7) {
+                for (int s = 0; s < t.history.length; s += SAMPLE, k += 9) {
+                    point[0] = (float) t.history[s];
+                    point[1] = (float) t.history[s + 1];
+                    t.into.mapPoints(point);
                     samples[k] = i;
                     samples[k + 1] = t.history[s] / d;
                     samples[k + 2] = t.history[s + 1] / d;
-                    samples[k + 3] = t.history[s + 2];
-                    samples[k + 4] = t.history[s + 3];
-                    samples[k + 5] = t.history[s + 4];
-                    samples[k + 6] = t.history[s + 5];
+                    samples[k + 3] = point[0] / d;
+                    samples[k + 4] = point[1] / d;
+                    samples[k + 5] = t.history[s + 2];
+                    samples[k + 6] = t.history[s + 3];
+                    samples[k + 7] = t.history[s + 4];
+                    samples[k + 8] = t.history[s + 5];
                 }
             }
             t.history = NO_HISTORY;

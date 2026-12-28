@@ -2443,14 +2443,14 @@ final class Mounter {
         if (event) {
             // The surface, or the window of the modal the view is in.
             View root = v.getRootView() == host.getRootView() ? host : v.getRootView();
-            int[] at = new int[2], rootAt = new int[2];
-            v.getLocationOnScreen(at);
+            int[] rootAt = new int[2];
             root.getLocationOnScreen(rootAt);
             float d = density;
             call.x = e.getX() / d;
             call.y = e.getY() / d;
-            call.pageX = (e.getX() + at[0] - rootAt[0]) / d;
-            call.pageY = (e.getY() + at[1] - rootAt[1]) / d;
+            // As a press's: a scaled view's own points are not the root's.
+            call.pageX = (e.getRawX() - rootAt[0]) / d;
+            call.pageY = (e.getRawY() - rootAt[1]) / d;
             call.modifiers = modifiers(e.getMetaState());
             call.pointer = TouchTracker.pointerKind(e, 0);
         }
@@ -5041,12 +5041,13 @@ final class Mounter {
         if (handle == 0) return;
         // As a hover's: in the view, and in the surface or the window of the modal the view is in.
         View page = v.getRootView() == host.getRootView() ? host : v.getRootView();
-        int[] at = new int[2], pageAt = new int[2], rootAt = new int[2];
-        v.getLocationOnScreen(at);
+        int[] pageAt = new int[2], rootAt = new int[2];
         page.getLocationOnScreen(pageAt);
         root.getLocationOnScreen(rootAt);
         float x = e.getX() + rootAt[0], y = e.getY() + rootAt[1], d = density;
-        Native.mouse(handle, id, Native.CONTEXT_MENU, (x - at[0]) / d, (y - at[1]) / d,
+        float[] at = {e.getX(), e.getY()};
+        TouchTracker.toLocal(root, v, at);
+        Native.mouse(handle, id, Native.CONTEXT_MENU, at[0] / d, at[1] / d,
                 (x - pageAt[0]) / d, (y - pageAt[1]) / d, modifiers(e.getMetaState()), TouchTracker.pointerKind(e, 0));
     }
 
@@ -5112,12 +5113,13 @@ final class Mounter {
         wheelListenerId = id;
         // As a hover's: in the view, and in the surface or the window of the modal the view is in.
         View page = v.getRootView() == host.getRootView() ? host : v.getRootView();
-        int[] at = new int[2], pageAt = new int[2], rootAt = new int[2];
-        v.getLocationOnScreen(at);
+        int[] pageAt = new int[2], rootAt = new int[2];
         page.getLocationOnScreen(pageAt);
         root.getLocationOnScreen(rootAt);
         float x = e.getX() + rootAt[0], y = e.getY() + rootAt[1], d = density;
-        Native.wheel(handle, id, (x - at[0]) / d, (y - at[1]) / d, (x - pageAt[0]) / d, (y - pageAt[1]) / d, dx, dy,
+        float[] at = {e.getX(), e.getY()};
+        TouchTracker.toLocal(root, v, at);
+        Native.wheel(handle, id, at[0] / d, at[1] / d, (x - pageAt[0]) / d, (y - pageAt[1]) / d, dx, dy,
                 modifiers(e.getMetaState()));
         return takes;
     }
