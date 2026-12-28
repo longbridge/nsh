@@ -13364,6 +13364,8 @@ class Player {
     // Without the window's focus the move sends no `blur` that takes this.
     if (globalThis.document?.hasFocus?.() && document.activeElement !== frame) this.gaveFocus = frame;
     frame.focus({ preventScroll: true });
+    // Refused, as under a modal: no `blur` comes for it.
+    if (globalThis.document?.activeElement !== frame) this.gaveFocus = null;
   }
 
   /** A new, empty frame for web view `el`, its `_frameEl` from now on. */

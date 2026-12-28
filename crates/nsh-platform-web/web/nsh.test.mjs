@@ -13170,6 +13170,13 @@ test("focus going into a page that reports nothing is a press on its web view", 
     assert.equal(engine.presses.length, 1);
     player.blurredIntoPage();
     assert.equal(engine.presses.length, 2);
+    // The browser refuses it under a modal: the next move is the user's.
+    globalThis.document.activeElement = {};
+    frame.focus = () => {};
+    player.focusPage(frame);
+    globalThis.document.activeElement = frame;
+    player.blurredIntoPage();
+    assert.equal(engine.presses.length, 3);
   } finally {
     globalThis.document = savedDocument;
   }

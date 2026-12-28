@@ -2,7 +2,7 @@
 // textarea holds and the Escapes and presses it got.
 import { Text, View, WebView, mount, signal } from "nsh";
 import type { WebViewRef } from "nsh";
-import { Input, Menu, MenuItem } from "nsh/base";
+import { Dialog, Input, Menu, MenuItem } from "nsh/base";
 
 const PAGE = `<textarea style="width:90%;height:80px"></textarea><script>
 const area = document.querySelector("textarea");
@@ -20,6 +20,7 @@ function App() {
   const closes = signal(0);
   const page = signal("");
   const field = signal("");
+  const dialog = signal(false);
   let silent: WebViewRef | undefined;
   return (
     <View style={{ flex: 1, padding: 8, gap: 8 }}>
@@ -45,6 +46,11 @@ function App() {
       <View testID="silent" onPress={() => {}}>
         <WebView ref={(node) => (silent = node)} javaScriptEnabled={false} html="<p>Silent</p>" style={{ height: 60 }} />
       </View>
+      <View role="button" onPress={() => dialog.set(true)}><Text>Open dialog</Text></View>
+      <Text>{`Dialog: ${dialog()}`}</Text>
+      <Dialog open={dialog()} animation="none" onOpenChange={(e) => dialog.set(e.open)}>
+        <View role="button" onPress={() => silent?.focus()}><Text>Focus under dialog</Text></View>
+      </Dialog>
     </View>
   );
 }

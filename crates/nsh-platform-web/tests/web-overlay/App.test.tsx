@@ -64,3 +64,16 @@ test("a press in a page that reports nothing closes the menu, the app focusing t
   await app.wait(300);
   expect(app.shows("Menu: open=true closes=1")).toBe(true);
 });
+
+test("a press in a page closes the menu after a focus() the browser refused", async () => {
+  const app = await open("./App.tsx");
+  await app.waitFor("Page: text= escapes=0 downs=0", { timeout: 10_000 });
+  await app.press("Open dialog");
+  await app.waitFor("Dialog: true");
+  await app.press("Focus under dialog");
+  await app.keyboard.press("escape");
+  await app.waitFor("Dialog: false");
+  await openMenu(app, 0);
+  await app.press("id:silent", { position: { x: 40, y: 30 } });
+  await app.waitFor("Menu: open=false closes=1");
+});
