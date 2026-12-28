@@ -130,6 +130,7 @@ To move an anchor, change its layout, for example `top` on an absolutely positio
 transform, pass `anchor` the `Bounds` where it is drawn instead of the view:
 
 - `measure()` leaves the transform out as well, so add the offset to its result yourself.
+  In a zoomed scroll view its size is the one before the zoom: multiply the size and the offset by `zoomScale`.
 - The overlay stays at those `Bounds`. Pass new ones when the view scrolls or moves.
 - A press on the view is then a press outside. A trigger that toggles the overlay closes it in `onPressOutside` and opens
   it again in its own `onPress`.
