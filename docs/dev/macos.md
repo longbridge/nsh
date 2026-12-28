@@ -813,7 +813,9 @@ by a view service) shows empty.
 `cacheDisplayInRect:`
 draws sublayers in their order and ignores `zPosition`, so the fallback first orders every layer's sublayers by
 `zPosition` (as Core Animation composites them; the window does not change): without that, a decoration added before a layer it sits above (a border's stroke before
-a finish's gradient) looked covered. That rendering is not Core Animation's own: it ignores `maskedCorners`, cuts
+a finish's gradient) looked covered. It also draws the masked children of effects whole, so the fallback makes their
+container clear for the picture (`shader::hide_masked`). It must not use `setHidden`: AppKit takes the keyboard from a
+field in a view that hides, and the test's next keys would go nowhere. That rendering is not Core Animation's own: it ignores `maskedCorners`, cuts
 masks at their layer's bounds, ignores `shadowPath` and Core Image filters, flattens 3D transforms (perspective,
 `rotateX`, `rotateY`), and does not show backdrop blur or `AVPlayerLayer` content (`WKWebView` pages show:
 WebKit draws them for `cacheDisplayInRect:`, as of macOS 27). `decor.rs` avoids the first three (shape layers for
@@ -849,7 +851,7 @@ Tests run while the screen is locked (an agent can run them while the user is aw
 the agent does goes through the window server's input or screen capture. Input is posted to the
 app's own event queue or handed to its window, keys go to the window whether or not it is key (`synth::key_event`),
 screenshots are still the window server's pictures of the test's windows (checked on macOS 27 with the screen
-locked), and frames the display link no longer gives come from the surface's deadline timer, which a test's app runs as it would on screen (`Surface::keep_deadline`). The agent finds a locked screen, or a
+locked; a Mac whose display sleeps can give blank ones, which the fallback above replaces), and frames the display link no longer gives come from the surface's deadline timer, which a test's app runs as it would on screen (`Surface::keep_deadline`). The agent finds a locked screen, or a
 session that is not the console's, with `CGSessionCopyCurrentDictionary` (`system::screen_locked`): with
 `--foreground` it does not wait for the app's activation then (the system never gives it), and the app's
 `lifecycle()` does not turn `background` because the lock covers its windows. A web view's
