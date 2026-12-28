@@ -445,12 +445,6 @@ fn within(view: &NshView, outer: &NshView) -> bool {
     false
 }
 
-/// True if an ancestor of `view` is animating out (and takes `view` with
-/// it).
-fn ancestor_dying(view: &NshView) -> bool {
-    dying_ancestor(view).is_some()
-}
-
 /// The nearest view around `view` whose removal animates.
 fn dying_ancestor(view: &NshView) -> Option<NshView> {
     let mut parent = view.parent_view();

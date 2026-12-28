@@ -2801,7 +2801,7 @@ mod tests {
             if same_batch {
                 items.extend([11, 12].map(|id| MountItem::Delete { id }));
             }
-            surface.apply(&MountBatch { items: items });
+            surface.apply(&MountBatch { items });
             for n in 1..=2 {
                 surface.frame(start + f64::from(n) / 60.0, 1.0 / 60.0, true);
             }
