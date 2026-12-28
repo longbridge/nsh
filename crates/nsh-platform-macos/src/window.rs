@@ -2672,6 +2672,7 @@ pub(crate) fn app_key_window(mtm: MainThreadMarker) -> Option<Retained<NSWindow>
 pub(crate) fn is_key(window: &NSWindow) -> bool {
     window.isKeyWindow()
         || crate::popup::panel_is_key(window)
+        || crate::popup::transferring_key(window)
         || (background_key().is_some_and(|k| &*k == window)
             && in_background(MainThreadMarker::from(window)))
 }

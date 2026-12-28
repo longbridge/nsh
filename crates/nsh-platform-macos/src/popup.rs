@@ -85,6 +85,9 @@ thread_local! {
     static LAST_SPARE: Cell<u64> = const { Cell::new(0) };
     /// See [`refocusing`].
     static REFOCUSING: Cell<bool> = const { Cell::new(false) };
+    /// Owner window currently transferring AppKit key status within its own
+    /// window/panel group inside [`move_first_responder`].
+    static KEY_TRANSFER: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
 }
 
 /// A surface's overlays shown beyond their windows.
@@ -662,6 +665,17 @@ pub(crate) fn any_open() -> bool {
     OPEN.with_borrow(|o| !o.is_empty())
 }
 
+/// Whether `window` currently owns any open overlay panel.
+pub(crate) fn has_open(window: &NSWindow) -> bool {
+    OPEN.with_borrow(|o| o.iter().any(|p| &*p.owner == window))
+}
+
+/// Whether `window` is mid-transfer of AppKit key status between itself and
+/// one of its overlay panels inside [`move_first_responder`].
+pub(crate) fn transferring_key(window: &NSWindow) -> bool {
+    KEY_TRANSFER.with_borrow(|owner| owner.as_deref() == Some(window))
+}
+
 /// The overlays of `root` shown in panels, bottom to top: picked before
 /// the root's own views, which they are over.
 pub(crate) fn overlays_of(root: &NshView) -> Vec<NshView> {
@@ -777,7 +791,19 @@ fn key_changed(panel: &NSWindow, resigned: bool) {
         } else {
             crate::window_state::Target::Own(root)
         };
-        crate::window_state::report(&surface, target);
+        if resigned {
+            // AppKit resigns the panel before making its owner (or another
+            // panel of the same group) key; defer the state report one turn so
+            // `window::is_key` reads the settled key window instead of emitting
+            // a transient `focused: false`.
+            DispatchQueue::main().exec_async(move || {
+                if let Some(surface) = Surface::with_key(key) {
+                    crate::window_state::report(&surface, target);
+                }
+            });
+        } else {
+            crate::window_state::report(&surface, target);
+        }
     }
 }
 
@@ -814,7 +840,14 @@ fn move_first_responder(window: &NSWindow, responder: Option<&NSResponder>) -> b
     });
     let has_key = owner.isKeyWindow() || group.iter().any(|w| w.isKeyWindow());
     move_focus(&owner, &into);
+    struct KeyTransferGuard(Option<Retained<NSWindow>>);
+    impl Drop for KeyTransferGuard {
+        fn drop(&mut self) {
+            KEY_TRANSFER.replace(self.0.take());
+        }
+    }
     if has_key && !into.isKeyWindow() {
+        let _guard = KeyTransferGuard(KEY_TRANSFER.replace(Some(owner.clone())));
         into.makeKeyWindow();
     }
     into.makeFirstResponder(responder)

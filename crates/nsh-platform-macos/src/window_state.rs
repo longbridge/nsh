@@ -392,10 +392,23 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
             if miniaturized {
                 crate::input::window_hidden(&surface, id);
             }
-            if let Some(window) = with_watch(&surface, target, Watch::window).flatten() {
-                crate::text_input::window_key_changed(&window);
+            let window = with_watch(&surface, target, Watch::window).flatten();
+            if let Some(window) = &window {
+                crate::text_input::window_key_changed(window);
             }
-            report(&surface, target);
+            if resigned_key && window.as_deref().is_some_and(crate::popup::has_open) {
+                // AppKit posts `NSWindowDidResignKeyNotification` on the owner
+                // before marking one of its overlay panels key; wait one turn
+                // so `window::is_key` reads the settled key window.
+                let key = surface.key();
+                DispatchQueue::main().exec_async(move || {
+                    if let Some(surface) = Surface::with_key(key) {
+                        report(&surface, target);
+                    }
+                });
+            } else {
+                report(&surface, target);
+            }
             // Shown, hidden, minimized, covered, on another screen or the
             // key one: the display link follows a window that shows.
             surface.follow_windows();
