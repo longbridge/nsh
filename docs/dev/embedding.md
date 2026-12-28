@@ -354,12 +354,14 @@
   view's `environment()` on iOS, `publishEnvironment` in Java), so they reach the engine as a system change would and
   are in the first frame of every app loaded later; the platform's own drawing that reads the environment (alerts)
   follows too. `None` / `nil` / `null` / 0 follows the system's again (its settings are read again). The text
-  size scales what allows font scaling (`Core::set_font_scale`): texts, inputs, the components' labels; lengths, `rem`
-  in classes included, stay as they are. The layout direction stays the system's language's. The app's own language
-  and text size (`setLocale`, `setFontScale`; Rust `set_locale`, `set_font_scale`) win over the host's while the app
-  sets them: the engine keeps them (`Core::take_locale_request`, `Core::take_font_scale_request`) and writes them
-  over the environment the platform reports, the host's values already in it, with `HostEnvironment::apply`, so they
-  hold through later reports until the app clears them.
+  size scales what allows font scaling, all of it as much (`HostEnvironment::apply` drops the system's
+  `Environment::font_curve`): texts, inputs, the components' labels; lengths, `rem`
+  in classes included, stay as they are. The host's language does not turn the layout around: the direction stays the
+  system's (`Core::lays_out_rtl`). The app's own language and text size (`setLocale`, `setFontScale`; Rust
+  `set_locale`, `set_font_scale`) win over the host's while the app sets them: the engine keeps them
+  (`Core::take_locale_request`, `Core::take_font_scale_request`) and writes them over the environment the platform
+  reports, the host's values already in it, with `HostEnvironment::apply`, so they hold through later reports until the
+  app clears them.
 - **The host's appearance** (not part of `HostEnvironment`: the app's own appearance must still win, which only the
   platform's resolution knows): Rust `AppView::set_appearance(Appearance)` on every platform (GPUI's takes `cx`),
   Swift `NshAppView.appearance` (C `nsh_app_set_appearance`). `Light` / `Dark` stand in for the system's mode and

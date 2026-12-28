@@ -17,6 +17,7 @@
 
 mod emulator;
 mod keys;
+mod mouse;
 mod palette;
 mod vt;
 
@@ -29,6 +30,7 @@ use std::{
 
 use nsh_core::{
     element::{Os, Style, measure_text},
+    platform::FontScaling,
     prelude::*,
     time::{Instant, now},
 };
@@ -36,8 +38,8 @@ use nsh_core::{
 pub use self::{
     emulator::{
         TerminalColor, TerminalCursor, TerminalEmulator, TerminalEmulatorEvent,
-        TerminalEmulatorFactory, TerminalLine, TerminalModes, TerminalRun, TerminalSize,
-        TerminalStyle,
+        TerminalEmulatorFactory, TerminalLine, TerminalModes, TerminalMouseTracking, TerminalRun,
+        TerminalSize, TerminalStyle,
     },
     palette::{TerminalAnsi, TerminalPalette},
     vt::VtEmulator,
@@ -91,8 +93,9 @@ pub struct TerminalProps {
 /// The events of a [`Terminal`].
 #[derive(Debug, Clone, PartialEq, Event)]
 pub enum TerminalEvent {
-    /// Bytes for the program, as text: what the user typed or pasted, and
-    /// the emulator's answers to the program's queries.
+    /// Bytes for the program, as text: what the user typed or pasted, the
+    /// mouse while the program tracks it, and the emulator's answers to the
+    /// program's queries.
     #[args(data)]
     Data(SharedString),
     /// The terminal's size in cells changed (first once it is laid out):
@@ -185,6 +188,11 @@ struct Term {
     rows_frame: Signal<Bounds<Points>>,
     /// What of the hidden input's text was sent.
     sink_text: Rc<RefCell<SinkText>>,
+    /// Which mouse events the program asked for, as of the last output.
+    mouse_tracking: Signal<Option<TerminalMouseTracking>>,
+    /// The user scrolled back while the program tracks the mouse: the
+    /// screen it means is not (all) shown.
+    scrolled_back: Signal<bool>,
 }
 
 /// What the hidden input's text held and what of it the program has, so
@@ -351,6 +359,13 @@ impl Term {
 
     fn scroll_to_end(&self) {
         self.list.scroll_to_end(false);
+        self.set_scrolled_back(false);
+    }
+
+    fn set_scrolled_back(&self, back: bool) {
+        if self.scrolled_back.get_untracked() != back {
+            self.scrolled_back.set(back);
+        }
     }
 
     // A read-only view still answers the program's queries through send().
@@ -564,12 +579,12 @@ fn font_family(family: Option<SharedString>) -> SharedString {
         .unwrap_or_else(|| "monospace".into())
 }
 
-/// How much the core grows the terminal's font sizes: the user's text size
-/// (`fontScale`), 1 in a terminal (its Cells stay as they are).
-fn text_scale() -> f32 {
+/// How the core grows the terminal's font sizes: the user's text size
+/// (`fontScale`), not at all in a terminal (its Cells stay as they are).
+fn font_scaling() -> FontScaling {
     match crate::terminal::is_terminal() {
-        true => 1.0,
-        false => nsh_core::element::font_scale(),
+        true => FontScaling::NONE,
+        false => nsh_core::element::font_scaling(),
     }
 }
 
@@ -599,7 +614,8 @@ fn fit_cells(term: &Term, frame: Bounds<Points>, cell_width: Points, line_height
 /// the user's keys sent back to it. It owns the emulation, the scrollback
 /// (scrolled like a list, following the end while the user is there), the
 /// keyboard (text, arrows and control keys as the program expects them,
-/// bracketed pastes) and its size in cells, and leaves the rest to the app:
+/// bracketed pastes), the mouse while the program tracks it (with Shift
+/// held it selects text) and its size in cells, and leaves the rest to the app:
 /// the program and how bytes reach it, its background, padding and cursor
 /// look. Colors are those the program asks for: the 16 ANSI colors in a
 /// customizable palette (VS Code's by default), 256 and 24-bit colors
@@ -615,6 +631,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         Some(factory) => factory.make(size, scrollback),
         None => Box::new(VtEmulator::new(size, scrollback)),
     };
+    let tracking = emu.modes().mouse_tracking;
     let term = Term {
         emu: Rc::new(RefCell::new(emu)),
         size: Rc::new(Cell::new(None)),
@@ -632,6 +649,8 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         composition: signal(None),
         rows_frame: signal(Bounds::default()),
         sink_text: Rc::default(),
+        mouse_tracking: signal(tracking),
+        scrolled_back: signal(false),
     };
     cx.methods(TerminalApi { term: term.clone() });
     term.bind_keys();
@@ -650,9 +669,12 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
     }
 
     let family = move || font_family(props.font_family.get());
-    let font = computed(move || font_css(&family(), props.font_size.get() * text_scale()));
+    let font = computed(move || font_css(&family(), font_scaling().drawn(props.font_size.get())));
     let cell_width = computed(move || measure_text(&font.get(), "0000000000") / 10.0);
-    let lh = computed(move || crate::terminal::row_height(props.line_height.get() * text_scale()));
+    let lh = computed(move || {
+        let grown = font_scaling().multiplier(props.font_size.get());
+        crate::terminal::row_height(props.line_height.get() * grown)
+    });
 
     {
         let term = term.clone();
@@ -666,7 +688,15 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         let term = term.clone();
         move || {
             term.rev.get();
-            term.emu.borrow().line_count()
+            let emu = term.emu.borrow();
+            // Once for all the output of a turn, where it is read anyway: a
+            // write, or one more reader of the revision, would cost every
+            // program that does not track the mouse.
+            let tracking = emu.modes().mouse_tracking;
+            if term.mouse_tracking.get_untracked() != tracking {
+                term.mouse_tracking.set(tracking);
+            }
+            emu.line_count()
         }
     };
     let row_term = term.clone();
@@ -678,6 +708,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
     .estimated_item_size(lh.get_untracked());
 
     let (layout_term, press_term) = (term.clone(), term.clone());
+    let (tracking, mouse_term) = (term.mouse_tracking, term.clone());
     view()
         .overflow_hidden()
         .font_family(family)
@@ -711,6 +742,12 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
                     );
                 }),
         )
+        // iOS reports no wheel, so the layer would only take a trackpad's
+        // scrolling away: there the mouse stays the terminal's.
+        .child(when(
+            move || tracking.get().is_some() && !props.read_only.get() && os() != Os::Ios,
+            move || mouse::layer(mouse_term.clone(), cell_width, lh),
+        ))
         .child(when(
             move || !props.read_only.get(),
             move || sink(term.clone(), props, cell_width, lh),

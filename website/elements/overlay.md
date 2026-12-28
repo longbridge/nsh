@@ -270,8 +270,8 @@ It also takes the [common props](./index.md#common-props) of a view.
   shows in a popup window of its own over the window, so it reaches past the window's edges to the edges of the
   screen, as the system's menus do. It keeps everything else of the window's: the window keeps the keyboard focus,
   and presses, the wheel and the pointer's position are the window's at the same place. A press on the window's
-  title bar or in another app is outside it (`onPressOutside`). Its shadow and rounded corners show over what is
-  behind it, and presses on its shadow reach what is below.
+  title bar or in another app is outside it (`onPressOutside`), and switching to another window or app counts as
+  one. Its shadow and rounded corners show over what is behind it, and presses on its shadow reach what is below.
 - On Linux the compositor places the popup, as it places the system's menus: NSH asks for the side and alignment
   you gave, and the compositor flips or slides the popup to keep it on screen; `onPosition` reports where it went.
   On an X11 desktop without a compositing manager, which cannot show a popup's see-through shadow, overlays stay

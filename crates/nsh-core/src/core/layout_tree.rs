@@ -1556,12 +1556,9 @@ impl<C> LayoutTree<C> {
     ) where
         M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
     {
-        let n = &mut self.nodes[key(root)];
-        let mut style = Style::clone(&n.style);
-        style.size.width = taffy::Dimension::length(width);
-        let reads = std::mem::replace(&mut n.reads_parent, reads_parent(&style));
-        let own = std::mem::replace(&mut n.style, Rc::new(style));
-        n.clear_cache();
+        let restyled = self.restyle(root, |style| {
+            style.size.width = Dimension::length(width);
+        });
         let mut view = View {
             tree: self,
             measure,
@@ -1570,16 +1567,211 @@ impl<C> LayoutTree<C> {
             flexed: None,
         };
         compute_root_layout(&mut view, root, available);
-        let n = &mut self.nodes[key(root)];
-        n.reads_parent = reads;
-        n.style = own;
-        // Keep `cache.laid_out` so `dirty(root)` stays false, while dropping
-        // the synthetic-width answers so later passes under `own` cannot hit
+        self.restore_style(restyled);
+    }
+
+    /// Lays the box of `node` out with its percentages of a width being of
+    /// what the boxes it is in leave of `width`, the one around them all,
+    /// until [`Self::restore_style`]. These boxes take their width from
+    /// `node`, which leaves its percentages nothing to be of. `None` where
+    /// `node` has none of them ([`has_shares`]), they change nothing
+    /// ([`kept_width`]), or they are of another width (`node` is out of the
+    /// flow, or one of the boxes has a width of its own).
+    pub(crate) fn fix_percentages(&mut self, node: NodeId, width: f32) -> Option<Restyled> {
+        let node = self.laid_out(node);
+        let n = &self.nodes[key(node)];
+        if !has_shares(&n.style) || n.style.position.is_out_of_flow() {
+            return None;
+        }
+        let room = self.room_in(n.parent.get()?, width)?;
+        // Unless it still has the width that another one around it made it.
+        if let Some(kept) = kept_width(&n.style, room)
+            && (n.cache.is_empty() || n.unrounded.size.width == kept)
+        {
+            return None;
+        }
+        let restyled = self.restyle(node, |style| resolve_percentages(style, room));
+        // Laid out around it in another width before, or in none.
+        let mut around = self.nodes[key(node)].parent.get();
+        while let Some(node) = around {
+            let n = &mut self.nodes[key(node)];
+            n.clear_cache();
+            around = n.parent.get();
+        }
+        Some(restyled)
+    }
+
+    /// Whether the box of `node` has percentages of the width around it.
+    pub(crate) fn reads_width(&self, node: NodeId) -> bool {
+        self.nodes[key(node)].reads_parent.width
+    }
+
+    /// Whether the maximum width of the box of `node` is a percentage that
+    /// keeps it in the width around it.
+    pub(crate) fn has_percent_maximum(&self, node: NodeId) -> bool {
+        let n = &self.nodes[key(self.laid_out(node))];
+        let max = n.style.max_size.width.into_raw();
+        is_percent(max) && max.value() <= 1.0
+    }
+
+    /// What `node` and the boxes it is in leave of `width`, the one around
+    /// them all, to what is in `node`. `None` where one of them has a width
+    /// or a minimum of its own, which its `aspectRatio` makes of a height too,
+    /// or is a grid, whose columns have theirs.
+    fn room_in(&self, node: NodeId, width: f32) -> Option<f32> {
+        let n = &self.nodes[key(node)];
+        if n.style.display == Display::Grid {
+            return None;
+        }
+        let width = match n.parent.get() {
+            Some(parent) => self.room_in(parent, width)?,
+            None => width,
+        };
+        let style = &n.style;
+        let none = |_, _| 0.0;
+        let around = Size {
+            width: Some(width),
+            height: None,
+        };
+        let shaped =
+            |size: Size<Option<f32>>| size.maybe_apply_aspect_ratio(style.aspect_ratio).width;
+        let own = shaped(style.size.maybe_resolve(around, none));
+        let min = shaped(style.min_size.maybe_resolve(around, none));
+        let max = shaped(style.max_size.maybe_resolve(around, none));
+        if !style.size.width.is_auto() || own.is_some() || min.is_some_and(|min| min > 0.0) {
+            return None;
+        }
+        let margin = style.margin.resolve_or_zero(Some(width), none);
+        let insets = style.padding.resolve_or_zero(Some(width), none)
+            + style.border.resolve_or_zero(Some(width), none);
+        let insets = insets.horizontal_axis_sum();
+        let room = width - margin.horizontal_axis_sum() - insets;
+        let max = max.map(|max| match style.box_sizing {
+            BoxSizing::BorderBox => max - insets,
+            BoxSizing::ContentBox => max,
+        });
+        Some(max.map_or(room, |max| room.min(max)).max(0.0))
+    }
+
+    /// Lays `node` out with what `change` makes of its style until
+    /// [`Self::restore_style`].
+    fn restyle(&mut self, node: NodeId, change: impl FnOnce(&mut Style)) -> Restyled {
+        let n = &mut self.nodes[key(node)];
+        let mut style = Style::clone(&n.style);
+        change(&mut style);
+        let reads_parent = std::mem::replace(&mut n.reads_parent, reads_parent(&style));
+        let style = std::mem::replace(&mut n.style, Rc::new(style));
+        n.clear_cache();
+        Restyled {
+            node,
+            style,
+            reads_parent,
+        }
+    }
+
+    /// Gives a node its own style back once it is laid out.
+    pub(crate) fn restore_style(&mut self, own: Restyled) {
+        let Restyled {
+            node,
+            style,
+            reads_parent,
+        } = own;
+        let n = &mut self.nodes[key(node)];
+        n.reads_parent = reads_parent;
+        n.style = style;
+        // Keep `cache.laid_out` so `dirty(node)` stays false, while dropping
+        // the other style's answers so later passes under this one cannot hit
         // them.
         n.last = None;
         n.measured = None;
         n.cache.clear_measures();
     }
+}
+
+/// A node that is laid out with another style than its own, which is kept
+/// here ([`LayoutTree::restore_style`]).
+#[must_use]
+pub(crate) struct Restyled {
+    node: NodeId,
+    style: Rc<Style>,
+    reads_parent: Size<bool>,
+}
+
+/// Whether `style` has percentages of a width that boxes which take theirs
+/// from it leave nothing to be of. A maximum of all the width is not one: it
+/// is kept to where these boxes are, which costs a layout only where they are
+/// wider than what is around them. Nor is a minimum of none of it.
+fn has_shares(style: &Style) -> bool {
+    let sides = |r: Rect<CompactLength>| {
+        [r.left, r.right, r.top, r.bottom]
+            .into_iter()
+            .any(is_percent)
+    };
+    let max = style.max_size.width.into_raw();
+    let min = style.min_size.width.into_raw();
+    is_percent(max) && max.value() != 1.0
+        || is_percent(min) && min.value() > 0.0
+        || is_percent(style.size.width.into_raw())
+        || is_percent(style.inset.left.into_raw())
+        || is_percent(style.inset.right.into_raw())
+        || sides(style.padding.map(|v| v.into_raw()))
+        || sides(style.margin.map(|v| v.into_raw()))
+}
+
+/// The width of `style`, where it is a length that the percentages in `style`
+/// leave as it is, be they of `room` or of a box that takes its width from it.
+fn kept_width(style: &Style, room: f32) -> Option<f32> {
+    let none = |_, _| 0.0;
+    let sides = |r: Rect<CompactLength>| {
+        [r.left, r.right, r.top, r.bottom]
+            .into_iter()
+            .any(is_percent)
+    };
+    let width = style.size.width.maybe_resolve(None, none)?;
+    let max = style.max_size.width.into_raw();
+    if is_percent(max) && (max.value() < 1.0 || max.value() * room < width) {
+        return None;
+    }
+    let min = style.min_size.width.into_raw();
+    if is_percent(min) && min.value() > 0.0 {
+        // That box is as wide as this one only without a margin, and with a
+        // width that is all of this one's.
+        let margin = style.margin.resolve_or_zero(Some(room), none);
+        if min.value() > 1.0
+            || min.value() * room > width
+            || margin.horizontal_axis_sum() != 0.0
+            || style.box_sizing != BoxSizing::BorderBox
+        {
+            return None;
+        }
+    }
+    let apart = sides(style.padding.map(|v| v.into_raw()))
+        || sides(style.margin.map(|v| v.into_raw()))
+        || is_percent(style.inset.left.into_raw())
+        || is_percent(style.inset.right.into_raw());
+    (!apart).then_some(width)
+}
+
+/// Makes the percentages of a width in `style` lengths, of `width`.
+fn resolve_percentages(style: &mut Style, width: f32) {
+    let none = |_, _| 0.0;
+    let auto = |v: LengthPercentageAuto| {
+        v.maybe_resolve(width, none)
+            .map_or(v, LengthPercentageAuto::length)
+    };
+    let size = style.size.width;
+    style.size.width = size
+        .maybe_resolve(width, none)
+        .map_or(size, Dimension::length);
+    style.min_size.width = auto(style.min_size.width);
+    style.max_size.width = auto(style.max_size.width);
+    style.padding = style.padding.map(|v| {
+        v.maybe_resolve(width, none)
+            .map_or(v, LengthPercentage::length)
+    });
+    style.margin = style.margin.map(auto);
+    style.inset.left = auto(style.inset.left);
+    style.inset.right = auto(style.inset.right);
 }
 
 /// Taffy's flexbox, with a container's main size as CSS's shrink-to-fit

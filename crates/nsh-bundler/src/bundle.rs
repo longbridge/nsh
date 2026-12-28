@@ -969,31 +969,50 @@ async fn bundle_impl(
     assets.sort();
     assets.dedup();
     let natives = std::mem::take(&mut *natives.lock().expect("natives lock"));
-    let codes = || std::iter::once(code.as_str()).chain(chunks.iter().map(|c| c.code.as_str()));
-    if let Some(warning) = ungranted_host(codes(), capabilities.as_ref()) {
-        log::warn!(target: "nsh::build", "{warning}");
-    }
+    let check_host = capabilities.as_ref().is_none_or(|c| c.host.is_empty());
+    let mut warns_ungranted_host = false;
     let is_native = |specifier: &str| natives.contains(specifier);
     let mut entry_native_use = crate::NativeUse::default();
-    if options.validate_output {
-        entry_native_use
-            .add_checked("bundle.js", &code, is_native)
-            .map_err(BundleError::other)?;
-    } else {
-        entry_native_use.add(&code, is_native);
-    }
+    entry_native_use
+        .add_and_inspect(
+            "bundle.js",
+            &code,
+            options.validate_output,
+            is_native,
+            |program, scoping| {
+                if check_host
+                    && !warns_ungranted_host
+                    && host_calls::calls_host_in(&code, program, scoping)
+                {
+                    warns_ungranted_host = true;
+                }
+            },
+        )
+        .map_err(BundleError::other)?;
     let mut native_use = entry_native_use.clone();
     let mut chunk_native_use = std::collections::BTreeMap::new();
     for chunk in &chunks {
         let mut uses = crate::NativeUse::default();
-        if options.validate_output {
-            uses.add_checked(&chunk.id, &chunk.code, is_native)
-                .map_err(BundleError::other)?;
-        } else {
-            uses.add(&chunk.code, is_native);
-        }
+        uses.add_and_inspect(
+            &chunk.id,
+            &chunk.code,
+            options.validate_output,
+            is_native,
+            |program, scoping| {
+                if check_host
+                    && !warns_ungranted_host
+                    && host_calls::calls_host_in(&chunk.code, program, scoping)
+                {
+                    warns_ungranted_host = true;
+                }
+            },
+        )
+        .map_err(BundleError::other)?;
         native_use.merge(&uses);
         chunk_native_use.insert(chunk.id.clone(), uses);
+    }
+    if warns_ungranted_host {
+        log::warn!(target: "nsh::build", "{UNGRANTED_HOST_WARNING}");
     }
     let watch_files = watch_files(&bundler, &watch_root, &asset_root, &assets);
     Ok(Bundle {
@@ -1087,17 +1106,20 @@ fn watch_files(
 /// them (`capabilities.host`): each call is refused, as the host's
 /// functions are never granted by default. An app that only reads
 /// `host.params` or listens with `host.on` needs no grant.
+const UNGRANTED_HOST_WARNING: &str = "the app calls `host.call` or `host.post` and nsh.json declares no `capabilities.host`: every call is refused \
+         (list the host's functions it calls, prefixes ending in `*`, or `true`)";
+
 fn ungranted_host<'a>(
     codes: impl IntoIterator<Item = &'a str>,
     capabilities: Option<&nsh_core::access::Capabilities>,
 ) -> Option<String> {
-    let imports = codes.into_iter().any(calls_host);
-    let granted = capabilities.is_some_and(|c| !c.host.is_empty());
-    (imports && !granted).then(|| {
-        "the app calls `host.call` or `host.post` and nsh.json declares no `capabilities.host`: every call is refused \
-         (list the host's functions it calls, prefixes ending in `*`, or `true`)"
-            .to_owned()
-    })
+    if capabilities.is_some_and(|c| !c.host.is_empty()) {
+        return None;
+    }
+    codes
+        .into_iter()
+        .any(calls_host)
+        .then(|| UNGRANTED_HOST_WARNING.to_owned())
 }
 
 /// Whether `code` imports or requires `host` from `nsh` (ESM named or
@@ -1126,13 +1148,16 @@ mod host_calls {
         syntax::symbol::SymbolId,
     };
 
-    pub(super) fn calls_host(code: &str) -> bool {
+    fn has_host_call_tokens(code: &str) -> bool {
         // Fast path: any static call to `nsh`'s `host.call` / `host.post`
         // spells `"nsh"`, `"host"`, and either `"call"` or `"post"`.
-        if !code.contains("nsh")
-            || !code.contains("host")
-            || (!code.contains("call") && !code.contains("post"))
-        {
+        code.contains("nsh")
+            && code.contains("host")
+            && (code.contains("call") || code.contains("post"))
+    }
+
+    pub(super) fn calls_host(code: &str) -> bool {
+        if !has_host_call_tokens(code) {
             return false;
         }
         let allocator = Allocator::default();
@@ -1141,16 +1166,24 @@ mod host_calls {
             .build(&parsed.program)
             .semantic
             .into_scoping();
-        let mut detector = Detector::new(&scoping);
-        detector.collect_imports(&parsed.program);
+        calls_host_in_program(&parsed.program, &scoping)
+    }
+
+    pub(super) fn calls_host_in(code: &str, program: &Program<'_>, scoping: &Scoping) -> bool {
+        has_host_call_tokens(code) && calls_host_in_program(program, scoping)
+    }
+
+    fn calls_host_in_program(program: &Program<'_>, scoping: &Scoping) -> bool {
+        let mut detector = Detector::new(scoping);
+        detector.collect_imports(program);
         loop {
             let before = detector.binding_count();
-            BindingPass(&mut detector).visit_program(&parsed.program);
+            BindingPass(&mut detector).visit_program(program);
             if detector.binding_count() == before {
                 break;
             }
         }
-        CallPass(&mut detector).visit_program(&parsed.program);
+        CallPass(&mut detector).visit_program(program);
         detector.found
     }
 
@@ -3060,6 +3093,59 @@ mod tests {
             .is_none()
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn add_and_inspect_reuses_parse_for_host_calls_and_validates_first() {
+        let code =
+            "import { host } from \"nsh\";\nexport const run = () => host.call(\"save\", 1);\n";
+        let mut uses = crate::NativeUse::default();
+        let mut found = false;
+        uses.add_and_inspect(
+            "bundle.js",
+            code,
+            true,
+            |s| s == "nsh",
+            |program, scoping| {
+                found = super::host_calls::calls_host_in(code, program, scoping);
+            },
+        )
+        .unwrap();
+        assert!(found);
+        assert!(uses.imports.contains_key("nsh"));
+
+        let read_only = "import { host } from \"nsh\";\nexport const p = host.params;\n";
+        let mut uses = crate::NativeUse::default();
+        let mut found = true;
+        uses.add_and_inspect(
+            "bundle.js",
+            read_only,
+            true,
+            |s| s == "nsh",
+            |program, scoping| {
+                found = super::host_calls::calls_host_in(read_only, program, scoping);
+            },
+        )
+        .unwrap();
+        assert!(!found);
+
+        // Validation rejects invalid syntax before inspecting host calls.
+        let broken = "import { host } from \"nsh\";\nhost.call(\"save\", (;\n";
+        let mut uses = crate::NativeUse::default();
+        let mut inspected = false;
+        let err = uses
+            .add_and_inspect(
+                "broken.js",
+                broken,
+                true,
+                |s| s == "nsh",
+                |_, _| {
+                    inspected = true;
+                },
+            )
+            .unwrap_err();
+        assert!(err.starts_with("broken.js:"));
+        assert!(!inspected);
     }
 
     #[test]
