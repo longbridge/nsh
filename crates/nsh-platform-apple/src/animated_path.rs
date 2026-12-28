@@ -77,8 +77,10 @@ fn outline(elements: &[Element]) -> Option<Outline> {
         // Made by [`path`]: four elements a corner, then the line back to the
         // start. Their kinds say nothing, as Core Animation shows an outline
         // on its way with curves for lines, and lines for curves without
-        // length.
-        Some((corners, [_])) => corners.chunks(4).map(corner).collect(),
+        // length. But a polygon does not come back to its start.
+        Some((corners, [last])) if last.points[2] == corners[0].points[2] => {
+            corners.chunks(4).map(corner).collect()
+        }
         _ => elements
             .chunk_by(|_, next| next.kind == CGPathElementType::AddCurveToPoint)
             .map(corner)
@@ -178,6 +180,8 @@ fn path(outlines: &[Outline]) -> CFRetained<CGPath> {
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::TAU;
+
     use nsh_core::{
         Corners, Points,
         geometry::{bounds, point, px, size},
@@ -359,19 +363,35 @@ mod tests {
         }
     }
 
-    #[test]
-    fn other_shapes_do_not_match() {
-        let triangle = CGMutablePath::new();
-        let p = Some(&*triangle);
-        // SAFETY: a valid mutable path and a null transform.
-        unsafe {
-            CGMutablePath::move_to_point(p, std::ptr::null(), 0.0, 0.0);
-            CGMutablePath::add_line_to_point(p, std::ptr::null(), 80.0, 0.0);
-            CGMutablePath::add_line_to_point(p, std::ptr::null(), 40.0, 40.0);
+    /// The outline of a polygon with `points` corners, as a `clipPath` has it.
+    fn polygon(points: u32) -> CFRetained<CGPath> {
+        let path = CGMutablePath::new();
+        let (p, m) = (Some(&*path), std::ptr::null());
+        for i in 0..points {
+            let (y, x) = (f64::from(i) * TAU / f64::from(points)).sin_cos();
+            // SAFETY: a valid mutable path and a null transform.
+            unsafe {
+                if i == 0 {
+                    CGMutablePath::move_to_point(p, m, x, y);
+                } else {
+                    CGMutablePath::add_line_to_point(p, m, x, y);
+                }
+            }
         }
         CGMutablePath::close_subpath(p);
+        CGPath::retain(&path)
+    }
+
+    /// Also not one with as many points as an outline has elements in an
+    /// animation.
+    #[test]
+    fn other_shapes_do_not_match() {
         let square = boxes(&[((0.0, 0.0), 80.0, 40.0, 0.0)], false);
-        assert!(matched(&triangle, &square).is_none());
-        assert!(matched(&square, &triangle).is_none());
+        for points in [3, 17] {
+            let polygon = polygon(points);
+            assert!(matched(&polygon, &polygon).is_none(), "{points} points");
+            assert!(matched(&polygon, &square).is_none(), "{points} points");
+            assert!(matched(&square, &polygon).is_none(), "{points} points");
+        }
     }
 }
