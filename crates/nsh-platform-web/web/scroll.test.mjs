@@ -1592,6 +1592,10 @@ test('only a change to a view around a built-in bar has the bars placed again', 
   assert.equal(placed, 1);
   t.mock.timers.tick(1000);
   assert.equal(placed, 1);
+  // So is the screen whose header has the bar, put in it after the bar came.
+  const screen = new Node({ _screen: { header: 9 } });
+  p.placeHeader(screen);
+  assert.equal(screen._overBar, true);
   // Without its bar, the list is not looked at again.
   p.op_sticky(['sticky', 0, []]);
   assert.equal(p.barred.has(el), false);

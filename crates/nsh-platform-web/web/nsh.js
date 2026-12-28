@@ -11796,6 +11796,7 @@ class Player {
     if (!header) return;
     header.classList.add("nsh-page-header");
     if (header.parentNode !== screen) screen.append(header);
+    if (header._overBar) this.markOverBar(screen);
   }
 
   /** The insets of screen `screen`'s content: the page's safe area, but
