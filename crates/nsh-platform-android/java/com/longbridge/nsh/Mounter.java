@@ -2922,8 +2922,16 @@ final class Mounter {
         stickyOffsets.remove(id);
     }
 
+    /** The dialogs whose panels a back gesture's preview shows over ({@link ModalHost#keepBackPreview}). */
+    final java.util.ArrayList<ModalHost> backPreviews = new java.util.ArrayList<>();
+
+    /** The core's writes for a batch, a frame or a gesture's step are done: the values its animations give with them. */
     void outputs(float[] out) {
-        if (out == null || out.length == 0) return;
+        if (out != null && out.length > 0) showOutputs(out);
+        for (int i = backPreviews.size() - 1; i >= 0; i--) backPreviews.get(i).keepBackPreview();
+    }
+
+    private void showOutputs(float[] out) {
         // A view's values come one after another (`animation.rs`): whether it
         // is in sight, two walks up its ancestors, is asked once per view.
         View sightOf = null;

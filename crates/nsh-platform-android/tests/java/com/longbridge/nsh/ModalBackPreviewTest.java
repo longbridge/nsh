@@ -19,6 +19,7 @@ public final class ModalBackPreviewTest {
         ModalBackPreview.Held place = new ModalBackPreview.Held(1072);
         check("follows from its own place", place.write(place.rest(1072) + 40) == 1112);
         check("the preview's own write is not taken over", !place.takenOver(1112));
+        check("the core writing its own place again takes over", place.takenOver(1072));
         check("does not add up over frames", place.write(place.rest(1112) + 90) == 1162);
         check("ends at its own place", place.rest(1162) == 1072);
         // The core moves it under the gesture (its spring, its exit).
@@ -61,10 +62,64 @@ public final class ModalBackPreviewTest {
         check("fade does not shrink", preview.scale(true) == 1f);
         check("fade dims as a sheet", preview.alpha() == 0.9f);
 
-        // A settle walks the follow back to rest; reset lands there at once.
-        preview.setEased(preview.eased() * 0.5f);
-        check("a settle frame halves the travel",
-                preview.translationY(density, false) == 29f * density);
+        // A cancelled gesture settles back to rest at once.
+        preview.release(0, 0);
+        check("a settle starts where the gesture ended", preview.settle(0) && preview.eased() == 1f);
+        check("half its time is half the travel", preview.settle(ModalBackPreview.SETTLE_MS / 2)
+                && Math.abs(preview.eased() - 0.5f) < 1e-6);
+        check("ends at rest", !preview.settle(ModalBackPreview.SETTLE_MS) && preview.atRest());
+
+        // A completed one waits for the app to close the dialog, and settles if it does not.
+        long hold = ModalBackPreview.HOLD_MS, settle = ModalBackPreview.SETTLE_MS;
+        preview.follow(1f);
+        preview.release(0, hold);
+        check("waits", preview.settle(hold - 1) && preview.eased() == 1f);
+        check("then settles", preview.settle(hold + settle / 2) && preview.eased() < 1f);
+        check("declined, it ends at rest", !preview.settle(hold + settle) && preview.atRest());
+
+        // A sheet's exit, from where the gesture left it: every frame's top is below the last one's.
+        for (long late : new long[] {0, 48, 160}) {
+            preview.follow(1f);
+            preview.release(0, hold);
+            ModalBackPreview.Held sheet = new ModalBackPreview.Held(0);
+            float top = 0;
+            for (long now = 0; now <= late + settle; now += 16) {
+                check("shows until it is gone", preview.settle(now));
+                float at = top;
+                if (now > late) {
+                    float t = (now - late) / (float) settle;
+                    at = 314 * t * t * t;
+                    preview.moved(now, true);
+                }
+                at = sheet.write(sheet.rest(at) + preview.translationY(density, false));
+                if (now == 0) check("leaves from where the finger left it", at == 58f * density);
+                if (late <= hold) check("never back up (" + late + ", " + now + ")", at >= top);
+                top = at;
+            }
+            check("goes on down", top > 58f * density && preview.leaving());
+            // Stopped short of leaving (the app went on to a lower detent): settles there.
+            check("still there, it settles", !preview.settle(late + settle + hold + settle) && preview.atRest());
+        }
+
+        // A side sheet leaves another way, and one opened again comes back: no waiting.
+        preview.follow(1f);
+        preview.release(0, hold);
+        preview.moved(16, false);
+        check("settles as it leaves", preview.settle(16 + settle / 2) && Math.abs(preview.eased() - 0.5f) < 1e-6);
+        preview.moved(16 + settle / 2, false);
+        check("and does not start over", !preview.settle(16 + settle) && preview.atRest());
+
+        check("a side sheet's exit is no hold", !preview.leaving());
+
+        // Cancelled, the sheet going to a lower detent does not hold the follow.
+        preview.follow(1f);
+        preview.release(0, 0);
+        preview.moved(16, true);
+        check("a cancelled gesture settles all the same", !preview.leaving()
+                && !preview.settle(settle) && preview.atRest());
+
+        // Reset lands at rest at once.
+        preview.follow(1f);
         preview.reset();
         check("reset is at rest", preview.atRest());
         check("reset does not travel", preview.translationY(density, false) == 0);

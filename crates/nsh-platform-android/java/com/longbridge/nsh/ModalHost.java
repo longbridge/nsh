@@ -41,7 +41,7 @@ final class ModalHost {
     private boolean closing;
     /** Predictive back: how far the running gesture has taken the content. */
     private final ModalBackPreview backPreview = new ModalBackPreview();
-    /** A cancelled or completed gesture settling the content back to rest, while it runs. */
+    /** A cancelled or completed gesture's follow on its way back to rest, while it runs. */
     private ValueAnimator backSettle;
     /** The panels the preview shows over, until it is reset. */
     private final java.util.ArrayList<BackPanel> backHeld = new java.util.ArrayList<>();
@@ -462,8 +462,9 @@ final class ModalHost {
      * to close follows the finger first: the panel slides down and shrinks
      * a little while it runs ({@link ModalBackPreview}; the backdrop behind
      * it stays put), settles back when the gesture is cancelled, and on
-     * completion hands over to {@link #backPressed} — the close, or the
-     * panel's own exit under it, carries on from where the gesture left it.
+     * completion hands over to {@link #backPressed} — the close, or a
+     * sheet's own exit under it, carries on from where the gesture left it
+     * ({@link #keepBackPreview}), or it settles when neither comes.
      * With the animators off (less motion) nothing moves, and the press
      * still runs on completion; below Android 14 the plain callback in
      * {@link #present} runs the press at once, as before.
@@ -472,6 +473,8 @@ final class ModalHost {
     private final class ModalBack implements OnBackAnimationCallback {
         @Override
         public void onBackStarted(BackEvent event) {
+            // A second gesture over a sheet already leaving does not pull it back up.
+            if (backPreview.leaving()) return;
             cancelBackSettle();
             applyBackPreview(event.getProgress());
         }
@@ -483,21 +486,21 @@ final class ModalHost {
 
         @Override
         public void onBackCancelled() {
-            settleBackPreview();
+            if (!backPreview.leaving()) settleBackPreview(0);
         }
 
         @Override
         public void onBackInvoked() {
             backPressed();
             // Closing now (closeOnEscape): dismiss owns the exit, the settle
-            // returns at once and present() resets the preview next show.
-            settleBackPreview();
+            // returns at once, and the preview stays until the dialog is gone.
+            if (!backPreview.leaving()) settleBackPreview(ModalBackPreview.HOLD_MS);
         }
     }
 
     /** The running gesture at `progress`: the content follows it. */
     private void applyBackPreview(float progress) {
-        if (dialog == null || closing || !ValueAnimator.areAnimatorsEnabled()) return;
+        if (dialog == null || closing || backPreview.leaving() || !ValueAnimator.areAnimatorsEnabled()) return;
         backPreview.follow(progress);
         applyBackTransform();
     }
@@ -528,6 +531,7 @@ final class ModalHost {
     private static final class BackPanel {
         final View view;
         final ModalBackPreview.Held translationY, scaleX, scaleY, alpha;
+        private float x;
 
         BackPanel(View view) {
             this.view = view;
@@ -535,6 +539,21 @@ final class ModalHost {
             scaleX = new ModalBackPreview.Held(view.getScaleX());
             scaleY = new ModalBackPreview.Held(view.getScaleY());
             alpha = new ModalBackPreview.Held(view.getAlpha());
+            x = view.getTranslationX();
+        }
+
+        /** Whether the core has written a property the preview changes since it last did. */
+        boolean takenOver() {
+            return translationY.takenOver(view.getTranslationY()) || scaleX.takenOver(view.getScaleX())
+                    || scaleY.takenOver(view.getScaleY()) || alpha.takenOver(view.getAlpha());
+        }
+
+        /** Which way the core has moved the panel since asked last: 1 down only, -1 any other way, 0 not at all. */
+        int moved() {
+            float wasX = x, wasY = translationY.rest();
+            x = view.getTranslationX();
+            float y = translationY.rest(view.getTranslationY());
+            return x != wasX || y < wasY ? -1 : y > wasY ? 1 : 0;
         }
 
         /** Shows the panel `down` px below its own place, its own scale and alpha times these. */
@@ -569,6 +588,7 @@ final class ModalHost {
             if (!panels.remove(view) && view.getParent() != root) backHeld.remove(i);
         }
         for (int i = 0; i < panels.size(); i++) backHeld.add(new BackPanel(panels.get(i)));
+        if (!mounter.backPreviews.contains(this)) mounter.backPreviews.add(this);
         return backHeld;
     }
 
@@ -591,59 +611,60 @@ final class ModalHost {
         }
     }
 
-    /** A cancelled or completed gesture: the panels settle back to rest. */
-    private void settleBackPreview() {
+    /**
+     * A cancelled or completed gesture: the panels stay `hold` ms, then settle
+     * back to rest, over whatever the core does with them meanwhile.
+     */
+    private void settleBackPreview(long hold) {
         if (dialog == null || closing) return;
         if (backPreview.atRest() || !ValueAnimator.areAnimatorsEnabled()) {
             resetBackTransform();
             return;
         }
         cancelBackSettle();
-        backSettle = ValueAnimator.ofFloat(backPreview.eased(), 0f);
-        backSettle.setDuration(200);
-        backSettle.addUpdateListener(a -> {
-            backPreview.setEased((float) a.getAnimatedValue());
-            if (backTakenOver()) {
-                a.cancel();
-                return;
-            }
-            applyBackTransform();
+        backPreview.release(0, hold);
+        ValueAnimator settle = ValueAnimator.ofFloat(0f, 1f);
+        // Runs until the follow is at rest: the core's moves put that off.
+        settle.setRepeatCount(ValueAnimator.INFINITE);
+        settle.addUpdateListener(a -> {
+            if (backSettle != a) return;
+            if (backPreview.settle(a.getCurrentPlayTime())) applyBackTransform();
+            else resetBackTransform();
         });
-        backSettle.addListener(new AnimatorListenerAdapter() {
+        settle.addListener(new AnimatorListenerAdapter() {
             @Override
             public void onAnimationEnd(Animator a) {
-                backSettle = null;
-                if (dialog != null && !closing) resetBackTransform();
-            }
-
-            @Override
-            public void onAnimationCancel(Animator a) {
-                backSettle = null;
+                // Not cancelled here: the animators went off.
+                if (backSettle == a) resetBackTransform();
             }
         });
-        backSettle.start();
+        backSettle = settle;
+        settle.start();
     }
 
     /**
-     * Whether the core's animation driver has written a panel since the
-     * preview last did: its exit (or entrance) owns the panel's animated
-     * properties from there, and the settle must not write over them.
+     * The core has written a batch's or a frame's values, a panel's own place
+     * perhaps among them: the preview shows over it again before anything
+     * draws. So a sheet leaves from where the gesture left it, not from its
+     * own place above.
      */
-    private boolean backTakenOver() {
-        if (backHeld.isEmpty()) return false;
-        if (!heldAll()) return true;
+    void keepBackPreview() {
+        boolean written = false, down = false, other = false;
         for (int i = 0; i < backHeld.size(); i++) {
             BackPanel panel = backHeld.get(i);
-            if (panel.translationY.takenOver(panel.view.getTranslationY())) return true;
+            written |= panel.takenOver();
+            int moved = panel.moved();
+            down |= moved > 0;
+            other |= moved < 0;
         }
-        return false;
+        if (backSettle != null && (down || other)) backPreview.moved(backSettle.getCurrentPlayTime(), !other);
+        if (written) applyBackTransform();
     }
 
     private void cancelBackSettle() {
-        if (backSettle != null) {
-            backSettle.cancel();
-            backSettle = null;
-        }
+        ValueAnimator settle = backSettle;
+        backSettle = null;
+        if (settle != null) settle.cancel();
     }
 
     /** Every panel at its own place at once: no follow, no settle. */
@@ -652,6 +673,7 @@ final class ModalHost {
         backPreview.reset();
         for (int i = 0; i < backHeld.size(); i++) backHeld.get(i).follow(0, 1, 1);
         backHeld.clear();
+        mounter.backPreviews.remove(this);
     }
 
     void dismiss() {
@@ -671,7 +693,10 @@ final class ModalHost {
         Dialog d = dialog;
         Runnable done = () -> {
             d.dismiss();
-            if (dialog == d) dialog = null;
+            if (dialog == d) {
+                dialog = null;
+                resetBackTransform();
+            }
             closing = false;
             mounter.event(id, Native.DISMISS);
         };
