@@ -532,7 +532,9 @@ list(move || messages.with(Vec::len), move |at| bubble(messages, at))
 
 设置 `animated: true`（Rust 中为 `.follow_end_animated(true)`）后，当末尾一次后移很多（达到列表高度的四分之一或更多，例如回复中出现一张图表或卡片），列表会以动画滚动到末尾而不是直接跳过去，内容继续增长时动画也会跟上。较小的增长（例如逐字写入的文字），以及列表自身宽度或高度变化引起的后移（条目重新排版，例如旁边的侧边栏展开），仍立即跟随。用户把列表拖离末尾后，跟随停止，与不设置时相同。
 
-如果某一行带着自己的布局动画变高，列表会保持原位。这类动画包括 [`animateLayout`](./animation.md#layoutanimation)（Rust 中为 `animate_layout`）和设置了 `reveal` 的 [Collapsible](../elements/collapsible.md)。这一行在用户正在看的内容下方展开，画面不会跳动。展开后如果离末尾超过了阈值，用户滚回末尾，列表就恢复跟随。想让列表在这一行变高时继续跟随，就不要给它加布局动画。
+如果某一行或页脚带着自己的布局动画变高，列表会保持原位。这类动画包括 `ref.animateLayout`（Rust 中为 `ElementRef::animate_layout`），以及 [Collapsible](../elements/collapsible.md) 和 [AccordionPanel](../elements/accordion.md) 的 `reveal`。展开处上方的内容不动，下方的内容被推下去。展开后如果离末尾超过了阈值，用户滚回末尾，列表就恢复跟随。
+
+想让列表继续跟随，就不要给这一行加布局动画。用户开启[减少动态效果](./animation.md#减少动态效果)时，或者用 [`LayoutAnimation.configureNext`](./animation.md#layoutanimation)（Rust 中为 `animate_layout(..)`）为整次更新加动画时，列表也照常跟随。
 
 当用户的手势持有滚动时——手指或滚动条滑块按住列表，或轻扫后的惯性滑行——跟随会暂停，而不会把列表从手势下拽回去。按住期间内容的增长仍会计入阈值（`alignment="bottom"` 未显式设置阈值时使用其 2 点容差），因此如果内容在按住期间远远越过阈值，列表会停在用户留下的位置；在阈值内松手后，下一次增长会重新跟随。`scrollToEnd()` 总是能夺回滚动权，即使在拖拽中。
 
