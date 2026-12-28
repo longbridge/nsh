@@ -1349,7 +1349,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         Editor::Line(_, masked) => !config.multiline && masked.is_some() == masks(config),
     };
     if !fits {
-        let (text, (start, end)) = (old.text(), old.selection());
+        let (text, (start, end), caret) = (old.text(), old.selection(), old.caret());
         let editor = new_editor(config);
         if let Some(cx) = input.cx.get() {
             attach(cx, &editor, &input);
@@ -1362,7 +1362,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         input.applying.set(true);
         old.release_input_method();
         editor.set_text(&text);
-        editor.select(start, end);
+        editor.select(start + end - caret, caret);
         input.applying.set(false);
         // The focus moves while the old one has it: the input does not lose
         // it. Any other is placed once it has its style, below: GTK would
@@ -1372,6 +1372,11 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             editor.focus();
         }
         view.remove_native(&old.host());
+        let waiting = input.auto_focus.borrow_mut().take();
+        if let Some((widget, handler)) = waiting {
+            widget.disconnect(handler);
+            auto_focus(&input, &editor);
+        }
     }
 
     let editor = input.editor.borrow().clone();
@@ -3686,6 +3691,61 @@ mod tests {
         });
     }
 
+    /// Before the window shows, an input that takes the focus then may get
+    /// another editor.
+    #[test]
+    fn an_editor_replaced_before_it_shows_takes_the_auto_focus() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            for (multiline, secure) in [(true, false), (false, true)] {
+                let input = |multiline, secure| MountItem::Input {
+                    id: 2,
+                    config: Box::new(InputConfig {
+                        auto_focus: true,
+                        multiline,
+                        secure,
+                        ..Default::default()
+                    }),
+                };
+                let surface = surface();
+                apply(
+                    &surface,
+                    &[
+                        MountItem::Create {
+                            id: 2,
+                            kind: ViewKind::Input,
+                        },
+                        MountItem::Insert {
+                            parent: ROOT_ID,
+                            child: 2,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id: 2,
+                            frame: frame(0.0, 0.0, 160.0, 40.0),
+                        },
+                        input(false, false),
+                    ],
+                );
+                apply(&surface, &[input(multiline, secure)]);
+                let state = view(&surface, 2)
+                    .state()
+                    .input
+                    .clone()
+                    .expect("input state");
+                let window = show(&surface);
+                assert!(
+                    wait_until(|| state.focused.get()),
+                    "multiline={multiline}, secure={secure}"
+                );
+                window.destroy();
+            }
+        });
+    }
+
     /// GTK before 4.20 tells assistive technologies what a line holds, so it
     /// is not given a password. An input that becomes secure, or is no longer,
     /// goes on as it was.
@@ -3731,7 +3791,7 @@ mod tests {
             focus(&field);
             assert!(wait_until(|| state.focused.get()));
             state.editor.borrow().set_text("s€cret");
-            state.editor.borrow().select(1, 3);
+            state.editor.borrow().select(3, 1);
             assert!(wait_until(|| !state.pending.get()));
 
             let left = Rc::new(Cell::new(false));
@@ -3755,6 +3815,7 @@ mod tests {
             };
             let line = switch(true);
             assert_eq!(holds(), ("s€cret".into(), (1, 3)));
+            assert_eq!(state.editor.borrow().caret(), 1, "selected backward");
             assert!(!line.property::<bool>("visibility"));
             // As the user does.
             insert_text(&field, "ü");
