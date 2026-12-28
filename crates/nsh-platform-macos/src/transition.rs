@@ -350,6 +350,10 @@ impl Removals {
         let mut views = self.0.borrow_mut();
         if views.len() == views.capacity() {
             views.retain(Self::animates);
+            // As much room as what stays takes, so that the next look at all
+            // of them is as many removals away.
+            let kept = views.len();
+            views.reserve(kept + 1);
         }
         views.push(Weak::new(view.ns()));
     }
