@@ -1065,6 +1065,11 @@ final class Mounter {
 
     /** What curve 5 follows (`LayoutCurve::Keyboard`). */
     final KeyboardMotion keyboardMotion = new KeyboardMotion();
+    /** The window's view that {@link #keyboardMotion} was told to, and the height its insets had since, 0 as it goes. */
+    View keyboardMotionIn;
+    int keyboardComing;
+    /** Whether {@link #keyboardHeight} kept to that height: the insets count again once the motion ended. */
+    boolean keyboardDoubted;
 
     /** What moves {@code from} to {@code to} on {@code t}'s curve, from rest. */
     private AnimatorTween tween(Transition t, float[] from, float[] to) {
@@ -4801,6 +4806,16 @@ final class Mounter {
     /** How far the keyboard reaches up the window of {@code in}, for the layout, by {@code insets}. */
     int keyboardHeight(View in, android.view.WindowInsets insets) {
         int reported = SafeInsets.keyboard(in, insets);
+        // The system may take the height of a keyboard back that is still on its way up, just before it starts that
+        // motion over: the layout would turn around halfway, and be there when the keyboard starts from below again.
+        if (in == keyboardMotionIn && keyboardMotion.moving()) {
+            if (reported > 0) {
+                keyboardComing = reported;
+            } else if (keyboardComing > 0) {
+                keyboardDoubted = true;
+                reported = keyboardComing;
+            }
+        }
         return keyboardDrag == null ? reported : keyboardDrag.layoutHeight(in, reported);
     }
 

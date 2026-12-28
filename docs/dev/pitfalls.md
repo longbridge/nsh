@@ -1087,9 +1087,10 @@ Things that were found the hard way. Read the section of the area you change bef
   its first frames may both show the start, and some systems move it differently from what they report (a vivo phone with
   Android 17 says 285 ms and takes about 430). The system tells of the motion only to the window the keyboard is over, so
   `ModalHost` listens in its own. The activity's window under a dialog hears nothing of the motion, but does get that
-  keyboard in its insets, and first: `NshView` leaves it to the dialog to report. A keyboard shown again may move twice,
-  as the system cancels the first motion and starts over. `tests/dialog-keyboard/run.py` compares every frame, in a sheet
-  and in a page, on a device or emulator with a docked keyboard.
+  keyboard in its insets, and first: `NshView` leaves it to the dialog to report. A keyboard shown again may move twice:
+  the system reports its height as 0 halfway up, cancels the motion and starts it over. `Mounter.keyboardHeight` keeps to
+  the height until that motion ended, and what followed the first waits for the second. `tests/dialog-keyboard/run.py`
+  compares every frame, in a sheet and in a page, on a device or emulator with a docked keyboard.
 - **Android, `keyboardDismissMode="interactive"`** (`KeyboardDrag.java`, Android 11+): `ScrollBox` takes the keyboard with
   `controlWindowInsetsAnimation` when the finger comes to its top edge, sets its height to the finger's on each move and
   finishes it on release. The system hands it over asynchronously, so the finger may have lifted before `onReady`, and takes

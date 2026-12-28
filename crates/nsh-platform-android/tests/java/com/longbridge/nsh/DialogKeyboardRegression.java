@@ -1,9 +1,11 @@
 package com.longbridge.nsh;
 
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.Instrumentation;
 import android.content.Intent;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
@@ -39,6 +41,10 @@ public final class DialogKeyboardRegression extends Instrumentation {
                     Files.write(new File(getTargetContext().getFilesDir(), name).toPath(), asset.readAllBytes());
                 }
             }
+            runOnMainSync(() -> {
+                startedOver(false, failures);
+                startedOver(true, failures);
+            });
             Intent intent = new Intent(getTargetContext(), HostActivity.class);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             HostActivity activity = (HostActivity) startActivitySync(intent);
@@ -57,6 +63,7 @@ public final class DialogKeyboardRegression extends Instrumentation {
                 move("sheet", sheet[0], true, true, report, failures);
                 move("sheet", sheet[0], true, false, report, failures);
             }
+            turn("sheet", sheet[0], true, failures);
             // Its keyboard goes with it.
             move("sheet", sheet[0], true, true, report, failures);
             app.send("open", false);
@@ -66,6 +73,7 @@ public final class DialogKeyboardRegression extends Instrumentation {
                 move("page", app.getRootView(), false, true, report, failures);
                 move("page", app.getRootView(), false, false, report, failures);
             }
+            turn("page", app.getRootView(), false, failures);
             runOnMainSync(activity::finish);
             if (failures.length() > 0) throw new AssertionError("\n" + failures);
             result.putString("stream", "DialogKeyboardRegression: PASS" + report + "\n");
@@ -74,6 +82,71 @@ public final class DialogKeyboardRegression extends Instrumentation {
             status = Activity.RESULT_CANCELED;
         }
         finish(status, result);
+    }
+
+    /** The system cancels a motion and starts it over: what followed it goes on, and what starts in between follows too. */
+    private static void startedOver(boolean begun, StringBuilder failures) {
+        KeyboardMotion motion = new KeyboardMotion();
+        motion.prepare(null, 285);
+        ValueAnimator before = following(motion);
+        if (begun) {
+            motion.begin(true);
+            motion.move(0.25f);
+        }
+        motion.end();
+        motion.prepare(null, 285);
+        ValueAnimator between = following(motion);
+        // The keyboard waits for a slow frame, and so do they.
+        SystemClock.sleep(120);
+        before.setCurrentPlayTime(120);
+        float waits = before.getAnimatedFraction();
+        if (waits != (begun ? 0.25f : 0)) failures.append("started over: went on to ").append(waits).append(" alone\n");
+        motion.begin(true);
+        ValueAnimator after = following(motion);
+        motion.move(0.5f);
+        String at = before.getAnimatedFraction() + " " + between.getAnimatedFraction() + " " + after.getAnimatedFraction();
+        if (!at.equals("0.5 0.5 0.5")) failures.append("started over: at ").append(at).append(" of the way, not 0.5\n");
+        motion.move(1);
+        motion.end();
+        if (before.isRunning() || between.isRunning() || after.isRunning()) failures.append("started over: still running\n");
+    }
+
+    private static ValueAnimator following(KeyboardMotion motion) {
+        ValueAnimator a = ValueAnimator.ofFloat(0, 1).setDuration(motion.duration);
+        a.setInterpolator(motion.curve);
+        a.start();
+        motion.follow(a);
+        return a;
+    }
+
+    /** Hides the keyboard on its way up, and shows it on its way down: the text ends where the keyboard does. */
+    private void turn(String name, View window, boolean sheet, StringBuilder failures) throws Exception {
+        View input = find(window, android.widget.EditText.class), text = find(window, TextBox.class);
+        for (boolean shown : new boolean[] {false, true}) {
+            for (boolean show : new boolean[] {!shown, shown}) {
+                runOnMainSync(() -> {
+                    input.requestFocus();
+                    if (show) getTargetContext().getSystemService(InputMethodManager.class).showSoftInput(input, 0);
+                    else input.getWindowInsetsController().hide(IME);
+                });
+                Thread.sleep(150);
+            }
+            Thread.sleep(1200);
+            runOnMainSync(() -> {
+                WindowInsets insets = window.getRootWindowInsets();
+                int bar = sheet ? insets.getInsets(WindowInsets.Type.navigationBars()).bottom : 0;
+                int[] at = new int[2];
+                text.getLocationInWindow(at);
+                float off = (window.getHeight() - Math.max(bar, insets.getInsets(IME).bottom) - at[1] - text.getHeight())
+                        / window.getResources().getDisplayMetrics().density;
+                // Where the keyboard is: the system may ignore the second request.
+                if (Math.abs(off) > TOLERANCE) failures.append(name)
+                        .append(shown ? ", shown on its way down: " : ", hidden on its way up: ").append(off).append(" dp off\n");
+            });
+        }
+        // Down again, as it was.
+        runOnMainSync(() -> input.getWindowInsetsController().hide(IME));
+        Thread.sleep(900);
     }
 
     /** Shows or hides the keyboard of {@code window} and compares the text's bottom with the keyboard's top in each frame. */
@@ -108,11 +181,8 @@ public final class DialogKeyboardRegression extends Instrumentation {
         if (Math.max(frames.covered, frames.gap) > TOLERANCE * density) failures.append(what).append(": apart from the keyboard\n");
     }
 
-    /**
-     * How far the text may be from where the keyboard has it, in dp. It is within 1, but for a keyboard shown again: the
-     * system may take its height back for a moment, and the text starts from where that left it.
-     */
-    private static final int TOLERANCE = 20;
+    /** How far the text may be from where the keyboard has it, in dp. */
+    private static final int TOLERANCE = 4;
 
     private static final class Frames extends WindowInsetsAnimation.Callback implements ViewTreeObserver.OnPreDrawListener {
         private final View window, text;

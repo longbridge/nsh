@@ -37,6 +37,8 @@ final class KeyboardAnimation {
                 mounter.host.keyboardDuration = animation.getDurationMillis();
                 mounter.keyboardMotion.prepare(animation.getInterpolator(), mounter.host.keyboardDuration);
                 moving = animation;
+                mounter.keyboardMotionIn = view;
+                mounter.keyboardComing = 0;
             }
 
             @Override
@@ -69,6 +71,10 @@ final class KeyboardAnimation {
                 if (animation != moving) return;
                 moving = null;
                 mounter.keyboardMotion.end();
+                if (mounter.keyboardDoubted) {
+                    mounter.keyboardDoubted = false;
+                    view.requestApplyInsets();
+                }
             }
         });
     }

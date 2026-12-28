@@ -15,9 +15,11 @@ import java.util.ArrayList;
 final class KeyboardMotion {
     /** The keyboard's curve; while the keyboard moves, how far it has come, whatever the time. */
     static final class Curve implements TimeInterpolator {
-        TimeInterpolator timed;
+        final TimeInterpolator timed;
         /** 0 to 1; negative: by the time. */
         private float moved = -1;
+        /** The motion that this one, cancelled, went on with. */
+        private Curve next;
 
         private Curve(TimeInterpolator timed) {
             this.timed = timed != null ? timed : new AccelerateDecelerateInterpolator();
@@ -25,6 +27,7 @@ final class KeyboardMotion {
 
         @Override
         public float getInterpolation(float input) {
+            if (next != null) return next.getInterpolation(input);
             return moved < 0 ? timed.getInterpolation(input) : input < 1 ? moved : 1;
         }
     }
@@ -36,14 +39,20 @@ final class KeyboardMotion {
     private long start = Long.MIN_VALUE;
     /** From {@link #prepare} to {@link #end}. */
     private boolean moving;
+    /** From {@link #begin} on. */
+    private boolean begun;
     /** Whether the keyboard comes, or goes. */
     private boolean comes;
     private ArrayList<ValueAnimator> followers = new ArrayList<>();
-    /** What followed a motion that was cancelled, on which curve, and when that was. */
+    /** What followed a motion that was cancelled, on which curve, how far that was, whether it had begun, and when. */
     private ArrayList<ValueAnimator> cut = new ArrayList<>();
     private Curve cutCurve;
+    private float cutMoved;
+    private boolean cutBegun;
     private long cutAt;
-    /** The system starts it over within a frame or two (ms). */
+    /** Whether {@link #cut} waits for the motion under way to begin. */
+    private boolean held;
+    /** The system starts a motion over in the frame it cancels it, or the next (ms). */
     private static final long AT_ONCE = 50;
 
     /** The keyboard is about to move, a frame or more from now, on {@code timed} for {@code duration} ms. */
@@ -54,21 +63,47 @@ final class KeyboardMotion {
         this.duration = duration;
         start = AnimationUtils.currentAnimationTimeMillis();
         moving = true;
+        begun = false;
+        held = cutCurve != null && start - cutAt < AT_ONCE;
+        if (held) {
+            cutCurve.moved = cutMoved;
+            for (ValueAnimator a : cut) if (a.isRunning()) hold(a);
+        } else {
+            cutCurve = null;
+            cut.clear();
+        }
     }
 
     /**
      * The motion starts. The system may cancel one and start it over at once (a keyboard shown again): what followed the
-     * first goes on with the second.
+     * first waits where it is, and goes on with the second.
      */
     void begin(boolean comes) {
         if (!moving) return;
-        if (comes == this.comes && cutCurve != null && AnimationUtils.currentAnimationTimeMillis() - cutAt < AT_ONCE) {
-            cutCurve.timed = curve.timed;
-            cutCurve.moved = curve.moved;
-            curve = cutCurve;
-            for (ValueAnimator a : cut) if (a.isRunning()) follow(a);
+        if (held && (!cutBegun || comes == this.comes)) {
+            goOn();
+        } else if (held) {
+            // It turned around: what is on the way there has only the time to go by.
+            held = false;
+            cutCurve.moved = -1;
+            for (ValueAnimator a : cut) if (a.isRunning()) align(a);
+            cutCurve = null;
+            cut.clear();
         }
         this.comes = comes;
+        begun = true;
+    }
+
+    /** From {@link #prepare} to {@link #end}. */
+    boolean moving() {
+        return moving;
+    }
+
+    /** What waited follows the motion under way. Its curve leads to this one's: some are on this one already. */
+    private void goOn() {
+        held = false;
+        cutCurve.next = curve;
+        for (ValueAnimator a : cut) if (a.isRunning()) follow(a);
         cutCurve = null;
         cut.clear();
     }
@@ -87,7 +122,7 @@ final class KeyboardMotion {
         }
     }
 
-    /** Puts {@code a} where the keyboard is, its own time starting over: it must not end before the keyboard does. */
+    /** Puts {@code a} where its curve is, its own time starting over: it must not end before the keyboard does. */
     private static void hold(ValueAnimator a) {
         a.setCurrentPlayTime(0);
     }
@@ -95,6 +130,7 @@ final class KeyboardMotion {
     /** The keyboard is there, or its motion was cancelled. */
     void end() {
         if (!moving) return;
+        if (held) goOn();
         moving = false;
         ArrayList<ValueAnimator> left = followers;
         followers = new ArrayList<>();
@@ -102,10 +138,12 @@ final class KeyboardMotion {
             for (ValueAnimator a : left) if (a.isRunning()) a.end();
         } else {
             // They have only the time to go by.
+            cutMoved = curve.moved;
             curve.moved = -1;
             for (ValueAnimator a : left) if (a.isRunning()) align(a);
             cut = left;
             cutCurve = curve;
+            cutBegun = begun;
             cutAt = AnimationUtils.currentAnimationTimeMillis();
         }
         curve = new Curve(curve.timed);
