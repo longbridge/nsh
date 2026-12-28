@@ -3147,20 +3147,12 @@ fn reveal_target(rv: Rv) -> impl IntoElement {
 /// The caret, blinking while the editor has the focus.
 fn caret(rv: Rv) -> impl IntoElement {
     let (blink, focused) = (rv.blink, rv.focused);
+    let at = {
+        let rv = rv.clone();
+        // Most layouts leave it where it is, and it is not drawn anew then.
+        computed(move || caret_box(&rv))
+    };
     dynamic(move || {
-        rv.sel_rev.get();
-        rv.layout_rev.get();
-        rv.doc_rev.get();
-        if !rv.props.editable.get() {
-            return None;
-        }
-        let empty_text = {
-            let state = rv.st.borrow();
-            state.selection().empty() && state.selection().as_text().is_some()
-        };
-        if !empty_text {
-            return None;
-        }
         let visible = move || {
             if focused.get() && blink.get() {
                 1.0_f32
@@ -3168,35 +3160,53 @@ fn caret(rv: Rv) -> impl IntoElement {
                 0.0
             }
         };
-        // A terminal shows its own cursor at the sink, which sits on the
-        // caret's Cell (`sink`): nothing of the editor's is drawn there.
-        if crate::terminal::is_terminal() {
-            return None;
-        }
-        let b = rv.caret_glyph_rect()?;
-        if let Some(table) =
-            crate::rich_editor::tables::find_table(rv.st.borrow().selection().resolved_head())
-            && let Some(visible) = rv.session.table_viewport(table.pos)
-            && (b.origin.x < visible.origin.x || b.origin.x > visible.origin.x + visible.size.width)
-        {
-            return None;
-        }
-        // On whole device pixels: a caret between pixels is drawn smeared
-        // over two, wider or narrower as it moves (gpui-kit's fix).
-        let snap = nsh_core::element::round_to_nearest_pixel;
-        let width = snap(px(CARET_WIDTH)).max(px(1.0 / nsh_core::element::pixel_ratio().max(1.0)));
         Some(part(
-            rect(Bounds::new(
-                Point::new(snap(b.origin.x - width * 0.5), snap(b.origin.y)),
-                Size::new(width, snap(b.size.height)),
-            ))
-            .test_id("rich-editor-caret")
-            .bg(move || theme().foreground)
-            .opacity(visible),
+            rect(at.get()?)
+                .test_id("rich-editor-caret")
+                .bg(move || theme().foreground)
+                .opacity(visible),
             &rv,
             Part::Caret,
         ))
     })
+}
+
+/// Where the caret is drawn in the content box, when it is (tracked).
+fn caret_box(rv: &Rv) -> Option<Bounds<Points>> {
+    rv.sel_rev.get();
+    rv.layout_rev.get();
+    rv.doc_rev.get();
+    if !rv.props.editable.get() {
+        return None;
+    }
+    let empty_text = {
+        let state = rv.st.borrow();
+        state.selection().empty() && state.selection().as_text().is_some()
+    };
+    if !empty_text {
+        return None;
+    }
+    // A terminal shows its own cursor at the sink, which sits on the
+    // caret's Cell (`sink`): nothing of the editor's is drawn there.
+    if crate::terminal::is_terminal() {
+        return None;
+    }
+    let b = rv.caret_glyph_rect()?;
+    if let Some(table) =
+        crate::rich_editor::tables::find_table(rv.st.borrow().selection().resolved_head())
+        && let Some(visible) = rv.session.table_viewport(table.pos)
+        && (b.origin.x < visible.origin.x || b.origin.x > visible.origin.x + visible.size.width)
+    {
+        return None;
+    }
+    // On whole device pixels: a caret between pixels is drawn smeared
+    // over two, wider or narrower as it moves (gpui-kit's fix).
+    let snap = nsh_core::element::round_to_nearest_pixel;
+    let width = snap(px(CARET_WIDTH)).max(px(1.0 / nsh_core::element::pixel_ratio().max(1.0)));
+    Some(Bounds::new(
+        Point::new(snap(b.origin.x - width * 0.5), snap(b.origin.y)),
+        Size::new(width, snap(b.size.height)),
+    ))
 }
 
 /// Where the sink is in the content box, before the scroll and the
