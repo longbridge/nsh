@@ -743,7 +743,7 @@ fn initial_environment() -> Environment {
         webview_requests: true,
         reads_active_descendants: true,
         // wgpu, in builds with it, until it finds no GPU.
-        shaders: nsh_engine::shader::LINKED,
+        shaders: nsh_engine::shader::linked(),
         ..Environment::default()
     }
 }

@@ -62,19 +62,26 @@ impl DevSession {
             .filter_map(|set| set.specifier().map(str::to_owned))
             .collect();
         host_info.tests = true;
-        // It keeps no model in a development session (`nsh test --attach`).
-        host_info.attach = false;
-        // A test session (`nsh test --target android`): the host keeps the
-        // model the agent's steps see, from the first bundle on (the
-        // client's events come in order on its thread).
+        host_info.attach = true;
+        // A test session (`nsh test --target android`), or a development
+        // session `nsh test --attach` may drive: the host keeps the model the
+        // agent's steps see, from the first bundle on (the client's events
+        // come in order on its thread). An attached development session
+        // leaves the app running as the user sees it (`Model::set_up_engine`
+        // applies test overrides only under a test setup).
         let tested = weak.clone();
-        let tester = nsh_testing::agent::Tester::new(move |model| {
-            let density = tested.upgrade().map_or(1.0, |host| {
+        let density = host.shared_density();
+        let keep_model = move |model| {
+            if let Some(host) = tested.upgrade() {
                 *host.test_model.lock().unwrap_or_else(|e| e.into_inner()) = Some(model);
-                host.density()
-            });
-            Box::new(crate::agent::AndroidNative::new(tested.clone(), density))
-        });
+            }
+            Box::new(crate::agent::AndroidNative::new(
+                tested.clone(),
+                density.clone(),
+            )) as Box<dyn nsh_testing::agent::Native>
+        };
+        let attach_model = keep_model.clone();
+        let tester = nsh_testing::agent::Tester::with_attach(keep_model, attach_model);
         let tests = tester.clone();
         let started = DevClient::start(url, host_info, move |event| {
             // Taken here: a step waits for what it does on the UI thread.

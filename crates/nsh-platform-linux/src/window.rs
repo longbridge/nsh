@@ -151,6 +151,19 @@ pub(crate) fn present_with(window: &gtk::Window, token: Option<String>) {
     }
 }
 
+/// Forgets that `window`, about to map again, was minimized. GTK keeps
+/// that until `unminimize` and minimizes the window each time it maps, so one
+/// hidden after it was minimized once would show minimized (#8647). Hidden,
+/// `unminimize` only clears it; a shown window comes back with its
+/// activation, and `unminimize` would present it once more.
+///
+/// Not for a window's first show: one minimized before it opens minimized.
+pub(crate) fn forget_minimized(window: &gtk::Window) {
+    if !window.is_mapped() {
+        window.unminimize();
+    }
+}
+
 // --- Running in the background ----------------------------------------------------------
 
 thread_local! {
@@ -242,6 +255,7 @@ fn show_inactive(window: &gtk::Window) {
 /// The main window activated, as the user's action does ([`activate`]).
 pub(crate) fn activate_main(surface: &Rc<Surface>) {
     if let Some(window) = main_window(surface) {
+        forget_minimized(&window);
         activate(surface, &window);
     }
 }
@@ -1990,6 +2004,7 @@ fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
             {
                 return;
             }
+            forget_minimized(&window);
             show(surface, id);
         }
         WindowRequest::Hide => hide(surface, id),
@@ -2003,6 +2018,7 @@ fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
                 SHOWN.set(SHOWN.get() + 1);
                 w.shown = SHOWN.get();
             }
+            forget_minimized(&window);
             activate(surface, &window);
         }
         // The app closes its windows by removing their roots; one asked
@@ -2604,6 +2620,7 @@ pub(crate) fn main_request(surface: &Rc<Surface>, request: &WindowRequest) {
     let a = surface.main_window.borrow().attributes.clone();
     match request {
         WindowRequest::Show => {
+            forget_minimized(&window);
             if a.activate != Some(false) {
                 activate(surface, &window);
             } else {
@@ -2614,7 +2631,10 @@ pub(crate) fn main_request(surface: &Rc<Surface>, request: &WindowRequest) {
             window.set_visible(false);
             lost_key(surface, &window);
         }
-        WindowRequest::Focus | WindowRequest::Restore => activate(surface, &window),
+        WindowRequest::Focus | WindowRequest::Restore => {
+            forget_minimized(&window);
+            activate(surface, &window);
+        }
         WindowRequest::Close => {
             surface.main_window.borrow_mut().closing = true;
             crate::chrome::close(surface);
@@ -3371,6 +3391,84 @@ mod tests {
             settle();
             eprintln!("[end]");
             assert!(window.is_mapped());
+        }
+    }
+
+    /// Runs itself again as a client of a headless sway of its own, and
+    /// reads the requests the client sent (`WAYLAND_DEBUG`): a window that was
+    /// minimized once and then hidden does not show minimized (#8647).
+    #[test]
+    #[ignore = "requires sway"]
+    fn a_window_hidden_after_minimizing_shows_restored_on_wayland() {
+        const NAME: &str =
+            "window::tests::a_window_hidden_after_minimizing_shows_restored_on_wayland";
+        let Some(requests) = crate::gtk_test::in_sway(NAME) else {
+            return minimize_hide_and_show();
+        };
+        let count = |step: &str, call: &str| {
+            requests
+                .split_once(&format!("[{step}]\n"))
+                .and_then(|(_, rest)| rest.split_once("[end]\n"))
+                .unwrap_or_else(|| panic!("no step {step}:\n{requests}"))
+                .0
+                .lines()
+                .filter(|l| l.contains(call))
+                .count()
+        };
+        let minimized = |step: &str| count(step, ".set_minimized(");
+        // One minimized before its first frame still opens minimized.
+        assert_eq!(minimized("first show"), 1, "{requests}");
+        for window in ["own", "main"] {
+            for request in ["Show", "Focus", "Restore"] {
+                assert_eq!(minimized(&format!("{window} minimize for {request}")), 1);
+                let step = format!("{window} {request}");
+                assert_eq!(count(&step, ".get_toplevel("), 1, "{step} maps the window");
+                assert_eq!(minimized(&step), 0, "{step} minimizes the window");
+            }
+        }
+    }
+
+    /// The client of the test above: an app window and the main window, each
+    /// minimized, hidden and shown again by each request that shows it.
+    fn minimize_hide_and_show() {
+        fn step(name: &str, f: impl FnOnce()) {
+            eprintln!("[{name}]");
+            f();
+            let until = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            eprintln!("[end]");
+        }
+        gtk::init().expect("a Wayland display");
+        let surface = crate::gtk_test::surface();
+        let main = gtk::Window::new();
+        main.set_child(Some(&surface.root));
+        let view = NshView::new(43, nsh_core::ViewKind::View);
+        open(&surface, &view, &OpenWindow::default());
+        step("first show", || {
+            request(&surface, 43, &WindowRequest::Minimize);
+            batch_applied(&surface);
+            batch_applied(&surface);
+        });
+        main_request(&surface, &WindowRequest::Show);
+        for window in ["own", "main"] {
+            let ask = |r: &WindowRequest| match window {
+                "own" => request(&surface, 43, r),
+                _ => main_request(&surface, r),
+            };
+            for r in [
+                WindowRequest::Show,
+                WindowRequest::Focus,
+                WindowRequest::Restore,
+            ] {
+                step(&format!("{window} minimize for {r:?}"), || {
+                    ask(&WindowRequest::Minimize)
+                });
+                step("hide", || ask(&WindowRequest::Hide));
+                step(&format!("{window} {r:?}"), || ask(&r));
+            }
         }
     }
 

@@ -36,6 +36,7 @@ mod shaders;
 mod split;
 #[cfg(feature = "bundle")]
 mod types;
+mod workers;
 
 #[cfg(feature = "bundle")]
 pub use bundle::*;
@@ -89,6 +90,9 @@ pub fn compile_module(
     .map_err(|e| compile::strip_ansi(&e))?;
     for d in &compiled.destructured {
         log::warn!(target: "nsh::build", "{name}:{}:{}: {}", d.line, d.column, d.message());
+    }
+    for w in &compiled.workers {
+        log::warn!(target: "nsh::build", "{name}:{}:{}: {}", w.line, w.column, w.message());
     }
     Ok(compiled.code)
 }

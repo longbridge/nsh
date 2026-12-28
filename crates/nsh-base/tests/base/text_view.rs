@@ -19,6 +19,34 @@ use nsh_core::{
 use nsh_engine::EngineConfig;
 use nsh_testing::{DragOptions, Headless};
 
+/// Every level of heading, one with a link in it and one underlined.
+#[component]
+fn Headings() -> impl IntoElement {
+    text_view().markdown(
+        "# One\n\n## Two\n\n### [Three](https://nsh.dev)\n\n#### Four\n\n##### Five\n\n\
+         ###### Six\n\nUnder\n---\n",
+    )
+}
+
+#[test]
+fn headings_have_their_level() {
+    for idiom in [Idiom::Desktop, Idiom::Terminal] {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<Headings>());
+        config.environment.idiom = idiom;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("Under").unwrap();
+        let screen = app.screen();
+        let levels: Vec<_> = (0..screen.count("role:header").unwrap())
+            .map(|i| {
+                screen
+                    .accessibility_level(&format!("role:header >> nth={i}"))
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(levels, [1, 2, 3, 4, 5, 6, 2].map(Some), "{idiom:?}");
+    }
+}
+
 #[component]
 fn AnnotatedCode() -> impl IntoElement {
     use nsh_base::text_view::{
