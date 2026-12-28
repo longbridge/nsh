@@ -3292,9 +3292,11 @@ fn a_view_with_a_direction_says_it() {
         let mut told: Vec<_> = items
             .iter()
             .filter_map(|i| match i {
-                MountItem::Direction { id, rtl, .. } => Some((*id, *rtl)),
+                MountItem::Directions(told) => Some(told),
                 _ => None,
             })
+            .flatten()
+            .map(|&(id, rtl, _)| (id, rtl))
             .collect();
         told.sort_by_key(|(id, _)| *id);
         told
@@ -3458,8 +3460,8 @@ fn a_dialog_says_its_direction() {
             let mut said = std::collections::BTreeMap::new();
             let mut hear = |c: &mut Core<FakeEngine>, ids: &[NodeId]| -> Vec<Option<bool>> {
                 for item in c.commit().map(|batch| batch.items).unwrap_or_default() {
-                    if let MountItem::Direction { id, rtl, .. } = item {
-                        said.insert(id, rtl);
+                    if let MountItem::Directions(told) = item {
+                        said.extend(told.into_iter().map(|(id, rtl, _)| (id, rtl)));
                     }
                 }
                 ids.iter()
@@ -3523,11 +3525,10 @@ fn a_right_to_left_list_that_is_not_mirrored_says_so() {
     let last = |c: &mut Core<FakeEngine>| {
         let items = c.commit().map(|batch| batch.items).unwrap_or_default();
         items.into_iter().rev().find_map(|i| match i {
-            MountItem::Direction {
-                id: 3,
-                rtl,
-                from_left,
-            } => Some((rtl, from_left)),
+            MountItem::Directions(told) => match told[..] {
+                [(3, rtl, from_left)] => Some((rtl, from_left)),
+                _ => None,
+            },
             _ => None,
         })
     };

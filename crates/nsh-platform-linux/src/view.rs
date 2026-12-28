@@ -148,10 +148,10 @@ pub(crate) struct ViewState {
     pub(crate) id: NodeId,
     /// What it is.
     pub(crate) kind: ViewKind,
-    /// Which way it is laid out, where it says so (`MountItem::Direction`):
+    /// Which way it is laid out, where it says so (`MountItem::Directions`):
     /// Tab goes by it ([`crate::key_focus::directed`]).
     pub(crate) right_to_left: Option<bool>,
-    /// Its children go from the left all the same (`MountItem::Direction`).
+    /// Its children go from the left all the same (`MountItem::Directions`).
     pub(crate) from_left: bool,
     /// Frame in the parent (points).
     pub(crate) frame: Bounds<Points>,

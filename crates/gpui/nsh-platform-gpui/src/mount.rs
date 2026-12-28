@@ -497,7 +497,7 @@ impl Mounter {
             | MountItem::ComponentPropSlots { .. }
             | MountItem::TreeOrder(_)
             | MountItem::ProjectStates { .. }
-            | MountItem::Direction { .. } => {}
+            | MountItem::Directions(_) => {}
         }
     }
 

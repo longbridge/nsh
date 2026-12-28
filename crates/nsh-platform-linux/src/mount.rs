@@ -545,12 +545,14 @@ impl Mounter {
                 }
             }
             MountItem::Command { id, command } => self.command(surface, *id, command),
-            MountItem::Direction { id, rtl, from_left } => {
-                if let Some(view) = self.get(*id) {
-                    crate::key_focus::told(*rtl, *from_left);
-                    let mut state = view.state_mut();
-                    state.right_to_left = *rtl;
-                    state.from_left = *from_left;
+            MountItem::Directions(directions) => {
+                for &(id, rtl, from_left) in directions {
+                    if let Some(view) = self.get(id) {
+                        crate::key_focus::told(rtl, from_left);
+                        let mut state = view.state_mut();
+                        state.right_to_left = rtl;
+                        state.from_left = from_left;
+                    }
                 }
             }
             // The animator's (`Surface::apply`).

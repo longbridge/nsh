@@ -593,7 +593,6 @@ fn subject(item: &MountItem) -> Option<NodeId> {
         | M::AnimationBindings { id, .. }
         | M::Gestures { id, .. }
         | M::ViewProps { id, .. }
-        | M::Direction { id, .. }
         | M::AccessibilityLabel { id, .. }
         | M::Input { id, .. }
         | M::InputValue { id, .. }
@@ -608,6 +607,8 @@ fn subject(item: &MountItem) -> Option<NodeId> {
         M::Insert { child, .. } => *child,
         M::TreeOrder(_)
         | M::LayoutDirection { .. }
+        // Not sent where views are flattened.
+        | M::Directions(_)
         | M::Appearance { .. }
         | M::Keymap(_)
         | M::LayoutAnimation(_)

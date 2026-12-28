@@ -184,7 +184,7 @@ pub(crate) fn tab_through_overlays(root: &NshView, direction: gtk::DirectionType
     Some(moved)
 }
 
-/// A view says which way it is laid out (`MountItem::Direction`), and
+/// A view says which way it is laid out (`MountItem::Directions`), and
 /// whether its children go from the left all the same.
 pub(crate) fn told(rtl: Option<bool>, from_left: bool) {
     if let Some(rtl) = rtl {
@@ -263,7 +263,7 @@ pub(crate) fn directed(view: &NshView, focus: &dyn Fn() -> bool) -> bool {
     moved
 }
 
-/// The direction `view` says it is laid out in (`MountItem::Direction`), or
+/// The direction `view` says it is laid out in (`MountItem::Directions`), or
 /// that of its surface, which its root view has
 /// (`MountItem::LayoutDirection`); `None` is as the view around it. And
 /// whether its children go from the left all the same: the cells of a list
@@ -3409,7 +3409,7 @@ mod tests {
     /// Tab goes through a row the way it is laid out, from its right when
     /// that is right to left, whatever the desktop's language: the app's
     /// direction, or one of its own around the row
-    /// (`MountItem::Direction`). Also where the views are walked here, for an
+    /// (`MountItem::Directions`). Also where the views are walked here, for an
     /// overlay.
     #[test]
     fn tab_goes_through_a_row_as_it_is_laid_out() {
@@ -3479,14 +3479,8 @@ mod tests {
                 }
                 apply(&surface, &items);
                 if rtl != app_rtl {
-                    apply(
-                        &surface,
-                        &[MountItem::Direction {
-                            id: 8,
-                            rtl: Some(rtl),
-                            from_left: false,
-                        }],
-                    );
+                    let directions = vec![(8, Some(rtl), false)];
+                    apply(&surface, &[MountItem::Directions(directions)]);
                 }
                 if overlay {
                     props(&surface, 7, |props| props.tab_after = Some(2));

@@ -2667,7 +2667,7 @@ impl Mounter {
             MountItem::Keymap(keymap) => self.target.keymap().set(keymap),
             MountItem::TreeOrder(_)
             | MountItem::ProjectStates { .. }
-            | MountItem::Direction { .. } => {}
+            | MountItem::Directions(_) => {}
         }
         false
     }

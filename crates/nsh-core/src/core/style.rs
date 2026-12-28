@@ -3,7 +3,7 @@
 use super::*;
 
 /// Whether the platform is told which views have a direction of their own
-/// ([`MountItem::Direction`]). GTK and AppKit alone order Tab by it.
+/// ([`MountItem::Directions`]). GTK and AppKit alone order Tab by it.
 pub(super) const TELLS_DIRECTION: bool = cfg!(any(
     test,
     target_os = "macos",
@@ -145,13 +145,11 @@ impl<M: TextEngine> Core<M> {
             // hide it.
             view.clear_background_images();
         }
-        let mut directed = false;
-        if key != self.root {
-            let node = &mut self.nodes[key as usize];
-            if node.direction != direction {
-                node.direction = direction;
-                directed = TELLS_DIRECTION;
-            }
+        let node = &mut self.nodes[key as usize];
+        let input = node.kind == Kind::Input;
+        let directed = key != self.root && node.direction != direction;
+        if directed {
+            node.direction = direction;
         }
         let rtl = self.resolved_rtl(key);
         let mut pending = pending;
@@ -160,7 +158,6 @@ impl<M: TextEngine> Core<M> {
         // An input always clips: it scrolls its own text, so text taller than
         // its box (a fixed height, a `maxHeight`) stays in it and must not
         // grow the content size of a scroll view around it.
-        let input = self.nodes[key as usize].kind == Kind::Input;
         clip_overflow(&mut layout, view.overflow_hidden || input);
         self.install_style(
             key,
@@ -181,7 +178,7 @@ impl<M: TextEngine> Core<M> {
                 rtl,
             },
         );
-        if directed {
+        if directed && TELLS_DIRECTION {
             self.direction_set(key);
         }
         Ok(())
@@ -758,11 +755,17 @@ impl<M: TextEngine> Core<M> {
 
     /// Re-resolves the direction of `key` (moved, or its parent's changed)
     /// and of the nodes inheriting it.
+    #[inline]
     pub(super) fn update_direction(&mut self, key: Key) {
         let rtl = self.resolved_rtl(key);
-        if self.nodes[key as usize].rtl == rtl {
-            return;
+        if self.nodes[key as usize].rtl != rtl {
+            self.turn(key, rtl);
         }
+    }
+
+    /// Few views ever turn: apart from the check each inserted one gets.
+    #[inline(never)]
+    fn turn(&mut self, key: Key, rtl: bool) {
         self.flip_direction(key, rtl);
         self.direction_changed(key);
     }
@@ -794,21 +797,39 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
-        self.tell_direction(key);
+        if self.nodes[key as usize].created {
+            self.mark(key, dirty::DIRECTION);
+        }
     }
 
+    #[inline]
     pub(super) fn direction_changed(&mut self, key: Key) {
         self.components
             .executor
             .watches
             .borrow_mut()
             .directions_dirty = true;
-        let children = self.nodes[key as usize].children.clone();
-        for child in children {
-            // Not one released, still listed after a deferred detach.
-            if self.nodes.contains(child as usize) {
-                self.update_direction(child);
+        let children = &self.nodes[key as usize].children;
+        if children.len() > 8 {
+            for child in children.clone() {
+                self.parent_turned(child);
             }
+            return;
+        }
+        // A few are read from the list, which turning one leaves as it is:
+        // copying it for each view of a page costs more.
+        let mut at = 0;
+        while let Some(&child) = self.nodes[key as usize].children.get(at) {
+            at += 1;
+            self.parent_turned(child);
+        }
+    }
+
+    #[inline]
+    fn parent_turned(&mut self, child: Key) {
+        // Not one released, still listed after a deferred detach.
+        if self.nodes.contains(child as usize) {
+            self.update_direction(child);
         }
     }
 
