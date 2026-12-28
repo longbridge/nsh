@@ -124,14 +124,14 @@ function Thought(props: { text: string; seconds: number | null; open: boolean; o
 }
 
 /** What went wrong in one sentence, what was said about it behind a press. */
-function Trouble(props: { text: string; detail: string; open: boolean; onToggle: () => void; onRetry: () => void }) {
+function Trouble(props: { text: string; detail: string; open: boolean; onToggle: () => void; /** A reply can begin now. */ free: boolean; onRetry: () => void }) {
   let root: ViewRef | undefined;
   return (
     <View ref={root} style={{ gap: terminal ? 0 : 8 }}>
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 10, rowGap: 6 }}>
         <Text style={{ flexShrink: 1, fontSize: 14, lineHeight: 20, color: colors.text }}>{props.text}</Text>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-          <Button label="Retry" size="small" variant="secondary" onPress={props.onRetry} />
+          <Button label="Retry" size="small" variant="secondary" disabled={!props.free} onPress={props.onRetry} />
           <Button
             label={props.open ? "Hide details" : "Details"}
             size="small"
@@ -219,14 +219,14 @@ function AssistantRow(props: { store: Store; c: Conversation; m: Assistant; besi
       <If when={md()}>
         <Markdown cites={m().card?.kind === "docs"} md={md()} id={m().id} streaming={!!run()} caret={run() ? <Caret /> : undefined} />
       </If>
-      <If when={run() ? undefined : m().error}>{(e) => <Trouble text={e().text} detail={e().detail} open={!!e().open} onToggle={() => store.setMessage(m().id, (x) => ({ ...x, error: x.error && { ...x.error, open: !x.error.open } }))} onRetry={() => store.retry(m())} />}</If>
+      <If when={run() ? undefined : m().error}>{(e) => <Trouble text={e().text} detail={e().detail} open={!!e().open} onToggle={() => store.setMessage(m().id, (x) => ({ ...x, error: x.error && { ...x.error, open: !x.error.open } }))} free={store.free(props.c)} onRetry={() => store.retry(m())} />}</If>
       <If when={!run() && m().status === "stopped"}>
         <Text style={{ fontSize: 13, color: colors.muted }}>You stopped this reply.</Text>
       </If>
       <If when={!run() && m().status !== "error" && m().status !== "writing"}>
         <Rise still={!sawIt()} style={{ flexDirection: "row", alignItems: "center", marginLeft: terminal ? 0 : -7, marginTop: terminal ? 0 : -8, gap: 0 }}>
           <CopyButton label="Copy" text={() => m().md} />
-          <IconButton icon={{ glyph: "regenerate" }} label="Regenerate" word="Again" onPress={() => store.regenerate(m())} />
+          <IconButton icon={{ glyph: "regenerate" }} label="Regenerate" word="Again" disabled={!store.free(props.c)} onPress={() => store.regenerate(m())} />
           <IconButton icon={{ glyph: "thumb-up" }} label="Good reply" word="Good" lively on={m().rating === "up"} onPress={() => rate("up")} />
           <IconButton icon={{ glyph: "thumb-down" }} label="Bad reply" word="Bad" on={m().rating === "down"} tone="neutral" onPress={() => rate("down")} />
         </Rise>

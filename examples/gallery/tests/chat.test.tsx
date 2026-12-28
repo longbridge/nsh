@@ -798,6 +798,77 @@ test("nothing goes on once the demo is left", async () => {
   expect(app.shows("id:asked-2")).toBe(false);
 });
 
+test("no second reply begins while a message waits for the network", async () => {
+  const app = await counted();
+  await ask(app, "Hello");
+  await finish(app);
+  await ask(app, "/retry");
+  await app.waitFor("role:button[Retry]", { timeout: 60_000 });
+  app.clock!.pause();
+  await ask(app, "/offline");
+  await useClaude(app);
+  expect(await count(app, "CLIs")).toBe(0);
+  for (const button of ["label:Regenerate", "role:button[Retry]"]) {
+    await app.press(button).catch(() => {});
+    expect(await count(app, "CLIs")).toBe(0);
+    expect(app.enabled(button)).toBe(false);
+  }
+  // Back online, the message that waited is answered, alone.
+  await until(app, "label:Stop");
+  expect(await count(app, "CLIs")).toBeLessThan(2);
+  await app.press("label:Stop");
+  expect(await count(app, "CLIs")).toBe(0);
+  expect(app.enabled("role:button[Retry]")).toBe(true);
+  await app.press("label:Leave the demo");
+  expect(await count(app, "CLIs")).toBe(0);
+  expect(await count(app, "Timers")).toBe(0);
+});
+
+test("a conversation deleted in the drawer is had back in the sidebar that takes its place", async () => {
+  const app = await start(desktop, { width: 1100 });
+  await build(app);
+  await app.clock!.runFor(600);
+  const drawer = async () => {
+    await app.press("label:Conversations");
+    await app.clock!.runFor(600);
+  };
+  await drawer();
+  await remove(app, "Focus timer");
+  await app.clock!.runFor(1000);
+  // Its app is gone with it, so the sidebar has room again.
+  expect(app.shows("label:Conversations")).toBe(false);
+  expect(app.shows("Deleted “Focus timer”")).toBe(true);
+  await app.press("role:button[Undo]");
+  await app.clock!.runFor(1000);
+  expect(app.shows("label:Version 1: First version")).toBe(true);
+  // The drawer does not open again by itself.
+  expect(app.shows("label:Search conversations")).toBe(false);
+  await drawer();
+  await remove(app, "Focus timer");
+  await app.waitFor("role:button[Undo]", { state: "gone", timeout: 60_000 });
+  expect(app.shows("label:Focus timer")).toBe(false);
+});
+
+test("what is typed and attached in a new chat is there again", async () => {
+  const app = await start(desktop);
+  await app.press("label:Liked rows jump around");
+  await remove(app, "Liked rows jump around");
+  await app.type("id:composer", "Not sent yet");
+  await attach(app);
+  await app.press("role:button[Undo]");
+  expect(app.value("id:composer")).toBe("");
+  expect(app.shows("mine.png")).toBe(false);
+  await app.press("label:New chat");
+  expect(app.value("id:composer")).toBe("Not sent yet");
+  expect(app.shows("mine.png")).toBe(true);
+  // Sent, it is a conversation like the others, and the next new one is empty.
+  await app.press("label:Send");
+  await finish(app);
+  await app.press("label:New chat");
+  expect(app.value("id:composer")).toBe("");
+  expect(app.shows("mine.png")).toBe(false);
+});
+
 test("a CLI answers the question it is asked again, from the start", async () => {
   const app = await counted();
   await useClaude(app);

@@ -45,6 +45,10 @@ export function Chat(props: { /** Runs a local CLI (default: the real one). */ a
   const sidebar = () => paneWidth() >= WITH_SIDEBAR && !(panel() && paneWidth() < WITH_BOTH);
   const panelWidth = () => Math.round(Math.min(480, Math.max(360, (paneWidth() - (sidebar() ? SIDEBAR : 0)) * 0.45)));
   const drawer = signal(false);
+  // It gives way to the sidebar, and does not come back by itself when that goes.
+  effect(() => {
+    if (sidebar()) drawer.set(false);
+  });
   /** The app over the conversation, where there is no room beside it. */
   const sheet = signal(false);
 

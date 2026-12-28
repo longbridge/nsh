@@ -186,10 +186,13 @@ export function createStore(ask: Ask = localReply) {
 
   /** Every conversation with something in it. */
   const all = signal<Conversation[]>(presets.map(past));
-  /** The one on screen; a new one joins `all` with its first message. */
-  const current = signal<Conversation>(make("New chat", Date.now()));
-  /** Deleted, and still to be had back. */
-  const removed = new Set<Conversation>();
+  /** The one nothing was sent in yet, with what is typed and attached there; it joins `all` with its first message. */
+  let fresh: Conversation | null = make("New chat", Date.now());
+  /** The one on screen. */
+  const current = signal<Conversation>(fresh);
+  /** The one deleted last, and where it was, while it can be had back: one for every sidebar there is. */
+  const deleted = signal<{ c: Conversation; at: number; shown: boolean } | null>(null);
+  let expires: number | undefined;
   const empty = computed(() => current().messages().length === 0);
   /** The mascot of the empty state is on its way to the first reply, whose own mark waits for it. */
   const flying = signal(false);
@@ -197,19 +200,16 @@ export function createStore(ask: Ask = localReply) {
   /** Local CLIs answer on a native desktop only, and only when chosen. */
   const local = platform.desktop && platform.os !== "web";
 
-  const open = (c: Conversation) => {
-    const left = untracked(current);
+  const open = (c: Conversation) =>
     batch(() => {
       current.set(c);
       c.unread.set(false);
     });
-    // An empty one is nowhere to be opened again.
-    if (left !== c && !removed.has(left) && !untracked(all).includes(left)) dispose(left);
-  };
-  /** A fresh conversation; the empty one on screen stays. */
-  const create = () => {
-    if (!untracked(empty)) open(make("New chat", Date.now()));
-  };
+  /** The conversation to start in, as it was left. */
+  const create = () => open((fresh ??= make("New chat", Date.now())));
+
+  /** Whether a reply can begin in `c`. Everything that begins one asks here, so there is never a second. */
+  const free = (c: Conversation) => c.live && !c.run() && !c.offline();
 
   const setMessage = (c: Conversation, id: string, change: (m: Assistant) => Assistant) =>
     c.messages.update((list) => list.map((m) => (m.id === id && m.kind === "assistant" ? change(m) : m)));
@@ -482,7 +482,7 @@ export function createStore(ask: Ask = localReply) {
   const say = (c: Conversation, out: Outgoing) => {
     const { text, attachment, played } = out;
     if (!c.live || (!text && !attachment)) return;
-    if (untracked(c.run) || untracked(c.offline)) {
+    if (!untracked(() => free(c))) {
       c.queue.update((q) => [...q, { ...out, id: nextId() }]);
       return;
     }
@@ -494,6 +494,7 @@ export function createStore(ask: Ask = localReply) {
     arriving.add(user.id);
     sound("tap");
     const first = untracked(c.messages).length === 0;
+    if (first && c === fresh) fresh = null;
     batch(() => {
       if (first) {
         c.title.set(titleOf(text || attachment?.name || "New chat"));
@@ -529,7 +530,7 @@ export function createStore(ask: Ask = localReply) {
 
   /** Sends what waits for its turn. */
   const next = (c: Conversation) => {
-    if (!c.live || untracked(c.run) || untracked(c.offline)) return;
+    if (!untracked(() => free(c))) return;
     const [out, ...later] = untracked(c.queue);
     if (!out) return;
     c.queue.set(later);
@@ -560,11 +561,11 @@ export function createStore(ask: Ask = localReply) {
   /** Goes on after a dropped connection; another model, or a CLI, starts over. */
   const retry = (m: Assistant) => {
     const c = untracked(current);
-    if (c.live && !untracked(c.run)) void reply(c, m.scenario, { m, goOn: !!m.rest && untracked(model) === m.model });
+    if (untracked(() => free(c))) void reply(c, m.scenario, { m, goOn: !!m.rest && untracked(model) === m.model });
   };
   const regenerate = (m: Assistant) => {
     const c = untracked(current);
-    if (c.live && !untracked(c.run)) void reply(c, m.scenario, { m, goOn: false });
+    if (untracked(() => free(c))) void reply(c, m.scenario, { m, goOn: false });
   };
 
   /** Runs version `number` of the app. */
@@ -599,34 +600,48 @@ export function createStore(ask: Ask = localReply) {
     for (const m of untracked(c.messages)) if (m.kind === "user") release(m.attachment);
   };
 
-  /** Takes a conversation out: `undo` puts it where it was, `forget` lets go of it. */
+  /** Lets go of the deleted one: the time to take it back is over. */
+  const forget = () => {
+    clearTimeout(expires);
+    const gone = untracked(deleted);
+    if (!gone) return;
+    deleted.set(null);
+    dispose(gone.c);
+  };
+  /** Takes a conversation out. For eight seconds `undo` puts it back where it was. */
   const remove = (c: Conversation) => {
-    const at = untracked(all).indexOf(c);
-    const shown = untracked(current) === c;
+    forget();
     halt(c);
-    removed.add(c);
+    const shown = untracked(current) === c;
     batch(() => {
+      deleted.set({ c, at: untracked(all).indexOf(c), shown });
       all.update((list) => list.filter((x) => x !== c));
       if (shown) create();
     });
-    return {
-      undo: () => {
-        if (!removed.delete(c)) return;
-        c.live = true;
-        c.scope = createScope();
-        all.update((list) => [...list.slice(0, at), c, ...list.slice(at)]);
-        if (shown) open(c);
-        // What still waited goes on waiting.
-        if (c.connect) reconnect(c);
-        else next(c);
-      },
-      forget: () => {
-        if (removed.delete(c)) dispose(c);
-      },
-    };
+    expires = setTimeout(forget, 8000);
+  };
+  const undo = () => {
+    clearTimeout(expires);
+    const back = untracked(deleted);
+    if (!back) return;
+    const { c, at, shown } = back;
+    c.live = true;
+    c.scope = createScope();
+    batch(() => {
+      deleted.set(null);
+      all.update((list) => [...list.slice(0, at), c, ...list.slice(at)]);
+      if (shown) open(c);
+    });
+    // What still waited goes on waiting.
+    if (c.connect) reconnect(c);
+    else next(c);
   };
 
-  cleanup(() => new Set([...untracked(all), untracked(current), ...removed]).forEach(dispose));
+  cleanup(() => {
+    forget();
+    if (fresh) dispose(fresh);
+    untracked(all).forEach(dispose);
+  });
 
   return {
     all,
@@ -647,7 +662,10 @@ export function createStore(ask: Ask = localReply) {
     restore,
     show,
     attach,
+    deleted,
     remove,
+    undo,
+    free,
     setMessage: (id: string, change: (m: Assistant) => Assistant) => setMessage(untracked(current), id, change),
     unqueue: (id: string) =>
       untracked(current).queue.update((q) => {

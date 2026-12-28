@@ -1,6 +1,6 @@
 // The conversations: a new one, a search, and the rest by day. Rows have set
 // heights, so one selection can slide from row to row behind them.
-import { cleanup, computed, LayoutAnimation, platform, reduceMotion, Scroll, signal, Text, token, untracked, View } from "nsh";
+import { computed, LayoutAnimation, platform, reduceMotion, Scroll, signal, Text, token, untracked, View } from "nsh";
 import { ContextMenu, Input, Menu, MenuItem, MenuSeparator } from "nsh/base";
 import { LucideIcon, type LucideIconName } from "../../icons";
 import { Button, colors, focusRing, follow, menuItemGlyph, menuItemLabel, menuItemLook, menuPopup, menuSeparator, motion, radius, Spinner, terminal, TERMINAL_COLUMN, TERMINAL_ROW, wholeRows } from "../../ui";
@@ -57,32 +57,6 @@ export function Sidebar(props: { store: Store; onChoose?: () => void }) {
     if (!reduceMotion() && !terminal) LayoutAnimation.configureNext({ duration: 260, create: { type: "easeOut", property: "opacity" }, update: { type: "bezier", bezier: [0.22, 1, 0.36, 1] }, delete: { type: "easeIn", property: "opacity", duration: 120 } });
     change();
   };
-  // Taken back here, where it was done: a toast would lie over the composer.
-  const deleted = signal<{ title: string; undo: () => void; forget: () => void } | null>(null);
-  let expires: number | undefined;
-  /** The time to take it back is over. */
-  const forget = () => {
-    clearTimeout(expires);
-    untracked(deleted)?.forget();
-  };
-  const remove = (c: Conversation) => {
-    forget();
-    expires = setTimeout(() => {
-      forget();
-      deleted.set(null);
-    }, 8000);
-    rearrange(() => deleted.set({ title: untracked(c.title), ...store.remove(c) }));
-  };
-  const undo = () => {
-    const last = untracked(deleted);
-    clearTimeout(expires);
-    rearrange(() => {
-      deleted.set(null);
-      last?.undo();
-    });
-  };
-  cleanup(forget);
-
   const entry = (icon: LucideIconName, label: string, onSelect: () => void, danger = false) => (
     <MenuItem onSelect={onSelect} destructive={danger} {...menuItemLook()}>
       <If when={!terminal}>
@@ -96,7 +70,7 @@ export function Sidebar(props: { store: Store; onChoose?: () => void }) {
       {entry("star", c.pinned() ? "Unpin" : "Pin", () => rearrange(() => c.pinned.set(!c.pinned())))}
       {entry("pencil", "Rename", () => renaming.set(c))}
       <MenuSeparator style={menuSeparator()} />
-      {entry("trash", "Delete", () => remove(c), true)}
+      {entry("trash", "Delete", () => rearrange(() => store.remove(c)), true)}
     </>
   );
 
@@ -233,11 +207,12 @@ export function Sidebar(props: { store: Store; onChoose?: () => void }) {
           </If>
         </View>
       </Scroll>
-      <If when={deleted()}>
+      {/* Taken back here, where it was done: a toast would lie over the composer. */}
+      <If when={store.deleted()}>
         {(d) => (
           <Rise style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: ROW, paddingStart: terminal ? TERMINAL_COLUMN : 10, marginBottom: terminal ? 0 : 10 }}>
-            <Text style={{ flex: 1, numberOfLines: 1, fontSize: 13, color: colors.muted }}>Deleted “{d().title}”</Text>
-            <Button label="Undo" size="small" variant="secondary" onPress={undo} />
+            <Text style={{ flex: 1, numberOfLines: 1, fontSize: 13, color: colors.muted }}>Deleted “{d().c.title()}”</Text>
+            <Button label="Undo" size="small" variant="secondary" onPress={() => rearrange(store.undo)} />
           </Rise>
         )}
       </If>
