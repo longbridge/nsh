@@ -95,8 +95,9 @@ pub(crate) struct Decor {
     /// image.
     tint: Option<(Color, Retained<CALayer>)>,
     /// Borders whose sides differ: one even-odd ring per color, or a stroke
-    /// per dashed or dotted side.
+    /// per dashed or dotted side (`stroked`).
     ring: Vec<Retained<CAShapeLayer>>,
+    stroked: bool,
     /// On scroll views, viewport-fixed layers pinned by `NshScrollView`:
     /// `back` holds `fill`, gradients and inset shadows (below content, as on
     /// a view); `front` holds `stroke`, `ring`, outline and brightness veil.
@@ -386,7 +387,11 @@ impl Decor {
                 s.setStrokeColor(cg.as_deref());
             }
             for r in &self.ring {
-                color_side(r, cg.as_deref());
+                if self.stroked {
+                    r.setStrokeColor(cg.as_deref());
+                } else {
+                    r.setFillColor(cg.as_deref());
+                }
             }
             let layer = self
                 .content
@@ -956,6 +961,13 @@ impl Decor {
         let (w, h) = (local.size.width, local.size.height);
         let widths = b.widths.to_array().map(|w| w.0 as CGFloat);
         let solid = b.style == BorderStyle::Solid;
+        if self.stroked == solid {
+            // Fills and strokes share no layers.
+            for r in self.ring.drain(..) {
+                r.removeFromSuperlayer();
+            }
+            self.stroked = !solid;
+        }
         let ring = solid.then(|| ring_path(local, radii, widths));
         let mut used = 0;
         for (i, &color) in b.colors.iter().enumerate() {
@@ -971,8 +983,12 @@ impl Decor {
             }
             if self.ring.len() == used {
                 let r = CAShapeLayer::new();
-                // SAFETY: an immutable Core Animation constant.
-                r.setFillRule(unsafe { kCAFillRuleEvenOdd });
+                if solid {
+                    // SAFETY: an immutable Core Animation constant.
+                    r.setFillRule(unsafe { kCAFillRuleEvenOdd });
+                } else {
+                    r.setFillColor(None);
+                }
                 layer.addSublayer(&r);
                 self.ring.push(r);
             }
@@ -980,9 +996,10 @@ impl Decor {
             used += 1;
             r.setZPosition(if behind { BORDER_BEHIND } else { IN_FRONT });
             r.setFrame(local);
+            let paint = cg_color(color);
             if let Some(ring) = &ring {
                 r.setPath(Some(ring));
-                r.setLineDashPattern(None);
+                r.setFillColor(paint.as_deref());
                 if b.colors.iter().all(|&c| c == color) {
                     // SAFETY: clearing the mask.
                     unsafe { r.setMask(None) };
@@ -992,8 +1009,8 @@ impl Decor {
                 }
             } else {
                 border_parts::stroke_side(r, local, radii, b, i);
+                r.setStrokeColor(paint.as_deref());
             }
-            color_side(r, cg_color(color).as_deref());
         }
         for r in self.ring.drain(used..) {
             r.removeFromSuperlayer();
@@ -1283,14 +1300,6 @@ pub(crate) fn corner_mask(radii: &CornerRadii) -> CACornerMask {
     } else {
         rounded
     }
-}
-
-/// Colors a layer of [`Decor::set_ring`]: a dashed or dotted side is stroked,
-/// solid ones are filled.
-fn color_side(side: &CAShapeLayer, color: Option<&CGColor>) {
-    let stroked = side.lineDashPattern().is_some();
-    side.setStrokeColor(color.filter(|_| stroked));
-    side.setFillColor(color.filter(|_| !stroked));
 }
 
 /// The area between the outer edge (corners `radii`) and the inner edge of

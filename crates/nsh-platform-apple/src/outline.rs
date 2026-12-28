@@ -51,22 +51,29 @@ pub fn add_outline(
 /// has the same segments on every box, as Core Animation moves one path to
 /// another point by point.
 pub fn rounded_side(rect: CGRect, radii: CornerRadii, side: usize) -> CFRetained<CGMutablePath> {
-    // The corner each side ends in: where it begins, then its curves.
-    let mut corners: Vec<Vec<Point<Points>>> = Vec::with_capacity(4);
+    // The corner each side ends in: where it begins and the points of its curves
+    // (none, one or three), and how many points it has.
+    let none = point(Points::ZERO, Points::ZERO);
+    let mut corners = [([none; 10], 0); 4];
+    let mut count = 0;
     let circles = radii.to_array().map(|r| (r.0 as CGFloat, r.0 as CGFloat));
     segments(rect, circles, radii.continuous, false, &mut |s| match s {
-        Segment::Move(to) | Segment::Line(to) => corners.push(vec![to]),
+        Segment::Move(to) | Segment::Line(to) => {
+            corners[count] = ([to; 10], 1);
+            count += 1;
+        }
         Segment::Cubic(curve) => {
-            if let Some(corner) = corners.last_mut() {
-                corner.extend(curve);
-            }
+            let (points, len) = &mut corners[count - 1];
+            points[*len..*len + 3].copy_from_slice(&curve);
+            *len += 3;
         }
         Segment::Close => {}
     });
-    let [corner, into @ ..] = first_half(&corners[side]);
-    let before = &mut corners[(side + 3) % 4];
-    before.reverse();
-    let mut before = first_half(before);
+    let (points, len) = &corners[side];
+    let [corner, into @ ..] = first_half(&points[..*len]);
+    let (points, len) = &mut corners[(side + 3) % 4];
+    points[..*len].reverse();
+    let mut before = first_half(&points[..*len]);
     before.reverse();
     let [start, out_of @ ..] = before;
 
