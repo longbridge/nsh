@@ -117,6 +117,12 @@ impl Out {
         self.first
     }
 
+    /// Whether a plain Escape cancels an open overlay or a drag, as that
+    /// changes: `["oe", closes]`.
+    pub(crate) fn overlay_escape(&mut self, closes: bool) {
+        self.item("oe").bool(closes).end();
+    }
+
     /// An animation output: `["a", id, prop, value]`.
     pub(crate) fn animation(&mut self, id: u32, prop: &str, value: &str) {
         self.item("a").num(id).str(prop).str(value).end();

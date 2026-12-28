@@ -2342,7 +2342,34 @@ function webBridge(token) {
   return `(() => {
   let port = null;
   const queue = [];
-  window.nsh = { postMessage(data) { data = String(data); port ? port.postMessage(data) : queue.push(data); } };
+  // Kept from before the page runs, which can replace them: what it sends
+  // must stay a string.
+  const text = String, { apply } = Reflect, post = MessagePort.prototype.postMessage;
+  const tell = (data) => apply(post, port, [data]);
+  window.nsh = { postMessage(data) { port ? tell(text(data)) : queue.push(text(data)); } };
+  // What the player cannot hear from this frame goes to it as objects; the
+  // page's own messages are strings.
+  let closes = false, taken = false;
+  addEventListener("pointerdown", (e) => {
+    if (e.isTrusted && port) tell({ press: [e.clientX, e.clientY] });
+  }, true);
+  const escape = (e) => {
+    if (!e.isTrusted || e.key !== "Escape") return;
+    const down = e.type === "keydown" && !e.repeat;
+    if (down) {
+      taken = closes && !!port && !e.isComposing && e.keyCode !== 229
+        && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
+    }
+    // Its repeats and release are kept from the page with it.
+    if (taken) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (down) tell({ escape: true });
+    }
+    if (e.type === "keyup") taken = false;
+  };
+  addEventListener("keydown", escape, true);
+  addEventListener("keyup", escape, true);
   addEventListener("message", (e) => {
     if (port || e.source !== parent || e.data !== "nsh:web" || !e.ports[0]) return;
     e.stopImmediatePropagation();
@@ -2351,9 +2378,10 @@ function webBridge(token) {
       const d = m.data;
       if (d && d.eval != null) { try { (0, eval)(String(d.eval)); } catch (err) { console.error(err); } }
       else if (d && d.go) history.go(d.go);
+      else if (d && d.closes != null) closes = !!d.closes;
     };
-    port.postMessage(${JSON.stringify(token)});
-    for (const data of queue.splice(0)) port.postMessage(data);
+    tell(${JSON.stringify(token)});
+    for (const data of queue.splice(0)) tell(text(data));
   });
 })();`;
 }
@@ -4063,6 +4091,8 @@ class Player {
     this.floats = [];
     this.fileOperations.clear();
     // Replacing an app skips the individual view deletions.
+    this.reporting?.clear();
+    this.overlayCloses = false;
     for (const el of this.gpuViews ?? []) this.dropGpu(el, el._id);
     for (const el of [...(this.componentViews ?? [])]) this.dropComponent(el);
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
@@ -5295,6 +5325,7 @@ class Player {
     this.mouseTracked.delete(id);
     this.wheelTracked.delete(id);
     if (el._kind === "scroll") this.scrolls?.delete(el);
+    this.reporting?.delete(el);
     if (el._shader) this.dropShader(el);
     if (el._canvas) {
       this.drawQueue?.delete(el);
@@ -5992,6 +6023,8 @@ class Player {
     if (!el) return;
     const listened = el === this.root && el._events?.has("onBackPress");
     el._events = new Set(events);
+    // `onRequestClose` closes one too (`modalCloses`).
+    if (el._kind === "modal") this.syncPages();
     if (el === this.root && listened !== el._events.has("onBackPress")) {
       // The app started or stopped hearing the back button: its entry
       // (`holdsBack`) comes or goes.
@@ -6557,7 +6590,7 @@ class Player {
       return;
     }
     if (page) {
-      page.focus({ preventScroll: true });
+      this.focusPage(page);
       if (!el._webShown) el._focusPage = true;
       this.pressFocus = page;
       return;
@@ -12759,6 +12792,7 @@ class Player {
     // so the turn's address can take it over (`takeOverEntry`); opened
     // again on its way out it gets one again.
     if (closing !== wasClosing && el.isConnected) this.syncHistorySoon();
+    this.syncPages();
     if (el.isConnected && !el._leaving) this.placeModal(el);
     // Its config comes after its insert in the batch that presents it: it
     // starts out of sight the way it now comes in.
@@ -13205,6 +13239,7 @@ class Player {
       if (child === this.live || child === this.values || child.classList.contains("nsh-error")) continue;
       child.inert = (child._kind === "modal" && !!child._leaving) || (!!top && child !== top);
     }
+    this.syncPages();
   }
 
   /** A web view's page or a video that has the whole screen gives it up for
@@ -13262,7 +13297,7 @@ class Player {
       next.contentWindow?.addEventListener("pagehide", () => {
         if (next === el._frameEl) this.dropOldFrame(el);
       });
-      if (focused) next.focus({ preventScroll: true });
+      if (focused) this.focusPage(next);
       if (this.pressFocus === frame) this.pressFocus = next;
       frame = next;
     }
@@ -13270,6 +13305,7 @@ class Player {
     else this.dropOldFrame(el);
     el._port?.close();
     el._port = null;
+    this.stopReporting(el);
     el._token = html != null && js ? crypto.getRandomValues(new Uint32Array(4)).join("-") : null;
     const sandbox = ["allow-forms", "allow-popups", "allow-popups-to-escape-sandbox", "allow-modals", "allow-downloads"];
     if (js) sandbox.push("allow-scripts");
@@ -13322,6 +13358,16 @@ class Player {
     if (html != null || url) queueMicrotask(() => this.webNavigation(el, "onLoadStart", true));
   }
 
+  /** The app gives the page in `frame` the focus: no press of the user's
+   * (`blurredIntoPage`). */
+  focusPage(frame) {
+    // Without the window's focus the move sends no `blur` that takes this.
+    if (globalThis.document?.hasFocus?.() && document.activeElement !== frame) this.gaveFocus = frame;
+    frame.focus({ preventScroll: true });
+    // Refused, as under a modal: no `blur` comes for it.
+    if (globalThis.document?.activeElement !== frame) this.gaveFocus = null;
+  }
+
   /** A new, empty frame for web view `el`, its `_frameEl` from now on. */
   webFrame(el) {
     const frame = document.createElement("iframe");
@@ -13345,7 +13391,7 @@ class Player {
   }
 
   /** Web view `el` starts to load a page, which takes over the keyboard
-   * from the one there (`webLoaded`). */
+   * from the one there (`webShown`). */
   webLoading(el) {
     el._webShown = false;
     if (globalThis.document?.activeElement === el._frameEl) el._focusPage = true;
@@ -13357,21 +13403,27 @@ class Player {
     if (el._events.has("onNavigationStateChange")) this.event(el._id, "onNavigationStateChange", state);
   }
 
+  /** The page web view `el` was given is there. Where its frame took the
+   * focus before, the page never heard of it, and typing would reach
+   * neither the page nor the app. */
+  webShown(el) {
+    const frame = el._frameEl;
+    if (el._focusPage && document.activeElement === frame) {
+      frame.blur();
+      this.focusPage(frame);
+    }
+    el._focusPage = false;
+    el._webShown = true;
+  }
+
   webLoaded(el) {
     const frame = el._frameEl;
     if (!frame.getAttribute("src") && !frame.hasAttribute("srcdoc")) return;
     el._webOpening = false;
     this.dropOldFrame(el);
-    // The frame took the focus before this page was in it, which never
-    // heard of it: typing would reach neither the page nor the app.
-    if (el._focusPage) {
-      el._focusPage = false;
-      if (document.activeElement === frame) {
-        frame.blur();
-        frame.focus({ preventScroll: true });
-      }
-    }
-    el._webShown = true;
+    // The load may be of HTML another replaced since: its bridge says which
+    // one is there.
+    if (!el._token) this.webShown(el);
     if (el._token) {
       // The frame may show another site's page by now (a link of the HTML),
       // which gets a port as well. Only the HTML's bridge knows the token:
@@ -13383,16 +13435,105 @@ class Player {
       port.onmessage = (e) => {
         if (el._port !== waiting || e.data !== token) return;
         port.onmessage = (e) => {
-          if (el._events.has("onMessage")) this.event(el._id, "onMessage", { data: String(e.data) });
+          if (typeof e.data !== "string") this.pageInput(el, e.data);
+          else if (el._events.has("onMessage")) this.event(el._id, "onMessage", { data: e.data });
         };
         el._port = port;
+        el._reports = true;
+        el._closes = undefined;
+        (this.reporting ??= new Set()).add(el);
+        this.syncPages();
         for (const data of waiting.held) port.postMessage(data);
+        this.webShown(el);
       };
       el._port?.close();
       el._port = waiting;
+      // Until the token comes back the frame may show a page that reports
+      // nothing.
+      this.stopReporting(el);
       frame.contentWindow?.postMessage("nsh:web", "*", [port2]);
     }
     this.webNavigation(el, "onLoad", false);
+  }
+
+  stopReporting(el) {
+    el._reports = false;
+    this.reporting?.delete(el);
+  }
+
+  /** Whether a plain Escape cancels an open overlay or a drag
+   * (`nsh_overlay_escape`). */
+  op_oe([, closes]) {
+    this.overlayCloses = closes;
+    this.syncPages();
+  }
+
+  modalCloses() {
+    const modal = this.root?.children ? this.topModal() : null;
+    // A `Sheet` closes through `onRequestClose`, without `closeOnEscape`.
+    return !!modal && !this.modalGoing(modal)
+      && !!((modal._modal?.closeOnEscape ?? true) || modal._events?.has("onRequestClose"));
+  }
+
+  /** Tells the pages that report whether to leave Escape to the player,
+   * which they must know before the key comes. */
+  syncPages() {
+    if (!this.reporting?.size) return;
+    const closes = !!this.overlayCloses || this.modalCloses();
+    for (const el of this.reporting) {
+      if (el._closes === closes) continue;
+      el._closes = closes;
+      el._port?.postMessage({ closes });
+    }
+  }
+
+  /** What the bridge in web view `el`'s page reports: a press or an Escape,
+   * which the player's page gets no event of. The page could have sent it
+   * itself, so one it cannot have got from the user does not count: a press
+   * under a modal, or a key while the keyboard is elsewhere. */
+  pageInput(el, data) {
+    if (this.stopping || !this.wasm || !data) return;
+    if (el._frameEl.closest("[inert]")) return;
+    if (Array.isArray(data.press)) {
+      const [x, y] = data.press;
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      // The page's coordinates are the frame's own, which a transform
+      // around it scales.
+      const frame = el._frameEl;
+      const rect = frame.getBoundingClientRect();
+      const sx = frame.offsetWidth ? rect.width / frame.offsetWidth : 1;
+      const sy = frame.offsetHeight ? rect.height / frame.offsetHeight : 1;
+      this.pressOnPage(el, rect.left + x * sx, rect.top + y * sy);
+    } else if (data.escape === true && document.activeElement === el._frameEl) {
+      const id = this.wasm.nsh_overlay_escape?.() ?? -1;
+      if (id >= 0) this.call((w) => w.nsh_key_command(id));
+      else if (this.modalCloses()) {
+        // The app's own binding first, as in `keyDown`.
+        const found = this.shortcut({ key: "Escape", code: "Escape" }, true);
+        if (found >= 0) this.call((w) => w.nsh_key_command(found));
+        else if (found <= -3) this.call((w) => w.nsh_key_command(-3 - found));
+        if (found < 0) this.back();
+      }
+    }
+  }
+
+  pressOnPage(el, clientX, clientY) {
+    const [x, y] = this.point({ clientX, clientY, target: el._frameEl });
+    this.call((w) => w.nsh_press_on_native(el._id, x, y));
+  }
+
+  /** The window's focus went into a page that cannot report its presses
+   * (another site's, or without scripts): taking the focus was one. */
+  blurredIntoPage() {
+    if (this.stopping || !this.wasm) return;
+    const frame = globalThis.document?.activeElement;
+    const given = this.gaveFocus;
+    this.gaveFocus = null;
+    if (given && given === frame) return;
+    const el = frame?.parentNode;
+    if (!el || el._frameEl !== frame || el._reports || !this.root.contains(frame)) return;
+    const rect = frame.getBoundingClientRect();
+    this.pressOnPage(el, rect.left + rect.width / 2, rect.top + rect.height / 2);
   }
 
   op_video([, id, src, poster, paused, muted, volume, rate, repeat, fit, controls, progressInterval]) {
@@ -15669,6 +15810,10 @@ class Player {
         this.areaSelectionChanged();
       }
       if (this.keyPress) this.keyPressEnd(false);
+      // Firefox moves `activeElement` after the event. Once for the moves of
+      // one turn: only where the focus ends up counts.
+      clearTimeout(this.pageBlur);
+      this.pageBlur = setTimeout(() => this.blurredIntoPage(), 0);
     });
     // A drag never drags images or text out of the app.
     root.addEventListener("dragstart", (e) => e.preventDefault());
