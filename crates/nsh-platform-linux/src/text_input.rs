@@ -1607,6 +1607,8 @@ pub(crate) fn allocate(input: &InputState, widget: &gtk::Widget, allocate: impl 
 struct LineBoxes {
     /// The text view and what the boxes were measured for.
     measured: Option<(gtk::TextView, gtk::pango::FontDescription, f32)>,
+    /// The font as [`LineBoxes::natural_boxes`] looks for fonts with it.
+    attrs: Option<gtk::pango::AttrList>,
     /// The height of a line that pixels do not make: one without a
     /// `lineHeight`, or with one lower than the main font.
     natural: f32,
@@ -1629,6 +1631,7 @@ impl Default for LineBoxes {
     fn default() -> Self {
         Self {
             measured: None,
+            attrs: None,
             natural: 0.0,
             height: 0,
             factor: 1.0,
@@ -1654,6 +1657,7 @@ impl LineBoxes {
             table.remove(&tag);
         }
         self.fonts.clear();
+        self.attrs = None;
         self.main = font_line(view, &measured.1, "Ag");
         (self.height, self.factor) = (height.round() as i32, 1.0);
         if height > 0.0 && height < self.main.1 {
@@ -1791,11 +1795,14 @@ impl LineBoxes {
         text: &str,
         composing: bool,
     ) -> Vec<(i32, ParagraphBox)> {
-        let attrs = gtk::pango::AttrList::new();
-        attrs.insert(gtk::pango::AttrFontDesc::new(font));
+        let attrs = self.attrs.get_or_insert_with(|| {
+            let attrs = gtk::pango::AttrList::new();
+            attrs.insert(gtk::pango::AttrFontDesc::new(font));
+            attrs
+        });
         // Finds the fonts without shaping the text, as a layout would.
         let context = view.pango_context();
-        let items = gtk::pango::itemize(&context, text, 0, text.len() as i32, &attrs, None);
+        let items = gtk::pango::itemize(&context, text, 0, text.len() as i32, attrs, None);
         let runs: Vec<_> = items
             .iter()
             .map(|item| (self.font_metrics(item.analysis().font()), item.num_chars()))
