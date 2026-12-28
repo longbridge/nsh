@@ -5,14 +5,15 @@
 //!
 //! What the parser reads as a whole, code and the destination of a link, holds
 //! neither emphasis nor a bare URL. The walk skips it as long as it is certain
-//! what is code and what is a link, and else goes through everything.
+//! what is code and what is a link, and else goes through everything, also where
+//! a plugin has turned either off.
 
 use std::ops::Range;
 
 use markdown::Constructs;
 
 use super::{
-    autolink::{self, END},
+    autolink,
     cjk::{Places, Runs, escaped},
     container::{fence_closes, fence_opens},
 };
@@ -39,12 +40,6 @@ impl Found {
 
     /// Keeps the parser from looking for what the text has none of.
     pub(super) fn limit(self, constructs: &mut Constructs) {
-        let c = &*constructs;
-        let links = c.label_start_image && c.label_start_link && c.label_end;
-        if !(c.code_fenced && c.code_text && links) {
-            // A plugin made text of what the walk skips.
-            return;
-        }
         let starts = |any: &[u8]| any.iter().any(|b| self.starts >> b & 1 != 0);
         constructs.gfm_table &= self.tables;
         constructs.gfm_autolink_literal &= self.urls;
@@ -62,8 +57,9 @@ impl Found {
     }
 }
 
-/// Walks over `text`, whose bare URLs end where CJK text starts if `urls`.
-pub(super) fn walk(text: &str, urls: bool) -> (Places, Found) {
+/// Walks over `text`, which is parsed with `constructs`, and whose bare URLs end
+/// where CJK text starts if `urls`.
+pub(super) fn walk(text: &str, urls: bool, constructs: &Constructs) -> (Places, Found) {
     let bytes = text.as_bytes();
     // Everything goes beside a CJK character or a curly quotation mark: from
     // U+1100 on, whose first byte is this one.
@@ -74,9 +70,13 @@ pub(super) fn walk(text: &str, urls: bool) -> (Places, Found) {
     }
     // The parser takes no byte order mark for text.
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let c = constructs;
+    let links = c.label_start_image && c.label_start_link && c.label_end;
+    let skips = c.code_fenced && c.code_text && links;
     let mut walk = Walk {
         text,
-        urls,
+        urls: urls && c.gfm_autolink_literal,
+        skips,
         places: Places::new(),
         found: Found {
             tables: false,
@@ -87,10 +87,10 @@ pub(super) fn walk(text: &str, urls: bool) -> (Places, Found) {
         labels: Vec::new(),
         resource: 0,
         tag: None,
-        sure: true,
+        sure: skips,
         ticks: false,
         // Front matter may hold a fence.
-        fences: !body.starts_with("---") && !body.starts_with("+++"),
+        fences: skips && !body.starts_with("---") && !body.starts_with("+++"),
         paragraph: false,
         table: false,
         head: None,
@@ -114,6 +114,9 @@ enum Label {
 struct Walk<'a> {
     text: &'a str,
     urls: bool,
+    /// Whether it skips code and links. A plugin can turn off either, which then
+    /// is text.
+    skips: bool,
     places: Places,
     found: Found,
     runs: Runs,
@@ -210,7 +213,7 @@ impl Walk<'_> {
         self.runs = Runs::default();
         self.labels.clear();
         self.tag = None;
-        self.sure = true;
+        self.sure = self.skips;
         self.ticks = false;
         self.paragraph = false;
         self.table = false;
@@ -356,14 +359,12 @@ impl Walk<'_> {
         let bytes = text.as_bytes();
         let in_tag = self.tag.is_some_and(|tag| !bytes[tag..at].contains(&b'>'));
         self.tag = in_tag.then_some(at);
-        let (end, before_cjk) = autolink::url_end(text, at, prefix, |end| match bytes[end] {
+        let (end, there) = autolink::url_end(text, at, prefix, |end| match bytes[end] {
             b'|' => !escaped(bytes, end) && self.in_row(end),
             b'>' => in_tag,
             _ => !self.sure && self.ticks,
         })?;
-        if before_cjk {
-            self.places.push((end, END));
-        }
+        self.places.extend(there.map(|c| (end, c)));
         // The parser takes the punctuation marks at the end of a bare URL for text
         // after it, but not the runs with a mark after them. A bracket among
         // them ends a label.
@@ -578,13 +579,14 @@ mod tests {
 
     #[test]
     fn what_a_text_may_have() {
+        let constructs = github().constructs;
         let check = |text: &str, tables, urls, starts: &str| {
             let found = Found {
                 tables,
                 urls,
                 starts: starts.bytes().fold(0, |starts, b| starts | 1 << b),
             };
-            assert_eq!(walk(text, true).1, found, "{text:?}");
+            assert_eq!(walk(text, true, &constructs).1, found, "{text:?}");
         };
         check("中文 **重点** `代码` [文](/b) # > - 1. |", false, false, "");
         check("  # 中\n> 1. - [ ] 文", false, false, "#>1-[");
@@ -607,7 +609,8 @@ mod tests {
             "`",
         );
         for text in ["no CJK text", "中\n\n[^1]: 文"] {
-            assert_eq!(walk(text, true).1, Found::ANYTHING, "{text:?}");
+            let found = walk(text, true, &constructs).1;
+            assert_eq!(found, Found::ANYTHING, "{text:?}");
         }
     }
 
@@ -646,9 +649,13 @@ mod tests {
             "www.a.dev",
             "\\",
         ];
-        let read_with = |plain: fn(&mut Constructs), text: &str, found: Found| {
-            let mut parse = github();
-            plain(&mut parse.constructs);
+        let options = |plain: fn(&mut Constructs)| {
+            let mut options = github();
+            plain(&mut options.constructs);
+            options
+        };
+        let read_with = |plain, text: &str, found: Found| {
+            let mut parse = options(plain);
             found.limit(&mut parse.constructs);
             let options = markdown::Options {
                 parse,
@@ -672,7 +679,7 @@ mod tests {
                     .wrapping_add(1_442_695_040_888_963_407);
                 text.push_str(PIECES[(seed >> 33) as usize % PIECES.len()]);
             }
-            let found = walk(&text, true).1;
+            let found = walk(&text, true, &github().constructs).1;
             let expected = read(&text, Found::ANYTHING);
             assert_eq!(read(&text, found), expected, "{text:?}");
             // As a plugin may have it.
@@ -681,8 +688,10 @@ mod tests {
                 1 => |c| c.code_text = false,
                 _ => |c| c.label_start_link = false,
             };
+            let found_plain = walk(&text, true, &options(plain).constructs).1;
             let expected_plain = read_with(plain, &text, Found::ANYTHING);
-            assert_eq!(read_with(plain, &text, found), expected_plain, "{text:?}");
+            let read_plain = read_with(plain, &text, found_plain);
+            assert_eq!(read_plain, expected_plain, "{text:?}");
             if !found.tables {
                 left_out += 1;
             } else if !expected.contains("<table>") && read(&text, no_tables) != expected {

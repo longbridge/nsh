@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 
 use markdown::{
+    Constructs,
     mdast::{AttributeContent, AttributeValue, Node},
     unist::Point,
 };
@@ -20,13 +21,17 @@ use super::{
 /// parser).
 const INSERTED: [char; 2] = [cjk::MARK, autolink::END];
 
-/// Markdown `text` as the parser is given it, with what makes it read text
-/// beside CJK characters as this module says: marks beside emphasis
+/// Markdown `text` as the parser is given it with `constructs`, with what makes
+/// it read text beside CJK characters as this module says: marks beside emphasis
 /// (`cjk.rs`) and, with `urls`, the ends of bare URLs (`autolink.rs`). And what
 /// the parser need not look for in it.
-pub(super) fn beside_cjk_text(text: &str, urls: bool) -> (Cow<'_, str>, Inserted, Found) {
+pub(super) fn beside_cjk_text<'t>(
+    text: &'t str,
+    urls: bool,
+    constructs: &Constructs,
+) -> (Cow<'t, str>, Inserted, Found) {
     let mut inserted = Inserted::default();
-    let (places, found) = walk(text, urls);
+    let (places, found) = walk(text, urls, constructs);
     if places.is_empty() {
         return (Cow::Borrowed(text), inserted, found);
     }
@@ -245,13 +250,13 @@ fn strip_attributes(attributes: &mut [AttributeContent]) {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::{Inserted, beside_cjk_text};
+    use super::{super::github, Inserted, beside_cjk_text};
 
     /// Checks that the parser is given `input` with `inserted` at each `|` of
     /// `expected`, and that these come out of the text again.
     #[track_caller]
     pub(in super::super) fn check_inserted(input: &str, expected: &str, inserted: char) {
-        let (text, places, _) = beside_cjk_text(input, true);
+        let (text, places, _) = beside_cjk_text(input, true, &github().constructs);
         assert_eq!(
             text,
             expected.replace('|', inserted.encode_utf8(&mut [0; 4]))

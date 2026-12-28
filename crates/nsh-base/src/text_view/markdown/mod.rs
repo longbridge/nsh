@@ -185,8 +185,10 @@ fn parse_trees<'s>(
 /// prose `$`) is taken out
 /// of the tree again (`offsets.rs`): its positions are offsets in `text`.
 fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
+    let mdx = parser.options.mdx;
+    let constructs = options(parser, first, mdx).constructs;
     // MDX has no autolink literals.
-    let (mut source, mut inserted, found) = offsets::beside_cjk_text(text, !parser.options.mdx);
+    let (mut source, mut inserted, found) = offsets::beside_cjk_text(text, !mdx, &constructs);
     let strip = !inserted.is_empty();
     let mut root = Mdast(parse_tree(parser, &source, first, found));
     if parser.options.math {
@@ -248,8 +250,8 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
 /// as parsed.
 #[cfg(feature = "rich-editor")]
 pub(crate) fn read_tree(text: &str) -> Result<Mdast, String> {
-    let (source, inserted, found) = offsets::beside_cjk_text(text, true);
     let mut options = github();
+    let (source, inserted, found) = offsets::beside_cjk_text(text, true, &options.constructs);
     found.limit(&mut options.constructs);
     let mut root = Mdast(to_mdast(&source, options)?);
     if !inserted.is_empty() {

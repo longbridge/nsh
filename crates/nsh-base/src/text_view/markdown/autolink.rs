@@ -13,7 +13,7 @@
 //! every character.
 
 use super::{
-    cjk::is_cjk,
+    cjk::{MARK, is_cjk},
     walk::{ByteSet, byte_set},
 };
 
@@ -23,15 +23,19 @@ use super::{
 pub(super) const END: char = '\u{85}';
 
 /// Where the URL that starts at byte `at` of `source` with a prefix of `prefix`
-/// bytes ends, and whether [`END`] goes there: a bare one that CJK text ends.
-/// `None` where the parser starts none. `ends` tells of a `|`, a `>` or a
-/// backtick whether it may end what the URL is in: a cell, a tag or code.
+/// bytes ends, and what goes there: [`END`] if CJK text ends it. `None` where the
+/// parser starts none. `ends` tells of a `|`, a `>` or a backtick whether it may
+/// end what the URL is in: a cell, a tag or code.
+///
+/// What has no domain for the parser is text. If a run of `*` or `~` is in it, it
+/// ends in its prefix, with a [`MARK`] there: one beside the run could be a
+/// letter of a domain.
 pub(super) fn url_end(
     source: &str,
     at: usize,
     prefix: usize,
     mut ends: impl FnMut(usize) -> bool,
-) -> Option<(usize, bool)> {
+) -> Option<(usize, Option<char>)> {
     if !may_start(&source.as_bytes()[..at], prefix) {
         return None;
     }
@@ -39,6 +43,8 @@ pub(super) fn url_end(
     let start = at + prefix;
     // Whether its path has started, as far as it was looked for.
     let (mut in_path, mut looked) = (false, start);
+    // Whether a run was found in it.
+    let mut has_run = false;
     let mut end = start;
     let may_end = |&b: &u8| !b.is_ascii() || MAY_END[b as usize];
     while let Some(len) = bytes[end..].iter().position(may_end) {
@@ -47,20 +53,26 @@ pub(super) fn url_end(
         let rest = &source[end + c.len_utf8()..];
         match c {
             // Where the parser ends a literal itself.
-            '<' => return Some((end, false)),
-            ']' if rest.starts_with(['(', '[']) => return Some((end, false)),
-            '>' if ends(end) => return Some((end, false)),
+            '<' => return Some((end, None)),
+            ']' if rest.starts_with(['(', '[']) => return Some((end, None)),
+            '>' if ends(end) => return Some((end, None)),
             '`' | '|' if ends(end) => {
                 // Else the URL goes on, over what is not its own if CJK text comes
                 // next. The character ends it, and does nothing in code or at the
                 // end of a cell.
                 let after = rest.trim_start_matches(|c: char| c.is_ascii_punctuation());
-                return Some((
-                    end,
-                    after.starts_with(|c| is_cjk(c) || is_cjk_punctuation(c)),
-                ));
+                let before_cjk = after.starts_with(|c| is_cjk(c) || is_cjk_punctuation(c));
+                return Some((end, before_cjk.then_some(END)));
             }
-            c if c.is_whitespace() => return Some((end, false)),
+            '*' | '~' if !has_run => {
+                has_run = true;
+                // `www.` is part of the domain.
+                let domain = if prefix == WWW.len() { at } else { start };
+                if !has_domain(&bytes[domain..end]) {
+                    return Some((start - 1, Some(MARK)));
+                }
+            }
+            c if c.is_whitespace() => return Some((end, None)),
             // All CJK characters are from here on.
             '\u{1100}'.. => {
                 // Letters of any script belong to a path (`/wiki/中文`); before the
@@ -68,14 +80,14 @@ pub(super) fn url_end(
                 in_path = in_path || bytes[looked..end].contains(&b'/');
                 looked = end;
                 if is_cjk_punctuation(c) || !in_path && is_cjk(c) {
-                    return Some((end, true));
+                    return Some((end, Some(END)));
                 }
             }
             _ => {}
         }
         end += c.len_utf8();
     }
-    Some((source.len(), false))
+    Some((source.len(), None))
 }
 
 /// Whether the parser takes `b` at the end of a bare URL for text after it.
@@ -87,7 +99,7 @@ pub(super) fn may_follow(b: u8) -> bool {
 }
 
 /// The ASCII characters that [`url_end`] looks at.
-const MAY_END: ByteSet = byte_set(b"\t\n\x0b\x0c\r <>[]`|");
+const MAY_END: ByteSet = byte_set(b"\t\n\x0b\x0c\r <>[]`|*~");
 
 /// CJK and full-width punctuation and curly quotation marks: symbols and
 /// punctuation (`、。「」…`), vertical and small forms, and the full-width
@@ -139,10 +151,27 @@ fn may_start(before: &[u8], prefix: usize) -> bool {
     }
 }
 
+/// Whether the parser takes the start of `url` for a domain: it has a letter or a
+/// digit, and no `_` in its last two parts.
+fn has_domain(url: &[u8]) -> bool {
+    let is_mark = |b: &u8| matches!(b, b'-' | b'.' | b'_');
+    let ends = |b: &u8| b.is_ascii_punctuation() && !is_mark(b);
+    let domain = url.split(ends).next().unwrap_or_default();
+    // The marks at its end may be no part of it.
+    let Some(last) = domain.iter().rposition(|b| !is_mark(b)) else {
+        return false;
+    };
+    let mut parts = domain[..=last].rsplit(|&b| b == b'.').take(2);
+    !parts.any(|part| part.contains(&b'_'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        super::offsets::{beside_cjk_text, tests::check_inserted},
+        super::{
+            github,
+            offsets::{beside_cjk_text, tests::check_inserted},
+        },
         END,
     };
 
@@ -172,6 +201,9 @@ mod tests {
         check("https://a.dev/文档）后", "https://a.dev/文档|）后");
         check("https://a.dev/文档、后", "https://a.dev/文档|、后");
         check("https://a.dev/文档！", "https://a.dev/文档|！");
+        check("_https://a.dev_，见", "_https://a.dev_|，见");
+        check("http://a_b.c.dev/，见", "http://a_b.c.dev/|，见");
+        check("以 https://开头", "以 https://|开头");
     }
 
     #[test]
@@ -253,7 +285,8 @@ mod tests {
 
     #[test]
     fn urls_end_with_their_table_cell() {
-        let prepared = |text: &str| beside_cjk_text(text, true).0.into_owned();
+        let constructs = github().constructs;
+        let prepared = |text: &str| beside_cjk_text(text, true, &constructs).0.into_owned();
         for text in [
             "|https://a.dev@|重点，|\n|---|---|",
             "> |a|b|\r\n> |---|:-:|\r\n> |https://a.dev@|重点，|",

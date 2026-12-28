@@ -312,6 +312,19 @@ mod tests {
     }
 
     #[test]
+    fn what_only_starts_like_a_url_stays_text() {
+        // It has no domain, or a `_` in the last two parts of one.
+        check("以**https://**开头", "以**https:/|/|**开头");
+        check(
+            "以https://**（不是http）**开头",
+            "以https:/|/**（不是http）|**开头",
+        );
+        check("https:///a/**注意!**继续", "https:/|//a/|**注意!|**继续");
+        check("**http://a_b/**然后", "**http:/|/a_b/|**然后");
+        check("**www._a/**然后", "**www|._a/|**然后");
+    }
+
+    #[test]
     fn leaves_other_text_alone() {
         check("**bold** and *it*", "**bold** and *it*");
         check("a**\"b\"**c", "a**\"b\"**c");
@@ -363,7 +376,7 @@ mod tests {
             for &(at, mark) in places.iter().rev() {
                 every.insert(at, mark);
             }
-            let (some, _, _) = beside_cjk_text(text, false);
+            let (some, _, _) = beside_cjk_text(text, false, &github().constructs);
             assert_eq!(read(&some), read(&every), "{text:?}");
             some.len() < every.len()
         };
