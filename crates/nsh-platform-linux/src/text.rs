@@ -426,6 +426,14 @@ pub(crate) struct LinuxLayout {
     /// width (points), for hit testing (the glyph runs hold no glyph for
     /// it).
     attachment_extents: Vec<(u32, f32)>,
+    /// How far left and right of the text an icon that starts or ends it may
+    /// draw (points), 0 without one. A Nerd Font draws its private-use icons
+    /// up to two cells wide on an advance of one, for the blank cell after
+    /// them: past it by less than the font's height, which stands for the ink
+    /// here, so no glyph is measured.
+    icon_overhang: f32,
+    /// Left and right edge of the lines of a text with one.
+    icon_lines: (f32, f32),
 }
 
 /// A stretch of one line the caret moves over as a unit (content
@@ -471,6 +479,8 @@ pub(crate) struct Prepared {
     attachments: Vec<(u32, f32)>,
     /// Per attachment, in order: its UTF-16 index and width (points).
     attachment_extents: Vec<(u32, f32)>,
+    /// It starts or ends with an icon ([`LinuxLayout::icon_overhang`]).
+    icon: bool,
     max_lines: u32,
     ellipsize: pango::EllipsizeMode,
     no_wrap: bool,
@@ -683,6 +693,11 @@ impl Prepared {
             .or(self.shifts.last())
             .map_or(0.0, |&(_, shift)| shift)
     }
+}
+
+/// A private-use character, which fonts such as Nerd Fonts draw icons for.
+fn is_icon(c: char) -> bool {
+    matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{10fffd}')
 }
 
 /// What the line of a run whose baseline is shifted by `shift` holds for it
@@ -2015,6 +2030,7 @@ impl TextEngine for PangoTextEngine {
             strut,
             attachments,
             attachment_extents,
+            icon: s.starts_with(is_icon) || s.ends_with(is_icon),
             max_lines: text.max_lines,
             ellipsize: match text.ellipsize {
                 EllipsizeMode::Head => pango::EllipsizeMode::Start,
@@ -2357,6 +2373,17 @@ impl TextEngine for PangoTextEngine {
                 for run in &mut out.runs[line.runs.clone()] {
                     run.baseline += delta;
                 }
+            }
+        }
+        if prepared.icon {
+            let heights = out.runs.iter().map(|run| {
+                let (ascent, descent) = run.font.extents;
+                ascent + descent
+            });
+            out.icon_overhang = heights.fold(0.0, f32::max).ceil();
+            for TextLine { x, width, .. } in out.lines.iter().map(|line| &line.info) {
+                let (left, right) = out.icon_lines;
+                out.icon_lines = (left.min(x.0), right.max(x.0 + width.0));
             }
         }
         TextLayout(Arc::new(out))
@@ -2935,17 +2962,6 @@ pub(crate) struct DrawnText {
     selection: Option<Rc<Selection>>,
 }
 
-impl DrawnText {
-    /// Its glyphs' render node, made once.
-    fn node(&self) -> Option<&gsk::RenderNode> {
-        let build = || {
-            let layout = self.layout.downcast::<LinuxLayout>()?;
-            build(&self.text, layout, self.content)
-        };
-        self.node.get_or_init(build).as_ref()
-    }
-}
-
 /// A text view's new content.
 pub(crate) fn set(
     view: &NshView,
@@ -2995,29 +3011,43 @@ pub(crate) fn selectable(state: &ViewState) -> bool {
     state.text.as_ref().is_some_and(|t| t.text.is_selectable())
 }
 
-/// How far above and below its frame a text's glyphs and underlines may
-/// reach (points): glyphs under a `lineHeight` shorter than their font, in a
-/// taller fallback font, or in a frame that rounding made a pixel shorter
-/// than the text. Its view widens the clip and damage of its content by
-/// this much, as a browser draws text outside the box (`overflow: hidden`
-/// still cuts it).
-pub(crate) fn vertical_overflow(state: &ViewState) -> (f32, f32) {
+/// How far above, below and beside its frame (left and right alike) a text's
+/// glyphs and underlines may reach (points): glyphs under a `lineHeight`
+/// shorter than their font, in a taller fallback font, or in a frame that
+/// rounding made a pixel shorter than the text, and icons wider than their
+/// advance ([`layout_icon_overflow`]). Its view widens the clip and damage of
+/// its content by this much, as a browser draws text outside the box
+/// (`overflow: hidden` still cuts it).
+#[inline]
+pub(crate) fn overflow(state: &ViewState) -> (f32, f32, f32) {
     let Some(drawn) = &state.text else {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     };
     let Some(layout) = drawn.layout.downcast::<LinuxLayout>() else {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     };
-    layout_vertical_overflow(
-        &drawn.text,
-        layout,
-        drawn.content.origin.y.0,
-        state.frame.size.height.0,
-    )
+    let (origin, size) = (drawn.content.origin, state.frame.size);
+    let (above, below) = layout_vertical_overflow(&drawn.text, layout, origin.y.0, size.height.0);
+    let beside = layout_icon_overflow(layout, origin.x.0, size.width.0);
+    (above.ceil(), below.ceil(), beside)
 }
 
-/// [`vertical_overflow`] of `layout`, `top` below the top of a frame
-/// `height` tall.
+/// No less than the most of [`overflow`], for a view that may be skipped.
+#[inline]
+pub(crate) fn most_overflow(state: &ViewState) -> f32 {
+    let Some(drawn) = &state.text else {
+        return 0.0;
+    };
+    let Some(layout) = drawn.layout.downcast::<LinuxLayout>() else {
+        return 0.0;
+    };
+    let (top, height) = (drawn.content.origin.y.0, state.frame.size.height.0);
+    let (above, below) = layout_vertical_overflow(&drawn.text, layout, top, height);
+    above.max(below).max(layout.icon_overhang).ceil()
+}
+
+/// How far `layout` reaches above and below a frame `height` tall whose top
+/// is `top` above it, for [`overflow`] to round up.
 fn layout_vertical_overflow(
     text: &AttributedText,
     layout: &LinuxLayout,
@@ -3060,39 +3090,31 @@ fn layout_vertical_overflow(
         });
         below = below.max(underline);
     }
-    (above.ceil(), below.ceil())
+    (above, below)
 }
 
-/// How far left and right of its frame an icon that starts or ends a text
-/// draws (points). A Nerd Font draws its private-use icons up to two cells
-/// wide on an advance of one, for the blank cell after them, so a terminal's
-/// view of such an icon alone is narrower than the icon. The clip and damage
-/// of the view's content widen by this much.
-pub(crate) fn icon_overflow(state: &ViewState) -> (f32, f32) {
-    let Some(drawn) = &state.text else {
-        return (0.0, 0.0);
-    };
-    let icon = |c: Option<char>| {
-        c.is_some_and(|c| matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{10fffd}'))
-    };
-    let text = &drawn.text.text;
-    let (first, last) = (icon(text.chars().next()), icon(text.chars().next_back()));
-    if !(first || last) || drawn.text.shadow.is_some() {
-        return (0.0, 0.0);
+/// How far left and right of the frame `layout` may draw, `left` right of
+/// the left of a frame `width` wide: its icons do
+/// ([`LinuxLayout::icon_overhang`]), as in a terminal over the blank cell
+/// after one. 0 for a text wider than its view, which cuts it as any other:
+/// only an icon may leave the view, never the text beside it.
+#[inline]
+fn layout_icon_overflow(layout: &LinuxLayout, left: f32, width: f32) -> f32 {
+    if layout.icon_overhang == 0.0 {
+        return 0.0;
     }
-    let Some(node) = drawn.node() else {
-        return (0.0, 0.0);
-    };
-    let ink = node.bounds();
-    let past = |on: bool, by: f32| if on { by.ceil().max(0.0) } else { 0.0 };
-    (
-        past(first, -ink.x()),
-        past(last, ink.x() + ink.width() - state.frame.size.width.0),
-    )
+    // But for the point that rounding to pixels may take off the frame.
+    let (first, last) = layout.icon_lines;
+    if left + first >= -1.0 && left + last <= width + 1.0 {
+        layout.icon_overhang
+    } else {
+        0.0
+    }
 }
 
 /// How far past the top, right, bottom and left of the glyphs that cast it
 /// the text's shadow may paint (points); `None` without one.
+#[inline]
 pub(crate) fn shadow_overflow(state: &ViewState) -> Option<[f32; 4]> {
     let shadow = state.text.as_ref()?.text.shadow?;
     // GSK blurs with three box filters, 1.41 times the radius in all, and
@@ -3172,7 +3194,11 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, cut: Option<Edge
             );
         }
     }
-    let Some(node) = drawn.node() else { return };
+    let node = drawn.node.get_or_init(|| {
+        let layout = drawn.layout.downcast::<LinuxLayout>()?;
+        build(&drawn.text, layout, drawn.content)
+    });
+    let Some(node) = node else { return };
     match cut {
         Some(cut) => draw_shadowed(snapshot, state, drawn, node, cut),
         None => append(snapshot, state, node),
@@ -5577,32 +5603,50 @@ mod tests {
         })
     }
 
-    /// An icon at a text's end is drawn whole in a narrower view, as a
+    /// An icon at a text's end, wider than its advance, is drawn whole, as a
     /// terminal's is over the blank cell after it, unless the view clips it.
-    /// A letter is still cut.
+    /// A text wider than its view is cut at the view's edge, with an icon or
+    /// without.
     #[test]
     fn an_icon_draws_past_its_view() {
         crate::gtk_test::run(|| {
-            let past = |s: &str, width: f32, clips: bool| {
-                let size = (width, 60.0);
-                let view = shadowed(s, None, Some(size), |state| {
+            // Whether `s` draws outside its view, `width` points wide or as
+            // wide as the text, and whether the view shows that.
+            let past = |s: &str, width: Option<f32>, clips: bool| {
+                let view = shadowed(s, None, width.map(|w| (w, 120.0)), |state| {
                     state.style.overflow_hidden = clips;
                 });
+                let size = view.state().frame.size;
                 let shown = painted(|s| view.draw(s));
                 let whole = painted(|s| draw(s, &view.state(), None));
-                let ink = |pixels: &[[u8; 4]]| outside(pixels, size).iter().any(|p| p[3] > 0);
+                let ink = |pixels: &[[u8; 4]]| {
+                    let outside = outside(pixels, (size.width.0, size.height.0));
+                    outside.iter().any(|p| p[3] > 0)
+                };
                 (ink(&whole), ink(&shown), shown == whole)
             };
-            assert_eq!(past("W", 10.0, false), (true, false, false));
-            // The folder icon of Nerd Fonts, alone and after a letter.
-            for (s, width) in [("\u{f07c}", 10.0), ("i\u{f07c}", 20.0)] {
-                let (wide, shown, same) = past(s, width, false);
-                if !wide {
-                    eprintln!("skipped: no font draws the icon");
+            assert_eq!(past("W", Some(10.0), false), (true, false, false));
+            // The folder icon of Nerd Fonts: alone, after and before a letter,
+            // and first in a right-to-left line.
+            for s in ["\u{f07c}", "i\u{f07c}", "\u{f07c} i", "\u{f07c}\u{5d5}"] {
+                let (wide, shown, same) = past(s, None, false);
+                if !wide && s != "\u{f07c} i" {
+                    eprintln!("skipped: no font draws the icon past its advance");
                     return;
                 }
-                assert!(shown && same, "{s:?}");
-                assert_eq!(past(s, width, true), (true, false, false), "{s:?} clipped");
+                assert!(shown == wide && same, "{s:?}");
+                if wide {
+                    assert_eq!(past(s, None, true), (true, false, false), "{s:?} clipped");
+                }
+            }
+            for s in [
+                "Open",
+                "Open \u{f07c}",
+                "\u{f07c} Open",
+                "\u{f07c} Open \u{f07c}",
+                "Open\n\u{f07c}",
+            ] {
+                assert_eq!(past(s, Some(60.0), false), (true, false, false), "{s:?}");
             }
         });
     }
@@ -6907,7 +6951,9 @@ mod fallback_tests {
             let size = engine.measure(&prepared, None);
             let layout = engine.layout(&prepared, size);
             let layout = layout.downcast::<LinuxLayout>().unwrap();
-            layout_vertical_overflow(&t, layout, 0.0, frame.unwrap_or(size.height.0))
+            let frame = frame.unwrap_or(size.height.0);
+            let (above, below) = layout_vertical_overflow(&t, layout, 0.0, frame);
+            (above.ceil(), below.ceil())
         };
         let (above, below) = overflow("ÅÉ gjpqy", 10.0, None);
         assert!(above > 0.0 && below > 0.0, "tight: {above} {below}");
@@ -6930,7 +6976,7 @@ mod fallback_tests {
             let l = layout.downcast::<LinuxLayout>().unwrap();
             let bottom = l.lines[0].baseline + l.runs[0].font.extents.1;
             for frame in [size.height.0, size.height.0.floor(), size.height.0 - 0.9] {
-                let (_, below) = layout_vertical_overflow(&t, l, 0.0, frame);
+                let below = layout_vertical_overflow(&t, l, 0.0, frame).1.ceil();
                 assert!(
                     frame + below >= bottom,
                     "{font_size}/{line_height} in {frame}: {below} below, glyphs to {bottom}"

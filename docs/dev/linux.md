@@ -118,7 +118,8 @@ log carries too.
   Lines without characters (an empty text's, the one after a final break) take their height from attributes that
   reach past the text's end.
   A text view cuts what its glyphs draw left and right of it, except an icon (a private-use character) that starts or
-  ends it: a Nerd Font draws those up to two cells wide on an advance of one (`text::icon_overflow`).
+  ends a text that fits the view: a Nerd Font draws those up to two cells wide on an advance of one
+  (`text::layout_icon_overflow`). A text wider than its view is cut at the view's edge, icon or not.
 - **Animations run on the frame clock**: native animation values (`animation.rs` over `nsh_core::animation`, the
   Android animator's design), JS frame requests, `LayoutAnimation`, style transitions and keyframes (`transition.rs`;
   curves, interpolation and timing in `nsh_core::transition`, shared with Windows, GPUI and macOS), scroll glides and

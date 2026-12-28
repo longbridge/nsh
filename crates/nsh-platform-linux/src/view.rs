@@ -279,15 +279,13 @@ impl ViewState {
     /// node: GTK damages the bounds of the nodes that differ between frames
     /// and of the subtrees that moved, and this node is in both whenever
     /// the text is (`phase` flips in the first snapshot after a
-    /// [`NshView::changed`]). Glyphs in a tight line and underlines reach
-    /// past the frame by `above` and `below`, a text's shadow by `shadow`
-    /// ([`crate::text::shadow_overflow`]).
+    /// [`NshView::changed`]). The glyphs stay in `content`, their shadow
+    /// reaches past it by `shadow` ([`crate::text::shadow_overflow`]).
     fn draw_overhang(
         &self,
         snapshot: &gtk::Snapshot,
         phase: bool,
-        (above, below): (f32, f32),
-        (before, after): (f32, f32),
+        content: crate::text::Edges,
         shadow: Option<[f32; 4]>,
     ) {
         if self.text.is_none() && self.input.is_none() {
@@ -295,15 +293,15 @@ impl ViewState {
         }
         // Any change of its bounds damages the old and the new ones.
         let m = TEXT_OVERHANG + if phase { 1.0 / 64.0 } else { 0.0 };
-        let [top, right, bottom, left] = shadow.unwrap_or_default();
+        let [mut left, mut top, mut right, mut bottom] = content;
+        if let Some([above, after, below, before]) = shadow {
+            (left, top) = (left - before, top - above);
+            (right, bottom) = (right + after, bottom + below);
+        }
+        let (width, height) = (right - left + 2.0 * m, bottom - top + 2.0 * m);
         snapshot.append_color(
             &gtk::gdk::RGBA::TRANSPARENT,
-            &graphene::Rect::new(
-                -m - before - left,
-                -m - above - top,
-                self.frame.size.width.0 + 2.0 * m + before + after + left + right,
-                self.frame.size.height.0 + 2.0 * m + above + below + top + bottom,
-            ),
+            &graphene::Rect::new(left - m, top - m, width, height),
         );
     }
 
@@ -395,9 +393,7 @@ impl ViewState {
     /// Extra points this view's own text and its shadow, outset shadows,
     /// outline or filters may paint outside its frame.
     fn outer_paint_margin(&self) -> f32 {
-        let (above, below) = crate::text::vertical_overflow(self);
-        let (before, after) = crate::text::icon_overflow(self);
-        let mut m = TEXT_OVERHANG.max(above).max(below).max(before).max(after);
+        let mut m = TEXT_OVERHANG.max(crate::text::most_overflow(self));
         if self.style.outline.is_visible() {
             m = m.max(
                 (self.style.outline.offset + self.style.outline.width)
@@ -876,15 +872,17 @@ mod imp {
             if !crate::shader::tracing() {
                 self.damage.set((phase, false));
             }
-            let (above, below) = crate::text::vertical_overflow(&state);
-            let (before, after) = crate::text::icon_overflow(&state);
+            // Glyphs in a tight line, underlines and icons may reach past it.
+            let (above, below, beside) = crate::text::overflow(&state);
+            let (width, height) = (state.frame.size.width.0, state.frame.size.height.0);
+            let content = [-beside, -above, width + beside, height + below];
             let clip = state.clips();
             let shadow = if clip {
                 None
             } else {
                 crate::text::shadow_overflow(&state)
             };
-            state.draw_overhang(snapshot, phase, (above, below), (before, after), shadow);
+            state.draw_overhang(snapshot, phase, content, shadow);
             let soft = crate::decor::soft_shadows(obj.upcast_ref(), &state);
             crate::decor::draw_background(snapshot, &state, soft, obj.upcast_ref());
             // A continuous-cornered clip is drawn in pieces from a node of
@@ -904,18 +902,14 @@ mod imp {
             // The view's own content stays inside it, as a UIKit view's
             // drawing stays in its backing store: a cell the core has not
             // placed yet (no frame) draws nothing.
-            let cut = (!clip).then(|| {
-                // Glyphs in a tight line, underlines and icons may reach past it.
-                let size = state.frame.size;
-                [-before, -above, size.width.0 + after, size.height.0 + below]
-            });
-            if let Some([left, top, right, bottom]) = cut {
+            if !clip {
+                let [left, top, right, bottom] = content;
                 snapshot.push_clip(&graphene::Rect::new(left, top, right - left, bottom - top));
             }
             crate::shader::draw(snapshot, &state);
             crate::gpu::draw(snapshot, &state);
             crate::decor::draw_text_background(snapshot, &state);
-            crate::text::draw(snapshot, &state, cut.filter(|_| shadow.is_some()));
+            crate::text::draw(snapshot, &state, shadow.map(|_| content));
             // The surface's own scale, fractional ones included.
             let scale = inherited_scale(&obj, self.resized.borrow().is_some()) as f64;
             crate::image::draw(snapshot, &state, scale as f32);
@@ -935,14 +929,7 @@ mod imp {
                 && draw_extra.is_none()
                 && !state.has_spatial_filter()
             {
-                let own_clip = state.clips().then(|| {
-                    ClipRect::new(
-                        0.0,
-                        0.0,
-                        state.frame.size.width.0,
-                        state.frame.size.height.0,
-                    )
-                });
+                let own_clip = clip.then(|| ClipRect::new(0.0, 0.0, width, height));
                 let (prev, pushed_ancestor) = CLIP.with(|c| {
                     let mut stack = c.borrow_mut();
                     let prev = stack.current;
