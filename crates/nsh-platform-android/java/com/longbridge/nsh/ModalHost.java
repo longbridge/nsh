@@ -532,6 +532,8 @@ final class ModalHost {
         final View view;
         final ModalBackPreview.Held translationY, scaleX, scaleY, alpha;
         private float x;
+        /** The size its pivot is set for; none once the core may have set it. */
+        private int width, height;
 
         BackPanel(View view) {
             this.view = view;
@@ -554,6 +556,16 @@ final class ModalHost {
             x = view.getTranslationX();
             float y = translationY.rest(view.getTranslationY());
             return x != wasX || y < wasY ? -1 : y > wasY ? 1 : 0;
+        }
+
+        /** Shrinks about the bottom edge's middle: set as the size changes, not at every step. */
+        void pivot() {
+            int w = view.getWidth(), h = view.getHeight();
+            if (w <= 0 || (w == width && h == height)) return;
+            width = w;
+            height = h;
+            view.setPivotX(w / 2f);
+            view.setPivotY(h);
         }
 
         /** Shows the panel `down` px below its own place, its own scale and alpha times these. */
@@ -602,11 +614,7 @@ final class ModalHost {
         java.util.ArrayList<BackPanel> panels = held();
         for (int i = 0; i < panels.size(); i++) {
             BackPanel panel = panels.get(i);
-            int width = panel.view.getWidth();
-            if (width > 0) {
-                panel.view.setPivotX(width / 2f);
-                panel.view.setPivotY(panel.view.getHeight());
-            }
+            panel.pivot();
             panel.follow(translationY, scale, alpha);
         }
     }
@@ -652,6 +660,7 @@ final class ModalHost {
         boolean written = false, down = false, other = false;
         for (int i = 0; i < backHeld.size(); i++) {
             BackPanel panel = backHeld.get(i);
+            panel.width = 0;
             written |= panel.takenOver();
             int moved = panel.moved();
             down |= moved > 0;
