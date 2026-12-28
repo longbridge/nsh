@@ -382,3 +382,43 @@ test('auxClick tracks non-primary buttons, chorded transitions, slop, consumptio
   delete globalThis.document;
   delete globalThis.getComputedStyle;
 });
+
+test('a view whose tracked states change under the mouse reports the end of those it still tracks', () => {
+  const listeners = {};
+  const view = { _id: 4, contains: () => false, addEventListener: (type, f) => { listeners[type] = f; } };
+  const player = Object.create(Player.prototype);
+  player.view = () => view;
+  const states = [];
+  player.call = (f) => f({ nsh_states: (id, next) => states.push([id, next]) });
+  const PRESSED = 1, HOVERED = 2, FOCUSED = 4;
+  player.op_ts([, 4, HOVERED]);
+  listeners.pointerenter({ pointerType: 'mouse' });
+  // A click gives it an `active:` style: the core keeps the hover, so its end is told.
+  player.op_ts([, 4, PRESSED | HOVERED]);
+  listeners.pointerleave({ pointerType: 'mouse' });
+  assert.deepEqual(states, [[4, HOVERED], [4, 0]]);
+  // Its `hover:` style goes while it is pressed and focused: the hover is forgotten, the rest stays.
+  listeners.pointerenter({ pointerType: 'mouse' });
+  player.setState(view, PRESSED, true);
+  player.setState(view, FOCUSED, true);
+  player.op_ts([, 4, PRESSED]);
+  states.length = 0;
+  player.setState(view, PRESSED, false);
+  assert.deepEqual(states, [[4, FOCUSED]]);
+});
+
+test('a press that has its view drawn as another element ends on that one', () => {
+  const player = Object.create(Player.prototype);
+  const PRESSED = 1, HOVERED = 2;
+  const link = { _id: 4, _tracked: PRESSED | HOVERED }, plain = { _id: 4 };
+  player.views = new Map([[4, link]]);
+  const states = [];
+  player.call = (f) => f({ nsh_states: (id, next) => states.push([id, next]) });
+  player.setState(link, PRESSED, true);
+  player.keyPress = { states: [link] };
+  // `onPress` takes the `href` away: `retag` copies the view's fields.
+  player.pressOut = () => { player.views.set(4, Object.assign(plain, link)); };
+  player.keyPressEnd(true);
+  player.setState(plain, HOVERED, true);
+  assert.deepEqual(states, [[4, PRESSED], [4, 0], [4, HOVERED]]);
+});

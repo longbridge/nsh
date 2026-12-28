@@ -1679,7 +1679,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_resize(
 /// density, screen reader (1), API level, idiom (0 phone, 1 pad, 3 TV),
 /// app state (0 resumed, 1 paused, 2 stopped), 24-hour time (1), the
 /// default network's kind (`NetworkState.java`: 0 unknown, 1 none, 2 Wi-Fi,
-/// 3 cellular, 4 wired, 5 other), metered (1), Data Saver on it (1).
+/// 3 cellular, 4 wired, 5 other), metered (1), Data Saver on it (1), UI
+/// scale, the size text of each of `NshView.CURVE_SIZES` is drawn at (0: the
+/// font scale times its size).
 /// `locale`: `Locale.getDefault()`'s language tag; `regional`: the format
 /// locale's, with Android 14's regional preferences as its extension;
 /// `short_date`: `DateFormat.getDateFormat`'s pattern, or empty; `accent`: the dynamic colors' primary in light and in dark (ARGB), null
@@ -1700,7 +1702,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
-    let mut v = [0f32; 19];
+    let mut v = [0f32; 19 + 9];
     if env.get_float_array_region(&values, 0, &mut v).is_err() {
         return;
     }
@@ -1714,6 +1716,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     environment.keyboard_height = Points(v[4]);
     environment.keyboard_duration = v[5];
     environment.font_scale = v[6];
+    environment.font_curve = (v[19] > 0.0).then(|| std::array::from_fn(|i| Points(v[19 + i])));
     environment.rtl = v[7] != 0.0;
     environment.reduce_motion = v[8] != 0.0;
     environment.pixel_ratio = v[9];
@@ -3121,6 +3124,22 @@ extern "system" fn Java_com_longbridge_nsh_Native_perfWork(
             std::time::Duration::from_nanos(nanos.max(0) as u64),
             changed != 0,
         );
+    }
+}
+
+/// The UI thread started applying a batch `nanos` after the engine thread
+/// handed it over (`NshView.submit`), while the performance monitor runs.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_perfHop(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    nanos: jlong,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    if let Some(fps) = &mut *host.fps.lock().unwrap_or_else(|e| e.into_inner()) {
+        fps.hopped(std::time::Duration::from_nanos(nanos.max(0) as u64));
     }
 }
 

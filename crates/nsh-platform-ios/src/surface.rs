@@ -1867,8 +1867,9 @@ impl Drop for Surface {
     }
 }
 
-/// Whether the user's first language is written right to left (as React
-/// Native decides; the app's own localizations do not matter).
+/// Whether the user's first language is written right to left. The engine
+/// lays out an app that has no translations in it in the direction of the
+/// one it shows (`Core::lays_out_rtl`).
 fn preferred_language_rtl() -> bool {
     use objc2_foundation::{NSLocale, NSLocaleLanguageDirection};
     NSLocale::preferredLanguages()

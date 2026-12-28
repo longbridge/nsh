@@ -2260,7 +2260,26 @@ impl IRawElementProviderSimple_Impl for TextSpan_Impl {
                         .is_none_or(|node| span_is_pressable(&t.view, node));
                 Var::bool(enabled)
             }
-            UIA_IsKeyboardFocusablePropertyId | UIA_HasKeyboardFocusPropertyId => Var::bool(false),
+            UIA_IsKeyboardFocusablePropertyId => {
+                let focusable = self
+                    .span
+                    .node
+                    .is_some_and(|node| crate::keyboard::is_link_stop(&t.view, node));
+                Var::bool(focusable)
+            }
+            UIA_HasKeyboardFocusPropertyId => {
+                let window = window_of(&t.surface, &t.view);
+                let has_focus = !crate::system::dialog_shown_in(&t.surface, window)
+                    && !is_prompt_focused(&t.surface, window)
+                    && !is_behind_modal(&t.surface, &t.view)
+                    && !crate::keyboard::is_activation_deferred(&t.surface, window)
+                    && matches!(
+                        super::keyboard_focus_item_in(&t.surface, window),
+                        Some(super::FocusedItem::TextSpan(ref v, span))
+                            if *v == t.view && span == self.span
+                    );
+                Var::bool(has_focus)
+            }
             UIA_IsOffscreenPropertyId => {
                 Var::bool(!span_placement(&t.view, part.range).is_some_and(|(_, visible)| visible))
             }
@@ -2352,6 +2371,13 @@ impl IRawElementProviderFragment_Impl for TextSpan_Impl {
     fn SetFocus(&self) -> Result<()> {
         let (t, _) = self.resolve()?;
         t.accepts_actions()?;
+        if self
+            .span
+            .node
+            .is_some_and(|node| crate::keyboard::focus_link(&t.surface, &t.view, node))
+        {
+            return Ok(());
+        }
         super::focus_span(&t.surface, &t.view, self.span);
         Ok(())
     }
@@ -6287,7 +6313,10 @@ mod tests {
             end: content.len_utf16(),
             node: 101,
             events,
-            focus_stop: true,
+            // A `focusable={false}` link is not a keyboard stop, so UIA
+            // `SetFocus` records accessibility focus without moving keyboard
+            // focus.
+            focus_stop: false,
         });
         let engine = crate::text::DWriteTextEngine::default();
         let layout = engine.layout(
@@ -7622,6 +7651,207 @@ mod tests {
         );
 
         app.stop();
+        // SAFETY: the window belongs to this test thread.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+    }
+
+    #[test]
+    fn keyboard_focusable_inline_link_exposes_uia_focus_properties_and_set_focus() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            Accessibility, AccessibilityRole as Role, AttributedText, Bounds, EventKind, EventMask,
+            ModalAnimation, ModalConfig, MountItem, Point, ResolvedTextStyle, Size,
+            TextEngine as _, TextLink, ViewProps,
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        surface.root.state_mut().frame = Bounds::new(
+            Point::new(Points(0.0), Points(0.0)),
+            Size::new(Points(500.0), Points(300.0)),
+        );
+
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for (id, kind) in [(2, ViewKind::View), (3, ViewKind::Text)] {
+                m.apply(&surface, &MountItem::Create { id, kind });
+                m.apply(
+                    &surface,
+                    &MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                );
+            }
+            m.apply(
+                &surface,
+                &MountItem::ViewProps {
+                    id: 2,
+                    props: Box::new(ViewProps {
+                        focusable: Some(true),
+                        accessibility: Accessibility {
+                            role: Role::Button,
+                            label: Some("Start".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                },
+            );
+        }
+
+        let button = surface.view(2).unwrap();
+        button.state_mut().frame = crate::geom::rect(0.0, 0.0, 100.0, 32.0);
+        let text_view = surface.view(3).unwrap();
+        text_view.state_mut().frame = crate::geom::rect(0.0, 50.0, 400.0, 32.0);
+
+        let mut press_events = EventMask::default();
+        press_events.set(EventKind::Press, true);
+        let mut attr = AttributedText::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(15.0),
+            ..Default::default()
+        };
+        attr.push("Read ", style);
+        let l1_start = attr.len_utf16();
+        attr.push("guide", style);
+        let l1_end = attr.len_utf16();
+        attr.push(" or ", style);
+        let l2_start = attr.len_utf16();
+        attr.push("skip", style);
+        let l2_end = attr.len_utf16();
+        attr.links.push(TextLink {
+            start: l1_start,
+            end: l1_end,
+            node: 101,
+            events: press_events,
+            focus_stop: true,
+        });
+        attr.links.push(TextLink {
+            start: l2_start,
+            end: l2_end,
+            node: 102,
+            events: press_events,
+            focus_stop: false,
+        });
+
+        let engine = crate::text::DWriteTextEngine::default();
+        let layout = engine.layout(
+            &engine.prepare(&attr),
+            Size::new(Points(400.0), Points(32.0)),
+        );
+        crate::text::set(
+            &text_view,
+            &Arc::new(attr),
+            &layout,
+            crate::geom::rect(0.0, 0.0, 400.0, 32.0),
+        );
+
+        let root: IRawElementProviderFragmentRoot = Root {
+            key: surface.key(),
+            window: ROOT_ID,
+        }
+        .into();
+        let button_frag = element(surface.key(), &button);
+        let text_frag = element(surface.key(), &text_view);
+        let kids = walk_children(&text_frag);
+        // "Read " (0), "guide" (1), " or " (2), "skip" (3).
+        assert_eq!(kids.len(), 4);
+        let plain_span = &kids[0];
+        let focusable_link = &kids[1];
+        let unfocusable_link = &kids[3];
+
+        // Plain stretch and `focus_stop: false` link are not keyboard focusable;
+        // visible `focus_stop: true` link is.
+        assert_eq!(
+            read_prop(plain_span, UIA_IsKeyboardFocusablePropertyId),
+            VarVal::Bool(false)
+        );
+        assert_eq!(
+            read_prop(focusable_link, UIA_IsKeyboardFocusablePropertyId),
+            VarVal::Bool(true)
+        );
+        assert_eq!(
+            read_prop(unfocusable_link, UIA_IsKeyboardFocusablePropertyId),
+            VarVal::Bool(false)
+        );
+
+        // `SetFocus` on the keyboard-focusable link moves actual keyboard focus
+        // away from the button onto link 101.
+        assert!(crate::keyboard::focus_control(&surface, &button));
+        assert_eq!(
+            read_prop(&button_frag, UIA_HasKeyboardFocusPropertyId),
+            VarVal::Bool(true)
+        );
+        assert_eq!(
+            read_prop(focusable_link, UIA_HasKeyboardFocusPropertyId),
+            VarVal::Bool(false)
+        );
+
+        // SAFETY: COM calls on live test-thread providers.
+        unsafe {
+            focusable_link.SetFocus().unwrap();
+            assert_eq!(
+                crate::keyboard::focused_link_in(&surface, ROOT_ID),
+                Some((text_view.clone(), 101))
+            );
+            assert_eq!(
+                read_prop(&button_frag, UIA_HasKeyboardFocusPropertyId),
+                VarVal::Bool(false)
+            );
+            assert_eq!(
+                read_prop(&text_frag, UIA_HasKeyboardFocusPropertyId),
+                VarVal::Bool(false)
+            );
+            assert_eq!(
+                read_prop(focusable_link, UIA_HasKeyboardFocusPropertyId),
+                VarVal::Bool(true)
+            );
+            assert_eq!(
+                read_prop(unfocusable_link, UIA_HasKeyboardFocusPropertyId),
+                VarVal::Bool(false)
+            );
+            let focused = root.GetFocus().expect("focused link");
+            assert_eq!(read_runtime_id(&focused), read_runtime_id(focusable_link));
+        }
+
+        // Disabled text marks the link non-focusable in UIA.
+        text_view.state_mut().props.accessibility.state.disabled = true;
+        assert_eq!(
+            read_prop(focusable_link, UIA_IsKeyboardFocusablePropertyId),
+            VarVal::Bool(false)
+        );
+        text_view.state_mut().props.accessibility.state.disabled = false;
+
+        // A covering modal clears `HasKeyboardFocus` on the link behind it.
+        assert!(crate::keyboard::focus_link(&surface, &text_view, 101));
+        assert_eq!(
+            read_prop(focusable_link, UIA_HasKeyboardFocusPropertyId),
+            VarVal::Bool(true)
+        );
+        let modal = NshView::new(20, ViewKind::Modal);
+        modal.state_mut().frame = crate::geom::rect(0.0, 0.0, 500.0, 300.0);
+        crate::navigation::modal_config(
+            &surface,
+            &modal,
+            &ModalConfig {
+                animation: ModalAnimation::None,
+                ..Default::default()
+            },
+        );
+        crate::navigation::present(&surface, &modal);
+        assert!(crate::keyboard::focus_link(&surface, &text_view, 101));
+        assert_eq!(
+            read_prop(focusable_link, UIA_HasKeyboardFocusPropertyId),
+            VarVal::Bool(false)
+        );
+        crate::navigation::dismiss(&surface, &modal);
+
+        crate::access::clear_focus(&surface, ROOT_ID);
         // SAFETY: the window belongs to this test thread.
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());

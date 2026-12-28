@@ -1590,13 +1590,15 @@ fn message_of(cx: Ctx, e: Raw) -> String {
 }
 
 /// What `e`, thrown, is: its message, for an `Error` its stack, and for a
-/// traced call the value as JSON ([`thrown_json`]).
+/// traced call the value as JSON ([`thrown_json`]). An error made with no JS
+/// running (what a native promise rejects with) has an empty stack: a traced
+/// call keeps it, which tells the error from an object.
 fn thrown_of(cx: Ctx, e: Raw, traced: bool) -> Exception {
     let stack = js::is_object(e)
         .then(|| js::get(cx, e, "stack").ok())
         .flatten()
         .and_then(|s| js::opt_string(cx, s.raw()).ok().flatten())
-        .filter(|s| !s.is_empty());
+        .filter(|s| traced || !s.is_empty());
     let _ = js::take_exception(cx);
     let thrown = if traced { thrown_json(cx, e) } else { None };
     let mut exception = Exception::from(message_of(cx, e));

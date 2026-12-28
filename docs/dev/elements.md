@@ -74,8 +74,11 @@ holding a JS function (`HostInput::callback`) asked once per drag with `Callback
 source is its JSON (`HostInput::json`), carried in `EventPayload::Drag`. `dragPreview` is an overlay the core makes
 inside the source, as for `tooltip`, hidden until the drag (`OverlayProp::DragPreview`, which Rust's `drag_preview`
 sets on its own overlay). Destinations are hit tested from the last layout on every move and every ~16 ms tick, which
-also steps the scroll view or list near whose edge the pointer is. While a drag goes on, the core binds Escape in its
-window with every combination of modifiers, over the app's, the views' and the overlays' bindings.
+also steps the scroll view or list near whose edge the pointer is. Both skip what the views around it clip under the
+pointer (`Core::shows_at`): each clip counts where it is drawn, translations and sticky pinning included, and not at all
+where the core cannot tell (a scale, a rotation, an animated value, a mirrored list's rows). While a drag goes on, the
+core binds Escape in its window with every combination of modifiers, over the app's, the views' and the overlays'
+bindings.
 
 ## WebView downloads
 
@@ -417,9 +420,11 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   platform reports the span's node `FOCUSED` (`set_states`, so `focus:` and `focus-within` follow) and `Focus` /
   `Blur`, and Return presses it (`PressDown` / `PressUp` / `Press` to the span, as a click on its characters). The
   headless driver walks links (`Screen::tab_stops`), the TUI, the web (`linkStops`, the browser's ring on the link's
-  elements) and Android too (`Mounter.moveFocus`: the text has Android's focus and `TextBox.focusedLink` is the link,
-  drawn in the highlight color as Android's own texts draw theirs); macOS, Windows, Linux and GPUI follow in a later
-  change, drawing their focus cue over the link's rects.
+  elements), Android (`Mounter.moveFocus`: the text has Android's focus and `TextBox.focusedLink` is the link, drawn in
+  the highlight color as Android's own texts draw theirs) and Windows (`keyboard::focus_link`: `Keyboard` holds the
+  owning text view and link node, `DrawnText::focused_link` paints a rounded accent focus ring over the link's trimmed
+  line rects, and UI Automation exposes the link's keyboard-focusable and focused state); macOS, Linux and GPUI follow
+  in a later change, drawing their focus cue over the link's rects.
   A ref's `focus()` on a stop moves the keyboard focus to it as Tab does (`focus:`, `onFocus`; a popup gives it back to
   its trigger), and `blur()` takes it off: `Command::Focus` / `Blur` reach the platforms for any view, and AppKit makes
   the view first responder (`input::focus_control`, past a field that edits), the browser focuses the element with
@@ -534,7 +539,15 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   finger's path, so it would take a 1.5:1 diagonal before the gate saw 10 points sideways. Android: the root's
   `TouchTracker` decides on each move before the views below see it and, on activation, blocks the `ScrollBox`es
   around (`gateBlocked`) and disallows their
-  interception; a scroll view that intercepts first (past its touch slop) wins as before. The gated `Box` takes the
+  interception; a scroll view that intercepts first (past its touch slop) wins as before, and one inside a non-edge
+  pan that can still move for the drag along the pan's axis (`TouchTracker.innerScrollTakes`) wins too when one quick
+  move passes its slop and the pan's offset together: the gate fails. An edge pan goes before the scroll views inside:
+  from a finger down at its edge until the gate decides, those that scroll along its axis wait (`ScrollBox.gateWaits`),
+  then scroll the whole drag if it fails, and come to rest if it activates (a page caught turning); a second finger ends
+  the wait. The tracker decides an edge pan also when nothing on the finger's path listens to touches (a drawer with
+  only `onPanStart`); without an edge, such a view's pan is left to `Box.panStarts`, after the scroll views inside. A
+  scroll view inside that the activation blocks also gives up the touch it claimed on the down (`ScrollBox.letGo`), or
+  the gated `Box` could not intercept the drag for its own pan. The gated `Box` takes the
   touches that go down on it, so a scroll view it lies over (a sibling under it) never gets them, and hands a tap
   (no activation, within the touch slop) to the nearest pressable `Box` around it. Web: `nsh.js` defers its
   drag scrolling while the gate is undecided. The activation travels with the touches (`TouchEvent::activated`; the

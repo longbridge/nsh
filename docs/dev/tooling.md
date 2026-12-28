@@ -710,7 +710,9 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
   `host_module`), a faked export or member (`Export.member`, and a flat default module's object member) becomes the
   stand-in (`host_channel.rs` `stand_in`): a value, a function returning it, or a function whose calls cross as
   `HostBridge::call_module_fake` of `<specifier>#<path>`, its arguments a JSON array, without the `host` capability's
-  check or a time limit, answered by the test's function like a handler's. Their handlers
+  check or a time limit, answered by the test's function like a handler's. Only what it throws differs: a handler's
+  error is its message, as an embedding app's is, a stand-in's keeps its properties, as a module's does
+  (`HostCall::throw` with `Exception::thrown`, made an error again by `host_channel.rs` `rethrown`). Their handlers
   (`HostChannel::handle_module_fake`) are kept apart from the embedding app's: `host.call` never reaches them, and
   they leave the channel unconfigured, so `host.available()` and a page host (`web.host`) stay as they were;
 - images are not loaded: an image's size (`ImageInfo`) is answered with an error, as a failed load (a `TextView` asks
@@ -1289,6 +1291,8 @@ program that describes them, builds the hosts and runners with them, and does ev
   crate starts from the lock of the nshm it takes by path (`ext/`), on the same conditions; nshm from crates.io or Git
   never give theirs. Cargo can reuse compatible versions and resolve additional host dependencies. Later changes to
   the source lock do not replace the generated one. Reading an nshm's lock for this never writes one beside it.
+  When nsh's crates come from Git (a nightly) and Cargo cannot resolve the workspace with the copy, it is resolved
+  without it and the command warns (`settle_lock`).
   An app or nshm crate whose requirement accepts several NSH releases (`nsh-core = ">=0.7"`) takes the one of the
   running `nsh` in the generated lock (`nsh_lock.rs`), so the app links one `nsh-core`.
   Every crate those workspaces depend on

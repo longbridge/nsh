@@ -242,6 +242,56 @@ mod prop_bit {
     pub(super) const OWN_SMOOTH_WHEEL: u8 = 2;
 }
 
+/// What a node's `pointer-events-*` classes and style say in a bit each
+/// (`Node::pointer_bits`), for the walks and hit tests that ask it of every
+/// view they pass.
+mod pointer_bit {
+    use crate::props::PointerEvents;
+
+    /// Its own value is `none`.
+    pub(super) const NONE: u8 = 1;
+    /// Its own value is `auto`.
+    pub(super) const AUTO: u8 = 2;
+    /// Its own value is `box-none`.
+    pub(super) const BOX_NONE: u8 = 4;
+    /// Its own value is `box-only`.
+    pub(super) const BOX_ONLY: u8 = 8;
+    /// It has a value of its own that is not `none`.
+    pub(super) const OTHER: u8 = AUTO | BOX_NONE | BOX_ONLY;
+    /// A popup or dialog: its native view is in the root view (or the
+    /// dialog) it shows in, not in the view that opens it, so it inherits
+    /// no value from there. Not a `position: fixed` view, which inherits as
+    /// in CSS. Set as it is made (`Core::became`).
+    pub(super) const APART: u8 = 16;
+    /// A `pointer-events-auto` is inside it, under a `pointer-events-none`,
+    /// or it is a dialog a popup opens in (scratch of
+    /// `update_pointer_events`).
+    pub(super) const AUTO_INSIDE: u8 = 32;
+
+    /// The bit of a value of its own.
+    pub(super) fn of_value(value: Option<PointerEvents>) -> u8 {
+        match value {
+            None => 0,
+            Some(PointerEvents::None) => NONE,
+            Some(PointerEvents::Auto) => AUTO,
+            Some(PointerEvents::BoxNone) => BOX_NONE,
+            Some(PointerEvents::BoxOnly) => BOX_ONLY,
+        }
+    }
+
+    /// The value of its own it has, `auto` for none and for `none`, which
+    /// depends on what is inside it.
+    pub(super) fn other(bits: u8) -> PointerEvents {
+        if bits & BOX_NONE != 0 {
+            PointerEvents::BoxNone
+        } else if bits & BOX_ONLY != 0 {
+            PointerEvents::BoxOnly
+        } else {
+            PointerEvents::Auto
+        }
+    }
+}
+
 /// A layout root other than the surface's: screens, modals and header
 /// items are laid out on their own, at a size their container gives them.
 #[derive(Debug, Default)]
@@ -324,15 +374,16 @@ impl Default for Paragraph {
 }
 
 impl Paragraph {
-    /// The factor applied to font sizes for the user's text size setting.
-    fn font_multiplier(&self, font_scale: f32) -> f32 {
+    /// The factor applied to text of `size` for the user's text size setting.
+    fn font_multiplier(&self, scaling: &crate::platform::FontScaling, size: Points) -> f32 {
         if !self.allow_font_scaling {
             return 1.0;
         }
+        let multiplier = scaling.multiplier(size);
         if self.max_font_multiplier >= 1.0 {
-            font_scale.min(self.max_font_multiplier)
+            multiplier.min(self.max_font_multiplier)
         } else {
-            font_scale
+            multiplier
         }
     }
 }
@@ -839,8 +890,8 @@ impl<T: SharedDefault> PartialEq<T> for Sparse<T> {
 }
 
 /// A node's flags about its children's positions among them (`first:`,
-/// `odd:`…) and its own spacing among its siblings, kept in a byte: the
-/// core keeps one record per node.
+/// `odd:`…), its own spacing among its siblings and whether it only wraps
+/// its content, kept in a byte: the core keeps one record per node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Positional(u8);
 
@@ -863,6 +914,11 @@ impl Positional {
     /// and those under it are resolved again on the next insert
     /// (`Core::container_moved`), not on detach.
     const LEFT_CONTAINER: Self = Self(32);
+    /// It is a render's placeholder (`renders.rs`).
+    const RENDER_PLACE: Self = Self(64);
+    /// It only wraps its content: a view that passes its position on, or a
+    /// render's placeholder.
+    const WRAPS: Self = Self(Self::PASS.0 | Self::RENDER_PLACE.0);
 
     fn has(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
@@ -969,9 +1025,8 @@ struct Node {
     /// What its view takes from the `pointer-events-*` classes around it
     /// (`classes.rs` `update_pointer_events`); an explicit prop wins.
     class_pointer: crate::props::PointerEvents,
-    /// A `pointer-events-auto` is inside it, under a `pointer-events-none`
-    /// (scratch of `update_pointer_events`).
-    pointer_auto_inside: bool,
+    /// What those classes say of it, in a bit each ([`pointer_bit`]).
+    pointer_bits: u8,
     events: EventMask,
     /// `zIndex`: native views are ordered by it (stable) among siblings.
     z_index: i32,
@@ -1139,7 +1194,7 @@ struct Rare {
     /// native parent it is inserted into differs (`sync_key_parents`).
     key_parent: Option<NodeId>,
     /// `copyText`: what a copy of its text gives in its place as an
-    /// attachment (or as the content of a render placed there).
+    /// attachment (or as what is shown in one, `Core::attachment_content`).
     copy_text: Option<Arc<str>>,
     /// It stands clear of the software keyboard: `env(keyboard-inset-height)`
     /// reads 0 in it and in its subtree (`Prop::ClearsKeyboard`).
@@ -1309,6 +1364,14 @@ impl Node {
 
     fn is_layout_root(&self) -> bool {
         self.kind.is_root() || self.fixed_view || self.decoration
+    }
+
+    /// Whether it only wraps its content: a view of a component's that says
+    /// so ([`Prop::PassPosition`]), or the placeholder of a render.
+    ///
+    /// [`Prop::PassPosition`]: crate::ops::Prop::PassPosition
+    fn wraps_content(&self) -> bool {
+        self.positional.has(Positional::WRAPS)
     }
 
     pub(super) fn has_ranked_children(&self) -> bool {
@@ -1490,6 +1553,14 @@ impl Node {
             .is_some_and(|overlay| overlay.native_anchor.is_some() || overlay.tab_after.is_some())
     }
 
+    /// Whether it is a horizontal scroll view laid out right to left
+    /// (`ViewProps::right_to_left`).
+    fn content_from_right(&self) -> bool {
+        self.rtl
+            && self.kind == Kind::Scroll
+            && self.scroll.as_ref().is_some_and(|scroll| scroll.horizontal)
+    }
+
     /// The touch, accessibility and test properties as platforms take
     /// them: the `pointer-events-*` classes around it apply unless a prop
     /// says otherwise, a `disabled` view is so for screen readers too (as a
@@ -1531,6 +1602,7 @@ impl Node {
                 crate::geometry::Axis::Vertical
             });
         }
+        props.right_to_left = self.content_from_right();
         props
     }
 
@@ -1573,7 +1645,7 @@ impl Node {
             decoration: false,
             ring_inside: false,
             class_pointer: crate::props::PointerEvents::Auto,
-            pointer_auto_inside: false,
+            pointer_bits: 0,
             events: EventMask::default(),
             z_index: 0,
             rtl: false,
@@ -2636,7 +2708,7 @@ pub struct Core<M: TextEngine> {
     /// with it (`currentColor`; [`Core::sync_colors`]).
     color_changed: Vec<(Key, NodeId)>,
     /// The user's preferred text size (1.0 is the default).
-    font_scale: f32,
+    font_scaling: crate::platform::FontScaling,
     /// How much larger than the platform's points the surface is drawn
     /// ([`Core::set_ui_scale`]; 1.0 is the default).
     ui_scale: f32,
