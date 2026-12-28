@@ -76,6 +76,17 @@ pub(crate) enum Edge {
     End,
 }
 
+/// Where the rows' box was in the root view at a touch.
+#[derive(Debug, Clone, Copy)]
+struct Shift {
+    /// The box's top left in the root view.
+    page: Point<Points>,
+    /// The zoom the editor showed at.
+    scale: f32,
+    /// The scroll offsets.
+    scroll: Point<Points>,
+}
+
 /// A handle being dragged.
 #[derive(Debug, Clone, Copy)]
 struct HandleDrag {
@@ -86,6 +97,9 @@ struct HandleDrag {
     anchor: Point<Points>,
     /// The finger at the grant, in the root view.
     origin: Point<Points>,
+    /// The zoom the editor showed at then: the finger goes this many times
+    /// as far in the root view as in the rows' box.
+    scale: f32,
     /// The scroll offsets at the grant (the rows move under the finger as
     /// they scroll).
     scroll: Point<Points>,
@@ -97,9 +111,9 @@ struct Inner {
     /// touch selection was made since the last tap elsewhere.
     range: Option<(usize, usize)>,
     drag: Option<HandleDrag>,
-    /// The root view less the rows' box at the last touch, and the scroll
-    /// offsets then: what turns the rows' points into the root view's.
-    shift: Option<(Point<Points>, Point<Points>)>,
+    /// Where the rows' box was at the last touch: what turns the rows'
+    /// points into the root view's.
+    shift: Option<Shift>,
     /// The last tap, in the root view, while a second one would make a
     /// double tap.
     last_tap: Option<Point<Points>>,
@@ -238,8 +252,12 @@ impl Ed {
     /// Notes where the rows' box is in the root view, from a touch at `at`
     /// in it and `page` in the root view.
     fn note_shift(&self, at: Point<Points>, page: Point<Points>) {
-        let scroll = self.scroll_now();
-        self.touch.inner.borrow_mut().shift = Some((page - at, scroll));
+        let scale = self.shown_scale();
+        self.touch.inner.borrow_mut().shift = Some(Shift {
+            page: page - at * scale,
+            scale,
+            scroll: self.scroll_now(),
+        });
     }
 
     /// The touch selection's range while it is the selection.
@@ -331,7 +349,7 @@ impl Ed {
         let Some((start, end)) = self.touch_range() else {
             return;
         };
-        let Some((shift, scroll)) = self.touch.inner.borrow().shift else {
+        let Some(shift) = self.touch.inner.borrow().shift else {
             return;
         };
         let rows = untracked(|| self.visible_rows());
@@ -341,11 +359,12 @@ impl Ed {
             (selection_bounds(&st, start, end, rows), st.position(head))
         };
         // The rows moved up as the views scrolled since the shift was taken.
-        let origin = bounds.origin + shift - (self.scroll_now() - scroll);
-        let root = Bounds::new(origin, bounds.size);
+        let origin = bounds.origin * shift.scale + shift.page
+            - (self.scroll_now() - shift.scroll) * shift.scale;
+        let root = Bounds::new(origin, bounds.size * shift.scale);
         let event = EditorContextMenuEvent {
             position,
-            x: origin.x + bounds.size.width / 2.0,
+            x: origin.x + root.size.width / 2.0,
             y: origin.y,
             selection: Some(EditorRect::from(root)),
             ..Default::default()
@@ -385,6 +404,7 @@ impl Ed {
             fixed,
             anchor,
             origin: page,
+            scale: self.shown_scale(),
             scroll: self.scroll_now(),
         });
         self.touch.bump();
@@ -395,7 +415,9 @@ impl Ed {
         let Some(drag) = self.touch.inner.borrow().drag else {
             return;
         };
-        let at = drag.anchor + (page - drag.origin) + (self.scroll_now() - drag.scroll);
+        let at = drag.anchor
+            + (page - drag.origin) * drag.scale.recip()
+            + (self.scroll_now() - drag.scroll);
         let next = {
             let st = self.st.borrow();
             drag_selection(drag.fixed, st.offset_at(at))

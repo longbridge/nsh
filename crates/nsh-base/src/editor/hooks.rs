@@ -368,6 +368,11 @@ pub(crate) fn rows_in_view(
 }
 
 impl Ed {
+    /// The zoom the editor shows at now.
+    pub(crate) fn shown_scale(&self) -> f32 {
+        self.hooks.scale.get_untracked()
+    }
+
     /// Follows what ends a hover: an edit or a new layout of the text, and
     /// scrolling (the text moves from under the pointer).
     pub(crate) fn follow_hooks(&self) {

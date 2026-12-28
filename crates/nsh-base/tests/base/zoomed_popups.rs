@@ -2,13 +2,14 @@
 //! `DatePicker` are at least as wide as their trigger shows, also when the
 //! zoom changes while they are open, unless the app's style sets another
 //! minimum, and nothing warns of it; an `Editor`'s boxes in the root view are
-//! where its text shows.
+//! where its text shows, and a drag or a finger on a handle selects what it
+//! goes over.
 
 use std::time::Duration;
 
 use nsh_base::{
-    Editor, EditorApi, EditorHoverEvent, EditorPosition, EditorRange, SelectItem, combobox,
-    date_picker, editor, select,
+    Editor, EditorApi, EditorContextMenuEvent, EditorHoverEvent, EditorPosition, EditorRange,
+    EditorSelection, SelectItem, combobox, date_picker, editor, select,
 };
 use nsh_core::{
     EventKind, EventPayload, MouseEvent, NodeId,
@@ -17,7 +18,7 @@ use nsh_core::{
     prelude::*,
 };
 use nsh_engine::EngineConfig;
-use nsh_testing::Headless;
+use nsh_testing::{DragOptions, Headless, TouchAction, TouchPointer};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Which {
@@ -79,6 +80,10 @@ where
     config.viewport = Size::new(px(1000.0), px(700.0));
     config.environment.os = Os::Linux;
     config.environment.idiom = Idiom::Desktop;
+    launch(config)
+}
+
+fn launch(config: EngineConfig) -> Headless {
     let mut app = Headless::start(config).expect("the engine starts");
     app.first_render().unwrap();
     app
@@ -189,12 +194,14 @@ fn the_apps_minimum_width_wins_at_every_zoom() {
 /// An editor at (20, 20) of the scroll view, scrolled down; `id:read` shows
 /// the boxes of line 12's first four characters and the offset at the
 /// middle of the second one, `id:toggle` takes the editor away and back, and
-/// a hover shows its box.
+/// a hover, the selection and a touch selection's menu show where they are.
 #[component]
 fn ZoomedEditor() -> impl IntoElement {
     let ed = component_ref::<Editor>();
     let said = signal(String::new());
     let hovered = signal(String::new());
+    let selected = signal(String::new());
+    let menu = signal(String::new());
     let shown = signal(true);
     let source = (0..60)
         .map(|i| format!("line {i}"))
@@ -222,6 +229,20 @@ fn ZoomedEditor() -> impl IntoElement {
                                     hovered.set(format!(
                                         "Hover {} {} {} {}",
                                         b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0
+                                    ));
+                                })
+                                .on_selection_change(move |all: &Vec<EditorSelection>| {
+                                    let (a, h) = (all[0].anchor, all[0].head);
+                                    selected.set(format!(
+                                        "Sel {} {} {} {}",
+                                        a.line, a.column, h.line, h.column
+                                    ));
+                                })
+                                .on_context_menu(move |e: &EditorContextMenuEvent| {
+                                    let Some(b) = e.selection else { return };
+                                    menu.set(format!(
+                                        "Menu {} {} {} {} {} {}",
+                                        b.x.0, b.y.0, b.width.0, b.height.0, e.x.0, e.y.0
                                     ));
                                 })
                                 .size_full(),
@@ -285,6 +306,8 @@ fn ZoomedEditor() -> impl IntoElement {
         )
         .child(text(move || said.get()))
         .child(text(move || hovered.get()))
+        .child(text(move || selected.get()))
+        .child(text(move || menu.get()))
 }
 
 /// The numbers of the text that starts with `name`.
@@ -409,4 +432,134 @@ fn a_mouse_over_a_zoomed_editor_keeps_its_boxes_where_its_text_shows() {
         send(&app, EventKind::MouseLeave, mouse);
         app.idle(Duration::from_millis(100)).unwrap();
     }
+}
+
+/// Where the text of line 12 is laid out.
+fn line_12(app: &Headless) -> Bounds<Points> {
+    let line = app.screen().layout("text:line 12").unwrap();
+    line.expect("line 12").bounds
+}
+
+/// The pointer goes `scale` times as far on the page for the same text. (The
+/// headless pointer's page points are the layout's, so only its way counts.)
+#[test]
+fn a_drag_in_a_zoomed_editor_selects_what_the_pointer_goes_over() {
+    for scale in [1.0, 2.0, 0.5] {
+        let mut app = start_editor();
+        let [_, _, four, row, ..] = read(&mut app);
+        zoom(&mut app, scale);
+        // From the middle of line 12, its fourth character, to line 10's second character.
+        let left = four / 4.0 * 1.2 - line_12(&app).size.width.0 * 0.5;
+        app.drag(
+            "text:line 12",
+            point(px(left * scale), px(-2.0 * row * scale)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        app.idle(Duration::from_millis(100)).unwrap();
+        assert_eq!(
+            numbers::<4>(&app, "Sel "),
+            [12.0, 4.0, 10.0, 1.0],
+            "at {scale}"
+        );
+    }
+}
+
+/// A touch selection's menu goes over it, and its handles follow the finger.
+#[test]
+fn a_touch_selection_in_a_zoomed_editor_follows_the_finger() {
+    let mut plain = Vec::new();
+    for scale in [1.0, 2.0, 0.5] {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<ZoomedEditor>());
+        config.viewport = Size::new(px(1000.0), px(700.0));
+        config.environment.os = Os::Ios;
+        config.environment.idiom = Idiom::Phone;
+        let mut app = launch(config);
+        app.idle(Duration::from_millis(300)).unwrap();
+        scroll_editor(&mut app);
+        let [_, _, four, row, ..] = read(&mut app);
+        let advance = four / 4.0;
+        zoom(&mut app, scale);
+        let at = point(px(advance * 1.5), px(row * 0.5));
+        app.long_press_at("text:line 12", at).unwrap();
+        app.idle(Duration::from_millis(100)).unwrap();
+        assert_eq!(numbers::<4>(&app, "Sel ")[..], [12.0, 0.0, 12.0, 4.0]);
+        // The menu's box goes around the finger as the word does.
+        let finger = line_12(&app).origin + at;
+        let around = |app: &Headless, finger: Point<Points>| {
+            let [x, y, w, h, mid, top] = numbers::<6>(app, "Menu ");
+            [
+                (x - finger.x.0) / scale,
+                (y - finger.y.0) / scale,
+                w / scale,
+                h / scale,
+                (mid - finger.x.0) / scale,
+                (top - finger.y.0) / scale,
+            ]
+        };
+        let menu = around(&app, finger);
+        let expected = [
+            advance * -1.5,
+            row * -0.5,
+            four,
+            row,
+            advance * 0.5,
+            row * -0.5,
+        ];
+        assert_near(&menu, &expected, &format!("the menu at {scale}"));
+        let start = numbers::<9>(&app, "Said ")[1];
+        // Along the line, then down past the editor's edge, which scrolls.
+        for (step, (chars, rows)) in [(2.0, 0.0), (0.0, 8.0)].into_iter().enumerate() {
+            let (id, b) = end_handle(&app);
+            let down = point(b.size.width * 0.5, b.size.height * 0.5);
+            let to = |part: f32| {
+                let by = point(px(advance * chars), px(row * rows)) * (part * scale);
+                TouchAction::Move {
+                    position: down + by,
+                }
+            };
+            app.touch(&[TouchPointer::new(
+                1,
+                vec![
+                    TouchAction::Down {
+                        target: format!("view:{id}"),
+                        position: Some(down),
+                    },
+                    to(0.5),
+                    to(1.0),
+                    TouchAction::Up,
+                ],
+            )])
+            .unwrap();
+            app.idle(Duration::from_millis(300)).unwrap();
+            let selected = numbers::<4>(&app, "Sel ");
+            // The menu again, around where the finger took the handle.
+            let menu = around(&app, b.origin + down);
+            if step == plain.len() {
+                plain.push((selected, menu));
+            }
+            let (plain_selected, plain_menu) = plain[step];
+            assert_eq!(selected, plain_selected, "step {step} at {scale}");
+            assert_near(&menu, &plain_menu, &format!("menu {step} at {scale}"));
+        }
+        assert_eq!(plain[0].0, [12.0, 0.0, 12.0, 6.0]);
+        // It scrolled under the finger too: past the eight lines it went.
+        assert!(plain[1].0[2] >= 20.0, "{plain:?}");
+        let scrolled = start - read(&mut app)[1];
+        assert!(scrolled > 0.0, "the handle scrolled the editor");
+    }
+}
+
+/// The handle at a touch selection's end: its knob is below its line, in a
+/// slot of the handle.
+fn end_handle(app: &Headless) -> (NodeId, Bounds<Points>) {
+    let nodes = app.screen().layout_nodes();
+    let parent = |id| nodes.iter().find(|n| n.id == id).unwrap();
+    let knob = nodes
+        .iter()
+        .filter(|n| n.bounds.size == Size::new(px(10.0), px(10.0)))
+        .max_by(|a, b| a.bounds.origin.y.0.total_cmp(&b.bounds.origin.y.0))
+        .expect("the end's knob");
+    let handle = parent(parent(knob.parent).parent);
+    (handle.id, handle.bounds)
 }
