@@ -103,8 +103,12 @@ or `"dataDir"`) that the uninstaller deletes, such as files the app unpacks or c
 (`"windows": { "removeOnUninstall": ["engine"] }`). The uninstaller removes the app's [login item](../modules/nsh-desktop.md#opening-at-login) when it starts the copy
 it uninstalls. The uninstaller also removes the app's notification registration (its AppUserModelID and the
 class that starts the app when a notification is pressed), so Settings stops listing the app and an old notification
-does not start the removed executable. With another installer (Velopack, MSIX tooling, your own), run the app with
-`--nsh-unregister` from its uninstall step: the app removes the same registration and exits without opening a window. The icon from `nsh.json` is embedded in the executable (Explorer and the taskbar show it)
+does not start the removed executable, and the [links](../modules/nsh.md#urlscheme) and file types of `nsh.json`
+(`schemes`, `fileTypes`) that open with the copy it uninstalls. If the app is running, the uninstaller closes it first,
+as an upgrade does: the app cannot hold or refuse it, so it has to save its work when it goes to the background
+(`lifecycle()`) or quits (`Application.on("quit")`). With another installer (Velopack, MSIX tooling, your own), close the
+app and run it with `--nsh-unregister` from the uninstall step: the app removes its notification registration, links and
+file types and exits without opening a window. The icon from `nsh.json` is embedded in the executable (Explorer and the taskbar show it)
 without any extra tools; packaging on another system keeps the default icon. The app id groups the app's windows in
 the taskbar. `--run` launches the app after packaging it. The executable is not signed: sign it with your own
 certificate (`signtool`) to distribute it.
@@ -163,7 +167,8 @@ own binary, handle three Windows details:
   `AppOptions::app_id` to your own identifier instead of the default `"com.longbridge.nsh.host"`. When your app uses
   notifications, Windows registers that id under `HKEY_CURRENT_USER`. If your `main` parses command-line arguments, let
   `--nsh-unregister` reach `run_app` with the same `app_id`. In a custom installer's uninstall step, invoke the
-  executable with `--nsh-unregister` to remove that registration without opening a window, as described in
+  executable with `--nsh-unregister` to remove that registration, and the `schemes` and `file_types` of the same
+  `AppOptions`, without opening a window, as described in
   [Packaging](#packaging).
 
 ## Embedding in a Win32 app
