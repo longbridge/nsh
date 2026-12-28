@@ -8395,6 +8395,21 @@ fn a_calendars_waiting_keys_are_dropped_once_its_months_turn() {
     );
 }
 
+/// The focus leaves the days while Return still waits for the function: it
+/// was pressed on them, so it picks, and the focus is not taken back.
+#[test]
+fn a_calendars_waiting_keys_pick_once_the_focus_left() {
+    let (engine, rx, day, _, keymap) = slow_matcher_calendar();
+    press_bound(&engine, &keymap, "pagedown");
+    press_bound(&engine, &keymap, "enter");
+    engine
+        .control()
+        .dispatch_event(day, EventKind::Blur, EventPayload::None);
+    let mut after = until(&rx, |b| shows(b, "picked 2027-01-31"));
+    after.extend(settle(&rx));
+    assert!(after.iter().all(|b| focuses(b).is_empty()));
+}
+
 /// A date picker's popup on a desktop, opened on a day the app's function
 /// disables, gives the keyboard to the day after it that takes the focus,
 /// once the function answered.

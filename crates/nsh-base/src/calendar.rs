@@ -1278,7 +1278,11 @@ impl Grid {
                 });
             }
             self.cursor.set(Some(day));
-            self.focus_to.set(Some(day));
+            // Keys that waited as the focus left still move and pick, but
+            // do not take it back.
+            if self.days_focused.get_untracked() {
+                self.focus_to.set(Some(day));
+            }
         });
     }
 
@@ -2645,7 +2649,6 @@ fn day(grid: Grid, cell: Cell, changed: Rc<dyn Fn(Date)>) -> AnyElement {
             return;
         }
         grid.days_focused.set(false);
-        grid.keys.with(VecDeque::clear);
     })
     // Where a half range's preview reaches: a move rather than an entry,
     // so a cell whose date changed under a still mouse (a pick of a day of
