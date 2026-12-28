@@ -11,9 +11,9 @@ import { segmentedLook } from "./look/tabs";
  * (30 points high, 12-point type, the thumb's corners 6 and the track's 8);
  * on a touch screen, or with `fill`, it spans the row and its segments
  * share it equally, their labels centered; labels that do not fit it keep
- * their width and scroll inside the track, a segment pressed coming to its
- * middle (a value the app sets does not scroll it: put the likely first
- * choice first). The terminal shows the segments on one row as wide as their words
+ * their width and scroll inside the track, a segment pressed coming as
+ * near its middle as the ends allow (only a press scrolls it, not a value
+ * the app sets, so start with one that shows). The terminal shows the segments on one row as wide as their words
  * (`fill` too), the selected one as its selection, without the track.
  *
  * The thumb is the list's indicator: the core places it on the selected
@@ -89,7 +89,7 @@ export function Segmented<T extends string>(props: {
   );
   if (!look.spread) return strip();
   // The track stays in place, its ends round, and the segments scroll inside it. Labels that fit stay put
-  // under a drag (`bounces`), and a segment pressed while the keyboard is up is chosen at once.
+  // under a drag (`bounces`), and with the keyboard up this scroll view does not hold a press back.
   return (
     <Scroll horizontal bounces={false} keyboardShouldPersistTaps="handled" scrollbar={false} style={look.trackStyle} contentStyle={{ flexGrow: 1 }}>
       {strip()}
