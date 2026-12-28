@@ -516,11 +516,12 @@ impl Decor {
         let edges: Vec<bool> = before.iter().map(|(l, ..)| is_edge(l)).collect();
         self.apply(view, kind, style, background, mtm);
         for ((l, key, from), was_edge) in before.into_iter().zip(edges) {
-            // The ends of a gradient drawn as an edge from this size on were
-            // those of its whole line: they change at once, as its colors do,
-            // also where an earlier resize still moves them.
+            // The ends of a gradient drawn as an edge at only one of the two
+            // sizes are around that edge there, and those of its whole line at
+            // the other. They change at once, as its colors do, also where an
+            // earlier resize still moves them.
             let is_end = key == ns_string!("startPoint") || key == ns_string!("endPoint");
-            if is_end && !was_edge && is_edge(&l) {
+            if is_end && was_edge != is_edge(&l) {
                 l.removeAnimationForKey(key);
                 continue;
             }
@@ -2144,28 +2145,31 @@ mod tests {
     }
 
     #[test]
-    fn a_gradient_s_ends_move_with_a_resize_unless_it_becomes_an_edge() {
+    fn a_gradient_s_ends_move_with_a_resize_unless_only_one_size_has_an_edge() {
         // SAFETY: the views and their layers live on this test thread alone,
         // in no window.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let tree = TestTree::new();
-        // All soft but the last: only over that is one point an edge.
+        // One point is an edge over the last of these alone.
         let sizes = [(80.0, 80.0), (100.0, 50.0), (400.0, 40.0)];
-        for (gradient, sizes, moves) in [
-            ("linear-gradient(45deg, red, blue)", &sizes[..], true),
-            ("linear-gradient(45deg, red 50%, blue 50%)", &sizes, true),
-            (
-                "linear-gradient(45deg, red 0px, blue 1px)",
-                &sizes[1..],
-                false,
-            ),
-            ("linear-gradient(45deg, red 0px, blue 1px)", &sizes, false),
+        let back = [sizes[2], sizes[1]];
+        let (soft, edge) = ("red, blue", "red 50%, blue 50%");
+        let point = "red 0px, blue 1px";
+        for (stops, sizes, moves) in [
+            (soft, &sizes[..], true),
+            (edge, &sizes, true),
+            (point, &sizes[..2], true),
+            (point, &sizes[1..], false),
+            // In the middle of a resize that moves them.
+            (point, &sizes, false),
+            (point, &back, false),
         ] {
-            let layer = gradient_resized_along(gradient, sizes, &tree, mtm);
+            let gradient = format!("linear-gradient(45deg, {stops})");
+            let layer = gradient_resized_along(&gradient, sizes, &tree, mtm);
             for key in [ns_string!("startPoint"), ns_string!("endPoint")] {
                 // SAFETY: a plain getter.
                 let animation = unsafe { layer.animationForKey(key) };
-                assert_eq!(animation.is_some(), moves, "{gradient}: {key}");
+                assert_eq!(animation.is_some(), moves, "{stops} {sizes:?}: {key}");
             }
         }
     }
