@@ -443,10 +443,11 @@ final class TestAgent {
         Boolean done = onMain(() -> {
             Mounter mounter = host.mounter();
             // The window's pixels, as the agent's; the drop's in the view's.
+            View modal = mounter.topModalWindow(), root = modal != null ? modal : host;
             int[] origin = new int[2];
-            host.getLocationInWindow(origin);
+            root.getLocationInWindow(origin);
             float vx = x - origin[0], vy = y - origin[1];
-            int id = FileDrops.targetAt(mounter, host, vx, vy);
+            int id = FileDrops.targetAt(mounter, root, vx, vy);
             if (id == 0) return false;
             if (mounter.wants(id, Native.FILE_DRAG_ENTER)) {
                 mounter.fileDrop(id, Native.FILE_DRAG_ENTER, new String[0], 0, 0);

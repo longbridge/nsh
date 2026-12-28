@@ -26,6 +26,10 @@ the drag of another app in split screen or a freeform window, or the app's own
 selected text, which `TextView` drags when held. It reads only the text the drag
 carries (an item's text, or its HTML as text), never a content URI.
 
+Android sends a drag's events to the window under it, and a modal is a window of its own, so the surface's
+view and each modal's content have a listener (`FileDrops`, `ModalHost.Container`). A drop's point is in the
+window it was let go in.
+
 On Android an app may read a dropped file from then on, so another app's drag, like the clipboard
 (`ClipboardReads.java`, `InputBox.pasted`), gives only that app's own content: `file:` paths and URIs of
 this app's own providers are left out (`ShareReceiver.foreign`), except for the image it copied with
