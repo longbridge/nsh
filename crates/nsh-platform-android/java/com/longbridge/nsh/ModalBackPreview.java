@@ -81,10 +81,11 @@ final class ModalBackPreview {
      * nothing over it, or full-screen content -- so nothing follows rather
      * than moving a scrim by itself.
      *
-     * <p>Panels anchored to a side (starting at the top edge and narrower than
-     * the root) or to the top edge (starting at the top edge, full width, and
-     * ending above the bottom) get no downward preview, so drawers, side
-     * sheets, and top sheets are neither pulled down nor overwritten at rest.
+     * <p>Panels anchored to a side (starting at the top edge and touching
+     * exactly one horizontal side) or to the top edge (starting at the top
+     * edge, full width, and ending above the bottom) get no downward preview,
+     * so drawers, side sheets, and top sheets are neither pulled down nor
+     * overwritten at rest.
      */
     static boolean[] panels(int[] left, int[] top, int[] right, int[] bottom, int rootW, int rootH) {
         int n = left.length;
@@ -94,7 +95,7 @@ final class ModalBackPreview {
         if (n == 1 && firstFull) return panels;
         int first = firstFull ? 1 : 0;
         for (int i = first; i < n; i++) {
-            boolean sidePanel = top[i] <= 0 && (right[i] - left[i]) < rootW;
+            boolean sidePanel = top[i] <= 0 && (left[i] <= 0) != (right[i] >= rootW);
             boolean topPanel = top[i] <= 0 && bottom[i] < rootH && left[i] <= 0 && right[i] >= rootW;
             panels[i] = !sidePanel && !topPanel;
         }

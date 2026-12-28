@@ -75,6 +75,9 @@ public final class ModalBackPreviewTest {
         check("backdrop then centered card",
                 eq(panels(rootW, rootH, new int[][] {{0, 0, rootW, rootH}, {40, 200, 360, 600}}),
                         new boolean[] {false, true}));
+        check("backdrop then full-height centered card or max-width sheet",
+                eq(panels(rootW, rootH, new int[][] {{0, 0, rootW, rootH}, {40, 0, 360, rootH}}),
+                        new boolean[] {false, true}));
         check("backdrop then a full-bounds panel wrapper",
                 eq(panels(rootW, rootH, new int[][] {{0, 0, rootW, rootH}, {0, 0, rootW, rootH}}),
                         new boolean[] {false, true}));
