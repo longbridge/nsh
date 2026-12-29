@@ -775,21 +775,36 @@ impl<'s> Rules<'s> {
         if self.rules.is_empty() {
             return;
         }
-        let classes = node.attribute("class").unwrap_or_default().split(' ');
-        let own = classes.filter_map(|class| self.by_class.get(class));
-        let mut own: Vec<u32> = own.flatten().copied().collect();
-        if !own.is_empty() {
-            own.extend(&self.others);
-            own.sort_unstable();
-            own.dedup();
-        }
-        let rules = if own.is_empty() { &self.others } else { &own };
-        for &index in rules {
+        // The rules for a class of the element match it, so only the others are
+        // compared with it. A class can be written many times and have many
+        // rules. A rule is for one class, so the first rule tells which it is.
+        let mut own: Vec<&[u32]> = node
+            .attribute("class")
+            .into_iter()
+            .flat_map(|classes| classes.split(' '))
+            .filter_map(|class| self.by_class.get(class))
+            .map(Vec::as_slice)
+            .collect();
+        own.sort_unstable_by_key(|rules| rules[0]);
+        own.dedup_by_key(|rules| rules[0]);
+        let mut others = self.others.iter().copied().filter(|&index| {
             let rule = &self.rules[index as usize];
-            if rule.selector.matches(&Selected(node)) {
-                f(rule);
-            }
+            rule.selector.matches(&Selected(node))
+        });
+        let mut call = |index: u32| f(&self.rules[index as usize]);
+        if own.is_empty() {
+            others.for_each(call);
+            return;
         }
+        let other = others.next();
+        if let (&[own], None) = (&own[..], other) {
+            own.iter().copied().for_each(call);
+            return;
+        }
+        let mut all: Vec<u32> = other.into_iter().chain(others).collect();
+        all.extend(own.into_iter().flatten());
+        all.sort_unstable();
+        all.into_iter().for_each(&mut call);
     }
 }
 
@@ -1224,13 +1239,13 @@ fn vertex_bound(node: Node<'_, '_>) -> u32 {
 /// what they are.
 fn vertices(text: &str) -> u32 {
     // The flags of an arc need no spaces around them and count as one number
-    // with what follows, which leaves five of its seven. It becomes up to four
-    // curves.
-    let made = |command: u8, numbers: u32| match command.to_ascii_uppercase() {
+    // with what follows. usvg makes more curves of a larger arc, so its length
+    // counts, as in `references.rs`.
+    let made = |command: u8, numbers: u32, length: usize| match command.to_ascii_uppercase() {
         b'H' | b'V' => numbers,
         b'C' => numbers.div_ceil(6),
         b'S' | b'Q' => numbers.div_ceil(4),
-        b'A' => numbers.div_ceil(5) * 4,
+        b'A' => length as u32,
         b'Z' => 1 + numbers,
         _ => numbers.div_ceil(2),
     };
@@ -1239,7 +1254,8 @@ fn vertices(text: &str) -> u32 {
     let mut numbers = 0u32;
     // Whether the last byte was in a number, and that had a point.
     let mut number = None;
-    for byte in text.bytes() {
+    let mut start = 0;
+    for (at, byte) in text.bytes().enumerate() {
         let starts = match (byte, number) {
             // The digits of an exponent belong to the number, but not after a
             // sign, which adds one.
@@ -1251,15 +1267,16 @@ fn vertices(text: &str) -> u32 {
         number = match byte {
             b'0'..=b'9' => Some(number == Some(true)),
             b'.' => Some(true),
-            b'e' | b'E' => number,
+            // The number ends at a point after its exponent.
+            b'e' | b'E' => number.map(|_| true),
             _ => None,
         };
         if number.is_none() && byte.is_ascii_alphabetic() {
-            vertices += made(command, numbers);
-            (command, numbers) = (byte, 0);
+            vertices += made(command, numbers, at - start);
+            (command, numbers, start) = (byte, 0, at);
         }
     }
-    vertices + made(command, numbers)
+    vertices + made(command, numbers, text.len() - start)
 }
 
 #[cfg(test)]
@@ -1490,10 +1507,36 @@ mod tests {
             ("m.5.5h1-2zl4 5", 6),
             ("123.456789 -0.5,1e5 .5", 3),
             ("1e-5 1E5", 3),
-            ("a1 1 0 0110 5 1 1 0 0110.5.5", 9),
+            ("1e5.5 1e5.5", 3),
+            ("a1 1 0 0110 5 1 1 0 0110.5.5", 29),
             ("M0 0C1 1 2 2 3 3 4 4 5 5 6 6S1 1 2 2Q1 1 2 2T5 5", 7),
         ] {
             assert_eq!(vertices(data), bound, "{data}");
+        }
+    }
+
+    #[test]
+    fn svg_exact_take_the_rules_of_a_repeated_class_once() {
+        let rules = ".a{mask:url(#m)}.b{mask:url(#n)}.a{mask:url(#o)}.c{mask:none}";
+        for (class, taken) in [("a b", 3), ("b a", 3), ("b", 1), ("x", 0)] {
+            for times in [1, 2, 100] {
+                let classes = format!("{class} ").repeat(times);
+                let doc = format!(r#"{OPEN}<path class="{classes}"/></svg>"#);
+                let doc = xml(&doc).unwrap();
+                let mut all = Rules::default();
+                for rule in simplecss::StyleSheet::parse(rules).rules {
+                    all.push(Rule {
+                        selector: rule.selector,
+                        declarations: Vec::new(),
+                    });
+                }
+                let path = doc
+                    .descendants()
+                    .find(|node| node.tag_name().name() == "path");
+                let mut matched = 0;
+                all.matching(path.unwrap(), |_| matched += 1);
+                assert_eq!(matched, taken, "{class} {times} times");
+            }
         }
     }
 

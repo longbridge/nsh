@@ -946,6 +946,22 @@ fn svg_safety_text_in_markers_is_bounded() {
 }
 
 #[test]
+fn svg_safety_text_in_markers_on_arcs_is_bounded() {
+    // usvg makes more than four curves of a large arc, and two numbers of
+    // `1e0.1`.
+    let text = "a".repeat(160);
+    for data in [
+        "a3000 3000 0 103000 0".repeat(100),
+        format!("h{}", "1e0.1 ".repeat(250)),
+    ] {
+        let doc = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><marker id="m" markerWidth="1" markerHeight="1"><text x="0" y="9">{text}</text></marker></defs><path d="M0 0{data}" fill="none" stroke="black" marker-mid="url(#m)"/></svg>"#
+        );
+        assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText), "{data}");
+    }
+}
+
+#[test]
 fn svg_safety_inherited_markers_are_bounded() {
     // Marker properties inherit: a `<g marker-mid>` draws the marker at every
     // vertex of every descendant path, not once for the group.
