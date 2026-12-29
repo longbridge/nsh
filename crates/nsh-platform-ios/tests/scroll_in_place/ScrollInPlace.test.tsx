@@ -13,7 +13,8 @@ function height(app: App): number {
 /** How far `row` ends above the end of the list, in points. */
 function aboveEnd(app: App, row: string): number {
   const [list, last] = [app.layout("id:list")!, app.layout(`text:${row}`)!];
-  return Math.round(list.y + list.height - last.y - last.height);
+  // `+ 0`: a hair past the end rounds to -0, which is not 0 to `toBe`.
+  return Math.round(list.y + list.height - last.y - last.height) + 0;
 }
 
 test("a list follows its end after a scroll that moved nothing", async () => {
