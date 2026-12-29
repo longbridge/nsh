@@ -4,7 +4,7 @@
 //! files with the same bytes, no others and no links out of it.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Read as _},
     path::{Path, PathBuf},
@@ -31,16 +31,39 @@ pub(crate) fn intact(dir: &Path, at: &[&str], package: &VerifiedPackage) -> bool
             return false;
         }
     }
-    let assets = by_path(package);
-    let mut found = Vec::with_capacity(assets.len());
-    let only_these = files(&root, |path, file| {
-        let Some(data) = assets.get(path) else {
-            return false;
-        };
-        found.push((file.to_owned(), *data));
-        true
-    });
-    only_these && found.len() == assets.len() && all_hold(&found)
+    placed(&root, package).is_some_and(|files| all_hold(&files))
+}
+
+/// The files under `root` with the data `package` has for each, or `None`
+/// unless they are its assets, with none missing, more, or a link.
+fn placed<'a>(root: &Path, package: &'a VerifiedPackage) -> Option<Vec<(PathBuf, &'a [u8])>> {
+    let listed = files(root)?;
+    let names = names(package);
+    if listed.len() == names.len() && listed.iter().all(|path| names.contains(path.as_str())) {
+        return Some(
+            package
+                .assets
+                .iter()
+                .map(|(path, data)| (root.join(path), data.as_slice()))
+                .collect(),
+        );
+    }
+    // The disk may give a file another name than the package: one that
+    // ignores case has `Img/a` and `img/b` in one directory. Which file a
+    // path leads to is the disk's to say.
+    let mut found = HashMap::with_capacity(listed.len());
+    for path in &listed {
+        if found.insert(id(&root.join(path)).ok()?, None).is_some() {
+            return None;
+        }
+    }
+    for (path, data) in &package.assets {
+        let path = root.join(path);
+        // Of two for one file the last counts, as it was written last.
+        let place = found.get_mut(&id(&path).ok()?)?;
+        *place = Some((path, data.as_slice()));
+    }
+    found.into_values().collect()
 }
 
 /// Whether each file holds its data. An app starts only once this is known,
@@ -49,23 +72,28 @@ pub(crate) fn intact(dir: &Path, at: &[&str], package: &VerifiedPackage) -> bool
 fn all_hold(files: &[(PathBuf, &[u8])]) -> bool {
     /// Less than this is read faster than threads start.
     const ALONE: usize = 256 * 1024;
-    const THREADS: usize = 4;
+    /// Many small files are mostly waited for: more at once do not need more
+    /// cores.
+    const THREADS: std::ops::RangeInclusive<usize> = 4..=16;
+    const FILES_PER_THREAD: usize = 64;
 
     let next = AtomicUsize::new(0);
     let same = AtomicBool::new(true);
     let work = || {
+        let mut buffer = Vec::new();
         while same.load(Ordering::Relaxed)
             && let Some((file, data)) = files.get(next.fetch_add(1, Ordering::Relaxed))
         {
-            if !holds(file, data).unwrap_or(false) {
+            if !holds(file, data, &mut buffer).unwrap_or(false) {
                 same.store(false, Ordering::Relaxed);
             }
         }
     };
+    let threads = (files.len() / FILES_PER_THREAD).clamp(*THREADS.start(), *THREADS.end());
     let total: usize = files.iter().map(|(_, data)| data.len()).sum();
     std::thread::scope(|scope| {
         if total > ALONE {
-            for _ in 1..THREADS.min(files.len()) {
+            for _ in 1..threads.min(files.len()) {
                 // Without a thread the others read its files.
                 let _ = std::thread::Builder::new().spawn_scoped(scope, work);
             }
@@ -84,6 +112,11 @@ pub(crate) fn write(dir: &Path, package: &VerifiedPackage) -> Result<(), String>
     // All written before, and changed since: nobody is still writing it.
     let assets = dir.join("assets");
     if fs::symlink_metadata(&done).is_ok_and(|meta| !meta.is_dir()) {
+        // Another process may have found the same change, and written them
+        // again and begun to use them by now.
+        if intact(dir, &["assets"], package) {
+            return Ok(());
+        }
         remove(&done)?;
         if fs::symlink_metadata(&assets).is_ok() {
             remove(&assets)?;
@@ -93,13 +126,21 @@ pub(crate) fn write(dir: &Path, package: &VerifiedPackage) -> Result<(), String>
     fs::create_dir_all(&assets).map_err(|e| failed(&assets, &e))?;
     // Without a mark another process may be writing here: until all is
     // written, only links go, which nothing may be written through.
-    prune(&assets, |_| true)?;
+    prune(&assets, |_, _| true)?;
     // Paths were checked (relative, no `..`) when the package was read.
     for (path, data) in &package.assets {
         replace(dir, &assets.join(path), data)?;
     }
-    let expected = by_path(package);
-    prune(&assets, |path| expected.contains_key(path))?;
+    let names = names(package);
+    let mut written = HashSet::with_capacity(package.assets.len());
+    for (path, _) in &package.assets {
+        let path = assets.join(path);
+        written.insert(id(&path).map_err(|e| failed(&path, &e))?);
+    }
+    // By name first: another process may just have replaced the file.
+    prune(&assets, |path, at| {
+        names.contains(path) || id(at).is_ok_and(|id| written.contains(&id))
+    })?;
     replace(dir, &done, b"")
 }
 
@@ -111,49 +152,64 @@ pub(crate) fn unlink(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// The assets of `package` by path. Of two of one path the last counts, as
-/// it is written over the other.
-fn by_path(package: &VerifiedPackage) -> HashMap<&str, &[u8]> {
+/// The paths of `package`'s assets.
+fn names(package: &VerifiedPackage) -> HashSet<&str> {
     package
         .assets
         .iter()
-        .map(|(path, data)| (path.as_str(), data.as_slice()))
+        .map(|(path, _)| path.as_str())
         .collect()
 }
 
-/// Whether `check` accepts every file under `dir` (given its path relative
-/// to it, with `/`). Links, and whatever else is neither a file nor a
-/// directory, are not accepted, nor is what cannot be read.
-fn files(dir: &Path, mut check: impl FnMut(&str, &Path) -> bool) -> bool {
+/// What tells the file at `path` from every other, by whatever name it was
+/// found.
+#[cfg(unix)]
+fn id(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    fs::symlink_metadata(path).map(|meta| (meta.dev(), meta.ino()))
+}
+
+/// What tells the file at `path` from every other, by whatever name it was
+/// found: here the name the disk has for it.
+#[cfg(not(unix))]
+fn id(path: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(path)
+}
+
+/// The files under `dir`, by their path relative to it (with `/`). `None`
+/// when there is a link or whatever else is neither a file nor a directory,
+/// or something that cannot be read.
+fn files(dir: &Path) -> Option<Vec<String>> {
+    let mut files = Vec::new();
     let mut pending = vec![(dir.to_owned(), String::new())];
     while let Some((dir, prefix)) = pending.pop() {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return false;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else { return false };
-            let (Ok(kind), Ok(name)) = (entry.file_type(), entry.file_name().into_string()) else {
-                return false;
-            };
-            let path = prefix.clone() + &name;
+        for entry in fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            let path = prefix.clone() + entry.file_name().to_str()?;
             if kind.is_dir() {
                 pending.push((entry.path(), path + "/"));
-            } else if !kind.is_file() || !check(&path, &entry.path()) {
-                return false;
+            } else if kind.is_file() {
+                files.push(path);
+            } else {
+                return None;
             }
         }
     }
-    true
+    Some(files)
 }
 
-/// Whether `file` holds `data`.
-fn holds(file: &Path, data: &[u8]) -> io::Result<bool> {
+/// Whether `file` holds `data`, read into `buffer`.
+fn holds(file: &Path, data: &[u8], buffer: &mut Vec<u8>) -> io::Result<bool> {
+    const CHUNK: usize = 256 * 1024;
     let mut file = fs::File::open(file)?;
     if file.metadata()?.len() != data.len() as u64 {
         return Ok(false);
     }
-    let mut buffer = vec![0; data.len().min(256 * 1024)];
-    for chunk in data.chunks(buffer.len().max(1)) {
+    if buffer.len() < data.len().min(CHUNK) {
+        buffer.resize(data.len().min(CHUNK), 0);
+    }
+    for chunk in data.chunks(CHUNK) {
         let read = &mut buffer[..chunk.len()];
         file.read_exact(read)?;
         if read != chunk {
@@ -164,8 +220,8 @@ fn holds(file: &Path, data: &[u8]) -> io::Result<bool> {
 }
 
 /// Removes from `dir` the links, and the files (by their path relative to
-/// it) not to `keep`.
-fn prune(dir: &Path, keep: impl Fn(&str) -> bool) -> Result<(), String> {
+/// it, and in full) not to `keep`.
+fn prune(dir: &Path, keep: impl Fn(&str, &Path) -> bool) -> Result<(), String> {
     let mut pending = vec![(dir.to_owned(), String::new())];
     while let Some((dir, prefix)) = pending.pop() {
         for entry in fs::read_dir(&dir).map_err(|e| failed(&dir, &e))? {
@@ -176,7 +232,7 @@ fn prune(dir: &Path, keep: impl Fn(&str) -> bool) -> Result<(), String> {
             let path = format!("{prefix}{}", name.to_string_lossy());
             if kind.is_dir() {
                 pending.push((at, path + "/"));
-            } else if !kind.is_file() || !keep(&path) {
+            } else if !kind.is_file() || !keep(&path, &at) {
                 remove(&at)?;
             }
         }

@@ -3958,6 +3958,40 @@ mod tests {
         assert!(!files.join("more.txt").exists());
     }
 
+    /// A disk that ignores case has both in one directory: they are still
+    /// what the package holds, and are not extracted again.
+    #[test]
+    fn an_extensions_directories_may_differ_in_case_only() {
+        let keys = extension_keys(&["com.example.app.*"]);
+        let dir = temp("ext-case");
+        let trust = keys.host((1, 4), None).trust(&dir).unwrap();
+        let app = nsh_package::App {
+            id: EXT.into(),
+            name: "Tools".into(),
+            version: "0.1.2".into(),
+            build: 2,
+        };
+        let contents = Contents::new(app, "export default () => {};")
+            .asset("Img/a.png", b"a".to_vec())
+            .asset("img/b.png", b"b".to_vec())
+            .extension(nsh_package::Extension::new(ID, ApiVersion::new(1, 2)));
+        let bytes = nsh_package::build(&contents, &keys.release, &keys.cert).unwrap();
+        let package = trust.verify(&bytes, crate::BYTECODE_VERSION).unwrap();
+        let unpack = || {
+            unpack_extension(&package, &dir)
+                .unwrap_or_else(|_| panic!("refused"))
+                .unwrap()
+        };
+        let base = unpack();
+        // Outside the assets, so it stays only while the directory does.
+        put(&base, "kept", b"");
+        assert_eq!(unpack(), base);
+        assert!(base.join("kept").exists());
+        let files = base.join(EXTENSIONS_URL).join(EXT);
+        assert_eq!(std::fs::read(files.join("Img/a.png")).unwrap(), b"a");
+        assert_eq!(std::fs::read(files.join("img/b.png")).unwrap(), b"b");
+    }
+
     #[test]
     fn assets_are_unmarked_before_they_are_deleted() {
         let dir = temp("unmarked");

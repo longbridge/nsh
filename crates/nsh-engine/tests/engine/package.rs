@@ -278,6 +278,71 @@ fn a_change_in_any_of_many_assets_is_found() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Paths that differ only in case are one directory, or one file, on a disk
+/// that ignores case. All are readable however often the package is opened,
+/// and nothing is written again.
+#[test]
+fn assets_whose_paths_differ_only_in_case_stay() {
+    let dir = std::env::temp_dir().join(format!("nsh-package-case-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let root = SecretKey::generate().unwrap();
+    let release = SecretKey::generate().unwrap();
+    let cert = certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
+    let mut trust = TrustStore::new();
+    trust.add_root(root.public());
+    let app = App {
+        id: "com.example.counter".into(),
+        name: "Counter".into(),
+        version: "1.0.0".into(),
+        build: 1,
+    };
+    let contents = Contents::new(app, "0;")
+        .asset("Img/a.png", b"a".to_vec())
+        .asset("img/b.png", b"b".to_vec())
+        .asset("one.txt", b"first".to_vec())
+        .asset("One.txt", b"other".to_vec());
+    let bytes = build(&contents, &release, &cert).unwrap();
+    let open = || nsh_engine::verify_package(&trust, &bytes, &dir, &host()).unwrap();
+    let assets = open().assets;
+    let read = |path: &str| std::fs::read(assets.join(path)).unwrap();
+    let last = read("One.txt");
+    let modified = || {
+        ["Img/a.png", "img/b.png", "One.txt"].map(|path| {
+            std::fs::metadata(assets.join(path))
+                .unwrap()
+                .modified()
+                .unwrap()
+        })
+    };
+    let written = modified();
+    for _ in 0..2 {
+        assert_eq!(open().assets, assets);
+        assert_eq!(
+            (read("Img/a.png"), read("img/b.png")),
+            (b"a".to_vec(), b"b".to_vec())
+        );
+        assert_eq!(read("One.txt"), last);
+        assert_eq!(modified(), written);
+    }
+
+    // They are still checked, and what the package has not is removed.
+    std::fs::write(assets.join("img/b.png"), b"x").unwrap();
+    std::fs::write(assets.join("img/more.png"), b"more").unwrap();
+    open();
+    assert_eq!(read("img/b.png"), b"b");
+    assert!(!assets.join("img/more.png").exists());
+    // Without the mark the files are kept, and those not its own removed.
+    std::fs::write(assets.join("img/more.png"), b"more").unwrap();
+    std::fs::remove_file(assets.with_file_name(".complete")).unwrap();
+    open();
+    assert_eq!(
+        (read("Img/a.png"), read("img/b.png")),
+        (b"a".to_vec(), b"b".to_vec())
+    );
+    assert!(!assets.join("img/more.png").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What is in a package's assets directory is what its package holds each
 /// time it is opened, whatever was written there since it was extracted.
 #[test]

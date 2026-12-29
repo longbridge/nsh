@@ -4,6 +4,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     io::Read as _,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -1153,15 +1154,51 @@ fn check_tiling(header: &Header, size: usize) -> Result<(), Error> {
 /// The bytes of `file` in the files' bytes `payload`, checked against its
 /// hash.
 fn file_data<'a>(payload: &'a [u8], file: &FileEntry) -> Result<&'a [u8], Error> {
-    let data = usize::try_from(file.offset)
-        .ok()
-        .zip(usize::try_from(file.size).ok())
-        .and_then(|(begin, size)| payload.get(begin..begin.checked_add(size)?))
-        .ok_or_else(|| Error::Format(format!("file `{}` out of range", file.path)))?;
+    let data = file_range(payload, file)?;
     if hex(&Sha256::digest(data)) != file.sha256 {
         return Err(Error::Integrity(file.path.clone()));
     }
     Ok(data)
+}
+
+/// The bytes of `file` in the files' bytes `payload`, not checked.
+fn file_range<'a>(payload: &'a [u8], file: &FileEntry) -> Result<&'a [u8], Error> {
+    usize::try_from(file.offset)
+        .ok()
+        .zip(usize::try_from(file.size).ok())
+        .and_then(|(begin, size)| payload.get(begin..begin.checked_add(size)?))
+        .ok_or_else(|| Error::Format(format!("file `{}` out of range", file.path)))
+}
+
+/// Whether [`file_data`] accepts every one of `files`. An app starts only
+/// once this is known, so several are hashed at once.
+fn all_match(payload: &[u8], files: &[FileEntry]) -> bool {
+    /// Less than this is hashed faster than threads start.
+    const ALONE: usize = 256 * 1024;
+    const THREADS: usize = 4;
+
+    let next = AtomicUsize::new(0);
+    let same = AtomicBool::new(true);
+    let work = || {
+        while same.load(Ordering::Relaxed)
+            && let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed))
+        {
+            if file_data(payload, file).is_err() {
+                same.store(false, Ordering::Relaxed);
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        if payload.len() > ALONE {
+            for _ in 1..THREADS.min(files.len()) {
+                // Without a thread (WebAssembly has none) the others hash
+                // its files.
+                let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+            }
+        }
+        work();
+    });
+    same.into_inner()
 }
 
 impl Header {
@@ -1249,8 +1286,14 @@ pub(crate) fn open(
         raw: None,
     };
     let mut seen_source = false;
+    let checked = all_match(&payload, &header.files);
     for file in &header.files {
-        let data = file_data(&payload, file)?;
+        // One that does not match is refused by name, as it is reached.
+        let data = if checked {
+            file_range(&payload, file)?
+        } else {
+            file_data(&payload, file)?
+        };
         let Some(kind) = file.known_kind() else {
             verified.ignored.push(format!("file `{}`", file.path));
             continue;
@@ -1334,6 +1377,35 @@ mod tests {
             store.verify(&stolen, "v"),
             Err(Error::BadSignature)
         ));
+    }
+
+    /// Files are hashed on several threads: a changed byte in any one is
+    /// found, and the file named.
+    #[test]
+    fn a_change_in_any_of_many_files_is_found() {
+        let files: Vec<FileEntry> = (0..12u8)
+            .map(|i| FileEntry {
+                path: format!("{i}.bin"),
+                kind: Some(FileKind::Asset),
+                offset: u64::from(i) * 100_000,
+                size: 100_000,
+                sha256: hex(&Sha256::digest(vec![i; 100_000])),
+                unknown: BTreeMap::new(),
+            })
+            .collect();
+        let payload: Vec<u8> = (0..12u8).flat_map(|i| vec![i; 100_000]).collect();
+        assert!(all_match(&payload, &files));
+        for (i, file) in files.iter().enumerate() {
+            let mut changed = payload.clone();
+            changed[(i + 1) * 100_000 - 1] ^= 1;
+            assert!(!all_match(&changed, &files), "{}", file.path);
+            assert!(matches!(
+                file_data(&changed, file),
+                Err(Error::Integrity(path)) if path == file.path
+            ));
+        }
+        // One that reaches past the payload.
+        assert!(!all_match(&payload[1..], &files));
     }
 
     /// The app id names directories on the device (its assets, its data):
