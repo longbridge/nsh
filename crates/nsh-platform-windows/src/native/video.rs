@@ -109,6 +109,9 @@ const SCRUBBER_HIT_PAD: f32 = 8.0;
 /// first frame) before the frame client stops (seconds).
 const FRAME_WAIT: f64 = 3.0;
 
+/// Completion callback handed to a poster bitmap loader.
+type PosterDone = Box<dyn FnOnce(std::result::Result<crate::image::CanvasBitmap, String>)>;
+
 /// A video: its media engine and the picture its view shows.
 pub(crate) struct VideoItem {
     me: Weak<Self>,
@@ -119,6 +122,9 @@ pub(crate) struct VideoItem {
     /// Bumped with every source opened (and when closed): notifications
     /// for another serial are stale.
     serial: Cell<u64>,
+    /// Bumped on every poster request or clear, source change, close, and
+    /// first video frame: poster loads for another serial are stale.
+    poster_serial: Cell<u64>,
     status: Status,
     /// The props applied (`None` before the first).
     props: RefCell<Option<VideoProps>>,
@@ -146,6 +152,8 @@ pub(crate) struct VideoItem {
 #[derive(Default)]
 struct Status {
     loaded: Cell<bool>,
+    /// The first video frame is ready or has been transferred.
+    first_frame: Cell<bool>,
     failed: Cell<bool>,
     buffering: Cell<bool>,
     /// Playing was asked for (applied again once the metadata is known).
@@ -177,6 +185,7 @@ impl VideoItem {
             id,
             engine: RefCell::new(None),
             serial: Cell::new(0),
+            poster_serial: Cell::new(0),
             status: Status::default(),
             props: RefCell::new(None),
             frame: RefCell::new(None),
@@ -195,6 +204,16 @@ impl VideoItem {
         surface: &Rc<Surface>,
         p: &VideoProps,
         base: Option<&AssetBase>,
+    ) {
+        self.set_with_poster_loader(surface, p, base, crate::image::load_bitmap);
+    }
+
+    fn set_with_poster_loader(
+        self: &Rc<Self>,
+        surface: &Rc<Surface>,
+        p: &VideoProps,
+        base: Option<&AssetBase>,
+        load_poster: impl FnOnce(&Rc<Surface>, &str, f32, PosterDone),
     ) {
         let old = self.props.borrow_mut().take();
         let reopened = old.as_ref().is_none_or(|o| o.source != p.source);
@@ -215,7 +234,7 @@ impl VideoItem {
             self.status.muted.set(p.muted);
         }
         if reopened || old.as_ref().is_none_or(|o| o.poster != p.poster) {
-            self.show_poster(surface, p.poster.as_deref(), p.resize_mode);
+            self.show_poster_with(surface, p.poster.as_deref(), load_poster);
         }
         let rate = rate_update(reopened, old.as_ref().map(|o| o.rate), p.rate);
         if rate.warn {
@@ -253,36 +272,88 @@ impl VideoItem {
         self.changed(surface);
     }
 
-    /// Shows `source` (an image) under the video until its first frame.
-    fn show_poster(
+    /// Advances the poster generation counter, invalidating any in-flight
+    /// poster loads.
+    fn bump_poster_serial(&self) {
+        self.poster_serial
+            .set(self.poster_serial.get().wrapping_add(1));
+    }
+
+    /// Invalidates in-flight poster loads and removes any shown poster,
+    /// marking the view changed when an active poster was cleared.
+    fn clear_poster(&self, surface: Option<&Surface>) {
+        self.bump_poster_serial();
+        if self.poster.borrow_mut().take().is_some()
+            && let Some(surface) = surface
+        {
+            self.changed(surface);
+        }
+    }
+
+    /// Whether the video has already loaded or produced a first frame that
+    /// supersedes any poster.
+    fn poster_replaced(&self) -> bool {
+        self.status.loaded.get()
+            || self.status.first_frame.get()
+            || self.frame.borrow().as_ref().is_some_and(|f| f.filled)
+    }
+
+    /// Applies the completed result of poster request `(serial, poster_serial)`
+    /// if it still matches the current source and poster request and no video
+    /// frame has replaced the poster.
+    fn apply_poster_load(
+        &self,
+        serial: u64,
+        poster_serial: u64,
+        result: std::result::Result<crate::image::CanvasBitmap, String>,
+        name: &str,
+    ) {
+        if self.serial.get() != serial
+            || self.poster_serial.get() != poster_serial
+            || self.poster_replaced()
+        {
+            return;
+        }
+        match result {
+            Ok(bitmap) => {
+                *self.poster.borrow_mut() = Some(bitmap);
+                if let Some(surface) = self.surface() {
+                    self.changed(&surface);
+                }
+            }
+            Err(message) => log::warn!("video poster {name}: {message}"),
+        }
+    }
+
+    /// Shows `source` (an image) under the video until its first frame,
+    /// loading the bitmap with `load_poster`.
+    fn show_poster_with(
         self: &Rc<Self>,
         surface: &Rc<Surface>,
         source: Option<&str>,
-        _mode: ResizeMode,
+        load_poster: impl FnOnce(&Rc<Surface>, &str, f32, PosterDone),
     ) {
-        self.poster.borrow_mut().take();
+        self.clear_poster(Some(surface));
         // The first frame is there: it replaces the poster.
-        if self.status.loaded.get() {
+        if self.poster_replaced() {
             return;
         }
         let Some(source) = source else { return };
         let scale = surface.scale();
         let serial = self.serial.get();
+        let poster_serial = self.poster_serial.get();
         let weak = Rc::downgrade(self);
         let name = source.to_owned();
-        crate::image::load_bitmap(surface, source, scale, move |result| match result {
-            Ok(bitmap) => {
-                if let Some(item) = weak.upgrade()
-                    && item.serial.get() == serial
-                {
-                    *item.poster.borrow_mut() = Some(bitmap);
-                    if let Some(surface) = item.surface() {
-                        item.changed(&surface);
-                    }
+        load_poster(
+            surface,
+            source,
+            scale,
+            Box::new(move |result| {
+                if let Some(item) = weak.upgrade() {
+                    item.apply_poster_load(serial, poster_serial, result, &name);
                 }
-            }
-            Err(message) => log::warn!("video poster {name}: {message}"),
-        });
+            }),
+        );
     }
 
     /// Opens `source` (or nothing).
@@ -293,9 +364,11 @@ impl VideoItem {
         base: Option<&AssetBase>,
     ) {
         self.close();
-        // Drop the previous source's frame so it does not cover the next
-        // source's poster; `close()` alone keeps it for removal animations.
+        // Drop the previous source's frame and poster so they do not cover
+        // or outlive the next source; `close()` alone keeps them for removal
+        // animations.
         self.frame.borrow_mut().take();
+        self.clear_poster(Some(surface));
         let Some(source) = source else { return };
         let location = match locate(source, base) {
             Some(location) => location,
@@ -341,7 +414,8 @@ impl VideoItem {
     /// Stops the engine and forgets the source (the last frame stays, for
     /// a removal animation).
     pub(crate) fn close(&self) {
-        self.serial.set(self.serial.get() + 1);
+        self.serial.set(self.serial.get().wrapping_add(1));
+        self.bump_poster_serial();
         // Take the engine out first: `Shutdown` pumps the thread's messages,
         // and a paint dispatched there reads `self.engine` for the controls,
         // so no borrow may be held across these calls (#3758).
@@ -355,6 +429,7 @@ impl VideoItem {
         }
         for flag in [
             &self.status.loaded,
+            &self.status.first_frame,
             &self.status.failed,
             &self.status.buffering,
             &self.status.ended,
@@ -456,7 +531,8 @@ impl VideoItem {
                 }
             }
             MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY => {
-                self.poster.borrow_mut().take();
+                self.status.first_frame.set(true);
+                self.clear_poster(Some(surface));
                 self.request_frame(surface);
             }
             MF_MEDIA_ENGINE_EVENT_SEEKING => {
@@ -616,18 +692,26 @@ impl VideoItem {
             rgbRed: 0,
             rgbAlpha: 255,
         };
+        let was_filled = frame.filled;
         // SAFETY: the texture is a render target of the engine's device,
         // as large as `rect`.
-        match unsafe { engine.TransferVideoFrame(&frame.texture, None, &rect, Some(&black)) } {
-            Ok(()) => {
-                frame.filled = true;
-                true
-            }
-            Err(err) => {
-                log::debug!("video: frame not transferred: {err}");
-                false
-            }
+        let transferred =
+            match unsafe { engine.TransferVideoFrame(&frame.texture, None, &rect, Some(&black)) } {
+                Ok(()) => {
+                    frame.filled = true;
+                    true
+                }
+                Err(err) => {
+                    log::debug!("video: frame not transferred: {err}");
+                    false
+                }
+            };
+        drop(slot);
+        if transferred && (!was_filled || !self.status.first_frame.get()) {
+            self.status.first_frame.set(true);
+            self.clear_poster(None);
         }
+        transferred
     }
 
     fn controls(&self) -> bool {
@@ -831,30 +915,10 @@ impl Hosted for VideoItem {
     fn draw(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
         let (w, h) = size;
         cx.push_clip_rect(0.0, 0.0, w, h);
-        if let Some(poster) = &*self.poster.borrow()
-            && let Some(bitmap) = poster.frame.bitmap(cx.dc)
-        {
-            let natural = (
-                poster.frame.size().0 as f32 / poster.scale,
-                poster.frame.size().1 as f32 / poster.scale,
-            );
-            let (x, y, fw, fh) = fit(self.resize_mode(), natural, size);
-            // SAFETY: a Direct2D call between BeginDraw and EndDraw, with a
-            // bitmap of the context's device.
-            unsafe {
-                cx.dc.DrawBitmap(
-                    &bitmap,
-                    Some(&rect_f(x, y, fw, fh)),
-                    1.0,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
-                    None,
-                    None,
-                );
-            }
-        }
-        if let Some(frame) = &*self.frame.borrow()
-            && frame.filled
-            && frame.generation == gfx::generation()
+        let frame = self.frame.borrow();
+        if let Some(frame) = frame
+            .as_ref()
+            .filter(|f| f.filled && f.generation == gfx::generation())
         {
             let natural = (frame.size.0 as f32, frame.size.1 as f32);
             let (x, y, fw, fh) = fit(self.resize_mode(), natural, size);
@@ -870,7 +934,24 @@ impl Hosted for VideoItem {
                     None,
                 );
             }
+        } else if let Some(poster) = &*self.poster.borrow()
+            && let Some(bitmap) = poster.frame.bitmap(cx.dc)
+        {
+            let (x, y, fw, fh) = poster_rect(poster, self.resize_mode(), size);
+            // SAFETY: a Direct2D call between BeginDraw and EndDraw, with a
+            // bitmap of the context's device.
+            unsafe {
+                cx.dc.DrawBitmap(
+                    &bitmap,
+                    Some(&rect_f(x, y, fw, fh)),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
         }
+        drop(frame);
         if self.controls() {
             self.draw_bar(cx, size);
         }
@@ -1227,6 +1308,24 @@ fn fit(mode: ResizeMode, natural: (f32, f32), size: (f32, f32)) -> (f32, f32, f3
     };
     let (fw, fh) = (nw * s, nh * s);
     ((w - fw) / 2.0, (h - fh) / 2.0, fw, fh)
+}
+
+/// Where `poster` goes in a box of `size` points `(x, y, width, height)`.
+fn poster_rect(
+    poster: &crate::image::CanvasBitmap,
+    mode: ResizeMode,
+    size: (f32, f32),
+) -> (f32, f32, f32, f32) {
+    let scale = if poster.scale.is_finite() && poster.scale > 0.0 {
+        poster.scale
+    } else {
+        1.0
+    };
+    let natural = (
+        poster.frame.size().0 as f32 / scale,
+        poster.frame.size().1 as f32 / scale,
+    );
+    fit(mode, natural, size)
 }
 
 /// A time for the control bar: `m:ss`, `h:mm:ss` from an hour on.
@@ -2804,6 +2903,514 @@ mod tests {
         state.fresh_frames.store(0, Ordering::Relaxed);
         surface.tick();
         assert!(!item.pumping.get());
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    fn mount_hosted_video(
+        width: f32,
+        height: f32,
+    ) -> (Rc<crate::app::AppView>, NodeId, Rc<VideoItem>) {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.resized((width as u32, height as u32), 1.0);
+        let id = 2;
+        surface.apply(&nsh_core::MountBatch {
+            items: vec![
+                nsh_core::MountItem::Create {
+                    id,
+                    kind: nsh_core::ViewKind::Video,
+                },
+                nsh_core::MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                nsh_core::MountItem::Frame {
+                    id,
+                    frame: crate::geom::rect(0.0, 0.0, width, height),
+                },
+            ],
+        });
+        let item = match surface.native.hosts.borrow().get(&id) {
+            Some(super::super::Host::Video(item)) => item.clone(),
+            _ => panic!("no hosted video {id}"),
+        };
+        (app, id, item)
+    }
+
+    fn solid_poster(
+        width: u32,
+        height: u32,
+        bgra: [u8; 4],
+        scale: f32,
+    ) -> crate::image::CanvasBitmap {
+        let pixels = bgra.repeat((width * height) as usize);
+        crate::image::CanvasBitmap {
+            frame: crate::image::Frame::from_bgra(width, height, pixels),
+            scale,
+            vector: false,
+        }
+    }
+
+    fn set_and_capture_poster(
+        item: &Rc<VideoItem>,
+        surface: &Rc<Surface>,
+        props: &VideoProps,
+    ) -> Option<(String, PosterDone)> {
+        let mut captured = None;
+        item.set_with_poster_loader(surface, props, None, |_surface, uri, _scale, done| {
+            captured = Some((uri.to_owned(), done));
+        });
+        captured
+    }
+
+    fn first_poster_pixel(item: &VideoItem) -> Option<[u8; 4]> {
+        item.poster.borrow().as_ref().map(|p| {
+            [
+                p.frame.data()[0],
+                p.frame.data()[1],
+                p.frame.data()[2],
+                p.frame.data()[3],
+            ]
+        })
+    }
+
+    fn bgr_at(pixels: &[u8], width: usize, x: usize, y: usize) -> [u8; 3] {
+        let offset = (y * width + x) * 4;
+        [pixels[offset], pixels[offset + 1], pixels[offset + 2]]
+    }
+
+    #[test]
+    fn poster_race_ignores_late_load_after_newer_poster_on_same_source() {
+        let (app, id, item) = mount_hosted_video(200.0, 200.0);
+        let surface = app.surface();
+        let view = surface.view(id).expect("mounted video view");
+
+        let mut props = VideoProps {
+            source: Some("asset:/clip.mp4".into()),
+            poster: Some("poster-a.png".into()),
+            paused: true,
+            ..Default::default()
+        };
+        let (uri_a, done_a) =
+            set_and_capture_poster(&item, surface, &props).expect("poster A load");
+        assert_eq!(uri_a, "poster-a.png");
+        let serial_a = item.serial.get();
+        let poster_serial_a = item.poster_serial.get();
+
+        // Switch poster on the same video source: source serial stays equal,
+        // while poster_serial advances to invalidate slow load A.
+        props.poster = Some("poster-b.png".into());
+        let (uri_b, done_b) =
+            set_and_capture_poster(&item, surface, &props).expect("poster B load");
+        assert_eq!(uri_b, "poster-b.png");
+        assert_eq!(item.serial.get(), serial_a);
+        assert!(item.poster_serial.get() > poster_serial_a);
+
+        // Fast load B finishes first and updates the view.
+        let _ = surface.take_damage();
+        let changes_before_b = view.changes();
+        done_b(Ok(solid_poster(64, 32, [255, 0, 0, 255], 1.0)));
+        assert_eq!(
+            item.poster.borrow().as_ref().map(|p| p.frame.size()),
+            Some((64, 32))
+        );
+        assert_eq!(first_poster_pixel(&item), Some([255, 0, 0, 255]));
+        assert!(surface.has_damage());
+        assert!(view.changes() > changes_before_b);
+
+        // Slow load A finishes late: B stays active and no redraw is queued.
+        let _ = surface.take_damage();
+        let changes_before_a = view.changes();
+        done_a(Ok(solid_poster(32, 64, [0, 0, 255, 255], 1.0)));
+        assert_eq!(
+            item.poster.borrow().as_ref().map(|p| p.frame.size()),
+            Some((64, 32))
+        );
+        assert_eq!(first_poster_pixel(&item), Some([255, 0, 0, 255]));
+        assert!(!surface.has_damage());
+        assert_eq!(view.changes(), changes_before_a);
+
+        // ABA sequence (A1 -> B2 -> A2): only the latest A2 generation is
+        // applied; earlier A1 and B2 completions are ignored.
+        props.poster = Some("poster-a.png".into());
+        let (_, done_a1) = set_and_capture_poster(&item, surface, &props).expect("poster A1 load");
+        props.poster = Some("poster-b.png".into());
+        let (_, done_b2) = set_and_capture_poster(&item, surface, &props).expect("poster B2 load");
+        props.poster = Some("poster-a.png".into());
+        let (_, done_a2) = set_and_capture_poster(&item, surface, &props).expect("poster A2 load");
+        done_b2(Ok(solid_poster(16, 16, [255, 0, 0, 255], 1.0)));
+        done_a1(Ok(solid_poster(24, 24, [0, 0, 255, 255], 1.0)));
+        assert!(item.poster.borrow().is_none());
+        done_a2(Ok(solid_poster(48, 48, [0, 255, 0, 255], 1.0)));
+        assert_eq!(
+            item.poster.borrow().as_ref().map(|p| p.frame.size()),
+            Some((48, 48))
+        );
+        assert_eq!(first_poster_pixel(&item), Some([0, 255, 0, 255]));
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn poster_clear_ignores_late_load_and_invalidates_active_poster() {
+        let (app, id, item) = mount_hosted_video(200.0, 200.0);
+        let surface = app.surface();
+        let view = surface.view(id).expect("mounted video view");
+        view.state_mut().style.background_color = Color::rgba(0, 0, 0, 255);
+        let mut harness = crate::render::TestFrameHarness::new((200, 200), 1.0).unwrap();
+
+        // 1. Slow load A followed by clearing poster to None on the same source.
+        let mut props = VideoProps {
+            source: Some("asset:/clip.mp4".into()),
+            poster: Some("poster-a.png".into()),
+            paused: true,
+            ..Default::default()
+        };
+        let (_, done_a) = set_and_capture_poster(&item, surface, &props).expect("poster A load");
+        let serial_a = item.serial.get();
+
+        props.poster = None;
+        assert!(set_and_capture_poster(&item, surface, &props).is_none());
+        assert_eq!(item.serial.get(), serial_a);
+        assert!(item.poster.borrow().is_none());
+
+        let _ = surface.take_damage();
+        let changes_before = view.changes();
+        done_a(Ok(solid_poster(80, 80, [0, 0, 255, 255], 1.0)));
+        assert!(item.poster.borrow().is_none());
+        assert!(!surface.has_damage());
+        assert_eq!(view.changes(), changes_before);
+
+        // 2. Clearing an already-shown poster marks the view changed/damaged
+        //    and repaints the cleared background cleanly.
+        props.poster = Some("poster-active.png".into());
+        let (_, done_active) =
+            set_and_capture_poster(&item, surface, &props).expect("active poster load");
+        done_active(Ok(solid_poster(80, 80, [0, 0, 255, 255], 1.0)));
+        harness.draw_whole(surface).unwrap();
+        let shown = harness.read_all().unwrap();
+        assert_eq!(bgr_at(&shown, 200, 100, 100), [0, 0, 255]);
+
+        // Clearing directly via show_poster_with invalidates the view without
+        // relying on VideoItem::set's trailing self.changed(surface).
+        let changes_before = view.changes();
+        item.show_poster_with(surface, None, |_, _, _, _| {
+            panic!("clearing poster must not start a load");
+        });
+        assert!(item.poster.borrow().is_none());
+        assert!(surface.has_damage());
+        assert!(view.changes() > changes_before);
+        let (drawn_px, _) = harness.draw_partial(surface).unwrap();
+        assert!(drawn_px > 0);
+        let cleared = harness.read_all().unwrap();
+        assert_eq!(bgr_at(&cleared, 200, 100, 100), [0, 0, 0]);
+
+        // Clearing through VideoItem::set(poster: None) likewise repaints away
+        // the active poster.
+        props.poster = Some("poster-active-2.png".into());
+        let (_, done_active_2) =
+            set_and_capture_poster(&item, surface, &props).expect("second active poster load");
+        done_active_2(Ok(solid_poster(80, 80, [0, 0, 255, 255], 1.0)));
+        let _ = harness.draw_partial(surface).unwrap();
+        let shown_2 = harness.read_all().unwrap();
+        assert_eq!(bgr_at(&shown_2, 200, 100, 100), [0, 0, 255]);
+
+        let changes_before = view.changes();
+        props.poster = None;
+        assert!(set_and_capture_poster(&item, surface, &props).is_none());
+        assert!(item.poster.borrow().is_none());
+        assert!(surface.has_damage());
+        assert!(view.changes() > changes_before);
+        let (drawn_px, _) = harness.draw_partial(surface).unwrap();
+        assert!(drawn_px > 0);
+        let cleared_2 = harness.read_all().unwrap();
+        assert_eq!(bgr_at(&cleared_2, 200, 100, 100), [0, 0, 0]);
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn poster_race_ignores_late_load_after_source_switch_and_close() {
+        let (app, id, item) = mount_hosted_video(200.0, 200.0);
+        let surface = app.surface();
+        let view = surface.view(id).expect("mounted video view");
+
+        let mut props = VideoProps {
+            source: Some("asset:/v1.mp4".into()),
+            poster: Some("poster.png".into()),
+            paused: true,
+            ..Default::default()
+        };
+        let (_, done_v1) = set_and_capture_poster(&item, surface, &props).expect("v1 poster load");
+
+        // Switch video source (even with the same poster URI).
+        props.source = Some("asset:/v2.mp4".into());
+        let (_, done_v2) = set_and_capture_poster(&item, surface, &props).expect("v2 poster load");
+
+        let _ = surface.take_damage();
+        let changes_before = view.changes();
+        done_v1(Ok(solid_poster(100, 50, [0, 0, 255, 255], 1.0)));
+        assert!(item.poster.borrow().is_none());
+        assert!(!surface.has_damage());
+        assert_eq!(view.changes(), changes_before);
+
+        done_v2(Ok(solid_poster(50, 100, [255, 0, 0, 255], 1.0)));
+        assert_eq!(
+            item.poster.borrow().as_ref().map(|p| p.frame.size()),
+            Some((50, 100))
+        );
+
+        // close() keeps an already-shown poster for removal animations, while
+        // open() drops the previous source's poster.
+        item.close();
+        assert_eq!(
+            item.poster.borrow().as_ref().map(|p| p.frame.size()),
+            Some((50, 100))
+        );
+        item.open(surface, Some("asset:/v3.mp4"), None);
+        assert!(item.poster.borrow().is_none());
+
+        // An in-flight poster load invalidated by close() is ignored.
+        let mut captured = None;
+        item.show_poster_with(surface, Some("poster-v3.png"), |_, _, _, done| {
+            captured = Some(done);
+        });
+        let done_v3 = captured.expect("v3 poster load");
+        item.close();
+        let _ = surface.take_damage();
+        let changes_before = view.changes();
+        done_v3(Ok(solid_poster(64, 64, [0, 255, 0, 255], 1.0)));
+        assert!(item.poster.borrow().is_none());
+        assert!(!surface.has_damage());
+        assert_eq!(view.changes(), changes_before);
+
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn poster_cleared_and_late_load_ignored_after_first_frame() {
+        let (app, id, item) = mount_hosted_video(200.0, 200.0);
+        let surface = app.surface();
+        let view = surface.view(id).expect("mounted video view");
+
+        // 1. FIRSTFRAMEREADY clears an active poster and invalidates the view.
+        let props = VideoProps {
+            poster: Some("poster-a.png".into()),
+            paused: true,
+            ..Default::default()
+        };
+        let (_, done_a) = set_and_capture_poster(&item, surface, &props).expect("poster A load");
+        let _ = install_fake_engine(&item, 10.0);
+        done_a(Ok(solid_poster(80, 40, [0, 0, 255, 255], 1.0)));
+        assert!(item.poster.borrow().is_some());
+
+        let _ = surface.take_damage();
+        let changes_before = view.changes();
+        item.notified(
+            surface,
+            item.serial.get(),
+            MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY.0 as u32,
+            0,
+            0,
+        );
+        assert!(item.poster.borrow().is_none());
+        assert!(item.status.first_frame.get());
+        assert!(surface.has_damage());
+        assert!(view.changes() > changes_before);
+
+        // 2. A slow in-flight poster load completing after FIRSTFRAMEREADY is
+        //    ignored, and requesting another poster afterwards starts no load.
+        item.open(surface, None, None);
+        let _ = install_fake_engine(&item, 10.0);
+        let mut captured = None;
+        item.show_poster_with(surface, Some("slow-before-first.png"), |_, _, _, done| {
+            captured = Some(done);
+        });
+        let done_slow = captured.expect("slow poster load");
+        item.notified(
+            surface,
+            item.serial.get(),
+            MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY.0 as u32,
+            0,
+            0,
+        );
+        let _ = surface.take_damage();
+        let changes_before = view.changes();
+        done_slow(Ok(solid_poster(80, 40, [0, 0, 255, 255], 1.0)));
+        assert!(item.poster.borrow().is_none());
+        assert!(!surface.has_damage());
+        assert_eq!(view.changes(), changes_before);
+        item.show_poster_with(surface, Some("after-first.png"), |_, _, _, _| {
+            panic!("must not start poster load after first frame");
+        });
+
+        // 3. A transferred video frame clears any active poster and rejects a
+        //    late in-flight poster load even without FIRSTFRAMEREADY.
+        item.open(surface, None, None);
+        let state = install_fake_engine(&item, 10.0);
+        let mut captured = None;
+        item.show_poster_with(
+            surface,
+            Some("slow-before-transfer.png"),
+            |_, _, _, done| {
+                captured = Some(done);
+            },
+        );
+        let done_before_transfer = captured.expect("pre-transfer poster load");
+        *item.poster.borrow_mut() = Some(solid_poster(40, 40, [0, 255, 0, 255], 1.0));
+        state.fresh_frames.store(1, Ordering::Relaxed);
+        let _ = item.tick(surface, 0.0);
+        assert_eq!(state.transfer_calls.load(Ordering::Relaxed), 1);
+        assert!(item.frame.borrow().as_ref().is_some_and(|f| f.filled));
+        assert!(item.poster.borrow().is_none());
+
+        let _ = surface.take_damage();
+        let changes_before = view.changes();
+        done_before_transfer(Ok(solid_poster(80, 40, [0, 0, 255, 255], 1.0)));
+        assert!(item.poster.borrow().is_none());
+        assert!(!surface.has_damage());
+        assert_eq!(view.changes(), changes_before);
+
+        // 4. LOADEDMETADATA setting status.loaded also rejects a late poster load.
+        item.open(surface, None, None);
+        let _ = install_fake_engine(&item, 10.0);
+        let mut captured = None;
+        item.show_poster_with(surface, Some("slow-before-loaded.png"), |_, _, _, done| {
+            captured = Some(done);
+        });
+        let done_before_loaded = captured.expect("pre-loaded poster load");
+        item.notified(
+            surface,
+            item.serial.get(),
+            MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0 as u32,
+            0,
+            0,
+        );
+        assert!(item.status.loaded.get());
+        let _ = surface.take_damage();
+        let changes_before = view.changes();
+        done_before_loaded(Ok(solid_poster(80, 40, [0, 0, 255, 255], 1.0)));
+        assert!(item.poster.borrow().is_none());
+        assert!(!surface.has_damage());
+        assert_eq!(view.changes(), changes_before);
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn switching_posters_updates_aspect_ratio_resize_mode_and_draw_output() {
+        let (app, id, item) = mount_hosted_video(200.0, 200.0);
+        let surface = app.surface();
+        let view = surface.view(id).expect("mounted video view");
+        view.state_mut().style.background_color = Color::rgba(0, 0, 0, 255);
+        let mut harness = crate::render::TestFrameHarness::new((200, 200), 1.0).unwrap();
+        harness.draw_whole(surface).unwrap();
+
+        // 1. Landscape poster (2:1) under Contain occupies y in [50, 150).
+        let mut props = VideoProps {
+            source: Some("asset:/clip.mp4".into()),
+            poster: Some("landscape.png".into()),
+            resize_mode: ResizeMode::Contain,
+            paused: true,
+            ..Default::default()
+        };
+        let (_, done_landscape) =
+            set_and_capture_poster(&item, surface, &props).expect("landscape poster load");
+        done_landscape(Ok(solid_poster(160, 80, [0, 0, 255, 255], 1.0)));
+        {
+            let poster = item.poster.borrow();
+            let poster = poster.as_ref().expect("landscape poster stored");
+            assert_eq!(poster.frame.size(), (160, 80));
+            assert_eq!(
+                poster_rect(poster, item.resize_mode(), (200.0, 200.0)),
+                (0.0, 50.0, 200.0, 100.0)
+            );
+        }
+        assert!(surface.has_damage());
+        let (drawn_px, _) = harness.draw_partial(surface).unwrap();
+        assert!(drawn_px > 0);
+        let landscape = harness.read_all().unwrap();
+        assert_eq!(bgr_at(&landscape, 200, 10, 100), [0, 0, 255]);
+        assert_eq!(bgr_at(&landscape, 200, 100, 10), [0, 0, 0]);
+        assert_eq!(bgr_at(&landscape, 200, 100, 190), [0, 0, 0]);
+
+        // 2. Switch to portrait poster (1:2) under Contain: occupies x in [50, 150)
+        //    and clears the old landscape overhang.
+        props.poster = Some("portrait.png".into());
+        let (_, done_portrait) =
+            set_and_capture_poster(&item, surface, &props).expect("portrait poster load");
+        done_portrait(Ok(solid_poster(80, 160, [255, 0, 0, 255], 1.0)));
+        {
+            let poster = item.poster.borrow();
+            let poster = poster.as_ref().expect("portrait poster stored");
+            assert_eq!(poster.frame.size(), (80, 160));
+            assert_eq!(
+                poster_rect(poster, item.resize_mode(), (200.0, 200.0)),
+                (50.0, 0.0, 100.0, 200.0)
+            );
+        }
+        assert!(surface.has_damage());
+        let (drawn_px, _) = harness.draw_partial(surface).unwrap();
+        assert!(drawn_px > 0);
+        let portrait = harness.read_all().unwrap();
+        assert_eq!(bgr_at(&portrait, 200, 100, 10), [255, 0, 0]);
+        assert_eq!(bgr_at(&portrait, 200, 100, 190), [255, 0, 0]);
+        assert_eq!(bgr_at(&portrait, 200, 10, 100), [0, 0, 0]);
+        assert_eq!(bgr_at(&portrait, 200, 190, 100), [0, 0, 0]);
+
+        // 3. Changing resize_mode to Cover reuses the active poster without
+        //    reloading and fills the full 200x200 box.
+        props.resize_mode = ResizeMode::Cover;
+        assert!(set_and_capture_poster(&item, surface, &props).is_none());
+        {
+            let poster = item.poster.borrow();
+            let poster = poster.as_ref().expect("portrait poster still stored");
+            assert_eq!(
+                poster_rect(poster, item.resize_mode(), (200.0, 200.0)),
+                (0.0, -100.0, 200.0, 400.0)
+            );
+        }
+        assert!(surface.has_damage());
+        let (drawn_px, _) = harness.draw_partial(surface).unwrap();
+        assert!(drawn_px > 0);
+        let covered = harness.read_all().unwrap();
+        assert_eq!(bgr_at(&covered, 200, 10, 100), [255, 0, 0]);
+        assert_eq!(bgr_at(&covered, 200, 190, 100), [255, 0, 0]);
+        assert_eq!(bgr_at(&covered, 200, 100, 10), [255, 0, 0]);
+
+        // 4. Scaled poster (e.g. 2x rasterized SVG) preserves logical point
+        //    dimensions under Center.
+        props.poster = Some("scaled-vector.svg".into());
+        props.resize_mode = ResizeMode::Center;
+        let (_, done_scaled) =
+            set_and_capture_poster(&item, surface, &props).expect("scaled poster load");
+        done_scaled(Ok(solid_poster(160, 80, [0, 255, 0, 255], 2.0)));
+        {
+            let poster = item.poster.borrow();
+            let poster = poster.as_ref().expect("scaled poster stored");
+            assert_eq!(poster.frame.size(), (160, 80));
+            assert_eq!(
+                poster_rect(poster, item.resize_mode(), (200.0, 200.0)),
+                (60.0, 80.0, 80.0, 40.0)
+            );
+        }
+        let (drawn_px, _) = harness.draw_partial(surface).unwrap();
+        assert!(drawn_px > 0);
+        let centered = harness.read_all().unwrap();
+        assert_eq!(bgr_at(&centered, 200, 100, 100), [0, 255, 0]);
+        assert_eq!(bgr_at(&centered, 200, 50, 100), [0, 0, 0]);
+        assert_eq!(bgr_at(&centered, 200, 100, 70), [0, 0, 0]);
 
         item.close();
         // SAFETY: test app host window.
