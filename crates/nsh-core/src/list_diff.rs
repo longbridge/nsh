@@ -255,7 +255,8 @@ impl ListDiff {
     /// that one row only: a diff of keys stays unpaired, and unless it has
     /// the shape of a page that keeps the count (the old first rows moved
     /// down together, as many rows gone at the end) its keys are not
-    /// searched, and the answer is no.
+    /// searched, and the answer is no. Asked after [`Self::new_indices_of`]
+    /// the rows the list shows, which tells that shape.
     pub(crate) fn first_row_is_new(&self) -> bool {
         match &self.matched {
             Some(Pairing::Matched(m)) if m.start == 0 && self.new_len > m.end => {
@@ -267,15 +268,26 @@ impl ListDiff {
                             &old[..old.len() - m.end as usize],
                             &new[..new.len() - m.end as usize],
                         );
-                        // Where the old first row went: the pages' size. Known
-                        // already when the list measured that row.
-                        let Some(k) = self.new_indices_of(&[0])[0].map(|k| k as usize) else {
+                        // The page's size: every row that stayed moved down by
+                        // it, so any row looked up before tells. The first one
+                        // may never have been rendered, and would take a scan.
+                        // The cache holds no row of the unchanged tail, which
+                        // moved by none: when it is empty, no row the list
+                        // shows moved, and this is no page.
+                        let moved = m
+                            .sparse_cache
+                            .borrow()
+                            .iter()
+                            .find_map(|(&from, &to)| Some(to?.checked_sub(from)));
+                        let Some(Some(k)) = moved else {
                             return false;
                         };
+                        let k = k as usize;
                         // A reversal, a sort or a row moved to the top fails
                         // one of these; a page leaves `k` rows to search.
                         old.len() == new.len()
                             && k + 1 < new.len()
+                            && new[k] == old[0]
                             && new[k + 1] == old[1]
                             && new.last() == old.get(old.len() - 1 - k)
                             && !old[old.len() - k..].contains(&new[0])
@@ -1139,6 +1151,7 @@ mod tests {
     fn keys_diff_tells_a_page_that_keeps_the_count() {
         let first = |old: &[u64], new: &[u64]| {
             let diff = ListDiff::of_keys(old.into(), new.into()).unwrap();
+            diff.new_indices_of(&[0]);
             let first = diff.first_row_is_new();
             assert!(diff.is_lazy());
             first
@@ -1155,6 +1168,37 @@ mod tests {
         // The old first row gone, and a count that changed.
         assert!(!first(&old, &[7, 2, 3, 4, 5, 8]));
         assert!(!first(&old, &[7, 1, 2, 3]));
+    }
+
+    #[test]
+    fn a_page_is_told_from_any_row_looked_up() {
+        // The first row is new, and the old first row was not looked up.
+        let first = |new: &[u64], asked: &[u32]| {
+            let old: Vec<u64> = (0..20).collect();
+            let diff = ListDiff::of_keys(old.into(), new.into()).unwrap();
+            diff.new_indices_of(asked);
+            let first = diff.first_row_is_new();
+            let Some(super::Pairing::Matched(m)) = &diff.matched else {
+                panic!("a diff of keys");
+            };
+            // Nor is it now, and a row of the tail never goes in the cache.
+            let rows = 1..diff.old_len - m.end;
+            assert!(m.sparse_cache.borrow().keys().all(|i| rows.contains(i)));
+            first
+        };
+        // Two rows arrive and two go, above ten that stay last.
+        let page: Vec<u64> = [100, 101].into_iter().chain(0..8).chain(10..20).collect();
+        assert!(first(&page, &[7]));
+        // Rows of the tail did not move, and say nothing of the page.
+        let tail: Vec<u32> = [7].into_iter().chain(10..20).collect();
+        assert!(first(&page, &tail));
+        // A row that went says nothing either.
+        assert!(first(&page, &[7, 9]));
+        // Rows of the tail alone: nothing the list shows moved.
+        assert!(!first(&page, &tail[1..]));
+        // The first row gone and one more at the end.
+        let slid: Vec<u64> = (1..21).collect();
+        assert!(!first(&slid, &[7]));
     }
 
     #[test]
