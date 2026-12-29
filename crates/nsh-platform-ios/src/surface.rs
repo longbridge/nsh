@@ -1,5 +1,5 @@
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     io,
     ptr::NonNull,
     sync::{Arc, Condvar, Mutex, MutexGuard},
@@ -213,6 +213,9 @@ pub(crate) struct RootViewIvars {
     /// guide: from iOS 26 on, once a keyboard has shown
     /// ([`RootView::track_keyboard_guide`]).
     keyboard_guide_tracked: Cell<bool>,
+    /// What moves together with the keyboard ([`mark_keyboard`]), once one
+    /// has shown.
+    keyboard_marker: OnceCell<Retained<UIView>>,
     /// Whether the app is in use where the surface shows, as the
     /// notifications of its window's scene said last (the application's
     /// while it has none: [`RootView::observe_lifecycle`]).
@@ -508,6 +511,7 @@ impl RootView {
             keyboard: Cell::new((Keyboard::Hidden, 250.0)),
             keyboard_frame: Cell::new(None),
             keyboard_guide_tracked: Cell::new(false),
+            keyboard_marker: OnceCell::new(),
             lifecycle: Cell::new(lifecycle(mtm)),
             environment: Cell::new(None),
             appearance_set: Cell::new(false),
@@ -1169,6 +1173,7 @@ impl RootView {
                         curve: 0,
                         duration: 0.0,
                         start,
+                        marker: None,
                     },
                 );
             }
@@ -1189,6 +1194,11 @@ impl RootView {
                 curve,
                 duration,
                 start,
+                marker: Some(mark_keyboard(
+                    self,
+                    &self.ivars().keyboard_marker,
+                    self.mtm(),
+                )),
             },
         );
     }
@@ -1234,6 +1244,7 @@ impl RootView {
                 curve: 0,
                 duration: 0.0,
                 start: now,
+                marker: None,
             },
         );
         true
@@ -1296,7 +1307,7 @@ impl RootView {
         let busy = match mounter.get(self.mtm()).try_borrow_mut() {
             Ok(mut m) => {
                 if let Some(m) = m.as_mut() {
-                    m.keyboard_changed(height, motion);
+                    m.keyboard_changed(height, motion.clone());
                 }
                 false
             }
@@ -1304,10 +1315,11 @@ impl RootView {
         };
         let settled = mounter.clone();
         if busy {
+            let motion = MainThreadBound::new(motion, self.mtm());
             DispatchQueue::main().exec_async(move || {
                 let mtm = MainThreadMarker::new().expect("main queue");
                 if let Some(m) = mounter.get(mtm).borrow_mut().as_mut() {
-                    m.keyboard_changed(height, motion);
+                    m.keyboard_changed(height, motion.into_inner(mtm));
                 }
             });
         }
@@ -1508,6 +1520,37 @@ impl RootView {
             view.removeFromSuperview();
         }
     }
+}
+
+/// Has UIKit move a hidden view in `root` as it moves the keyboard, for what
+/// makes room to take its spring and start from ([`KeyboardMotion::aligned`]).
+/// `kept` holds the view from the first time on.
+///
+/// UIKit posts the keyboard's notification inside the animation that moves
+/// it, so a view changed here moves on the same spring, from the same moment.
+/// Outside of one (a keyboard that does not animate) the view just moves, and
+/// has no animation to read.
+///
+/// [`KeyboardMotion::aligned`]: crate::mount::KeyboardMotion::aligned
+fn mark_keyboard(
+    root: &UIView,
+    kept: &OnceCell<Retained<UIView>>,
+    mtm: MainThreadMarker,
+) -> Retained<UIView> {
+    let marker = kept.get_or_init(|| {
+        let marker = UIView::new(mtm);
+        marker.setHidden(true);
+        marker
+    });
+    // Not there yet, or removed with the views of the app before.
+    if marker.superview().is_none() {
+        root.addSubview(marker);
+    }
+    // Only the animation of the keyboard's last change is of interest.
+    marker.layer().removeAllAnimations();
+    // Any change will do.
+    marker.setCenter(CGPoint::new(0.0, 1.0 - marker.center().y));
+    marker.clone()
 }
 
 /// The navigation bar's heights, measured on the main thread when the engine
@@ -2264,6 +2307,22 @@ mod tests {
                 .inset(),
             192.0
         );
+    }
+
+    /// A surface that loads another app removes the views it showed, the
+    /// marker too. Out of the tree the marker would lose its animation before
+    /// the app's batch comes to read it.
+    #[test]
+    fn the_keyboards_marker_is_back_for_the_next_app() {
+        // SAFETY: the views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (root, kept) = (UIView::new(mtm), OnceCell::new());
+        for _ in 0..2 {
+            let marker = mark_keyboard(&root, &kept, mtm);
+            assert_eq!(marker.superview().as_deref(), Some(&*root));
+            assert_eq!(root.subviews().len(), 1);
+            marker.removeFromSuperview();
+        }
     }
 
     #[test]

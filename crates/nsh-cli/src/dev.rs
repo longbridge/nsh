@@ -1263,10 +1263,17 @@ mod tests {
     fn zero_allocates_a_port_and_an_explicit_port_is_kept() {
         let dir = std::env::temp_dir();
         let server = super::start_server(on_network(0), &dir, Default::default()).unwrap();
-        let port = server.local_addr().port();
-        assert_ne!(port, 0);
-        drop(server);
-        let server = super::start_server(on_network(port), &dir, Default::default()).unwrap();
+        let allocated = server.local_addr().port();
+        assert_ne!(allocated, 0);
+        // Not `allocated` again with its server stopped: a program that
+        // another test is starting may have the socket open too until it runs.
+        let (port, server) = (1024..allocated)
+            .rev()
+            .find_map(|port| {
+                let server = super::start_server(on_network(port), &dir, Default::default());
+                Some((port, server.ok()?))
+            })
+            .expect("a free port");
         assert_eq!(server.local_addr().port(), port);
     }
 
