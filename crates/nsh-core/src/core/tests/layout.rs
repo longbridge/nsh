@@ -1192,6 +1192,41 @@ fn a_view_put_back_and_released_is_not_the_next_one() {
     assert_eq!(seen.get(&10), Some(&true), "{seen:?}");
 }
 
+/// A view that moves to another one it follows animates its own frame
+/// alone (`follow.rs`): not when it came back in the commit, itself or with
+/// what it is in, but when only something else did.
+#[test]
+fn a_follower_that_comes_back_takes_its_frame_at_once() {
+    let follow = |id| Op::SetProp {
+        id: 20,
+        prop: Prop::Follow(Some(crate::element::FollowTarget::of_node(id))),
+    };
+    // Alone, it forgets the row it is at as it leaves: that row goes too.
+    let cases = [vec![(2, 4)], vec![(4, 20), (4, 6)], vec![(1, 12)]];
+    let animates = cases.map(|views| {
+        let mut c = region();
+        let mut ops = stacked(&[(20, 4, None)]);
+        ops.extend([
+            style_op(20, &[("position", StyleValue::Str("absolute"))]),
+            Op::SetProp {
+                id: 20,
+                prop: Prop::FollowTransition(Some(crate::LayoutTransition::new(
+                    crate::LayoutCurve::EaseOut,
+                    160.0,
+                ))),
+            },
+            follow(6),
+        ]);
+        motions(&mut c, ops);
+        let out = views.iter().map(|&(parent, id)| take_out(parent, id));
+        motions(&mut c, out.collect());
+        let back = views.iter().map(|&(parent, id)| put(parent, id, None));
+        let seen = motions(&mut c, back.chain([follow(10)]).collect());
+        seen.get(&20).copied()
+    });
+    assert_eq!(animates, [Some(false), Some(false), Some(true)]);
+}
+
 /// What only moves in the tree animates as it did: in its parent, to
 /// another, and taken out and put back in one commit.
 #[test]
