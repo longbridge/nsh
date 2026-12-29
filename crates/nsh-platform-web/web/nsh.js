@@ -6009,8 +6009,11 @@ class Player {
     // An element its link has no more characters for went with its old run.
     for (const link of links) link.kept = null;
     el._links = links.length ? links : null;
-    // What the next draw is compared with (`sameLinks`).
-    el._linkRuns = links.length ? runs : null;
+    // What the next draw is compared with (`sameLinks`), on texts with links
+    // only: a property more on every text's element makes drawing a plain one
+    // again slower (by 0.1 µs in Chromium on Linux).
+    if (links.length) el._linkRuns = runs;
+    else if (el._linkRuns) el._linkRuns = null;
     this.linkStops(el);
     if (!el._linkFocusListeners && links.some((l) => l.stop)) this.installLinkFocus(el);
     if (!el._linkHoverListeners && links.some((l) => l.events.has("onMouseEnter") || l.events.has("onMouseLeave"))) {

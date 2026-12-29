@@ -12926,6 +12926,18 @@ test("a link keeps its element as links come and go before it", () => {
   });
 });
 
+test("a text keeps the runs it was drawn with only while it has links", () => {
+  drawnText(({ text, draw }) => {
+    const plain = [[0, 0, "the guide", 0, 0]], linked = [[0, 0, "the guide", 0, 0, [[4, 9, 0]]]];
+    draw(plain, null);
+    assert.ok(!("_linkRuns" in text), "nothing more on the element of a text that has none");
+    draw(linked, [[10, ["onPress"], 1]]);
+    assert.equal(text._linkRuns, linked);
+    draw(plain, null);
+    assert.equal(text._linkRuns, null, "let go of with the links");
+  });
+});
+
 test("a run whose links hold other characters is drawn as a new text is", () => {
   const link = (node) => [node, ["onPress"], 1, `https://example.com/${node}`];
   const run = (text, parts, join = 0) => [0, 0, text, 0, 0, parts, null, null, false, null, join];
