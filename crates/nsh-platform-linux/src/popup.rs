@@ -993,19 +993,26 @@ pub(crate) fn any_open() -> bool {
     OPEN.with_borrow(|o| !o.is_empty())
 }
 
+/// The popup of its own `widget`, an overlay, is drawn in.
+fn popup_of(widget: &gtk::Widget) -> Option<Rc<Popup>> {
+    let view = widget.downcast_ref::<NshView>()?;
+    OPEN.with_borrow(|o| {
+        o.iter()
+            .find(|p| p.view.upgrade().as_ref() == Some(view))
+            .cloned()
+    })
+}
+
+/// Whether `widget` is an overlay drawn in a popup of its own.
+pub(crate) fn shows(widget: &gtk::Widget) -> bool {
+    popup_of(widget).is_some()
+}
+
 /// While `parent` (a root view) draws its children: `child`, an overlay
 /// with a popup of its own, is drawn into that popup instead (its render
 /// node, which GTK keeps while it does not change, recorded aside).
 pub(crate) fn capture(parent: &NshView, child: &gtk::Widget) -> bool {
-    let Some(view) = child.downcast_ref::<NshView>() else {
-        return false;
-    };
-    let popup = OPEN.with_borrow(|o| {
-        o.iter()
-            .find(|p| p.view.upgrade().as_ref() == Some(view))
-            .cloned()
-    });
-    let Some(popup) = popup else {
+    let Some(popup) = popup_of(child) else {
         return false;
     };
     let aside = gtk::Snapshot::new();
@@ -1278,6 +1285,41 @@ mod tests {
             window.set_visible(true);
             assert!(wait_until(|| surface.popups.ready(&surface.root)));
             assert!(!popover.get_visible());
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn a_canvas_past_the_window_is_in_sight_in_a_popup() {
+        gtk_test::run(|| {
+            let (surface, window, popover) = with_popup();
+            gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Frame {
+                        id: 2,
+                        frame: gtk_test::frame(500.0, 20.0, 80.0, 40.0),
+                    },
+                    MountItem::Create {
+                        id: 3,
+                        kind: nsh_core::ViewKind::Canvas,
+                    },
+                    MountItem::Insert {
+                        parent: 2,
+                        child: 3,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 3,
+                        frame: gtk_test::frame(10.0, 10.0, 16.0, 16.0),
+                    },
+                ],
+            );
+            let canvas = gtk_test::view(&surface, 3);
+            assert!(wait_until(|| popover.is_mapped() && canvas.width() > 0));
+            assert!(crate::canvas::in_sight(&canvas));
+            close(&surface, &popups_of(&surface.root)[0]);
+            assert!(!crate::canvas::in_sight(&canvas));
             window.destroy();
         });
     }

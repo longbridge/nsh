@@ -51,6 +51,12 @@ fn aligned(
     }
 }
 
+/// Whether `node` was laid out: its frame is a place in its parent.
+#[inline]
+fn has_frame(node: &super::Node) -> bool {
+    (node.created || node.culled) && node.layout.is_some() && valid(&node.frame)
+}
+
 /// Where a view is, from the last layout (`ref.measure()`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Measurement {
@@ -1160,6 +1166,39 @@ impl<M: TextEngine> Core<M> {
         self.measure_in_root(id).map(|(m, _)| m)
     }
 
+    /// The box view `id` takes up in its root view: from where
+    /// [`Self::measure`] places it, as large as the zoom of the scroll
+    /// views around it shows it (`Measurement::frame` keeps the size it is
+    /// laid out at). What is placed against the view goes by this.
+    pub(super) fn shown_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+        self.shown(self.key(id).ok()?).map(|(bounds, _)| bounds)
+    }
+
+    /// [`Self::shown_bounds`] of node `key`, with the scale it shows at.
+    pub(super) fn shown(&self, key: Key) -> Option<(Bounds<Points>, f32)> {
+        let node = &self.nodes[key as usize];
+        if !has_frame(node) {
+            return None;
+        }
+        let origin = self.page_origin(key);
+        // Detached (not in the tree): no position.
+        if !origin.in_tree {
+            return None;
+        }
+        let scale = origin.scale;
+        let size = node.frame.size;
+        Some((
+            Bounds {
+                origin: point(Points(origin.offset.0), Points(origin.offset.1)),
+                size: Size {
+                    width: size.width * scale,
+                    height: size.height * scale,
+                },
+            },
+            scale,
+        ))
+    }
+
     /// [`Self::measure`], with the size of the root view its page position
     /// is in (a window's content, a modal, the surface), from the same
     /// layout: what a view placed by where it is in its window compares
@@ -1167,7 +1206,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn measure_in_root(&self, id: NodeId) -> Option<(Measurement, Size<Points>)> {
         let key = self.key(id).ok()?;
         let node = &self.nodes[key as usize];
-        if !(node.created || node.culled) || node.layout.is_none() || !valid(&node.frame) {
+        if !has_frame(node) {
             return None;
         }
         let origin = self.page_origin(key);
@@ -1566,7 +1605,7 @@ impl<M: TextEngine> Core<M> {
                     x1 = x1.max(sx1);
                     y1 = y1.max(sy1);
                 }
-                if let Some(e) = c.rare().overflow {
+                if let Some(e) = c.rare.as_ref().and_then(|r| r.overflow) {
                     x0 = x0.min(f.origin.x.0 + e.origin.x.0);
                     y0 = y0.min(f.origin.y.0 + e.origin.y.0);
                     x1 = x1.max(f.origin.x.0 + e.origin.x.0 + e.size.width.0);
