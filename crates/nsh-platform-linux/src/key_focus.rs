@@ -823,6 +823,10 @@ pub(crate) fn press(
             .filter(|root| crate::keyboard::listens(surface, root))
             .map(|root| (root, true)),
     };
+    // Before any path runs the app's bindings.
+    if event.is_some_and(|event| crate::keymap::input_method_takes(surface, event)) {
+        return true;
+    }
     let Some((view, at_root)) = target else {
         // A native field (or no focus) has no view to notify: the app's
         // bindings first, then the menu's shortcuts, then Tab's traversal.
