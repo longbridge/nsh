@@ -12,7 +12,7 @@ use std::{collections::HashMap, ops::Range};
 
 use resvg::usvg::roxmltree::{Attribute, Document, NS_XML_URI, Node, NodeId};
 
-use super::{Expansion, SVG_NS, XLINK_NS, href};
+use super::{Expansion, SVG_NS, XLINK_NS, href, matching::Sheets};
 
 /// The resource elements whose content usvg lays out away from where it is
 /// written.
@@ -275,8 +275,6 @@ pub(super) struct References<'a, 'input> {
     /// The resources that have an id, in document order.
     pub(super) resources: Vec<Resource<'a, 'input>>,
     has_markers: bool,
-    /// Whether there is a `<style>`.
-    pub(super) has_styles: bool,
     known: Vec<Expansion>,
     /// The cuts made where the elements being expanded are, in that order.
     cuts: Vec<Cut>,
@@ -301,7 +299,8 @@ pub(super) struct References<'a, 'input> {
 }
 
 impl<'a, 'input> References<'a, 'input> {
-    pub(super) fn of(doc: &'a Document<'input>) -> Self {
+    /// Adds the elements to `sheets` too, which reads them at once.
+    pub(super) fn of(doc: &'a Document<'input>, sheets: &mut Sheets<'a, 'input>) -> Self {
         let mut this = Self {
             doc,
             ids: Vec::new(),
@@ -309,7 +308,6 @@ impl<'a, 'input> References<'a, 'input> {
             missed: false,
             resources: Vec::new(),
             has_markers: false,
-            has_styles: false,
             known: Vec::new(),
             cuts: Vec::new(),
             latest: [Named::default(); 32],
@@ -322,7 +320,9 @@ impl<'a, 'input> References<'a, 'input> {
             links: Vec::new(),
         };
         for node in doc.descendants() {
-            this.has_styles |= node.tag_name().name() == "style";
+            if node.is_element() {
+                sheets.add(node);
+            }
             if node.attributes().any(|attribute| attribute.name() == "id") {
                 this.add_ids(node);
             }
@@ -452,6 +452,15 @@ impl<'a, 'input> References<'a, 'input> {
             resource.href = linked;
         }
         &self.resources[index]
+    }
+
+    /// The element that a `<use>` of `id` copies.
+    pub(super) fn first(&mut self, id: &str) -> Option<Node<'a, 'input>> {
+        let missed = self.missed;
+        let first = self.named(id).first;
+        // Few ids take less to go through again than to make the table.
+        self.missed = missed;
+        self.target(first.checked_sub(1)?)
     }
 
     /// The element a [`Target::Id`] is.
@@ -812,7 +821,7 @@ mod tests {
     fn read<T>(body: &str, f: impl for<'a> FnOnce(&mut References<'a, '_>) -> T) -> T {
         let text = format!("{OPEN}{body}</svg>");
         let doc = xml(&text).unwrap();
-        let mut references = References::of(&doc);
+        let mut references = References::of(&doc, &mut Default::default());
         for node in doc.descendants().filter(Node::is_element) {
             references.element(node, node.tag_name().name(), false);
         }
@@ -1037,7 +1046,7 @@ mod tests {
                 "</g>".repeat(500)
             );
             assert_eq!(
-                check_text(&xml(&doc).unwrap()),
+                check_text(&xml(&doc).unwrap(), None),
                 Err(Error::TooManyNodes),
                 "{}",
                 &content[..20]
@@ -1050,6 +1059,9 @@ mod tests {
             "</g>".repeat(500),
             images.replace("feImage", "tref"),
         );
-        assert_eq!(check_text(&xml(&doc).unwrap()), Err(Error::TooManyNodes));
+        assert_eq!(
+            check_text(&xml(&doc).unwrap(), None),
+            Err(Error::TooManyNodes)
+        );
     }
 }

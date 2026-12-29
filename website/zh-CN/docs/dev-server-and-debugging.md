@@ -185,7 +185,8 @@ error iPhone 16 Pro: uncaught exception: TypeError: cannot read property 'id' of
           at Row (demos/Photos.tsx:18:22)
 ```
 
-`console.log` 像浏览器控制台一样格式化值：字符串原样输出，错误附带调用栈，函数显示名称，对象和数组输出为 JSON。宿主
+`console.log` 像浏览器控制台一样格式化值：字符串原样输出，错误附带调用栈，函数显示名称，对象和数组输出为 JSON。行内的
+ANSI 颜色（`\x1b[31m`）会显示在终端上，其他终端控制序列会被去掉。宿主
 未连接时，日志在 iOS 上写入 Xcode 控制台（由 Xcode 运行应用时），在 Android 上写入 `adb logcat`；打包后的应用的日志写入
 平台日志（[打包应用的日志](#a-packaged-apps-logs)）。
 

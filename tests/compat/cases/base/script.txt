@@ -4985,6 +4985,14 @@ tap text:mapType
 # The next choice has no closing delimiter and stays literal.
 expect Completed: use io; println.private(value,Map<K, V> | null ${2|a,b)
 expect Accepted: mapType
+expect Accepted count: 3
+# Picking a snippet choice replaces the stop without re-emitting onCompletionAccept.
+expect string
+tap text:string
+expect Completed: use io; println.private(value,string ${2|a,b)
+expect Accepted: mapType
+expect Accepted count: 3
+absent Map<K, V> | null
 # The fifth editor's diagnostics: the unnecessary code in its part's
 # style, the deprecated code (also a warning) struck through and underlined.
 style span:unused color #00ff00ff
@@ -5285,14 +5293,16 @@ expect Add new 0-0
 # its text.
 tap id:select
 expect Selected: true new 0-0 alpha
-# The second file comes from git diff --no-prefix. Its b/ is a directory.
+# Two mails of git format-patch. The part of a diff in the first message is
+# text; git applies the whole diff in the second, so it is a file too.
 # Each file has its own header and collapses independently.
 expect File 0 a.ts modified +1 -1
-expect File 1 b/a.ts added +1 -0
+expect File 1 notes.ts modified +1 -1
+expect File 2 b/a.ts added +1 -0
 expect BETA
 # The files, and their changes counted across them.
 tap id:files
-expect Files: a.ts@0 b/a.ts@1 hunks 0:0 1:1
+expect Files: a.ts@0 notes.ts@1 b/a.ts@2 hunks 0:0 1:1 2:2
 # A line's file and its number in that file, from either side; none past the last.
 tap id:line-info
 expect Line info: 1:1 0:2 null
@@ -5623,6 +5633,7 @@ expect Schema: doc,paragraph,text 0 doc
 expect Parse: 2 heading
 expect References: [Guide](/guide)
 expect Nested emphasis: Note[bold,italic]: save[bold]
+expect Beside CJK text: 注意：[bold]1~3天或5~7天[]
 expect Unicode spaces: true Plan bold
 expect Soft break: true bold true
 expect Marked punctuation: 点击[]“保存”[bold]继续[]
@@ -5853,6 +5864,7 @@ expect Text: More Inside
 expect Closed: detailsSummary,detailsContent
 expect Insert: details,horizontalRule,paragraph folds=1
 expect Without: threw
+expect Markdown: eq=true open=true closed=false head=true/true
 covers [nsh/base] Details
 covers [nsh/base] createRichEditor
 covers [nsh/base] StarterKit
@@ -5875,6 +5887,7 @@ expect Both: threw
 expect Duplicate: threw
 expect Classes: starterKit,doc,paragraph,heading,blockquote,bulletList,orderedList,listItem,taskList,taskItem,codeBlock,codeBlockHighlight,hardBreak,horizontalRule,image,bold,italic,strike,code,underline,link,highlight,subscript,superscript,textStyle,textAlign,history,trailingNode,typography,listKeymap
 expect Language: null rust true
+expect Pre-wrap HTML: "  a   b  " "Hello world" false
 covers [nsh/base] Blockquote
 covers [nsh/base] Bold
 covers [nsh/base] BulletList

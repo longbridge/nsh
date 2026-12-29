@@ -13,7 +13,7 @@ supplies padding, colors, borders and state feedback through `classes` and `styl
 |---|---|
 | `mod.rs` | The component: `DataTableProps`, `DataTableEvent`, `DataTableApi` (the ref's methods); the values: `DataTableAlign`, `DataTableSortDirection` (`PropEnum`s), `nsh_base::data_table::ColumnFixed` (`None` / `Left` / `Right`, following GPUI Kit's side naming), `DataTableColumn`, `DataTableColumnGroup`, `DataTableSort`, `DataTableSelection`, `DataTableRange`, `DataTableCell`, ... (`JsObject`s) |
 | `parts.rs` | The parts the app styles: one `parts!` list makes `DataTableClasses`, `DataTableStyles` and `DataTablePart` |
-| `data.rs` | `DataTableRows`: the rows from JS (arrays, or objects by the columns' keys) or from Rust a typed column at a time (`new`, `texts`, `numbers`, `bools`, as the core's `Rows::from_columns`), each field as a `Cell` |
+| `data.rs` | `DataTableRows`: the rows from JS (arrays, or objects by the columns' keys) or from Rust a typed column at a time (`new`, `texts`, `numbers`, `bools`, as the core's `Rows::from_columns`), each field as a `Cell`. A column has a place for every row; past 64 columns or so, one with few cells keeps them by row (`Filling`) |
 | `axis.rs` | `Axis`: one axis's real extent against the extent the scroll views get (see "Huge tables") |
 | `columns.rs` | `Columns`: the columns' order (a hidden column keeps its place), widths and prefix sums, the fixed ones, finding the column at an x, resizing, moving |
 | `selection.rs` | `Selection`, `Selectable` (gpui-component's `rowSelectable`, `columnSelectable`, `cellSelectable`), and `Nav`: what a key moves the selection to |
@@ -180,7 +180,12 @@ of 120 rows, formatting only the rows a new page brings.
 
 A range copy reads the supplied rows directly in display column order and writes empty fields for unloaded values.
 A rectangle uses the same 100,000-row limit as a column copy. It copies every selected column in each of the
-first 100,000 rows of the range.
+first 100,000 rows of the range. Multi-cell ranges up to 10,000 cells and 1 MiB of HTML (outside a terminal) write an
+HTML `<table style="white-space: pre-wrap;">` alongside TSV (`set_clipboard_item`) in one pass over `data` (empty
+cells as `<td></td>`, normal single-line cells as `<td>...</td>`, whitespace-only cells in `<p>`, and multiline cells
+in `<p><span>...<br style="mso-data-placement:same-cell">...</span></p>` so leading/trailing spaces, trailing breaks,
+and Excel multiline cells survive clipboard parsing). Ranges past either limit, single cells, 1×1 ranges, rows,
+columns, and terminals write plain text only; GPUI drops the HTML flavor and keeps plain text.
 
 ## Live data
 

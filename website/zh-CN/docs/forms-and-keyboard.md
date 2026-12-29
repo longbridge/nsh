@@ -335,7 +335,7 @@ input()
 | `SubmitBehavior::Submit` | `"submit"` | 触发提交事件，输入框保持焦点 | |
 | `SubmitBehavior::Newline` | `"newline"` | 插入换行（仅多行输入框） | 多行输入框 |
 
-设置了 `"submit"` 或 `"blurAndSubmit"` 的多行输入框像聊天输入框一样按回车发送，文本仍会自动换行；使用硬件键盘时（桌面、Mac、平板的外接键盘），Shift+Return 或 Option / Alt+Return 插入换行。用回车确认输入法的候选词（例如中文或日文输入）只会上屏，不会提交。
+设置了 `"submit"` 或 `"blurAndSubmit"` 的多行输入框像聊天输入框一样按回车发送，文本仍会自动换行；使用硬件键盘时（桌面、Mac、平板的外接键盘），Shift+Return 或 Option / Alt+Return 插入换行。在 Android 上，屏幕键盘的操作键负责发送，键盘自己输入的换行（支持 Shift 加回车的键盘）会插入文本。用回车确认输入法的候选词（例如中文或日文输入）只会上屏，不会提交。
 
 要切换到下一个字段，保存输入框的 ref（Rust 中是 `element_ref()` 和 `.element_ref(&r)`，TSX 中是 `ref`）并调用 `focus()`：
 

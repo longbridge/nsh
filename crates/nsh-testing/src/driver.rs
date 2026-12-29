@@ -65,11 +65,11 @@ pub(crate) trait Driver: Send {
         options: DragOptions,
     ) -> Result<(), String> {
         let _ = (selector, by, options);
-        Err("`dragAndHold` runs headless, on Linux and on iOS for now".into())
+        Err("`dragAndHold` runs headless, on Linux, Windows, iOS and Android for now".into())
     }
     /// Lifts the finger `drag_and_hold` left down.
     fn drop_held(&mut self) -> Result<(), String> {
-        Err("`drop` runs headless and on Linux for now".into())
+        Err("`drop` runs headless, on Linux, Windows, iOS and Android for now".into())
     }
     /// Several fingers at once, an action of each per tick (`app.touch`).
     fn touch(&mut self, pointers: &[crate::TouchPointer]) -> Result<(), String> {
