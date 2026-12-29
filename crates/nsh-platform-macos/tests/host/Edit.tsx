@@ -22,7 +22,8 @@ function App() {
       label: "Edit",
       submenu: [
         { role: "undo" }, { role: "redo" }, { type: "separator" },
-        { role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "selectAll" },
+        { role: "cut" }, { role: "copy" }, { role: "paste" },
+        { role: "paste", shortcut: "mod+shift+p" }, { role: "selectAll" },
       ],
     },
   ]);

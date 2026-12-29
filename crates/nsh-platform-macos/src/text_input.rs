@@ -2130,8 +2130,11 @@ macro_rules! define_text_view {
                     {
                         // Even validating Paste can consult the general pasteboard.
                         if let Some(clipboard) = cx.surface.upgrade().and_then(|s| s.test_clipboard()) {
-                            let enabled = self.isEditable() && (clipboard.item().is_some()
-                                || (!plain && clipboard.image().is_some()));
+                            let enabled = self.isEditable() && match clipboard.item() {
+                                Some(item) => !item.text.is_empty()
+                                    || (!plain && item.html.is_some_and(|html| !html.is_empty())),
+                                None => !plain && clipboard.image().is_some(),
+                            };
                             return objc2::runtime::Bool::new(enabled);
                         }
                         if !plain && cx.pastes_more() {
@@ -3863,7 +3866,7 @@ fn focus_pressed(text: &NSTextView) {
     }
 }
 
-fn secure_editor(view: &NSView) -> bool {
+pub(crate) fn secure_editor(view: &NSView) -> bool {
     view.downcast_ref::<NSTextView>()
         .and_then(|text| text.delegate())
         .is_some_and(|delegate| {

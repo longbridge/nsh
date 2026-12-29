@@ -63,11 +63,13 @@ test("the secure field editor pastes the test text and keeps its selection priva
   await app.type("id:masked", "a");
   await app.keyboard.press("mod+v");
   await app.waitFor("Masked length: 5, bound: false");
+  await app.keyboard.press("shift+mod+p");
+  await app.waitFor("Masked length: 9, bound: false");
   await app.keyboard.press("shift+mod+v");
-  await app.waitFor("Masked length: 9, bound: true");
+  await app.waitFor("Masked length: 13, bound: true");
   await app.keyboard.press("mod+a");
   await app.keyboard.press("mod+c");
   await app.keyboard.press("mod+x");
   expect(app.clipboard()).toBe("seed");
-  expect(app.shows("Masked length: 9, bound: true")).toBe(true);
+  expect(app.shows("Masked length: 13, bound: true")).toBe(true);
 });

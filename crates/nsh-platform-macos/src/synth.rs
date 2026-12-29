@@ -493,7 +493,7 @@ fn key_equivalent(window: &NSWindow, app: &NSApplication, event: &NSEvent) -> bo
 /// the key window's responders, and with none every item looks disabled
 /// once the menu has been validated; an item nothing answers does nothing
 /// when sent, and one the app disabled has an action nothing answers.
-fn menu_item(menu: &NSMenu, event: &NSEvent) -> Option<Retained<NSMenuItem>> {
+pub(crate) fn menu_item(menu: &NSMenu, event: &NSEvent) -> Option<Retained<NSMenuItem>> {
     let flags =
         event.modifierFlags() & (key_equivalent_modifiers() | NSEventModifierFlags::Function);
     let key = event
