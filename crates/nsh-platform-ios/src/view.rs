@@ -65,7 +65,7 @@ impl AppView {
     /// Creates an empty view; it resizes with its superview.
     pub fn new(mtm: MainThreadMarker, frame: CGRect, mut options: SurfaceOptions) -> AppView {
         // Its own, also with options cloned for several views.
-        options.orientations = Default::default();
+        options.asked = Default::default();
         let container = UIView::initWithFrame(UIView::alloc(mtm), frame);
         container.setAutoresizingMask(
             UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,

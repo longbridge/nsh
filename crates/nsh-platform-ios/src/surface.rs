@@ -141,11 +141,12 @@ impl MountSink for MainThreadSink {
         let error = error.clone();
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
-            // An app that never shows anything gives back the orientations
-            // the one before it left.
+            // An app that never shows anything gives back what the one
+            // before it left.
             if error.is_fatal()
                 && let Some(mounter) = mounter.get(mtm).borrow_mut().as_mut()
             {
+                mounter.give_back_left();
                 mounter.apply_orientations();
             }
             if let Some(handler) = on_error.get(mtm).borrow().as_ref() {
@@ -352,7 +353,7 @@ define_class!(
             self.ivars().lifecycle.set(self.scene_state());
             self.observe_scene_traits();
             if let Some(window) = self.window() {
-                self.ivars().options.orientations.moved_to(&window);
+                self.ivars().options.asked.moved_to(&window);
             }
             // Keys held through a window move lose their releases.
             if let Some(target) = self.target() {
@@ -1464,7 +1465,7 @@ impl RootView {
         if self.ivars().options.handoff {
             installed.hand_off();
         }
-        installed.ask_orientations(self.ivars().options.orientations.clone());
+        installed.ask_as(self.ivars().options.asked.clone());
         *self.ivars().images.borrow_mut() = Some(installed.image_caches());
         if self.ivars().options.fps || nsh_engine::perf::enabled_by_env() {
             installed.measure();
@@ -1633,9 +1634,9 @@ pub struct SurfaceOptions {
     /// Its apps are the one this process runs ([`crate::run_app`]), not
     /// embedded in another: they share the process's cookies and HTTP cache.
     pub(crate) own_app: bool,
-    /// The orientations its apps ask for, one after the other, on every
-    /// surface of the view.
-    pub(crate) orientations: crate::system::AskedOrientations,
+    /// What its apps ask of the controllers around the view, one after the
+    /// other, on every surface of the view.
+    pub(crate) asked: crate::system::Asked,
 }
 
 impl Default for SurfaceOptions {
@@ -1656,7 +1657,7 @@ impl Default for SurfaceOptions {
             handoff: false,
             content_culling: true,
             own_app: false,
-            orientations: Default::default(),
+            asked: Default::default(),
         }
     }
 }
@@ -1702,12 +1703,12 @@ impl Surface {
         mut options: SurfaceOptions,
     ) -> io::Result<Surface> {
         // Its own, also with options cloned for several surfaces.
-        options.orientations = Default::default();
+        options.asked = Default::default();
         Surface::in_view(mtm, app.into(), frame, options)
     }
 
-    /// [`Surface::new`] for an [`crate::AppView`], whose surfaces ask for
-    /// orientations as one.
+    /// [`Surface::new`] for an [`crate::AppView`], whose surfaces ask the
+    /// controllers around them as one.
     pub(crate) fn in_view(
         mtm: MainThreadMarker,
         app: App,
