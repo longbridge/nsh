@@ -216,32 +216,52 @@ test('Enter answers an alert over the host of a sandboxed iframe, and the field 
   p.views.set(1, p.root);
   p.apply([['c', 2, 'input'], ['in', 2, { multiline: false, editable: true }, null], ['i', 1, 2, null], ['f', 2, 0, 0, 200, 30]]);
   const field = p.view(2)._field;
+  let left = 0;
+  field.addEventListener('blur', () => { left++; });
+  let errors = 0;
+  addEventListener('error', () => { errors++; });
   let tries = 0;
   await until('the field has the focus', () => {
     if (document.activeElement === field) return true;
     if (tries++ % 25 === 0) parent.postMessage({ click: '100,15' }, '*');
   });
+  // As an app with an animation: it lays out whatever the host is at.
+  let odd = 0;
+  setInterval(() => { p.root.style.paddingTop = (odd ^= 1) + 'px'; document.body.offsetWidth; }, 2);
   // Not cancelable: a click of the ones above may still come.
   p.dialog(7, 'Title', 'Message', ['Cancel', 'OK'], ['cancel', 'default'], false, false);
   await until('the host lifts the frame', () => p.frameScale);
   // What the host does to the focus arrives after its answer.
   await pause();
+  await until('the alert has the focus', () => document.activeElement.textContent === 'OK');
   let pressed = false;
   addEventListener('keydown', () => { pressed = true; }, true);
   parent.postMessage({ enter: true }, '*');
   await until('Enter reaches the app', () => pressed);
   await pause();
-  parent.postMessage({ result: heard.join() + (document.activeElement === field ? ', field' : ', ' + document.activeElement.tagName) }, '*');
+  await until('the field has the focus again', () => document.activeElement === field);
+  // As the browser does when the user goes to another window.
+  dispatchEvent(new FocusEvent('blur'));
+  // To the alert: the app does not hear what the host does to the focus.
+  parent.postMessage({ result: heard.join() + ', left ' + left + ', errors ' + errors }, '*');
 </script>`;
     return `<!doctype html><body style="margin:0"><iframe sandbox="allow-scripts" style="width:300px;height:200px;border:0"></iframe>
 <script type="module">
   import { hostPlayerFrame } from '${module}';
   const frame = document.querySelector('iframe');
+  // The app sees the frame as it is before it is lifted and after it is put back, however short that is.
+  const settle = () => {
+    frame.offsetWidth;
+    for (const end = performance.now() + 100; performance.now() < end;);
+  };
+  const { showPopover, hidePopover } = frame;
+  frame.showPopover = () => { settle(); showPopover.call(frame); };
+  frame.hidePopover = () => { hidePopover.call(frame); settle(); };
   hostPlayerFrame(frame);
   addEventListener('message', (e) => {
     if (e.source === frame.contentWindow && !e.data.type) Object.assign(document.body.dataset, e.data);
   });
   frame.srcdoc = ${JSON.stringify(app).replaceAll('</script', '<\\/script')};
 </script>`;
-  }), '1, field');
+  }), '1, left 1, errors 0');
 });

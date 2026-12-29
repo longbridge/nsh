@@ -37,6 +37,7 @@ on:
       - "tests/compat/rust/generic-maps/native/**"
       - "tests/compat/rust/tagged-enum/native/**"
       - "crates/nsh-platform-android/java/com/longbridge/nsh/Native.java"
+      - "crates/nsh-platform-web/tests/native-exports.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/**"
@@ -136,6 +137,11 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --all-targets $PACKAGES -- -D warnings
+
+      # A crate built together with NSH can turn this feature on, and what
+      # NSH hands to QuickJS must then be `Send`.
+      - name: Check with quickjs-jit's `parallel`
+        run: cargo check -p nsh-js --features rquickjs/parallel
 
       - name: Test
         run: cargo test $PACKAGES

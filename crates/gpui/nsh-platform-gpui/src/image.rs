@@ -304,36 +304,6 @@ fn decode_still(bytes: &[u8], longest: u32) -> Result<Pixels, String> {
     ))
 }
 
-/// The natural size the header of `bytes` tells, turned as its EXIF
-/// orientation says (a photo taken sideways reports its upright size, as
-/// it is shown).
-fn upright(bytes: &[u8]) -> Option<Natural> {
-    use image::{ImageDecoder, metadata::Orientation};
-    let natural = Natural::of(bytes)?;
-    let Natural::Pixels(w, h) = natural else {
-        return Some(natural);
-    };
-    let orientation = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()
-        .and_then(|reader| reader.into_decoder().ok())
-        .and_then(|mut decoder| decoder.orientation().ok());
-    let turned = matches!(
-        orientation,
-        Some(
-            Orientation::Rotate90
-                | Orientation::Rotate270
-                | Orientation::Rotate90FlipH
-                | Orientation::Rotate270FlipH
-        )
-    );
-    Some(if turned {
-        Natural::Pixels(h, w)
-    } else {
-        natural
-    })
-}
-
 /// Draws an SVG, its longest side `longest` pixels (premultiplied RGBA),
 /// into one straight BGRA frame.
 fn decode_svg(bytes: &[u8], longest: u32) -> Result<Pixels, String> {
@@ -1209,7 +1179,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             &context,
             Priority::Prefetch,
             None,
-            Box::new(move |bytes| match bytes.map(|b| upright(&b)) {
+            Box::new(move |bytes| match bytes.map(|b| Natural::of(&b)) {
                 Ok(Some(natural)) => report(Ok(natural)),
                 Ok(None) => images()
                     .load(decode, Box::new(move |r| report(r.map(|(d, _)| d.natural))))
@@ -2324,9 +2294,8 @@ mod tests {
         // 5–8 turn the picture a quarter: its sides swap, as the decode's do.
         for orientation in 5..=8 {
             let bytes = jpeg_turned(orientation);
-            assert_eq!(Natural::of(&bytes), Some(Natural::Pixels(4, 2)));
             assert_eq!(
-                upright(&bytes),
+                Natural::of(&bytes),
                 Some(Natural::Pixels(2, 4)),
                 "{orientation}"
             );
@@ -2335,7 +2304,7 @@ mod tests {
         for orientation in 1..=4 {
             let bytes = jpeg_turned(orientation);
             assert_eq!(
-                upright(&bytes),
+                Natural::of(&bytes),
                 Some(Natural::Pixels(4, 2)),
                 "{orientation}"
             );

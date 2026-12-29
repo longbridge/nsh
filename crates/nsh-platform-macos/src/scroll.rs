@@ -4608,7 +4608,7 @@ fn rect_in(target: &NshView, rect: CGRect, scroll: &NshView) -> CGRect {
     let (mut x, mut y, mut scale) = (rect.origin.x, rect.origin.y, 1.0);
     let mut current = target.clone();
     while let Some(parent) = current.parent_view() {
-        let frame = current.ns().frame();
+        let frame = current.view_frame();
         let (ox, oy) = bounds_origin(&parent);
         let z = f64::from(zoom(&parent));
         x = (frame.origin.x + x - f64::from(ox)) * z;
@@ -4638,7 +4638,7 @@ fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshVie
             continue;
         }
         let bounds = rect_in(&view);
-        let (base, p, lims, dims) = {
+        let (base, p, lims, lead, dims) = {
             let state = view.state();
             let Some(s) = &state.scroll else { continue };
             let base = match s.live.phase {
@@ -4646,13 +4646,22 @@ fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshVie
                 Phase::Coast { x, y, .. } => Offset::new(x.target(), y.target()),
                 _ => pos(s),
             };
-            let dims = Offset::new(viewport(&state, true), viewport(&state, false));
-            (base, pos(s), limits(&state), dims)
+            // Between the content insets, where bars may float.
+            let inset = s.behavior.content_inset.map(|v| v.0);
+            let lead = Offset::new(inset.left, inset.top);
+            let dims = Offset::new(
+                viewport(&state, true) - inset.left - inset.right,
+                viewport(&state, false) - inset.top - inset.bottom,
+            );
+            (base, pos(s), limits(&state), lead, dims)
         };
         // Along both axes: the limits keep a view where it does not move.
         let reveal = |start: f64, len: f64, moved: f32, horizontal: bool| {
             // Pending animations count from where they are headed.
-            let start = start as f32 - moved - (base.along(horizontal) - p.along(horizontal));
+            let start = start as f32
+                - moved
+                - (base.along(horizontal) - p.along(horizontal))
+                - lead.along(horizontal);
             let end = Points(start + len as f32);
             let dim = Points(dims.along(horizontal));
             base.along(horizontal) + reveal_focus_delta(Points(start), end, dim).0

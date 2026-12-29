@@ -4,7 +4,14 @@
 // `detailsContent`), its `open` attribute, and the HTML it reads and
 // writes. Each line shows one result; its script checks each.
 import { Text, View, signal } from "nsh";
-import { Details, StarterKit, createRichEditor, insertContentAt } from "nsh/base";
+import {
+  Details,
+  StarterKit,
+  createRichEditor,
+  insertContentAt,
+  insertText,
+  setTextSelection,
+} from "nsh/base";
 
 const content = {
   type: "doc",
@@ -82,6 +89,42 @@ function App() {
       // `StarterKit` alone has no such node: the document does not fit.
       createRichEditor({ extensions: [StarterKit], content });
       return "made";
+    });
+    step("Markdown", () => {
+      const closedMd =
+        "<details>\n<summary>运行日志</summary>\n\n- Build succeeded\n- Tests passed\n\n</details>";
+      const extensions = [StarterKit.configure({ trailingNode: false }), Details];
+      const editor1 = createRichEditor({
+        extensions,
+        content: closedMd,
+        format: "markdown",
+      });
+      // Edit summary ("运行日志" occupies 2..6) and list ("Tests passed" ends at 42, then 45).
+      editor1.run(setTextSelection(6));
+      editor1.run(insertText(" v2"));
+      editor1.run(setTextSelection(45));
+      editor1.run(insertText(" (ok)"));
+      const exported = editor1.getMarkdown();
+      const editor2 = createRichEditor({
+        extensions,
+        content: exported,
+        format: "markdown",
+      });
+      const eq = JSON.stringify(editor2.getJSON()) === JSON.stringify(editor1.getJSON());
+      const openEditor = createRichEditor({
+        extensions,
+        content: closedMd.replace("<details>", "<details open>"),
+        format: "markdown",
+      });
+      const openMd = openEditor.getMarkdown();
+      const openDoc = createRichEditor({
+        extensions,
+        content: openMd,
+        format: "markdown",
+      }).getJSON() as { content: { attrs?: { open?: boolean } }[] };
+      const closedDoc = editor2.getJSON() as { content: { attrs?: { open?: boolean } }[] };
+      const head = `${openMd.startsWith("<details open>\n")}/${exported.startsWith("<details>\n")}`;
+      return `eq=${eq} open=${openDoc.content[0].attrs?.open} closed=${closedDoc.content[0].attrs?.open} head=${head}`;
     });
     lines.set(out);
   };

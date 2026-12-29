@@ -1546,6 +1546,43 @@ mod tests {
         assert!(compiling.export_names("nsh/base").is_none());
         assert!(compiling.export_names("nsh").is_some());
     }
+
+    /// The browser host serves these modules with an implementation of its
+    /// own, and an app that imports a name it lacks does not start there.
+    /// `browser-check.py` finds each name of this list in the browser, so an
+    /// export added here goes into the list, and into the browser with it.
+    #[test]
+    fn the_browser_is_checked_for_every_export() {
+        let table = super::ModuleTable::compiling(&[(&nsh_base::registry()).into()]);
+        let mut names: Vec<String> = nsh_core::js::NATIVE_MODULES
+            .iter()
+            // The command line writes the browser's from the extensions the app has.
+            .filter(|&&module| module != "nsh/extensions")
+            .chain(&["nsh/base"])
+            .flat_map(|module| {
+                let names = table.export_names(module).unwrap();
+                names
+                    .into_iter()
+                    .map(move |name| format!("{module} {name}"))
+            })
+            .collect();
+        names.sort();
+        let listed: Vec<&str> = include_str!("../../nsh-platform-web/tests/native-exports.txt")
+            .lines()
+            .collect();
+        let missing: Vec<_> = names
+            .iter()
+            .filter(|n| !listed.contains(&n.as_str()))
+            .collect();
+        let gone: Vec<_> = listed
+            .iter()
+            .filter(|l| !names.iter().any(|n| n == *l))
+            .collect();
+        assert!(
+            missing.is_empty() && gone.is_empty(),
+            "crates/nsh-platform-web/tests/native-exports.txt: add {missing:#?}, remove {gone:#?}"
+        );
+    }
 }
 
 #[cfg(test)]

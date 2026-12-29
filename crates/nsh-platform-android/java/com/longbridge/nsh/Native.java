@@ -424,7 +424,8 @@ final class Native {
     static native void pointerInput(long handle);
 
     /**
-     * Mouse event {@code kind} ({@code onMouseEnter}, {@code onMouseMove}, {@code onMouseLeave}) of
+     * Mouse event {@code kind} ({@code onMouseEnter}, {@code onMouseMove}, {@code onMouseLeave}, or a drag's
+     * {@code onFileDragOver}) of
      * view {@code id}: the pointer at ({@code x}, {@code y}) in it and at ({@code pageX},
      * {@code pageY}) in its root view (dp), with no button down; {@code modifiers}: 1 Ctrl, 2 Alt,
      * 4 Shift, 8 Meta; {@code pointer}: what hovers (0 touch, 1 pen, 2 mouse, as {@link #touch}'s; -1 none, the
@@ -644,10 +645,12 @@ final class Native {
      * floats in {@code coords}) and whether it changed. {@code samples}: the
      * samples a move merged before its own, oldest first, 7 doubles each:
      * the finger's index, pageX, pageY (dp), pressure, tiltX, tiltY and
-     * time. {@code time} and the samples' times: uptime ms.
+     * time, and with {@code placed} 2 more, locationX and locationY, for a
+     * finger whose view is transformed (without it they are as far from the
+     * page's as the finger's). {@code time} and the samples' times: uptime ms.
      */
     static native void touch(long handle, int phase, int[] ids, int[] targets, int[] pathLengths, int[] paths,
-            float[] coords, double[] samples, boolean[] changed, long time, int activated);
+            float[] coords, double[] samples, boolean placed, boolean[] changed, long time, int activated);
 
     static native boolean hasPan(long handle, int id);
 

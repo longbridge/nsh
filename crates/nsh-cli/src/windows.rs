@@ -229,12 +229,13 @@ pub(crate) fn package(
         && let Some(uses) = built.native_use.as_ref()
         && let Some(kit) = crate::runner_link::kit_for(&runner)
     {
-        let gates = crate::native_features::part_gates(
+        let mut gates = crate::native_features::part_gates(
             Some(uses),
             &config.features,
             Default::default(),
             crate::package::PackageTarget::Windows,
         );
+        gates.extend(crate::rust_app::extra_link_gates());
         if let Err(e) = crate::runner_link::ensure_linker(crate::runner_link::Os::Windows, &kit) {
             ui::warn(format!("could not add the runner's linker: {e:#}"));
         }
@@ -387,9 +388,11 @@ pub(crate) fn package(
 /// The uninstaller removes the app's login item (`Application.setLoginItem`:
 /// the value of the user's `Run` key named by the app's id) when it starts
 /// this installation's executable, and the app's notification registration
-/// (its AppUserModelID and toast activator keys), and what `nsh.json`
-/// `windows.removeOnUninstall` names of the app's data directory
-/// ([`uninstall_removes`]).
+/// (its AppUserModelID and toast activator keys), its links, file types and
+/// folders (`schemes`, `fileTypes`) that open with this installation's
+/// executable, and what `nsh.json` `windows.removeOnUninstall` names of the
+/// app's data directory ([`uninstall_removes`]). It closes the running app
+/// first, as the installer does.
 fn installer(
     out: &Path,
     config: &AppConfig,
@@ -406,6 +409,11 @@ fn installer(
     let arch = crate::msix::arch(&paths.exe).unwrap_or("x64");
     let script = inno_script(&InnoApp {
         name,
+        publisher: config
+            .windows
+            .publisher_display_name
+            .as_deref()
+            .unwrap_or(name),
         id,
         version,
         // Relative to the script, which Inno Setup resolves from its own
@@ -419,6 +427,8 @@ fn installer(
             .then(|| icon_rel.to_string_lossy().replace('/', "\\")),
         arch,
         removes: uninstall_removes(config, id),
+        schemes: config.app_links().schemes().to_vec(),
+        file_types: config.file_types(),
     });
     fs::write(script_path, script).with_context(|| format!("write {}", script_path.display()))?;
     let Some(iscc) = find_iscc() else {
@@ -532,6 +542,8 @@ fn esc(value: &str) -> String {
 /// What the installer script is made of.
 struct InnoApp<'a> {
     name: &'a str,
+    /// Who publishes the app, as Settings › Apps shows it.
+    publisher: &'a str,
     id: &'a str,
     version: &'a str,
     /// The packaged directory, relative to the script, installed as is.
@@ -547,6 +559,25 @@ struct InnoApp<'a> {
     /// What the uninstaller deletes besides the installation, as Inno
     /// Setup names it ([`uninstall_removes`]): written as is.
     removes: Vec<String>,
+    /// The URL schemes the app registers (`"schemes"`, checked).
+    schemes: Vec<String>,
+    /// The file types the app registers (`"fileTypes"`, checked), in the
+    /// order that numbers their ProgIDs.
+    file_types: Vec<nsh_core::file_type::FileType>,
+}
+
+/// The app `id` in the names of its ProgIDs and folder verb: as `sanitize`
+/// of `nsh-platform-windows`' `linking.rs` writes them.
+fn registry_name(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// The Inno Setup script of `app`.
@@ -562,6 +593,12 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     s.push_str(&format!("AppName={name}\n"));
     s.push_str(&format!("AppVersion={}\n", esc(app.version)));
     s.push_str(&format!("AppVerName={name} {}\n", esc(app.version)));
+    // Company names have quotes (`ООО "Ромашка"`). A directive keeps those in
+    // its value as they are and loses only a pair around the whole.
+    s.push_str(&format!(
+        "AppPublisher=\"{}\"\n",
+        app.publisher.replace('{', "{{")
+    ));
     s.push_str(&format!("DefaultDirName={{autopf}}\\{dir_name}\n"));
     s.push_str(&format!("DefaultGroupName={dir_name}\n"));
     s.push_str("DisableProgramGroupPage=yes\n");
@@ -650,6 +687,28 @@ fn inno_script(app: &InnoApp<'_>) -> String {
         "    Result := Copy(Buffer, 1, Size - 1);\n",
         "end;\n\n",
     ));
+    // An app may put a folder with a program it comes with on the user's
+    // `PATH`. Once the installation is gone, its folders lead nowhere.
+    s.push_str(concat!(
+        "procedure NshForgetPath(const App: String);\n",
+        "var\n  Path, Kept, Folder: String;\n  Start, Size: Integer;\nbegin\n",
+        "  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Path) then\n    Exit;\n",
+        "  Kept := Path + ';';\n",
+        "  Start := 1;\n",
+        "  while Start <= Length(Kept) do\n  begin\n",
+        "    Size := Pos(';', Copy(Kept, Start, Length(Kept)));\n",
+        "    Folder := RemoveQuotes(NshExpand(Copy(Kept, Start, Size - 1)));\n",
+        // A variable may stand for several folders: never the app's alone.
+        "    if (CompareText(Copy(AddBackslash(Folder), 1, Length(App)), App) = 0) and (Pos(';', Folder) = 0)\n",
+        "      and not DirExists(Folder) then\n",
+        "      Delete(Kept, Start, Size)\n",
+        "    else\n      Start := Start + Size;\n",
+        "  end;\n",
+        "  Delete(Kept, Length(Kept), 1);\n",
+        "  if Kept <> Path then\n",
+        "    RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Kept);\n",
+        "end;\n\n",
+    ));
     s.push_str(concat!(
         "function NshProgram(Command: String): String;\n",
         "var\n  Quote: Integer;\nbegin\n",
@@ -668,9 +727,81 @@ fn inno_script(app: &InnoApp<'_>) -> String {
         "    Delete(Result, 1, 4);\n",
         "end;\n\n",
     ));
+    // `CloseApplications` is Setup's: the uninstaller asks the Restart
+    // Manager itself. `RmForceShutdown` (1), as `CloseApplications=force`:
+    // an app that does not answer is ended. False when an app stays, as one
+    // running as administrator does.
+    s.push_str(concat!(
+        "function NshRmStart(var Session: DWORD; Flags: DWORD; Key: String): DWORD;\n",
+        "  external 'RmStartSession@rstrtmgr.dll stdcall uninstallonly';\n",
+        "function NshRmRegister(Session: DWORD; Files: UINT; var Names: String; Apps: UINT; App: DWORD; Services: UINT; Service: DWORD): DWORD;\n",
+        "  external 'RmRegisterResources@rstrtmgr.dll stdcall uninstallonly';\n",
+        "function NshRmShutdown(Session: DWORD; Flags: DWORD; Status: DWORD): DWORD;\n",
+        "  external 'RmShutdown@rstrtmgr.dll stdcall uninstallonly';\n",
+        "function NshRmEnd(Session: DWORD): DWORD;\n",
+        "  external 'RmEndSession@rstrtmgr.dll stdcall uninstallonly';\n\n",
+        "function NshClose(Exe: String): Boolean;\n",
+        "var\n  Session: DWORD;\n  Key: String;\nbegin\n",
+        "  Result := False;\n",
+        // CCH_RM_SESSION_KEY and the terminating null.
+        "  SetLength(Key, 33);\n",
+        "  if NshRmStart(Session, 0, Key) <> 0 then\n    Exit;\n",
+        "  if NshRmRegister(Session, 1, Exe, 0, 0, 0, 0) = 0 then\n",
+        "    Result := NshRmShutdown(Session, 1, 0) = 0;\n",
+        "  NshRmEnd(Session);\n",
+        "end;\n\n",
+        // Windows does not open a running executable for writing.
+        "function NshRuns(const Exe: String): Boolean;\n",
+        "begin\n",
+        "  Result := FileExists(Exe);\n",
+        "  if Result then\n  try\n",
+        "    TFileStream.Create(Exe, fmOpenReadWrite or fmShareDenyNone).Free;\n",
+        "    Result := False;\n",
+        "  except\n  end;\n",
+        "end;\n\n",
+    ));
+    // The links, file types and folders the app registers when it starts
+    // (`nsh-platform-windows`' `linking.rs`): a key goes when its command
+    // starts this installation's executable; another copy of the app, or
+    // another app that took the scheme, keeps its own.
+    let links = !app.schemes.is_empty() || !app.file_types.is_empty();
+    if links {
+        s.push_str(concat!(
+            "function NshForget(Key, Verb, Exe: String): Boolean;\n",
+            "var\n  Command: String;\nbegin\n",
+            "  Key := 'Software\\Classes\\' + Key;\n",
+            "  Result := RegQueryStringValue(HKEY_CURRENT_USER, Key + Verb, '', Command)\n",
+            "    and (CompareText(NshProgram(Command), Exe) = 0);\n",
+            "  if Result then\n",
+            "    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, Key);\n",
+            "end;\n\n",
+            // Other apps' ProgIDs, and what else the extension's key has, stay.
+            "procedure NshForgetExtension(Key, ProgId: String);\n",
+            "begin\n",
+            "  Key := 'Software\\Classes\\' + Key;\n",
+            "  RegDeleteValue(HKEY_CURRENT_USER, Key + '\\OpenWithProgids', ProgId);\n",
+            "  RegDeleteKeyIfEmpty(HKEY_CURRENT_USER, Key + '\\OpenWithProgids');\n",
+            "  RegDeleteKeyIfEmpty(HKEY_CURRENT_USER, Key);\n",
+            "end;\n\n",
+        ));
+    }
     s.push_str("procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);\n");
     s.push_str("var\n  Command, Exe: String;\nbegin\n");
+    s.push_str("  if CurUninstallStep = usPostUninstall then\n    NshForgetPath(AddBackslash(ExpandConstant('{app}')));\n");
     s.push_str("  if CurUninstallStep <> usUninstall then\n    Exit;\n");
+    s.push_str(&format!(
+        "  Exe := ExpandConstant('{{app}}') + '\\{exe}';\n"
+    ));
+    // Before anything is removed: an uninstall the user cancels here leaves
+    // the app installed whole.
+    s.push_str(&format!(
+        concat!(
+            "  while not NshClose(Exe) and NshRuns(Exe) do\n",
+            "    if SuppressibleMsgBox(FmtMessage(SetupMessage(msgUninstallAppRunningError), ['{}']), mbError, MB_OKCANCEL, IDCANCEL) <> IDOK then\n",
+            "      Abort;\n",
+        ),
+        pascal(app.name)
+    ));
     // The notification registration goes too (`nsh-platform-windows`'
     // `notifications.rs` writes it, `--nsh-unregister` removes the same
     // keys): otherwise Settings keeps listing the app and pressing an old
@@ -687,11 +818,35 @@ fn inno_script(app: &InnoApp<'_>) -> String {
             ));
         }
     }
+    // Schemes and extensions are checked: no `'` in them.
+    for scheme in &app.schemes {
+        s.push_str(&format!(
+            "  NshForget('{scheme}', '\\shell\\open\\command', Exe);\n"
+        ));
+    }
+    let class = registry_name(app.id);
+    for (n, file_type) in app.file_types.iter().enumerate() {
+        let prog_id = format!("{class}.{}", n + 1);
+        let forget = format!("NshForget('{prog_id}', '\\shell\\open\\command', Exe)");
+        if file_type.extensions.is_empty() {
+            s.push_str(&format!("  {forget};\n"));
+            continue;
+        }
+        s.push_str(&format!("  if {forget} then\n  begin\n"));
+        for extension in &file_type.extensions {
+            s.push_str(&format!(
+                "    NshForgetExtension('.{extension}', '{prog_id}');\n"
+            ));
+        }
+        s.push_str("  end;\n");
+    }
+    if app.file_types.iter().any(|t| t.is_folder()) {
+        s.push_str(&format!(
+            "  NshForget('Directory\\shell\\{class}', '\\command', Exe);\n"
+        ));
+    }
     s.push_str(&format!(
         "  if not RegQueryStringValue(HKEY_CURRENT_USER, '{run}', '{id}', Command) then\n    Exit;\n"
-    ));
-    s.push_str(&format!(
-        "  Exe := ExpandConstant('{{app}}') + '\\{exe}';\n"
     ));
     // The value as written or expanded names it: `RegQueryStringValue` does
     // not say whether it read a `REG_SZ` value, which the app reads as
@@ -1328,6 +1483,7 @@ mod tests {
     fn installer_scripts_install_per_user_and_upgrade_by_id() {
         let script = inno_script(&InnoApp {
             name: "Hopper {Lab}",
+            publisher: r#"Example "Lab" {Inc}"#,
             id: "com.example.hopper",
             version: "1.2.0",
             source: "Hopper {Lab}",
@@ -1336,9 +1492,12 @@ mod tests {
             icon: None,
             arch: "x64",
             removes: Vec::new(),
+            schemes: Vec::new(),
+            file_types: Vec::new(),
         });
         assert!(script.contains("AppId=com.example.hopper\n"));
         assert!(script.contains("AppName=Hopper {{Lab}\n"));
+        assert!(script.contains("AppPublisher=\"Example \"Lab\" {{Inc}\"\n"));
         assert!(script.contains("PrivilegesRequired=lowest\n"));
         assert!(script.contains(r"DefaultDirName={autopf}\Hopper {{Lab}"));
         assert!(script.contains(r#"Source: "Hopper {{Lab}\*""#));
@@ -1353,6 +1512,7 @@ mod tests {
     fn installer_scripts_emit_arm64_for_arm64_executables() {
         let script = inno_script(&InnoApp {
             name: "Hopper",
+            publisher: "Example",
             id: "com.example.hopper",
             version: "1.0.0",
             source: "Hopper",
@@ -1361,6 +1521,8 @@ mod tests {
             icon: None,
             arch: "arm64",
             removes: Vec::new(),
+            schemes: Vec::new(),
+            file_types: Vec::new(),
         });
         assert!(script.contains("ArchitecturesAllowed=arm64\n"));
         assert!(script.contains("ArchitecturesInstallIn64BitMode=arm64\n"));
@@ -1371,6 +1533,7 @@ mod tests {
     fn installer_scripts_keep_the_display_name_and_use_the_output_stem() {
         let script = inno_script(&InnoApp {
             name: "My?App",
+            publisher: "Example",
             id: "com.example.myapp",
             version: "1.0.0",
             source: "MyApp",
@@ -1379,6 +1542,8 @@ mod tests {
             icon: None,
             arch: "x64",
             removes: Vec::new(),
+            schemes: Vec::new(),
+            file_types: Vec::new(),
         });
         assert!(script.contains("AppName=My?App\n"));
         assert!(script.contains("UninstallDisplayName=My?App\n"));
@@ -1426,6 +1591,7 @@ mod tests {
     fn installer_scripts_delete_stale_optional_files_before_installing() {
         let script = inno_script(&InnoApp {
             name: "Hopper",
+            publisher: "Example",
             id: "com.example.hopper",
             version: "1.0.0",
             source: "Hopper",
@@ -1434,6 +1600,8 @@ mod tests {
             icon: None,
             arch: "x64",
             removes: Vec::new(),
+            schemes: Vec::new(),
+            file_types: Vec::new(),
         });
         let install_delete_start = script
             .find("\n[InstallDelete]\n")
@@ -1509,6 +1677,7 @@ mod tests {
         }
         let script = inno_script(&InnoApp {
             name: "Hopper",
+            publisher: "Example",
             id: "com.example.hopper",
             version: "1.0.0",
             source: "Hopper",
@@ -1517,6 +1686,8 @@ mod tests {
             icon: None,
             arch: "x64",
             removes: vec![r"{userappdata}\com.example.hopper\engine".into()],
+            schemes: Vec::new(),
+            file_types: Vec::new(),
         });
         assert!(script.contains("\n[UninstallDelete]\nType: filesandordirs; Name: \"{userappdata}\\com.example.hopper\\engine\"\n"), "{script}");
     }
@@ -1525,6 +1696,7 @@ mod tests {
     fn uninstalling_removes_the_notification_registration() {
         let script = inno_script(&InnoApp {
             name: "Hopper",
+            publisher: "Example",
             id: "com.example.o'hare",
             version: "1.0.0",
             source: "Hopper",
@@ -1533,6 +1705,8 @@ mod tests {
             icon: None,
             arch: "x64",
             removes: Vec::new(),
+            schemes: Vec::new(),
+            file_types: Vec::new(),
         });
         let code = &script[script.find("\n[Code]\n").expect("a [Code] section")..];
         let class = nsh_core::notifications::windows_registry::class_key("com.example.o'hare");
@@ -1550,9 +1724,114 @@ mod tests {
     }
 
     #[test]
+    fn uninstalling_removes_the_links_and_file_types_of_this_installation() {
+        let app = |file_types, schemes: &[&str]| InnoApp {
+            name: "Links",
+            id: "com.example.o'hare app",
+            version: "1.0.0",
+            source: "Links",
+            exe: "Links.exe",
+            setup: "Links-setup",
+            icon: None,
+            arch: "x64",
+            removes: Vec::new(),
+            schemes: schemes.iter().map(|s| (*s).to_owned()).collect(),
+            file_types: nsh_core::file_type::file_types_from_json(&file_types),
+        };
+        let script = inno_script(&app(
+            serde_json::json!([
+                { "name": "Note", "extensions": ["nshnote", "tar.gz"] },
+                { "name": "Folder", "contentTypes": ["public.folder"] },
+            ]),
+            &["nsh-links", "links2"],
+        ));
+        let step = &script[script
+            .find("procedure CurUninstallStepChanged")
+            .expect("the uninstall step")..];
+        // The names `nsh-platform-windows`' `linking.rs` writes; the
+        // extensions only with their type.
+        let removes = [
+            r"  NshForget('nsh-links', '\shell\open\command', Exe);",
+            r"  NshForget('links2', '\shell\open\command', Exe);",
+            r"  if NshForget('com.example.o_hare_app.1', '\shell\open\command', Exe) then",
+            "  begin",
+            "    NshForgetExtension('.nshnote', 'com.example.o_hare_app.1');",
+            "    NshForgetExtension('.tar.gz', 'com.example.o_hare_app.1');",
+            "  end;",
+            r"  NshForget('com.example.o_hare_app.2', '\shell\open\command', Exe);",
+            r"  NshForget('Directory\shell\com.example.o_hare_app', '\command', Exe);",
+        ]
+        .join("\n");
+        let at = step.find(&removes).unwrap_or_else(|| panic!("{step}"));
+        // Without a login item the step ends early: after the links.
+        assert!(
+            at < step
+                .find("  if not RegQueryStringValue(")
+                .expect("the login item")
+        );
+        assert!(
+            at > step
+                .find("  Exe := ExpandConstant")
+                .expect("the executable")
+        );
+        // Only what starts this installation's executable.
+        assert!(script.contains("and (CompareText(NshProgram(Command), Exe) = 0);\n  if Result then\n    RegDeleteKeyIncludingSubkeys("));
+        assert!(script.contains("RegDeleteKeyIfEmpty(HKEY_CURRENT_USER, Key);"));
+
+        let script = inno_script(&app(serde_json::json!([]), &[]));
+        assert!(!script.contains("NshForget"));
+    }
+
+    #[test]
+    fn registry_names_match_the_ones_the_app_writes() {
+        // The cases of `linking.rs`' `names_are_sanitized`.
+        assert_eq!(registry_name("com.example.app"), "com.example.app");
+        assert_eq!(registry_name("a\\b c"), "a_b_c");
+    }
+
+    #[test]
+    fn uninstalling_closes_the_app_before_it_removes_anything() {
+        let script = inno_script(&InnoApp {
+            name: "O'Hare",
+            id: "com.example.ohare",
+            version: "1.0.0",
+            source: "O'Hare",
+            exe: "O'Hare.exe",
+            setup: "O'Hare-setup",
+            icon: None,
+            arch: "x64",
+            removes: Vec::new(),
+            schemes: Vec::new(),
+            file_types: Vec::new(),
+        });
+        let step = &script[script
+            .find("procedure CurUninstallStepChanged")
+            .expect("the uninstall step")..];
+        let close = step
+            .find("  while not NshClose(Exe) and NshRuns(Exe) do\n")
+            .expect("closes the app");
+        assert!(
+            close
+                > step
+                    .find("<> usUninstall then\n    Exit;")
+                    .expect("the step")
+        );
+        assert!(close < step.find("RegDelete").expect("removes keys"));
+        assert!(step.contains("msgUninstallAppRunningError), ['O''Hare']), mbError, MB_OKCANCEL, IDCANCEL) <> IDOK then\n      Abort;\n"));
+        // The Restart Manager's functions are the uninstaller's only.
+        assert_eq!(
+            script
+                .matches("@rstrtmgr.dll stdcall uninstallonly';")
+                .count(),
+            4
+        );
+    }
+
+    #[test]
     fn uninstalling_removes_the_login_item_that_starts_this_installation() {
         let script = inno_script(&InnoApp {
             name: "O'Hare {Lab}",
+            publisher: "Example",
             id: "com.example.o'hare",
             version: "1.0.0",
             source: "O'Hare {Lab}",
@@ -1561,6 +1840,8 @@ mod tests {
             icon: None,
             arch: "x64",
             removes: Vec::new(),
+            schemes: Vec::new(),
+            file_types: Vec::new(),
         });
         let code = &script[script.find("\n[Code]\n").expect("a [Code] section")..];
         let run = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -1592,6 +1873,10 @@ mod tests {
         assert!(code.contains(&format!(
             "RegDeleteValue(HKEY_CURRENT_USER, '{run}', 'com.example.o''hare');"
         )));
+        // Its folders leave the user's `PATH` once they are gone, with a login
+        // item or without.
+        assert!(code.contains("  if CurUninstallStep = usPostUninstall then\n    NshForgetPath(AddBackslash(ExpandConstant('{app}')));\n  if CurUninstallStep <> usUninstall then\n    Exit;\n"));
+        assert!(code.contains("and not DirExists(Folder) then\n      Delete(Kept, Start, Size)\n"));
     }
 
     #[test]

@@ -14,19 +14,30 @@ use crate::{
     geometry::{Bounds, Point, Points, Size, point, rect},
     mount::MountItem,
     ops::{Command, NodeId, RevealOptions, ScrollAlignment},
+    platform::Os,
     props::EdgeInsets,
     text::TextEngine,
 };
 
 /// The offset that places the range `start..start + len` of a scroll
-/// view's content in its `viewport` as `align` says, from `offset`.
-fn aligned(start: f32, len: f32, viewport: f32, offset: f32, align: ScrollAlignment) -> f32 {
+/// view's content in its `viewport` as `align` says, from `offset`. For
+/// `Nearest` the viewport is what the content `inset` before and after leaves.
+fn aligned(
+    start: f32,
+    len: f32,
+    viewport: f32,
+    offset: f32,
+    align: ScrollAlignment,
+    inset: (Points, Points),
+) -> f32 {
     match align {
         ScrollAlignment::Start => start,
         ScrollAlignment::Center => start + (len - viewport) / 2.0,
         ScrollAlignment::End => start + len - viewport,
         // CSSOM View's "determine the scroll-into-view position".
         ScrollAlignment::Nearest => {
+            let (lead, trail) = (inset.0.0, inset.1.0);
+            let (start, viewport) = (start - lead, (viewport - lead - trail).max(0.0));
             let before = start < offset;
             let after = start + len > offset + viewport;
             if before == after {
@@ -38,6 +49,12 @@ fn aligned(start: f32, len: f32, viewport: f32, offset: f32, align: ScrollAlignm
             }
         }
     }
+}
+
+/// Whether `node` was laid out: its frame is a place in its parent.
+#[inline]
+fn has_frame(node: &super::Node) -> bool {
+    (node.created || node.culled) && node.layout.is_some() && valid(&node.frame)
 }
 
 /// Where a view is, from the last layout (`ref.measure()`).
@@ -1149,6 +1166,39 @@ impl<M: TextEngine> Core<M> {
         self.measure_in_root(id).map(|(m, _)| m)
     }
 
+    /// The box view `id` takes up in its root view: from where
+    /// [`Self::measure`] places it, as large as the zoom of the scroll
+    /// views around it shows it (`Measurement::frame` keeps the size it is
+    /// laid out at). What is placed against the view goes by this.
+    pub(super) fn shown_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+        self.shown(self.key(id).ok()?).map(|(bounds, _)| bounds)
+    }
+
+    /// [`Self::shown_bounds`] of node `key`, with the scale it shows at.
+    pub(super) fn shown(&self, key: Key) -> Option<(Bounds<Points>, f32)> {
+        let node = &self.nodes[key as usize];
+        if !has_frame(node) {
+            return None;
+        }
+        let origin = self.page_origin(key);
+        // Detached (not in the tree): no position.
+        if !origin.in_tree {
+            return None;
+        }
+        let scale = origin.scale;
+        let size = node.frame.size;
+        Some((
+            Bounds {
+                origin: point(Points(origin.offset.0), Points(origin.offset.1)),
+                size: Size {
+                    width: size.width * scale,
+                    height: size.height * scale,
+                },
+            },
+            scale,
+        ))
+    }
+
     /// [`Self::measure`], with the size of the root view its page position
     /// is in (a window's content, a modal, the surface), from the same
     /// layout: what a view placed by where it is in its window compares
@@ -1156,7 +1206,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn measure_in_root(&self, id: NodeId) -> Option<(Measurement, Size<Points>)> {
         let key = self.key(id).ok()?;
         let node = &self.nodes[key as usize];
-        if !(node.created || node.culled) || node.layout.is_none() || !valid(&node.frame) {
+        if !has_frame(node) {
             return None;
         }
         let origin = self.page_origin(key);
@@ -1367,12 +1417,22 @@ impl<M: TextEngine> Core<M> {
                     let settle = |to: f32, at: f32, (least, most): (f32, f32)| {
                         if to == at { at } else { to.clamp(least, most) }
                     };
+                    // The browser host keeps no room for the insets, and
+                    // Android's offsets count from after the one before.
+                    let clear = match self.components.environment.os {
+                        Os::Web | Os::Android => Default::default(),
+                        _ => inset,
+                    };
                     let to = if scroll.horizontal {
-                        let to = aligned(x, width, viewport.width.0, offset.0, options.horizontal);
-                        (settle(to, offset.0, x_range), offset.1)
+                        let (at, align) = (offset.0, options.horizontal);
+                        let clear = (clear.left, clear.right);
+                        let to = aligned(x, width, viewport.width.0, at, align, clear);
+                        (settle(to, at, x_range), offset.1)
                     } else {
-                        let to = aligned(y, height, viewport.height.0, offset.1, options.vertical);
-                        (offset.0, settle(to, offset.1, y_range))
+                        let (at, align) = (offset.1, options.vertical);
+                        let clear = (clear.top, clear.bottom);
+                        let to = aligned(y, height, viewport.height.0, at, align, clear);
+                        (offset.0, settle(to, at, y_range))
                     };
                     if to != offset {
                         scrolls.push((
@@ -1545,7 +1605,7 @@ impl<M: TextEngine> Core<M> {
                     x1 = x1.max(sx1);
                     y1 = y1.max(sy1);
                 }
-                if let Some(e) = c.rare().overflow {
+                if let Some(e) = c.rare.as_ref().and_then(|r| r.overflow) {
                     x0 = x0.min(f.origin.x.0 + e.origin.x.0);
                     y0 = y0.min(f.origin.y.0 + e.origin.y.0);
                     x1 = x1.max(f.origin.x.0 + e.origin.x.0 + e.size.width.0);
