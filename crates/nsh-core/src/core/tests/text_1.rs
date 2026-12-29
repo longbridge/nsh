@@ -3662,6 +3662,66 @@ fn inline_attachment_keeps_its_frame_inside_the_space_left_for_it() {
 }
 
 #[test]
+fn inline_attachment_is_placed_when_refitting_preserves_its_slot() {
+    let mut c = core();
+    let mut ops = text_block(2, "");
+    ops.push(style_op(2, &[("width", StyleValue::Number(100.0))]));
+    ops.extend(styled_view(
+        4,
+        2,
+        &[
+            ("maxWidth", StyleValue::Number(100.0)),
+            ("marginHorizontal", StyleValue::Str("10%")),
+        ],
+    ));
+    ops.extend(styled_view(
+        5,
+        4,
+        &[
+            ("width", StyleValue::Number(120.0)),
+            ("height", StyleValue::Number(12.0)),
+        ],
+    ));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    // The initial 100 points become 10 + 80 + 10 on the final pass.
+    assert_eq!(
+        text_item(&batch).unwrap().attachments[0].width,
+        Points(100.0)
+    );
+    let frame = frame_of(&batch, 4).unwrap();
+    assert_eq!(frame.origin.x, Points(10.0));
+    assert_eq!(frame.size.width, Points(80.0));
+}
+
+#[test]
+fn inline_attachment_auto_width_rounds_from_the_resolved_left_margin() {
+    let mut c = core();
+    let mut ops = text_block(2, "");
+    ops.push(style_op(2, &[("width", StyleValue::Number(105.0))]));
+    ops.extend(styled_view(
+        4,
+        2,
+        &[("marginHorizontal", StyleValue::Str("10%"))],
+    ));
+    ops.extend(styled_view(
+        5,
+        4,
+        &[
+            ("width", StyleValue::Number(84.0)),
+            ("height", StyleValue::Number(12.0)),
+        ],
+    ));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        text_item(&batch).unwrap().attachments[0].width,
+        Points(105.0)
+    );
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x, Points(11.0));
+}
+
+#[test]
 fn inline_attachment_margins_round_at_the_edges_of_the_view() {
     let mut c = core();
     let mut ops = text_block(2, "");

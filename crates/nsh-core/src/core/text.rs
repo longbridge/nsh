@@ -1095,7 +1095,9 @@ impl<M: TextEngine> Core<M> {
         self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
         resized = resized || moved && self.baselines_moved(key, l);
         if resized {
-            self.mark(key, dirty::TEXT_BUILD);
+            // The final layout was deferred even if the new margins and
+            // view width add up to the same placeholder as before.
+            self.mark(key, dirty::TEXT_BUILD | dirty::TEXT_MOUNT);
             self.attachments_resized = true;
         }
         resized
@@ -1190,6 +1192,9 @@ impl<M: TextEngine> Core<M> {
                 // Max-content layout had no width to resolve percentages against.
                 let mut laid = *self.layout.unrounded_layout(layout);
                 if (laid.margin.left, laid.margin.right) != (margin.left, margin.right) {
+                    // Keep the root's inset and round both edges from
+                    // the resolved origin, as for a definite width.
+                    laid.location.x += margin.left - laid.margin.left;
                     laid.margin.left = margin.left;
                     laid.margin.right = margin.right;
                     self.layout.set_unrounded(layout, laid);
