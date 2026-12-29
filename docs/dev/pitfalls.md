@@ -820,7 +820,7 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Android, damage of a small animation**: hwui redraws only what changed (the damage of each frame,
   `CanvasContext::computeDirtyRect`), but two things made it the whole scroll view or window on every frame of one
   sweeping progress bar. A node that does not clip to its bounds damages everything up to the nearest one that does
-  (`RenderNode::damageSelf`), and boxes draw their children unclipped, as CSS's `overflow: visible` does
+  (`RenderNode::damageSelf`), and ordinary boxes draw their children unclipped, as CSS's `overflow: visible` does
   (`setClipChildren(false)`, which sets every child's `clipToBounds`). A box therefore clips its children when all
   of them draw only inside their bounds (no outer shadow, outline, filter or elevation) and lie inside it or under its
   `overflow: hidden` (`Box.recheck`): that clips nothing. A canvas or an image does; a box does when its children
@@ -1194,9 +1194,10 @@ Things that were found the hard way. Read the section of the area you change bef
   stick to the window (`handleResumeActivity` hands the view root its own attributes back), so `VideoBox` clears it while the window is
   hidden; a player plays on in the background, so `VideoBox` pauses it as the activity stops (`NshView.stopped`), unless its
   `audioSession` says it is to be heard there; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
-- **Android, native views draw unclipped**: boxes do not clip their children, so a view whose `onDraw` calls
-  `Canvas.drawColor` fills the window, not its own bounds. A `WebView` does until its page first paints: `WebBox.Page` clips
-  its canvas itself.
+- **Android, native component views clip to their box**: ordinary boxes do not clip their children, so a view whose
+  `onDraw` calls `Canvas.drawColor` would fill the window, not its own bounds. A registered component's `ComponentBox`
+  clips its view to the box bounds like any Android parent unless the element's explicit `overflow: "visible"`
+  (`.overflow_visible()`) lets it draw past the box. A `WebView` clips its own canvas (`WebBox.Page`).
 - **A web view answers every frame of a page**: script message handlers and Android's JavaScript interfaces reach
   `<iframe>`s too, also where the script using them is injected into the page only. Check `WKFrameInfo.isMainFrame`
   (`nsh-platform-apple`'s `web_frame.rs`), or have the page's script use a secret no page can read (`bridge`: the
