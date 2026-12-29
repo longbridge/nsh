@@ -535,7 +535,8 @@ views that report it:
   `ERR_NSH_TEST_UNSUPPORTED` (`Native::drop_at`'s default uses the same code). The headless hold advances display
   frames and dispatches the
   press's long-press deadline from the original down; stationary zero-displacement holds stay on pointer down without
-  sending a synthetic move. iOS keeps its synthesized finger down until `drop_at`,
+  sending a synthetic move. Headless adds release rest only to a moved drag, never to a stationary hold.
+  iOS keeps its synthesized finger down until `drop_at`,
   which lifts it at rest, as a finger held still does: a gesture it moved ends with no speed left. On iOS a drag that
   starts at the screen's edge comes in over it, so screen edge pans and the system back swipe see it as a real one.
   The agent owns the held endpoint, and a following drag or close releases it.

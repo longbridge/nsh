@@ -25,6 +25,43 @@ test("activeStyle activates on ordinary and pressable views during dragAndHold a
   expect(app.texts()).toContain("presses=1 longs=0 responder=0 startResponder=0");
 });
 
+test("a held drag rests on release only if it moved", async () => {
+  const app = await open("./Pressed.tsx", { clock: {} });
+  app.clock!.pause();
+
+  await app.dragAndHold("id:removable", { x: 0, y: 0 }, { hold: 0 });
+  const heldAt = performance.now();
+  try {
+    // The long press is due at 80 ms, not yet at 40 ms.
+    await app.clock!.runFor(40);
+  } finally {
+    await app.drop();
+  }
+  expect(Math.abs(performance.now() - heldAt - 40)).toBeLessThan(0.01);
+  expect(app.texts()).toContain("presses=1 longs=0 responder=0 startResponder=0");
+
+  // Starting a new drag implicitly releases the previous stationary hold.
+  await app.dragAndHold("id:removable", { x: 0, y: 0 }, { hold: 0 });
+  const nextHeldAt = performance.now();
+  try {
+    await app.dragAndHold("id:plain", { x: 0, y: 0 }, { hold: 0 });
+  } finally {
+    await app.drop();
+  }
+  expect(performance.now()).toBe(nextHeldAt);
+  expect(app.texts()).toContain("presses=2 longs=0 responder=0 startResponder=0");
+
+  await app.dragAndHold("id:plain", { x: 24, y: 0 }, { hold: 0 });
+  const movedAt = performance.now();
+  try {
+    await app.clock!.runFor(40);
+  } finally {
+    await app.drop();
+  }
+  // A moved drag still rests for the 100 ms velocity window in total.
+  expect(Math.abs(performance.now() - movedAt - 100)).toBeLessThan(0.01);
+});
+
 test("activeStyle clears when a drag moves past press slop", async () => {
   const app = await open("./Pressed.tsx");
 

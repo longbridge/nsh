@@ -121,9 +121,9 @@ impl Headless {
 
     /// The step `drop()`: the finger [`Self::drag_and_hold`] left down
     /// lifts where it is, at rest as a finger held still: the app's time
-    /// since the drag left it down (a `wait`) passed for it, and it rests
-    /// out what that lacks of [`REST`] first, so its touch comes that much
-    /// after its last move and the gesture ends with no speed.
+    /// since the drag left it down (a `wait`) passed for it. A moving
+    /// drag rests out what that lacks of [`REST`] first, so it lifts with
+    /// no speed. A stationary hold needs no added rest.
     pub fn drop_held(&mut self) -> Result<(), String> {
         self.step(String::from("drop()"));
         if self.finger.is_none() {
@@ -136,11 +136,13 @@ impl Headless {
     /// Lifts the finger [`Self::drag_and_hold`] left down, at rest
     /// ([`Self::drop_held`]).
     fn held_finger_lifted(&mut self) {
-        // It rests out what it lacks still down, so a long press due
-        // meanwhile comes first.
+        // Only a moved drag needs to rest out its velocity window. A
+        // stationary hold has no velocity to settle, and adding time on
+        // release could fire a long press that was not yet due.
         let still = self
             .finger
             .as_ref()
+            .filter(|finger| finger.moved)
             .and_then(|finger| finger.held_at)
             .map(|at| self.clock.now().saturating_duration_since(at));
         if let Some(lacking) = still
