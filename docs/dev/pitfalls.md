@@ -910,7 +910,9 @@ Things that were found the hard way. Read the section of the area you change bef
   frame's real draw, advancing `OverScroller` multiple times per VSync (and multiplying fling speed or causing
   large single-frame jumps on OEM scrollers that step per `computeScrollOffset()` call). `ScrollBox`'s `VScroll`,
   `HScroll` and `ZScroll` return early from `computeScroll()` while `Backdrop.recording` is true
-  (`ScrollBox.recordingBackdrop`).
+  (`ScrollBox.deferBackdropScroll`), then re-invalidate via `ScrollBox.flushDeferredScroll` once the recording
+  clears dirty flags (in `dispatchDraw` for `ZScroll`, because a `FrameLayout` with no background keeps
+  `PFLAG_SKIP_DRAW` and Android skips `draw(Canvas)`).
 - **Android, covered `StackBox` screens and pop transitions**: HWUI drops the display list of a RenderNode no longer
   drawn, and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible`
   calls `invalidateSelf`. `Decor.setVisible` does not invalidate (#519), and `StackBox` slides both screens as

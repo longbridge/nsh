@@ -1,4 +1,4 @@
-import { mount, Scroll, signal, Text, View } from "nsh";
+import { mount, Scroll, type ScrollRef, signal, Text, View } from "nsh";
 
 // Run via backdrop-scroll-fling.test.tsx (--target android, API 31+):
 // A vertical scroll view covered by stacked blurred overlays reports each fling's
@@ -6,8 +6,12 @@ import { mount, Scroll, signal, Text, View } from "nsh";
 // 4 ms burst (multiple computeScroll calls in one VSync frame).
 function App() {
   const blur = signal(true);
+  const zoom = signal(false);
+  const scale = signal("1.0");
   const report = signal("ready");
 
+  let scroller: ScrollRef | undefined;
+  let seq = 0;
   let dragEndTime = 0;
   let dragEndY = 0;
   let lastY = 0;
@@ -19,16 +23,49 @@ function App() {
   return (
     <View class="flex-1 flex-col bg-white">
       <View class="flex-row items-center gap-2 px-3 pb-2" style={{ paddingTop: 48 }}>
-        <View testID="toggle" onPress={() => blur.set(!blur())}>
+        <View
+          testID="toggle"
+          onPress={() => {
+            blur.set(!blur());
+            dragEndTime = 0;
+            report.set("ready");
+          }}
+        >
           <Text testID="mode">{blur() ? "blur:on" : "blur:off"}</Text>
+        </View>
+        <View
+          testID="zoom"
+          onPress={() => {
+            zoom.set(!zoom());
+            scale.set("1.0");
+            dragEndTime = 0;
+            report.set("ready");
+          }}
+        >
+          <Text testID="zoom-mode">{zoom() ? "zoom:on" : "zoom:off"}</Text>
+        </View>
+        <View
+          testID="zoom2"
+          onPress={() => {
+            scroller?.zoomTo({ scale: 2, x: 0, y: 0, animated: false });
+            dragEndTime = 0;
+            report.set("ready");
+          }}
+        >
+          <Text testID="scale">{`scale:${scale()}`}</Text>
         </View>
         <Text testID="report">{report()}</Text>
       </View>
       <View class="relative flex-1 min-h-0">
         <Scroll
+          ref={(node) => (scroller = node)}
           testID="page"
           class="flex-1"
+          minimumZoomScale={1}
+          maximumZoomScale={zoom() ? 3 : 1}
           onScroll={(e) => {
+            const s = e.zoomScale.toFixed(1);
+            if (s !== scale()) scale.set(s);
             const y = e.offset.y;
             if (dragEndTime > 0) {
               const step = Math.abs(y - lastY);
@@ -56,7 +93,7 @@ function App() {
               if (count > maxBurst) maxBurst = count;
             }
             report.set(
-              `dist:${distance} dur:${duration} events:${times.length} burst:${maxBurst} maxStep:${Math.round(maxStep)}`,
+              `dist:${distance} dur:${duration} events:${times.length} burst:${maxBurst} maxStep:${Math.round(maxStep)} seq:${++seq}`,
             );
             dragEndTime = 0;
           }}
