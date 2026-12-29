@@ -379,6 +379,7 @@ fn invoked(number: u32, button: Option<String>) {
             crate::window::reopen(&surface);
         } else if let Some(window) = surface.root.root().and_downcast::<gtk::Window>() {
             // An embedding host's window holds the view.
+            crate::window::forget_minimized(&window);
             crate::window::present_with(&window, token);
         }
     }

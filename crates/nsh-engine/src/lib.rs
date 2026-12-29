@@ -7734,11 +7734,12 @@ fn trace_phases(phases: &nsh_core::CommitPhases) -> String {
 fn trace_work(work: &nsh_core::WorkCounts) -> String {
     format!(
         "work: layouts {} computed / {} cached, texts {} measured / {} cached, \
-         class styles {} resolved / {} cached, {} list cells bound",
+         {} typeset, class styles {} resolved / {} cached, {} list cells bound",
         work.layouts,
         work.layout_cache_hits,
         work.text_measures,
         work.text_cache_hits,
+        work.text_prepares,
         work.style_cache_misses,
         work.style_cache_hits,
         work.list_binds,

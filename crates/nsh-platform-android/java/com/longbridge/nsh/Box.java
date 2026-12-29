@@ -249,6 +249,15 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      */
     boolean rowsLayer;
 
+    /**
+     * Its {@code pointerEvents} and accessibility role. A table's rows are a row group that is none, or box-none: the
+     * core mounts that, with none on the views beside, once a view in a cell sets a value of its own.
+     */
+    void setPointerEvents(int value, int role) {
+        pointerEvents = value;
+        rowsLayer = (value == 1 || value == 2) && role == A11y.ROLE_ROW_GROUP;
+    }
+
     /** {@link A11y#saysSteps} of its properties: services hear what is in it from it ({@link Mounter#saidAround}). */
     boolean saysSteps;
 
@@ -287,6 +296,21 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     static boolean explores(MotionEvent e) {
         return e.isFromSource(android.view.InputDevice.SOURCE_TOUCHSCREEN)
                 && e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER;
+    }
+
+    /**
+     * Whether hover {@code e} is a finger's that explores {@code v} in a table's rows ({@link #rowsLayer}). None and
+     * box-none do not keep it out there: they are about the pointer, which the scroll view over the rows takes. A view
+     * hidden from services (one that fades out after its removal, {@code Mounter.retire}) stays out of its way.
+     */
+    static boolean exploresRows(View v, MotionEvent e) {
+        if (!explores(e)) return false;
+        for (Object at = v; at instanceof View; at = ((View) at).getParent()) {
+            View view = (View) at;
+            if (view.getImportantForAccessibility() == IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS) return false;
+            if (view instanceof Box && ((Box) view).rowsLayer) return ((Box) view).rowsScroll() != null;
+        }
+        return false;
     }
 
     boolean clip;
@@ -1887,7 +1911,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      *
      * A table's rows are read where a finger explores them, though they
      * take no pointer: the scroll view over them lets that hover through
-     * (ScrollBox.dispatchHoverEvent), and rowsLayer passes it to them.
+     * (ScrollBox.dispatchHoverEvent), and exploresRows to what is in them.
      */
 
     /** The last hover this box passed on, to its children or itself, was not an exit. */
@@ -2002,7 +2026,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     private boolean dispatchHoverRouted(MotionEvent e) {
         boolean exit = e.getActionMasked() == MotionEvent.ACTION_HOVER_EXIT;
-        if (pointerEvents == 1 && !(rowsLayer && explores(e))) {
+        if (pointerEvents == 1 && !exploresRows(this, e)) {
             if (!hoverPassed) return false;
             hoverPassed = false;
             if (exit) return super.dispatchHoverEvent(e);
@@ -2023,7 +2047,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     public boolean onHoverEvent(MotionEvent e) {
         int action = e.getActionMasked();
         boolean exit = action == MotionEvent.ACTION_HOVER_EXIT;
-        if (pointerEvents == 2) {
+        if (pointerEvents == 2 && !exploresRows(this, e)) {
             if (!hoverSelf) return false;
             hoverSelf = false;
             if (exit) return super.onHoverEvent(e);
@@ -2462,7 +2486,6 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     }
 
     private void track(MotionEvent e) {
-        if (velocity == null) return;
         MotionEvent screen = MotionEvent.obtain(e);
         screen.setLocation(e.getRawX(), e.getRawY());
         velocity.addMovement(screen);
@@ -2640,6 +2663,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 }
                 return true;
             case MotionEvent.ACTION_MOVE: {
+                // The DOWN went to a child that has since left the touch: it was removed, or a second finger made this
+                // box take over (onInterceptTouchEvent).
+                if (velocity == null) velocity = VelocityTracker.obtain();
                 track(e);
                 if (transforming && e.getPointerCount() >= 2) {
                     moveTransform(e, 1);

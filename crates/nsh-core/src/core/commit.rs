@@ -370,6 +370,14 @@ impl<M: TextEngine> Core<M> {
             self.layout_cells();
             for key in relaid {
                 self.emit_frames(key);
+                // The walk stops at the boundary, whose parent may not have
+                // been laid out again. The boundary's own area, if it
+                // changed, is the last item the walk mounts.
+                if let Some(MountItem::Overflow { id, .. }) = self.mount.last()
+                    && *id == self.nodes[key as usize].id
+                {
+                    self.queue_parent_overflow(key);
+                }
             }
             if !commit_anchors.is_empty() {
                 self.keep_resize_anchors(commit_anchors);
@@ -686,7 +694,11 @@ impl<M: TextEngine> Core<M> {
                             clipboard.set_item(Some(item.clone()));
                             self.answer_clipboard_write(crate::element::ClipboardWrite::Written);
                         }
-                        Command::SetClipboardImage(_) => clipboard.set_item(None),
+                        Command::SetClipboardImage(uri) => {
+                            if let Some(image) = crate::platform::clipboard::kept_image(uri) {
+                                clipboard.set_image(image);
+                            }
+                        }
                         Command::ReadClipboard {
                             id: request,
                             has_only,
@@ -699,8 +711,20 @@ impl<M: TextEngine> Core<M> {
                             };
                             self.answer_clipboard(*request, answer);
                         }
-                        Command::ReadClipboardImage { id: request, .. }
-                        | Command::ReadClipboardFiles { id: request } => {
+                        Command::ReadClipboardImage {
+                            id: request,
+                            has_only,
+                        } => {
+                            let image = clipboard.image();
+                            let answer = crate::platform::clipboard::kept_image_answer(
+                                *request,
+                                image.as_ref(),
+                                *has_only,
+                            );
+                            let answer = components::ClipboardAnswer::from_payload(&answer);
+                            self.answer_clipboard(*request, answer);
+                        }
+                        Command::ReadClipboardFiles { id: request } => {
                             self.answer_clipboard(*request, components::ClipboardAnswer::default());
                         }
                         _ => {}

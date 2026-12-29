@@ -481,7 +481,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (`MountItem::Overflow`, in the view's coordinates, from the layout frames and the descendants' `hitSlop`, only
   when it changes; clipping views, scroll views, lists and stacks have none). When a view is made after layout
   (a paced list row, culled content or a command for it) or reclaimed, the same batch updates the hit areas of its
-  ancestors, as it does when hit slop changes without layout (`Core::flush_overflow`). A child's slop reaching out of its parent
+  ancestors, as it does when hit slop changes without layout, or a relayout boundary laid out on its own covers another
+  area (`Core::flush_overflow`). A child's slop reaching out of its parent
   so takes touches through every view around it that does not clip; siblings keep their order (the topmost first). `NshView`'s `hitTest` looks in its subviews when the point is outside its
   bounds (and hit slop) but in that area, and never returns the view itself there; Android's `Box` delivers the touch
   (and the rest of the gesture) to the child whose area holds it, which passes it on to its children only, and the touch
@@ -588,8 +589,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `accessibilityLevel` (`aria-level`: a heading's level, a tree item's depth). Per platform: macOS a toggle is
   `AXCheckBox` / `AXToggle` with its pressed value, `region` / `navigation` are `AXGroup` with WebKit's landmark
   subroles, a tree is a list of static-text items (as options: AppKit's outline rows need its rows and columns) with
-  their disclosure level, `current` and a heading's level are not exposed (AppKit has no attribute for the first, and a
-  heading's value is its text, which VoiceOver reads), `invalid` is WebKit's `AXInvalid` attribute, which the view
+  their disclosure level, a heading's level is its value, a number, as WebKit's and Chromium's are, and its text
+  then its label (without a level its text is its value, as static text's), `current` is not exposed
+  (AppKit has no attribute for it), `invalid` is WebKit's `AXInvalid` attribute, which the view
   answers itself (`view.rs`); iOS a pressed toggle carries the selected trait (UIKit's toggle
   trait is iOS 17's), mixed, `current` and `invalid` are spoken in the value (an input's `invalid` in the hint, its value
   being its text: with VoiceOver's hints turned off it is not spoken), `group` / `region` / `navigation` / `tree` /

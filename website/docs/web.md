@@ -555,6 +555,40 @@ The page reports the rest of the environment, and keeps it current:
 - **Redirects** are followed by the browser. A redirected request that must not follow it fails: `redirect: "manual"` and `"error"`, and requests of an app whose capabilities restrict `network` (NSH checks every hop, and browsers do not reveal a redirect before following it).
 - **Request bodies** that are a `ReadableStream` are collected first and sent in one piece; response bodies stream as they arrive.
 
+## Web workers
+
+TSX code can start the browser's own `Worker`, for example to use SQLite with OPFS storage. `nsh` does not build
+workers. A worker named by `new URL("./worker.ts", import.meta.url)` is not in the published site, and the build warns
+about it. Bundle the worker into one JavaScript file first, with any bundler:
+
+```sh
+bun build worker.ts --target browser --outfile gen/worker.js
+```
+
+Then import that file with [`?url`](./images-and-assets.md#other-assets), which ships it with the app. Browsers
+start no worker from an `asset:/` URL, so read the file and start the worker from a `blob:` URL:
+
+```tsx
+import workerUrl from "./gen/worker.js?url";
+
+declare const Worker: any; // a browser global that NSH's types leave out
+
+async function startWorker() {
+  const code = await (await fetch(workerUrl)).text();
+  const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+  return new Worker(url, { type: "module" });
+}
+```
+
+- Only browsers have `Worker`. Check `platform.os === "web"` first in an app that also runs on other platforms.
+- A page with a [strict content policy](#under-a-strict-content-policy) needs `worker-src 'self' blob:`.
+- A worker cannot read the app's `asset:/` URLs, and relative URLs do not work in a worker started from a `blob:` URL.
+  When it needs a file of the app, such as a `.wasm` file, `fetch` the file in the app and post its bytes to the worker.
+- `nsh check` also checks the worker's source when it is in the app's directory. Declare the globals it uses there too
+  (`declare const self: any;`).
+
+If your server has a worker file of its own, name it by its path on the server: `new Worker("/worker.js")`.
+
 ## Split bundles
 
 A web app does not need to download all of its code before the first screen shows. A Rust app splits along its

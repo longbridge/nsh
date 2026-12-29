@@ -390,7 +390,7 @@ hook in place, with its backtrace under `RUST_BACKTRACE`. A panic in the app's o
 catches it and the app keeps running.
 
 Text is laid out with `ApproxTextEngine` (every character `0.55 ×` the font size wide, wrapped at the box's width,
-an inline view or image on the line its character wraps to) unless the test starts the app
+an inline view or image on the line its character wraps to, which is as tall as it needs) unless the test starts the app
 with `Headless::start_with_text_engine`, which takes a function that makes a platform's engine on the engine's thread
 (`CoreTextEngine` on macOS, `DWriteTextEngine` on Windows) so text measures as it does on screen. `Screen::layout_nodes`
 returns the views that are on screen in tree order as layout placed them (`LayoutNode`: kind, `testID`, parent,
@@ -660,8 +660,9 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
   A fake may stand in process-wide, so `Headless` takes a turn for its fakes: apps with other fakes never overlap in
   one process, while apps started with the same fakes (clones of one registry, as one test file's apps) run
   together; fake names are unique across an app's sets (`Registry::merged`);
-- the clipboard holds text (`SetClipboard`, `ReadClipboard` answered with `onClipboard`), modals get `onShow` when
-  inserted;
+- the clipboard holds the text or the image the app copied (`SetClipboard`, `SetClipboardImage`), and reads are
+  answered with `onClipboard`: an image as `platform::clipboard::kept_image` keeps it, as in a `MemoryClipboard`;
+- modals get `onShow` when inserted;
 - with `TestRun::page_host` (`nsh test`'s `--web-host`, else `nsh.json` `web.host`; `TestRequest::page_host` for an
   app's runner) the web page's host answers `nsh`'s `host` (`page_host.rs`, feature `js`): each app `open` starts
   headless gets a host of its own, started before the engine (`createHost(player)` in a QuickJS context of its own on
