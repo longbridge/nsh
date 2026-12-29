@@ -39,6 +39,7 @@ final class KeyboardAnimation {
                 moving = animation;
                 mounter.keyboardMotionIn = view;
                 mounter.keyboardComing = 0;
+                mounter.keyboardDoubted = false;
             }
 
             @Override
@@ -53,7 +54,7 @@ final class KeyboardAnimation {
 
             @Override
             public WindowInsets onProgress(WindowInsets insets, List<WindowInsetsAnimation> running) {
-                if (moving != null && running.contains(moving) && shown > hidden) {
+                if (moving != null && mounter.keyboardMotionIn == view && running.contains(moving) && shown > hidden) {
                     float up = (insets.getInsets(WindowInsets.Type.ime()).bottom - hidden) / (float) (shown - hidden);
                     if (!started) {
                         started = true;
@@ -70,11 +71,7 @@ final class KeyboardAnimation {
             public void onEnd(WindowInsetsAnimation animation) {
                 if (animation != moving) return;
                 moving = null;
-                mounter.keyboardMotion.end();
-                if (mounter.keyboardDoubted) {
-                    mounter.keyboardDoubted = false;
-                    view.requestApplyInsets();
-                }
+                mounter.keyboardMotionEnds(view);
             }
         });
     }

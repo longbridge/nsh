@@ -1071,6 +1071,19 @@ final class Mounter {
     /** Whether {@link #keyboardHeight} kept to that height: the insets count again once the motion ended. */
     boolean keyboardDoubted;
 
+    /**
+     * The motion that {@code in} was told of ended, or nothing tells it of the end: it leaves its window. Another
+     * window's goes on.
+     */
+    void keyboardMotionEnds(View in) {
+        if (in != keyboardMotionIn) return;
+        keyboardMotionIn = null;
+        keyboardMotion.end();
+        if (!keyboardDoubted) return;
+        keyboardDoubted = false;
+        in.requestApplyInsets();
+    }
+
     /** What moves {@code from} to {@code to} on {@code t}'s curve, from rest. */
     private AnimatorTween tween(Transition t, float[] from, float[] to) {
         Spring spring = t.spring();

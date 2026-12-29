@@ -1102,7 +1102,8 @@ Things that were found the hard way. Read the section of the area you change bef
   `ModalHost` listens in its own. The activity's window under a dialog hears nothing of the motion, but does get that
   keyboard in its insets, and first: `NshView` leaves it to the dialog to report. A keyboard shown again may move twice:
   the system reports its height as 0 halfway up, cancels the motion and starts it over. `Mounter.keyboardHeight` keeps to
-  the height until that motion ended, and what followed the first waits for the second. `tests/dialog-keyboard/run.py`
+  the height until that motion ended, and what followed the first waits for the second. A view that leaves its window hears
+  no `onEnd`: `Mounter.keyboardMotionEnds` stands in for it. `tests/dialog-keyboard/run.py`
   compares every frame, in a sheet and in a page, on a device or emulator with a docked keyboard.
 - **Android, `keyboardDismissMode="interactive"`** (`KeyboardDrag.java`, Android 11+): `ScrollBox` takes the keyboard with
   `controlWindowInsetsAnimation` when the finger comes to its top edge, sets its height to the finger's on each move and

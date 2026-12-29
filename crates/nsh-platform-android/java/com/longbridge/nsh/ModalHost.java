@@ -872,7 +872,7 @@ final class ModalHost {
         protected void onDetachedFromWindow() {
             getViewTreeObserver().removeOnTouchModeChangeListener(keyboardFocus);
             // Its keyboard may still be on its way out, which nothing tells of without the window.
-            mounter.keyboardMotion.end();
+            mounter.keyboardMotionEnds(this);
             super.onDetachedFromWindow();
         }
 

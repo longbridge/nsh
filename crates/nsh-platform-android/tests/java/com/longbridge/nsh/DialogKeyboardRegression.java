@@ -16,6 +16,7 @@ import android.view.inspector.WindowInspector;
 import java.io.File;
 import java.io.InputStream;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.List;
 import java.util.function.BooleanSupplier;
 
@@ -38,7 +39,7 @@ public final class DialogKeyboardRegression extends Instrumentation {
         try {
             for (String name : new String[] {"bundle.js", "capabilities.json"}) {
                 try (InputStream asset = getTargetContext().getAssets().open(name)) {
-                    Files.write(new File(getTargetContext().getFilesDir(), name).toPath(), asset.readAllBytes());
+                    Files.copy(asset, new File(getTargetContext().getFilesDir(), name).toPath(), StandardCopyOption.REPLACE_EXISTING);
                 }
             }
             runOnMainSync(() -> {
@@ -74,6 +75,7 @@ public final class DialogKeyboardRegression extends Instrumentation {
                 move("page", app.getRootView(), false, false, report, failures);
             }
             turn("page", app.getRootView(), false, failures);
+            takenOut(app, failures);
             runOnMainSync(activity::finish);
             if (failures.length() > 0) throw new AssertionError("\n" + failures);
             result.putString("stream", "DialogKeyboardRegression: PASS" + report + "\n");
@@ -119,16 +121,23 @@ public final class DialogKeyboardRegression extends Instrumentation {
         return a;
     }
 
+    private void request(View input, boolean show) {
+        runOnMainSync(() -> {
+            if (show) {
+                input.requestFocus();
+                getTargetContext().getSystemService(InputMethodManager.class).showSoftInput(input, 0);
+            } else {
+                input.getWindowInsetsController().hide(IME);
+            }
+        });
+    }
+
     /** Hides the keyboard on its way up, and shows it on its way down: the text ends where the keyboard does. */
     private void turn(String name, View window, boolean sheet, StringBuilder failures) throws Exception {
         View input = find(window, android.widget.EditText.class), text = find(window, TextBox.class);
         for (boolean shown : new boolean[] {false, true}) {
             for (boolean show : new boolean[] {!shown, shown}) {
-                runOnMainSync(() -> {
-                    input.requestFocus();
-                    if (show) getTargetContext().getSystemService(InputMethodManager.class).showSoftInput(input, 0);
-                    else input.getWindowInsetsController().hide(IME);
-                });
+                request(input, show);
                 Thread.sleep(150);
             }
             Thread.sleep(1200);
@@ -145,8 +154,36 @@ public final class DialogKeyboardRegression extends Instrumentation {
             });
         }
         // Down again, as it was.
-        runOnMainSync(() -> input.getWindowInsetsController().hide(IME));
+        request(input, false);
         Thread.sleep(900);
+    }
+
+    /** An embedder takes the app out of its window while the keyboard comes, and puts it back when that is gone. */
+    private void takenOut(NshView app, StringBuilder failures) throws Exception {
+        ViewGroup parent = (ViewGroup) app.getParent();
+        View window = app.getRootView(), input = find(app, android.widget.EditText.class), text = find(app, TextBox.class);
+        boolean[] comes = new boolean[1];
+        request(input, true);
+        await(() -> {
+            runOnMainSync(() -> {
+                int[] at = new int[2];
+                text.getLocationInWindow(at);
+                comes[0] = at[1] + text.getHeight() < window.getHeight() - 1;
+                if (comes[0]) parent.removeView(app);
+            });
+            return comes[0];
+        }, "page, taken out: the keyboard did not come");
+        runOnMainSync(() -> window.getWindowInsetsController().hide(IME));
+        Thread.sleep(1200);
+        runOnMainSync(() -> parent.addView(app));
+        Thread.sleep(1200);
+        runOnMainSync(() -> {
+            int[] at = new int[2];
+            text.getLocationInWindow(at);
+            float off = (window.getHeight() - at[1] - text.getHeight()) / window.getResources().getDisplayMetrics().density;
+            if (window.getRootWindowInsets().isVisible(IME)) failures.append("page, taken out: the keyboard stayed\n");
+            else if (Math.abs(off) > TOLERANCE) failures.append("page, taken out: ").append(off).append(" dp off\n");
+        });
     }
 
     /** Shows or hides the keyboard of {@code window} and compares the text's bottom with the keyboard's top in each frame. */
@@ -157,15 +194,14 @@ public final class DialogKeyboardRegression extends Instrumentation {
         runOnMainSync(() -> {
             window.setWindowInsetsAnimationCallback(frames);
             window.getViewTreeObserver().addOnPreDrawListener(frames);
-            if (show) {
-                input.requestFocus();
-                getTargetContext().getSystemService(InputMethodManager.class).showSoftInput(input, 0);
-            } else {
-                input.getWindowInsetsController().hide(IME);
-            }
         });
         String what = name + (show ? ", keyboard comes" : ", keyboard goes");
-        await(() -> frames.ended, what + ": it did not move");
+        // The system may ignore a request, just after a window got the keyboard.
+        for (int i = 0; i < 5 && !frames.ended; i++) {
+            request(input, show);
+            for (int waited = 0; waited < 2000 && !frames.ended; waited += 30) Thread.sleep(30);
+        }
+        if (!frames.ended) throw new AssertionError(what + ": it did not move");
         // The system may cancel a motion and start it over: the last one counts.
         do {
             Thread.sleep(500);
@@ -177,7 +213,8 @@ public final class DialogKeyboardRegression extends Instrumentation {
         float density = window.getResources().getDisplayMetrics().density;
         report.append(String.format(java.util.Locale.US, "\n%s: %d ms, %d frames and %d before the app answered, covered %.1f dp, gap %.1f dp, last %.1f dp",
                 what, frames.duration, frames.count, frames.waited, frames.covered / density, frames.gap / density, frames.last / density));
-        if (frames.count < 3) failures.append(what).append(": too few frames\n");
+        // A slow device may draw few frames, but not with the text where it was.
+        if (frames.count == 0 || frames.waited > frames.count) failures.append(what).append(": the text did not follow\n");
         if (Math.max(frames.covered, frames.gap) > TOLERANCE * density) failures.append(what).append(": apart from the keyboard\n");
     }
 
@@ -268,6 +305,8 @@ public final class DialogKeyboardRegression extends Instrumentation {
 
         @Override public void onCreate(Bundle state) {
             super.onCreate(state);
+            // As from Android 15 on by itself.
+            getWindow().setDecorFitsSystemWindows(false);
             surface = new NshView(this);
             setContentView(surface);
             surface.loadBundleFile(new File(getFilesDir(), "bundle.js"));
