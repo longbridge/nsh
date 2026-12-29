@@ -28,3 +28,20 @@ for (const i of [0, 1, 2, 3]) {
     expect(near(c.origin.x, a.origin.x / 2) && near(c.size.width, a.size.width / 2)).toBe(true);
   });
 }
+
+test("the box of a selection follows its text as it is scaled", async () => {
+  const full = await select("full", 1);
+  const app = await open("./TransformedSelection.tsx");
+  await app.waitFor("id:later-1");
+  await app.longPress("id:later-1");
+  const now = (): Selection | undefined => {
+    const line = app.texts().find((t) => t.startsWith("Selection: {"));
+    return line ? JSON.parse(line.slice("Selection: ".length)) : undefined;
+  };
+  const a = full.bounds!;
+  await app.waitUntil(() => {
+    const b = now()?.bounds;
+    return !!b && near(b.origin.x, a.origin.x / 2) && near(b.size.width, a.size.width / 2);
+  });
+  expect(now()!.text).toBe(full.text);
+});
