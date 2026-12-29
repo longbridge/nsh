@@ -10894,7 +10894,7 @@ mod tests {
 
         // As Rust releases it: what is in it first.
         for id in [card, item, page] {
-            mounter.apply_item(MountItem::Delete { id }, &Default::default());
+            mounter.apply_item(MountItem::Delete { id }, &Default::default(), None);
         }
         for id in [card, item, page] {
             assert!(mounter.ui_view(id).is_none());
