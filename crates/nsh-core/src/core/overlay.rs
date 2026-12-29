@@ -643,6 +643,7 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.unfix_view(key);
         }
+        self.tell_direction(key);
         true
     }
 

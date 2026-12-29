@@ -116,6 +116,9 @@ struct Popup {
     owner: Retained<NSWindow>,
     panel: Retained<NSPanel>,
     host: Retained<PopupHost>,
+    /// The room past each side of the overlay's frame its views asked for so
+    /// far ([`margin`]).
+    room: Cell<[f64; 4]>,
     /// Whether its panel holds its window's keyboard focus
     /// ([`make_first_responder`]).
     focused: Cell<bool>,
@@ -364,6 +367,7 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
         owner: Retained::from(owner),
         panel,
         host,
+        room: Cell::new([0.0; 4]),
         focused: Cell::new(false),
         pressed: Cell::new(0.0),
         left: Cell::new(0.0),
@@ -553,7 +557,11 @@ fn drop_spares(gone: impl Fn(&Spare) -> bool) {
 /// it, the overlay's view into it.
 fn place(popup: &Popup) {
     let frame = popup.view.state().frame;
-    let mut room = margin(&popup.view);
+    // The room never shrinks while the popup is open.
+    if let Some(more) = margin(&popup.view, popup.room.get()) {
+        popup.room.set(more);
+    }
+    let mut room = popup.room.get();
     if room.iter().any(|side| *side > SHORTEST_SCREEN)
         && let Some(screen) = popup.owner.screen()
     {
@@ -571,19 +579,37 @@ fn place(popup: &Popup) {
         ),
     );
     let in_window = popup.root.ns().convertRect_toView(area, None);
-    let to = popup.owner.convertRectToScreen(in_window);
-    if popup.panel.frame() != to {
-        popup.panel.setFrame_display(to, true);
+    let on_screen = whole_points(popup.owner.convertRectToScreen(in_window));
+    let area = popup
+        .root
+        .ns()
+        .convertRect_fromView(popup.owner.convertRectFromScreen(on_screen), None);
+    if popup.panel.frame() != on_screen {
+        popup.panel.setFrame_display(on_screen, true);
     }
     // The host's coordinates are the root view's over the panel: the
     // overlay keeps its frame.
     popup
         .host
-        .setFrame(NSRect::new(NSPoint::new(0.0, 0.0), to.size));
+        .setFrame(NSRect::new(NSPoint::new(0.0, 0.0), on_screen.size));
     popup.host.setBoundsOrigin(area.origin);
     if !holds(&popup.host, &popup.view) {
         popup.host.addSubview(popup.view.ns());
     }
+}
+
+/// The smallest rect of whole points around `rect`. The system places windows
+/// at whole points: a panel asked for half a point would draw its overlay a
+/// pixel away from where layout has it on a 2x display.
+fn whole_points(rect: NSRect) -> NSRect {
+    let (left, bottom) = (rect.origin.x.floor(), rect.origin.y.floor());
+    NSRect::new(
+        NSPoint::new(left, bottom),
+        NSSize::new(
+            (rect.origin.x + rect.size.width).ceil() - left,
+            (rect.origin.y + rect.size.height).ceil() - bottom,
+        ),
+    )
 }
 
 /// Whether `view` is in `host`.
@@ -598,22 +624,28 @@ fn is_panel(panel: &NSPanel, window: &NSWindow) -> bool {
     std::ptr::eq(panel, window)
 }
 
-/// The room around overlay `view`'s frame its panel has on each side,
-/// `[left, top, right, bottom]`: what it and its views draw past that side
-/// (their shadows and outlines: a menu's card, inside the overlay, draws the
-/// shadow), and room for motion, or more when a transform moves them further
-/// (a drag preview centred on the pointer is half its width out).
-fn margin(view: &NshView) -> [f64; 4] {
+/// The room around overlay `view`'s frame its panel is to have on each side,
+/// `[left, top, right, bottom]`, if the one it `has` is too little on some:
+/// what the overlay and its views draw past that side (their shadows and
+/// outlines: a menu's card, inside the overlay, draws the shadow), and room
+/// for motion, or more when a transform moves them further (a drag preview
+/// centred on the pointer is half its width out).
+fn margin(view: &NshView, has: [f64; 4]) -> Option<[f64; 4]> {
     settle();
     let (w, h) = {
         let s = view.state();
         (s.frame.size.width.0, s.frame.size.height.0)
     };
-    let drawn = room::drawn(view);
-    let rest = sides(sides_of(drawn.rest), w, h);
-    let [left, top, right, bottom] = sides_of(drawn.moved);
-    let moved = [-left, -top, right - w, bottom - h];
-    std::array::from_fn(|i| rest[i].max((moved[i].max(0.0) as f64).ceil()))
+    let room = |drawn: Drawn| {
+        let rest = sides(sides_of(drawn.rest), w, h);
+        let [left, top, right, bottom] = sides_of(drawn.moved);
+        let moved = [-left, -top, right - w, bottom - h];
+        std::array::from_fn(|i| {
+            let room: f64 = rest[i].max((moved[i].max(0.0) as f64).ceil());
+            room.max(has[i])
+        })
+    };
+    room::outgrown(view, |drawn| room(drawn) == has).map(room)
 }
 
 /// `room` ([`margin`]) for a panel on a screen of `frame`: no more to a side
@@ -654,13 +686,24 @@ fn sides_of(area: Area) -> [f32; 4] {
 
 /// Notes `view`, whose state changes and which a popup measured
 /// ([`room::Mark::touch`]), for [`settle`].
+#[cold]
 pub(crate) fn touched(view: &NshView) {
     TOUCHED.with_borrow_mut(|touched| touched.push(view.clone()));
 }
 
 /// Looks at what the views in popups that changed since the last time draw.
 fn settle() {
-    room::settle(TOUCHED.take());
+    if TOUCHED.with_borrow(Vec::is_empty) {
+        return;
+    }
+    let mut touched = TOUCHED.take();
+    room::settle(touched.drain(..));
+    // For the next batch's.
+    TOUCHED.with_borrow_mut(|next| {
+        if next.is_empty() {
+            *next = touched;
+        }
+    });
 }
 
 impl room::View for NshView {
@@ -1649,6 +1692,23 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_panel_covers_whole_points() {
+        let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        assert_eq!(
+            whole_points(rect(50.5, 20.0, 100.0, 40.0)),
+            rect(50.0, 20.0, 101.0, 40.0)
+        );
+        assert_eq!(
+            whole_points(rect(-10.5, -3.25, 8.0, 4.0)),
+            rect(-11.0, -4.0, 9.0, 5.0)
+        );
+        assert_eq!(
+            whole_points(rect(3.0, 4.0, 5.0, 6.0)),
+            rect(3.0, 4.0, 5.0, 6.0)
+        );
+    }
+
     /// A card's `0 12px 32px` shadow (blur reaching 1.5 × 32 = 48) leaves
     /// its overlay by 36 above and 60 below: the panel's room above stays
     /// 36 + motion, not the 60 below, so it crosses the menu bar less often
@@ -1706,6 +1766,7 @@ mod tests {
             ..Default::default()
         }));
         let still = [60.0, 48.0, 60.0, 72.0];
+        let margin = |view: &NshView| margin(view, [0.0; 4]).expect("room for motion");
         assert_eq!(margin(&overlay), still);
         // A row a transform takes 90 points past the left edge, 10 inside it
         // at its frame; one in it goes 15 further.
@@ -1754,9 +1815,12 @@ mod tests {
     #[test]
     fn a_popup_is_measured_again_only_where_it_changed() {
         let (beside, overlay, rows, _root) = menu(10);
+        let has = Cell::new([0.0; 4]);
         let looked = || {
             LOOKED.set(0);
-            margin(&overlay);
+            if let Some(more) = margin(&overlay, has.get()) {
+                has.set(more);
+            }
             let looked = LOOKED.get();
             let kept = room::drawn(&overlay);
             room::forget(&overlay);
@@ -1774,11 +1838,13 @@ mod tests {
         assert_eq!(looked(), 1, "it moved in its row");
         moved(&rows[1], -30.0);
         assert_eq!(looked(), 1, "past the overlay's edge");
-        // Which it alone reached: the overlay looks at its rows again.
+        assert_eq!(has.get()[0], 42.0);
+        // Which it alone reached: the room stays, for as long as it is open.
         moved(&rows[1], 0.0);
-        assert_eq!(looked(), 2, "and back");
+        assert_eq!(looked(), 1, "and back");
+        assert_eq!(has.get()[0], 42.0);
         rows[2].state_mut().style_box_mut().hidden = true;
-        assert_eq!(looked(), 3, "a row hid");
+        assert_eq!(looked(), 1, "a row hid");
         rows[2].state_mut().style_box_mut().hidden = false;
         assert!(looked() > 0, "it shows again");
         let more = place_in(&rows[3], 901, [0.0, 0.0, 400.0, 9.0]);
@@ -1810,14 +1876,20 @@ mod tests {
         for count in [20, 200, 1000] {
             let (beside, overlay, rows, _root) = menu(count);
             let row = &rows[rows.len() / 2];
-            margin(&overlay);
+            let has = Cell::new([0.0; 4]);
+            let place = || {
+                if let Some(more) = margin(&overlay, has.get()) {
+                    has.set(more);
+                }
+            };
+            place();
             // The even ones, which take back what the odd ones do.
             let time = |change: &dyn Fn(u32)| {
                 let mut times: Vec<_> = (0..4000)
                     .map(|i| {
                         change(i);
                         let started = std::time::Instant::now();
-                        std::hint::black_box(margin(&overlay));
+                        place();
                         started.elapsed()
                     })
                     .step_by(2)

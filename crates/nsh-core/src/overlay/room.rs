@@ -8,11 +8,17 @@
 //! measured to draw ([`Mark`]). One whose state changes is noted
 //! ([`Mark::touch`]) and looked at again after the batch ([`settle`]), alone:
 //! if it draws over the same area in its parent (another color), all that was
-//! kept stands. If only its place in its parent changed, the views above it
-//! take the new one for the old, as far up as that changes theirs. Otherwise,
-//! or where the old one was what reached furthest, they are measured again
-//! from what their other children kept ([`drawn`]). Comparing what comes out,
-//! and not which property changed, leaves none out.
+//! kept stands. Otherwise the views above it take its new area into theirs, as
+//! far up as that makes theirs larger. Comparing what comes out, and not which
+//! property changed, leaves none out.
+//!
+//! A popup's room does not shrink while it is open, so an area that got
+//! smaller is not worth asking the view's siblings how far they reach. What
+//! is above it stays as large and is noted as `loose`: it holds what is
+//! drawn, and maybe more. Only where that is too much for the room the popup
+//! has (the overlay itself got smaller, with room asked for by where its edge
+//! was) are the loose views measured again, from what their other children
+//! kept ([`outgrown`]).
 
 use std::cell::Cell;
 
@@ -49,25 +55,31 @@ impl Drawn {
         }
     }
 
-    /// What it is, the union of `own` and what the views in it draw, once
-    /// one of those draws `to` and not `from`.
-    fn replace(self, own: Area, from: Drawn, to: Drawn) -> Option<Drawn> {
-        Some(Drawn {
-            rest: replace(self.rest, own, from.rest, to.rest)?,
-            moved: replace(self.moved, own, from.moved, to.moved)?,
-        })
+    /// What a view of `own` that draws nothing else draws.
+    fn of(own: Area) -> Drawn {
+        Drawn {
+            rest: own,
+            moved: own,
+        }
+    }
+
+    /// Whether a part of it may have reached as far as it does on some side,
+    /// and no longer does: `from` became `to` (`None`: it is gone). `own` is
+    /// a part that stays.
+    fn left_by(self, own: Option<Area>, from: Drawn, to: Option<Drawn>) -> bool {
+        left_by(self.rest, own, from.rest, to.map(|to| to.rest))
+            || left_by(self.moved, own, from.moved, to.map(|to| to.moved))
     }
 }
 
-/// `all`, the union of `own` and others, with `from` among those `to` now;
-/// `None` if that takes looking at the others: on some side `from` alone may
-/// have reached as far as `all` does, and `to` does not.
-fn replace(all: Area, own: Area, from: Area, to: Area) -> Option<Area> {
+/// [`Drawn::left_by`] of one of its areas, `all`.
+fn left_by(all: Area, own: Option<Area>, from: Area, to: Option<Area>) -> bool {
     // How far out on each side.
     let out = |a: Area| [-a.left.0, -a.top.0, a.right.0, a.bottom.0];
-    let (now, own, from, by) = (out(all), out(own), out(from), out(to));
-    let holds = |i: usize| by[i] >= from[i] || from[i] < now[i] || own[i] >= now[i];
-    (0..4).all(holds).then(|| union(all, to))
+    let none = [f32::NEG_INFINITY; 4];
+    let (all, from) = (out(all), out(from));
+    let (own, to) = (own.map_or(none, out), to.map_or(none, out));
+    (0..4).any(|i| to[i] < from[i] && from[i] >= all[i] && own[i] < all[i])
 }
 
 /// A view as its own state has it.
@@ -100,13 +112,17 @@ pub trait View: Sized {
 #[derive(Debug, Clone, Copy)]
 struct Kept {
     look: Look,
-    /// In its coordinates; none of a hidden view, whose views are not
-    /// looked at.
+    /// In its coordinates; none of a view that was hidden as it was measured,
+    /// whose views were not looked at.
     drawn: Option<Drawn>,
-    /// `drawn` in its parent's.
+    /// `drawn` in its parent's, as that counts it; none of a hidden view.
     given: Option<Drawn>,
     /// Its state may have changed since.
     touched: bool,
+    /// It may draw less than `drawn`: it got smaller, or a view in it did.
+    loose: bool,
+    /// An overlay's: `drawn` fits the room its popup has ([`outgrown`]).
+    fits: bool,
 }
 
 /// What a view keeps of being measured: nothing until it is in a popup, and
@@ -122,8 +138,18 @@ impl std::fmt::Debug for Mark {
 
 impl Mark {
     /// The view's state is about to change. Whether to give the view to the
-    /// next [`settle`]: it was measured, and not given yet.
+    /// next [`settle`]: it was measured, and not given yet. Every change of
+    /// every view asks, most with no popup open: that reads the mark alone.
+    #[inline]
     pub fn touch(&self) -> bool {
+        // SAFETY: a `Cell` is not shared with other threads, nothing here
+        // runs while the reference lives, and none leaves this module.
+        unsafe { &*self.0.as_ptr() }.is_some() && self.touch_kept()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn touch_kept(&self) -> bool {
         let Some(mut kept) = self.0.take() else {
             return false;
         };
@@ -133,10 +159,31 @@ impl Mark {
     }
 
     fn get(&self) -> Option<Kept> {
-        let kept = self.0.take();
-        let copy = kept.as_deref().copied();
+        // SAFETY: as in `touch`; what is kept is copied out.
+        unsafe { &*self.0.as_ptr() }.as_deref().copied()
+    }
+
+    /// Changes what is kept, if anything is.
+    fn update(&self, change: impl FnOnce(&mut Kept)) {
+        let mut kept = self.0.take();
+        if let Some(kept) = &mut kept {
+            change(kept);
+        }
         self.0.set(kept);
-        copy
+    }
+
+    /// Whether it fits the room it was last asked about ([`outgrown`]).
+    #[inline]
+    fn fits(&self) -> bool {
+        // SAFETY: as in `touch`.
+        unsafe { &*self.0.as_ptr() }
+            .as_deref()
+            .is_some_and(|kept| kept.fits)
+    }
+
+    /// The popup has less room than it had: [`outgrown`] asks again.
+    pub fn less_room(&self) {
+        self.update(|kept| kept.fits = false);
     }
 
     fn set(&self, new: Kept) {
@@ -164,71 +211,139 @@ pub fn children_changed<V: View>(view: V) {
     }
 }
 
-/// A view in `parent` draws `to` there and not `from`.
-fn child_moved<V: View>(parent: Option<V>, mut from: Drawn, mut to: Drawn) {
+/// `parent` counted `from` for a view in it, which gives it `to` now
+/// (`None`: nothing), or less if `loose`.
+fn child_moved<V: View>(
+    parent: Option<V>,
+    mut from: Option<Drawn>,
+    mut to: Option<Drawn>,
+    mut loose: bool,
+) {
     let mut next = parent;
     while let Some(view) = next {
         let Some(kept) = view.mark().get() else {
             return;
         };
-        // Hidden, or cutting it off: it counts for nothing in it.
-        let (Some(drawn), Some(given), false) = (kept.drawn, kept.given, kept.look.clips) else {
+        // Cutting it off, or not looked into: it counts for nothing in it.
+        let (Some(drawn), false) = (kept.drawn, kept.look.clips) else {
             return;
         };
-        let Some(now) = drawn.replace(kept.look.own, from, to) else {
-            return children_changed(view);
-        };
-        if now == drawn {
+        let now = to.map_or(drawn, |to| drawn.union(to));
+        loose |=
+            kept.loose || from.is_some_and(|from| drawn.left_by(Some(kept.look.own), from, to));
+        if now == drawn && loose == kept.loose {
             return;
         }
-        (from, to) = (given, view.in_parent(now));
+        let given = kept.given.map(|given| match now == drawn {
+            true => given,
+            false => view.in_parent(now),
+        });
         view.mark().set(Kept {
             drawn: Some(now),
-            given: Some(to),
+            given,
+            loose,
+            fits: false,
             ..kept
         });
+        if given.is_none() {
+            return;
+        }
+        (from, to) = (kept.given, given);
         next = view.parent();
     }
 }
 
 /// Looks at the views `touched` since the last time ([`Mark::touch`]), and
-/// has those measured again whose part in their parents changed.
+/// has the views above them count what they draw now.
 pub fn settle<V: View>(touched: impl IntoIterator<Item = V>) {
     for view in touched {
-        // None once another one's change reached it.
+        // None once the views in it are to be measured again.
         let Some(kept) = view.mark().get().filter(|kept| kept.touched) else {
             continue;
         };
         let look = view.look();
-        let given = match kept.drawn {
-            None if look.hidden => None,
-            Some(drawn) if look == kept.look => Some(view.in_parent(drawn)),
+        let own = Drawn::of(look.own);
+        let (drawn, loose) = match kept.drawn {
+            // Its views stay unseen.
+            None if look.hidden => (None, false),
+            // The same itself: it may have moved.
+            Some(drawn) if look == kept.look => (Some(drawn), kept.loose),
+            Some(_) if look.clips => (Some(own), false),
+            Some(drawn) if !kept.look.clips => {
+                let left = drawn.left_by(None, Drawn::of(kept.look.own), Some(own));
+                (Some(drawn.union(own)), kept.loose || left)
+            }
+            // It shows, or cuts them off no longer.
             _ => {
-                children_changed(view);
-                continue;
+                view.mark().clear();
+                let shown = measure(&view);
+                (shown.drawn, shown.loose)
             }
         };
+        let given = drawn
+            .filter(|_| !look.hidden)
+            .map(|drawn| view.in_parent(drawn));
+        if look == kept.look && given == kept.given {
+            view.mark().update(|kept| kept.touched = false);
+            continue;
+        }
         view.mark().set(Kept {
+            look,
+            drawn,
             given,
             touched: false,
-            ..kept
+            loose,
+            fits: false,
         });
-        if let (Some(from), Some(to)) = (kept.given, given)
-            && from != to
-        {
-            child_moved(view.parent(), from, to);
-        }
+        child_moved(view.parent(), kept.given, given, loose && given.is_some());
     }
 }
 
-/// What overlay `view` and its shown views draw, from what each kept. The
-/// views touched were settled ([`settle`]).
-pub fn drawn<V: View>(view: &V) -> Drawn {
+/// What overlay `view` and its shown views draw, unless that `fits` the room
+/// its popup has, which only grows ([`Mark::less_room`]). Reads what the
+/// overlay kept alone, but for one that grew out of the room or got smaller.
+/// The views touched were settled ([`settle`]).
+pub fn outgrown<V: View>(view: &V, fits: impl Fn(Drawn) -> bool) -> Option<Drawn> {
+    if view.mark().fits() {
+        return None;
+    }
+    let all = |kept: Kept| kept.drawn.unwrap_or(Drawn::of(kept.look.own));
     let kept = measure(view);
-    kept.drawn.unwrap_or(Drawn {
-        rest: kept.look.own,
-        moved: kept.look.own,
-    })
+    let fit = |drawn: Drawn| {
+        let fit = fits(drawn);
+        view.mark().update(|kept| kept.fits = fit);
+        fit
+    };
+    if fit(all(kept)) {
+        return None;
+    }
+    if !kept.loose {
+        return Some(all(kept));
+    }
+    let drawn = all(tighten(view));
+    (!fit(drawn)).then_some(drawn)
+}
+
+/// What overlay `view` and its shown views draw, no more ([`outgrown`]).
+pub fn drawn<V: View>(view: &V) -> Drawn {
+    let kept = tighten(view);
+    kept.drawn.unwrap_or(Drawn::of(kept.look.own))
+}
+
+/// Measures `view` again where it or a view in it may draw less than is kept,
+/// from what the others kept.
+fn tighten<V: View>(view: &V) -> Kept {
+    let kept = measure(view);
+    if !kept.loose {
+        return kept;
+    }
+    view.each_child(&mut |child| {
+        if child.mark().get().is_some_and(|kept| kept.loose) {
+            tighten(child);
+        }
+    });
+    view.mark().clear();
+    measure(view)
 }
 
 fn measure<V: View>(view: &V) -> Kept {
@@ -236,15 +351,15 @@ fn measure<V: View>(view: &V) -> Kept {
         return kept;
     }
     let look = view.look();
+    let mut loose = false;
     let drawn = (!look.hidden).then(|| {
-        let mut all = Drawn {
-            rest: look.own,
-            moved: look.own,
-        };
+        let mut all = Drawn::of(look.own);
         if !look.clips {
             view.each_child(&mut |child| {
-                if let Some(given) = measure(child).given {
+                let kept = measure(child);
+                if let Some(given) = kept.given {
                     all = all.union(given);
+                    loose |= kept.loose;
                 }
             });
         }
@@ -255,6 +370,8 @@ fn measure<V: View>(view: &V) -> Kept {
         drawn,
         given: drawn.map(|drawn| view.in_parent(drawn)),
         touched: false,
+        loose,
+        fits: false,
     };
     view.mark().set(kept);
     kept
@@ -297,10 +414,15 @@ mod tests {
         parent: RefCell<Weak<Node>>,
         children: RefCell<Vec<Tree>>,
         looks: Rc<Cell<usize>>,
+        /// How often it was read as a child of another.
+        read: Rc<Cell<usize>>,
     }
 
     #[derive(Clone)]
     struct Tree(Rc<Node>);
+
+    /// The views looked at, and those read as another's child.
+    type Counts = (Rc<Cell<usize>>, Rc<Cell<usize>>);
 
     impl View for Tree {
         fn mark(&self) -> &Mark {
@@ -334,14 +456,17 @@ mod tests {
         }
 
         fn each_child(&self, f: &mut dyn FnMut(&Self)) {
-            self.0.children.borrow().iter().for_each(f);
+            let children = self.0.children.borrow();
+            self.0.read.set(self.0.read.get() + children.len());
+            children.iter().for_each(f);
         }
     }
 
     impl Tree {
-        fn new(looks: &Rc<Cell<usize>>, size: f32, at: (f32, f32)) -> Tree {
+        fn new((looks, read): &Counts, size: f32, at: (f32, f32)) -> Tree {
             let node = Node {
                 looks: looks.clone(),
+                read: read.clone(),
                 ..Default::default()
             };
             node.size.set(size);
@@ -382,52 +507,87 @@ mod tests {
         }
     }
 
-    /// A change is measured on its way up alone, and one that changes no
-    /// area not at all.
+    /// A change looks at the views that changed and at none beside them,
+    /// however many there are, while what is drawn fits the room there is.
     #[test]
-    fn a_change_measures_the_views_above_it_only() {
-        let looks = Rc::new(Cell::new(0));
-        let overlay = Tree::new(&looks, 100.0, (0.0, 0.0));
-        let list = Tree::new(&looks, 100.0, (0.0, 0.0));
-        overlay.add(&list);
-        let rows: Vec<Tree> = (0..200)
-            .map(|i| {
-                let row = Tree::new(&looks, 20.0, (0.0, i as f32 * 20.0));
-                row.add(&Tree::new(&looks, 10.0, (2.0, 2.0)));
-                list.add(&row);
-                row
-            })
-            .collect();
-        let measured = |touched: &[&Tree]| {
-            let touched = touched.iter().filter(|t| t.0.mark.touch());
-            settle(touched.map(|t| (*t).clone()));
+    fn a_change_in_the_room_reads_no_other_view() {
+        for count in [20, 1000] {
+            let counts = Counts::default();
+            let (looks, read) = &counts;
+            let overlay = Tree::new(&counts, 100.0, (0.0, 0.0));
+            let list = Tree::new(&counts, 100.0, (0.0, 0.0));
+            overlay.add(&list);
+            let rows: Vec<Tree> = (0..count)
+                .map(|i| {
+                    let row = Tree::new(&counts, 20.0, (0.0, i as f32 * 0.05));
+                    row.add(&Tree::new(&counts, 10.0, (2.0, 2.0)));
+                    list.add(&row);
+                    row
+                })
+                .collect();
+            let room = Cell::new(overlay.walk());
             looks.set(0);
-            let all = drawn(&overlay);
-            let measured = looks.get();
-            assert_eq!(all, overlay.walk());
-            measured
-        };
-        assert_eq!(measured(&[]), 402, "all of them once");
-        assert_eq!(measured(&[]), 0);
-        assert_eq!(measured(&[&rows[7]]), 0, "it draws where it did");
-        rows[7].0.at.set((50.0, 140.0));
-        assert_eq!(measured(&[&rows[7]]), 0, "still in the list");
-        rows[7].0.at.set((90.0, 140.0));
-        assert_eq!(measured(&[&rows[7]]), 0, "past its edge");
-        rows[7].0.at.set((85.0, 140.0));
-        assert_eq!(measured(&[&rows[7]]), 2, "the edge was its: list, overlay");
-        rows[8].0.shadow.set(500.0);
-        assert_eq!(measured(&[&rows[8]]), 3, "and the row itself");
-        rows[9].0.hidden.set(true);
-        assert_eq!(measured(&[&rows[9]]), 3);
-        rows[9].0.children.borrow()[0].0.size.set(9000.0);
-        assert_eq!(measured(&[&rows[9]]), 0, "hidden still");
-        forget(&overlay);
-        assert!(!rows[3].0.mark.touch(), "nothing is kept");
+            // The views looked at and read, and whether the room grew.
+            let measured = |touched: &[&Tree]| {
+                let touched = touched.iter().filter(|t| t.0.mark.touch());
+                looks.set(0);
+                read.set(0);
+                settle(touched.map(|t| (*t).clone()));
+                let fits = |drawn: Drawn| room.get().union(drawn) == room.get();
+                let more = outgrown(&overlay, fits);
+                room.set(more.map_or(room.get(), |more| room.get().union(more)));
+                let counted = (looks.get(), read.get(), more.is_some());
+                assert_eq!(room.get(), room.get().union(overlay.walk()));
+                counted
+            };
+            let all = 2 + 2 * count;
+            assert_eq!(measured(&[]), (all, all - 1, false), "all of them once");
+            assert_eq!(measured(&[]), (0, 0, false));
+            let row = &rows[7];
+            assert_eq!(measured(&[row]), (1, 0, false), "it draws where it did");
+            row.0.at.set((50.0, 40.0));
+            assert_eq!(measured(&[row]), (1, 0, false), "still in the list");
+            row.0.at.set((90.0, 40.0));
+            assert_eq!(measured(&[row]), (1, 0, true), "past its edge");
+            row.0.at.set((0.0, 40.0));
+            assert_eq!(measured(&[row]), (1, 0, false), "and back");
+            row.0.at.set((90.0, 40.0));
+            assert_eq!(measured(&[row]), (1, 0, false), "where it was before");
+            row.0.shadow.set(8.0);
+            // Something got smaller before: more room is asked for once it is
+            // known that no less will do.
+            let (_, read, more) = measured(&[row]);
+            assert!(more && read > 0, "a focus ring");
+            row.0.shadow.set(0.0);
+            assert_eq!(measured(&[row]), (1, 0, false), "it goes");
+            row.0.shadow.set(8.0);
+            assert_eq!(measured(&[row]), (1, 0, false), "and is back");
+            row.0.shadow.set(0.0);
+            assert_eq!(measured(&[row]), (1, 0, false));
+            row.0.hidden.set(true);
+            assert_eq!(measured(&[row]), (1, 0, false), "with the row");
+            row.0.children.borrow()[0].0.size.set(9000.0);
+            let label = row.0.children.borrow()[0].clone();
+            assert_eq!(measured(&[&label]), (1, 0, false), "not seen");
+            label.0.size.set(10.0);
+            assert_eq!(measured(&[&label]), (1, 0, false));
+            // The overlay got smaller, and what was at its edge with it: only
+            // now does it matter where the others are.
+            overlay.0.size.set(100.0);
+            row.0.hidden.set(false);
+            row.0.at.set((0.0, 40.0));
+            measured(&[row]);
+            room.set(overlay.walk());
+            overlay.0.mark.less_room();
+            assert!(!measured(&[]).2, "measured again, and it fits");
+            assert_eq!(measured(&[]), (0, 0, false), "once");
+            forget(&overlay);
+            assert!(!rows[3].0.mark.touch(), "nothing is kept");
+        }
     }
 
-    /// Whatever changes, in whatever order and number, what is kept comes to
-    /// the same as measuring the whole overlay again.
+    /// Whatever changes, in whatever order and number, the room is enough for
+    /// what measuring the whole overlay again comes to, and grows to no more.
     #[test]
     fn what_is_kept_comes_to_a_whole_walk() {
         let mut seed = 0x2545_F491_4F6C_DD1Du64;
@@ -438,12 +598,13 @@ mod tests {
             (seed >> 16) as usize % below
         };
         for _ in 0..40 {
-            let looks = Rc::new(Cell::new(0));
-            let overlay = Tree::new(&looks, 100.0, (0.0, 0.0));
+            let counts = Counts::default();
+            let overlay = Tree::new(&counts, 100.0, (0.0, 0.0));
+            let mut room = overlay.walk();
             let mut views = vec![overlay.clone()];
             for _ in 0..30 {
                 let at = (next(200) as f32 - 100.0, next(200) as f32 - 100.0);
-                let view = Tree::new(&looks, next(60) as f32, at);
+                let view = Tree::new(&counts, next(60) as f32, at);
                 views[next(views.len())].add(&view);
                 views.push(view);
             }
@@ -487,7 +648,22 @@ mod tests {
                     }
                 }
                 settle(touched.drain(..));
-                assert_eq!(drawn(&overlay), overlay.walk(), "step {step}");
+                let all = overlay.walk();
+                // Room that only grows, and never too much.
+                if let Some(more) = outgrown(&overlay, |drawn| room.union(drawn) == room) {
+                    assert_eq!(more, all, "step {step}");
+                    room = room.union(more);
+                }
+                assert_eq!(room, room.union(all), "step {step}");
+                // Popups that close, and the overlay smaller than its room.
+                match next(16) {
+                    0 => {
+                        room = all;
+                        overlay.0.mark.less_room();
+                    }
+                    1 => assert_eq!(drawn(&overlay), all, "step {step}"),
+                    _ => {}
+                }
             }
         }
     }

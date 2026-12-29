@@ -570,7 +570,8 @@ try app.loadBundle(at: bundledURL)
 ```
 
 Run `nsh dev App.tsx` on your Mac. The simulator shares the Mac's network, so `127.0.0.1` reaches the server; a
-device uses the LAN address `nsh dev` prints (`devices on this network: ws://192.168.1.20:8790/ws`). Every save
+device uses the LAN address `nsh dev --server-only` prints, with its token
+(`devices on this network: ws://192.168.1.20:8790/ws?token=…`), which stays the same for the app. Every save
 updates the app in place, logs appear in the `nsh dev` terminal, and errors show over the app. See
 [Dev server and debugging](./dev-server-and-debugging.md).
 
@@ -586,6 +587,7 @@ updates the app in place, logs appear in the `nsh dev` terminal, and errors show
   the hosting view controller must forward them, as in the example above.
 - **Orientations.** A page's `supportedOrientations` changes what `NshAppView.supportedInterfaceOrientations` returns;
   the hosting view controller forwards it, as in the example above, and the screen turns as its controllers allow.
+  When the app stops, what its page asked for goes with it, and the controller's own orientations apply again.
 - **Safe area.** Apps use `safe_area()` in Rust, and `env(safe-area-inset-*)` in padding or
   `safeAreaInsets()` from [`nsh`](../modules/nsh.md#safe-area-and-keyboard) in TSX, as usual. An `NshAppView` placed below your own header gets the insets that apply to it, not the window's.
 - **Mac Catalyst.** The same framework works in Catalyst apps.

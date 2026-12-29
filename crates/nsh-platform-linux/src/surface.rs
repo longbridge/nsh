@@ -219,6 +219,14 @@ impl MountSink for Sink {
         self.send(Message::Batch(batch));
     }
 
+    fn needs_icons(&self) -> bool {
+        true
+    }
+
+    fn decode_icons(&self, icons: Vec<nsh_core::image::Request>) {
+        crate::image::decode_icons(icons);
+    }
+
     fn report_error(&self, message: &str) {
         self.send(Message::Error(message.to_owned()));
     }
@@ -618,6 +626,14 @@ impl Surface {
     /// Every surface of this thread.
     pub(crate) fn all() -> Vec<Rc<Surface>> {
         SURFACES.with(|s| s.borrow().values().filter_map(Weak::upgrade).collect())
+    }
+
+    /// Whether `f` holds for a surface.
+    pub(crate) fn any(f: impl Fn(&Surface) -> bool) -> bool {
+        SURFACES.with(|s| {
+            let surfaces = s.borrow();
+            surfaces.values().filter_map(Weak::upgrade).any(|s| f(&s))
+        })
     }
 
     /// The surface `key` names, while it exists.
@@ -1652,6 +1668,7 @@ pub(crate) fn reveal_on_frames(toplevel: &gtk::Widget) {
             clock.connect_layout(|_| {
                 crate::canvas::reveal();
                 crate::shader::reveal();
+                crate::composite::settle();
             });
         }
     });

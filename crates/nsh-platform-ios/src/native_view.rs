@@ -98,8 +98,8 @@ define_class!(
     struct FadeView;
 
     impl FadeView {
-        // Children may lie anywhere in the content: the holder's own size
-        // does not bound them.
+        // Children may lie anywhere: the holder's own size does not bound
+        // them.
         #[unsafe(method(pointInside:withEvent:))]
         fn point_inside(&self, _point: CGPoint, _event: Option<&UIEvent>) -> bool {
             true
@@ -251,6 +251,20 @@ impl NshScrollView {
         };
         let bounds = self.bounds();
         let size = self.contentSize();
+        if f.holder {
+            // UIKit takes a view without an area for an invisible one, and
+            // leaves all it holds out of the accessibility tree.
+            let area = CGRect::new(
+                CGPoint::ZERO,
+                CGSize::new(
+                    size.width.max(bounds.size.width),
+                    size.height.max(bounds.size.height),
+                ),
+            );
+            if f.target.frame() != area {
+                crate::decor::quiet(|| f.target.setFrame(area));
+            }
+        }
         let inset = self.adjustedContentInset();
         // UIKit's offsets run from minus the leading inset.
         let (viewport, total, offset) = if f.horizontal {

@@ -26,7 +26,7 @@ use nsh_core::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use super::{
     RichEditorChange, RichEditorEvent, RichEditorFile, RichEditorPastedFiles, RichEditorProps,
@@ -51,7 +51,7 @@ use crate::{
         },
         formats::{DomSerializer, slice_to_text},
         js::{RichClipboardContent, SliceJson, paste_hooks, take_key_answer},
-        model::{Fragment, Mark, Node, SchemaSpec, Slice, utf16_len, utf16_slice},
+        model::{Fragment, Mark, Node, SchemaSpec, Slice, utf16_len, utf16_position, utf16_slice},
         state::{
             Affinity, ClickEvent, Decoration, DecorationSet, EditorState, EditorStateConfig,
             GapCursor, KeyEvent, NodeSelection, Plugin, Selection, TextSelection, Transaction,
@@ -2827,12 +2827,23 @@ impl Rv {
         let p = doc.resolve(head).ok()?;
         if p.parent().inline_content() {
             let start = p.start(p.depth);
-            let text = inline_text(p.parent());
+            // A grapheme can cross a mark boundary. Borrow a lone text
+            // child, but keep runs and inline atoms in one coordinate space.
+            let block = p.parent();
+            let joined;
+            let text = if block.child_count() == 1
+                && let Some(text) = block.child(0).text()
+            {
+                text
+            } else {
+                joined = inline_text(block);
+                &joined
+            };
             let off = head - start;
             let next = if dir > 0 {
-                next_boundary(&text, off)
+                next_boundary(text, off)
             } else {
-                prev_boundary(&text, off)
+                prev_boundary(text, off)
             };
             if let Some(next) = next {
                 let at = doc.resolve(self.past_concealed(start + next, -dir)).ok()?;
@@ -5890,12 +5901,25 @@ fn boundaries(text: &str) -> Vec<usize> {
     out
 }
 
+// A single step needs just one stop. Give the cursor the entire text
+// for context, including when the caret is already inside a grapheme.
 fn next_boundary(text: &str, off: usize) -> Option<usize> {
-    boundaries(text).into_iter().find(|b| *b > off)
+    let (from, units) = utf16_position(text, off);
+    let mut cursor = GraphemeCursor::new(from, text.len(), true);
+    let next = cursor.next_boundary(text, 0).ok()??;
+    Some(units + utf16_len(&text[from..next]))
 }
 
 fn prev_boundary(text: &str, off: usize) -> Option<usize> {
-    boundaries(text).into_iter().rev().find(|b| *b < off)
+    // Start after the scalar containing the preceding UTF-16 unit. This
+    // also rounds up a position between the halves of a surrogate pair.
+    let (from, units) = utf16_position(text, off.checked_sub(1)?);
+    let Some(ch) = text[from..].chars().next() else {
+        return Some(units);
+    };
+    let mut cursor = GraphemeCursor::new(from + ch.len_utf8(), text.len(), true);
+    let prev = cursor.prev_boundary(text, 0).ok()??;
+    Some(units - utf16_len(&text[prev..from]))
 }
 
 /// The UTF-16 length of what Backspace takes before `off` (UTF-16) in
@@ -6462,6 +6486,32 @@ mod tests {
         assert_eq!(typed_pieces("中文", false), ["中", "文"]);
         assert_eq!(typed_pieces("中文", true), ["中文"]);
         assert!(typed_pieces("", false).is_empty());
+    }
+
+    #[test]
+    fn single_steps_match_all_stops_even_inside_a_cluster() {
+        for text in [
+            "",
+            "ab\r\ncd",
+            "e\u{301}\u{fffc}中👩‍💻👍🏽",
+            "क्ष नमस्ते กิ 한각",
+            "🇦🇧🇨🇩🇪",
+            "中😀a👩‍💻e\u{301}👍🏽z",
+        ] {
+            let stops = boundaries(text);
+            for off in 0..=utf16_len(text) + 1 {
+                assert_eq!(
+                    next_boundary(text, off),
+                    stops.iter().copied().find(|&b| b > off),
+                    "{text:?} at {off}"
+                );
+                assert_eq!(
+                    prev_boundary(text, off),
+                    stops.iter().rev().copied().find(|&b| b < off),
+                    "{text:?} at {off}"
+                );
+            }
+        }
     }
 
     #[test]

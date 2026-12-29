@@ -496,6 +496,9 @@ fn tell_rooms(surface: &Surface, roots: &[(NodeId, NshView)], enabled: bool) {
         // Limited by the display it was on ([`most_room`]).
         for popup in popups_of(root) {
             popup.wanted.set(0.0);
+            if let Some(view) = popup.view.upgrade() {
+                view.imp().measured.less_room();
+            }
         }
         let id = *id;
         surface.control(|c| c.set_root_overlay_room(id, room));
@@ -612,9 +615,9 @@ fn place(popup: &Popup) {
     let frame = s.frame;
     drop(s);
     // The room never shrinks while the popup is open.
-    let wanted = margin(&view);
     let old = popup.margin.get().0;
-    if popup.wanted.replace(wanted) != wanted && wanted > old {
+    if let Some(wanted) = margin(&view, frame.size, old.max(popup.wanted.get())) {
+        popup.wanted.set(wanted);
         let most = popup.root.upgrade().and_then(|root| most_room(&root));
         let m = most.map_or(wanted, |most| wanted.min(most));
         // The same on both axes: the popover's shadow (`shadow_class`) is.
@@ -795,24 +798,21 @@ fn mirror(
     (side, f)
 }
 
-/// The room around overlay `view`'s frame its popup has: what it and its
-/// views draw past that frame (their shadows and outlines), the same on every
-/// side so a flipped popup keeps its gap, and room for motion, or more when a
-/// transform moves them further (a drag preview centred on the pointer is
-/// half its width out), in steps ([`ROOM_STEP`]).
-fn margin(view: &NshView) -> f32 {
+/// The room around overlay `view`'s frame, of `size`, its popup is to have if
+/// the one it `has` is too little: what the overlay and its views draw past
+/// that frame (their shadows and outlines), the same on every side so a
+/// flipped popup keeps its gap, and room for motion, or more when a transform
+/// moves them further (a drag preview centred on the pointer is half its width
+/// out), in steps ([`ROOM_STEP`]).
+fn margin(view: &NshView, size: Size<Points>, has: f32) -> Option<f32> {
     settle();
-    let (w, h) = {
-        let s = view.state();
-        (s.frame.size.width.0, s.frame.size.height.0)
-    };
+    let (w, h) = (size.width.0, size.height.0);
     let reach = |area: Area| {
         let [left, top, right, bottom] = sides_of(area);
         (-left).max(-top).max(right - w).max(bottom - h).max(0.0)
     };
-    let drawn = room::drawn(view);
-    let room = (reach(drawn.rest) + MOTION_ROOM).max(reach(drawn.moved));
-    in_steps(room)
+    let room = |drawn: Drawn| (reach(drawn.rest) + MOTION_ROOM).max(reach(drawn.moved));
+    room::outgrown(view, |drawn| room(drawn) <= has).map(|drawn| in_steps(room(drawn)))
 }
 
 /// `[left, top, right, bottom]` as an [`Area`], and back.
@@ -844,13 +844,24 @@ fn most_room(root: &NshView) -> Option<f32> {
 
 /// Notes `view`, whose state changes and which a popup measured
 /// ([`room::Mark::touch`]), for [`settle`].
+#[cold]
 pub(crate) fn touched(view: &NshView) {
     TOUCHED.with_borrow_mut(|touched| touched.push(view.clone()));
 }
 
 /// Looks at what the views in popups that changed since the last time draw.
 fn settle() {
-    room::settle(TOUCHED.take());
+    if TOUCHED.with_borrow(Vec::is_empty) {
+        return;
+    }
+    let mut touched = TOUCHED.take();
+    room::settle(touched.drain(..));
+    // For the next batch's.
+    TOUCHED.with_borrow_mut(|next| {
+        if next.is_empty() {
+            *next = touched;
+        }
+    });
 }
 
 impl room::View for NshView {
@@ -1465,10 +1476,9 @@ mod tests {
             assert_eq!(looked(&[hovered(1003, false)]), 1);
             assert_eq!(looked(&[frame(1001, 5.0)]), 1, "it moved in its row");
             assert_eq!(looked(&[moved_by(3.0)]), 1, "past the overlay's edge");
-            // Which it alone reached: the overlay looks at its rows again.
-            assert_eq!(looked(&[moved_by(1.0)]), 2, "and back");
-            // Its row again, too: what is in it is kept.
-            assert_eq!(looked(&[hidden(1003, true)]), 3, "a row hid");
+            // Which it alone reached: the room stays while it is open.
+            assert_eq!(looked(&[moved_by(1.0)]), 1, "and back");
+            assert_eq!(looked(&[hidden(1003, true)]), 1, "a row hid");
             assert_eq!(looked(&[]), 0);
             assert!(looked(&[hidden(1003, false)]) > 0, "it shows again");
             assert_eq!(
@@ -1497,6 +1507,7 @@ mod tests {
             let display = display_room(&surface.root).unwrap();
             let longer = display.width.0.max(display.height.0);
             let popup = popups_of(&surface.root).pop().expect("the popup");
+            let overlay = gtk_test::view(&surface, 2);
             let room = |x: f32| {
                 gtk_test::apply(&surface, &[moved_by(x)]);
                 place(&popup);
@@ -1506,6 +1517,7 @@ mod tests {
             // The window went to that display from one half as large.
             let half = in_steps(longer / 2.0);
             popup.margin.set((half, half));
+            overlay.imp().measured.less_room();
             place(&popup);
             assert_eq!(popup.margin.get().0, half, "nothing asks again");
             tell_rooms(&surface, &[(ROOT_ID, surface.root.clone())], true);
