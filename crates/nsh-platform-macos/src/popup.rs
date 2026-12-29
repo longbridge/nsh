@@ -428,10 +428,10 @@ pub(crate) fn refocusing() -> bool {
     REFOCUSING.get()
 }
 
-/// The appearance a popup panel takes: its owner window's explicit one when
-/// forced, else its root view's.
+/// The appearance a popup panel takes: its root view's explicit one when
+/// forced (the app's, or its window's own), else its owner window's.
 fn panel_appearance(root: &NshView, owner: &NSWindow) -> Option<Retained<NSAppearance>> {
-    owner.appearance().or_else(|| root.ns().appearance())
+    root.ns().appearance().or_else(|| owner.appearance())
 }
 
 /// Updates open popup panels belonging to window `root_id`.
