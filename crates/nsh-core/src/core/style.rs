@@ -160,7 +160,7 @@ impl<M: TextEngine> Core<M> {
                 animated,
                 sticky,
                 perspective,
-                object_fit: pending.object_fit,
+                image_fit: pending.image_fit,
                 wants_fixed: pending.fixed_position,
                 env: pending.env,
                 z_index,
@@ -201,7 +201,7 @@ impl<M: TextEngine> Core<M> {
                 animated: Vec::new(),
                 sticky: resolved.sticky,
                 perspective: resolved.perspective,
-                object_fit: resolved.object_fit,
+                image_fit: resolved.image_fit,
                 wants_fixed: resolved.wants_fixed,
                 env: crate::style::EnvEdges::default(),
                 z_index: resolved.z_index,
@@ -228,7 +228,7 @@ impl<M: TextEngine> Core<M> {
             animated,
             sticky,
             perspective,
-            object_fit,
+            image_fit,
             wants_fixed,
             env,
             z_index,
@@ -258,14 +258,16 @@ impl<M: TextEngine> Core<M> {
             }
         }
         let node = &mut self.nodes[key as usize];
-        if node.rare().object_fit != object_fit {
-            node.set_rare(object_fit, |r| &mut r.object_fit);
+        let fit_before = node.rare().image_fit;
+        if fit_before != image_fit {
+            node.set_rare(image_fit, |r| &mut r.image_fit);
             if node.rare().image.is_some() {
                 self.mark(key, dirty::IMAGE);
-            } else if let Some(control) = node.rare.as_deref_mut().and_then(|r| r.control.as_mut())
+            } else if fit_before.object_fit != image_fit.object_fit
+                && let Some(control) = node.rare.as_deref_mut().and_then(|r| r.control.as_mut())
             {
                 // A video is contained by default.
-                let fit = object_fit.unwrap_or(ResizeMode::Contain);
+                let fit = image_fit.object_fit.unwrap_or(ResizeMode::Contain);
                 apply_native(control, NativeProp::VideoResizeMode(fit));
                 self.mark(key, dirty::NATIVE);
             }
@@ -346,17 +348,14 @@ impl<M: TextEngine> Core<M> {
         // nothing visual: the comparisons below are skipped.
         let view_same = view.same(&node.view_style);
         let new_view = view.get();
-        // `objectPosition` and `imageRendering` are the image's
-        // (`MountItem::Image`), not the view's.
-        let position_changed = !view_same
-            && (node.view_style.object_position != new_view.object_position
-                || node.view_style.image_rendering != new_view.image_rendering);
+        // `objectPosition` is the image's (`MountItem::Image`), not the view's.
+        let position_changed =
+            !view_same && node.view_style.object_position != new_view.object_position;
         let view_changed = !view_same
             && (!position_changed
                 || node.view_style
                     != ViewStyle {
                         object_position: node.view_style.object_position,
-                        image_rendering: node.view_style.image_rendering,
                         ..new_view.clone()
                     });
         // A span's background and visibility are part of its block's text.

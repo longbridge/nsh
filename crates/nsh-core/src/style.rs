@@ -1086,10 +1086,6 @@ pub struct ViewStyle {
     /// `objectPosition`: where an image sits in its box (image views; the
     /// platforms take it from [`crate::mount::ImageOptions::position`]).
     pub object_position: ObjectPosition,
-    /// `imageRendering`: how an image is scaled (image views; the
-    /// platforms take it from [`crate::mount::ImageOptions::rendering`]).
-    #[doc(hidden)]
-    pub image_rendering: ImageRendering,
     /// `backfaceVisibility: "hidden"`: invisible when turned away.
     pub backface_hidden: bool,
     /// Layered / inset shadows, gradients and filters.
@@ -1155,7 +1151,6 @@ impl std::fmt::Debug for ViewStyle {
             elevation,
             transform_origin,
             object_position,
-            image_rendering,
             backface_hidden,
             effects,
             blend_mode,
@@ -1187,7 +1182,6 @@ impl std::fmt::Debug for ViewStyle {
             .field("elevation", elevation)
             .field("transform_origin", transform_origin)
             .field("object_position", object_position)
-            .field("image_rendering", image_rendering)
             .field("backface_hidden", backface_hidden)
             .field("effects", effects)
             .field("blend_mode", blend_mode)
@@ -1372,6 +1366,18 @@ impl ImageRendering {
     pub fn is_pixelated(self) -> bool {
         self == ImageRendering::Pixelated
     }
+}
+
+/// How an image is drawn in its box, kept on its node: the platforms take
+/// it from [`crate::mount::MountItem::Image`], not from a [`ViewStyle`],
+/// which every view with a style of its own has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ImageFit {
+    /// `objectFit`: how an image or a video fits its box (`None`: the
+    /// element's default).
+    pub(crate) object_fit: Option<crate::ResizeMode>,
+    /// `imageRendering`: how an image is scaled.
+    pub(crate) rendering: ImageRendering,
 }
 
 /// `objectPosition`: where an image sits in its box once
@@ -1869,7 +1875,6 @@ impl ViewStyle {
         elevation: Points::ZERO,
         transform_origin: TransformOrigin::CENTER,
         object_position: ObjectPosition::CENTER,
-        image_rendering: ImageRendering::Auto,
         backface_hidden: false,
         effects: None,
         blend_mode: BlendMode::Normal,
@@ -2168,9 +2173,8 @@ pub(crate) struct Pending {
     /// The `env()` terms of the padding and margin, added by the core to
     /// the lengths their declarations set.
     pub(crate) env: EnvEdges,
-    /// `objectFit`: how an image or a video fits its box (`None`: the
-    /// element's default).
-    pub(crate) object_fit: Option<crate::ResizeMode>,
+    /// `objectFit` and `imageRendering`.
+    pub(crate) image_fit: ImageFit,
     /// `numberOfLines`: the most lines of a text (`Some(0)`, `none`: no clamp
     /// over a class's).
     pub(crate) number_of_lines: Option<u32>,
@@ -4792,7 +4796,7 @@ impl Style {
     /// `objectFit` (the `object-*` classes set it too): how an image or a
     /// video fits its box; `None` leaves the element's default.
     pub fn object_fit(&self) -> Option<crate::ResizeMode> {
-        self.pending.object_fit
+        self.pending.image_fit.object_fit
     }
 
     /// Sets transform property `property` to `steps` in its place in the
@@ -5284,11 +5288,11 @@ impl Style {
             (K::TintColor, V::Color(c)) => self.view.tint_color = *c,
             (K::AccentColor, V::Color(c)) => self.view.accent_color = *c,
             (K::GlassTintColor, V::Color(c)) => self.view.glass_tint_color = *c,
-            (K::ObjectFit, V::ObjectFit(v)) => self.pending.object_fit = *v,
+            (K::ObjectFit, V::ObjectFit(v)) => self.pending.image_fit.object_fit = *v,
             (K::ObjectPosition, V::ObjectPosition(v)) => self.view.object_position = *v,
             (K::BackfaceVisibility, V::Bool(v)) => self.view.backface_hidden = *v,
             (K::ImageRendering, V::Bool(v)) => {
-                self.view.image_rendering = if *v {
+                self.pending.image_fit.rendering = if *v {
                     ImageRendering::Pixelated
                 } else {
                     ImageRendering::Auto
@@ -6664,6 +6668,14 @@ mod tests {
         assert!(!s.view.overflow_hidden && !s.view.overflow_visible);
     }
 
+    /// Each distinct style has one: a field that no longer fits its padding
+    /// makes all of them larger.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_view_style_takes_no_more_than_424_bytes() {
+        assert!(std::mem::size_of::<super::ViewStyle>() <= 424);
+    }
+
     #[test]
     fn view_style_debug_prints_fields_without_overflow_visible_marker() {
         use super::{Color, Points, ViewStyle};
@@ -6697,7 +6709,6 @@ mod tests {
             "elevation",
             "transform_origin",
             "object_position",
-            "image_rendering",
             "backface_hidden",
             "effects",
             "blend_mode",
@@ -7744,16 +7755,16 @@ mod tests {
     #[test]
     fn image_rendering_parses() {
         let mut s = Style::default();
-        assert_eq!(s.view.image_rendering, ImageRendering::Auto);
+        assert_eq!(s.pending.image_fit.rendering, ImageRendering::Auto);
         s.set("imageRendering", StyleValue::Str("pixelated"))
             .unwrap();
-        assert!(s.view.image_rendering.is_pixelated());
+        assert!(s.pending.image_fit.rendering.is_pixelated());
         s.set("imageRendering", StyleValue::Str("auto")).unwrap();
-        assert_eq!(s.view.image_rendering, ImageRendering::Auto);
+        assert_eq!(s.pending.image_fit.rendering, ImageRendering::Auto);
         s.set("imageRendering", StyleValue::Str("pixelated"))
             .unwrap();
         s.set("imageRendering", StyleValue::Null).unwrap();
-        assert_eq!(s.view.image_rendering, ImageRendering::Auto);
+        assert_eq!(s.pending.image_fit.rendering, ImageRendering::Auto);
         // CSS values NSH does not draw are rejected, not reinterpreted.
         for bad in ["crisp-edges", "smooth", "high-quality", "optimizeSpeed"] {
             assert_eq!(
