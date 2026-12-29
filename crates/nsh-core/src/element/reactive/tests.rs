@@ -1827,6 +1827,85 @@ fn a_cleanup_inside_an_owner_finds_its_values() {
     }
 }
 
+/// What goes with an owner goes before what the owner made: a cleanup in
+/// there still finds the values of the one that went, and they are freed once
+/// the outermost owner is clean.
+#[test]
+fn a_cleanup_finds_the_values_of_a_root_that_went_before() {
+    for depth in 1..4 {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let around: Rc<Cell<Option<Around>>> = Rc::default();
+        let freed = Rc::new(());
+        let shown = signal(true);
+        let (outer, ()) = create_root(|| {
+            let (around, log, freed) = (around.clone(), log.clone(), freed.clone());
+            effect(move || {
+                if !shown.get() {
+                    return;
+                }
+                // Roots in roots, the values in the innermost.
+                let mut at = Owner::current();
+                for _ in 0..depth {
+                    let (root, ()) = create_root(|| ());
+                    root.dispose_with(at);
+                    at = root;
+                }
+                at.scope(|| {
+                    around.set(Some(Around::new()));
+                    stored(freed.clone());
+                });
+                let (around, log) = (around.clone(), log.clone());
+                effect(move || {
+                    let (root, ()) = create_root(|| Around::log_in_cleanup(&around, &log));
+                    root.dispose_with(Owner::current());
+                });
+            });
+        });
+        let used = graph().slots().0;
+        shown.set(false);
+        assert_eq!(log.take(), [(11, 2, 3)], "{depth} deep");
+        assert_eq!(Rc::strong_count(&freed), 2, "{depth} deep: freed");
+        shown.set(true);
+        assert_eq!(graph().slots().0, used, "{depth} deep");
+        outer.dispose();
+        assert_eq!(log.take(), [(11, 2, 3)], "{depth} deep");
+        assert!(graph().data.failures.is_empty(), "{depth} deep");
+        assert_eq!(Rc::strong_count(&freed), 1, "{depth} deep: freed");
+    }
+}
+
+/// A value that panics as it is dropped ends the disposal, but not the
+/// freeing of what goes later.
+#[test]
+fn values_are_freed_after_one_panicked_as_it_dropped() {
+    struct Bad;
+    impl Drop for Bad {
+        fn drop(&mut self) {
+            panic!("dropped");
+        }
+    }
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (bad, ()) = create_root(|| {
+        let bad = Bad;
+        effect(move || {
+            let _bad = &bad;
+        });
+        effect(|| cleanup(|| ()));
+    });
+    let disposed = std::panic::catch_unwind(AssertUnwindSafe(|| bad.dispose()));
+    assert!(disposed.is_err());
+    let value = Rc::new(());
+    let (good, ()) = create_root(|| {
+        stored(value.clone());
+        effect(|| cleanup(|| ()));
+    });
+    good.dispose();
+    assert_eq!(Rc::strong_count(&value), 1);
+}
+
 /// A memo that fails lets go what the run made: the cleanups in there find
 /// the values of that run too.
 #[test]

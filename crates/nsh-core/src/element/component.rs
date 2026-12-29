@@ -590,8 +590,8 @@ pub(crate) struct Seen(super::reactive::ContextMark, Option<crate::NodeId>);
 pub(crate) struct Above {
     /// The owner it is placed under, whose context it sees.
     pub(crate) owner: super::Owner,
-    /// What a view made there cannot outlive: the view providing what it may
-    /// read. Detached when nothing does.
+    /// What a view JS made there cannot outlive: the view providing what it
+    /// may read. Detached when nothing does.
     pub(crate) keeper: super::Owner,
     /// `keeper` keeps all that is seen there: nothing between the two
     /// provides more (a region of a view may, and goes before the view),

@@ -212,12 +212,8 @@ struct Node<H: Host> {
     /// For a signal, the effect that keeps writing it what the effect reads
     /// ([`Graph::set_copied_by`]), or [`NONE`]. Made under the signal's own
     /// owner, so it names no other node while the signal lives. For a root,
-    /// the first owner it goes with, as an index in [`Graph::ties`], or
-    /// [`NONE`].
+    /// the first owner it goes with ([`dispose_with`]), or [`NONE`].
     linked: u32,
-    /// The last root made to go with this node, as an index in
-    /// [`Graph::ties`], or [`NONE`].
-    companions: u32,
     /// Structural work to settle before this owner's computations start:
     /// a list moves or removes its cells before a row reads its data.
     /// [`NO_SLOT`] when there is none.
@@ -247,6 +243,8 @@ struct Node<H: Host> {
     /// A cleanup was added to it or to something inside it, which may read
     /// the values it owns: they go last ([`Graph::mark_cleans`]).
     cleans: bool,
+    /// Roots go with it: it has a list in [`Graph::companions`].
+    accompanied: bool,
 }
 
 impl<H: Host> Node<H> {
@@ -265,7 +263,6 @@ impl<H: Host> Node<H> {
             owner: NONE,
             owner_generation: 0,
             linked: NONE,
-            companions: NONE,
             prerequisite: NO_SLOT,
             owned: Vec::new(),
             cleanups: Vec::new(),
@@ -278,6 +275,7 @@ impl<H: Host> Node<H> {
             shares_reads: false,
             parked: false,
             cleans: false,
+            accompanied: false,
         }
     }
 
@@ -301,7 +299,6 @@ impl<H: Host> Node<H> {
             owner,
             owner_generation,
             linked,
-            companions,
             prerequisite,
             owned,
             cleanups,
@@ -314,9 +311,10 @@ impl<H: Host> Node<H> {
             shares_reads,
             parked,
             cleans,
+            accompanied,
         } = self;
+        debug_assert!(!*accompanied, "a freed slot kept companions");
         debug_assert!(cleanups.is_empty(), "a freed slot kept cleanups");
-        debug_assert!(*companions == NONE, "a freed slot kept what goes with it");
         debug_assert!(
             func.is_none() && context.is_none() && matches!(equals, Equals::Default),
             "a freed slot kept what it held"
@@ -343,6 +341,16 @@ impl<H: Host> Node<H> {
         *cleans = false;
     }
 
+    /// Marks a slot that holds nothing any more.
+    #[inline]
+    fn set_free(&mut self) {
+        self.kind = Kind::Free;
+        self.handle = false;
+        self.lifecycle = Lifecycle::Free;
+        self.state = DirtyState::Clean;
+        self.orphaned = false;
+    }
+
     #[inline]
     fn is_computation(&self) -> bool {
         matches!(self.kind, Kind::Memo | Kind::Effect | Kind::UserEffect)
@@ -362,25 +370,6 @@ impl<H: Host> Node<H> {
     fn is_free(&self) -> bool {
         self.lifecycle == Lifecycle::Free
     }
-}
-
-/// That a root goes with an owner other than the one it was made under
-/// ([`dispose_with`]). It is in the list of that owner's
-/// ([`Node::companions`]) and in the one of the root's ([`Node::linked`]),
-/// and out of both once either is disposed.
-struct Tie {
-    root: u32,
-    /// [`NONE`] once the owner went.
-    owner: u32,
-    /// Its neighbors in the owner's list, the last added first. That one's
-    /// `prev` means nothing.
-    prev: u32,
-    next: u32,
-    /// The next one of the root's, or of the free ones.
-    other: u32,
-    /// The owner is the run that made the root, a component's view
-    /// ([`Graph::goes_after`]).
-    run: bool,
 }
 
 /// What a freed node held, released by [`Held::free`] once the graph is no
@@ -404,8 +393,11 @@ impl<H: Host> Held<H> {
         if let Some(e) = self.equals {
             h.free_equals(e);
         }
-        for f in self.cleanups {
-            h.free_cleanup(f);
+        // A node that was cleaned has none left.
+        if !self.cleanups.is_empty() {
+            for f in self.cleanups {
+                h.free_cleanup(f);
+            }
         }
         drop(self.context);
     }
@@ -448,7 +440,10 @@ pub struct SavedOwner {
 /// The nodes and the scheduler's state.
 pub struct Graph<H: Host> {
     nodes: Vec<Node<H>>,
-    free: Vec<u32>,
+    /// The freed slots, by the kind of node they held: one is reused for the
+    /// same kind first. Values may go after all else ([`Self::kept`]), and a
+    /// slot that went from kind to kind would get room for the lists of each.
+    free: [Vec<u32>; Kind::Free as usize],
     listener: u32,
     owner: u32,
     /// The innermost running computation ([`NONE`] outside any run,
@@ -462,8 +457,12 @@ pub struct Graph<H: Host> {
     /// Emptied `updates`/`effects` queues kept for the next round, so a
     /// round allocates no queue of its own ([`Graph::queue`]).
     spare: Vec<Vec<u32>>,
-    /// The values kept for the cleanups running now, the innermost owner's
-    /// last ([`clean_node`]): one stack, so an owner allocates no list.
+    /// An owner that is being cleaned has a cleanup somewhere in it
+    /// ([`Node::cleans`]): what goes until it is clean leaves its values in
+    /// [`Self::kept`].
+    holds: bool,
+    /// The values kept for the cleanups still to run ([`clean_node`]): one
+    /// stack, so an owner allocates no list.
     kept: Vec<SlotRef>,
     exec: u64,
     runs: u64,
@@ -473,12 +472,9 @@ pub struct Graph<H: Host> {
     /// generation of the slots [`Graph::compact`] dropped, so a handle of a
     /// dropped node never names the node made in its place.
     floor: u32,
-    /// The roots disposed with an owner other than the one they were made
-    /// under ([`dispose_with`]), in lists by index: neither adding one nor
-    /// disposing an owner allocates or looks anything up.
-    ties: Vec<Tie>,
-    /// The first of the free [`Self::ties`], or [`NONE`].
-    free_tie: u32,
+    /// Roots disposed with an owner other than the one they were made
+    /// under, by that owner, each with its generation ([`dispose_with`]).
+    companions: rustc_hash::FxHashMap<u32, Vec<SlotRef>>,
     /// The bindings of inputs that show what the user typed rather than what
     /// the binding gave ([`Graph::edited`]). An edit the app accepts leaves
     /// it, so it is nearly always empty, and holds a few at most: a write
@@ -511,7 +507,7 @@ impl<H: Host> Graph<H> {
     pub fn new(data: H::Data) -> Self {
         Graph {
             nodes: Vec::new(),
-            free: Vec::new(),
+            free: Default::default(),
             listener: NONE,
             owner: NONE,
             running: NONE,
@@ -527,13 +523,13 @@ impl<H: Host> Graph<H> {
             effect_sites: Default::default(),
             flushable: false,
             spare: Vec::new(),
+            holds: false,
             kept: Vec::new(),
             exec: 1,
             runs: 0,
             run_seq: 0,
             floor: 1,
-            ties: Vec::new(),
-            free_tie: NONE,
+            companions: rustc_hash::FxHashMap::default(),
             edits: Vec::new(),
             data,
         }
@@ -568,7 +564,10 @@ impl<H: Host> Graph<H> {
     }
 
     fn alloc(&mut self, kind: Kind) -> u32 {
-        match self.free.pop() {
+        let id = self.free[kind as usize]
+            .pop()
+            .or_else(|| self.free.iter_mut().find_map(Vec::pop));
+        match id {
             Some(id) => {
                 // Reset in place: the link lists keep their room, so a slot
                 // reused by a node of the same shape allocates nothing.
@@ -591,7 +590,7 @@ impl<H: Host> Graph<H> {
     /// near the end empty out and go at the next compaction. Call when no
     /// round runs (the engine does when it is idle); a no-op otherwise.
     pub fn compact(&mut self) {
-        if self.updates.is_some() || self.effects.is_some() || self.free.is_empty() {
+        if self.updates.is_some() || self.effects.is_some() || self.free.iter().all(Vec::is_empty) {
             return;
         }
         while let Some(n) = self.nodes.last() {
@@ -602,22 +601,13 @@ impl<H: Host> Graph<H> {
             self.nodes.pop();
         }
         let len = self.nodes.len() as u32;
-        self.free.retain(|&id| id < len);
-        // `alloc` pops from the end: the lowest ids go first.
-        self.free.sort_unstable_by(|a, b| b.cmp(a));
+        for free in &mut self.free {
+            free.retain(|&id| id < len);
+            // `alloc` pops from the end: the lowest ids go first.
+            free.sort_unstable_by(|a, b| b.cmp(a));
+            shrink_spare(free);
+        }
         shrink_spare(&mut self.nodes);
-        shrink_spare(&mut self.free);
-        // Ties name each other by index: their room goes once none is left.
-        let mut left = self.ties.len();
-        let mut at = self.free_tie;
-        while let Some(tie) = self.ties.get(at as usize) {
-            left -= 1;
-            at = tie.other;
-        }
-        if left == 0 {
-            self.ties = Vec::new();
-            self.free_tie = NONE;
-        }
     }
 
     /// A new signal holding `value` (owned), compared by `equals`, named by
@@ -755,7 +745,10 @@ impl<H: Host> Graph<H> {
 
     /// The slots in use and all slots (freed ones are reused).
     pub fn slots(&self) -> (usize, usize) {
-        (self.nodes.len() - self.free.len(), self.nodes.len())
+        (
+            self.nodes.len() - self.free.iter().map(Vec::len).sum::<usize>(),
+            self.nodes.len(),
+        )
     }
 
     /// Node `id`'s generation (for a handle), or `0` once its slot was compacted.
@@ -1042,12 +1035,13 @@ impl<H: Host> Graph<H> {
                 return;
             }
             n.cleans = true;
-            // Nothing owns a root: what disposes it is a cleanup, marked
-            // itself, or its companion ([`Graph::add_companion`]).
-            if n.kind == Kind::Root {
-                return;
-            }
-            id = n.owner;
+            // Nothing owns a root. What disposes it is the owner it goes
+            // with, or a cleanup, whose owner that cleanup marked.
+            id = if n.kind == Kind::Root {
+                n.linked
+            } else {
+                n.owner
+            };
         }
     }
 
@@ -1236,6 +1230,7 @@ impl<H: Host> Graph<H> {
 
     /// Frees slot `id`: what it held, to be freed by the caller once no
     /// borrow of the graph is live.
+    #[inline(always)]
     fn release(&mut self, id: u32) -> Held<H> {
         let n = &mut self.nodes[id as usize];
         let cleanups = if n.cleanups.is_empty() {
@@ -1263,9 +1258,11 @@ impl<H: Host> Graph<H> {
         self.unlink_observers(id);
         let n = &mut self.nodes[id as usize];
         debug_assert!(n.func.is_none() && n.context.is_none() && n.cleanups.is_empty());
+        debug_assert!(matches!(n.kind, Kind::Signal | Kind::Memo) && !n.accompanied);
         let value = std::mem::replace(&mut n.value, H::empty());
         let equals = std::mem::replace(&mut n.equals, Equals::Default);
-        self.free_slot(id);
+        self.free[n.kind as usize].push(id);
+        n.set_free();
         (value, equals)
     }
 
@@ -1273,15 +1270,20 @@ impl<H: Host> Graph<H> {
     #[inline]
     fn free_slot(&mut self, id: u32) {
         let n = &mut self.nodes[id as usize];
-        n.kind = Kind::Free;
-        n.handle = false;
-        n.lifecycle = Lifecycle::Free;
-        n.state = DirtyState::Clean;
-        n.orphaned = false;
-        if n.companions != NONE {
-            self.drop_companions(id);
+        self.free[n.kind as usize].push(id);
+        n.set_free();
+        if n.accompanied {
+            self.leave_companions(id);
         }
-        self.free.push(id);
+    }
+
+    /// Lets what goes with slot `id`, which is freed, stay. Apart, so the
+    /// nodes without any do not pay for the look.
+    #[cold]
+    #[inline(never)]
+    fn leave_companions(&mut self, id: u32) {
+        self.nodes[id as usize].accompanied = false;
+        self.companions.remove(&id);
     }
 
     /// Solid's `markDownstream`.
@@ -1338,177 +1340,41 @@ impl<H: Host> Graph<H> {
                 h.free_cleanup(f);
             }
             n.context = None;
-            n.kind = Kind::Free;
-            n.handle = false;
-            n.lifecycle = Lifecycle::Free;
-            n.state = DirtyState::Clean;
-            n.orphaned = false;
-            n.companions = NONE;
+            n.accompanied = false;
+            n.set_free();
         }
-        self.ties.clear();
-        self.free_tie = NONE;
+        self.companions.clear();
         self.edits.clear();
     }
 
-    /// Makes live root `root` go with live owner `owner` ([`dispose_with`]);
-    /// `run`: the one that made it.
-    pub(crate) fn add_companion(&mut self, root: u32, owner: u32, run: bool) {
+    /// Makes live root `root` go with live owner `owner` ([`dispose_with`]).
+    fn add_companion(&mut self, root: u32, owner: u32) {
         if !self.is_live_owner(root) || !self.is_live_owner(owner) || root == owner {
             return;
         }
-        // The root may get a cleanup later. It goes before what `owner` made,
-        // but not before the values around `owner`.
-        if self.nodes[owner as usize].kind != Kind::Root {
+        let entry = SlotRef::new(root, self.nodes[root as usize].generation);
+        let n = &mut self.nodes[root as usize];
+        let first = n.linked == NONE;
+        if first {
+            n.linked = owner;
+        }
+        // `linked` names the first owner only, for a cleanup the root gets
+        // later: any other is marked now.
+        if n.cleans || !first {
             self.mark_cleans(owner);
         }
-        let next = self.nodes[owner as usize].companions;
-        let tie = Tie {
-            root,
-            owner,
-            prev: NONE,
-            next,
-            other: NONE,
-            run,
-        };
-        let at = self.free_tie;
-        let at = if let Some(free) = self.ties.get_mut(at as usize) {
-            self.free_tie = free.other;
-            *free = tie;
-            at
-        } else {
-            self.ties.push(tie);
-            (self.ties.len() - 1) as u32
-        };
-        self.nodes[owner as usize].companions = at;
-        if let Some(next) = self.ties.get_mut(next as usize) {
-            next.prev = at;
+        self.nodes[owner as usize].accompanied = true;
+        let list = self.companions.entry(owner).or_default();
+        // Those that went on their own are dropped as the list grows.
+        if list.len() == list.capacity() {
+            let nodes = &self.nodes;
+            list.retain(|entry| {
+                nodes
+                    .get(entry.id as usize)
+                    .is_some_and(|n| n.is_live() && n.generation == entry.generation)
+            });
         }
-        // Last of the root's, which has one or two.
-        let first = &mut self.nodes[root as usize].linked;
-        if *first == NONE {
-            *first = at;
-            return;
-        }
-        let mut last = *first;
-        while self.ties[last as usize].other != NONE {
-            last = self.ties[last as usize].other;
-        }
-        self.ties[last as usize].other = at;
-    }
-
-    /// Takes the last root added out of what goes with owner `id`.
-    #[inline]
-    fn pop_companion(&mut self, id: u32) -> Option<u32> {
-        let n = &mut self.nodes[id as usize];
-        let at = n.companions;
-        let tie = self.ties.get_mut(at as usize)?;
-        n.companions = tie.next;
-        tie.owner = NONE;
-        let root = tie.root;
-        // Nearly always the only one of the root's.
-        if tie.other == NONE {
-            let first = &mut self.nodes[root as usize].linked;
-            if *first == at {
-                *first = NONE;
-                tie.other = std::mem::replace(&mut self.free_tie, at);
-            }
-        }
-        Some(root)
-    }
-
-    /// Lets what goes with slot `id`, which is freed, stay.
-    #[cold]
-    fn drop_companions(&mut self, id: u32) {
-        while self.pop_companion(id).is_some() {}
-    }
-
-    /// Frees the ties of a root that is disposed, from its first, `at`, on.
-    #[inline(never)]
-    fn untie(&mut self, mut at: u32) {
-        while let Some(tie) = self.ties.get_mut(at as usize) {
-            let (owner, prev, next) = (tie.owner, tie.prev, tie.next);
-            let other = std::mem::replace(&mut tie.other, self.free_tie);
-            self.free_tie = at;
-            // The root went on its own.
-            if owner != NONE {
-                let first = &mut self.nodes[owner as usize].companions;
-                if *first == at {
-                    *first = next;
-                } else {
-                    self.ties[prev as usize].next = next;
-                }
-                if let Some(next) = self.ties.get_mut(next as usize) {
-                    next.prev = prev;
-                }
-            }
-            at = other;
-        }
-    }
-
-    /// The first tie of root `id`.
-    #[inline]
-    fn tie(&self, id: u32) -> Option<&Tie> {
-        let n = self.slot(id)?;
-        (n.kind == Kind::Root)
-            .then(|| self.ties.get(n.linked as usize))
-            .flatten()
-    }
-
-    /// Whether the view run `run` makes for a component placed in view
-    /// `keeper` has to go with `keeper` too, whose values its cleanups use:
-    /// when `keeper` goes, `run` goes for sure, but after it. Both the run
-    /// that made `keeper` and `run`, in a `when` among the children `keeper`
-    /// is given, then end with one around them.
-    ///
-    /// Not when `keeper` can go while `run` stays, as one in a `when` around
-    /// the children it is given: they show again later.
-    pub(crate) fn goes_after(&self, run: u32, keeper: u32) -> bool {
-        let Some(first) = self.tie(keeper).filter(|tie| tie.run) else {
-            return false;
-        };
-        // `keeper` made it, or one run made both, this view later: that one
-        // goes first.
-        if run == keeper || run == first.owner && first.other == NONE {
-            return false;
-        }
-        // Made in a region of `keeper`'s own view. Looked at first: the walk
-        // below goes up to the outermost run.
-        let mut at = run;
-        while at != keeper && is_node(at) && self.tie(at).is_none() {
-            // A root that goes with nothing is a run's of a region, which
-            // disposes it.
-            at = self.owner_of(at);
-        }
-        if at == keeper {
-            return false;
-        }
-        // The outermost run that ends whenever `keeper` goes: a view goes
-        // when the run that made it ends, or a little earlier, with what it
-        // is placed in.
-        let (mut end, mut early) = (keeper, false);
-        while let Some(tie) = self.tie(end).filter(|tie| tie.run) {
-            early |= tie.other != NONE;
-            end = tie.owner;
-            if end == run {
-                // In order again, unless `keeper` goes early.
-                return early;
-            }
-        }
-        at = run;
-        while at != keeper && is_node(at) {
-            if at == end {
-                return true;
-            }
-            at = match self.tie(at) {
-                Some(tie) => match self.ties.get(tie.other as usize) {
-                    // Around `run` is a view that goes with `keeper` itself.
-                    Some(other) if other.owner == keeper => return false,
-                    _ => tie.owner,
-                },
-                None => self.owner_of(at),
-            };
-        }
-        false
+        list.push(entry);
     }
 
     /// The user typed into `input`, over the text its `bindings` give. A
@@ -1617,7 +1483,7 @@ impl<H: Host> Graph<H> {
     /// reads the signal reads, through it, what the effect reads.
     pub(crate) fn set_copied_by(&mut self, id: u32, effect: u32) {
         if let Some(n) = self.slot_mut(id)
-            && n.kind == Kind::Signal
+            && !n.is_free()
         {
             n.linked = effect;
         }
@@ -1663,7 +1529,10 @@ impl<H: Host> Graph<H> {
 /// (one huge former node should not pin it in a slot reused by small ones).
 fn reuse_list<T>(v: &mut Vec<T>) {
     const KEEP: usize = 64;
-    v.clear();
+    // Nearly always so, and to clear a list of cleanups is a call.
+    if !v.is_empty() {
+        v.clear();
+    }
     if v.capacity() > KEEP {
         v.shrink_to(KEEP);
     }
@@ -1815,11 +1684,12 @@ fn run_queued<H: Host>(h: H, id: u32) {
     let Some(node) = graph.slot(id) else {
         return;
     };
-    if node.state == DirtyState::Clean || !node.is_live() || !node.is_computation() {
-        return;
-    }
     let before = node.prerequisite;
+    // Without one, as nearly always, `run_top` looks whether it is to run.
     if before != NO_SLOT {
+        if node.state == DirtyState::Clean || !node.is_live() || !node.is_computation() {
+            return;
+        }
         let slot = SlotRef::new(id, node.generation);
         let last_run = node.last_run;
         settle_prerequisite(h, before);
@@ -1951,7 +1821,9 @@ fn settle_prerequisite<H: Host>(h: H, before: SlotRef) {
         return;
     }
     let outer = graph.nodes[before.id as usize].prerequisite;
-    settle_prerequisite(h, outer);
+    if outer != NO_SLOT {
+        settle_prerequisite(h, outer);
+    }
     let graph = g(h);
     if graph.is_live_slot(before) && graph.outdated(before.id) {
         let value = untracked(h, || read(h, before.id));
@@ -2007,11 +1879,12 @@ fn run_computation<H: Host>(h: H, id: u32, time: u64) {
         if is_memo {
             let n = &mut graph.nodes[id as usize];
             let (owned, cleans) = (std::mem::take(&mut n.owned), n.cleans);
-            let kept = graph.kept.len();
+            let last = (!graph.holds).then(|| Holding::new(h, graph));
+            graph.holds |= cleans;
             for c in owned.into_iter().rev() {
-                dispose_owned(h, c, cleans);
+                dispose_owned(h, c, g(h).holds);
             }
-            free_kept(h, kept);
+            free_kept(last);
         }
         let graph = g(h);
         if !graph.has_slot(slot) {
@@ -2255,6 +2128,11 @@ pub fn read<H: Host>(h: H, id: u32) -> H::Value {
 /// the values it owns: signals (a host's that are owned,
 /// [`Graph::owned_signal`]) go after them, and a memo, disposed before them,
 /// keeps its last value until then, as one a handle names does.
+///
+/// When it goes with another owner, its values stay until that one is clean
+/// ([`Graph::holds`]): a cleanup elsewhere in there may still use them. A
+/// component's view goes with the run that made it, so one in a `when` among
+/// the children of a group goes after the group, whose signals it may write.
 #[inline]
 fn clean_node<H: Host>(h: H, id: u32) {
     let graph = g(h);
@@ -2263,7 +2141,7 @@ fn clean_node<H: Host>(h: H, id: u32) {
     }
     graph.unlink_sources(id);
     let n = &mut graph.nodes[id as usize];
-    if n.owned.is_empty() && n.cleanups.is_empty() && n.companions == NONE {
+    if n.owned.is_empty() && n.cleanups.is_empty() && !n.accompanied {
         n.state = DirtyState::Clean;
         return;
     }
@@ -2277,9 +2155,16 @@ fn clean_owner<H: Host>(h: H, id: u32) {
     let graph = g(h);
     let n = &graph.nodes[id as usize];
     let slot = SlotRef::new(id, n.generation);
-    let kept = graph.kept.len();
-    if n.companions != NONE {
-        dispose_companions(h, slot);
+    // Inside another owner that has cleanups to run, the values stay for
+    // those too: it frees them. There are none with cleanups alone, as an
+    // effect that runs again often has.
+    let owns = !n.owned.is_empty() || n.accompanied;
+    let last = (owns && !graph.holds).then(|| Holding::new(h, graph));
+    if owns {
+        graph.holds |= n.cleans;
+    }
+    if n.accompanied {
+        dispose_companions(h, id);
     }
     // What runs here may let the node go (a cleanup disposing its owner),
     // and its slot may hold another node by the next step: that node's
@@ -2292,7 +2177,11 @@ fn clean_owner<H: Host>(h: H, id: u32) {
     {
         if let Some(child) = n.owned.pop() {
             let cleans = n.cleans;
-            if dispose_owned(h, child, cleans) {
+            let graph = g(h);
+            if cleans && last.is_some() {
+                graph.holds = true;
+            }
+            if dispose_owned(h, child, graph.holds) {
                 g(h).keep_signals(id);
             }
         } else if let Some(f) = n.cleanups.pop() {
@@ -2302,16 +2191,38 @@ fn clean_owner<H: Host>(h: H, id: u32) {
             break;
         }
     }
-    free_kept(h, kept);
+    free_kept(last);
 }
 
-/// Disposes `child` for its owner. With `cleans`, cleanups that may read the
+/// The outermost owner is being cleaned. Ends [`Graph::holds`], also when a
+/// value panics as it is dropped.
+struct Holding<H: Host> {
+    host: H,
+    /// How many [`Graph::kept`] held before.
+    from: usize,
+}
+
+impl<H: Host> Holding<H> {
+    #[inline]
+    fn new(host: H, graph: &Graph<H>) -> Self {
+        let from = graph.kept.len();
+        Self { host, from }
+    }
+}
+
+impl<H: Host> Drop for Holding<H> {
+    fn drop(&mut self) {
+        g(self.host).holds = false;
+    }
+}
+
+/// Disposes `child` for its owner. With `holds`, cleanups that may read the
 /// owner's values run after this: a value stays in [`Graph::kept`] until
 /// [`free_kept`]. In line in both callers: a call for each value would cost a
 /// row's unmount more than the rest of what is done here. Returns whether it
 /// kept a signal, and so ran nothing: [`Graph::keep_signals`] may follow.
 #[inline(always)]
-fn dispose_owned<H: Host>(h: H, child: SlotRef, cleans: bool) -> bool {
+fn dispose_owned<H: Host>(h: H, child: SlotRef, holds: bool) -> bool {
     let graph = g(h);
     let Some(n) = graph.slot_mut(child.id) else {
         return false;
@@ -2322,7 +2233,7 @@ fn dispose_owned<H: Host>(h: H, child: SlotRef, cleans: bool) -> bool {
     match n.kind {
         // Nothing to clean: a signal has no sources, children or cleanups.
         Kind::Signal if !n.handle => {
-            if cleans {
+            if holds {
                 // Unlinked now, as a disposed memo is: what reads it outside
                 // would run after the round, when it is gone.
                 graph.unlink_observers(child.id);
@@ -2330,10 +2241,10 @@ fn dispose_owned<H: Host>(h: H, child: SlotRef, cleans: bool) -> bool {
             } else {
                 free_value(h, child.id);
             }
-            return cleans;
+            return holds;
         }
         // One whose last run failed may hold no value to keep.
-        Kind::Memo if cleans && !n.handle && !n.failed => {
+        Kind::Memo if holds && !n.handle && !n.failed => {
             n.handle = true;
             graph.kept.push(child);
         }
@@ -2343,11 +2254,20 @@ fn dispose_owned<H: Host>(h: H, child: SlotRef, cleans: bool) -> bool {
     false
 }
 
-/// Frees the values [`dispose_owned`] kept since [`Graph::kept`] held `from`.
+/// Ends `last` and frees the values [`dispose_owned`] kept since it began.
+/// Without one they stay for the owner around.
 #[inline]
-fn free_kept<H: Host>(h: H, from: usize) {
-    if g(h).kept.len() > from {
-        free_kept_from(h, from);
+fn free_kept<H: Host>(last: Option<Holding<H>>) {
+    let Some(last) = last else { return };
+    let Holding { host: h, from } = last;
+    // Not dropped, for one borrow instead of two.
+    std::mem::forget(last);
+    let graph = g(h);
+    if graph.holds {
+        graph.holds = false;
+        if graph.kept.len() > from {
+            free_kept_from(h, from);
+        }
     }
 }
 
@@ -2370,16 +2290,21 @@ fn free_kept_from<H: Host>(h: H, from: usize) {
         }
     }
     graph.kept.truncate(from);
+    // A large tree that went should not pin its room.
+    shrink_spare(&mut graph.kept);
 }
 
-/// Disposes the roots that go with `owner`, the last added first. They go
+/// Disposes the roots that go with owner `id`, the last added first. They go
 /// before what it made, which their cleanups still find.
-#[inline(never)]
-fn dispose_companions<H: Host>(h: H, owner: SlotRef) {
-    while g(h).has_slot(owner)
-        && let Some(root) = g(h).pop_companion(owner.id)
-    {
-        dispose(h, root);
+#[cold]
+fn dispose_companions<H: Host>(h: H, id: u32) {
+    let graph = g(h);
+    graph.nodes[id as usize].accompanied = false;
+    let companions = graph.companions.remove(&id).unwrap_or_default();
+    for companion in companions.into_iter().rev() {
+        if g(h).is_live_slot(companion) {
+            dispose(h, companion.id);
+        }
     }
 }
 
@@ -2410,10 +2335,6 @@ pub fn dispose<H: Host>(h: H, id: u32) {
     let slot = SlotRef::new(id, n.generation);
     let to_run = n.state != DirtyState::Clean;
     n.lifecycle = Lifecycle::Disposing;
-    if n.linked != NONE && n.kind == Kind::Root {
-        let first = std::mem::replace(&mut n.linked, NONE);
-        graph.untie(first);
-    }
     if to_run && !graph.edits.is_empty() {
         graph.gone_unrun(slot);
     }
@@ -2823,7 +2744,7 @@ pub fn with_root_under<H: Host, R>(h: H, owner: u32, f: impl FnOnce() -> R) -> (
 /// outlive another. Nothing when either is gone. The root may still go
 /// first on its own.
 pub(crate) fn dispose_with<H: Host>(h: H, root: u32, owner: u32) {
-    g(h).add_companion(root, owner, false);
+    g(h).add_companion(root, owner);
 }
 
 /// Disposes owner `id`, untracked.

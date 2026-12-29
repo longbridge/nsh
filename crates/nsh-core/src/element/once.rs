@@ -170,7 +170,7 @@ struct OnceState {
     parent: Owner,
     /// The run that created it; detached for externally managed JS hosts.
     lifetime: Owner,
-    /// What its view cannot outlive ([`Above::keeper`]).
+    /// For a JS host: what its view cannot outlive ([`Above::keeper`]).
     keeper: Owner,
     /// [`Self::keeper`] keeps all the context the view is made in
     /// ([`Above::keeps_all`]).
@@ -249,9 +249,7 @@ impl OnceState {
         // Solid.
         if !by_js {
             if self.lifetime.is_live() {
-                // And before the view it is placed in, whose values its
-                // cleanups use: that one may go before the run does.
-                owner.dispose_with_run(self.lifetime, self.keeper);
+                owner.dispose_with(self.lifetime);
             } else {
                 owner.dispose();
             }

@@ -1440,3 +1440,36 @@ fn children_outlive_a_group_made_around_them() {
     let _ = c.commit();
     assert_eq!(left(), [0, 9, 9]);
 }
+
+#[component]
+fn DrawerOfMembersHost() -> impl IntoElement {
+    let shown = signal(true);
+    view()
+        .on_press(move || shown.update(|shown| *shown = !*shown))
+        .child(when(shown, || {
+            folder().child(drawer().child(when(|| true, inner_member)))
+        }))
+}
+
+/// A member of the group [`Drawer`] makes around it.
+#[component]
+fn InnerMember() -> impl IntoElement {
+    member()
+}
+
+/// Such a group and what it was made around go together, when all of it does.
+#[test]
+fn members_in_a_group_made_around_them_update_its_signal() {
+    let mut c = core();
+    c.mount_root(&Root::of::<DrawerOfMembersHost>());
+    let host = commit_pressables(&mut c)[0];
+    // One member in the drawer's group, beside the group's own.
+    for _ in 0..2 {
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert_eq!(left(), [0, 1]);
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert!(left().is_empty());
+    }
+}

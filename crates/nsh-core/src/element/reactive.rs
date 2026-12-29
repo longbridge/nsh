@@ -1308,7 +1308,8 @@ fn make_effect(kind: Kind, func: Func, at: Option<&'static std::panic::Location<
 /// Runs `f` before the current owner runs again or is disposed (TS:
 /// `cleanup(fn)`). It still reads and writes the signals and [`Stored`]
 /// values the owner made, which go after it, and reads its memos' last
-/// values. Nothing follows such a write any more: no memo of the owner (so
+/// values. So it does those of another owner that goes at the same time, as
+/// the component around it, whichever goes first. Nothing follows such a write any more: no memo of the owner (so
 /// not the value of its [`linked_signal`]) and nothing outside it. With no
 /// owner it never runs; under an owner disposed while it ran
 /// ([`Owner::scope`]) it runs at once.
@@ -1707,25 +1708,6 @@ impl Owner {
         }
         if let (Some(root), Some(keeper)) = (self.0, owner.0) {
             r::dispose_with(Rust, root.id, keeper.id);
-        }
-    }
-
-    /// [`Self::dispose_with`] `run`, which made this root for the view of a
-    /// component placed in the view `keeper`: with that one as well when it
-    /// goes for sure before `run` does, though this view uses what it
-    /// provides.
-    /// Nothing when this root is gone; `run` is live.
-    pub(crate) fn dispose_with_run(&self, run: Owner, keeper: Owner) {
-        let (Some(root), Some(run)) = (self.0.filter(|h| h.live()), run.0) else {
-            return;
-        };
-        let graph = graph();
-        graph.add_companion(root.id, run.id, true);
-        if let Some(keeper) = keeper.0
-            && graph.goes_after(run.id, keeper.id)
-            && keeper.live()
-        {
-            graph.add_companion(root.id, keeper.id, false);
         }
     }
 
