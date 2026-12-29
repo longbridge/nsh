@@ -166,6 +166,23 @@ const { value } = await web.evaluate("(async () => await Promise.resolve(42))()"
 同一文档内的历史更新、子框架加载和被拒绝的导航不影响它。结果来自页面，应视为不可信
 输入。页面的内容安全策略（CSP）同样作用于脚本。`injectJavaScript(script)` 执行脚本而不等待。
 
+`timeout` 结束的是等待，不是脚本：永不返回的循环会一直堵住它所在的页面。在 macOS 27.2 上，
+WebView 移除后它仍会占满一个 CPU 核，直到应用退出（[WebKit bug 325090](https://bugs.webkit.org/show_bug.cgi?id=325090)，
+WebKit 源码中已修复）。可能耗时很长的工作请放进 `Worker`，处理脚本从页面复制出来的数据，
+`terminate()` 随时可以停止它。
+
+```tsx
+const { value: count } = await web.evaluate(`
+  new Promise((resolve, reject) => {
+    const source = "onmessage = e => { postMessage(e.data.split('hello').length - 1) }";
+    const worker = new Worker(URL.createObjectURL(new Blob([source])));
+    const late = setTimeout(() => { worker.terminate(); reject(new Error("too slow")); }, 2000);
+    worker.onmessage = e => { clearTimeout(late); worker.terminate(); resolve(e.data); };
+    worker.postMessage(document.body.textContent);
+  })
+`);
+```
+
 `WebView.evaluateAvailable()` 返回此平台能否在 WebView 中执行脚本：iOS、Android、
 macOS、Windows（WebView2）和 Linux（WebKitGTK）可以。失败时以带下列 `code` 的 `Error` 拒绝；参数错误以 `TypeError` 或
 `RangeError` 拒绝。

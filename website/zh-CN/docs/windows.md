@@ -49,6 +49,8 @@ dist\nsh\runtime\windows\nsh-windows-host --bundle build\bundle.nshc --window-si
 
 `--window-size` 是窗口的尺寸，单位为点（`<宽>x<高>`；TSX 应用）。
 
+`nsh test --target windows` 在 Win32 窗口中运行 TSX 应用的测试，有副显示器时窗口开在副显示器上（主屏留给你用；`--display <n>` 可以另选，其中 `1` 是主显示器）：测试打开的每个应用都有自己的窗口，尺寸就是测试要求的尺寸，显示器比窗口小时也一样；步骤用系统的输入在选择器指向的视图上点击、输入和滚动（[测试](./testing-and-trace.md#在真实平台上运行)）。应用在后台运行：窗口照常显示，键盘留在你正在输入的应用里（`--foreground` 让它们成为当前活跃的应用）。直接启动 `nsh-windows-host` 时，`--display <n|secondary>` 和 `--keep-window-size` 提供同样的显示器放置和尺寸保持行为。
+
 ### 性能监视器
 
 `--fps`（`nsh run App.tsx --target windows --fps`、`nsh test --target windows --fps`、宿主的 `--fps`、Rust 应用在
@@ -242,6 +244,10 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 
 ### 键盘
 
+Windows 输入工具可以通过 `WM_UNICHAR` 向当前聚焦的输入框或监听 `onTextInput` 的视图发送一个 Unicode 字符。
+先发送 `UNICODE_NOCHAR` 可以检查窗口是否支持该消息，不会插入文本。使用 `WM_CHAR` 输入 😀 这类字符时，
+两条消息必须发给同一窗口中的同一个输入目标。
+
 | 按键 | 作用 |
 |---|---|
 | Return | 在 `Input` 中按 `submitBehavior` 行事：提交（`onSubmit`）、提交并离开输入框，或换行（多行输入框） |
@@ -273,6 +279,9 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 - **文本输入**：手指点按 `Input` 或 `Editor` 会打开 Windows 的触摸键盘，是否打开由“设置 > 时间和语言 > 输入 > 触摸键盘”
   决定（默认是没有连接键盘时）；`focus()` 不会打开它。键盘类型和自动填充不适用；Tab 在文本框之间切换。右键打开编辑菜单
   （撤销、剪切、复制、粘贴、删除、全选），可选中的文本右键也有菜单（复制、全选）。
+  在多行 `Input` 中，使用 UI Automation 的屏幕阅读器可以按屏幕上显示的行移动，包括自动折行。
+  按段落移动时仍以文本中的换行符为界。
+  对于非密码 `Input` 和提醒对话框中的文本框，屏幕阅读器还可以查询光标位于选区的哪一端，以及文本框是否拥有键盘焦点。
 - **输入辅助视图**和**状态栏**（桌面上没有对应物）。
 
 ## 另见

@@ -56,6 +56,13 @@ pub(crate) const COMPONENTS: &[Component] = &[
         hosts: None,
     },
     Component {
+        name: "android-link-kit",
+        what: "tree-shaking of Android packages (`nsh package --target android`)",
+        paths: &["runtime/android/release/link"],
+        per_host: false,
+        hosts: None,
+    },
+    Component {
         name: "android-symbols",
         what: "Android runtime's symbols (crash reports, `ndk-stack`)",
         paths: &[
@@ -148,6 +155,12 @@ impl Component {
         })
     }
 
+    /// Whether `path`, relative to the distribution's root, is one of its files.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, path: &str) -> bool {
+        self.paths.iter().any(|p| Path::new(path).starts_with(p))
+    }
+
     /// Whether it is published for `host`.
     fn for_host(&self, host: &str) -> bool {
         self.hosts.is_none_or(|hosts| hosts.contains(&host))
@@ -211,6 +224,22 @@ pub(crate) fn distribution() -> Option<PathBuf> {
     root.join("runtime").is_dir().then(|| root.to_owned())
 }
 
+/// The root of this CLI's distribution when `path`, which exists, is in its
+/// `runtime/`.
+pub(crate) fn distribution_of(path: &Path) -> Option<PathBuf> {
+    distribution().filter(|root| in_runtime(root, path))
+}
+
+/// Whether `path` is in `root`'s `runtime/`. Compared resolved: runtimes are
+/// found from the CLI, as `<root>/bin/../runtime/…`, and on Windows only a
+/// resolved path has the `\\?\` prefix.
+fn in_runtime(root: &Path, path: &Path) -> bool {
+    let resolved = |path: &Path| dunce::canonicalize(path).ok();
+    resolved(&root.join("runtime"))
+        .zip(resolved(path))
+        .is_some_and(|(runtime, path)| path.starts_with(runtime))
+}
+
 /// Makes sure the component holding what `missing` names is installed in
 /// the distribution at `root`, adding it if not: called when a command
 /// needs a runtime the distribution does not have.
@@ -249,6 +278,34 @@ pub(crate) fn ensure(root: &Path, name: &str, missing: &Path) -> anyhow::Result<
         bail!("the component `{name}` holds no {}", file.to_string_lossy());
     }
     Ok(())
+}
+
+/// [`ensure`] for a component whose command does without it (what makes a
+/// package smaller): an error rather than an update of nsh or, offline, a
+/// download. A release that has another build's is asked once per nsh, not
+/// for each package.
+pub(crate) fn ensure_optional(root: &Path, name: &str, missing: &Path) -> anyhow::Result<()> {
+    let component = Component::named(name)?;
+    if component.current(root) && missing.exists() {
+        return Ok(());
+    }
+    if crate::rust_app::is_offline() {
+        bail!("the component `{name}` of this nsh is not installed, and this build is offline");
+    }
+    let refused = component.record(root).with_extension("other-build");
+    if fs::read_to_string(&refused).is_ok_and(|by| by == env!("NSH_GIT_SHA")) {
+        bail!("the release's `{name}` was built by another nsh: run `nsh upgrade`");
+    }
+    ui::note(format!(
+        "{} is not installed for this nsh: adding it (`nsh component add {name}`)",
+        component.what
+    ));
+    let added = add(root, component);
+    if added.as_ref().is_err_and(|e| e.is::<OtherBuild>()) {
+        let _ = fs::create_dir_all(root.join("components"));
+        let _ = fs::write(&refused, env!("NSH_GIT_SHA"));
+    }
+    added
 }
 
 /// The components installed in the distribution at `root`.
@@ -540,6 +597,38 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_runtime_found_from_the_cli_is_in_the_distribution() {
+        let root = temp("in-runtime");
+        for dir in ["bin", "runtime/android/release/link", "runtime-other"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        // As `runtime.rs` finds it.
+        let release = root.join("bin").join("../runtime/android/release");
+        assert!(in_runtime(&root, &release));
+        assert!(in_runtime(&root, &release.join("link")));
+        assert!(in_runtime(&root, &fs::canonicalize(&release).unwrap()));
+        assert!(!in_runtime(&root, &root.join("bin")));
+        assert!(!in_runtime(&root, &root.join("runtime-other")));
+        assert!(!in_runtime(&root, &root.join("runtime/missing")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Without a download: this test has no network to ask.
+    #[test]
+    fn a_component_of_another_build_is_asked_for_once() {
+        let root = temp("refused");
+        let kits = root.join("runtime/android/release/link");
+        let refused = root.join("components/android-link-kit.other-build");
+        fs::create_dir_all(root.join("components")).unwrap();
+        fs::write(&refused, env!("NSH_GIT_SHA")).unwrap();
+        let error = ensure_optional(&root, "android-link-kit", &kits).unwrap_err();
+        assert!(error.to_string().contains("nsh upgrade"), "{error:#}");
+        // Neither installed nor an earlier release's.
+        assert!(installed(&root).is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

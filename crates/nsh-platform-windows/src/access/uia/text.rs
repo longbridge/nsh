@@ -2,14 +2,14 @@
 //! text in UTF-16 units, as RichEdit counts them, so that screen readers
 //! read the character, word and line at the caret and the selection.
 //!
-//! Navigation uses logical lines. Geometry follows RichEdit's displayed
-//! rows, including soft wraps. A secure field exposes no text.
+//! Line navigation and geometry follow RichEdit's displayed rows, including
+//! soft wraps. Paragraphs follow hard breaks. A secure field exposes no text.
 
 use std::{cell::Cell, sync::Arc};
 
 use windows::{
     Win32::{
-        Foundation::{E_INVALIDARG, E_OUTOFMEMORY},
+        Foundation::{E_INVALIDARG, E_OUTOFMEMORY, E_POINTER},
         System::{
             Com::SAFEARRAY,
             Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement},
@@ -26,6 +26,7 @@ use super::{
 };
 
 mod geometry;
+mod lines;
 
 /// What backs a UIA Text pattern: a mounted `Input` view or an active drawn
 /// alert dialog's text field.
@@ -153,7 +154,7 @@ fn move_by(unit: TextUnit, w: &[u16], mut i: usize, count: i32) -> (usize, i32) 
 }
 
 /// The Text pattern of an input view or drawn alert dialog text field.
-#[implement(ITextProvider)]
+#[implement(ITextProvider2)]
 pub(super) struct Text {
     pub(super) key: u64,
     pub(super) source: Source,
@@ -267,6 +268,37 @@ impl ITextProvider_Impl for Text_Impl {
     }
 }
 
+impl ITextProvider2_Impl for Text_Impl {
+    fn RangeFromAnnotation(
+        &self,
+        _annotation: Ref<IRawElementProviderSimple>,
+    ) -> Result<ITextRangeProvider> {
+        // Inputs do not expose annotation elements.
+        Err(not_supported())
+    }
+
+    fn GetCaretRange(&self, is_active: *mut BOOL) -> Result<ITextRangeProvider> {
+        if is_active.is_null() {
+            return Err(E_POINTER.into());
+        }
+        let (at, active) = match self.source {
+            Source::View(id) => {
+                let t = target(self.key, id)?;
+                // Recheck the field: a client can keep this provider across
+                // a change to secure input or an editor keyboard sink.
+                crate::text_input::accessible_caret(&t.view).ok_or_else(not_supported)?
+            }
+            Source::DialogInput(serial) => {
+                let surface = surface_of(self.key)?;
+                crate::system::dialog_input_caret(&surface, serial).ok_or_else(not_available)?
+            }
+        };
+        // SAFETY: UIA supplies a writable BOOL, checked for null above.
+        unsafe { is_active.write(active.into()) };
+        Ok(range(self.key, self.source, at, at))
+    }
+}
+
 fn endpoint(e: TextPatternRangeEndpoint, (s, end): (u32, u32)) -> u32 {
     if e == TextPatternRangeEndpoint_Start {
         s
@@ -324,8 +356,10 @@ impl ITextRangeProvider_Impl for Range_Impl {
     }
 
     fn ExpandToEnclosingUnit(&self, unit: TextUnit) -> Result<()> {
-        let (_, w) = self.text()?;
-        let (s, e) = enclosing(unit, &w, self.start.get() as usize);
+        let (r, w) = self.text()?;
+        let at = self.start.get() as usize;
+        let (s, e) = lines::with_rows(unit, &r, &w, |rows| rows.enclosing(at))
+            .unwrap_or_else(|| enclosing(unit, &w, at));
         self.set(s, e);
         Ok(())
     }
@@ -453,12 +487,25 @@ impl ITextRangeProvider_Impl for Range_Impl {
     }
 
     fn Move(&self, unit: TextUnit, count: i32) -> Result<i32> {
-        let (_, w) = self.text()?;
+        let (r, w) = self.text()?;
         if count == 0 {
             return Ok(0);
         }
         let degenerate = self.start.get() == self.end.get();
         let start = self.start.get() as usize;
+        if let Some((s, e, moved)) = lines::with_rows(unit, &r, &w, |rows| {
+            if degenerate {
+                let (to, moved) = rows.move_endpoint(start, count)?;
+                Some((to, to, moved))
+            } else {
+                rows.move_range(start, count)
+            }
+        }) {
+            if moved != 0 {
+                self.set(s, e);
+            }
+            return Ok(moved);
+        }
         let from = if !degenerate && count < 0 {
             enclosing(unit, &w, start).0
         } else {
@@ -499,9 +546,10 @@ impl ITextRangeProvider_Impl for Range_Impl {
         unit: TextUnit,
         count: i32,
     ) -> Result<i32> {
-        let (_, w) = self.text()?;
+        let (r, w) = self.text()?;
         let at = endpoint(e, (self.start.get(), self.end.get())) as usize;
-        let (to, moved) = move_by(unit, &w, at, count);
+        let (to, moved) = lines::with_rows(unit, &r, &w, |rows| rows.move_endpoint(at, count))
+            .unwrap_or_else(|| move_by(unit, &w, at, count));
         self.place(e, to as u32);
         Ok(moved)
     }
