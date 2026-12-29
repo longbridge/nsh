@@ -1606,5 +1606,29 @@ mod tests {
             ),
         }]);
         assert_eq!(shift(), (-90.0, 0.0), "clipped more");
+        // A shared element clips to its bounds only until it is there.
+        let mut to = nsh_core::LayoutAnimation::default();
+        to.update = Some(nsh_core::LayoutTransition::new(
+            nsh_core::LayoutCurve::Linear,
+            200.0,
+        ));
+        let size = nsh_core::geometry::size(Points(200.0), Points(300.0));
+        batch(&[
+            MountItem::LayoutAnimation(to),
+            MountItem::FrameContent {
+                id: 4,
+                resize: nsh_core::SharedResize::Clip,
+                size,
+            },
+            MountItem::Frame {
+                id: 4,
+                frame: nsh_core::geometry::bounds(
+                    nsh_core::geometry::point(Points(10.0), Points(0.0)),
+                    size,
+                ),
+            },
+        ]);
+        assert!(surface.view(4).unwrap().state().clips());
+        assert_eq!(shift(), (-100.0, 0.0), "clipped on the way only");
     }
 }

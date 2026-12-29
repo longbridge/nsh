@@ -2792,7 +2792,7 @@ impl<'a> BarsInSight<'a> {
             let mut sight = self.into_child(v);
             let state = v.state();
             if let Some([left, top, right, bottom]) = &mut sight
-                && state.clips()
+                && state.clips_at(true)
             {
                 let size = state.size_at(true);
                 (*left, *top) = (left.max(0.0), top.max(0.0));
