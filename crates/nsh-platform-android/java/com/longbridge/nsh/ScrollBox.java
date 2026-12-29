@@ -828,14 +828,16 @@ final class ScrollBox extends FrameLayout implements Node {
 
         /**
          * What a view in here asks to show (a field its caret as it moves, a view the focus it got) comes above the
-         * bottom padding, which the keyboard is over: ScrollView counts what is under it as in sight.
+         * bottom padding, which the keyboard is over: ScrollView counts what is under it as in sight. As there, what
+         * fills the room and goes on at both ends stays: a note tapped in its middle must not go to its first line.
          */
         @Override
         protected int computeScrollDeltaToGetChildRectOnScreen(Rect rect) {
             int padding = getPaddingBottom();
             if (padding == 0) return super.computeScrollDeltaToGetChildRectOnScreen(rect);
             if (keyboardPadding > 0) padding += mounter.revealMargin();
-            return toShow(rect, getScrollY(), getScrollY() + getHeight() - padding);
+            int top = getScrollY(), bottom = top + getHeight() - padding;
+            return rect.top <= top && rect.bottom >= bottom ? 0 : toShow(rect, top, bottom);
         }
 
         /** The rows it scrolls, drawn under it, come before its own children (none that is read, in a table). */

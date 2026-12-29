@@ -52,3 +52,17 @@ test("a text area that scrolls leaves the page around it where it is", async () 
   await app.wait(500);
   expect(app.shows("text:caret:covered")).toBe(true);
 });
+
+test("a tap in the middle of a note taller than the page leaves the page there", async () => {
+  const app = await open("./CaretAboveKeyboard.tsx");
+  await app.press("id:read");
+  await app.waitFor("text:keyboard:down lines:60");
+  await app.scroll("id:page", 400);
+  await app.wait(500);
+  // A finger on the note's middle: its first and last lines are out of the page.
+  await app.drag("id:note", { x: 0, y: 0 });
+  await app.waitFor("text:keyboard:up lines:60");
+  await app.wait(1000);
+  expect(app.shows("text:caret:clear")).toBe(true);
+  expect(app.shows("text:stayed")).toBe(true);
+});
