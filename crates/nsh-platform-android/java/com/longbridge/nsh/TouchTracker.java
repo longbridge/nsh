@@ -246,8 +246,16 @@ final class TouchTracker {
         return true;
     }
 
+    /** Takes {@code point} of {@code view} into {@code root} around it, or leaves it and returns false. */
+    static boolean fromLocal(View root, View view, float[] point) {
+        Matrix out = new Matrix();
+        if (!toRoot(root, view, out)) return false;
+        out.mapPoints(point);
+        return true;
+    }
+
     /** Maps a descendant's coordinates to {@code root}'s using APIs available on Android 9. */
-    private static boolean toRoot(View root, View view, Matrix transform) {
+    static boolean toRoot(View root, View view, Matrix transform) {
         if (view == root) return true;
         ViewParent parent = view.getParent();
         if (!(parent instanceof View)) return false;
