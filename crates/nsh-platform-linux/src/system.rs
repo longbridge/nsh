@@ -127,6 +127,8 @@ pub(crate) const STYLE_PRIORITY: u32 = gtk::STYLE_PROVIDER_PRIORITY_USER + 1;
 const CSS: &str = "
 window.nsh-transparent { background: none; }
 window.nsh-no-shadow, window.nsh-no-shadow.csd { box-shadow: none; }
+/* A multiline input's factor (`text_input.rs`) is for its text, not its menus. */
+textview > popover { line-height: normal; }
 /* An alert sits over the window undimmed, as a macOS sheet does: its card's
    shadow sets it apart. An action sheet dims what is behind it. */
 .nsh-dialog-backdrop.sheet { background-color: rgba(0, 0, 0, 0.4); }

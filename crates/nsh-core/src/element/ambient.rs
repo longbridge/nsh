@@ -333,10 +333,19 @@ impl super::Runtime {
         }
     }
 
-    /// `host` goes: its insets are no longer read.
-    pub(crate) fn forget_host(&self, host: NodeId) {
+    /// `host` goes: its insets are no longer read, and `heard`, the nested
+    /// hosts it listened to, have no handler any more. One entry for them
+    /// all: every component released comes here.
+    pub(crate) fn forget_host(&self, host: NodeId, heard: impl Iterator<Item = NodeId>) {
         let _entered = self.enter();
-        with_data(|d| d.ambient.insets.remove(&host));
+        with_data(|d| {
+            if !d.ambient.insets.is_empty() {
+                d.ambient.insets.remove(&host);
+            }
+            for id in heard {
+                d.listened.remove(&id);
+            }
+        });
     }
 }
 
@@ -1941,6 +1950,16 @@ pub fn after_render(f: impl FnOnce() + 'static) {
         owner: Owner::detached(),
         f: Box::new(f),
     });
+}
+
+/// The number of the render round being made (the one in progress, else the
+/// next): the events of one turn see the same one. Tells what happened in
+/// this round from what an earlier one sent, without another round as
+/// [`after_render`] takes. A commit is one round, more when its views or JS
+/// ask for them.
+#[doc(hidden)]
+pub fn render_round() -> u64 {
+    executor().rounds.get()
 }
 
 /// Runs blocking `f` on the runtime's blocking threads (in a task: await
