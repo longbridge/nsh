@@ -2431,6 +2431,75 @@ mod tests {
         }
     }
 
+    /// A batch that resizes a list has the built-in bars of the wider lists
+    /// in it at its edge, however many more bars there are.
+    #[test]
+    fn a_resized_list_keeps_the_bars_in_it_in_sight() {
+        use nsh_core::{Size, StickyCell};
+        let _guard = detached_views_lock();
+        let at = |x: f32, y: f32, w: f32, h: f32| {
+            Bounds::new(
+                Point::new(Points(x), Points(y)),
+                Size::new(Points(w), Points(h)),
+            )
+        };
+        let mount = |items: &mut Vec<MountItem>, id, kind, parent, frame| {
+            items.push(MountItem::Create { id, kind });
+            items.push(MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+            items.push(MountItem::Frame { id, frame });
+        };
+        // Scroll view `id` with a bar `id + 1`.
+        let list = |items: &mut Vec<MountItem>, id, parent| {
+            let frame = at(0.0, 0.0, 400.0, 50.0);
+            mount(items, id, ViewKind::Scroll, parent, frame);
+            mount(items, id + 1, ViewKind::View, id, frame);
+            let mut bar = StickyCell::default();
+            (bar.cell, bar.pinned) = (id + 1, true);
+            let cells = vec![bar];
+            items.push(MountItem::StickyCells { id, cells });
+        };
+        for others in [0, 40] {
+            let surface = detached_surface();
+            let mut items = Vec::new();
+            let frame = at(0.0, 0.0, 300.0, 200.0);
+            mount(&mut items, 100, ViewKind::Scroll, nsh_core::ROOT_ID, frame);
+            for i in 0..4 {
+                let row = at(0.0, 50.0 * i as f32, 400.0, 50.0);
+                mount(&mut items, 200 + 10 * i, ViewKind::View, 100, row);
+                list(&mut items, 201 + 10 * i, 200 + 10 * i);
+            }
+            for i in 0..others {
+                list(&mut items, 1000 + 10 * i, nsh_core::ROOT_ID);
+            }
+            surface.apply(&MountBatch { items });
+            let shifts = || -> Vec<f32> {
+                let views = &surface.mounter.borrow().views;
+                let bar = |i: u32| views[&(202 + 10 * i)].state().shift.0;
+                (0..4).map(bar).collect()
+            };
+            assert_eq!(shifts(), [-100.0; 4], "{others} others");
+            let frame = at(0.0, 0.0, 240.0, 200.0);
+            let items = vec![MountItem::Frame { id: 100, frame }];
+            surface.apply(&MountBatch { items });
+            assert_eq!(shifts(), [-160.0; 4], "{others} others, narrower");
+            // A row deleted by the same batch goes along while it fades.
+            let fading = surface.mounter.borrow().views[&202].clone();
+            let mut items = vec![MountItem::LayoutAnimation(LayoutAnimation {
+                delete: Some(LayoutTransition::new(LayoutCurve::Linear, 100.0)),
+                ..LayoutAnimation::default()
+            })];
+            items.extend([202, 201, 200].map(|id| MountItem::Delete { id }));
+            let frame = at(0.0, 0.0, 200.0, 200.0);
+            items.push(MountItem::Frame { id: 100, frame });
+            surface.apply(&MountBatch { items });
+            assert_eq!(fading.state().shift.0, -200.0, "{others} others, fading");
+        }
+    }
+
     fn hide_bound_view(surface: &Rc<Surface>) {
         surface.apply(&MountBatch {
             items: vec![

@@ -5109,7 +5109,9 @@ impl NshView {
 
     /// [`NshView::moved`] with its parent looked up in `views`, which costs
     /// less than the weak reference, for the paths that move many views.
-    /// What `changed` leaves as it was is not compared again.
+    /// What `changed` leaves as it was is not compared again. Not for a new
+    /// size unless the caller has the bars under it placed, as a batch does
+    /// ([`crate::scroll::pin_moved_bars`]).
     pub(crate) fn moved_among(&self, views: &FxHashMap<NodeId, NshView>, changed: Moved) {
         crate::shader::ui_changing(self);
         let leaf = self.is_leaf_layer();
@@ -5120,7 +5122,7 @@ impl NshView {
         };
         let shows = !plain || live || changed != Moved::Origin;
         match self.parent_id().and_then(|id| views.get(&id)) {
-            Some(parent) => self.place_in(Some(parent), shows),
+            Some(parent) => self.place_in(Some(parent), shows, Some(views)),
             None => self.place(),
         }
         if !leaf {
@@ -5298,12 +5300,18 @@ impl NshView {
     /// Places the view at its frame (with its parent's mirroring and its
     /// shift) and sets its layer's transform, opacity and visibility.
     pub(crate) fn place(&self) {
-        self.place_in(self.parent_view().as_ref(), true);
+        self.place_in(self.parent_view().as_ref(), true, None);
     }
 
     /// [`NshView::place`] with its parent at hand; without `shows` its opacity
-    /// and visibility are as they were last placed.
-    fn place_in(&self, parent: Option<&NshView>, shows: bool) {
+    /// and visibility are as they were last placed. With `views`, those of its
+    /// surface, the built-in bars under it are left to who placed it.
+    fn place_in(
+        &self,
+        parent: Option<&NshView>,
+        shows: bool,
+        views: Option<&FxHashMap<NodeId, NshView>>,
+    ) {
         let rect = self.placed_rect_in(parent);
         self.ivars().layer_shifted.set(false);
         let leaf = self.is_leaf_layer();
@@ -5348,7 +5356,10 @@ impl NshView {
                     // Nested bars sit on the visible part of a taller view: a
                     // clipping ancestor that changed size moves that part.
                     if self.state().clips() {
-                        crate::scroll::update_nested_bars(self);
+                        match views {
+                            Some(views) => crate::scroll::update_nested_overlays(self, views),
+                            None => crate::scroll::update_nested_bars(self),
+                        }
                     }
                 }
             }

@@ -2436,6 +2436,20 @@ pub(crate) fn update_nested_bars(view: &NshView) {
     });
 }
 
+/// [`update_nested_bars`] while a batch is applied, `views` those there are:
+/// its end places their built-in bars ([`pin_moved_bars`]), but not those of
+/// a deleted view that still animates out.
+pub(crate) fn update_nested_overlays(view: &NshView, views: &FxHashMap<NodeId, NshView>) {
+    visit_nested_scrolls(view, &mut |child| {
+        update_overlays(child);
+        if !views.contains_key(&child.id())
+            && let Some(surface) = child.surface()
+        {
+            pin_sticky(&surface, child);
+        }
+    });
+}
+
 fn visit_nested_scrolls(view: &NshView, f: &mut impl FnMut(&NshView)) {
     let mut left = view.scroll_count() - u32::from(view.state().scroll.is_some());
     if left == 0 {
@@ -2900,6 +2914,12 @@ fn pin_bars_under(surface: &Surface, moved: &[NodeId]) {
         } else {
             let mut around: Vec<&NshView> = moved.iter().filter_map(view).collect();
             MovedBars::outermost(moved, &mut around, |v| v.id(), |v| view(&v.parent_id()?));
+            // A resized list holds most bars there are: no walk to find them.
+            let under = around.iter().map(|v| v.scroll_count() as usize).sum();
+            if let Some(bars) = surface.moved_bars.borrow().few(under) {
+                bars.iter().filter_map(view).for_each(&mut look);
+                around.clear();
+            }
             for view in around {
                 if let Some(only) = only(view) {
                     look(only);
