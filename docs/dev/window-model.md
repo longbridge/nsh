@@ -192,7 +192,9 @@ views and text the root returned; an empty root gets an empty window, as the
 old main window was. It opens with what the root set and asked of it
 (`set`, `setMode`, `hide`, ...), `titleBar()` and `windowState()` read it,
 and `capabilities.windows` does not gate it: it is the main window the app
-always had. A `<Window>` that starts closed still makes the root a window
+always had. Attributes that are never granted by default (`"screenSaver"`,
+click-through) and levels outside a declared `levels` list are left out of
+it, with a warning. A `<Window>` that starts closed still makes the root a window
 app, so no implicit window opens for it.
 
 `currentWindow()` is valid while rendering inside a `<Window>`, and in the

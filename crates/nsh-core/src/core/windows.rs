@@ -14,7 +14,7 @@ impl<M: TextEngine> Core<M> {
         launch: bool,
     ) {
         use crate::desktop::{
-            DesktopCommand, WindowLevel, WindowPlacement, WindowRequest,
+            DesktopCommand, WindowPlacement, WindowRequest,
             window::{WindowRecord, placement_key},
         };
         match command {
@@ -133,15 +133,17 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
                 // The implicit first window and NSH's own windows can open
-                // without a grant, but an inherited ScreenSaver level needs one.
+                // without a grant, but not with every attribute, their own or
+                // inherited from the launch defaults.
                 if open.implicit || options.builtin {
-                    if let Some(level @ WindowLevel::ScreenSaver) = options.attributes.level
-                        && !self.access.allows_window_level(level)
-                    {
-                        options.attributes.level = None;
-                        self.deny(
-                            "nsh/desktop: `screenSaver` requires a grant in capabilities.windows.levels".into(),
-                        );
+                    let denied = self
+                        .access
+                        .deny_exempt_window_attributes(&mut options.attributes);
+                    if !denied.is_empty() {
+                        self.deny(format!(
+                            "nsh/desktop: the window attributes {} are not granted by capabilities.windows: the window opens without them",
+                            denied.join(", ")
+                        ));
                     }
                 } else if let Err(message) =
                     self.access
