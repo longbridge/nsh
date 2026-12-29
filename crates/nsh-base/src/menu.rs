@@ -995,8 +995,12 @@ impl Drop for Busy {
     fn drop(&mut self) {
         let items = &self.0;
         items.busy.set(items.busy.get() - 1);
-        if items.busy.get() == 0 && !items.queued.borrow().is_empty() {
-            items.place();
+        if items.busy.get() > 0 || items.queued.borrow().is_empty() {
+            return;
+        }
+        match items.placed() {
+            true => items.run_queued(),
+            false => items.place(),
         }
     }
 }
@@ -1405,7 +1409,10 @@ impl Items {
         self.keyed.replace(Some(how));
         self.ask(how);
         // The keys typed after this one go on from there.
-        self.place();
+        match self.placed() {
+            true => self.focus_pending(),
+            false => self.place(),
+        }
     }
 
     /// Adds an item of submenu `level` (the item of a [`MenuList`]'s
@@ -1506,9 +1513,12 @@ impl Items {
         }
     }
 
-    /// Runs a key's move at the end of this round, or once the moves under
-    /// way ended, when the menu knows which items are in the tree.
+    /// Runs a key's move once the menu knows which items are in the tree
+    /// (now, or at the end of this round) and the moves under way ended.
     fn in_turn(&self, run: impl FnOnce(&Items) + 'static) {
+        if self.busy.get() == 0 && self.placed() {
+            return run(self);
+        }
         let items = self.clone();
         self.queued
             .borrow_mut()
@@ -1518,11 +1528,17 @@ impl Items {
         }
     }
 
+    /// Whether the menu knows which items are in the tree. The core tells it
+    /// of an item that leaves alone, not of all of them leaving with what
+    /// holds them (a view of results the app takes out but keeps): following
+    /// that would cost every panel that opens or closes. While one of them
+    /// has the focus they have not left.
+    fn placed(&self) -> bool {
+        self.focused.get_untracked().is_some()
+    }
+
     /// Has the order watch look at which items are in the tree at the end of
-    /// this round, before the keys go on. The core tells the menu of an item
-    /// that leaves alone, not of all of them leaving with what holds them (a
-    /// view of results the app takes out but keeps): following that would
-    /// cost every panel that opens or closes.
+    /// this round, before the keys go on.
     fn place(&self) {
         if !self.placing.replace(true) {
             self.busy.set(self.busy.get() + 1);
