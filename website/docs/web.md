@@ -326,7 +326,8 @@ starts the dev server and prints its page's address, `http://127.0.0.1:8790/`: o
 like the others: it runs each build of the app, shows build errors and runtime errors over the app, and sends the app's
 logs to the terminal. Its tab shows the app's `icon` from `nsh.json`. A change to a Rust app's crate builds its runtime again and the open page loads it by itself;
 TSX edits are applied in place (hot updates). Phones on the same network open the
-address `nsh run` prints under it (`on this network: http://192.168.…:8790/`). `nsh dev` serves the same page once the
+address `nsh run` prints under it (`on this network: http://192.168.…:8790/?token=…`), whole: its token lets
+them in ([Devices on your network](./dev-server-and-debugging.md#devices-on-your-network)). `nsh dev` serves the same page once the
 web runtime is there (in the distribution, always).
 
 ### Your own API server

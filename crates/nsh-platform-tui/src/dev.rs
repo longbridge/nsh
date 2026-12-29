@@ -95,7 +95,9 @@ impl DevSession {
         host.tests = true;
         // It keeps no model in a development session (`nsh test --attach`).
         host.attach = false;
-        log::info!("Connecting to {url}");
+        // Not its query, which may carry the server's token.
+        let address = url.split('?').next().unwrap_or_default();
+        log::info!("Connecting to {address}");
         let attach = sender.clone();
         let test_wake = wake.clone();
         let tester = nsh_testing::agent::Tester::new(move |model| {

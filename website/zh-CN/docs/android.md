@@ -538,7 +538,7 @@ if (BuildConfig.DEBUG) {
 adb reverse tcp:8790 tcp:8790
 ```
 
-否则使用 `nsh dev` 打印的局域网地址。资源通过明文 HTTP 从开发服务器获取，因此 `nsh-dev.aar` 声明了
+否则使用 `nsh dev --server-only` 打印的局域网地址，连同其中的令牌（`ws://192.168.1.20:8790/ws?token=…`），同一应用的令牌保持不变。资源通过明文 HTTP 从开发服务器获取，因此 `nsh-dev.aar` 声明了
 `android:usesCleartextTraffic="true"`，manifest 合并时会把它应用到你的应用上（应用自己的网络安全配置可以覆盖它）。release 版
 `nsh.aar` 没有这项声明。
 

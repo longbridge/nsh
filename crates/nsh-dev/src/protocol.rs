@@ -34,6 +34,11 @@ pub const PROTOCOL_VERSION: u32 = 2;
 /// WebSocket endpoint path.
 pub const WS_PATH: &str = "/ws";
 
+/// The query parameter that carries the app's token in the URL a host on
+/// another machine connects to (`ws://<address>/ws?token=<token>`): a server
+/// that needs one refuses the handshake without it.
+pub const TOKEN_QUERY: &str = "token";
+
 /// The endpoint `nsh test --attach` connects to (WebSocket), on loopback
 /// only ([`AttachRequest`]).
 pub const ATTACH_PATH: &str = "/attach";

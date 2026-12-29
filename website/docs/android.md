@@ -595,7 +595,8 @@ Run `nsh dev App.tsx` on your computer. For an emulator or a USB device, forward
 adb reverse tcp:8790 tcp:8790
 ```
 
-Otherwise use the LAN address `nsh dev` prints. Assets come from the dev server over plain HTTP, so `nsh-dev.aar`
+Otherwise use the LAN address `nsh dev --server-only` prints, with its token (`ws://192.168.1.20:8790/ws?token=…`),
+which stays the same for the app. Assets come from the dev server over plain HTTP, so `nsh-dev.aar`
 declares `android:usesCleartextTraffic="true"`, which the manifest merger applies to the app (a network security
 config of the app may override it). The release `nsh.aar` does not.
 

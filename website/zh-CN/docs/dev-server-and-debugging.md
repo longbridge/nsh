@@ -39,6 +39,7 @@ nsh dev App.tsx --server-only       # server only
 | `--port <port>` | 开发服务器端口，并替换该端口上之前的 NSH 会话。默认使用此应用上次的端口并替换它之前的会话，否则使用从 8790 起第一个空闲端口。 |
 | `--release` | 提供 TSX 的 release 构建（压缩、无调试信息、无热更新）。 |
 | `--trace` | 在宿主上记录每次提交（commit）的耗时（TSX 应用）。 |
+| `--allow-any-host` | 允许网络中的任何设备连接，不要求应用的令牌（[网络中的设备](#网络中的设备)）。 |
 
 各个目标的行为：
 
@@ -80,7 +81,7 @@ nsh dev App.tsx --server-only
 ```text
 ✓ Built App.tsx (3.2 KB js, 9.8 KB bytecode, 21ms)
 → dev server ws://127.0.0.1:8790/ws
-  devices on this network: ws://192.168.1.20:8790/ws
+  devices on this network: ws://192.168.1.20:8790/ws?token=4f1d…
 ```
 
 | 参数 | 说明 |
@@ -88,6 +89,7 @@ nsh dev App.tsx --server-only
 | `--port <port>` | 开发服务器端口。规则与 `nsh run` 相同；使用 `--server-only` 时默认 8790，并替换该端口上之前的 NSH 会话。 |
 | `--host <ipv4>` | 绑定的 IPv4 地址。`--server-only` 以及 `--target ios`、`android`、`web` 默认绑定 `0.0.0.0`，本机目标默认绑定 `127.0.0.1`。使用 `--target android` 时仅支持 `127.0.0.1` 和 `0.0.0.0`（`adb reverse` 转发到本机 `127.0.0.1`）。 |
 | `--release` | 提供 release 构建。 |
+| `--allow-any-host` | 允许网络中的任何设备连接，不要求应用的令牌（[网络中的设备](#网络中的设备)）。 |
 
 默认情况下，`nsh dev --server-only` 监听这台电脑的所有地址（`0.0.0.0`），网络中的手机和其他电脑都可以连接。`nsh run` 和 `nsh dev` 在这台电脑上启动宿主
 （窗口、终端、Catalyst）时默认监听 `127.0.0.1`；使用 `--target ios`、`android` 或 `web` 时与 `--server-only` 一样默认监听所有地址。传入 `--host <ipv4>` 可覆盖绑定地址，例如 `nsh dev App.tsx --server-only --host 127.0.0.1` 让 `--server-only` 仅监听本机回环地址。
@@ -95,12 +97,26 @@ nsh dev App.tsx --server-only
 将宿主连接到打印出的 URL：
 
 - **你自己的 iOS 应用**，链接 `NativeShellDev.xcframework`：
-  `try app.connectDevServer(URL(string: "ws://192.168.1.20:8790/ws")!)`。参见[嵌入 iOS 应用](./ios.md)。
-- **你自己的 Android 应用**，使用 `nsh-dev.aar`：`nsh.connectDevServer("ws://192.168.1.20:8790/ws")`，或者执行
+  `try app.connectDevServer(URL(string: "ws://192.168.1.20:8790/ws?token=4f1d…")!)`。参见[嵌入 iOS 应用](./ios.md)。
+- **你自己的 Android 应用**，使用 `nsh-dev.aar`：`nsh.connectDevServer("ws://192.168.1.20:8790/ws?token=4f1d…")`，或者执行
   `adb reverse tcp:8790 tcp:8790` 后使用 `ws://127.0.0.1:8790/ws`。参见[嵌入 Android 应用](./android.md)。
 
 可以同时连接任意数量的宿主；每次构建都会发给所有宿主。后连接的宿主会立即收到当前构建。无法运行该应用的宿主（缺少应用导入的某个
 UI 集，例如为另一个应用构建的开发宿主）不会收到构建：它会在屏幕上说明原因，终端也会打印一行 `warn`，给出安装该应用宿主的命令。
+
+### 网络中的设备
+
+终端为局域网打印的地址以 `?token=…` 结尾。设备凭这个令牌连接：其他机器带上它，开发服务器才会提供应用，所以请复制完整的地址。
+令牌属于应用，每次会话都相同，写进你自己应用里的地址可以一直使用。请把它当作机密：开发服务器运行期间，拿到令牌的人可以读取应用的
+源代码，不要把它提交到公开仓库。
+
+- `nsh run` 和 `nsh test` 会把令牌交给它们启动应用的设备。
+- 这台电脑上的宿主不需要令牌：窗口、模拟器，以及通过 `adb reverse` 连接的 Android 设备。
+- 在手机浏览器中打开一次打印的地址即可。页面把令牌保存在 Cookie 里，地址栏不再显示它。
+
+设备没有带令牌就来连接时，终端会打印一行 `warn` 和它的地址，请让该设备使用打印出的地址。如果它的地址无法带上令牌，
+`--allow-any-host` 会放行网络中的所有设备：同一网络中的任何人都能读取应用的源代码，并以宿主身份连接，所以只在你信任的网络中使用。
+连接使用明文的 `ws://` 和 `http://`：令牌用来阻止其他设备连接，不会加密传输的内容。
 
 > [!NOTE]
 > 局域网中的设备需要能通过开发服务器端口访问你的电脑：处于同一网络，中间没有防火墙。资源也通过同一端口
