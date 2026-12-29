@@ -5986,6 +5986,7 @@ class Player {
    */
   textLinks(el, links) {
     const had = el._links;
+    let byNode = null;
     return links.map(([node, events, stop, href], i) => {
       const link = {
         node,
@@ -5996,8 +5997,12 @@ class Player {
         address: this.textLinkAddress(href),
         parts: [],
       };
-      // In its place, unless links came or went before it.
-      const old = had?.[i]?.node === node ? had[i] : had?.find((l) => l.node === node);
+      // In its place, unless links came or went before it: then by its node,
+      // from a map where there are many, as each of them may look for its own.
+      let old = had?.[i];
+      if (had && old?.node !== node) {
+        old = had.length > 16 ? (byNode ??= new Map(had.map((l) => [l.node, l]))).get(node) : had.find((l) => l.node === node);
+      }
       if (old && linkTag(old) === linkTag(link)) link.kept = old.parts;
       return link;
     });

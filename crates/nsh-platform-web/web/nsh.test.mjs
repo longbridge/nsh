@@ -12926,6 +12926,30 @@ test("a link keeps its element as links come and go before it", () => {
   });
 });
 
+test("a text of many links finds the ones it has without a search for each", () => {
+  drawnText(({ text, draw, links }) => {
+    const count = 200;
+    const drawn = (first) => {
+      const nodes = Array.from({ length: count }, (_, i) => first + i);
+      draw([[0, 0, "word ".repeat(count), 0, 0, nodes.map((_, i) => [i * 5, i * 5 + 4, i])]],
+        nodes.map((node) => [node, ["onPress"], 1]));
+      assert.deepEqual(links().map((part) => part._link.node), nodes);
+      return links();
+    };
+    const had = drawn(1000);
+    // How often the links it has are asked for their nodes.
+    let reads = 0;
+    for (const link of text._links) {
+      const { node } = link;
+      Object.defineProperty(link, "node", { get: () => (reads++, node) });
+    }
+    // One more before them, and the last one gone.
+    const now = drawn(999);
+    assert.ok(now.slice(1).every((part, i) => part === had[i]), "their elements");
+    assert.ok(reads < 10 * count, `${reads} reads for ${count} links`);
+  });
+});
+
 test("a text keeps the runs it was drawn with only while it has links", () => {
   drawnText(({ text, draw }) => {
     const plain = [[0, 0, "the guide", 0, 0]], linked = [[0, 0, "the guide", 0, 0, [[4, 9, 0]]]];
