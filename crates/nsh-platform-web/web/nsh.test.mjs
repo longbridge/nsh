@@ -1901,6 +1901,154 @@ test("a host reply for an app that was replaced is dropped", async () => {
   assert.deepEqual(sent, []);
 });
 
+/** The tabs the browser was asked for (`window.open`) and what the console warned of, until the test ends. */
+function browserTabs(t, { blocked = false } = {}) {
+  const tabs = [];
+  const warned = [];
+  const { window, console: { warn } } = globalThis;
+  globalThis.window = { open: (...args) => { tabs.push(args); return blocked ? null : {}; } };
+  console.warn = (...args) => warned.push(args);
+  t.after(() => {
+    console.warn = warn;
+    if (window === undefined) delete globalThis.window;
+    else globalThis.window = window;
+  });
+  return { tabs, warned };
+}
+
+/** An app on a page with `host`; `open` is its `openUrl`: the command, in a batch an engine call applies. */
+function openingApp(host) {
+  const { player, sent } = fakePlayer(host === undefined ? {} : { host });
+  Object.assign(player, { app: 1, views: new Map() });
+  const open = (url) => player.call(() => player.op_cmd(["cmd", 1, "openUrl", 7, url]));
+  return { player, sent, open };
+}
+
+const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test("a URL the page's host takes counts as opened, and the browser opens nothing", (t) => {
+  const { tabs } = browserTabs(t);
+  const host = {
+    routed: [],
+    openUrl(url) {
+      this.routed.push(url);
+      return true;
+    },
+  };
+  const { sent, open } = openingApp(host);
+  open("lb://quote/AAPL");
+  assert.deepEqual(host.routed, ["lb://quote/AAPL"]);
+  assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  assert.deepEqual(tabs, []);
+});
+
+test("a URL the page's host takes by a promise counts as opened once it resolves", async (t) => {
+  const { tabs } = browserTabs(t);
+  let answer;
+  const { sent, open } = openingApp({ openUrl: () => new Promise((resolve) => (answer = resolve)) });
+  open("lb://quote/AAPL");
+  await settled();
+  assert.deepEqual([sent, tabs], [[], []]);
+  answer(true);
+  await settled();
+  assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  assert.deepEqual(tabs, []);
+});
+
+test("a URL the page's host declines opens in the browser in the same task", (t) => {
+  const { tabs } = browserTabs(t);
+  // Only `true` takes a URL.
+  for (const answer of [false, undefined, null, 1, "yes", {}]) {
+    const { sent, open } = openingApp({ openUrl: () => answer });
+    open("https://example.com/a");
+    // Without an `await`: a browser refuses a tab long after the press.
+    assert.deepEqual(tabs.splice(0), [["https://example.com/a", "_blank"]]);
+    assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  }
+});
+
+test("a URL the page's host declines by a promise opens in the browser once it resolves", async (t) => {
+  const { tabs } = browserTabs(t, { blocked: true });
+  let answer;
+  const { sent, open } = openingApp({ openUrl: () => new Promise((resolve) => (answer = resolve)) });
+  open("https://example.com/a");
+  await settled();
+  assert.deepEqual([sent, tabs], [[], []]);
+  answer(false);
+  await settled();
+  assert.deepEqual(tabs, [["https://example.com/a", "_blank"]]);
+  // The browser's answer: it blocked the tab.
+  assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: false }]]);
+});
+
+test("a page's host that fails to open a URL is reported, and the browser opens it", async (t) => {
+  const { tabs, warned } = browserTabs(t);
+  const error = new Error("boom");
+  const throwing = openingApp({ openUrl() { throw error; } });
+  throwing.open("https://example.com/a");
+  assert.deepEqual(warned.splice(0), [["[nsh] host.openUrl:", error]]);
+  assert.deepEqual(tabs.splice(0), [["https://example.com/a", "_blank"]]);
+  assert.deepEqual(throwing.sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  const rejecting = openingApp({ openUrl: () => Promise.reject(error) });
+  rejecting.open("https://example.com/b");
+  await settled();
+  assert.deepEqual(warned, [["[nsh] host.openUrl:", error]]);
+  assert.deepEqual(tabs, [["https://example.com/b", "_blank"]]);
+  assert.deepEqual(rejecting.sent, [["onOpenUrl", { id: 7, opened: true }]]);
+});
+
+test("a URL of an app replaced while the page's host decides is neither answered nor opened", async (t) => {
+  const { tabs } = browserTabs(t);
+  for (const decide of [() => true, () => false, () => { throw new Error("late"); }]) {
+    // The page runs another app in its place, then answers: at once, or by a promise.
+    const replacing = openingApp({ openUrl() { replacing.player.app = 2; return decide(); } });
+    replacing.open("https://example.com/a");
+    const waiting = openingApp({ openUrl: () => settled().then(decide) });
+    waiting.open("https://example.com/b");
+    waiting.player.app = 2;
+    await settled();
+    assert.deepEqual([replacing.sent, waiting.sent, tabs], [[], [], []]);
+  }
+});
+
+test("the page's host is asked about a URL once the engine call that opened it finished", (t) => {
+  const { tabs } = browserTabs(t);
+  let running = false;
+  const asked = [];
+  const { player } = openingApp({ openUrl: () => { asked.push(running); } });
+  // The page may run another app then, which stops the engine.
+  player.call(() => {
+    running = true;
+    player.op_cmd(["cmd", 1, "openUrl", 7, "https://example.com/a"]);
+    running = false;
+  });
+  assert.deepEqual(asked, [false]);
+  assert.deepEqual(tabs, [["https://example.com/a", "_blank"]]);
+});
+
+test("a page that runs another app over a URL is not asked about the replaced app's next one", (t) => {
+  const { tabs } = browserTabs(t);
+  const asked = [];
+  const { player, sent } = openingApp({ openUrl(url) { asked.push(url); player.app = 2; return true; } });
+  // One batch opens both.
+  player.call(() => {
+    player.op_cmd(["cmd", 1, "openUrl", 7, "lb://quote/AAPL"]);
+    player.op_cmd(["cmd", 1, "openUrl", 8, "lb://quote/TSLA"]);
+  });
+  assert.deepEqual([asked, sent, tabs], [["lb://quote/AAPL"], [], []]);
+});
+
+test("a page whose host takes no URLs leaves them to the browser", (t) => {
+  const { tabs, warned } = browserTabs(t);
+  for (const host of [undefined, { call() {} }]) {
+    const { sent, open } = openingApp(host);
+    open("mailto:help@example.com");
+    assert.deepEqual(tabs.splice(0), [["mailto:help@example.com", "_blank"]]);
+    assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  }
+  assert.deepEqual(warned, []);
+});
+
 test("a clipboard read for a replaced app is dropped, but the current app's answers", async () => {
   const saved = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   let answer;
@@ -8962,6 +9110,107 @@ test("a reload whose app shows only its root keeps the entry as its first", (t) 
   show(1, "/a");
   assert.deepEqual(urls(), ["/", "/a", "/a"]);
   assert.equal(tab.at, 2);
+});
+
+test("a reload whose app shows its root first keeps the number of entries", (t) => {
+  const { tab, load, show, land, urls } = reloadingTab(t);
+  load();
+  show(0, "/");
+  show(1, "/a");
+  show(2, "/b");
+  for (let reload = 0; reload < 2; reload++) {
+    // The app writes its root's address, then pushes the pages one by one.
+    load();
+    show(0, "/");
+    assert.deepEqual(tab.steps, [-2]);
+    // Pages that come before the step back lands wait for it.
+    show(1, "/a");
+    assert.deepEqual(urls(), ["/", "/a", "/b"]);
+    land();
+    show(1, "/a");
+    show(2, "/b");
+    assert.deepEqual(urls(), ["/", "/a", "/b"]);
+    assert.deepEqual(tab.entries.map((e) => e.state.nsh), [0, 1, 2]);
+    assert.equal(tab.at, 2);
+  }
+});
+
+test("a reload that shows fewer pages goes back to the entry as deep as they are", (t) => {
+  const { tab, app, load, show, traverse, land, urls } = reloadingTab(t);
+  // Two dialogs over the root, all at one address; one opens again.
+  load();
+  show(1);
+  show(2);
+  load();
+  show(1);
+  assert.deepEqual(tab.steps, [-1]);
+  land();
+  assert.equal(tab.at, 1);
+  assert.equal(history.state.nsh, 1);
+  assert.equal(tab.entries.length, 3);
+  // The first back closes the dialog.
+  traverse(0);
+  assert.equal(app.depth, 0);
+  // A page shown without the one that was under it keeps its address.
+  show(1, "/a");
+  show(2, "/a/b");
+  const player = load();
+  show(1);
+  land();
+  player.syncHistory();
+  assert.equal(tab.at, 1);
+  assert.deepEqual(urls(), ["/", "/a/b", "/a/b"]);
+});
+
+test("pages that come after the root of a reload take its entries when they belong over that root", (t) => {
+  const { tab, load, show, urls } = reloadingTab(t);
+  globalThis.navigation = {
+    addEventListener() {},
+    get currentEntry() { return { index: tab.at }; },
+    entries: () => tab.entries.map((e, index) => ({ index, url: e.url, sameDocument: true })),
+  };
+  load();
+  show(1, "/a");
+  // Pages with their address, after a root that set none.
+  load();
+  show(0);
+  show(1, "/a");
+  assert.deepEqual(urls(), ["/", "/a"]);
+  // A wide layout shows `/a` beside its root, and a dialog opens over them:
+  // closed, it leaves the address of `/a`, not the one under it.
+  load();
+  show(0, "/a");
+  show(1);
+  assert.deepEqual(urls(), ["/", "/a", "/a"]);
+  // A dialog over a root of the address shown takes its entry again.
+  load();
+  show(0);
+  show(1);
+  assert.deepEqual(urls(), ["/", "/a", "/a"]);
+  // Without the Navigation API the address under it is not known.
+  globalThis.navigation = undefined;
+  load();
+  show(0);
+  show(1);
+  assert.deepEqual(urls(), ["/", "/a", "/a", "/a"]);
+});
+
+test("an address pushed, or a page a press opens, over the root of a reload goes after the entry", (t) => {
+  const { tab, load, show, urls } = reloadingTab(t);
+  load();
+  show(1, "/a");
+  const player = load();
+  show(0);
+  player.pageUrlPush = true;
+  show(0, "/tab");
+  assert.deepEqual(tab.steps, []);
+  assert.deepEqual(urls(), ["/", "/a", "/tab"]);
+  // A screen reader's press is a click alone.
+  load();
+  show(0);
+  window.dispatchEvent(new Event("click"));
+  show(1, "/c");
+  assert.deepEqual(urls(), ["/", "/a", "/tab", "/c"]);
 });
 
 test("a forward the app shows goes on from the entry the browser is at", () => {

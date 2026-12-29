@@ -1,13 +1,162 @@
 ---
 title: nshm
-description: "nshm（NSH 模块）：任何 Native Shell 应用都能用 nsh add 安装的组件、模块和类，可以是 Rust crate 或纯 TSX；版本、锁文件、共享安装、平台 nshm，以及如何编写和发布。"
+description: "nshm（NSH 模块）：在 ext/ 里编写应用自己的 Rust 并从 TSX 导入，或用 nsh add 安装别人发布的组件、模块和类；版本、锁文件、nsh-extra、平台 nshm，以及如何编写和发布。"
 order: 20
 group: rust
 ---
 
 # nshm
 
-**nshm**（NSH 模块）为 Native Shell 应用提供组件、模块和类，就像 crate 为 Rust 程序提供代码。它有两种：
+**nshm**（NSH 模块）是一组可以导入 Native Shell 应用的组件、模块和类。应用有两种方式得到 nshm：
+
+- **在 `ext/` 里自己写。** TSX 应用就这样加入自己的 Rust，大多数应用从这里开始。代码留在应用的仓库里，不需要发布。见[应用自己的 Rust](#应用自己的-rustext)。
+- **安装别人发布的。** 用 `nsh add` 安装现成的组件和功能，包括 NSH 官方的 [`nsh-extra`](#nsh-extra)。见[使用 nshm](#使用-nshm)。
+
+两种 nshm 在 TSX 里的导入方式相同。
+
+## 应用自己的 Rust：`ext/`
+
+需要自己写 Rust 的 TSX 应用（扫描器、解析器、数据库、原生视图）把 Rust 放在 `ext/`，与 `src/` 并列：`src/` 放应用的 TSX，`ext/` 放它的 Rust，每个目录一个 nshm crate。应用在 `nsh.json` 的 `"dependencies"` 里按路径列出每个 crate，TSX 像导入其他 nshm 一样导入它。
+
+新应用用 `mixed` 模板创建：
+
+```sh
+nsh init my-app --template mixed
+```
+
+已有的应用，先新建 crate 并加上 `nsh-core`：
+
+```sh
+cargo new --lib ext/my-app-native
+cargo add nsh-core --manifest-path ext/my-app-native/Cargo.toml
+```
+
+编写 Rust 代码，并在 `#[native_module]` 里注册 TSX 可以导入的内容：
+
+```rust
+// ext/my-app-native/src/lib.rs
+use nsh_core::prelude::*;
+
+/// Text helpers.
+#[module]
+pub struct Format;
+
+#[module]
+impl Format {
+    /// "once", "twice", "3 times".
+    pub fn times(count: u32) -> String {
+        match count {
+            1 => "once".to_owned(),
+            2 => "twice".to_owned(),
+            n => format!("{n} times"),
+        }
+    }
+}
+
+#[native_module("my-app-native")]
+fn native(registry: &mut Registry) {
+    registry.module::<Format>();
+}
+```
+
+把这个 crate 记录到 `nsh.json`：
+
+```sh
+nsh add --path ext/my-app-native
+```
+
+然后在 TSX 里导入它。`nsh` 会根据 Rust 签名生成 TypeScript 声明，并把 crate 构建进应用：
+
+```tsx
+// App.tsx
+import { mount, signal, Text, View } from "nsh";
+import { Format } from "my-app-native";
+
+function App() {
+  const count = signal(1);
+  return (
+    <View class="flex-1 items-center justify-center" onPress={() => count.set(count() + 1)}>
+      <Text class="text-foreground">{`Opened ${Format.times(count())}`}</Text>
+    </View>
+  );
+}
+
+mount(() => <App />);
+```
+
+crate 也可以导出类，以及必须原生的视图组件（[Rust nshm](#rust-nshm)）。需要权限或系统库时，在 crate 自己的 `Cargo.toml` 里声明（[打包的应用需要什么](#打包的应用需要什么)）。它还可以[封装原生 SDK](#封装原生-sdk)。
+
+这时应用的目录结构如下：
+
+```text
+my-app/
+├── App.tsx                    入口
+├── src/                       应用的 TSX 模块
+├── ext/                       应用的 Rust
+│   └── my-app-native/
+│       ├── Cargo.toml         nsh-core 和这个 crate 自己的依赖
+│       └── src/lib.rs         #[native_module("my-app-native")]
+├── nsh.json                   "dependencies": { "my-app-native": { "path": "ext/my-app-native" } }
+└── nsh.lock
+```
+
+磁盘占用分析工具 [Disktree](https://github.com/huacnlee/disktree) 就是这样构建的：界面是 `App.tsx` 和 `src/` 里的 TSX，文件系统扫描、SQLite 索引和删除文件是 `ext/disktree-native` 里的 Rust：
+
+```json
+// nsh.json
+{
+  "name": "disktree",
+  "dependencies": {
+    "disktree-native": { "path": "ext/disktree-native" }
+  }
+}
+```
+
+```rust
+// ext/disktree-native/src/lib.rs（节选）
+mod scanner;
+
+use nsh_core::prelude::*;
+
+/// Scans, browses and removes entries using the native disk index.
+#[module]
+pub struct DiskTree;
+
+#[module]
+impl DiskTree {
+    /// Runs a filesystem operation with a JSON payload and returns its JSON result.
+    pub async fn request(route: String, body: String) -> Result<String, String> {
+        // async fn 在 TSX 中返回 Promise；blocking 让文件系统操作不占用 UI 线程。
+        blocking(move || scanner::dispatch(&route, &body)).await
+    }
+}
+
+#[native_module("disktree-native")]
+fn native(registry: &mut Registry) {
+    registry.module::<DiskTree>();
+}
+```
+
+```ts
+// src/runtime.ts
+import { DiskTree } from "disktree-native";
+
+const result = JSON.parse(await DiskTree.request("/scan", JSON.stringify({ path })));
+```
+
+为什么用 `ext/`，而不是把应用根目录做成 crate（`"rust": "."`）：
+
+- **与其他 nshm 一样。** 应用自己的 Rust 和安装的 nshm 用同样的方式列出、锁定和构建；以后把 `ext/` 里的 crate 发布到 crates.io 或单独的仓库，只需改它在 `nsh.json` 里的条目。
+- **每个 crate 独立。** 它有自己的 `Cargo.toml`、依赖和测试（在它的目录里 `cargo test`），并在 `~/.nsh/builds` 里优化构建一次，直到它改变。应用根目录仍是 TSX 项目。
+- **接口小。** TSX 只能通过 `#[native_module]` 注册的内容访问 Rust，声明由 Rust 签名生成（`.nsh/types/<crate>.d.ts`），边界有类型，评审时一目了然。
+
+把 crate 的 `Cargo.lock` 一起提交：在一份新检出的代码里，第一次构建从它锁定的版本开始。`ext/` 里有多个 crate 时，把它们放进同一个 Cargo workspace，共用一个锁文件；各有各的锁文件时，构建不会采用其中任何一个。
+
+用同样的步骤可以再加 crate。界面留在 TSX，需要原生性能、平台能力或 crates.io 生态的部分放进 Rust。
+
+## 使用 nshm
+
+发布的 nshm 让功能不必成为 NSH 的一部分，也能交到需要它的应用手中：它按自己的节奏发布，只有安装它的应用才承担它的体积、构建时间和依赖。它有两种：
 
 - **Rust nshm** 是一个 Rust crate，发布在 crates.io 或 Git 上。应用可以在 TSX 和 Rust 中使用它：同一份实现，在每个平台上都是原生的。
 - **TSX nshm** 是 TSX 代码，发布为带版本标签的 Git 仓库，或发布到 crates.io。它被打进应用的 bundle，所以只用 TSX nshm 的应用不需要 Rust，nshm 也随应用的包和 OTA 更新一起发布。
@@ -84,10 +233,6 @@ pub fn App() -> impl IntoElement {
         .child(nsh_omarchy::toaster())
 }
 ```
-
-nshm 让功能不必成为 NSH 的一部分，也能交到需要它的应用手中：它按自己的节奏发布，只有安装它的应用才承担它的体积、构建时间和依赖。
-
-## 使用 nshm
 
 `nsh add` 可以从 crates.io、GitHub、任意 Git 地址或本地目录安装 nshm：
 
@@ -615,76 +760,6 @@ await app.fake("nsh-extra/speech", "hear", ["hello"]);
 await app.waitFor("text:hello");
 await app.fake("nsh-extra/speech", "end");
 ```
-
-## 应用自己的 Rust：`ext/`
-
-需要自己写 Rust 的 TSX 应用（扫描器、解析器、数据库、原生视图）把 Rust 放在 `ext/`，与 `src/` 并列：`src/` 放应用的 TSX，`ext/` 放它的 Rust，每个目录一个 nshm crate。应用在 `nsh.json` 的 `"dependencies"` 里按路径列出每个 crate，TSX 像导入其他 nshm 一样导入它。`nsh init --template mixed` 创建的就是这种结构。
-
-```text
-my-app/
-├── App.tsx                    入口
-├── src/                       应用的 TSX 模块
-├── ext/                       应用的 Rust
-│   └── my-app-native/
-│       ├── Cargo.toml         nsh-core 和这个 crate 自己的依赖
-│       └── src/lib.rs         #[native_module("my-app-native")]
-├── nsh.json                   "dependencies": { "my-app-native": { "path": "ext/my-app-native" } }
-└── nsh.lock
-```
-
-磁盘占用分析工具 [Disktree](https://github.com/huacnlee/disktree) 就是这样构建的：界面是 `App.tsx` 和 `src/` 里的 TSX，文件系统扫描、SQLite 索引和删除文件是 `ext/disktree-native` 里的 Rust：
-
-```json
-// nsh.json
-{
-  "name": "disktree",
-  "dependencies": {
-    "disktree-native": { "path": "ext/disktree-native" }
-  }
-}
-```
-
-```rust
-// ext/disktree-native/src/lib.rs（节选）
-mod scanner;
-
-use nsh_core::prelude::*;
-
-/// Scans, browses and removes entries using the native disk index.
-#[module]
-pub struct DiskTree;
-
-#[module]
-impl DiskTree {
-    /// Runs a filesystem operation with a JSON payload and returns its JSON result.
-    pub async fn request(route: String, body: String) -> Result<String, String> {
-        // async fn 在 TSX 中返回 Promise；blocking 让文件系统操作不占用 UI 线程。
-        blocking(move || scanner::dispatch(&route, &body)).await
-    }
-}
-
-#[native_module("disktree-native")]
-fn native(registry: &mut Registry) {
-    registry.module::<DiskTree>();
-}
-```
-
-```ts
-// src/runtime.ts
-import { DiskTree } from "disktree-native";
-
-const result = JSON.parse(await DiskTree.request("/scan", JSON.stringify({ path })));
-```
-
-为什么用 `ext/`，而不是把应用根目录做成 crate（`"rust": "."`）：
-
-- **与其他 nshm 一样。** 应用自己的 Rust 和安装的 nshm 用同样的方式列出、锁定和构建；以后把 `ext/` 里的 crate 发布到 crates.io 或单独的仓库，只需改它在 `nsh.json` 里的条目。
-- **每个 crate 独立。** 它有自己的 `Cargo.toml`、依赖和测试（在它的目录里 `cargo test`），并在 `~/.nsh/builds` 里优化构建一次，直到它改变。应用根目录仍是 TSX 项目。
-- **接口小。** TSX 只能通过 `#[native_module]` 注册的内容访问 Rust，声明由 Rust 签名生成（`.nsh/types/<crate>.d.ts`），边界有类型，评审时一目了然。
-
-把 crate 的 `Cargo.lock` 一起提交：在一份新检出的代码里，第一次构建从它锁定的版本开始。`ext/` 里有多个 crate 时，把它们放进同一个 Cargo workspace，共用一个锁文件；各有各的锁文件时，构建不会采用其中任何一个。
-
-用 `cargo new --lib ext/<name>` 新增 crate，写上 `#[native_module("<name>")]`，再运行 `nsh add --path ext/<name>`。界面留在 TSX，需要原生性能、平台能力或 crates.io 生态的部分放进 Rust；必须原生的视图也可以由 crate 导出为组件（[Rust nshm](#rust-nshm)）。
 
 ## 编写 nshm
 

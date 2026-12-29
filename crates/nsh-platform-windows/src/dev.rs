@@ -31,7 +31,7 @@ use std::{
 use nsh_core::Color;
 use nsh_dev::{
     DevClient, DevEvent, HostInfo,
-    protocol::{BundleFormat, HostPlatform},
+    protocol::{BundleFormat, HostPlatform, shown_url},
 };
 use nsh_engine::{App, BYTECODE_VERSION, Bundle, HotUpdate, Limits, Policy};
 use rustc_hash::FxHashMap;
@@ -135,7 +135,7 @@ enum Status<'a> {
 impl Status<'_> {
     fn text(self) -> String {
         match self {
-            Status::Connecting(url) => format!("Connecting to {url}…"),
+            Status::Connecting(url) => format!("Connecting to {}…", shown_url(url)),
             Status::Reconnecting => "Dev server disconnected — reconnecting…".to_owned(),
             Status::Building => "Building…".to_owned(),
         }
@@ -1674,7 +1674,7 @@ mod tests {
     #[test]
     fn status_texts() {
         assert_eq!(
-            Status::Connecting("ws://127.0.0.1:8790/ws").text(),
+            Status::Connecting("ws://127.0.0.1:8790/ws?token=ab").text(),
             "Connecting to ws://127.0.0.1:8790/ws…"
         );
         assert_eq!(

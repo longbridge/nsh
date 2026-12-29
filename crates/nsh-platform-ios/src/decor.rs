@@ -20,6 +20,7 @@ use nsh_core::{
 pub(crate) use nsh_platform_apple::outline::{add_rounded, inset, rounded};
 use nsh_platform_apple::{
     border_parts::{self, parts_path},
+    gradient_layer,
     outline::add_outline,
 };
 use objc2::{
@@ -27,14 +28,16 @@ use objc2::{
 };
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGImage, CGMutablePath};
-use objc2_foundation::{NSArray, NSNumber, NSString, ns_string};
+use objc2_foundation::{NSArray, NSNumber, NSString, NSValue, ns_string};
 use objc2_quartz_core::{
-    CAAnimation, CABasicAnimation, CACornerMask, CALayer, CAMediaTiming, CAShapeLayer,
-    CASpringAnimation, CATransaction, CATransform3D, kCACornerCurveCircular,
+    CAAnimation, CABasicAnimation, CACornerMask, CAGradientLayer, CALayer, CAMediaTiming,
+    CAShapeLayer, CASpringAnimation, CATransaction, CATransform3D, kCACornerCurveCircular,
     kCACornerCurveContinuous, kCAFillRuleEvenOdd, kCAFilterLinear, kCAFilterNearest,
     kCAGravityResize,
 };
-use objc2_ui_kit::{UIBezierPath, UIColor, UIImage, UIView, UIViewAutoresizing};
+use objc2_ui_kit::{
+    NSValueUIGeometryExtensions as _, UIBezierPath, UIColor, UIImage, UIView, UIViewAutoresizing,
+};
 
 /// Fills sit behind the children. Borders too (CSS), except where the
 /// children are clipped: there the layer's own border, which Core Animation
@@ -528,9 +531,20 @@ impl Decor {
             self.apply(view, kind, style, background, mtm);
             return;
         };
+        let is_edge = |l: &CALayer| l.downcast_ref().is_some_and(gradient_layer::is_edge);
         let before = self.sized_values(view, &layer);
+        let edges: Vec<bool> = before.iter().map(|(l, ..)| is_edge(l)).collect();
         self.apply(view, kind, style, background, mtm);
-        for (l, key, from) in before {
+        for ((l, key, from), was_edge) in before.into_iter().zip(edges) {
+            // The ends of a gradient drawn as an edge at only one of the two
+            // sizes are around that edge there, and those of its whole line at
+            // the other. They change at once, as its colors do, also where an
+            // earlier resize still moves them.
+            let is_end = key == ns_string!("startPoint") || key == ns_string!("endPoint");
+            if is_end && was_edge != is_edge(&l) {
+                l.removeAnimationForKey(key);
+                continue;
+            }
             let Some(to) = crate::interaction::value(&l, key) else {
                 continue;
             };
@@ -566,6 +580,11 @@ impl Decor {
             }
             a.setRemovedOnCompletion(true);
             l.addAnimation_forKey(&a, Some(key));
+            if key == ns_string!("bounds")
+                && let Some(g) = l.downcast_ref::<CAGradientLayer>()
+            {
+                move_picture(g, &a);
+            }
         }
     }
 
@@ -595,8 +614,11 @@ impl Decor {
         }
         while let Some(l) = pending.pop() {
             let mask = l.mask();
+            // The picture in a gradient layer moves along with it
+            // ([`move_picture`]).
+            let gradient = l.downcast_ref::<CAGradientLayer>().is_some();
             // SAFETY: a plain getter; the array is a copy.
-            let subs = unsafe { l.sublayers() };
+            let subs = unsafe { l.sublayers() }.filter(|_| !gradient);
             for s in mask.into_iter().chain(subs.iter().flat_map(|s| s.iter())) {
                 // A child view's layer has its own frame (and its own
                 // decoration); views of the decoration move with it.
@@ -1124,6 +1146,41 @@ fn move_paint(from: &CALayer, to: &CALayer) {
 /// Sets a standalone layer's frame without an implicit animation.
 pub(crate) fn quiet_frame(layer: &CALayer, frame: CGRect) {
     quiet(|| layer.setFrame(frame));
+}
+
+/// Moves the picture in `g`, if it has one ([`gradient_layer`]), along with
+/// `resize`, which takes the bounds of `g` from one value to another. It may be
+/// newer than those, so it starts where it would be in the first one.
+pub(crate) fn move_picture(g: &CAGradientLayer, resize: &CABasicAnimation) {
+    let picture = |bounds: Option<Retained<AnyObject>>| {
+        // SAFETY: a rectangle, as `bounds` is.
+        let bounds = unsafe { bounds?.downcast_ref::<NSValue>()?.CGRectValue() };
+        gradient_layer::picture(g, bounds.size)
+    };
+    let (from, to) = (picture(resize.fromValue()), picture(resize.toValue()));
+    let (Some((layer, from, start)), Some((_, to, end))) = (from, to) else {
+        return;
+    };
+    let animate = |key: &NSString, [from, to]: [Retained<NSValue>; 2]| {
+        // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
+        let a: Retained<CABasicAnimation> = unsafe { msg_send![resize, copy] };
+        a.setKeyPath(Some(key));
+        // SAFETY: values of the property this animation drives.
+        unsafe {
+            a.setFromValue(Some(&from));
+            a.setToValue(Some(&to));
+        }
+        layer.addAnimation_forKey(&a, Some(key));
+    };
+    // SAFETY: values of plain structs.
+    let (bounds, position) = unsafe {
+        (
+            [from, to].map(|r| NSValue::valueWithCGRect(r)),
+            [start, end].map(|p| NSValue::valueWithCGPoint(p)),
+        )
+    };
+    animate(ns_string!("bounds"), bounds);
+    animate(ns_string!("position"), position);
 }
 
 /// What a resize changes in the layers drawn at a view's size: their
@@ -1989,6 +2046,129 @@ mod tests {
                 (-10.0..-0.005).contains(&v),
                 "{key} goes on where it went: {v}"
             );
+        }
+    }
+
+    /// The layer of `gradient` in a view of the first of `sizes` that a UIKit
+    /// animation resizes to the next, which one to the size after that
+    /// interrupts.
+    fn gradient_resized_along(
+        gradient: &str,
+        sizes: &[(CGFloat, CGFloat)],
+        restyled: Option<&str>,
+        tree: &TestTree,
+        mtm: MainThreadMarker,
+    ) -> Retained<CALayer> {
+        let view = UIView::new(mtm);
+        tree.hold(&view.layer());
+        let resize = |(w, h)| view.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(w, h)));
+        let mut style = Style::default();
+        style
+            .set("backgroundImage", StyleValue::Str(gradient))
+            .unwrap();
+        let mut decor = Decor::default();
+        resize(sizes[0]);
+        decor.apply(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
+
+        let key = ns_string!("bounds.size");
+        let animation = CABasicAnimation::animationWithKeyPath(Some(key));
+        animation.setDuration(100.0);
+        for &size in &sizes[1..] {
+            resize(size);
+            view.layer().addAnimation_forKey(&animation, Some(key));
+            decor.apply_along(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
+        }
+        if let Some(gradient) = restyled {
+            style
+                .set("backgroundImage", StyleValue::Str(gradient))
+                .unwrap();
+            decor.apply(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
+        }
+        // SAFETY: a plain getter.
+        let layers = unsafe { view.layer().sublayers() };
+        layers.and_then(|l| l.firstObject()).expect("its layer")
+    }
+
+    #[test]
+    fn a_gradient_s_picture_moves_with_a_resize_uikit_animates() {
+        // SAFETY: the views and their layers live on this test thread alone,
+        // in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let tree = TestTree::new();
+        // Upward, where no sine rounds the sizes.
+        let stripes = "repeating-linear-gradient(0deg, red 0 20%, blue 20% 40%)";
+        for (gradient, restyled) in [
+            (stripes, None),
+            // Over 100 points this has colors enough, and no picture yet.
+            ("linear-gradient(0deg, red 0px, blue 1px, white 100%)", None),
+            // The picture comes in the middle of the resize.
+            ("linear-gradient(90deg, red, blue)", Some(stripes)),
+        ] {
+            let sizes = [(600.0, 100.0), (40.0, 400.0)];
+            let gradient = gradient_resized_along(gradient, &sizes, restyled, &tree, mtm);
+            // SAFETY: a plain getter.
+            let picture = unsafe { gradient.sublayers() }.and_then(|l| l.firstObject());
+            let picture = picture.expect("its picture");
+            let ends = |key: &NSString| {
+                // SAFETY: a plain getter.
+                let animation = unsafe { picture.animationForKey(key) }?;
+                let animation = animation.downcast::<CABasicAnimation>().ok()?;
+                let value = |v: Retained<AnyObject>| v.downcast::<NSValue>().ok();
+                Some([
+                    animation.fromValue().and_then(value)?,
+                    animation.toValue().and_then(value)?,
+                ])
+            };
+            let sizes = ends(ns_string!("bounds")).expect("a new size");
+            // SAFETY: rectangles.
+            let sizes = sizes.map(|v| unsafe { v.CGRectValue() }.size);
+            assert_eq!(sizes, [CGSize::new(100.0, 600.0), CGSize::new(400.0, 40.0)]);
+            let places = ends(ns_string!("position")).expect("a new place");
+            // SAFETY: points.
+            let places = places.map(|v| unsafe { v.CGPointValue() });
+            assert_eq!(
+                places,
+                [CGPoint::new(300.0, 50.0), CGPoint::new(20.0, 200.0)]
+            );
+        }
+    }
+
+    #[test]
+    fn a_gradient_s_ends_move_with_a_resize_unless_its_edge_changes() {
+        // SAFETY: the views and their layers live on this test thread alone,
+        // in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let tree = TestTree::new();
+        // One point is an edge over the last of these alone.
+        let sizes = [(8.0, 8.0), (100.0, 50.0), (400.0, 40.0)];
+        let back = [sizes[2], sizes[1]];
+        let (soft, edge) = ("red, blue", "red 50%, blue 50%");
+        let point = "red 0px, blue 1px";
+        for (stops, sizes, restyled, moves) in [
+            (soft, &sizes[..], None, true),
+            (edge, &sizes, None, true),
+            (point, &sizes[..2], None, true),
+            (point, &sizes[1..], None, false),
+            // In the middle of a resize that moves them.
+            (point, &sizes, None, false),
+            (point, &back, None, false),
+            (soft, &sizes, Some("red, green"), true),
+            (soft, &sizes, Some(edge), false),
+            (edge, &sizes, Some(soft), false),
+            (edge, &sizes, Some("red 20%, blue 20%"), false),
+        ] {
+            let gradient = |stops: &str| format!("linear-gradient(45deg, {stops})");
+            let (first, second) = (gradient(stops), restyled.map(gradient));
+            let layer = gradient_resized_along(&first, sizes, second.as_deref(), &tree, mtm);
+            for key in [ns_string!("startPoint"), ns_string!("endPoint")] {
+                // SAFETY: a plain getter.
+                let animation = unsafe { layer.animationForKey(key) };
+                assert_eq!(
+                    animation.is_some(),
+                    moves,
+                    "{stops}, {restyled:?} {sizes:?}: {key}"
+                );
+            }
         }
     }
 

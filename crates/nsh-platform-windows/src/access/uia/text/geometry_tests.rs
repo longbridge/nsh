@@ -12,7 +12,7 @@ use crate::{geom::rect, surface::Surface, text_input, view::NshView};
 struct Field {
     surface: Rc<Surface>,
     view: NshView,
-    provider: ITextProvider,
+    provider: ITextProvider2,
 }
 
 impl Field {
@@ -323,6 +323,199 @@ fn a_secondary_window_uses_its_own_screen_origin() {
 }
 
 #[test]
+fn line_units_follow_the_rows_under_the_pointer_and_reflow() {
+    let text = "alpha bravo charlie delta echo foxtrot golf hotel";
+    let field = Field::new(text, 110., 300., true);
+    let doc = field.document();
+    let rows = rectangles(&doc);
+    assert!(rows.len() >= 3);
+    let line = field.span(0, 0);
+    // SAFETY: all ranges belong to this thread's live field.
+    unsafe {
+        line.ExpandToEnclosingUnit(TextUnit_Line).unwrap();
+        let mut read = String::new();
+        for (i, &[x, y, width, height]) in rows.iter().enumerate() {
+            if i > 0 {
+                assert_eq!(line.Move(TextUnit_Line, 1).unwrap(), 1);
+            }
+            let hit = field.at(x + width / 2., y + height / 2.);
+            hit.ExpandToEnclosingUnit(TextUnit_Line).unwrap();
+            assert!(line.Compare(&hit).unwrap().as_bool());
+            let bounds = rectangles(&line);
+            assert_eq!(bounds.len(), 1);
+            assert_eq!(bounds[0][1], y);
+            read.push_str(&line.GetText(-1).unwrap().to_string());
+        }
+        assert_eq!(read, text);
+        let last = line.Clone().unwrap();
+        assert_eq!(line.Move(TextUnit_Line, 1).unwrap(), 0);
+        assert!(line.Compare(&last).unwrap().as_bool());
+        line.ExpandToEnclosingUnit(TextUnit_Paragraph).unwrap();
+        assert!(line.Compare(&doc).unwrap().as_bool());
+
+        field.resize(680., 80.);
+        last.ExpandToEnclosingUnit(TextUnit_Line).unwrap();
+        assert!(last.Compare(&doc).unwrap().as_bool());
+    }
+}
+
+#[test]
+fn a_collapsed_input_does_not_keep_its_previous_wraps() {
+    let text = "one two three four five six\nnext";
+    let field = Field::new(text, 64., 140., true);
+    let span = field.span(0, 0);
+    // SAFETY: the field remains mounted throughout the resizes.
+    unsafe {
+        span.ExpandToEnclosingUnit(TextUnit_Line).unwrap();
+        assert!(span.GetText(-1).unwrap().len() < text.find('\n').unwrap());
+        for (width, height) in [(400., 0.), (0., 80.)] {
+            field.resize(width, height);
+            span.ExpandToEnclosingUnit(TextUnit_Line).unwrap();
+            assert_eq!(
+                span.GetText(-1).unwrap().to_string(),
+                "one two three four five six\n"
+            );
+        }
+        field.resize(64., 140.);
+        span.ExpandToEnclosingUnit(TextUnit_Line).unwrap();
+        assert!(span.GetText(-1).unwrap().len() < text.find('\n').unwrap());
+    }
+}
+
+#[test]
+fn a_line_endpoint_stops_at_a_wrap_in_either_direction() {
+    let text = "alpha bravo charlie delta echo foxtrot golf hotel";
+    let field = Field::new(text, 110., 300., true);
+    let rows = rectangles(&field.document());
+    assert!(rows.len() >= 3);
+    let first = field.span(0, 0);
+    let start = TextPatternRangeEndpoint_Start;
+    let end = TextPatternRangeEndpoint_End;
+    // SAFETY: all ranges belong to this thread's live field.
+    unsafe {
+        assert_eq!(first.MoveEndpointByUnit(end, TextUnit_Line, 1).unwrap(), 1);
+        let wrap = first.GetText(-1).unwrap().len() as u32;
+        assert!(wrap > 1 && wrap < text.len() as u32);
+        let boundary = field.span(wrap, wrap);
+        let caret = field.span(wrap + 1, wrap + 1);
+        assert_eq!(caret.Move(TextUnit_Line, -1).unwrap(), -1);
+        assert!(caret.Compare(&boundary).unwrap().as_bool());
+        assert_eq!(caret.Move(TextUnit_Line, -1).unwrap(), -1);
+        assert!(caret.Compare(&field.span(0, 0)).unwrap().as_bool());
+        assert_eq!(caret.Move(TextUnit_Line, 1).unwrap(), 1);
+        assert!(caret.Compare(&boundary).unwrap().as_bool());
+
+        // A partial selection moves from the start of its containing row.
+        let partial = field.span(wrap + 1, wrap + 2);
+        assert_eq!(partial.Move(TextUnit_Line, -1).unwrap(), -1);
+        assert!(partial.Compare(&first).unwrap().as_bool());
+        let clipped = field.span(1, 2);
+        assert_eq!(clipped.Move(TextUnit_Line, -1).unwrap(), 0);
+        assert!(clipped.Compare(&field.span(1, 2)).unwrap().as_bool());
+
+        // Moving an endpoint across the other collapses the range there.
+        let span = field.span(1, 2);
+        assert_eq!(span.MoveEndpointByUnit(start, TextUnit_Line, 1).unwrap(), 1);
+        assert!(span.Compare(&boundary).unwrap().as_bool());
+        assert_eq!(span.MoveEndpointByUnit(end, TextUnit_Line, -1).unwrap(), -1);
+        assert!(span.Compare(&field.span(0, 0)).unwrap().as_bool());
+    }
+}
+
+#[test]
+fn line_navigation_reaches_clipped_rows_without_scrolling_or_selecting() {
+    let text = "one two three four five six seven eight nine ten eleven twelve";
+    let field = Field::new(text, 94., 38., true);
+    let before = field.visible();
+    let selection = text_input::accessible_utf16(&field.view).unwrap().1;
+    let doc = field.document();
+    let caret = field.span(0, 0);
+    let end = text.encode_utf16().count() as u32;
+    // SAFETY: all ranges belong to this thread's live field.
+    unsafe {
+        let steps = doc.Move(TextUnit_Line, i32::MAX).unwrap();
+        assert!(steps >= 2);
+        let last = doc.GetText(-1).unwrap().to_string();
+        assert!(!last.is_empty() && text.ends_with(&last));
+        assert!(rectangles(&doc).is_empty());
+        assert_eq!(caret.Move(TextUnit_Line, i32::MAX).unwrap(), steps + 1);
+        assert!(caret.Compare(&field.span(end, end)).unwrap().as_bool());
+        assert_eq!(caret.Move(TextUnit_Line, 1).unwrap(), 0);
+        caret.ExpandToEnclosingUnit(TextUnit_Line).unwrap();
+        assert!(caret.Compare(&doc).unwrap().as_bool());
+        assert_eq!(caret.Move(TextUnit_Line, i32::MIN).unwrap(), -steps);
+        let first = field.span(0, 0);
+        first.ExpandToEnclosingUnit(TextUnit_Line).unwrap();
+        assert!(caret.Compare(&first).unwrap().as_bool());
+        assert_eq!(
+            doc.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Line, i32::MIN)
+                .unwrap(),
+            -steps - 1
+        );
+        assert!(doc.Compare(&field.span(0, 0)).unwrap().as_bool());
+    }
+    assert_eq!(field.visible(), before);
+    assert_eq!(
+        text_input::accessible_utf16(&field.view).unwrap().1,
+        selection
+    );
+}
+
+#[test]
+fn display_lines_preserve_breaks_and_utf16_offsets() {
+    let text = "A😀 alpha bravo charlie\n\nשלום עולם another line\n";
+    let field = Field::new(text, 88., 300., true);
+    let line = field.span(0, 0);
+    let mut parts = Vec::new();
+    // SAFETY: the provider and its ranges are live on this thread.
+    unsafe {
+        line.ExpandToEnclosingUnit(TextUnit_Line).unwrap();
+        loop {
+            let part = line.GetText(-1).unwrap();
+            assert!(!part.is_empty());
+            parts.push(String::from_utf16(&part).unwrap());
+            if line.Move(TextUnit_Line, 1).unwrap() == 0 {
+                break;
+            }
+            assert!(parts.len() <= text.len());
+        }
+        assert!(parts.len() > 3, "{parts:?}");
+        assert!(parts.iter().any(|s| s == "\n"));
+        assert_eq!(parts.concat(), text);
+        let paragraph = field.span(3, 3);
+        paragraph.ExpandToEnclosingUnit(TextUnit_Paragraph).unwrap();
+        assert_eq!(
+            paragraph.GetText(-1).unwrap().to_string(),
+            "A😀 alpha bravo charlie\n"
+        );
+    }
+}
+
+#[test]
+fn a_wrapped_line_after_64k_can_be_read_and_brought_into_view() {
+    let prefix = "0123456789 abcdefghijklmnop\n".repeat(2400);
+    let tail = "alpha bravo charlie delta echo foxtrot golf hotel";
+    let field = Field::new(&format!("{prefix}{tail}"), 130., 60., true);
+    let start = prefix.len() as u32;
+    assert!(start > u16::MAX as u32);
+    let line = field.span(start, start);
+    // SAFETY: the field owns the editor for the duration of these calls.
+    unsafe {
+        line.ExpandToEnclosingUnit(TextUnit_Line).unwrap();
+        let first = line.GetText(-1).unwrap().to_string();
+        assert!(tail.starts_with(&first) && !first.is_empty() && first.len() < tail.len());
+        assert_eq!(line.Move(TextUnit_Line, 1).unwrap(), 1);
+        assert!(rectangles(&line).is_empty());
+        scroll_range(&line, true);
+        assert_eq!(rectangles(&line).len(), 1);
+        let second = line.GetText(-1).unwrap().to_string();
+        assert!(!second.is_empty() && tail[first.len()..].starts_with(&second));
+        assert_eq!(line.Move(TextUnit_Line, -1).unwrap(), -1);
+        assert_eq!(line.GetText(-1).unwrap().to_string(), first);
+    }
+}
+
+#[test]
 fn wrapping_uses_the_current_display_lines() {
     let text = "alpha bravo charlie delta echo foxtrot golf hotel";
     let field = Field::new(text, 110., 300., true);
@@ -457,6 +650,28 @@ fn editor_document_never_uses_the_keyboard_sinks_geometry() {
     }
 }
 
+#[test]
+fn line_navigation_ignores_the_editor_sinks_unrelated_wraps() {
+    let field = Field::new("one two three four five six seven", 48., 80., true);
+    assert!(rectangles(&field.document()).len() > 1);
+    field.view.state_mut().props.accessibility.value = Some(nsh_core::AccessibilityValue {
+        text: Some(Arc::from("the editor document\nnext")),
+        text_selection: Some((4, 4)),
+        ..Default::default()
+    });
+    let line = field.span(4, 4);
+    // SAFETY: this range belongs to the live editor on the test thread.
+    unsafe {
+        line.ExpandToEnclosingUnit(TextUnit_Line).unwrap();
+        assert_eq!(
+            line.GetText(-1).unwrap().to_string(),
+            "the editor document\n"
+        );
+        assert_eq!(line.Move(TextUnit_Line, 1).unwrap(), 1);
+        assert_eq!(line.GetText(-1).unwrap().to_string(), "next");
+    }
+}
+
 fn span_of(field: &Field, text: &str, needle: &str) -> ITextRangeProvider {
     let start = text.find(needle).expect("needle in text");
     let u16_start = text[..start].encode_utf16().count() as u32;
@@ -476,6 +691,128 @@ fn selection_ranges(field: &Field) -> Vec<ITextRangeProvider> {
         }
         SafeArrayDestroy(array).unwrap();
         result
+    }
+}
+
+#[test]
+fn caret_follows_the_moving_end_without_changing_the_selection() {
+    let field = Field::new("a😀bc", 180., 50., false);
+    let element = simple(field.surface.key(), Some(&field.view));
+    // SAFETY: the field is mounted and all COM calls run on its thread.
+    unsafe {
+        let provider: ITextProvider2 = element
+            .GetPatternProvider(UIA_TextPattern2Id)
+            .unwrap()
+            .cast()
+            .unwrap();
+        let original: ITextProvider = element
+            .GetPatternProvider(UIA_TextPatternId)
+            .unwrap()
+            .cast()
+            .unwrap();
+        assert_eq!(
+            original
+                .DocumentRange()
+                .unwrap()
+                .GetText(-1)
+                .unwrap()
+                .to_string(),
+            "a😀bc"
+        );
+        let check = |at, expected_active: bool| {
+            let mut active = BOOL::from(!expected_active);
+            let caret = provider.GetCaretRange(&mut active).unwrap();
+            assert_eq!(active.as_bool(), expected_active);
+            assert!(caret.Compare(&field.span(at, at)).unwrap().as_bool());
+            caret
+        };
+        text_input::set_selection(&field.view, 3, 3);
+        check(3, false);
+        text_input::focus(&field.view);
+        check(3, true);
+        for (backward, at, character) in [(false, 4, "c"), (true, 1, "😀")] {
+            assert_eq!(
+                text_input::with_accessible_layout(&field.view, |editor, _, _, _| editor
+                    .set_selection_towards(1, 4, Some(backward))),
+                Some(true)
+            );
+            let caret = check(at, true);
+            caret.ExpandToEnclosingUnit(TextUnit_Character).unwrap();
+            assert_eq!(caret.GetText(-1).unwrap().to_string(), character);
+            assert!(
+                selection_ranges(&field)[0]
+                    .Compare(&field.span(1, 4))
+                    .unwrap()
+                    .as_bool()
+            );
+            check(at, true);
+        }
+        text_input::window_focus(&field.surface, false);
+        check(1, false);
+        text_input::window_focus(&field.surface, true);
+        check(1, true);
+        text_input::set_selection(&field.view, 5, 5);
+        text_input::window_focus(&field.surface, false);
+        check(5, false);
+        text_input::window_focus(&field.surface, true);
+        check(5, true);
+        text_input::blur(&field.view);
+        check(5, false);
+        assert_eq!(
+            provider
+                .GetCaretRange(std::ptr::null_mut())
+                .unwrap_err()
+                .code(),
+            E_POINTER
+        );
+        assert_eq!(
+            provider.RangeFromAnnotation(&element).unwrap_err().code(),
+            not_supported().code()
+        );
+    }
+    text_input::stopped(&field.surface);
+}
+
+#[test]
+fn a_retained_text_provider_cannot_read_a_password_or_keyboard_context_caret() {
+    let field = Field::new("", 180., 50., false);
+    let element = simple(field.surface.key(), Some(&field.view));
+    // SAFETY: live providers of the same input before and after reconfiguration.
+    unsafe {
+        let provider: ITextProvider2 = element
+            .GetPatternProvider(UIA_TextPattern2Id)
+            .unwrap()
+            .cast()
+            .unwrap();
+        let mut active = BOOL::default();
+        let caret = provider.GetCaretRange(&mut active).unwrap();
+        assert!(caret.Compare(&field.span(0, 0)).unwrap().as_bool());
+        let mut unavailable = || {
+            assert!(element.GetPatternProvider(UIA_TextPattern2Id).is_err());
+            assert!(element.GetPatternProvider(UIA_TextPatternId).is_ok());
+            assert_eq!(
+                provider.GetCaretRange(&mut active).unwrap_err().code(),
+                not_supported().code()
+            );
+        };
+        text_input::value(&field.view, "private", 0);
+        text_input::set_selection(&field.view, 2, 4);
+        text_input::config(
+            &field.surface,
+            &field.view,
+            &InputConfig {
+                secure: true,
+                ..Default::default()
+            },
+        );
+        unavailable();
+        text_input::config(&field.surface, &field.view, &InputConfig::default());
+        field.view.state_mut().props.accessibility.value = Some(nsh_core::AccessibilityValue {
+            text: Some(Arc::from("document")),
+            text_selection: Some((1, 5)),
+            ..Default::default()
+        });
+        unavailable();
     }
 }
 
