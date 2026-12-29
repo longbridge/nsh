@@ -323,8 +323,7 @@ struct BarsInSight<'a> {
     views: &'a FxHashMap<NodeId, NshView>,
     /// The views around the bar looked at last, the root first, each with the
     /// part of its plane that will be in sight: left, top, right, bottom.
-    /// `None` under a zoom or a transform that does more than move, where only
-    /// the whole way up counts.
+    /// `None` under a rotation or the like, where only the whole way up counts.
     around: Vec<(NodeId, &'a NshView, Sight)>,
 }
 
@@ -334,7 +333,7 @@ impl<'a> BarsInSight<'a> {
     fn new(views: &'a FxHashMap<NodeId, NshView>) -> Self {
         Self {
             views,
-            around: Vec::new(),
+            around: Vec::with_capacity(8),
         }
     }
 
@@ -362,18 +361,16 @@ impl<'a> BarsInSight<'a> {
         };
         let (parent, sight) = self.inside(parent)?;
         let [left, top, right, bottom] = sight?;
-        let ((mut x, mut y), zoom, own) = view.state().place_in(&parent.state(), true);
-        if zoom != 1.0 {
+        let ([x, y], [sx, sy]) = view.state().resting_scale_in(&parent.state())?;
+        if sx <= 0.0 || sy <= 0.0 {
             return None;
         }
-        if let Some(own) = own {
-            if own.category() != gsk::TransformCategory::_2dTranslate {
-                return None;
-            }
-            let (dx, dy) = own.to_translate();
-            (x, y) = (x + dx, y + dy);
-        }
-        Some([left - x, top - y, right - x, bottom - y])
+        Some([
+            (left - x) / sx,
+            (top - y) / sy,
+            (right - x) / sx,
+            (bottom - y) / sy,
+        ])
     }
 
     /// View `id` and the part of its plane in sight. `None` for one gone from
@@ -449,13 +446,21 @@ fn pin_bars_under(surface: &Surface, moved: &[NodeId]) {
         if let Some(bars) = surface.moved_bars.borrow().few(moved.len()) {
             bars.iter().filter_map(view).for_each(look);
         } else {
-            let mut around: Vec<&NshView> = moved.iter().filter_map(view).collect();
-            MovedBars::outermost(moved, &mut around, |v| v.id(), |v| view(&v.parent_id()?));
-            for view in around {
-                if view.state().scroll.is_some() {
-                    look(view);
+            let mut look_under = |around: &NshView| {
+                if let Some(only) = around.sole_scroll().and_then(|id| view(&id)) {
+                    return look(only);
                 }
-                visit_nested_scrolls(view, &mut look);
+                if around.state().scroll.is_some() {
+                    look(around);
+                }
+                visit_nested_scrolls(around, &mut look);
+            };
+            if let [id] = moved {
+                view(id).into_iter().for_each(look_under);
+            } else {
+                let mut around: Vec<&NshView> = moved.iter().filter_map(view).collect();
+                MovedBars::outermost(moved, &mut around, |v| v.id(), |v| view(&v.parent_id()?));
+                around.into_iter().for_each(&mut look_under);
             }
         }
     }
@@ -1800,6 +1805,33 @@ mod tests {
                 ),
             }]);
             assert_eq!(shift(), (-90.0, 0.0), "clipped more");
+            // Scaled, the shared way up finds what the whole way up does.
+            let mut transform = Transform::IDENTITY;
+            for (kind, value) in [
+                (TransformKind::TranslateX, 120.0),
+                (TransformKind::Scale, 1.5),
+                (TransformKind::TranslateXFraction, 0.1),
+                (TransformKind::ScaleX, 0.9),
+            ] {
+                let _ = transform.push(kind, value);
+            }
+            batch(&[MountItem::ViewStyle {
+                id: 4,
+                style: Box::new(ViewStyle {
+                    transform,
+                    ..ViewStyle::default()
+                }),
+            }]);
+            let list = crate::gtk_test::view(&surface, 6);
+            assert!(
+                BarsInSight::new(&surface.mounter.borrow().views)
+                    .sight(&list)
+                    .is_some()
+            );
+            let sight = list.resting_visible_bounds();
+            let edge = (sight.origin.x + sight.size.width).0 - 390.0;
+            assert!((-389.0..-91.0).contains(&edge), "{edge}");
+            assert!((shift().0 - edge).abs() < 0.01, "{} {edge}", shift().0);
         });
     }
 }

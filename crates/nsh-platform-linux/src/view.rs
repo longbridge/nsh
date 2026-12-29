@@ -515,20 +515,27 @@ impl ViewState {
         target.unwrap_or(self.frame)
     }
 
-    /// Its frame, shift and transform as shown or, at `rest`, once what moves
-    /// it ends: a transition, a layout animation, appearing, a page or a modal
-    /// on its way (their shift). A bound value counts as it is now.
-    fn placed(&self, rest: bool) -> (Bounds<Points>, (f32, f32), Option<gsk::Transform>) {
+    /// Its frame and shift as shown or, at `rest`, once what moves it ends: a
+    /// transition, a layout animation, appearing, a page or a modal on its way
+    /// (their shift).
+    fn placed(&self, rest: bool) -> (Bounds<Points>, (f32, f32)) {
         if !rest {
-            return (self.frame, self.shift, self.transform());
+            return (self.frame, self.shift);
         }
-        let frame = self.resting_frame();
         let shift = match self.kind {
             ViewKind::Screen | ViewKind::Modal => (0.0, 0.0),
             _ => self.shift,
         };
-        let own = self.transform_of(self.resting_style(), frame.size, None);
-        (frame, shift, own)
+        (self.resting_frame(), shift)
+    }
+
+    /// Its transform as shown or at `rest`. A bound value counts as it is now.
+    fn transform_at(&self, rest: bool) -> Option<gsk::Transform> {
+        if rest {
+            self.transform_of(self.resting_style(), self.resting_frame().size, None)
+        } else {
+            self.transform()
+        }
     }
 
     /// Its style once a running transition ends.
@@ -608,23 +615,66 @@ impl ViewState {
         parent: &ViewState,
         rest: bool,
     ) -> ((f32, f32), f32, Option<gsk::Transform>) {
-        let (f, shift, own) = self.placed(rest);
+        let (at, zoom) = self.spot_in(parent, rest);
+        (at, zoom, self.transform_at(rest))
+    }
+
+    /// Where it comes to rest in `parent`, and how far it is scaled there.
+    /// `None` when more than that is done to it: a rotation, a skew.
+    pub(crate) fn resting_scale_in(&self, parent: &ViewState) -> Option<([f32; 2], [f32; 2])> {
+        if let Some((x, y)) = self.plain_place_in(parent, true) {
+            return Some(([x, y], [1.0, 1.0]));
+        }
+        let ((x, y), zoom) = self.spot_in(parent, true);
+        let style = self.resting_style();
+        let size = self.resting_frame().size;
+        let (w, h) = (size.width.0, size.height.0);
+        // `transform_of` with these alone.
+        let ([mut dx, mut dy], [mut sx, mut sy]) = ([0.0, 0.0], [1.0, 1.0]);
+        for op in style.transform.animated_ops(&self.anim.transform) {
+            let v = op.value;
+            match op.kind {
+                TransformKind::TranslateX => dx += sx * v,
+                TransformKind::TranslateY => dy += sy * v,
+                TransformKind::TranslateXFraction => dx += sx * v * w,
+                TransformKind::TranslateYFraction => dy += sy * v * h,
+                TransformKind::Scale => (sx, sy) = (sx * v, sy * v),
+                TransformKind::ScaleX => sx *= v,
+                TransformKind::ScaleY => sy *= v,
+                _ => return None,
+            }
+        }
+        if (sx, sy) != (1.0, 1.0) {
+            let at = |l: DefiniteLength, side: f32| {
+                let side = AbsoluteLength::Points(Points(side));
+                l.to_points(side, REM_SIZE).0
+            };
+            let o = style.transform_origin;
+            dx += (1.0 - sx) * at(o.x, w);
+            dy += (1.0 - sy) * at(o.y, h);
+        }
+        Some(([x + zoom * dx, y + zoom * dy], [zoom * sx, zoom * sy]))
+    }
+
+    /// Where it goes in `parent`, its own transform aside, and its zoom there.
+    fn spot_in(&self, parent: &ViewState, rest: bool) -> ((f32, f32), f32) {
+        let (f, shift) = self.placed(rest);
         let (mut x, y) = (f.origin.x.0 + shift.0, f.origin.y.0 + shift.1);
         let Some(s) = &parent.scroll else {
-            return ((x, y), 1.0, own);
+            return ((x, y), 1.0);
         };
         let size = parent.size_at(rest);
         let o = s.origin();
         if s.zooms() || s.zoom != 1.0 {
             let room = s.centered(size);
             let at = (x * s.zoom - o.x.0 + room.x.0, y * s.zoom - o.y.0 + room.y.0);
-            return (at, s.zoom, own);
+            return (at, s.zoom);
         }
         x -= o.x.0;
         if s.mirrored {
             x = size.width.0 - x - f.size.width.0;
         }
-        ((x, y - o.y.0), 1.0, own)
+        ((x, y - o.y.0), 1.0)
     }
 
     /// The transform `style` gives a view of `size`, its bound entries as
@@ -878,6 +928,9 @@ mod imp {
         /// notifications keep ancestor counts in sync on attach, reparent and
         /// detach.
         pub(crate) tracked_parent: glib::WeakRef<super::NshView>,
+        /// The ids of the scroll views `scrolls` counts, put together with
+        /// `^`: the id of the only one ([`super::NshView::sole_scroll`]).
+        pub(crate) scroll_ids: Cell<NodeId>,
         /// The node of the view it is in ([`super::NshView::parent_id`]).
         pub(crate) parent_id: Cell<Option<NodeId>>,
         /// See [`super::NshView::enters_round`].
@@ -896,6 +949,7 @@ mod imp {
                 culled_descendants: RefCell::new(Vec::new()),
                 last_size: Cell::new((0, 0)),
                 scrolls: Cell::new(0),
+                scroll_ids: Cell::new(0),
                 tracked_parent: glib::WeakRef::new(),
                 parent_id: Cell::new(None),
                 bars_round: Cell::new(0),
@@ -1355,7 +1409,9 @@ impl NshView {
             .with_borrow_mut(|spare| spare.views.pop())
             .unwrap_or_else(Self::blank);
         *view.imp().state.borrow_mut() = ViewState::new(id, kind);
-        view.imp().scrolls.set(u32::from(kind == ViewKind::Scroll));
+        let scrolls = u32::from(kind == ViewKind::Scroll);
+        view.imp().scrolls.set(scrolls);
+        view.imp().scroll_ids.set(id * scrolls);
         view.sync_overflow();
         view
     }
@@ -1738,16 +1794,17 @@ impl NshView {
             return;
         }
         let count = self.imp().scrolls.get();
+        let ids = self.imp().scroll_ids.get();
         if let Some(old) = old_parent {
-            old.track_scrolls(count, false);
+            old.track_scrolls(count, ids, false);
         }
         if let Some(new) = &new_parent {
-            new.track_scrolls(count, true);
+            new.track_scrolls(count, ids, true);
         }
         self.imp().tracked_parent.set(new_parent.as_ref());
     }
 
-    fn track_scrolls(&self, count: u32, attached: bool) {
+    fn track_scrolls(&self, count: u32, ids: NodeId, attached: bool) {
         if count == 0 {
             return;
         }
@@ -1761,8 +1818,15 @@ impl NshView {
             } else {
                 current.saturating_sub(count)
             });
+            let own = &view.imp().scroll_ids;
+            own.set(own.get() ^ ids);
             cur = view.parent_view();
         }
+    }
+
+    /// The only scroll view in this subtree, maybe this view.
+    pub(crate) fn sole_scroll(&self) -> Option<NodeId> {
+        (self.scroll_count() == 1).then(|| self.imp().scroll_ids.get())
     }
 
     /// Scroll views in this subtree, including this view.
