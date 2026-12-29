@@ -124,12 +124,14 @@ impl GpuViews {
 
     /// Never: nothing renders.
     #[cfg(target_os = "macos")]
+    #[doc(hidden)]
     pub fn has_unscheduled_change(&self) -> bool {
         false
     }
 
     /// Never: nothing renders.
     #[cfg(target_os = "macos")]
+    #[doc(hidden)]
     pub fn needs_clock(&self) -> bool {
         false
     }

@@ -737,6 +737,7 @@ impl GpuViews {
     /// Whether a change still needs a call to [`Self::tick`]. A frame
     /// already asked for may still be due while the renderer draws it.
     #[cfg(target_os = "macos")]
+    #[doc(hidden)]
     pub fn has_unscheduled_change(&self) -> bool {
         self.views.values().any(View::changed) && !self.ended()
     }
@@ -745,6 +746,7 @@ impl GpuViews {
     /// destination, or has frames for the main thread to collect. A surface
     /// on its way to the render thread's presenter needs none of those.
     #[cfg(target_os = "macos")]
+    #[doc(hidden)]
     pub fn needs_clock(&self) -> bool {
         self.views.values().any(|v| {
             if !v.presents || !v.surfaces {
