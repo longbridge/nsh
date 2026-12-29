@@ -634,6 +634,9 @@ const KEYFRAMES = `
 /* Chromium drops the backdrop filters (or their masks) inside a view that clips with \`corner-shape\` corners
    (placeCorners): such a view with a backdrop-filtered view inside clips with circular corners of the radius. */
 .nsh-curve-clip:has(.nsh-backdrop) { corner-shape: round !important; border-radius: var(--nsh-round) !important; }
+@media (prefers-reduced-transparency: reduce) {
+  .nsh-backdrop { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+}
 /* A sticky list cell's range of travel (op_sticky): it lifts the cell above the other cells, and with no breadth
    across it takes no pointer events. The cell sticks inside it, at its left in either direction. */
 .nsh-track { position: absolute; z-index: 5; }
@@ -5624,10 +5627,14 @@ class Player {
       el._transform = nextTransform;
       if (!el._animation.transform && !el._transientTransform) el.style.transform = nextTransform;
     }
-    if (CORNER_SHAPE) {
-      // Marks the views a clipping `corner-shape` ancestor must not hide (`.nsh-curve-clip`).
-      const backdrop = CLASSES.rules.get(el._class)?.style.backdropFilter;
-      el.classList.toggle("nsh-backdrop", !!backdrop && backdrop !== "none");
+    // Marks backdrop-filtered views for reduced-transparency CSS and Chromium's
+    // clipping `corner-shape` workaround (`.nsh-curve-clip`).
+    const ruleStyle = CLASSES.rules.get(el._class)?.style;
+    const backdrop = ruleStyle?.backdropFilter || ruleStyle?.webkitBackdropFilter;
+    const hasBackdrop = !!backdrop && backdrop !== "none";
+    if (hasBackdrop !== !!el._backdrop) {
+      el._backdrop = hasBackdrop;
+      el.classList.toggle("nsh-backdrop", hasBackdrop);
     }
     const overflow = CLASSES.rules.get(el._class)?.style.overflow;
     el._clips = !!(overflow && overflow !== "visible") || el._kind === "scroll" || el._kind === "stack" || el._kind === "image";

@@ -15617,3 +15617,41 @@ test("base and focus view rules initialize outline to 0 solid transparent", () =
   assert.match(source, /\.nsh-v \{ [^}]*outline: 0 solid transparent; \}/);
   assert.match(source, /\.nsh-v:focus \{ outline: 0 solid transparent; \}/);
 });
+
+test("backdrop-filtered views toggle nsh-backdrop for reduced-transparency CSS regardless of corner-shape support", () => {
+  assert.match(
+    source,
+    /@media \(prefers-reduced-transparency: reduce\) \{\s*\.nsh-backdrop \{ -webkit-backdrop-filter: none !important; backdrop-filter: none !important; \}\s*\}/,
+  );
+  const { player } = fakePlayer();
+  const names = new Set();
+  const el = {
+    _animation: {},
+    style: {},
+    classList: {
+      add: (n) => names.add(n),
+      remove: (n) => names.delete(n),
+      contains: (n) => names.has(n),
+      toggle: (n, on) => (on ? names.add(n) : names.delete(n)),
+    },
+  };
+  player.views = new Map([[1, el]]);
+  CLASSES.rules.set("nsh-t-blur", { style: { backdropFilter: "blur(12px)" } });
+  CLASSES.rules.set("nsh-t-webkit-blur", { style: { webkitBackdropFilter: "blur(8px)" } });
+  CLASSES.rules.set("nsh-t-none", { style: { backdropFilter: "none" } });
+  CLASSES.rules.set("nsh-t-plain", { style: {} });
+  try {
+    player.op_s([, 1, "nsh-t-blur", null, null, null]);
+    assert.equal(names.has("nsh-backdrop"), true);
+    player.op_s([, 1, "nsh-t-none", null, null, null]);
+    assert.equal(names.has("nsh-backdrop"), false);
+    player.op_s([, 1, "nsh-t-webkit-blur", null, null, null]);
+    assert.equal(names.has("nsh-backdrop"), true);
+    player.op_s([, 1, "nsh-t-plain", null, null, null]);
+    assert.equal(names.has("nsh-backdrop"), false);
+  } finally {
+    for (const name of ["nsh-t-blur", "nsh-t-webkit-blur", "nsh-t-none", "nsh-t-plain"]) {
+      CLASSES.rules.delete(name);
+    }
+  }
+});

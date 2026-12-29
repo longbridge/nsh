@@ -884,7 +884,8 @@ apart: the later one then gets a view's own rule.
 frame (`placeCorners`). A view that clips with such corners is marked `nsh-curve-clip`, a view whose style has a
 backdrop filter `nsh-backdrop` (`op_s`, from its class's rule), and `.nsh-curve-clip:has(.nsh-backdrop)` takes
 circular corners of the radius (`--nsh-round`): Chromium shows no backdrop filter inside a clip with `corner-shape`
-corners (`pitfalls.md`, "Web, browsers").
+corners (`pitfalls.md`, "Web, browsers"). Under `@media (prefers-reduced-transparency: reduce)`, `.nsh-backdrop`
+disables `backdrop-filter` (`-webkit-backdrop-filter: none; backdrop-filter: none`) on every browser.
 
 A view whose styles keep changing (a style animated from JS: a new text each frame) would grow the sheet by a rule a
 frame. After 16 classes defined for one view (`OWN_RULES_AFTER`) its new styles go to rules of its own (`i<id>`,
