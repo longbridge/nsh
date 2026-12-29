@@ -912,6 +912,10 @@ impl Headless {
     /// clock untrusted, and every later step fails (`clock_lost`). False
     /// when the clock did not get there.
     fn advance(&mut self, by: Duration) -> bool {
+        // The app left, and its engine with it: no time passes for it.
+        if self.exited {
+            return false;
+        }
         // A failed move asks for no more: the step fails at its check.
         if self.clock_failed() {
             return false;
@@ -8213,6 +8217,29 @@ mod tests {
         app.wait(Duration::from_secs(5)).unwrap();
         assert!(app.screen().sent(&Command::ExitApp));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// The engine ends with the app that quits: a frame the app still wants
+    /// has no clock to move, and the step does not fail for it.
+    #[cfg(feature = "js")]
+    #[test]
+    fn an_app_quits_while_it_wants_frames() {
+        use nsh_core::platform::Os;
+
+        let bundle = nsh_engine::Bundle::source(
+            "import { Application } from 'nsh/desktop';
+            const frame = () => requestAnimationFrame(frame);
+            frame();
+            Application.on('quitRequest', () => Application.quit());"
+                .into(),
+        );
+        let mut config = EngineConfig::new(bundle);
+        config.environment.os = Os::MacOs;
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.wait(Duration::from_millis(100)).unwrap();
+        app.quit_request().unwrap();
+        assert!(app.quit());
     }
 
     /// Saves to the path the user chooses and shows it in the file manager.
