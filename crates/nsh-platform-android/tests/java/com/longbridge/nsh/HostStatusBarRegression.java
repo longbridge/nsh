@@ -96,6 +96,8 @@ public final class HostStatusBarRegression extends Instrumentation {
                 expect(SHOWN);
             });
             check("a dialog of an app without a status bar", SHOWN, () -> {
+                // `WindowInspector` finds the dialog's window.
+                if (Build.VERSION.SDK_INT < 29) return;
                 run(host.app, "hidden", APP_HIDDEN);
                 onMain(() -> load(host.app, "dialog"));
                 View[] dialog = new View[1];
