@@ -334,6 +334,10 @@ final class InputBox extends FrameLayout implements Node {
                 super.onSizeChanged(w, h, oldW, oldH);
                 // The text wraps again once laid out at the new size.
                 post(() -> {
+                    // TextView asks for its caret to show as the text changes, which is before the app makes a
+                    // growing field taller: the caret moves down the page only then.
+                    android.graphics.Rect caret = new android.graphics.Rect();
+                    if (hasFocus() && caretIn(caret)) InputBox.this.requestRectangleOnScreen(caret);
                     reportCaret(this);
                     if (reportsScroll) reportScroll();
                 });
@@ -757,6 +761,26 @@ final class InputBox extends FrameLayout implements Node {
         syncComposition();
         mounter.event(id, Native.SUBMIT_EDITING, edit.getText().toString(), count, 0, 0);
         if (submit == SUBMIT_AND_BLUR) blur();
+    }
+
+    /**
+     * Sets {@code out} to the part of the caret the field shows, in this box's coordinates. False, and {@code out} as
+     * it was, with text selected or the caret scrolled away.
+     */
+    boolean caretIn(android.graphics.Rect out) {
+        android.text.Layout layout = edit.getLayout();
+        int at = edit.getSelectionEnd();
+        if (layout == null || at < 0 || edit.hasSelection()) return false;
+        int line = layout.getLineForOffset(at);
+        int text = edit.getTop() + edit.getTotalPaddingTop() - edit.getScrollY();
+        int top = Math.max(edit.getTop(), text + layout.getLineTop(line));
+        int bottom = Math.min(edit.getBottom(), text + layout.getLineBottom(line));
+        if (top >= bottom) return false;
+        int x = edit.getLeft() + edit.getTotalPaddingLeft() - edit.getScrollX()
+                + Math.round(layout.getPrimaryHorizontal(at));
+        x = Math.max(edit.getLeft(), Math.min(edit.getRight() - 1, x));
+        out.set(x, top, x + 1, bottom);
+        return true;
     }
 
     /** The caret as last reported (`onCaretMove`): x, y, width, height in dp. */

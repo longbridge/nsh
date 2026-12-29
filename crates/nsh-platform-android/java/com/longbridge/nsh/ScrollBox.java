@@ -826,6 +826,18 @@ final class ScrollBox extends FrameLayout implements Node {
             return rowsUnder() != null;
         }
 
+        /**
+         * What a view in here asks to show (a field its caret as it moves, a view the focus it got) comes above the
+         * bottom padding, which the keyboard is over: ScrollView counts what is under it as in sight.
+         */
+        @Override
+        protected int computeScrollDeltaToGetChildRectOnScreen(Rect rect) {
+            int padding = getPaddingBottom();
+            if (padding == 0) return super.computeScrollDeltaToGetChildRectOnScreen(rect);
+            if (keyboardPadding > 0) padding += mounter.revealMargin();
+            return toShow(rect, getScrollY(), getScrollY() + getHeight() - padding);
+        }
+
         /** The rows it scrolls, drawn under it, come before its own children (none that is read, in a table). */
         @Override
         public void addChildrenForAccessibility(java.util.ArrayList<View> out) {
@@ -1405,13 +1417,10 @@ final class ScrollBox extends FrameLayout implements Node {
     }
 
     /**
-     * Scrolls a descendant into the area above the bottom padding (the
-     * keyboard). `requestRectangleOnScreen` cannot: ScrollView ignores its
-     * padding when it decides whether a rectangle is visible.
-     */
-    /**
-     * Scrolls {@code v} (and {@code margin} px around it) into view, over
-     * {@code motion}: an animator from 0 to 1 the caller starts. The view is
+     * Scrolls {@code v} (and {@code margin} px around it) into view, above
+     * the bottom padding (the keyboard), over
+     * {@code motion}: an animator from 0 to 1 the caller starts. An input
+     * taller than that area shows its caret. The view is
      * as tall as its layout puts it, {@code growth} px more than now while
      * a layout animation still moves it there. False when there is nothing
      * to scroll (the animator is left alone).
@@ -1421,7 +1430,12 @@ final class ScrollBox extends FrameLayout implements Node {
         scroller.offsetDescendantRectToMyCoords(v, r);
         int top = scroller.getScrollY();
         int bottom = top + scroller.getHeight() + growth - scroller.getPaddingBottom();
-        int dy = r.bottom > bottom ? Math.min(r.bottom - bottom, r.top - top) : Math.min(0, r.top - top);
+        if (r.height() > bottom - top && v instanceof InputBox && ((InputBox) v).caretIn(r)) {
+            // Taller than what the keyboard leaves: the part the user writes in.
+            r.inset(0, -margin);
+            scroller.offsetDescendantRectToMyCoords(v, r);
+        }
+        int dy = toShow(r, top, bottom);
         if (dy == 0) return false;
         if (!(scroller instanceof ScrollView)) {
             scroller.scrollBy(0, dy);
@@ -1430,6 +1444,11 @@ final class ScrollBox extends FrameLayout implements Node {
         int x = scroller.getScrollX();
         motion.addUpdateListener(a -> scroller.scrollTo(x, top + Math.round(dy * (float) a.getAnimatedValue())));
         return true;
+    }
+
+    /** How far to scroll what shows {@code top} to {@code bottom} to show {@code r}: its top, if it is taller. */
+    private static int toShow(Rect r, int top, int bottom) {
+        return r.bottom > bottom ? Math.min(r.bottom - bottom, r.top - top) : Math.min(0, r.top - top);
     }
 
     /** Saved pixel target in the new density, until content and viewport are laid out. */
