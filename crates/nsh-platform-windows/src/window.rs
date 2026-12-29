@@ -495,6 +495,37 @@ pub(crate) fn fit_content(hwnd: HWND, content: (i32, i32)) {
     };
 }
 
+/// Windows asks for the restored track limits while the maximized frame
+/// can still be in place. Its extra resize borders belong to that frame only.
+fn track_frame(hwnd: HWND, attrs: &crate::shell::Attrs) -> (i32, i32) {
+    if attrs.frameless() {
+        return (0, 0);
+    }
+    if attrs.hidden_title_bar() {
+        let mut rect = RECT::default();
+        // SAFETY: read this window's styles and expand a local client rect.
+        let adjusted = unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            AdjustWindowRectExForDpi(
+                &mut rect,
+                WINDOW_STYLE(style & !(WS_MAXIMIZE | WS_MINIMIZE).0),
+                false,
+                WINDOW_EX_STYLE(ex),
+                dpi(hwnd),
+            )
+        };
+        if adjusted.is_ok() {
+            return (
+                rect.right - rect.left,
+                crate::chrome::top_border(hwnd) + rect.bottom,
+            );
+        }
+    }
+    let (l, t, r, b) = frame_extents(hwnd);
+    (l + r, t + b)
+}
+
 /// What `hwnd`'s frame takes around its client area, in pixels: left, top,
 /// right, bottom. A minimized window (an icon parked off screen) and one
 /// the system has not placed again yet have no client area: their rects
@@ -2346,8 +2377,8 @@ fn window_api(
             let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
             let attrs = shell.attrs();
             let scale = dpi(hwnd) as f32 / 96.0;
-            let (l, t, r, b) = frame_extents(hwnd);
-            let (min, max) = crate::shell::track_sizes(&attrs, scale, (l + r, t + b));
+            let extra = track_frame(hwnd, &attrs);
+            let (min, max) = crate::shell::track_sizes(&attrs, scale, extra);
             match min {
                 Some((x, y)) => info.ptMinTrackSize = POINT { x, y },
                 // The main window stays big enough to show something.
@@ -2393,8 +2424,7 @@ fn window_api(
             let rect = unsafe { &mut *(lparam.0 as *mut RECT) };
             let result = attrs.aspect_ratio.map(|ratio| {
                 let scale = dpi(hwnd) as f32 / 96.0;
-                let (l, t, r, b) = frame_extents(hwnd);
-                let extra = (l + r, t + b);
+                let extra = track_frame(hwnd, &attrs);
                 let limits = crate::shell::track_sizes(&attrs, scale, extra);
                 let (left, top, right, bottom) = crate::shell::aspect_sizing(
                     (rect.left, rect.top, rect.right, rect.bottom),
@@ -3999,6 +4029,49 @@ pub(crate) fn test_child(parent: HWND) -> HWND {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_limits_survive_maximize() {
+        use nsh_core::{
+            desktop::{TitleBarStyle, WindowFrameStyle},
+            geometry::{px, size},
+        };
+
+        for frameless in [false, true] {
+            let app = crate::AppView::new(None, Default::default()).unwrap();
+            let hwnd = app.hwnd();
+            let shell = shell(hwnd).unwrap();
+            let mut attrs = shell.attrs();
+            attrs.title_bar.style = TitleBarStyle::Hidden;
+            if frameless {
+                attrs.frame = WindowFrameStyle::None;
+            }
+            attrs.min_size = Some(size(px(300.0), px(200.0)));
+            attrs.max_size = Some(size(px(900.0), px(700.0)));
+            shell.set(attrs);
+            frame_changed(hwnd);
+            let limits = || {
+                let mut info = MINMAXINFO::default();
+                // SAFETY: the synchronous message fills this local structure.
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_GETMINMAXINFO,
+                        None,
+                        Some(LPARAM(&mut info as *mut _ as isize)),
+                    );
+                }
+                (info.ptMinTrackSize, info.ptMaxTrackSize)
+            };
+            let normal = limits();
+            // SAFETY: the test owns this live top-level window.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                assert!(IsZoomed(hwnd).as_bool());
+            }
+            assert_eq!(limits(), normal, "frameless={frameless}");
+        }
+    }
 
     /// Any process of the session can post the dispatcher's message: it
     /// carries nothing, so one with a made-up address runs only what waits.
