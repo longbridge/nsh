@@ -2983,7 +2983,7 @@ mod first_baseline {
             .map_or(0, |y| y + 1 - bottom);
         // As `TextView`'s overflow layer rounds it.
         let over = (laid.ink_bottom - h).max(0.0);
-        let room = ((laid.ink_bottom.ceil() - h).max(0.0) * scale).ceil() as usize;
+        let room = (over * scale - 1e-3).ceil().max(0.0) as usize;
         (ink, room, over)
     }
 
