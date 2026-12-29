@@ -5111,34 +5111,33 @@ pub(crate) fn clipboard_has_image() -> bool {
 }
 
 /// An image as its bytes were copied out of the clipboard.
-enum ClipboardPicture {
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ClipboardPicture {
     /// A file of an encoded image format.
     Encoded(Vec<u8>),
-    /// A packed bitmap (`CF_DIB`).
+    /// A packed bitmap (`CF_DIB`) a file can be made of ([`bmp_header`]).
     Bitmap(Vec<u8>),
 }
 
 impl ClipboardPicture {
-    /// The image's file; a bitmap's is a BMP one, its bytes after a header.
-    fn into_file(self) -> Option<Vec<u8>> {
+    /// The image's file; a bitmap's is a PNG one (a BMP one if it cannot be
+    /// converted). Not on the UI thread: it compresses the bitmap, which
+    /// takes a 4K screenshot (33 MB of pixels) many frames.
+    pub(crate) fn into_png(self) -> Option<Vec<u8>> {
         match self {
             ClipboardPicture::Encoded(file) => Some(file),
-            ClipboardPicture::Bitmap(dib) => bmp_file(&dib),
+            ClipboardPicture::Bitmap(dib) => {
+                let bmp = bmp_file(&dib)?;
+                drop(dib);
+                Some(bmp_to_png(&bmp).unwrap_or(bmp))
+            }
         }
-    }
-
-    /// The image's file; a bitmap's is a PNG one (a BMP one if it cannot be
-    /// converted), which takes compressing it.
-    fn into_png(self) -> Option<Vec<u8>> {
-        let bitmap = matches!(self, ClipboardPicture::Bitmap(_));
-        let file = self.into_file()?;
-        let png = bitmap.then(|| bmp_to_png(&file)).flatten();
-        Some(png.unwrap_or(file))
     }
 }
 
 /// Picks the first registered image format whose bytes decode as a recognized
-/// image (`PNG`, `JPEG`, `GIF`, `BMP`, `WebP`), else falls back to `CF_DIB`.
+/// image (`PNG`, `JPEG`, `GIF`, `BMP`, `WebP`), else falls back to `CF_DIB`,
+/// if a file can be made of it.
 fn select_clipboard_image(
     formats: &[u32],
     read: impl Fn(u32) -> Option<Vec<u8>>,
@@ -5150,11 +5149,16 @@ fn select_clipboard_image(
         .filter(|&format| format != 0)
         .find_map(|format| read(format).filter(|bytes| clipboard::Image::sniff(bytes).is_some()))
         .map(ClipboardPicture::Encoded)
-        .or_else(|| dib().map(ClipboardPicture::Bitmap))
+        .or_else(|| {
+            dib()
+                .filter(|dib| bmp_header(dib).is_some())
+                .map(ClipboardPicture::Bitmap)
+        })
 }
 
 /// The clipboard's image, only copied out of it: an encoded image format,
-/// else its bitmap.
+/// else its bitmap. Its file is made off the UI thread
+/// ([`ClipboardPicture::into_png`]).
 fn clipboard_picture() -> Option<ClipboardPicture> {
     use windows::Win32::System::Ole::CF_DIB;
     select_clipboard_image(&registered_image_formats(), clipboard_bytes, || {
@@ -5162,18 +5166,19 @@ fn clipboard_picture() -> Option<ClipboardPicture> {
     })
 }
 
-/// The clipboard's image for `onPaste`: an encoded image format, else its
-/// bitmap as a PNG file. Converted here, as the event comes before the
-/// `onChange` of the text the paste inserts and before the keys typed after
-/// it; `Clipboard.readImage` has no such order to keep and converts on a
-/// thread of its own ([`read_clipboard_image`]).
-fn clipboard_image() -> Option<Vec<u8>> {
-    clipboard_picture()?.into_png()
+/// A BMP file of a packed device-independent bitmap (`CF_DIB` or `CF_DIBV5`):
+/// the file header before it.
+pub(crate) fn bmp_file(dib: &[u8]) -> Option<Vec<u8>> {
+    let header = bmp_header(dib)?;
+    let mut file = Vec::with_capacity(header.len() + dib.len());
+    file.extend_from_slice(&header);
+    file.extend_from_slice(dib);
+    Some(file)
 }
 
-/// A BMP file of a packed device-independent bitmap (`CF_DIB` or `CF_DIBV5`):
-/// the file header, which says where the pixels start, before it.
-pub(crate) fn bmp_file(dib: &[u8]) -> Option<Vec<u8>> {
+/// The header of a BMP file of `dib`, which says where the pixels start;
+/// `None` if `dib` is no whole bitmap.
+fn bmp_header(dib: &[u8]) -> Option<[u8; 14]> {
     let u32_at = |i: usize| Some(u32::from_le_bytes(dib.get(i..i + 4)?.try_into().ok()?));
     let header = u32_at(0)? as usize;
     if header < 40 || header > dib.len() {
@@ -5205,12 +5210,10 @@ pub(crate) fn bmp_file(dib: &[u8]) -> Option<Vec<u8>> {
     if offset > size {
         return None;
     }
-    let mut file = Vec::with_capacity(size);
-    file.extend_from_slice(b"BM");
-    file.extend_from_slice(&u32::try_from(size).ok()?.to_le_bytes());
-    file.extend_from_slice(&[0; 4]);
-    file.extend_from_slice(&u32::try_from(offset).ok()?.to_le_bytes());
-    file.extend_from_slice(dib);
+    let mut file = [0; 14];
+    file[..2].copy_from_slice(b"BM");
+    file[2..6].copy_from_slice(&u32::try_from(size).ok()?.to_le_bytes());
+    file[10..].copy_from_slice(&u32::try_from(offset).ok()?.to_le_bytes());
     Some(file)
 }
 
@@ -5272,10 +5275,10 @@ pub(crate) fn clipboard_files() -> Vec<String> {
 /// File URLs and fallback image for `onPaste`: avoids duplicating a copied
 /// image file as both a file URI and an inline bitmap, while still falling
 /// back to the clipboard image when a `CF_HDROP` path cannot be read.
-pub(crate) fn clipboard_paste_files() -> (Vec<String>, Option<Vec<u8>>) {
+pub(crate) fn clipboard_paste_files() -> (Vec<String>, Option<ClipboardPicture>) {
     let paths = clipboard_paths();
     let (paths, image) = if paths.is_empty() || clipboard_has_image() {
-        select_paste_files(paths, clipboard_image)
+        select_paste_files(paths, clipboard_picture)
     } else {
         (paths, None)
     };
@@ -5284,8 +5287,8 @@ pub(crate) fn clipboard_paste_files() -> (Vec<String>, Option<Vec<u8>>) {
 
 fn select_paste_files(
     mut paths: Vec<std::path::PathBuf>,
-    mut read_image: impl FnMut() -> Option<Vec<u8>>,
-) -> (Vec<std::path::PathBuf>, Option<Vec<u8>>) {
+    mut read_image: impl FnMut() -> Option<ClipboardPicture>,
+) -> (Vec<std::path::PathBuf>, Option<ClipboardPicture>) {
     if paths.is_empty() {
         return (paths, read_image());
     }
@@ -5943,7 +5946,7 @@ mod tests {
         let file = dir.join("Cargo.toml");
         let missing = file.join("unavailable.png");
         let paths = vec![missing, file.clone(), dir.clone()];
-        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+        let gif = ClipboardPicture::Encoded(b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec());
         assert_eq!(
             select_paste_files(paths.clone(), || Some(gif.clone())),
             (vec![file, dir], Some(gif))
@@ -5953,7 +5956,7 @@ mod tests {
 
     #[test]
     fn paste_keeps_an_image_without_file_paths() {
-        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+        let gif = ClipboardPicture::Encoded(b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec());
         assert_eq!(
             select_paste_files(vec![], || Some(gif.clone())),
             (vec![], Some(gif))

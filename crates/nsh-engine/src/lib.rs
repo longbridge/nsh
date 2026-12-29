@@ -2414,6 +2414,9 @@ impl AreaWaits {
 
 enum Message {
     TrayMenu(u32, Box<dyn FnOnce() + Send>),
+    /// An event whose payload is made here
+    /// ([`EngineControl::dispatch_event_with`]).
+    EventWith(NodeId, EventKind, Box<dyn FnOnce() -> EventPayload + Send>),
     Event(NodeId, EventKind, EventPayload, Option<Arc<MenuLifetime>>),
     Scroll(NodeId, Point<Points>, u32),
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
@@ -2719,6 +2722,22 @@ impl EngineControl {
     /// Delivers an input event (and its data) to a node.
     pub fn dispatch_event(&self, id: NodeId, event: EventKind, payload: EventPayload) {
         self.enqueue_event(id, event, payload, None);
+    }
+
+    /// [`Self::dispatch_event`] with a payload that takes long to make (a
+    /// pasted bitmap compressed as a PNG): `payload` runs on the engine's
+    /// thread when the event's turn comes. The platform's thread goes on at
+    /// once, and what it sends next still comes after the event.
+    #[doc(hidden)]
+    pub fn dispatch_event_with(
+        &self,
+        id: NodeId,
+        event: EventKind,
+        payload: impl FnOnce() -> EventPayload + Send + 'static,
+    ) {
+        let _ = self
+            .tx
+            .send(Message::EventWith(id, event, Box::new(payload)));
     }
 
     /// Deliver the tray hook as a menu event, then let the platform show
@@ -7330,6 +7349,9 @@ fn handle_in_app_points<M: TextEngine>(
             let running = handle(script, state, event);
             state.core.queue_main_thread_task(ready);
             return running;
+        }
+        Message::EventWith(id, event, payload) => {
+            return handle(script, state, Message::Event(id, event, payload(), None));
         }
         Message::Event(id, event, mut payload, _lifetime) => {
             state.events_handled += 1;
