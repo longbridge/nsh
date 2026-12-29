@@ -73,8 +73,10 @@ public final class TouchRoutingRegression extends Instrumentation {
             }
             if (android.os.Build.VERSION.SDK_INT >= 33) glass(dp);
             interceptReset(dp);
+            panAfterChild(dp, false);
+            panAfterChild(dp, true);
             selectionTap();
-            result.putString("stream", "TouchRoutingRegression: PASS (covered siblings, text, image, stack, none, box-none, transparent, glass, disallow reset)\n");
+            result.putString("stream", "TouchRoutingRegression: PASS (covered siblings, text, image, stack, none, box-none, transparent, glass, disallow reset, pan after a child)\n");
         } catch (Throwable error) {
             result.putString("stream", "TouchRoutingRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -171,6 +173,68 @@ public final class TouchRoutingRegression extends Instrumentation {
             group.dispatchTouchEvent(e);
             e.recycle();
         });
+    }
+
+    /**
+     * A drag whose DOWN went to a child: the box pans once the rest of the touch comes to it. The child is removed
+     * under the finger (a drawer's scrim when it has closed), or a second finger makes the box take over for its
+     * two-finger gestures and lifts again.
+     */
+    private void panAfterChild(float dp, boolean secondFinger) {
+        onMain(() -> {
+            Mounter mounter = host.owner.mounter();
+            ProbeGroup group = new ProbeGroup(host);
+            Box box = new Box(host, mounter, 20);
+            box.events = 1L << Native.PAN_START | 1L << Native.PAN_END;
+            if (secondFinger) box.events |= 1L << Native.PINCH_START;
+            StringBuilder taken = new StringBuilder();
+            Recording child = new Recording(host, mounter, 21, "child", taken, true);
+            int size = Math.round(300 * dp);
+            for (View v : new View[] {box, child}) {
+                Box.Frame f = Box.frame(v);
+                f.right = size;
+                f.bottom = size;
+            }
+            group.addView(box);
+            box.addView(child);
+            Box.place(box);
+            Box.place(child);
+            float x = 50 * dp, y = 50 * dp;
+            long down = SystemClock.uptimeMillis();
+            send(group, down, 0, MotionEvent.ACTION_DOWN, x, y);
+            require(taken.toString().equals("child"), "the DOWN went to [" + taken + "], not the child");
+            if (secondFinger) {
+                int second = 1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT;
+                send(group, down, 10, MotionEvent.ACTION_POINTER_DOWN | second, x, y, x + 100 * dp, y);
+                send(group, down, 20, MotionEvent.ACTION_POINTER_UP | second, x, y, x + 100 * dp, y);
+            } else {
+                box.removeView(child);
+            }
+            for (int i = 1; i <= 10; i++) send(group, down, 20 + 16 * i, MotionEvent.ACTION_MOVE, x + 10 * i * dp, y);
+            require(box.panning(), "the drag did not pan the box");
+            send(group, down, 196, MotionEvent.ACTION_UP, x + 100 * dp, y);
+            require(!box.panning(), "the release did not end the pan");
+        });
+    }
+
+    /** Dispatches an event {@code after} ms into the touch, with a pointer at each x, y pair of {@code at}. */
+    private static void send(View to, long down, long after, int action, float... at) {
+        int count = at.length / 2;
+        MotionEvent.PointerProperties[] pointers = new MotionEvent.PointerProperties[count];
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[count];
+        for (int i = 0; i < count; i++) {
+            pointers[i] = new MotionEvent.PointerProperties();
+            pointers[i].id = i;
+            pointers[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            coords[i] = new MotionEvent.PointerCoords();
+            coords[i].x = at[2 * i];
+            coords[i].y = at[2 * i + 1];
+            coords[i].pressure = 1;
+        }
+        MotionEvent e = MotionEvent.obtain(down, down + after, action, count, pointers, coords, 0, 0, 1, 1, 0, 0,
+                InputDevice.SOURCE_TOUCHSCREEN, 0);
+        to.dispatchTouchEvent(e);
+        e.recycle();
     }
 
     /**
@@ -357,7 +421,7 @@ public final class TouchRoutingRegression extends Instrumentation {
             Effects fx = new Effects();
             fx.glass = 1;
             fx.glassInteractive = true;
-            box.decor.setBackdrop(box, fx, dp);
+            box.decor.setBackdrop(box, fx, dp, false);
             Box.Frame f = Box.frame(box);
             f.left = left * dp;
             f.top = top * dp;

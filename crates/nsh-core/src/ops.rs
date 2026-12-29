@@ -296,7 +296,7 @@ events! {
     AuxClick = "onAuxClick": "A non-primary mouse button was pressed and released within the press slop without an existing action taking either transition, bubbling from the nearest live shared ancestor after `onMouseUp` (payload: [`EventPayload::AuxClick`]; desktops, the terminal and the web).",
     MediaSession = "onMediaSession" as "": "The user pressed a system media control (root only; payload: `action`, [`crate::media_session::ACTION`]).",
     TextInput = "onTextInput": "Text committed into a focused view that listens with `onTextInput`: an input method's result string, and the characters a key types directly (payload: `text`). Text inputs report edits as `onChangeText` instead. Raised only while the view holds the focus; nothing while it composes.",
-    FileDragOver = "onFileDragOver": "A drag of local files or web links moved over its drop destination, or a modifier key changed while it rests there (payload: [`EventPayload::Mouse`]; at most one per frame; desktops and the Web).",
+    FileDragOver = "onFileDragOver": "A drag of local files or web links moved over its drop destination, or a modifier key changed while it rests there (payload: [`EventPayload::Mouse`]; at most one per frame; desktops, Android and the Web).",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -548,6 +548,12 @@ pub struct MouseEvent {
     pub tilt_x: f32,
     /// The pen's tilt in degrees, as [`TouchPoint::tilt_y`].
     pub tilt_y: f32,
+    /// Whether the mouse rests (for platforms:
+    /// [`MouseRest`](crate::input::MouseRest)): since it last moved, the
+    /// content under it did, so a view it enters came to the mouse, and what
+    /// it moves is a modifier key. A tooltip waits for the mouse's own move.
+    #[doc(hidden)]
+    pub at_rest: bool,
 }
 
 impl Default for MouseEvent {
@@ -562,6 +568,7 @@ impl Default for MouseEvent {
             pressure: 0.0,
             tilt_x: 0.0,
             tilt_y: 0.0,
+            at_rest: false,
         }
     }
 }
@@ -1343,10 +1350,10 @@ fn image_type(data: &[u8]) -> (&'static str, &'static str) {
     }
 }
 
-// Every kind has a bit of [`EventMask`].
-const _: () = assert!(EventKind::ALL.len() <= 128, "EventMask has 128 bits");
+// Every kind has a bit of [`EventMask`], whose last one is `first_move`'s.
+const _: () = assert!(EventKind::ALL.len() < 128, "EventMask has 128 bits");
 
-/// A set of [`EventKind`]s: one bit per kind, room for 128. Two words, not
+/// A set of [`EventKind`]s: one bit per kind, room for 127. Two words, not
 /// a `u128`: views keep it in Objective-C ivars, which take no 16-byte
 /// alignment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1384,6 +1391,23 @@ impl EventMask {
         } else {
             self.0[k / 64] &= !(1 << (k % 64));
         }
+    }
+
+    /// Whether the view's tooltip waits for the mouse's first move on it once
+    /// the content brought it under the mouse (for platforms:
+    /// [`MouseRest::first_move`](crate::input::MouseRest::first_move)), so it
+    /// hears that move also when it does not listen to moves.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn first_move(self) -> bool {
+        self.0[1] & (1 << 63) != 0
+    }
+
+    /// Sets [`Self::first_move`].
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_first_move(&mut self, enabled: bool) {
+        self.0[1] = self.0[1] & !(1 << 63) | (enabled as u64) << 63;
     }
 
     /// Returns true if no event is set.
@@ -4296,7 +4320,8 @@ pub enum Prop {
     /// unfocuses), `"newline"` (inserts a line break; multiline inputs
     /// only). Default: `"blurAndSubmit"` for one line, `"newline"` for
     /// several. A multiline input that submits still takes line breaks
-    /// from Shift+Return or Option / Alt+Return on desktops.
+    /// from Shift+Return or Option / Alt+Return on hardware keyboards,
+    /// and on Android those the on-screen keyboard types.
     #[prop(js = "submitBehavior", on = INPUT)]
     SubmitBehavior(Option<SubmitBehavior>),
     /// `pasteBehavior`: what a paste does: `"insert"` (default) inserts its

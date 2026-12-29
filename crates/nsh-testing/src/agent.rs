@@ -1794,9 +1794,12 @@ pub trait Native: Send + Sync {
     /// bounds so the agent can scroll them into view; `None` means the
     /// platform has no displayed view for this node.
     fn bounds(&self, id: NodeId) -> Option<Bounds<Points>>;
-    /// The frame in window coordinates for `app.layout`, including native
+    /// The frame in the app's root for `app.layout`, including native
     /// scrolling. Backends that apply visual transforms in `bounds` can
-    /// supply the frame before those transforms here.
+    /// supply the frame before those transforms here. Backends whose root
+    /// may be anywhere in an embedding app's window supply the frame in the
+    /// root here. A modal in a separate window uses that window's
+    /// coordinates.
     fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
         self.bounds(id)
     }
@@ -2037,7 +2040,7 @@ pub trait Native: Send + Sync {
         options: DragOptions,
     ) -> Result<(), String> {
         let _ = (from, to, options);
-        Err("`dragAndHold` runs headless, on Linux, Windows and iOS for now".into())
+        Err("`dragAndHold` runs headless, on Linux, Windows, iOS and Android for now".into())
     }
     /// Drops local files (`file:` URLs) at `at`, as a file manager's drag
     /// does.
@@ -2048,7 +2051,7 @@ pub trait Native: Send + Sync {
     /// Lets go of the button [`Native::drag_and_hold`] holds, at `at`.
     fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
         let _ = at;
-        Err("`drop` runs headless, on Linux, Windows and iOS for now".into())
+        Err("`drop` runs headless, on Linux, Windows, iOS and Android for now".into())
     }
     /// Holds modifier keys down (`down`) or lets go of them: the presses,
     /// drags and hovers until then carry them. One that cannot refuses it.

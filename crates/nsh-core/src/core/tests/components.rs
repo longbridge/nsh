@@ -6294,6 +6294,89 @@ fn virtual_lists_follow_their_end() {
     assert_eq!(scrolled(&c.commit().unwrap()), 0.0);
 }
 
+thread_local! {
+    /// How tall [`Working`]'s new rows turn out.
+    static NEW_ROW: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
+/// A chat over a bar that shows while the answer is written: a press shows
+/// it, the next one takes it away as the answer arrives.
+#[component]
+fn Working() -> impl IntoElement {
+    let rows = signal(40usize);
+    let bar = signal(0.0f32);
+    view()
+        .flex_1()
+        .child(
+            list(
+                move || rows.get(),
+                move |at| view().h(move || px(if at.index() < 40 { 50.0 } else { NEW_ROW.get() })),
+            )
+            .estimated_item_size(px(64.0))
+            .alignment(crate::ListAlignment::Bottom)
+            .follow_end(px(40.0))
+            .flex_1(),
+        )
+        .child(view().h(move || px(bar.get())).on_press(|_: &()| ()))
+        .child(view().h(px(20.0)).on_press(move |_: &()| {
+            if bar.get_untracked() == 0.0 {
+                bar.set(68.0);
+            } else {
+                bar.set(0.0);
+                rows.update(|n| *n += 1);
+            }
+        }))
+}
+
+/// The answer arrives as the bar goes away: the row is measured a round
+/// after the viewport grew, in the same commit. A platform that clamps the
+/// offset as the frame grows must not have it moved from there again.
+#[test]
+fn a_row_measured_after_the_viewport_grew_leaves_the_list_at_its_end() {
+    for new_row in [10.0, 53.0, 64.0, 68.0, 80.0, 200.0] {
+        NEW_ROW.set(new_row);
+        let mut c = core();
+        c.mount_root(&crate::element::Root::new::<Working>(|| ()));
+        let mut batch = c.commit().unwrap();
+        let list = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Scroll,
+                } => Some(*id),
+                _ => None,
+            })
+            .expect("a list");
+        let button = batch
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            })
+            .expect("the button");
+        let mut platform = ClampingScroll::of(list);
+        for step in 0..4 {
+            platform.apply(&batch);
+            for _ in 0..5 {
+                c.set_scroll_offset(list, point(px(0.0), px(platform.offset)), platform.applied);
+                let Some(next) = c.commit() else { break };
+                platform.apply(&next);
+            }
+            assert_eq!(
+                platform.offset,
+                platform.content - platform.viewport,
+                "new rows of {new_row}, step {step}"
+            );
+            assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+            batch = c.commit().expect("the bar changes");
+        }
+    }
+}
+
 #[component]
 fn ToggleFollowEndChat() -> impl IntoElement {
     let tall = signal(false);
@@ -6713,6 +6796,58 @@ fn a_clipboard_of_the_embedders_own_answers_in_place_of_the_platform() {
     assert_eq!(shown.last().unwrap(), "pasted hello");
     clipboard.set_text(None);
     assert_eq!(clipboard.text(), None);
+}
+
+/// A 3×2 PNG's signature and header.
+const COPIED: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAAA=";
+
+/// Copies an image when pressed, and shows what the clipboard holds then.
+#[component]
+fn ImageCopier() -> impl IntoElement {
+    let held = signal(String::new());
+    view()
+        .child(text(move || format!("held {}", held.get())))
+        .child(view().h(px(10.0)).on_press(move |_: &()| {
+            set_clipboard_image(COPIED);
+            let (has_text, has, image) = (
+                clipboard_has_text(),
+                clipboard_has_image(),
+                clipboard_image(),
+            );
+            spawn(async move {
+                let (has_text, has, image) = (has_text.await, has.await, image.await);
+                let size = image.map(|i| (i.size.width.0, i.size.height.0));
+                held.set(format!("text {has_text}, image {has} {size:?}"));
+            });
+        }))
+}
+
+#[test]
+fn an_image_copied_to_the_embedders_clipboard_is_read_back() {
+    use crate::clipboard::{ClipboardBackend, MemoryClipboard};
+    let clipboard = std::sync::Arc::new(MemoryClipboard::new(Some("hello".into())));
+    let mut c = core();
+    c.set_clipboard(Some(clipboard.clone()));
+    c.mount_root(&crate::element::Root::new::<ImageCopier>(|| ()));
+    let batch = c.commit().unwrap();
+    let button = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the button");
+    assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+    let shown = run_until(&mut c, |s| s.iter().any(|t| t.starts_with("held t")));
+    assert_eq!(
+        shown.last().unwrap(),
+        "held text false, image true Some((3, 2))"
+    );
+    assert_eq!(clipboard.image().map(|i| i.url).as_deref(), Some(COPIED));
+    // A text replaces it.
+    clipboard.set_text(Some("hello".into()));
+    assert_eq!(clipboard.image(), None);
 }
 
 /// Copies twice when pressed and shows what became of each write.

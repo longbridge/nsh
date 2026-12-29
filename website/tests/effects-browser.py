@@ -73,7 +73,25 @@ class Site(http.server.SimpleHTTPRequestHandler):
         if ".wasm" in self.path:
             Site.player.append(self.path)
             time.sleep(Site.late)
-        super().do_GET()
+        part = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
+        file = pathlib.Path(self.translate_path(self.path))
+        if not part or not file.is_file():
+            return super().do_GET()
+        # As GitHub Pages does. Without it WebKit on Linux never gets a loop back to its start: its clock stands at 0.
+        data = file.read_bytes()
+        first, last = int(part[1]), min(int(part[2] or len(data)), len(data) - 1)
+        if first > last:
+            return self.send_error(416)
+        self.send_response(206)
+        self.send_header("Content-Type", self.guess_type(file))
+        self.send_header("Content-Range", f"bytes {first}-{last}/{len(data)}")
+        self.send_header("Content-Length", str(last + 1 - first))
+        self.end_headers()
+        self.wfile.write(data[first : last + 1])
+
+    def end_headers(self):
+        self.send_header("Accept-Ranges", "bytes")
+        super().end_headers()
 
     def send_error(self, code, *rest):
         # As GitHub Pages does.
@@ -134,10 +152,19 @@ class Checks:
         # Not from within the call: the page may be loaded again.
         self.page.evaluate("(by) => void setTimeout(() => history.go(by))", by)
 
-    def arrive(self, by):
-        """Travels within the page, until the page knows: on a slow machine that takes longer than any fixed wait."""
-        self.page.evaluate("() => { self.told = false; addEventListener('popstate', () => (self.told = true), { once: true }); }")
-        self.travel(by)
+    def arrive(self, *ways):
+        """Travels within the page, until the page knows: on a slow machine that takes longer than any fixed wait. A second
+        way starts 60 ms after the page knows of the first: Chromium drops a Forward it is asked for while Back is pending."""
+        self.page.evaluate("""(ways) => {
+          self.told = false;
+          const go = () => history.go(ways.shift());
+          addEventListener('popstate', function tell() {
+            if (ways.length) return setTimeout(go, 60);
+            removeEventListener('popstate', tell);
+            self.told = true;
+          });
+          setTimeout(go);
+        }""", ways)
         self.page.wait_for_function("self.told")
 
     def release(self, path, comes=True):
@@ -202,6 +229,8 @@ class Checks:
 
         page = waiting()
         self.press(to_wall)
+        # A slow machine has not begun to fade by then.
+        page.wait_for_function("getComputedStyle(document.querySelector('#main > .effect > header')).opacity === '0'")
         seen = page.evaluate("""async () => {
           const about = document.querySelector('#main > .effect > header');
           let most = 0;
@@ -265,9 +294,7 @@ class Checks:
         self.stands("twice Back while the next effect opens", "/effects")
         self.travel(2)
         self.stands("twice Forward", following_path)
-        self.travel(-1)
-        page.wait_for_timeout(60)
-        self.travel(1)
+        self.arrive(-1, 1)
         self.stands("Back and Forward at once", following_path)
         self.close()
 
@@ -334,6 +361,37 @@ class Checks:
           });
         }""", self.ids[0])
         self.say("Next can be pressed while the effect opens", covered and {"covered at (ms)": covered})
+        self.close()
+
+    def prompt(self):
+        """The button copies the effect's prompt, also on a page that was opened from the wall, and says how it went."""
+        page = self.open("/effects")
+        page.evaluate("""() => {
+          self.copied = [];
+          Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => {
+            if (self.refused) throw new Error('refused');
+            self.copied.push(text);
+          } } });
+        }""")
+        self.press(".effect-tile")
+        self.stands("an effect with a prompt opens", f"/effects/{self.ids[0]}")
+        button = page.locator("#main > .effect [data-prompt]")
+        if button.count() == 0:
+            self.close()
+            return print("skip Copy prompt: the first effect has none")
+        seen = {}
+        for refused, words in ((False, "Copied"), (True, "Copy failed")):
+            page.evaluate("(refused) => void (self.refused = refused)", refused)
+            button.click()
+            try:
+                button.get_by_text(words, exact=True).wait_for(timeout=1000)
+                button.get_by_text("Copy prompt", exact=True).wait_for(timeout=5000)
+            except TimeoutError:
+                seen[words] = button.inner_text()
+        copied = page.evaluate("() => self.copied")
+        if len(copied) != 1 or not copied[0].startswith("Build ") or f"/effects/{self.ids[0]}.md" not in copied[0]:
+            seen["copied"] = copied
+        self.say("Copy prompt copies it once and says so, or that it failed", seen)
         self.close()
 
     def loads(self):
@@ -412,19 +470,13 @@ class Checks:
             print("skip the loops: this browser does not play them")
             return self.close()
 
-        # WebKit's build for Linux says that a loop put back into the page plays, and its clock stands at 0: the tile then
-        # shows the first frame, which is its still. On macOS the clock goes on.
-        stands_still = sys.platform == "linux" and self.browser.browser_type.name == "webkit"
-
-        def loop(name, id, back=False):
+        def loop(name, id):
             page.locator(f'#main > .effects .effect-tile[data-effect="{id}"]').evaluate("(tile) => tile.scrollIntoView({ block: 'center' })")
             try:
-                if back and stands_still:
-                    page.wait_for_function(f"(id) => ({LOOP})(id) !== false", arg=id, timeout=8000)
-                    return self.say(name, "")
-                page.wait_for_function(LOOP, arg=id, timeout=8000)
+                # Without a GPU a loop takes most of a slow machine's time, and the page's own turn comes seconds later.
+                page.wait_for_function(LOOP, arg=id, timeout=30000)
                 first = page.evaluate(LOOP, id)
-                page.wait_for_function(f"([id, first]) => {{ const at = ({LOOP})(id); return at !== false && at !== first; }}", arg=[id, first], timeout=3000)
+                page.wait_for_function(f"([id, first]) => {{ const at = ({LOOP})(id); return at !== false && at !== first; }}", arg=[id, first], timeout=30000)
                 self.say(name, "")
             except Exception:
                 self.say(name, page.evaluate("(id) => { const video = document.querySelector(`#main > .effects .effect-tile[data-effect=\"${id}\"] video`); return { y: scrollY, rehearsing: document.querySelectorAll('.effects-rehearsal').length, paused: video?.paused, at: video?.currentTime, ...video?.dataset }; }", id))
@@ -438,13 +490,13 @@ class Checks:
             page.wait_for_timeout(1200)
             self.travel(-1)
             page.wait_for_timeout(1000)
-            loop("  and after the way back", id, back=True)
-        self.travel(1)
+            loop("  and after the way back", id)
+        self.arrive(1)
         page.wait_for_timeout(1200)
         self.travel(-1)
         page.wait_for_timeout(1000)
-        loop("  after Forward and Back", id, back=True)
-        self.travel(1)
+        loop("  after Forward and Back", id)
+        self.arrive(1)
         page.wait_for_timeout(1200)
         page.reload(wait_until="load")
         self.travel(-1)
@@ -473,6 +525,7 @@ def main():
         checks.languages()
         checks.missing()
         checks.bar()
+        checks.prompt()
         if options.browser != "firefox":
             checks.loads()
             checks.touch()

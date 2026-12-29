@@ -84,7 +84,7 @@ pub use self::{
 };
 use crate::{
     failure,
-    screen::{Back, Pick, PressKind, Screen, SystemBar},
+    screen::{Back, Pick, PressKind, Screen, SystemBar, WindowFocus},
     selector::Selector,
 };
 
@@ -370,6 +370,15 @@ const CLICK_INTERVAL: Duration = Duration::from_millis(500);
 /// backend's `CLICK_DISTANCE`.
 const CLICK_DISTANCE: f32 = 5.0;
 
+/// What a modal took the keyboard focus from as it came.
+struct FocusBefore {
+    modal: NodeId,
+    /// The root of the window the modal shows over.
+    window: NodeId,
+    /// The input or Tab stop that had the focus under it, if one had.
+    view: Option<NodeId>,
+}
+
 /// An app on a headless engine ([`start`]) and what it shows ([`Screen`]),
 /// driven by steps: press views, type into inputs, scroll, go back, wait
 /// for what it shows.
@@ -426,7 +435,7 @@ pub struct Headless {
     /// with the input or Tab stop that had the keyboard focus under it
     /// when it came, which gets it back when the modal goes
     /// ([`Headless::modals_closed`]).
-    focus_before: Vec<(NodeId, Option<NodeId>)>,
+    focus_before: Vec<FocusBefore>,
     /// The finger a `dragAndHold` left down, until `drop()`.
     finger: Option<pointer::Finger>,
     /// The fingers `touch` steps put down, in the order they went down.
@@ -529,8 +538,12 @@ pub struct Headless {
     /// ([`Headless::start_at_page`]).
     history: Option<browser::History>,
     /// The app's turn to have its fakes installed, while its sets give
-    /// any; last, so it ends after the engine stopped.
+    /// any; after the engine, so it ends once that stopped.
     _fakes_turn: Option<FakesTurn>,
+    /// The app's data directory ([`Headless::keep_data_dir`]), removed
+    /// after the engine stopped too.
+    #[cfg(feature = "js")]
+    _data_dir: Option<crate::data_dir::DataDir>,
 }
 
 /// The fakes installed for the headless apps running in the process, and
@@ -718,6 +731,7 @@ impl Headless {
             stopped,
         } = launch(config, displays, text_engine, link)?;
         let mut screen = Screen::default();
+        screen.keep_images();
         screen.set_viewport(viewport);
         if let Some(bar) = system_bar {
             screen.set_system_bar(bar);
@@ -728,6 +742,7 @@ impl Headless {
         if windows.is_some() {
             // The app host's root is not a user window.
             screen.set_window_hidden(ROOT_ID, true);
+            screen.set_key_window(ROOT_ID);
         }
         Ok(Headless {
             stub: None,
@@ -781,7 +796,15 @@ impl Headless {
             windows,
             history: None,
             _fakes_turn: fakes_turn,
+            #[cfg(feature = "js")]
+            _data_dir: None,
         })
+    }
+
+    /// Keeps `dir`, the one the app's config names, until the app closed.
+    #[cfg(feature = "js")]
+    pub(crate) fn keep_data_dir(&mut self, dir: crate::data_dir::DataDir) {
+        self._data_dir = Some(dir);
     }
 
     /// The app's clock (`EngineConfig::clock`).
@@ -1563,15 +1586,14 @@ impl Headless {
     }
 
     fn apply(&mut self, batch: &MountBatch) {
-        let focused = self.screen.focused();
-        let before = focused.or(self.screen.key_focus());
+        let before = self.screen.focuses();
         self.screen.apply(batch);
         self.selection_batch_applied();
         for (id, states) in self.screen.take_restated() {
             self.engine.control().set_states(id, states);
         }
-        self.focus_calls(batch, focused);
-        self.modals_presented(before);
+        self.focus_calls(batch, &before);
+        self.modals_presented(&before);
         self.modals_closed();
         self.leave_covered_pages();
         self.leave_disabled_views();
@@ -1705,6 +1727,11 @@ impl Headless {
             }
             control.dispatch_event(ROOT_ID, EventKind::Clipboard, EventPayload::Map(fields));
         }
+        for (id, has_only) in self.screen.take_clipboard_image_reads() {
+            let image = self.screen.clipboard_image();
+            let answer = nsh_core::platform::clipboard::kept_image_answer(id, image, has_only);
+            control.dispatch_event(ROOT_ID, EventKind::Clipboard, answer);
+        }
         for id in self.screen.take_image_infos() {
             let fields = vec![
                 ("id", PayloadValue::Number(f64::from(id))),
@@ -1764,6 +1791,8 @@ impl Headless {
         let Some(windows) = &mut self.windows else {
             return;
         };
+        self.screen
+            .set_key_window(windows.focused().unwrap_or(ROOT_ID));
         let control = self.engine.control();
         let mut environment = false;
         for report in windows.take_reports() {
@@ -2843,13 +2872,16 @@ impl Headless {
     /// view is drawn over it at `at` (in the root) and takes the pointer.
     fn uncovered(&self, id: NodeId, selector: &str, at: Point<Points>) -> Result<(), String> {
         match self.screen.covering(id, at) {
-            Some(cover) => Err(format!(
-                "{}; {}",
-                failure::covered(selector, &self.screen.selector_of(cover)),
-                self.on_screen()
-            )),
+            Some(cover) => Err(self.covered_by(cover, selector)),
             None => Ok(()),
         }
+    }
+
+    /// The failure of a step on the view `selector` names, which view
+    /// `cover` is over.
+    fn covered_by(&self, cover: NodeId, selector: &str) -> String {
+        let covered = failure::covered(selector, &self.screen.selector_of(cover));
+        format!("{covered}; {}", self.on_screen())
     }
 
     /// Whether a view on screen shows the text `text`.
@@ -2963,7 +2995,7 @@ impl Headless {
         // A text field that listens to presses (a combobox's) takes the
         // focus as a tap's does, then hears the press.
         if self.screen.input(id).is_some_and(|i| i.config.editable)
-            && self.screen.focused() != Some(id)
+            && self.screen.focus_in(self.screen.focus_window(id)).input != Some(id)
         {
             self.move_focus(Some(id));
         }
@@ -3048,21 +3080,23 @@ impl Headless {
             .point_in_root(view, position)
             .unwrap_or(bounds.origin + position);
         let desktop = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
+        let window = self.screen.focus_window(view);
+        let focus = self.screen.focus_in(window);
         if desktop && self.environment.os == Os::Windows {
-            self.move_focus(self.screen.windows_press_focus(view, page_position));
+            self.move_focus_in(window, self.screen.windows_press_focus(view, page_position));
         } else if self.environment.idiom == nsh_core::platform::Idiom::Terminal
             && let Some(stop) = self.screen.stop_around(view)
         {
             self.move_focus(Some(stop));
-        } else if self.screen.key_focus().is_some_and(|id| id != view)
+        } else if focus.view.is_some_and(|id| id != view)
             || (desktop
-                && self.screen.focused().is_some_and(|id| id != view)
+                && focus.input.is_some_and(|id| id != view)
                 && !self.screen.keeps_focus(view))
         {
             // A pointer's press takes the keyboard focus off the view Tab
             // gave it to, and on the desktops off a field it is outside of
             // (unless pressed in a `focusable={false}` view).
-            self.move_focus(None);
+            self.move_focus_in(window, None);
         }
         let now = self.clock.now();
         let clicks = match self.last_press {
@@ -3370,16 +3404,13 @@ impl Headless {
         if self.screen.input(id).is_some_and(|i| !i.config.editable) {
             return Err(format!("the input `{selector}` is not editable"));
         }
-        if self.screen.focused() != Some(id) {
-            if let Some(old) = self.screen.focused() {
-                self.set_focused_state(old, false);
-                self.send(old, EventKind::Blur, EventPayload::None);
-            }
-            self.screen.set_focused(Some(id));
-            self.set_focused_state(id, true);
-            self.send(id, EventKind::Focus, EventPayload::None);
-            self.select_on_focus(id);
+        // Nobody can type in an input under a dialog. Other views may be over
+        // one that takes text: a terminal's rows lie over its input.
+        if let Some(cover) = self.screen.dialog_over(id) {
+            return Err(self.covered_by(cover, selector));
         }
+        self.activate_window_of(id);
+        self.move_focus(Some(id));
         Ok(id)
     }
 
@@ -3601,7 +3632,8 @@ impl Headless {
         self.key_press(id, "Enter");
         self.send(id, EventKind::SubmitEditing, payload);
         if behavior == SubmitBehavior::BlurAndSubmit {
-            self.screen.set_focused(None);
+            let window = self.screen.focus_window(id);
+            self.screen.set_focus_in(window, WindowFocus::default());
             self.set_focused_state(id, false);
             self.send(id, EventKind::Blur, EventPayload::None);
         }
@@ -4193,6 +4225,50 @@ mod tests {
                 .and_then(|item| item.html.as_deref()),
             None
         );
+    }
+
+    /// A 3×2 PNG's signature and header.
+    const COPIED: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAAA=";
+
+    /// Copies an image, and shows the size of the clipboard's.
+    #[component]
+    fn ImageCopier() -> impl IntoElement {
+        let pasted = signal(String::new());
+        let paste = move || {
+            spawn(async move {
+                let size = clipboard_image().await.map(|i| i.size.map(|side| side.0));
+                pasted.set(size.map_or("no image".into(), |s| format!("{}x{}", s.width, s.height)));
+            });
+        };
+        view()
+            .child(
+                view()
+                    .on_press(|| set_clipboard_image(COPIED))
+                    .child(text("Copy")),
+            )
+            .child(view().on_press(paste).child(text("Paste")))
+            .child(text(move || format!("Pasted {}", pasted.get())))
+    }
+
+    #[test]
+    fn the_clipboard_keeps_the_image_an_app_copies() {
+        let mut app =
+            Headless::start(EngineConfig::new(crate::windowed_root::<ImageCopier>())).unwrap();
+        app.first_render().unwrap();
+        app.set_clipboard(Some("hello".into()));
+        app.press("Paste").unwrap();
+        app.wait_for("Pasted no image").unwrap();
+        app.press("Copy").unwrap();
+        assert_eq!(app.screen().clipboard(), None);
+        assert_eq!(
+            app.screen().clipboard_image().map(|i| i.url.as_str()),
+            Some(COPIED)
+        );
+        app.press("Paste").unwrap();
+        app.wait_for("Pasted 3x2").unwrap();
+        // The user copies a text.
+        app.set_clipboard(Some("hello".into()));
+        assert!(app.screen().clipboard_image().is_none());
     }
 
     /// A pad under a 10-point strip. A press reports where it was in the
@@ -6738,6 +6814,7 @@ mod tests {
         let Pick::One(trigger) = app.screen().view(&Selector::parse("id:after").unwrap()) else {
             panic!("one view after the region");
         };
+        let window = app.screen().window_of(trigger);
         let field = 9001;
         app.apply(&MountBatch {
             items: vec![
@@ -6757,7 +6834,7 @@ mod tests {
                     }),
                 },
                 MountItem::Insert {
-                    parent: ROOT_ID,
+                    parent: window,
                     child: field,
                     before: None,
                 },
@@ -7740,6 +7817,46 @@ mod tests {
         assert!(rows.len() > 10, "{rows:?}");
         assert!(rows.windows(2).all(|w| w[1] == w[0] + 1), "{rows:?}");
         assert_eq!(app.screen().tab_stops().len(), rows.len());
+    }
+
+    /// Two horizontal rows of buttons, the first laid out right to left.
+    #[component]
+    fn RowsBothWays() -> impl IntoElement {
+        let row = |name: &'static str, direction| {
+            scroll()
+                .horizontal()
+                .direction(direction)
+                .h(px(40.0))
+                .children((1..=3).map(move |at| {
+                    view()
+                        .size(px(40.0))
+                        .on_press(|| {})
+                        .child(text(format!("{name}{at}")))
+                }))
+        };
+        view()
+            .flex_1()
+            .child(row("R", LayoutDirection::Rtl))
+            .child(row("L", LayoutDirection::Ltr))
+    }
+
+    /// What reads the screen, and Tab, go through a horizontal scroll view
+    /// laid out right to left from its right.
+    #[test]
+    fn a_right_to_left_scroll_view_is_read_from_its_right() {
+        let mut app =
+            Headless::start(EngineConfig::new(crate::windowed_root::<RowsBothWays>())).unwrap();
+        app.first_render().unwrap();
+        assert_eq!(app.screen().texts(), ["R1", "R2", "R3", "L1", "L2", "L3"]);
+        let screen = app.screen();
+        let lefts = screen.tab_stops().into_iter().map(|id| {
+            let frame = screen.bounds_in_root(id).expect("a stop is on screen");
+            frame.origin.x.0
+        });
+        let lefts: Vec<_> = lefts.collect();
+        assert_eq!(lefts.len(), 6);
+        assert!(lefts[..3].is_sorted_by(|a, b| a > b), "{lefts:?}");
+        assert!(lefts[3..].is_sorted_by(|a, b| a < b), "{lefts:?}");
     }
 
     /// A short list of 30 rows of its own, four on screen, each a button
@@ -10049,6 +10166,119 @@ mod tests {
         app.press("id:pad").unwrap();
         app.press_key("c").unwrap();
         app.wait_for("downs 3").unwrap();
+    }
+
+    /// Two windows of the app's own, each with a field, a `focusable` view
+    /// that a press focuses, and one that leaves the focus where it is.
+    #[component]
+    fn FocusWindows() -> impl IntoElement {
+        let log = signal(Vec::<String>::new());
+        let pane = move |name: &'static str, ids: [&'static str; 3]| {
+            let heard = move |what: &str| log.update(|l| l.push(format!("{name} {what}")));
+            let pad = element_ref();
+            nsh_core::element::desktop::window()
+                .id(name)
+                .default_size(size(px(300.0), px(200.0)))
+                .content(move || {
+                    view()
+                        .child(
+                            view()
+                                .test_id(ids[0])
+                                .h(px(40.0))
+                                .focusable(true)
+                                .element_ref(&pad)
+                                .on_press(move |_: &()| pad.focus())
+                                .on_focus(move || heard("focus"))
+                                .on_blur(move || heard("blur"))
+                                .on_key_down(move |e: &KeyEvent| heard(&e.key)),
+                        )
+                        .child(input().test_id(ids[1]))
+                        .child(
+                            view()
+                                .test_id(ids[2])
+                                .focusable(false)
+                                .h(px(40.0))
+                                .on_press(|_: &()| {}),
+                        )
+                })
+        };
+        view()
+            .child(pane("one", ["one-pad", "one-field", "one-front"]))
+            .child(pane("two", ["two-pad", "two-field", "two-front"]))
+            .child(text(move || format!("log {}", log.get().join(", "))))
+    }
+
+    /// [`FocusWindows`] on macOS, both windows open.
+    fn start_focus_windows() -> Headless {
+        let root = crate::windowed_root::<FocusWindows>();
+        let mut app = start_as(root, Os::MacOs, Idiom::Desktop);
+        app.first_render().unwrap();
+        app
+    }
+
+    /// What the field `selector` names holds.
+    fn field_text(app: &Headless, selector: &str) -> String {
+        let selector = Selector::parse(selector).unwrap();
+        let Pick::One(id) = app.screen().input_view(&selector) else {
+            panic!("no field {selector:?}");
+        };
+        app.screen().input(id).unwrap().text.clone()
+    }
+
+    #[test]
+    fn a_window_keeps_its_focus_while_another_takes_the_keys() {
+        let mut app = start_focus_windows();
+        app.press("id:one-pad").unwrap();
+        // The other window's view takes the focus there: `one`'s hears no
+        // blur, nor a focus as its window comes to the front again.
+        app.press("id:two-pad").unwrap();
+        app.press_key("a").unwrap();
+        app.press("id:one-pad").unwrap();
+        app.press_key("b").unwrap();
+        assert_eq!(
+            app.screen()
+                .count("text:log one focus, two focus, two a, one b"),
+            Ok(1),
+            "{:?}",
+            app.screen().texts()
+        );
+    }
+
+    #[test]
+    fn keys_type_into_the_field_of_the_window_in_front() {
+        let mut app = start_focus_windows();
+        app.type_text("id:one-field", "x").unwrap();
+        // Typing in a field brings its window to the front.
+        app.type_text("id:two-field", "y").unwrap();
+        app.press_key("b").unwrap();
+        app.press("id:one-front").unwrap();
+        app.press_key("a").unwrap();
+        assert_eq!(field_text(&app, "id:one-field"), "xa");
+        assert_eq!(field_text(&app, "id:two-field"), "yb");
+    }
+
+    #[test]
+    fn tab_stays_in_the_window_in_front() {
+        let mut app = start_focus_windows();
+        app.type_text("id:two-field", "y").unwrap();
+        app.press("id:one-front").unwrap();
+        let stops = ["one-pad", "one-field", "one-pad"].map(|_| {
+            app.press_key("tab").unwrap();
+            app.screen().focused().or(app.screen().key_focus())
+        });
+        let one = app.screen().window_root("one").unwrap();
+        assert!(
+            stops
+                .iter()
+                .all(|stop| stop.is_some_and(|id| app.screen().window_of(id) == one)),
+            "{stops:?}"
+        );
+        assert_ne!(stops[0], stops[1]);
+        assert_eq!(stops[0], stops[2]);
+        // The field behind kept the focus of its window.
+        app.press("id:two-front").unwrap();
+        app.press_key("z").unwrap();
+        assert_eq!(field_text(&app, "id:two-field"), "yz");
     }
 
     /// A web view in a view that listens to the wheel itself.
