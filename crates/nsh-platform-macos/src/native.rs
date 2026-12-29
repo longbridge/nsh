@@ -3352,6 +3352,117 @@ impl WebHost {
     }
 }
 
+/// How long a destroyed web view's web content process gets to end by
+/// WebKit's graceful shutdown before [`reap_web_content_straggler`] treats
+/// a survivor as stranded.
+const REAP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+/// The sampling window of the reaper's CPU probe.
+const REAP_PROBE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// The web content process id of `web`, or `0` when WebKit reports none or
+/// does not answer. `-_webProcessIdentifier` is WebKit's private accessor
+/// for the pid of the page's `com.apple.WebKit.WebContent` process.
+fn web_content_pid(web: &AnyObject) -> libc::pid_t {
+    // SAFETY: WebKit's private accessor, sent only where it exists.
+    unsafe {
+        let responds: bool = msg_send![web, respondsToSelector: objc2::sel!(_webProcessIdentifier)];
+        if !responds {
+            return 0;
+        }
+        msg_send![web, _webProcessIdentifier]
+    }
+}
+
+/// Ends the web content process a destroyed web view left stranded when its
+/// page's main thread is pinned by a synchronous script (#8931,
+/// openBitFun#4394).
+///
+/// WebKit ends a web view's `com.apple.WebKit.WebContent` process with a
+/// shutdown that process's own main runloop must process; a script that
+/// never yields pins that runloop, so the process outlives the web view and
+/// keeps burning a core, and the teardown cannot reach the pinned thread.
+/// After [`REAP_GRACE`], a straggler that is still alive, still named
+/// WebKit's and still burning at least half of [`REAP_PROBE`] is killed. An
+/// idle survivor is a process-pool member WebKit may reuse and stays.
+fn reap_web_content_straggler(pid: libc::pid_t) {
+    std::thread::spawn(move || {
+        std::thread::sleep(REAP_GRACE);
+        // SAFETY: signal 0 only probes liveness; the pid came from this
+        // app's own web view.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            // A sandboxed app cannot signal the process at all: say so once
+            // instead of mistaking EPERM for a finished process.
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+                log::warn!(
+                    "the sandbox denies signalling the stranded web content process {pid}; it stays until the app quits"
+                );
+            }
+            return;
+        }
+        if !web_content_named(pid) {
+            return; // The pid names another process now.
+        }
+        if !web_content_burning(pid) {
+            return; // Idle: WebKit may reuse it.
+        }
+        // SAFETY: the pid names this app's pinned web content process.
+        if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
+            log::warn!("could not kill the stranded web content process {pid}");
+        } else {
+            log::info!("killed the web content process {pid} stranded by a pinned page");
+        }
+    });
+}
+
+/// Whether `pid` is still a `com.apple.WebKit.WebContent` process.
+fn web_content_named(pid: libc::pid_t) -> bool {
+    let mut name = [0u8; 64];
+    // SAFETY: libproc writes at most `name.len()` NUL-terminated bytes.
+    let len = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as libc::c_uint) };
+    len > 0
+        && CStr::from_bytes_until_nul(&name)
+            .is_ok_and(|c| c.to_bytes() == b"com.apple.WebKit.WebContent".as_slice())
+}
+
+/// The cumulative user and system CPU time of `pid`, in mach timebase ticks.
+fn web_content_cpu(pid: libc::pid_t) -> (u64, u64) {
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is the size proc_pidinfo writes into.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKINFO,
+            0,
+            (&mut info as *mut libc::proc_taskinfo).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int,
+        )
+    };
+    if read > 0 {
+        (info.pti_total_user, info.pti_total_system)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Whether `pid` burns at least half of the probe window's wall time: a
+/// pinned page spins its main thread; an idle pool member does not.
+// libc's mach bindings are deprecated in favour of the mach2 crate, which
+// this crate does not carry; the struct is still the system's ABI.
+#[allow(deprecated)]
+fn web_content_burning(pid: libc::pid_t) -> bool {
+    let (before_user, before_sys) = web_content_cpu(pid);
+    std::thread::sleep(REAP_PROBE);
+    let (after_user, after_sys) = web_content_cpu(pid);
+    let mut timebase = libc::mach_timebase_info_data_t { numer: 0, denom: 0 };
+    // SAFETY: the struct is initialized above; the call fills it.
+    unsafe { libc::mach_timebase_info(&mut timebase) };
+    let ticks_to_ns =
+        |ticks: u64| (u128::from(ticks) * u128::from(timebase.numer)) / u128::from(timebase.denom);
+    let burn_ns =
+        ticks_to_ns(after_user.saturating_sub(before_user) + after_sys.saturating_sub(before_sys));
+    burn_ns >= u128::from((REAP_PROBE.as_nanos() / 2) as u64)
+}
+
 impl Drop for WebHost {
     fn drop(&mut self) {
         // A transfer still writing keeps the transport (and its events)
@@ -3375,6 +3486,14 @@ impl Drop for WebHost {
             }
             if let Some(web) = &self.web {
                 let _: () = msg_send![web, stopLoading];
+            }
+        }
+        // A page pinned by a synchronous script outlives this teardown:
+        // WebKit's shutdown waits on the pinned main thread (#8931).
+        if let Some(web) = &self.web {
+            let pid = web_content_pid(web);
+            if pid > 0 {
+                reap_web_content_straggler(pid);
             }
         }
     }

@@ -264,6 +264,8 @@ mod web_frames;
 #[cfg(target_os = "macos")]
 mod web_load_wait;
 #[cfg(target_os = "macos")]
+mod web_pinned_teardown;
+#[cfg(target_os = "macos")]
 mod web_rust_access;
 #[cfg(target_os = "macos")]
 mod web_url_scheme_component;
@@ -580,6 +582,8 @@ fn main() {
                 web_background::run();
             } else if std::env::var_os("NSH_WEB_FOCUS_CHECK_ONLY").is_some() {
                 web_focus::run();
+            } else if std::env::var_os("NSH_WEB_PINNED_TEARDOWN_CHECK_ONLY").is_some() {
+                web_pinned_teardown::run();
             } else if std::env::var_os("NSH_INPUT_SCROLL_INTO_VIEW_CHECK_ONLY").is_some() {
                 input_scroll_into_view::run();
             } else if std::env::var_os("NSH_INPUT_LAYER_SCROLL_CHECK_ONLY").is_some() {
@@ -797,6 +801,7 @@ fn main() {
                 web_url_scheme_page::run();
                 web_background::run();
                 web_focus::run();
+                web_pinned_teardown::run();
                 mount::run();
                 multi_view::run();
                 // Last: it makes the process an accessory app.

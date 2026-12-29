@@ -589,6 +589,10 @@ its memory back. The app keeps running and the web view shows no page; its `onEr
 `"ERR_NSH_WEBVIEW_TERMINATED"` (Rust: `.on_process_terminated`, the message). The ref's `reload()`, `load()` or a new
 `src` / `html` shows a page again (Android makes a new WebView for it). iOS, macOS, Linux, Windows and Android report it.
 
+When a web view goes away, its page's process ends with it. On macOS a page pinned by a synchronous
+script cannot process WebKit's shutdown, so the backend reaps a surviving, still-burning web content
+process seconds after the web view is destroyed; an idle process WebKit keeps for reuse is left alone.
+
 ```tsx
 import { WebView, type WebViewRef } from "nsh";
 

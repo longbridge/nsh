@@ -571,6 +571,9 @@ function Preview(props: { url: string }) {
 `onError` 触发，`code` 为 `"ERR_NSH_WEBVIEW_TERMINATED"`（Rust 中为 `.on_process_terminated`，参数为消息）。ref 的 `reload()`、
 `load()` 或新的 `src` / `html` 会重新显示页面（Android 会为此新建一个 WebView）。iOS、macOS、Linux、Windows 和 Android 会报告它。
 
+网页视图消失时，其页面进程随之结束。在 macOS 上，被同步脚本钉死主线程的页面无法处理 WebKit 的关闭流程，
+因此后端会在网页视图销毁数秒后回收仍存活、仍占用一个核的 web content 进程；WebKit 留作复用的空闲进程则不受影响。
+
 ```tsx
 import { WebView, type WebViewRef } from "nsh";
 
