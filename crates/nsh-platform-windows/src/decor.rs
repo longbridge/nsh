@@ -1290,6 +1290,47 @@ fn draw_borders(cx: &mut DrawCx<'_>, b: &Borders, w: f32, h: f32, radii: CornerR
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SolidOutlineStroke {
+    Rectangle(windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F),
+    Rounded(D2D1_ROUNDED_RECT),
+}
+
+/// Returns the native Direct2D stroke primitive for a uniform solid outline
+/// when the interior stays non-empty (`iw > 0 && ih > 0`) and rounded inner
+/// corners do not collapse past square (`radius + off >= 0`). Collapsed,
+/// unequal or continuous outlines fall back to the filled ring geometry so
+/// thin inset outlines stay inside the view bounds.
+fn solid_outline_stroke(
+    w: f32,
+    h: f32,
+    width: f32,
+    off: f32,
+    radii: CornerRadii,
+) -> Option<SolidOutlineStroke> {
+    let radius = uniform_radius(radii)?;
+    let (iw, ih) = (w + 2.0 * off, h + 2.0 * off);
+    if iw <= 0.0 || ih <= 0.0 {
+        return None;
+    }
+    let d = off + width;
+    let half = width / 2.0;
+    let line = rect_f(-d + half, -d + half, w + 2.0 * d - width, h + 2.0 * d - width);
+    if radius <= 0.0 {
+        return Some(SolidOutlineStroke::Rectangle(line));
+    }
+    if radius + off >= 0.0 {
+        let inner_r = (radius + off).min(iw * 0.5).min(ih * 0.5);
+        let mid_r = inner_r + half;
+        return Some(SolidOutlineStroke::Rounded(D2D1_ROUNDED_RECT {
+            rect: line,
+            radiusX: mid_r,
+            radiusY: mid_r,
+        }));
+    }
+    None
+}
+
 /// The outline: outside the border box by its offset; rounded corners
 /// follow the border radius outwards, square ones stay square.
 fn draw_outline(cx: &mut DrawCx<'_>, o: &Outline, w: f32, h: f32, radii: CornerRadii) {
@@ -1301,37 +1342,24 @@ fn draw_outline(cx: &mut DrawCx<'_>, o: &Outline, w: f32, h: f32, radii: CornerR
         return;
     }
     if o.style == BorderStyle::Solid {
-        let half = width / 2.0;
-        let line = rect_f(
-            -d + half,
-            -d + half,
-            (ow - width).max(0.0),
-            (oh - width).max(0.0),
-        );
-        // Stroking the middle line is exact while the inner corners stay round
-        // (or square), matching `draw_borders` and avoiding a thin ring path.
-        if let Some(radius) = uniform_radius(radii) {
-            if radius <= 0.0 {
-                // SAFETY: COM calls between BeginDraw and EndDraw.
-                unsafe { cx.dc.DrawRectangle(&line, cx.solid(o.color), width, None) };
-                return;
+        // Stroking the middle line is exact while the interior stays non-empty
+        // and the inner corners stay round (or square), matching `draw_borders`
+        // and avoiding a thin ring path.
+        if let Some(stroke) = solid_outline_stroke(w, h, width, off, radii) {
+            match stroke {
+                SolidOutlineStroke::Rectangle(line) => {
+                    // SAFETY: COM calls between BeginDraw and EndDraw.
+                    unsafe { cx.dc.DrawRectangle(&line, cx.solid(o.color), width, None) };
+                }
+                SolidOutlineStroke::Rounded(rr) => {
+                    // SAFETY: COM calls between BeginDraw and EndDraw.
+                    unsafe {
+                        cx.dc
+                            .DrawRoundedRectangle(&rr, cx.solid(o.color), width, None)
+                    };
+                }
             }
-            let (iw, ih) = (w + 2.0 * off, h + 2.0 * off);
-            if radius + off >= 0.0 && iw > 0.0 && ih > 0.0 {
-                let inner_r = (radius + off).min(iw * 0.5).min(ih * 0.5);
-                let mid_r = inner_r + half;
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: line,
-                    radiusX: mid_r,
-                    radiusY: mid_r,
-                };
-                // SAFETY: COM calls between BeginDraw and EndDraw.
-                unsafe {
-                    cx.dc
-                        .DrawRoundedRectangle(&rr, cx.solid(o.color), width, None)
-                };
-                return;
-            }
+            return;
         }
         let kind = GeometryKind::Outline {
             width: width.to_bits(),
@@ -2141,5 +2169,29 @@ mod tests {
         // Translucent border fills to the border box.
         v.state_mut().style.borders.colors = [Color::rgba(0, 0, 0, 128); 4];
         assert_eq!(under_border(&v.state(), round, 1.5), 0.0);
+    }
+
+    #[test]
+    fn solid_outline_stroke_falls_back_when_interior_collapses() {
+        let square = CornerRadii::default();
+        let round = CornerRadii::all(Points(8.0));
+
+        // Normal square and rounded outlines use native Direct2D strokes.
+        assert!(matches!(
+            solid_outline_stroke(100.0, 40.0, 2.0, -2.0, square),
+            Some(SolidOutlineStroke::Rectangle(_))
+        ));
+        assert!(matches!(
+            solid_outline_stroke(100.0, 40.0, 2.0, -2.0, round),
+            Some(SolidOutlineStroke::Rounded(_))
+        ));
+
+        // A 1 pt divider with `outline-2 -outline-offset-2` has no remaining
+        // interior (`ih = 1 + 2 * -2 = -3 <= 0`); stroking a zero-height line
+        // would paint 2 pt tall (1 pt past the view), so it must keep the ring
+        // geometry path.
+        assert_eq!(solid_outline_stroke(100.0, 1.0, 2.0, -2.0, square), None);
+        assert_eq!(solid_outline_stroke(100.0, 1.0, 2.0, -2.0, round), None);
+        assert_eq!(solid_outline_stroke(1.0, 100.0, 2.0, -2.0, square), None);
     }
 }
