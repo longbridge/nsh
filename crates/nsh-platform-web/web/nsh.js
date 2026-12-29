@@ -1870,6 +1870,12 @@ function setTextColor(el, color) {
   }
 }
 
+/** Whether a link of text takes presses (else it only hears the mouse). */
+const takesPresses = (link) => PRESS_EVENTS.some((e) => link.events?.has(e));
+
+/** The tag of the elements a link of text is drawn as (`fillRun`). */
+const linkTag = (link) => (link.address && takesPresses(link) ? "a" : "span");
+
 /**
  * Fills a run with `text`, the characters of links (`parts`: `[from, to,
  * link]`, UTF-16) in elements inside it that name their link (`links`):
@@ -1880,7 +1886,8 @@ function setTextColor(el, color) {
  * (`LINK_SELECTOR`), and its menu is the browser's link menu
  * (`contextMenu`). Any other link that takes presses is a span read as a
  * link (`role="link"`). Each link's elements are kept in its `parts`, in
- * text order: the first is its stop of Tab (`linkStops`).
+ * text order: the first is its stop of Tab (`linkStops`). The ones it had
+ * (`kept`, `Player.textLinks`) are used again, in that order.
  */
 function fillRun(run, text, parts, links, join = 0) {
   run._join = join || 0;
@@ -1890,31 +1897,47 @@ function fillRun(run, text, parts, links, join = 0) {
     run.textContent = lead + text + tail;
     return;
   }
+  run._linked = linkedRun(text, parts, join);
   let at = 0;
   for (const [from, to, index] of parts) {
     if (from > at) run.append((at === 0 ? lead : "") + text.slice(at, from));
     const link = links[index];
-    const presses = PRESS_EVENTS.some((e) => link.events?.has(e));
-    const el = document.createElement(presses && link.address ? "a" : "span");
-    el.textContent = (from === 0 ? lead : "") + text.slice(from, to) + (to === text.length ? tail : "");
-    el._link = link;
-    (link.parts ??= []).push(el);
-    if (el.localName === "a") {
-      el.setAttribute("href", link.address);
-      // A drag selects its characters, as a span's do. Tab reaches only
-      // the link's first element, when the link is a stop (`linkStops`).
-      el.draggable = false;
-      el.tabIndex = -1;
-    } else if (presses) {
-      el.setAttribute("role", "link");
+    let el = link.kept?.shift();
+    if (!el) {
+      el = document.createElement(linkTag(link));
+      if (el.localName === "a") {
+        // A drag selects its characters, as a span's do. Tab reaches only
+        // the link's first element, when the link is a stop (`linkStops`).
+        el.draggable = false;
+        el.tabIndex = -1;
+      }
     }
-    // A link's pointer over the I-beam of selectable text, as a browser's
-    // `<a>` and the other desktops' link spans.
-    if (presses) el.classList.add("nsh-link");
+    const drawn = (from === 0 ? lead : "") + text.slice(from, to) + (to === text.length ? tail : "");
+    if (el.textContent !== drawn) el.textContent = drawn;
+    setLink(el, link);
+    (link.parts ??= []).push(el);
     run.append(el);
     at = to;
   }
   if (at < text.length) run.append(text.slice(at) + tail);
+}
+
+/** What `fillRun` fills a run with links with, to tell whether the run can
+ * stay as it is (`Player.updateRuns`); undefined for a run without links. */
+function linkedRun(text, parts, join) {
+  return parts?.length ? `${join || 0} ${parts} ${text}` : undefined;
+}
+
+/** Element `el` of a link of text, new or kept, is `link`'s as it is now. */
+function setLink(el, link) {
+  const presses = takesPresses(link);
+  el._link = link;
+  if (el.localName === "a") el.setAttribute("href", link.address);
+  else if (presses) el.setAttribute("role", "link");
+  else el.removeAttribute("role");
+  // A link's pointer over the I-beam of selectable text, as a browser's
+  // `<a>` and the other desktops' link spans.
+  el.classList.toggle("nsh-link", presses);
 }
 
 /** The text node and offset of character `offset` of a run. */
@@ -5855,29 +5878,37 @@ class Player {
   }
 
   /**
-   * A text of plain runs that had plain runs (a cell's new value, a
-   * counter, an answer streamed in): its spans take the new texts and
-   * places in place, and only the runs it gained or lost are made or
-   * removed, so a text that changes often remakes no nodes for the lines
-   * that stayed. False when the runs cannot be updated so (backgrounds,
-   * links, runs of parts).
+   * A text drawn again with the links it has, or none (a cell's new value,
+   * a counter, an answer streamed in, a link's `hover:` style): its spans
+   * take the new texts, places and styles in place, and only the plain runs
+   * it gained or lost are made or removed. So a text that changes often
+   * remakes no nodes for the lines that stayed, and one that only looks
+   * otherwise keeps the nodes under the pointer and in a selection. False
+   * when the runs cannot be updated so (backgrounds, other links, links
+   * that hold other characters).
    */
   updateRuns(el, cx, cy, runs, styles, backgrounds, links) {
-    if (backgrounds?.length || links?.length || !runs.length) return false;
+    if (backgrounds?.length || !runs.length || (links?.length ?? 0) !== (el._links?.length ?? 0)) return false;
     const spans = [];
     for (const child of el.children) {
       if (child.classList.contains("nsh-run-bg")) return false;
       if (child.classList.contains("nsh-run")) spans.push(child);
     }
     if (!spans.length) return false;
-    for (let i = 0; i < runs.length; i++) {
-      const [, , text, , , parts] = runs[i];
-      if (parts || !text) return false;
+    for (let i = 0; i < Math.max(runs.length, spans.length); i++) {
+      const [, , text, , , parts, , , , , join] = runs[i] ?? [];
+      const linked = linkedRun(text, parts, join);
+      if (spans[i]?._linked !== linked) return false;
+      if (linked || i >= runs.length) continue;
+      if (!text) return false;
       if (i >= spans.length) continue;
       const node = spans[i].firstChild;
       // Only a span holding one text node, as `fillRun` leaves plain text.
       if (!node || node.nodeType !== 3 || node.nextSibling) return false;
     }
+    // The same nodes in the same order, drawn as the same elements.
+    const now = links?.length ? this.textLinks(el, links) : null;
+    if (now?.some((link, i) => link.kept !== el._links[i].parts)) return false;
     // The runs it lost go; those it gained follow the last span kept (past
     // its line's break, which `lineBreaks` keeps).
     for (const span of spans.splice(runs.length)) span.remove();
@@ -5899,12 +5930,19 @@ class Player {
       this.placeRun(span, name, cx + x, cy + y, height, spread);
       span._join = join || 0;
       const drawn = ((join & 1) ? "\u200d" : "") + text + ((join & 2) ? "\u200d" : "");
-      if (span.firstChild.data !== drawn) span.firstChild.data = drawn;
+      if (!span._linked && span.firstChild.data !== drawn) span.firstChild.data = drawn;
       span._start = start;
       span._run = i;
       if (after) span._after = after;
       else delete span._after;
     });
+    if (now) {
+      for (const link of now) {
+        link.parts = link.kept;
+        for (const part of link.parts) setLink(part, link);
+      }
+      this.linksDrawn(el, now);
+    }
     this.lineBreaks(el);
     return true;
   }
@@ -5931,7 +5969,42 @@ class Player {
     for (const span of spans) if (span._after && !kept.has(span)) span.after(span._after);
   }
 
-  /** The runs of a text made again: its spans and their backgrounds. */
+  /**
+   * The links text `el` is drawn with, from their records `[node, events,
+   * stop, href?]`: nested texts that take presses or hear the mouse, which
+   * runs name (`stop`: a stop of Tab, `TextLink::focus_stop`); one that goes
+   * somewhere a browser opens is drawn as an `a`. A link the text has
+   * already, drawn as the same tag, finds its elements in `kept`: they stay
+   * in the page. The browser looks once for what a press lands on, then
+   * sends it `pointerover` (no move came before, as on a link that scrolled
+   * under a resting mouse) and `pointerdown`: an element that the link's
+   * `hover:` style took off the page in between would lose the press.
+   */
+  textLinks(el, links) {
+    const had = new Map(el._links?.map((link) => [link.node, link]));
+    return links.map(([node, events, stop, href]) => {
+      const link = { node, events: new Set(events), stop: !!stop, address: this.textLinkAddress(href), parts: [] };
+      const old = had.get(node);
+      if (old && linkTag(old) === linkTag(link)) link.kept = old.parts;
+      return link;
+    });
+  }
+
+  /** Text `el` is drawn with `links` (`textLinks`): sets their stops of Tab,
+   * and listens to the focus and the mouse on them once one needs it. */
+  linksDrawn(el, links) {
+    // An element its link has no more characters for went with its old run.
+    for (const link of links) link.kept = null;
+    el._links = links.length ? links : null;
+    this.linkStops(el);
+    if (!el._linkFocusListeners && links.some((l) => l.stop)) this.installLinkFocus(el);
+    if (!el._linkHoverListeners && links.some((l) => l.events.has("onMouseEnter") || l.events.has("onMouseLeave"))) {
+      this.installLinkHover(el);
+    }
+  }
+
+  /** The runs of a text made again: its spans and their backgrounds. The
+   * elements of the links it still has move to the new spans (`textLinks`). */
   replaceRuns(el, cx, cy, runs, styles, backgrounds, links) {
     const frag = document.createDocumentFragment();
     // Span backgrounds, behind the runs: one box per span and line.
@@ -5942,35 +6015,11 @@ class Player {
         `border-radius:${r}px;background:${color}`;
       frag.append(box);
     }
-    // Nested texts that take presses: `[node, events, stop, href?]`, which
-    // runs name (`stop`: a stop of Tab, `TextLink::focus_stop`); one that
-    // goes somewhere a browser opens is drawn as an `a`.
-    const spans = (links ?? []).map(([node, events, stop, href]) => ({
-      node,
-      events: new Set(events),
-      stop: !!stop,
-      address: this.textLinkAddress(href),
-    }));
+    const spans = this.textLinks(el, links ?? []);
     // A link with the focus keeps it as its text is drawn again (a style
-    // of its `focus:` state, new characters): its new element takes it.
+    // of its `focus:` state, new characters): its element takes it back.
     const active = document.activeElement;
     const focused = active?._link && el.contains(active) ? active._link.node : null;
-    runs.forEach(([x, y, text, style, start, parts, after, height, rtl, spread, join], i) => {
-      const span = document.createElement("span");
-      const name = this.styleClass(styles[style]);
-      span.className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
-      span._styleClass = name || null;
-      this.placeRun(span, name, cx + x, cy + y, height, spread);
-      fillRun(span, text, parts, spans, join);
-      // Where its characters are in the text (UTF-16, as JS strings).
-      span._start = start;
-      // Which run it is (attachments' copy texts name it).
-      span._run = i;
-      // The line's break, for copying (`copy`).
-      if (after) span._after = after;
-      if (el._animation.color) span.style.color = el._animation.color;
-      frag.append(span);
-    });
     if (!runs.length && el._copyTexts) {
       // Placeholder run so `.nsh-run` selection walks visit attachment-only
       // selectable texts (such as display formula blocks) in DOM order.
@@ -5983,10 +6032,27 @@ class Player {
     }
     el._relinking = true;
     try {
+      // `fillRun` takes a link's elements out of their old runs, and so the
+      // focus off the one that has it.
+      runs.forEach(([x, y, text, style, start, parts, after, height, rtl, spread, join], i) => {
+        const span = document.createElement("span");
+        const name = this.styleClass(styles[style]);
+        span.className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
+        span._styleClass = name || null;
+        this.placeRun(span, name, cx + x, cy + y, height, spread);
+        fillRun(span, text, parts, spans, join);
+        // Where its characters are in the text (UTF-16, as JS strings).
+        span._start = start;
+        // Which run it is (attachments' copy texts name it).
+        span._run = i;
+        // The line's break, for copying (`copy`).
+        if (after) span._after = after;
+        if (el._animation.color) span.style.color = el._animation.color;
+        frag.append(span);
+      });
       for (const span of [...el.querySelectorAll(":scope > .nsh-run, :scope > .nsh-run-bg")]) span.remove();
       el.insertBefore(frag, firstOver(el));
-      el._links = spans.length ? spans : null;
-      this.linkStops(el);
+      this.linksDrawn(el, spans);
       const part = focused === null ? null : spans.find((l) => l.node === focused && l.parts?.[0]?.tabIndex === 0)?.parts[0];
       part?.focus({ preventScroll: true });
     } finally {
@@ -5997,10 +6063,6 @@ class Player {
     if (el._focusedLink != null && !(now?._link?.node === el._focusedLink && el.contains(now))) this.linkFocus(el, null);
     else this.linkRing(el);
     this.lineBreaks(el);
-    if (spans.some((l) => l.stop) && !el._linkFocusListeners) this.installLinkFocus(el);
-    if (!el._linkHoverListeners && spans.some((l) => l.events.has("onMouseEnter") || l.events.has("onMouseLeave"))) {
-      this.installLinkHover(el);
-    }
   }
 
   /**

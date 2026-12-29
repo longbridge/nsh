@@ -12531,38 +12531,106 @@ test("a click with a modifier key on a link is the browser's: the link takes no 
   });
 });
 
-/** A document whose elements keep what `replaceRuns` and `fillRun` give
- * them: tag, attributes, classes, children (strings for text). */
+/** A document whose nodes keep what `updateRuns`, `replaceRuns` and `fillRun`
+ * give them, as a browser's do: a node put somewhere leaves where it was, and
+ * an element leaving its place loses the focus first (`focusout`, which the
+ * elements it is in hear). */
 function runDocument(baseURI) {
-  const element = (tag) => {
-    const el = {
-      localName: tag,
-      style: {},
-      childNodes: [],
-      attributes: new Map(),
-      classes: new Set(),
-      setAttribute(name, value) { el.attributes.set(name, String(value)); },
-      getAttribute: (name) => el.attributes.get(name) ?? null,
-      removeAttribute(name) {
-        el.attributes.delete(name);
-        delete el.tabIndex;
-      },
-      append(...nodes) { el.childNodes.push(...nodes); },
-      focus() { globalThis.document.activeElement = el; },
-    };
-    el.classList = {
-      add: (name) => el.classes.add(name),
-      contains: (name) => el.classes.has(name),
-      toggle: (name, on) => (on ? el.classes.add(name) : el.classes.delete(name)),
-    };
-    Object.defineProperty(el, "className", { set(value) { el.classes = new Set(value.split(" ")); } });
-    Object.defineProperty(el, "textContent", {
-      get: () => el.childNodes.map((n) => (typeof n === "string" ? n : n.textContent)).join(""),
-      set(value) { el.childNodes = [String(value)]; },
-    });
-    return el;
+  const page = {
+    baseURI,
+    activeElement: null,
+    createElement: (tag) => new Element(tag),
+    createTextNode: (data) => new Text(data),
+    createDocumentFragment: () => new Element("#fragment"),
   };
-  return { baseURI, createElement: element, createDocumentFragment: () => element("#fragment") };
+  const bubble = (type, target) => {
+    for (let el = target; el; el = el.parentNode) el.listeners[type]?.({ type, target });
+  };
+  class Node {
+    parentNode = null;
+    childNodes = [];
+    get nextSibling() {
+      const nodes = this.parentNode?.childNodes ?? [];
+      return nodes[nodes.indexOf(this) + 1] ?? null;
+    }
+    contains(node) {
+      while (node && node !== this) node = node.parentNode;
+      return node === this;
+    }
+    remove() {
+      if (this.contains(page.activeElement)) page.activeElement.blur();
+      this.parentNode?.childNodes.splice(this.parentNode.childNodes.indexOf(this), 1);
+      this.parentNode = null;
+    }
+    after(node) { this.parentNode.insertBefore(node, this.nextSibling); }
+  }
+  class Text extends Node {
+    nodeType = 3;
+    constructor(data) {
+      super();
+      this.data = data;
+    }
+    get textContent() { return this.data; }
+  }
+  class Element extends Node {
+    nodeType = 1;
+    style = {};
+    attributes = new Map();
+    classes = new Set();
+    listeners = {};
+    classList = {
+      add: (name) => this.classes.add(name),
+      contains: (name) => this.classes.has(name),
+      toggle: (name, on) => (on ? this.classes.add(name) : this.classes.delete(name)),
+    };
+    constructor(tag) {
+      super();
+      this.localName = tag;
+    }
+    get children() { return this.childNodes.filter((node) => node.nodeType === 1); }
+    get firstChild() { return this.childNodes[0] ?? null; }
+    get className() { return [...this.classes].join(" "); }
+    set className(names) { this.classes = new Set(names.split(" ")); }
+    get textContent() { return this.childNodes.map((node) => node.textContent).join(""); }
+    set textContent(text) {
+      for (const node of [...this.childNodes]) node.remove();
+      this.append(text);
+    }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    removeAttribute(name) {
+      this.attributes.delete(name);
+      if (name === "tabindex") delete this.tabIndex;
+    }
+    addEventListener(type, listener) { this.listeners[type] = listener; }
+    append(...nodes) { for (const node of nodes) this.insertBefore(node, null); }
+    insertBefore(node, before) {
+      if (node.localName === "#fragment") {
+        for (const child of [...node.childNodes]) this.insertBefore(child, before);
+        return;
+      }
+      const child = typeof node === "string" ? new Text(node) : node;
+      child.remove();
+      this.childNodes.splice(before ? this.childNodes.indexOf(before) : this.childNodes.length, 0, child);
+      child.parentNode = this;
+    }
+    /** Of `":scope > .a, :scope > .b"`. */
+    querySelectorAll(selector) {
+      const names = selector.split(", ").map((part) => part.replace(":scope > .", ""));
+      return this.children.filter((child) => names.some((name) => child.classes.has(name)));
+    }
+    matches(selector) { return selector === ":focus-visible"; }
+    focus() {
+      page.activeElement?.blur();
+      page.activeElement = this;
+      bubble("focusin", this);
+    }
+    blur() {
+      page.activeElement = null;
+      bubble("focusout", this);
+    }
+  }
+  return page;
 }
 
 test("a link of text that goes somewhere a browser opens is an a, any other a span", () => {
@@ -12590,7 +12658,7 @@ test("a link of text that goes somewhere a browser opens is an a, any other a sp
     ]);
     const [run] = inserted.childNodes;
     assert.equal(run.textContent, text, "the run's characters, in their order");
-    const links = run.childNodes.filter((n) => typeof n !== "string");
+    const links = run.children;
     const drawn = links.map((l) => [l.localName, l.textContent, l.getAttribute("href"), l.classes.has("nsh-link"), l._link.node]);
     assert.deepEqual(drawn, [
       ["a", "the guide", "https://example.com/guide", true, 10],
@@ -12631,7 +12699,7 @@ function runText(props = {}) {
 }
 
 /** The elements of the links in the runs of text `el`, in text order. */
-const linkParts = (el) => el.inserted.childNodes.flatMap((run) => run.childNodes.filter((n) => typeof n !== "string"));
+const linkParts = (el) => el.inserted.childNodes.flatMap((run) => run.children);
 
 test("links of text are stops of Tab after their text, a link over two lines once", () => {
   const savedDocument = globalThis.document;
@@ -12711,8 +12779,8 @@ test("the keyboard focus on a link of text is its focus, and stays as the text i
     assert.deepEqual(states, [[10, 4], [10, 0], [11, 4]]);
     const focusEvents = () => sent.filter(([name]) => name === "onFocus" || name === "onBlur").map(([name]) => name);
     assert.deepEqual(focusEvents(), ["onFocus", "onBlur", "onFocus"]);
-    // Drawn again (a `focus:` style): the notes' new element has the focus
-    // and the ring, with no blur or focus between.
+    // Drawn again (a `focus:` style): the notes have the focus and the
+    // ring, with no blur or focus between.
     draw(both);
     [guide, notes] = linkParts(el);
     assert.equal(document.activeElement, notes);
@@ -12724,6 +12792,165 @@ test("the keyboard focus on a link of text is its focus, and stays as the text i
     assert.deepEqual(focusEvents(), ["onFocus", "onBlur", "onFocus", "onBlur"]);
   } finally {
     globalThis.document = savedDocument;
+  }
+});
+
+/** Runs `use` with a text on a page: `draw` draws it as the core sends it
+ * (`op_t`), `nodes` are the nodes in it and `links` the elements of its links,
+ * in text order, and `heard` what the core hears. */
+function drawnText(use) {
+  const savedDocument = globalThis.document;
+  globalThis.document = runDocument("https://site.test/app/");
+  try {
+    const { player } = fakePlayer();
+    const text = Object.assign(document.createElement("div"), { _id: 5, _animation: {} });
+    const heard = [];
+    Object.assign(player, {
+      view: () => text,
+      styleClass: (name) => name ?? null,
+      call() {},
+      event: (id, name) => heard.push(`${id} ${name}`),
+      mouseEvent: () => null,
+    });
+    const draw = (runs, links, backgrounds = null) =>
+      player.op_t(["t", 5, 0, 0, 300, 60, runs, ["plain", "link", "hovered"], true, null, null, backgrounds, links]);
+    const nodes = (el = text) => el.childNodes.flatMap((node) => [node, ...nodes(node)]);
+    use({ text, draw, nodes, links: () => nodes().filter((node) => node._link), heard });
+  } finally {
+    globalThis.document = savedDocument;
+  }
+}
+
+test("a text whose links take another style or place keeps all its nodes", () => {
+  drawnText(({ text, draw, nodes }) => {
+    const links = [
+      [10, ["onPress", "onMouseEnter", "onMouseLeave"], 1, "https://example.com/guide"],
+      [11, ["onPress"], 1],
+    ];
+    const runs = (style, x) => [
+      [x, 0, "see ", 0, 0],
+      [x + 30, 0, "the guide", style, 4, [[0, 9, 0]], " "],
+      [x, 20, "or these notes", 0, 14, [[9, 14, 1]]],
+    ];
+    const shown = () => text.children.map((run) => [run.className, run.style.left, run.textContent]);
+    draw(runs(1, 0), links);
+    assert.deepEqual(shown(), [
+      ["nsh-run plain", "0px", "see "],
+      ["nsh-run link", "30px", "the guide"],
+      ["nsh-run plain", "0px", "or these notes"],
+    ]);
+    const had = nodes();
+    draw(runs(2, 5), links);
+    assert.deepEqual(shown(), [
+      ["nsh-run plain", "5px", "see "],
+      ["nsh-run hovered", "35px", "the guide"],
+      ["nsh-run plain", "5px", "or these notes"],
+    ]);
+    const kept = nodes();
+    assert.ok(kept.length === had.length && kept.every((node, i) => node === had[i]), "the same nodes");
+    // Words that come after its links get a run of their own.
+    draw([...runs(2, 5), [5, 40, "and more", 0, 28]], links);
+    assert.equal(text.children.at(-1).textContent, "and more");
+    assert.ok(had.every((node) => text.contains(node)), "the nodes before the new words");
+  });
+});
+
+test("a link's element stays in the page as the runs of its text are made again", () => {
+  drawnText(({ text, draw, links }) => {
+    const record = [[10, ["onPress", "onMouseEnter", "onMouseLeave"], 1, "https://example.com/guide"]];
+    // A link with no style of its own is in the run of the words around it;
+    // its `hover:` style splits the run.
+    const plain = [[0, 0, "see the guide now", 0, 0, [[4, 13, 0]]]];
+    const hovered = [[0, 0, "see ", 0, 0], [30, 0, "the guide", 2, 4, [[0, 9, 0]]], [90, 0, " now", 0, 13]];
+    draw(plain, record);
+    const [link] = links();
+    const words = link.firstChild;
+    const drawnAs = (runs, backgrounds) => {
+      draw(runs, record, backgrounds);
+      assert.equal(text.textContent, "see the guide now");
+      const now = links();
+      assert.ok(now.length === 1 && now[0] === link, "the same element, once");
+      assert.ok(link.firstChild === words, "the same text node");
+    };
+    drawnAs(hovered);
+    drawnAs(hovered, [[30, 0, 60, 20, 4, "yellow"]]);
+    drawnAs(plain);
+    // Over two lines it has a second element, which goes as one line holds it.
+    draw([[0, 0, "see the", 0, 0, [[4, 7, 0]], " "], [0, 20, "guide now", 0, 8, [[0, 5, 0]]]], record);
+    assert.deepEqual(links().map((part) => [part === link, part.textContent]), [[true, "the"], [false, "guide"]]);
+    draw(plain, record);
+    assert.deepEqual(links().map((part) => [part === link, part.textContent]), [[true, "the guide"]]);
+    // Cut off by a line limit, it has none.
+    draw(hovered, record);
+    draw([hovered[0]], record);
+    assert.deepEqual([text.textContent, text._links[0].parts.length], ["see ", 0]);
+  });
+});
+
+test("another link, or one drawn as another element, has a new element; the link beside it keeps its own", () => {
+  drawnText(({ draw, links }) => {
+    const runs = [[0, 0, "guide and notes", 0, 0, [[0, 5, 0], [10, 15, 1]]]];
+    const drawn = (guide) => {
+      draw(runs, [guide, [11, ["onPress"], 1]]);
+      return links();
+    };
+    let [guide, notes] = drawn([10, ["onPress"], 1]);
+    for (const [tag, record] of [
+      ["a", [10, ["onPress"], 1, "https://example.com/guide"]],
+      ["span", [10, ["onPress"], 1]],
+      ["span", [12, ["onPress"], 1]],
+    ]) {
+      const [next, beside] = drawn(record);
+      assert.deepEqual([next.localName, next._link.node], [tag, record[0]]);
+      assert.ok(next !== guide, "a new element");
+      assert.ok(beside === notes, "the notes' own");
+      guide = next;
+    }
+  });
+});
+
+test("a link's kept element has what the link says now", () => {
+  const whole = [[0, 0, "the guide, notes", 0, 0, [[0, 9, 0], [11, 16, 1]]]];
+  const split = [[0, 0, "the guide", 1, 0, [[0, 9, 0]]], [60, 0, ", notes", 0, 9, [[2, 7, 1]]]];
+  // In place, and with its runs made again.
+  for (const runs of [whole, split]) {
+    drawnText(({ text, draw, links, heard }) => {
+      const said = () => links().map((part) =>
+        [part.getAttribute("href"), part.getAttribute("role"), part.tabIndex, part.classes.has("nsh-link")]);
+      draw(whole, [[10, ["onPress"], 0, "https://example.com/old"], [11, ["onPress"], 0]]);
+      const [guide, notes] = links();
+      assert.deepEqual(said(), [["https://example.com/old", null, -1, true], [null, "link", undefined, true]]);
+      assert.deepEqual(Object.keys(text.listeners), []);
+      draw(runs, [[10, ["onPress"], 1, "https://example.com/new"], [11, ["onMouseEnter"], 0]]);
+      const now = links();
+      assert.ok(now[0] === guide && now[1] === notes, "the same elements");
+      assert.deepEqual(said(), [["https://example.com/new", null, 0, true], [null, null, undefined, false]]);
+      // The text listens to what no link of it asked for before.
+      guide.focus();
+      text.listeners.pointerover({ type: "pointerover", pointerType: "mouse", target: notes });
+      assert.deepEqual(heard, ["10 onFocus", "11 onMouseEnter"]);
+    });
+  }
+});
+
+test("a link's element keeps the keyboard focus as its text is drawn again, until it is no stop", () => {
+  const whole = [[0, 0, "see the guide", 0, 0, [[4, 13, 0]]]];
+  const split = [[0, 0, "see ", 0, 0], [30, 0, "the guide", 2, 4, [[0, 9, 0]]]];
+  const guide = (stop) => [[10, ["onPress"], stop, "https://example.com/guide"]];
+  // In place, and with its runs made again.
+  for (const runs of [whole, split]) {
+    drawnText(({ draw, links, heard }) => {
+      draw(whole, guide(1));
+      const [link] = links();
+      link.focus();
+      draw(runs, guide(1));
+      assert.ok(document.activeElement === link, "the same element has the focus");
+      assert.ok(link.classes.has("nsh-link-focus"), "with its ring");
+      assert.deepEqual(heard, ["10 onFocus"], "and never lost it");
+      draw(runs, guide(0));
+      assert.ok(document.activeElement === null && !link.classes.has("nsh-link-focus"));
+      assert.deepEqual(heard, ["10 onFocus", "10 onBlur"]);
+    });
   }
 });
 
@@ -15072,7 +15299,6 @@ test("cursive edge joiners wrap DOM runs and links while keeping aria-label and 
     for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
   });
   globalThis.document = runDocument("https://site.test/app/");
-  globalThis.document.createTextNode = (s) => ({ nodeType: 3, data: String(s) });
 
   const { player } = fakePlayer();
   player.siteBase = "https://site.test/app/";
@@ -15186,9 +15412,9 @@ test("cursive edge joiners wrap DOM runs and links while keeping aria-label and 
     3,
   );
   assert.equal(runMidLink.textContent, "\u200dقطار\u200d");
-  assert.equal(runMidLink.childNodes[0], "\u200dق");
+  assert.equal(runMidLink.childNodes[0].textContent, "\u200dق");
   assert.equal(runMidLink.childNodes[1].textContent, "طا");
-  assert.equal(runMidLink.childNodes[2], "ر\u200d");
+  assert.equal(runMidLink.childNodes[2].textContent, "ر\u200d");
 
   // 4. `selectedText` and `selectionStart` strip synthetic leading/trailing U+200D,
   // preserve user-authored emoji ZWJs (`👨‍👩‍👧‍👦`), and keep `_copyTexts` aligned.
