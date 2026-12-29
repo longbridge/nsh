@@ -95,7 +95,7 @@ pub use self::apply::{PropRuns, TakenOps};
 #[doc(hidden)]
 pub use self::components::set_part_requester;
 use self::{
-    layout_tree::LayoutTree,
+    layout_tree::{InlineMargin, LayoutTree},
     list::{ExtraKind, Follow, ListState, PendingScroll, PinTarget},
     phases::{Phase, PhaseClock},
 };

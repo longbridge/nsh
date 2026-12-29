@@ -728,6 +728,10 @@ impl<M: TextEngine> Core<M> {
                 _ => {
                     if let Some(l) = child.layout {
                         let (size, margin) = self.attachment_box(l);
+                        let size = crate::geometry::size_pt(
+                            (size.width + margin.horizontal_axis_sum()).max(0.0),
+                            (size.height + margin.vertical_axis_sum()).max(0.0),
+                        );
                         let in_line = parts.in_line.next().expect("attachment of the text");
                         debug_assert_eq!(in_line.key, c);
                         if let Some(baseline) = in_line.baseline {
@@ -756,6 +760,19 @@ impl<M: TextEngine> Core<M> {
                         } else {
                             align
                         };
+                        // Negative margins can put its own baseline outside
+                        // its margin box, where engines stop: the rest is a
+                        // shift.
+                        let shift = match in_line.baseline {
+                            Some(b)
+                                if align == VerticalAlign::Baseline
+                                    && (margin.top < 0.0 || margin.bottom < 0.0) =>
+                            {
+                                let b = b.0 + margin.top;
+                                shift + Points(b - b.clamp(0.0, size.height.0))
+                            }
+                            _ => shift,
+                        };
                         parts.alignments.set_shift(out.len_utf16(), shift);
                         // Engines shift it by its alignments' shift alone:
                         // its placeholder's run is not shifted again.
@@ -763,15 +780,7 @@ impl<M: TextEngine> Core<M> {
                             baseline_shift: Points::ZERO,
                             ..style
                         };
-                        parts.alignments.push(
-                            out,
-                            crate::geometry::size_pt(
-                                (size.width + margin.horizontal_axis_sum()).max(0.0),
-                                (size.height + margin.vertical_axis_sum()).max(0.0),
-                            ),
-                            align,
-                            style,
-                        );
+                        parts.alignments.push(out, size, align, style);
                     }
                 }
             }
@@ -987,7 +996,21 @@ impl<M: TextEngine> Core<M> {
             if dirty {
                 let before = self.layout.unrounded_layout(layout).margin;
                 self.layout_attachment(a, layout, width);
-                unplaced |= created && self.layout.unrounded_layout(layout).margin != before;
+                let now = self.layout.unrounded_layout(layout).margin;
+                if now != before {
+                    unplaced |= created;
+                    // A text sized by the view was as wide as it was with its
+                    // old margins, which wider ones would take from the view:
+                    // it is fitted again in the width the text then has.
+                    if now.horizontal_axis_sum() > before.horizontal_axis_sum()
+                        && width.is_some()
+                        && let Some(l) = block_layout
+                        && self.layout.style(l).size.width.is_auto()
+                    {
+                        self.text_cx(l).attachment_width = None;
+                        self.layout_attachment(a, layout, None);
+                    }
+                }
             }
             if created && (dirty || new) {
                 // Its own frame follows the text; its subtree's now.
@@ -1074,7 +1097,9 @@ impl<M: TextEngine> Core<M> {
         self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
         resized = resized || moved && self.baselines_moved(key, l);
         if resized {
-            self.mark(key, dirty::TEXT_BUILD);
+            // Mounted also where the text comes out equal, as when a view gives
+            // its margins what they grew by: its final layout is still to be made.
+            self.mark(key, dirty::TEXT_BUILD | dirty::TEXT_MOUNT);
             self.attachments_resized = true;
         }
         resized
@@ -1132,9 +1157,16 @@ impl<M: TextEngine> Core<M> {
             let before = self.layout.unrounded_layout(layout).margin;
             (before, self.inline_margin(layout, width))
         });
-        let margin_x = margins.map_or(0.0, |(_, now)| now.horizontal_axis_sum());
-        if !fits || !self.fit_attachment_box(layout, width, margin_x, max_w) {
-            self.layout_root(layout, attachment_space(width));
+        if !fits || !self.fit_attachment_box(layout, width, margins.map(|m| m.1), max_w) {
+            // It takes all that its margins leave: those its line keeps, where
+            // the layout takes them between pixels.
+            let space = match margins {
+                Some((_, now)) if fits => {
+                    width.map(|w| w + now.laid_x - now.kept.horizontal_axis_sum())
+                }
+                _ => width,
+            };
+            self.layout_root(layout, attachment_space(space));
         }
         if let Some((_, now)) = margins {
             self.layout.set_inline_margin(layout, now);
@@ -1148,7 +1180,7 @@ impl<M: TextEngine> Core<M> {
         };
         LaidOut {
             shares,
-            margins_changed: margins.is_some_and(|(before, now)| before != now),
+            margins_changed: margins.is_some_and(|(before, now)| before != now.kept),
         }
     }
 
@@ -1165,26 +1197,29 @@ impl<M: TextEngine> Core<M> {
     /// [`LayoutTree::inline_margin`], apart from [`Self::layout_attachment`]:
     /// few attachments have margins.
     #[inline(never)]
-    fn inline_margin(&self, layout: LayoutId, width: Option<f32>) -> taffy::Rect<f32> {
+    fn inline_margin(&self, layout: LayoutId, width: Option<f32>) -> InlineMargin {
         self.layout.inline_margin(layout, width, self.frame_ratio())
     }
 
     /// Lays out the box of an attachment whose own width is auto to fit its
     /// content, as an `inline-block` does: at its max-content width where that
-    /// fits in what its margins (`margin_x`) leave of its text's content width
-    /// `width` and in its maximum `max_w`. Returns false if it does not fit in
-    /// the former: its box then takes all of that, and its content wraps.
+    /// fits in what its margins leave of its text's content width `width` and
+    /// in its maximum `max_w`. Returns false if it does not fit in the former:
+    /// its box then takes all of that, and its content wraps.
     fn fit_attachment_box(
         &mut self,
         layout: LayoutId,
         width: Option<f32>,
-        margin_x: f32,
+        margin: Option<InlineMargin>,
         max_w: Option<f32>,
     ) -> bool {
         use taffy::{MaybeResolve, ResolveOrZero};
 
+        let margin_x = margin.map_or(0.0, |m| m.kept.horizontal_axis_sum());
+        // The box of a holder is around the margins of what it shows.
+        let inside_x = margin.map_or(0.0, |m| if m.inside { m.laid_x } else { 0.0 });
         self.layout_root(layout, attachment_space(None));
-        let laid_width = self.layout.unrounded_layout(layout).size.width;
+        let laid_width = self.layout.unrounded_layout(layout).size.width - inside_x;
         let available_w = width.map(|w| (w - margin_x).max(0.0));
         if let Some(max_w) = max_w {
             let style = self.layout.style(layout);
@@ -1203,7 +1238,7 @@ impl<M: TextEngine> Core<M> {
             let upper = available_w.map_or(max_w, |w| max_w.min((w - content_inset).max(0.0)));
             let cap = min_w.map_or(upper, |min| upper.max(min));
             if laid_width >= cap + content_inset {
-                self.layout_root_with_width(layout, cap, attachment_space(width));
+                self.layout_root_with_width(layout, cap + inside_x, attachment_space(width));
                 return true;
             }
         }

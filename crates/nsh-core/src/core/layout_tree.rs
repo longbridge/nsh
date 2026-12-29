@@ -1649,30 +1649,65 @@ impl<C> LayoutTree<C> {
         node: NodeId,
         width: Option<f32>,
         ratio: Size<f32>,
-    ) -> Rect<f32> {
-        if self.displays_none(node) {
-            return Rect::zero();
+    ) -> InlineMargin {
+        let shown = self.laid_out(node);
+        let inside = shown != node;
+        if self.displays_none(node) || self.displays_none(shown) {
+            return InlineMargin {
+                kept: Rect::zero(),
+                laid_x: 0.0,
+                inside,
+            };
         }
-        let style = &self.nodes[key(self.laid_out(node))].style;
-        if let Some(grid) = self.grid() {
-            return terminal_layout::inline_margin(grid, style, width);
-        }
+        let style = &self.nodes[key(shown)].style;
         let margin = style.margin.resolve_or_zero(width, |_, _| 0.0);
-        let round = super::text_measure::round;
-        Rect {
-            left: round(margin.left, ratio.width),
-            right: round(margin.right, ratio.width),
-            top: round(margin.top, ratio.height),
-            bottom: round(margin.bottom, ratio.height),
+        let laid_x = margin.horizontal_axis_sum();
+        if let Some(grid) = self.grid() {
+            let kept = terminal_layout::inline_margin(grid, style, width);
+            return InlineMargin {
+                kept,
+                // Only that of the root itself is taken in points.
+                laid_x: if inside {
+                    kept.horizontal_axis_sum()
+                } else {
+                    laid_x
+                },
+                inside,
+            };
+        }
+        // Both sides together are rounded once: two half pixels take one.
+        let sides = |before: f32, after: f32, ratio: f32| {
+            let first = super::text_measure::round(before, ratio);
+            (
+                first,
+                super::text_measure::round(before + after, ratio) - first,
+            )
+        };
+        let (left, right) = sides(margin.left, margin.right, ratio.width);
+        let (top, bottom) = sides(margin.top, margin.bottom, ratio.height);
+        InlineMargin {
+            kept: Rect {
+                left,
+                right,
+                top,
+                bottom,
+            },
+            laid_x,
+            inside,
         }
     }
 
     /// Keeps `margin` ([`Self::inline_margin`]) as that of `node`'s last
-    /// layout, in place of what laying it out as a root made of it.
+    /// layout, in place of what laying it out as a root made of it: a holder
+    /// is then as large as the view it shows, without that one's margins.
     #[inline(never)]
-    pub(crate) fn set_inline_margin(&mut self, node: NodeId, margin: Rect<f32>) {
-        let layout = *self.unrounded_layout(node);
-        self.set_unrounded(node, Layout { margin, ..layout });
+    pub(crate) fn set_inline_margin(&mut self, node: NodeId, margin: InlineMargin) {
+        let mut layout = *self.unrounded_layout(node);
+        layout.margin = margin.kept;
+        if margin.inside {
+            layout.size = self.unrounded_layout(self.laid_out(node)).size;
+        }
+        self.set_unrounded(node, layout);
     }
 
     /// Whether the maximum width of the box of `node` is a percentage that
@@ -1755,6 +1790,19 @@ impl<C> LayoutTree<C> {
         n.measured = None;
         n.cache.clear_measures();
     }
+}
+
+/// The margins of a view in a line of text ([`LayoutTree::inline_margin`]).
+#[derive(Clone, Copy)]
+pub(crate) struct InlineMargin {
+    /// What its line keeps for them.
+    pub(crate) kept: Rect<f32>,
+    /// What laying it out takes of its width for them: not on whole pixels,
+    /// nor on Cells.
+    pub(crate) laid_x: f32,
+    /// They are of the view a holder shows, whose box is laid out around
+    /// them.
+    pub(crate) inside: bool,
 }
 
 /// A view in a line of text ([`LayoutTree::inline_box`]).

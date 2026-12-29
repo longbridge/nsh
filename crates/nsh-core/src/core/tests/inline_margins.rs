@@ -2,6 +2,7 @@
 //! box, which the view is placed in and shrinks to fit with.
 
 use super::*;
+use crate::{Prop, element::Registry, prelude::*};
 
 const TEXT: NodeId = 2;
 const VIEW: NodeId = 10;
@@ -250,6 +251,37 @@ fn a_margin_that_changes_sides_moves_the_view() {
     }
 }
 
+/// Margins a view gets later widen the text sized by it, as if it had them
+/// from the start, and taken off it is as it was.
+#[test]
+fn margins_that_change_widen_the_text_too() {
+    let view = "flex-row max-w-[240px]";
+    for before in ["", "ab"] {
+        let shown = |margin: &str| {
+            paragraph(
+                crate::ApproxTextEngine,
+                "items-start",
+                "",
+                before,
+                &format!("{view} {margin}"),
+                "hello world",
+            )
+        };
+        let frames = |batch: &MountBatch| [TEXT, VIEW, LABEL].map(|id| frame(batch, id));
+        let (mut c, mut sent) = shown("");
+        for margin in ["mx-2", "ml-3 mr-1", "mx-6", "ml-1", ""] {
+            apply(&mut c, vec![class_op(VIEW, &format!("{view} {margin}"))]);
+            // Frames that stay are not sent again.
+            sent.items.extend(settled(&mut c).items);
+            assert_eq!(
+                frames(&sent),
+                frames(&shown(margin).1),
+                "{before:?} {margin:?}"
+            );
+        }
+    }
+}
+
 /// Percentages are of the text's width, also as it changes.
 #[test]
 fn percentage_margins_are_of_the_texts_width() {
@@ -316,4 +348,131 @@ fn margins_are_cells_in_a_terminal() {
     assert_eq!(kept(&batch).0, 40.0);
     let (x, _, width, _) = frame(&batch, VIEW);
     assert_eq!((x, width), (24.0, 16.0));
+}
+
+/// Its own box only holds the one with the margins, which is laid out in
+/// its place.
+#[component]
+fn HeldBadge() -> impl IntoElement {
+    view().child(
+        view()
+            .w(px(30.0))
+            .h(px(20.0))
+            .ml(px(8.0))
+            .mr(px(4.0))
+            .mt(px(2.0)),
+    )
+}
+
+#[component]
+fn Badge() -> impl IntoElement {
+    view()
+        .w(px(30.0))
+        .h(px(20.0))
+        .ml(px(8.0))
+        .mr(px(4.0))
+        .mt(px(2.0))
+}
+
+#[component]
+fn FractionalBadge() -> impl IntoElement {
+    let label = text("hello world").text_size(px(10.0));
+    view().child(view().ml(px(4.2)).mr(px(4.2)).child(label))
+}
+
+#[component]
+fn HiddenBadge() -> impl IntoElement {
+    view().child(view().w(px(30.0)).h(px(20.0)).ml(px(8.0)).hidden())
+}
+
+/// The margins of what a component draws count once, whichever box the
+/// layout gives them to.
+#[test]
+fn a_components_margins_count_once() {
+    fn of<C: crate::element::Component>(
+        around: &str,
+    ) -> (Core<crate::ApproxTextEngine>, MountBatch) {
+        let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+        c.set_tokens(crate::element::tokens::sample());
+        let mut registry = Registry::new();
+        registry.register::<C>();
+        c.set_components(registry);
+        let mut ops = Vec::new();
+        ops.extend(create(1000, Tag::View, around));
+        ops.extend(create(TEXT, Tag::Text, "text-[10px]"));
+        // Rust's nodes have the odd ids.
+        ops.extend([raw(4, "ab"), insert(TEXT, 4)]);
+        ops.push(Op::Create {
+            id: VIEW,
+            tag: Tag::View,
+        });
+        ops.push(Op::SetProp {
+            id: VIEW,
+            prop: Prop::Component(std::any::type_name::<C>().into()),
+        });
+        ops.extend([
+            insert(TEXT, VIEW),
+            insert(1000, TEXT),
+            insert(ROOT_ID, 1000),
+        ]);
+        apply(&mut c, ops);
+        let batch = settled(&mut c);
+        (c, batch)
+    }
+    for around in ["", "items-start"] {
+        for (_, batch) in [of::<Badge>(around), of::<HeldBadge>(around)] {
+            assert_eq!(kept(&batch), (42.0, 22.0), "{around:?}");
+            assert_eq!(frame(&batch, VIEW), (19.0, 2.0, 30.0, 20.0), "{around:?}");
+        }
+        // The same as with the box in the text itself.
+        let (_, batch) = of::<FractionalBadge>(around);
+        let (_, plain) = paragraph(
+            crate::ApproxTextEngine,
+            around,
+            "",
+            "ab",
+            "mx-[4.2px]",
+            "hello world",
+        );
+        assert_eq!(kept(&batch), kept(&plain), "{around:?}");
+        assert_eq!(frame(&batch, VIEW), frame(&plain, VIEW), "{around:?}");
+        let (_, batch) = of::<HiddenBadge>(around);
+        assert_eq!(kept(&batch), (0.0, 0.0), "{around:?}");
+    }
+}
+
+/// Negative vertical margins take room from the line, not the view's text
+/// from the baseline.
+#[test]
+fn negative_vertical_margins_keep_the_text_on_the_baseline() {
+    // The label is as tall as the line, whose ascent is 12: on its baseline
+    // the view is at the top, or a top margin below it.
+    for (view, top) in [
+        ("", 0.0),
+        ("-mb-2", 0.0),
+        ("-mt-5", 0.0),
+        ("-mt-4 -mb-1", 0.0),
+        ("-my-1", 0.0),
+        ("mt-2 -mb-3", 8.0),
+    ] {
+        let (_, batch) = paragraph(crate::ApproxTextEngine, "", "", "ab", view, "hi");
+        assert_eq!(frame(&batch, VIEW).1, top, "{view}");
+    }
+}
+
+/// A view that wraps beside margins between pixels fills its line, and no
+/// pixel more.
+#[test]
+fn a_view_that_wraps_beside_margins_between_pixels_fits_the_line() {
+    for margin in ["mx-[4.3px]", "mx-[5%]", "ml-[0.5px] mr-[0.4px]"] {
+        let (_, batch) = paragraph(
+            crate::ApproxTextEngine,
+            "",
+            "w-[203px]",
+            "ab",
+            margin,
+            &"xxx ".repeat(20),
+        );
+        assert_eq!(kept(&batch).0, 203.0, "{margin}");
+    }
 }
