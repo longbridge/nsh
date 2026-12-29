@@ -96,7 +96,9 @@ keystroke, a paste, a command, an IME commit. `EditorState::apply_transaction` a
 
 Positions are ProseMirror's linear positions: a text counts its length, a leaf node one, a node with content its two
 boundaries. Text lengths are UTF-16 code units, as the platforms' text systems and JS count them (texts are stored as
-UTF-8; `model::utf16_to_byte` converts). Commands and the view move by grapheme clusters, never inside one, and never
+UTF-8; `model::utf16_to_byte` converts). A single logical step keeps the UTF-16 offset
+at the converted byte boundary and counts only the units between it and the new stop. The grapheme cursor
+still sees the whole paragraph for context. Commands and the view move by grapheme clusters, never inside one, and never
 split a surrogate pair. An exception is a Backspace key in a script typed a code point per key (Hebrew,
 Arabic and the scripts beside them up to U+08FF, the Indic scripts from Devanagari to Sinhala, Thai, Lao,
 Tibetan, Myanmar, Khmer): it takes the code point before the caret alone (a vowel sign, a virama, the last
