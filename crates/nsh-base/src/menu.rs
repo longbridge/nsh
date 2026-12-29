@@ -1532,9 +1532,9 @@ impl Items {
     /// of an item that leaves alone, not of all of them leaving with what
     /// holds them (a view of results the app takes out but keeps): following
     /// that would cost every panel that opens or closes. While one of them
-    /// has the focus they have not left.
+    /// has the focus they have not left, and a menu that just opened has none.
     fn placed(&self) -> bool {
-        self.focused.get_untracked().is_some()
+        self.focused.get_untracked().is_some() || self.list.borrow().is_empty()
     }
 
     /// Has the order watch look at which items are in the tree at the end of
