@@ -323,7 +323,8 @@ struct BarsInSight<'a> {
     views: &'a FxHashMap<NodeId, NshView>,
     /// The views around the bar looked at last, the root first, each with the
     /// part of its plane that will be in sight: left, top, right, bottom.
-    /// `None` under a transform or zoom, where only the whole way up counts.
+    /// `None` under a zoom or a transform that does more than move, where only
+    /// the whole way up counts.
     around: Vec<(NodeId, &'a NshView, Sight)>,
 }
 
@@ -361,8 +362,18 @@ impl<'a> BarsInSight<'a> {
         };
         let (parent, sight) = self.inside(parent)?;
         let [left, top, right, bottom] = sight?;
-        let ((x, y), zoom, own) = view.state().place_in(&parent.state(), true);
-        (zoom == 1.0 && own.is_none()).then_some([left - x, top - y, right - x, bottom - y])
+        let ((mut x, mut y), zoom, own) = view.state().place_in(&parent.state(), true);
+        if zoom != 1.0 {
+            return None;
+        }
+        if let Some(own) = own {
+            if own.category() != gsk::TransformCategory::_2dTranslate {
+                return None;
+            }
+            let (dx, dy) = own.to_translate();
+            (x, y) = (x + dx, y + dy);
+        }
+        Some([left - x, top - y, right - x, bottom - y])
     }
 
     /// View `id` and the part of its plane in sight. `None` for one gone from
@@ -377,7 +388,7 @@ impl<'a> BarsInSight<'a> {
         let mut sight = self.sight(view);
         let state = view.state();
         if let Some([left, top, right, bottom]) = &mut sight
-            && state.clips()
+            && state.clips_at(true)
         {
             let size = state.size_at(true);
             (*left, *top) = (left.max(0.0), top.max(0.0));

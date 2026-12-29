@@ -310,12 +310,19 @@ impl ViewState {
     /// `overflow`, its kind, or a shared element's move
     /// ([`nsh_core::transition::Live::clips_content`]).
     pub(crate) fn clips(&self) -> bool {
+        self.clips_at(false)
+    }
+
+    /// [`ViewState::clips`], or whether it does at `rest`: a running move may
+    /// clip only until it ends.
+    #[inline]
+    pub(crate) fn clips_at(&self, rest: bool) -> bool {
         self.style.overflow_hidden
             || matches!(
                 self.kind,
                 ViewKind::Scroll | ViewKind::Image | ViewKind::Stack | ViewKind::Input
             )
-            || self.live.as_ref().is_some_and(|l| l.clips_content())
+            || (!rest && self.live.as_ref().is_some_and(|l| l.clips_content()))
     }
 
     /// True if its border is drawn over its children. A border is under them,
@@ -1811,7 +1818,7 @@ impl NshView {
             }
             let clip = {
                 let p = parent.state();
-                p.clips().then(|| p.size_at(rest))
+                p.clips_at(rest).then(|| p.size_at(rest))
             };
             if let (Some(clip), None) = (clip, &turned) {
                 left = left.max(-at.0);
