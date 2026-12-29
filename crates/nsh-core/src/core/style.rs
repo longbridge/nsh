@@ -137,7 +137,10 @@ impl<M: TextEngine> Core<M> {
             pending,
             perspective,
         } = style;
-        view.normalize_overflow(self.nodes[key as usize].kind == Kind::Native);
+        // Only a native component takes an explicit `overflow: "visible"`.
+        if view.overflow_visible && self.nodes[key as usize].kind != Kind::Native {
+            view.overflow_visible = false;
+        }
         if animated
             .iter()
             .any(|(p, _)| matches!(p, AnimationProp::BackgroundColor))

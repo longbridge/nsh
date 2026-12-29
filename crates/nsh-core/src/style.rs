@@ -1837,14 +1837,6 @@ impl ViewStyle {
             ..CornerRadii::circular(radii)
         }
     }
-
-    /// Drops the explicit `overflow: "visible"` marker on anything but a
-    /// native component, where it equals unset.
-    pub(crate) fn normalize_overflow(&mut self, native: bool) {
-        if !native {
-            self.overflow_visible = false;
-        }
-    }
 }
 
 impl Default for ViewStyle {
