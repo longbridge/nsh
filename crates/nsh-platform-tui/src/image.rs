@@ -16,9 +16,10 @@
 //!   terminal draws the image part in each such Cell, so clipping,
 //!   scrolling, overlays and ratatui's diff all work on ordinary Cells.
 //!   Transmissions go out ahead of the frame's first Cell
-//!   ([`crate::MeasuredBackend`]). A view whose picture changes keeps the
-//!   one on screen until the next is encoded, then sends it under the same
-//!   id: the terminal replaces it in place and the Cells stay as they are.
+//!   ([`crate::MeasuredBackend`]). A view whose picture changes to one in
+//!   memory keeps the one on screen until the next is encoded, then sends it
+//!   under the same id: the terminal replaces it in place and the Cells stay
+//!   as they are. One whose next picture has to load is cleared first.
 //!   A placement no longer drawn by its view is deleted with the image's
 //!   data.
 //!
@@ -504,7 +505,9 @@ impl Drop for Placement {
 impl ImageView {
     /// Sets the view's source (`MountItem::Image`); a new source drops what
     /// the previous one showed and loads when the view is next drawn. Its
-    /// kitty placement stays on screen until the new picture replaces it.
+    /// kitty placement stays on screen until the new picture replaces it
+    /// when the new source has its bytes in hand ([`ImageSource::data`]: an
+    /// animation drawn by the app), and goes at once otherwise.
     pub(crate) fn set(
         &mut self,
         source: Option<ImageSource>,
@@ -522,7 +525,9 @@ impl ImageView {
             self.shown = None;
             self.failed = false;
             self.blocks = None;
-            if self.source.is_none() {
+            // One that has its bytes shows in a frame or two. One to load may
+            // take seconds, in which the old picture would stand for it.
+            if self.source.as_ref().is_none_or(|s| s.data.is_none()) {
                 self.unplace();
             }
         }

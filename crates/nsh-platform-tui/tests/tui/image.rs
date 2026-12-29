@@ -281,6 +281,40 @@ fn a_kitty_picture_goes_when_the_next_source_fails() {
     assert_eq!(frames.last().unwrap(), " ");
 }
 
+/// A red picture, then one of a server that takes the request and never
+/// answers.
+#[derive(Clone, PartialEq, Props)]
+struct SlowProps {
+    next: String,
+}
+
+#[component]
+fn Slow(props: SlowProps) -> impl IntoElement {
+    let source = signal(PNG.to_owned());
+    let next = props.next;
+    set_timeout(std::time::Duration::from_millis(150), move || {
+        source.set(next)
+    });
+    image(move || source.get())
+        .object_fit(ResizeMode::Stretch)
+        .w(px(80.0))
+        .h(px(16.0))
+}
+
+#[test]
+fn a_kitty_picture_goes_at_once_when_the_next_source_has_to_load() {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let next = format!("http://{}/slow.png", server.local_addr().unwrap());
+    let deleted = |commands: &str| commands.contains("a=d,d=I,i=1,");
+    // `play` gives up long before a request without an answer fails.
+    let (frames, commands) = play(
+        Root::new::<Slow>(move || SlowProps { next: next.clone() }),
+        deleted,
+    );
+    assert_eq!(commands.matches("a=T,U=1").count(), 1, "{commands:?}");
+    assert_eq!(frames.last().unwrap(), " ");
+}
+
 #[component]
 fn Missing() -> impl IntoElement {
     let error = signal(String::new());
