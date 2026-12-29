@@ -8964,6 +8964,107 @@ test("a reload whose app shows only its root keeps the entry as its first", (t) 
   assert.equal(tab.at, 2);
 });
 
+test("a reload whose app shows its root first keeps the number of entries", (t) => {
+  const { tab, load, show, land, urls } = reloadingTab(t);
+  load();
+  show(0, "/");
+  show(1, "/a");
+  show(2, "/b");
+  for (let reload = 0; reload < 2; reload++) {
+    // The app writes its root's address, then pushes the pages one by one.
+    load();
+    show(0, "/");
+    assert.deepEqual(tab.steps, [-2]);
+    // Pages that come before the step back lands wait for it.
+    show(1, "/a");
+    assert.deepEqual(urls(), ["/", "/a", "/b"]);
+    land();
+    show(1, "/a");
+    show(2, "/b");
+    assert.deepEqual(urls(), ["/", "/a", "/b"]);
+    assert.deepEqual(tab.entries.map((e) => e.state.nsh), [0, 1, 2]);
+    assert.equal(tab.at, 2);
+  }
+});
+
+test("a reload that shows fewer pages goes back to the entry as deep as they are", (t) => {
+  const { tab, app, load, show, traverse, land, urls } = reloadingTab(t);
+  // Two dialogs over the root, all at one address; one opens again.
+  load();
+  show(1);
+  show(2);
+  load();
+  show(1);
+  assert.deepEqual(tab.steps, [-1]);
+  land();
+  assert.equal(tab.at, 1);
+  assert.equal(history.state.nsh, 1);
+  assert.equal(tab.entries.length, 3);
+  // The first back closes the dialog.
+  traverse(0);
+  assert.equal(app.depth, 0);
+  // A page shown without the one that was under it keeps its address.
+  show(1, "/a");
+  show(2, "/a/b");
+  const player = load();
+  show(1);
+  land();
+  player.syncHistory();
+  assert.equal(tab.at, 1);
+  assert.deepEqual(urls(), ["/", "/a/b", "/a/b"]);
+});
+
+test("pages that come after the root of a reload take its entries when they belong over that root", (t) => {
+  const { tab, load, show, urls } = reloadingTab(t);
+  globalThis.navigation = {
+    addEventListener() {},
+    get currentEntry() { return { index: tab.at }; },
+    entries: () => tab.entries.map((e, index) => ({ index, url: e.url, sameDocument: true })),
+  };
+  load();
+  show(1, "/a");
+  // Pages with their address, after a root that set none.
+  load();
+  show(0);
+  show(1, "/a");
+  assert.deepEqual(urls(), ["/", "/a"]);
+  // A wide layout shows `/a` beside its root, and a dialog opens over them:
+  // closed, it leaves the address of `/a`, not the one under it.
+  load();
+  show(0, "/a");
+  show(1);
+  assert.deepEqual(urls(), ["/", "/a", "/a"]);
+  // A dialog over a root of the address shown takes its entry again.
+  load();
+  show(0);
+  show(1);
+  assert.deepEqual(urls(), ["/", "/a", "/a"]);
+  // Without the Navigation API the address under it is not known.
+  globalThis.navigation = undefined;
+  load();
+  show(0);
+  show(1);
+  assert.deepEqual(urls(), ["/", "/a", "/a", "/a"]);
+});
+
+test("an address pushed, or a page a press opens, over the root of a reload goes after the entry", (t) => {
+  const { tab, load, show, urls } = reloadingTab(t);
+  load();
+  show(1, "/a");
+  const player = load();
+  show(0);
+  player.pageUrlPush = true;
+  show(0, "/tab");
+  assert.deepEqual(tab.steps, []);
+  assert.deepEqual(urls(), ["/", "/a", "/tab"]);
+  // A screen reader's press is a click alone.
+  load();
+  show(0);
+  window.dispatchEvent(new Event("click"));
+  show(1, "/c");
+  assert.deepEqual(urls(), ["/", "/a", "/tab", "/c"]);
+});
+
 test("a forward the app shows goes on from the entry the browser is at", () => {
   const calls = [];
   const saved = { history: globalThis.history, location: globalThis.location };

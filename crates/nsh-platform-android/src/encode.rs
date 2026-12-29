@@ -2092,6 +2092,7 @@ fn input(e: &mut Encoded, c: &InputConfig) {
         KeyboardType::Url => 5,
         KeyboardType::Numeric => 6,
         KeyboardType::NumbersAndPunctuation => 7,
+        KeyboardType::AsciiCapable => 9,
     });
     e.int(match c.return_key {
         ReturnKeyType::Default => 0,
