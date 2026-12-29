@@ -2081,14 +2081,15 @@ final class Mounter {
 
     /**
      * The numbers a style transition moves, in its {@link Tween}: these, then those of the clip path. Its colors are the
-     * fill and the four borders.
+     * fill, the four borders and the outline.
      */
-    private static final int OPACITY = 0, TX = 1, TY = 2, SX = 3, SY = 4, ROTATE = 5, SKEW = 6, RADII = 7, WIDTHS = 11, CLIP = 15;
+    private static final int OPACITY = 0, TX = 1, TY = 2, SX = 3, SY = 4, ROTATE = 5, SKEW = 6,
+            RADII = 7, WIDTHS = 11, OUTLINE_WIDTH = 15, CLIP = 16;
 
     /** What a transition starts from. */
     private static final class Snapshot {
         final float[] numbers = new float[CLIP];
-        final int[] colors = new int[5];
+        final int[] colors = new int[6];
         /** The clip path on screen (mid-transition included), or null. */
         final float[] clipPath;
         final int clipKind;
@@ -2109,6 +2110,7 @@ final class Mounter {
         static void look(Decor decor, int[] colors) {
             colors[0] = decor.fill;
             System.arraycopy(decor.borderColors, 0, colors, 1, 4);
+            colors[5] = decor.outlineColor;
         }
 
         static void look(Decor decor, Dynamic d, float[] numbers) {
@@ -2122,6 +2124,7 @@ final class Mounter {
             if (decor == null) return;
             System.arraycopy(decor.radii, 0, numbers, RADII, 4);
             System.arraycopy(decor.borderWidths, 0, numbers, WIDTHS, 4);
+            numbers[OUTLINE_WIDTH] = decor.outlineWidth;
         }
     }
 
@@ -2160,7 +2163,7 @@ final class Mounter {
             System.arraycopy(from.clipPath, 0, starts, CLIP, clipTo.length);
             System.arraycopy(clipTo, 0, ends, CLIP, clipTo.length);
         }
-        int[] fills = new int[5];
+        int[] fills = new int[6];
         if (decor != null) Snapshot.look(decor, fills);
         final AnimatorTween tween = fx.transition(running, starts, ends, colors ? from.colors : fills, fills);
         if (running != null) running.cancel();
@@ -2171,9 +2174,11 @@ final class Mounter {
         Dynamic now = new Dynamic();
         Runnable show = () -> {
             if (decor != null) {
+                boolean wasOutlineVisible = decor.hasVisibleOutline();
                 if (colors) {
                     decor.fill = tween.color(0);
                     for (int i = 0; i < 4; i++) decor.borderColors[i] = tween.color(1 + i);
+                    decor.outlineColor = tween.color(5);
                     filled(v);
                 }
                 if (shape) {
@@ -2184,6 +2189,7 @@ final class Mounter {
                         decor.radii[i] = radius;
                         decor.borderWidths[i] = Decor.snapWidth(Math.max(0, tween.value(WIDTHS + i)));
                     }
+                    decor.outlineWidth = Decor.snapWidth(Math.max(0, tween.value(OUTLINE_WIDTH)));
                     if (corners) {
                         // Not in the delay, which holds them still.
                         cornersChanged(v, decor, a.isRunning());
@@ -2191,6 +2197,9 @@ final class Mounter {
                     // Same as above: the ripple's cached mask must follow the
                     // animated shape (e.g. the press corner morph).
                     rippleMaskDirty(id);
+                }
+                if (v instanceof Box && decor.hasVisibleOutline() != wasOutlineVisible) {
+                    ((Box) v).updateClip();
                 }
                 if (clip) {
                     for (int i = 0; i < clipNow.length; i++) clipNow[i] = tween.value(CLIP + i);
