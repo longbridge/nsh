@@ -84,7 +84,8 @@ impl RowWindow {
 
     /// The rows of a [`following`](Self::following) window over a viewport
     /// `fit` rows tall (rounded up): away from the ends of the rows as many
-    /// at every offset, moved no further than it takes.
+    /// at every offset, moved no further than it takes (several rows at once:
+    /// as far ahead as it reaches).
     ///
     /// The viewport's edges cross rows at different offsets, so between two
     /// rows one more is in view. A window made longer there would let a row
@@ -96,12 +97,29 @@ impl RowWindow {
         fit: usize,
         count: usize,
     ) -> Range<usize> {
+        let last = visible.start;
         let all = self.rows(visible, count);
         let len = all.len().min(fit + self.margin * 2);
         let w = self.window.get();
-        let start = w.start.clamp(all.start, all.end - len);
+        // Several rows at once give up the row behind: with the one ahead,
+        // the rows would come in nearer the viewport, where more of them are
+        // painted in their commit (`nsh-platform-macos`'s `raster.rs`), each
+        // batch's pictures a row larger. A single row moves no further than
+        // it takes, so that to and fro over its edge makes none.
+        let start = if last > w.last + 1 {
+            all.end - len
+        } else if last + 1 < w.last {
+            all.start
+        } else {
+            w.start.clamp(all.start, all.end - len)
+        };
         let end = start + len;
-        self.window.set(Window { start, end, ..w });
+        self.window.set(Window {
+            start,
+            end,
+            last,
+            ..w
+        });
         start..end
     }
 
@@ -235,12 +253,16 @@ mod tests {
         // Up: the same the other way, and nothing for a row it still has.
         assert_eq!(rows(5..46), 2..50);
         assert_eq!(rows(5..45), 1..49);
-        // A jump makes no row more either: it would take a slot more, and
-        // every row in view another slot.
-        assert_eq!(rows(500..541), 496..544);
+        // Several rows at once: as far ahead as it reaches, and no row more
+        // either (that would take a slot more, and every row in view another
+        // slot).
+        assert_eq!(rows(500..541), 497..545);
+        assert_eq!(rows(500..541), 497..545);
         assert_eq!(rows(501..542), 497..545);
-        assert_eq!(rows(300..341), 297..345);
+        assert_eq!(rows(504..545), 501..549);
+        assert_eq!(rows(300..341), 296..344);
         assert_eq!(rows(300..340), 296..344);
+        assert_eq!(rows(296..337), 292..340);
         // The last rows.
         assert_eq!(rows(960..1000), 956..1000);
         // A smaller viewport.
