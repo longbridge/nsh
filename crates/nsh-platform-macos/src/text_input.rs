@@ -2156,6 +2156,7 @@ macro_rules! define_text_view {
         $(#[$($attr:tt)*])*
         struct $name:ident;
         surface = $surface:path;
+        context = $context:path;
 
         unsafe impl NSObjectProtocol for $protocol_for:ident {}
 
@@ -2184,10 +2185,61 @@ macro_rules! define_text_view {
                 /// the focus (a chat's messages above its composer).
                 #[unsafe(method(copy:))]
                 fn copy(&self, sender: Option<&AnyObject>) {
-                    if !copies_selection_around(self, $surface(self)) {
+                    if !copy_input(self, $surface(self), false) {
                         // SAFETY: NSTextView's own method.
                         let _: () = unsafe { msg_send![super(self), copy: sender] };
                     }
+                }
+
+                #[unsafe(method(cut:))]
+                fn cut(&self, sender: Option<&AnyObject>) {
+                    if !copy_input(self, $surface(self), true) {
+                        // SAFETY: NSTextView's own method.
+                        let _: () = unsafe { msg_send![super(self), cut: sender] };
+                    }
+                }
+
+                #[unsafe(method(paste:))]
+                fn paste(&self, sender: Option<&AnyObject>) {
+                    if native_paste(self, $context(self), false) {
+                        // SAFETY: NSTextView's own method.
+                        let _: () = unsafe { msg_send![super(self), paste: sender] };
+                    }
+                }
+
+                #[unsafe(method(pasteAsPlainText:))]
+                fn paste_as_plain_text(&self, sender: Option<&AnyObject>) {
+                    if native_paste(self, $context(self), true) {
+                        // SAFETY: NSTextView's own method.
+                        let _: () = unsafe { msg_send![super(self), pasteAsPlainText: sender] };
+                    }
+                }
+
+                #[unsafe(method(validateUserInterfaceItem:))]
+                fn validate(&self, item: &ProtocolObject<dyn NSValidatedUserInterfaceItem>) -> objc2::runtime::Bool {
+                    let action = item.action();
+                    let plain = action == Some(sel!(pasteAsPlainText:));
+                    if (plain || action == Some(sel!(paste:)))
+                        && let Some(cx) = $context(self)
+                    {
+                        // Even validating Paste can consult the general pasteboard.
+                        if let Some(clipboard) = cx.surface.upgrade().and_then(|s| s.test_clipboard()) {
+                            let enabled = self.isEditable() && match clipboard.item() {
+                                Some(item) => !item.text.is_empty()
+                                    || (!plain && item.html.is_some_and(|html| !html.is_empty())),
+                                None => !plain && clipboard.image().is_some(),
+                            };
+                            return objc2::runtime::Bool::new(enabled);
+                        }
+                        if !plain && cx.pastes_more() {
+                            return objc2::runtime::Bool::YES;
+                        }
+                    }
+                    if action == Some(sel!(copy:)) && copy_falls_through(self, $surface(self).as_deref()) {
+                        return objc2::runtime::Bool::YES;
+                    }
+                    // SAFETY: NSTextView's own method.
+                    unsafe { msg_send![super(self), validateUserInterfaceItem: item] }
                 }
 
                 /// The Edit menu's Select All: in an editor's keyboard sink
@@ -2268,6 +2320,7 @@ define_text_view!(
     #[name = "NshTextView"]
     struct TextArea;
     surface = area_surface;
+    context = area_ctx;
 
     unsafe impl NSObjectProtocol for TextArea {}
 
@@ -2545,41 +2598,6 @@ define_text_view!(
             }
         }
 
-        /// A paste (Edit > Paste, Command+V, the context menu): reported,
-        /// and its text pasted as `pasteBehavior` says.
-        #[unsafe(method(paste:))]
-        fn paste(&self, sender: Option<&AnyObject>) {
-            if text_area_pasting(self, &NSPasteboard::generalPasteboard()) {
-                // SAFETY: NSTextView's own method.
-                let _: () = unsafe { msg_send![super(self), paste: sender] };
-            }
-        }
-
-        #[unsafe(method(pasteAsPlainText:))]
-        fn paste_as_plain_text(&self, sender: Option<&AnyObject>) {
-            if text_area_pasting(self, &NSPasteboard::generalPasteboard()) {
-                // SAFETY: NSTextView's own method.
-                let _: () = unsafe { msg_send![super(self), pasteAsPlainText: sender] };
-            }
-        }
-
-        /// Paste is offered for any pasteboard type while the app listens;
-        /// Copy for text selected around the input.
-        #[unsafe(method(validateUserInterfaceItem:))]
-        fn validate(&self, item: &ProtocolObject<dyn NSValidatedUserInterfaceItem>,
-        ) -> objc2::runtime::Bool {
-            if item.action() == Some(sel!(paste:)) && self.ivars().get().is_some_and(Ctx::pastes_more) {
-                return objc2::runtime::Bool::YES;
-            }
-            if item.action() == Some(sel!(copy:))
-                && copy_falls_through(self, area_surface(self).as_deref())
-            {
-                return objc2::runtime::Bool::YES;
-            }
-            // SAFETY: NSTextView's own method.
-            unsafe { msg_send![super(self), validateUserInterfaceItem: item] }
-        }
-
         // A sink's text, selection and frame are its editor's
         // ([`crate::access::SinkText`], nsh#5292): its own are the
         // keyboard's context, a point wide at the caret.
@@ -2848,12 +2866,101 @@ pub(crate) fn selects_around(surface: &Surface, root: &NshView) -> bool {
     edited_in(root).is_some_and(|text_view| copy_falls_through(&text_view, Some(surface)))
 }
 
-/// A copy in `text_view` (an input's editor): copies the text selected
-/// around it, if [`copy_falls_through`]. False if the editor copies its
-/// own.
-fn copies_selection_around(text_view: &NSTextView, surface: Option<Rc<Surface>>) -> bool {
-    let surface = surface.as_deref();
-    copy_falls_through(text_view, surface) && surface.is_some_and(crate::text::copy)
+/// True when Copy or Cut must not go on to AppKit, even for an empty
+/// selection. Only Copy can take the selection around the focused input.
+fn copy_input(text_view: &NSTextView, surface: Option<Rc<Surface>>, cut: bool) -> bool {
+    let Some(surface) = surface else { return false };
+    if !cut && copy_falls_through(text_view, Some(&surface)) && crate::text::copy(&surface) {
+        return true;
+    }
+    let Some(clipboard) = surface.test_clipboard() else {
+        return false;
+    };
+    let range = text_view.selectedRange();
+    if range.length != 0 && (!cut || text_view.isEditable()) {
+        clipboard.set_text(Some(
+            text_view.string().substringWithRange(range).to_string(),
+        ));
+        if cut {
+            // Delete through the text system so the delegate and undo manager see the edit.
+            // SAFETY: NSTextView implements the standard delete: action.
+            unsafe { text_view.delete(None) };
+        }
+    }
+    true
+}
+
+/// Whether AppKit should finish the paste from the general pasteboard.
+/// A test supplies both the reported event and the native insertion.
+fn native_paste(text_view: &NSTextView, cx: Option<Ctx>, plain: bool) -> bool {
+    let Some(cx) = cx else { return true };
+    if test_paste_from_clipboard(text_view, &cx, plain) {
+        return false;
+    }
+    cx.pasting(&NSPasteboard::generalPasteboard())
+}
+
+/// A test owns the action even when the clipboard is empty or the field is read-only.
+fn test_paste_from_clipboard(text_view: &NSTextView, cx: &Ctx, plain: bool) -> bool {
+    let Some(clipboard) = cx.surface.upgrade().and_then(|s| s.test_clipboard()) else {
+        return false;
+    };
+    if !text_view.isEditable() {
+        return true;
+    }
+    let mut paste = nsh_core::PasteEvent::default();
+    if let Some(item) = clipboard.item() {
+        paste.text = item.text;
+        if !plain {
+            paste.html = item.html.unwrap_or_default();
+        }
+    } else if !plain
+        && let Some(image) = clipboard.image()
+        && let Some((_, bytes)) = nsh_core::platform::clipboard::decode_data_uri(&image.url)
+    {
+        paste.files.push(nsh_core::PastedFile::image(bytes));
+    }
+    if !paste.is_empty() {
+        paste_from(text_view, cx, &paste);
+    }
+    true
+}
+
+/// AppKit owns the password editor, so its actions bypass our NSTextView
+/// overrides. Keep Copy and Cut private and only insert the test's text.
+#[cfg(feature = "dev")]
+pub(crate) fn secure_clipboard(responder: &NSResponder, action: Sel) -> bool {
+    let is_paste = action == sel!(paste:) || action == sel!(pasteAsPlainText:);
+    if !is_paste && action != sel!(copy:) && action != sel!(cut:) {
+        return false;
+    }
+    if let Some(field) = responder.downcast_ref::<SecureField>() {
+        return field
+            .ivars()
+            .get()
+            .and_then(|cx| cx.surface.upgrade())
+            .is_some_and(|s| s.test_clipboard().is_some());
+    }
+    let Some(editor) = responder.downcast_ref::<NSTextView>() else {
+        return false;
+    };
+    let Some(delegate) = editor.delegate() else {
+        return false;
+    };
+    let object: &AnyObject = ProtocolObject::as_ref(&*delegate);
+    let Some(cx) = object
+        .downcast_ref::<SecureField>()
+        .and_then(|field| field.ivars().get())
+    else {
+        return false;
+    };
+    if is_paste {
+        test_paste_from_clipboard(editor, cx, true)
+    } else {
+        cx.surface
+            .upgrade()
+            .is_some_and(|s| s.test_clipboard().is_some())
+    }
 }
 
 /// A Select All in `text_view`, an editor's keyboard sink ([`is_idle_sink`]):
@@ -2875,7 +2982,7 @@ pub(crate) fn test_paste(
     window: &objc2_app_kit::NSWindow,
     content: &nsh_core::PasteEvent,
 ) -> Result<(), String> {
-    with_focused(window, |text_view, cx| paste_from(text_view, &cx, content))?
+    with_focused(window, |text_view, cx| paste_from(text_view, &cx, content))
 }
 
 /// Runs `f` with the text view that edits the focused input and its
@@ -2948,13 +3055,8 @@ pub(crate) fn test_compose(window: &objc2_app_kit::NSWindow, text: &str) -> Resu
     })
 }
 
-/// [`test_paste`]'s paste into `text_view`, the editor of `cx`.
-#[cfg(feature = "dev")]
-fn paste_from(
-    text_view: &NSTextView,
-    cx: &Ctx,
-    content: &nsh_core::PasteEvent,
-) -> Result<(), String> {
+/// Both explicit test pastes and clipboard actions use this private pasteboard.
+fn paste_from(text_view: &NSTextView, cx: &Ctx, content: &nsh_core::PasteEvent) {
     use objc2_app_kit::{NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting};
     let board = NSPasteboard::pasteboardWithUniqueName();
     board.clearContents();
@@ -3007,12 +3109,10 @@ fn paste_from(
     }
     // SAFETY: NSPasteboard's method; the test's pasteboard is not used again.
     let _: () = unsafe { msg_send![&board, releaseGlobally] };
-    Ok(())
 }
 
-/// A paste into text area `area`: [`Ctx::pasting`].
-fn text_area_pasting(area: &TextArea, pasteboard: &NSPasteboard) -> bool {
-    area.ivars().get().is_none_or(|cx| cx.pasting(pasteboard))
+fn area_ctx(area: &TextArea) -> Option<Ctx> {
+    area.ivars().get().cloned()
 }
 
 define_text_view!(
@@ -3025,6 +3125,7 @@ define_text_view!(
     #[name = "NshFieldEditor"]
     struct FieldEditor;
     surface = editor_surface;
+    context = field_ctx;
 
     unsafe impl NSObjectProtocol for FieldEditor {}
 
@@ -3100,41 +3201,6 @@ define_text_view!(
             if let Some(cx) = field_ctx(self) {
                 cx.shows_anew();
             }
-        }
-
-        /// A paste (Edit > Paste, Command+V, the context menu): reported,
-        /// and its text pasted as `pasteBehavior` says.
-        #[unsafe(method(paste:))]
-        fn paste(&self, sender: Option<&AnyObject>) {
-            if field_editor_pasting(self, &NSPasteboard::generalPasteboard()) {
-                // SAFETY: NSTextView's own method.
-                let _: () = unsafe { msg_send![super(self), paste: sender] };
-            }
-        }
-
-        #[unsafe(method(pasteAsPlainText:))]
-        fn paste_as_plain_text(&self, sender: Option<&AnyObject>) {
-            if field_editor_pasting(self, &NSPasteboard::generalPasteboard()) {
-                // SAFETY: NSTextView's own method.
-                let _: () = unsafe { msg_send![super(self), pasteAsPlainText: sender] };
-            }
-        }
-
-        /// Paste is offered for any pasteboard type while the app listens;
-        /// Copy for text selected around the input.
-        #[unsafe(method(validateUserInterfaceItem:))]
-        fn validate(&self, item: &ProtocolObject<dyn NSValidatedUserInterfaceItem>,
-        ) -> objc2::runtime::Bool {
-            if item.action() == Some(sel!(paste:)) && field_ctx(self).is_some_and(|cx| cx.pastes_more()) {
-                return objc2::runtime::Bool::YES;
-            }
-            if item.action() == Some(sel!(copy:))
-                && copy_falls_through(self, editor_surface(self).as_deref())
-            {
-                return objc2::runtime::Bool::YES;
-            }
-            // SAFETY: NSTextView's own method.
-            unsafe { msg_send![super(self), validateUserInterfaceItem: item] }
         }
 
         #[unsafe(method(isAccessibilitySelectorAllowed:))]
@@ -3250,11 +3316,6 @@ fn confirm_actions(
         out.push(Retained::from(confirm));
     }
     NSArray::from_retained_slice(&out)
-}
-
-/// A paste into the field `editor` edits: [`Ctx::pasting`].
-fn field_editor_pasting(editor: &FieldEditor, pasteboard: &NSPasteboard) -> bool {
-    field_ctx(editor).is_none_or(|cx| cx.pasting(pasteboard))
 }
 
 /// Defines a single-line field cell (`NSTextFieldCell` or
@@ -4495,6 +4556,13 @@ impl InputState {
         Some(view)
     }
 
+    /// Whether a modal covers the input ([`crate::navigation::is_covered`]).
+    fn covered(&self) -> bool {
+        self.cx
+            .get()
+            .is_some_and(|(surface, view, _)| crate::navigation::is_covered(&surface, &view))
+    }
+
     /// Focuses the editor (`focus()`, `autoFocus`, a mounted focus),
     /// keeping a selection that is pending, passed in (`keep`) or made by
     /// `selectTextOnFocus` rather than putting the caret at the end.
@@ -5620,7 +5688,9 @@ fn auto_focus(surface: &Rc<Surface>, input: &Rc<InputState>) {
         if crate::window::awaiting_first_frame(surface, &window) {
             return true;
         }
-        input.focus_editor(false);
+        if !input.covered() {
+            input.focus_editor(false);
+        }
         false
     });
 }
@@ -6477,10 +6547,13 @@ pub(crate) fn accessibility_element(view: &NshView) -> Retained<NSView> {
     }
 }
 
-/// `focus()`.
+/// `focus()`. A field a modal covers does not take it: what the user types
+/// would go into a field they cannot see or press.
 pub(crate) fn focus(view: &NshView) {
     let input = view.state().input.clone();
-    if let Some(input) = input {
+    if let Some(input) = input
+        && !input.covered()
+    {
         input.focus_editor(false);
     }
 }
@@ -6989,6 +7062,10 @@ pub(crate) fn paste(view: &NshView) {
     let Some(editor) = input.editor.borrow().editing() else {
         return;
     };
+    #[cfg(feature = "dev")]
+    if secure_clipboard(&editor, sel!(paste:)) {
+        return;
+    }
     // SAFETY: NSText's action method, with no sender.
     let _: () = unsafe { msg_send![&*editor, paste: None::<&AnyObject>] };
 }

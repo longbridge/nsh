@@ -418,7 +418,7 @@ per-thread counts above.
 
 The development host takes the steps of `nsh/test` tests (`docs/dev/tooling.md`, "On a real platform"): `agent.rs`
 implements `nsh_testing::agent::Native`. Each call goes to the main thread (`rt::invoke`, then `rt::on_app` for the
-app), finds the window whose `AppView` shows the surface, and acts through the handlers real input goes through
+app), finds the window its `AppView` was last drawn in, and acts through the handlers real input goes through
 (`synth.rs`): a press is a mouse down and up at the view's middle (the window's view focused first), a scroll precise
 touchpad events a frame apart, typing `text_input::char_input`, select all the platform's command key with A, back
 the mouse's back button (it goes back from wherever the focus is), a dialog's answer a click at its button's laid-out
@@ -452,6 +452,16 @@ again, whatever covers it. On Linux GPUI cannot read a frame back, so capture re
 pixmap after requesting a fresh frame. The host runs under X11 or Xwayland (see "Looking at a change on Linux");
 covering windows do not affect the screenshot. Under Wayland proper there are none. Web views are not in the offscreen screenshots of macOS
 and Windows.
+
+**An embedded `AppView`** takes the steps of `nsh test --attach` too, anywhere in its host's window
+(`AppView::connect_dev_server`). The agent holds the view, not the window: it follows a view the host moves to another
+window, and says "the window is gone" once the view is released or its window closes. Input, bounds and the viewport
+are in the view's own coordinates (`Surface::origin` is added and taken away by the handlers of real input), so
+`app.layout()` is relative to the view. A screenshot of the view is the window's, cropped to the pixels wholly inside
+the view and inside what the host's views leave of it; it fails while the host does not show the view. What the host
+draws over the view is in it, and what the app draws past the view's edges is not. The steps never change the host's
+window: resizing fails, closing the app does nothing, and a press takes the keyboard focus from the host's views only
+where a user's press would (`events::takes_focus`).
 
 ## Not implemented, or different
 

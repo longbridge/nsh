@@ -1178,7 +1178,8 @@ fn a_component_in_a_js_window_is_made_again_only_for_another_context() {
     assert_eq!(all, [provided, provided, provided, "gone", "gone", "gone"]);
 }
 
-/// The root's desktop commands that are not about a window.
+/// The root's desktop commands that are not about a window, without the menu
+/// labels every desktop gets with the first commit.
 fn app_commands(batch: &MountBatch) -> Vec<DesktopCommand> {
     batch
         .items
@@ -1190,6 +1191,7 @@ fn app_commands(batch: &MountBatch) -> Vec<DesktopCommand> {
             } if !command.is_window_command() => Some((**command).clone()),
             _ => None,
         })
+        .filter(|command| !matches!(command, DesktopCommand::SetMenuLabels(_)))
         .collect()
 }
 

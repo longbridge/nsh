@@ -73,6 +73,8 @@
   core drops the links of other schemes and keeps the rest until the app listens (`UrlScheme.on("open")`,
   `next_url_scheme_open()`; a native module waiting for a link of one scheme, `next_url_scheme_open_for(scheme)`,
   takes those alone while it waits). Links are untrusted input: the app checks what they ask for, and nothing navigates on its own.
+  `mailto` is the one scheme of other apps it may name (`url_scheme::is_shared_scheme`): the user chooses who opens it, so a
+  backend adds the app to the choice and never takes the scheme (Windows: a ProgID and `RegisteredApplications`, `linking.rs`).
   A signed package embedded in another app claims no schemes: the embedding app owns them.
 - Handoff: `nsh.json` `"handoff": true` makes `nsh package` declare `<id>.url` in `NSUserActivityTypes` on macOS and
   iOS; the release runners turn it on when their bundle declares it (`nsh_platform_apple::handoff::declared`), and an
@@ -307,7 +309,9 @@
     hands the URL to the platform (`Message::UrlHandled` → `Core::open_url_on_platform`: `Command::OpenUrl` on the
     root, answered by `EventKind::OpenUrl` `{ id, opened }`). Without a handler the platform opens it at once. The
     SDKs' handlers are synchronous on the main thread (Swift `(URL) -> Bool`, Java `boolean openUrl(String)`), reached
-    as the call handlers are.
+    as the call handlers are. On the web the page plays this part: `Command::OpenUrl` goes to the `openUrl(url)` of
+    `createPlayer`'s `host` first, which takes the URL (`true`, or a promise of it) or leaves it to `window.open`
+    (`nsh.js` `hostOpenUrl`, `web.md` "Platform services").
 - **The host's data in every app.** Host and apps stay in step through the host: it keeps the shared state (a
   `tokio::sync::watch` or `broadcast` channel in a static the module's functions reach), functions the apps call
   change it, and an `on(event, listener: Callback<State>, cx: CallCx) -> Result<Stop, String>` keeps every app
