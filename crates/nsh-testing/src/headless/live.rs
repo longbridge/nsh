@@ -368,6 +368,7 @@ fn run(
     }
     let mut response = match (request.body, body) {
         (HttpBody::Bytes(bytes), _) => agent.run(builder.body(bytes)?)?,
+        (HttpBody::Shared(bytes), _) => agent.run(builder.body(bytes.bytes())?)?,
         (HttpBody::Stream, Some(chunks)) => {
             let reader = BodyReader {
                 chunks,
