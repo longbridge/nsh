@@ -1193,6 +1193,17 @@ fn a_view_put_back_and_released_is_not_the_next_one() {
     assert_eq!(seen.get(&10), Some(&true), "{seen:?}");
 }
 
+/// What comes back in a commit that animates its whole layout is not taken
+/// for what comes back in the next one.
+#[test]
+fn a_view_that_came_back_in_a_whole_animation_moves_in_the_next_commit() {
+    let mut c = region();
+    motions(&mut c, vec![take_out(2, 4)]);
+    motions(&mut c, vec![animate(1), animate(2), put(2, 4, None)]);
+    let seen = motions(&mut c, vec![animate(2), put(4, 10, Some(6))]);
+    assert_eq!(seen, [(6, true), (8, true), (10, true)].into());
+}
+
 /// A view that moves to another one it follows animates its own frame
 /// alone (`follow.rs`): not when it came back in the commit, itself or with
 /// what it is in, but when only something else did.
