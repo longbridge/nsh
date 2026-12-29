@@ -1459,8 +1459,9 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
   `nsh.lock` and the app crate's `[dependencies]` (`cargo_toml.rs`), restoring them on error. `platform_program`
   builds a platform nshm's `nsh-platform-<name>` from a copy in the app's `.nsh/platforms/<name>` (so Cargo writes
   nothing into the shared installation), as a workspace of its own (`own_workspace`: a Rust app's `Cargo.toml` is a
-  workspace root above the copy, and a published crate's manifest has no `[workspace]`); `platforms::dispatch` tries
-  it before `PATH`.
+  workspace root above the copy, and a published crate's manifest has no `[workspace]`). The program's path is the
+  one Cargo's build messages report, wherever `CARGO_TARGET_DIR` or its configuration put it.
+  `platforms::dispatch` tries it before `PATH`.
 - `"targets"` (an app's entries only; `manifest.rs` refuses them in an nshm's, `check_targets` on a TSX nshm) lists
   the `platform.os` names a Rust nshm is linked for. Resolution and `nsh.lock` ignore it. `main.rs` passes the
   command's target (`run::Target::os`, `PackageTarget::asset_target`, this machine's for a headless `nsh test`,
