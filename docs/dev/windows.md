@@ -260,7 +260,7 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
 | The app's icon | `window.rs`, `notifications.rs` | The window class's icon is the executable's resource 1 (`nsh package` on Windows embeds it); without one, `AppOptions::icon` (an `.ico`: the runner's `nsh\icon.ico`, the development host's `--icon`, which the CLI makes from `nsh.json` `"icon"` in `.nsh/windows/`) is the window's `WM_SETICON` big and small icons at its DPI, so the title bar, the taskbar and Alt+Tab show the app's; the same file is the toasts' `IconUri` |
 | Window chrome (`nsh/desktop`) | `chrome.rs` | The title (`SetWindowTextW`); the hidden title bar: `WM_NCCALCSIZE` gives the client area the window's whole height (the side and bottom resize borders stay non-client; a maximized window's top is moved in by the frame it hangs off the monitor by, another one's by Windows 11's visible top border, which would cover the app's top row; Windows keeps the outer size of a window whose frame changes, so placing the main window, `AppView::place_main_window`, gives it back the content size it had before the attributes hid or showed its title bar), `WM_NCHITTEST` answers the top resize border, the caption buttons (`HTMINBUTTON` / `HTMAXBUTTON` / `HTCLOSE`, so Windows 11 shows snap layouts) and `windowDrag` views (`HTCAPTION`, with the system title bar too: the system moves, maximizes and opens the window menu; a primary press on an app's `windowDrag` view is held with the mouse captured, moved by the pointer's offset from the press when not maximized and handed to `SC_MOVE | HTCAPTION` once it leaves the drag rectangle (`SM_CXDRAG` / `SM_CYDRAG`), or delivered to the app as a click on release, pressed where it went down, if the view it went down on is still there and draggable, so overlays close; losing the capture or replacing the app drops it; a double click keeps the system's action); the caption buttons drawn over the app after the tree (46 points wide, as tall as the app's bar: `titleBar`'s `height`, 32 by default; Windows 11's glyphs and hover colors, dimmed while inactive), their non-client clicks handled here, never by `DefWindowProc` (which would draw Windows 95's); `WM_NCACTIVATE` with `lparam` -1 so the old caption is not painted over the app; full screen is `window::toggle_full_screen` (F11's), which tells the chrome to hide the menu bar and zero the title bar's area; quitting (`Application.quit()`, the `quit` role) posts `WM_CLOSE` as closing does, then ends the message loop; `Application.restart()` quits so in the standalone app (`app::request_restart`, nothing in an embedded view) and, when the UI thread's run has ended, starts the executable again with `NSH_RESTART_AFTER` naming this process, whose `run_app` waits for it to exit (at most 10 seconds) before it opens its window (`nsh_core::restart`; a development host, feature `dev`, only quits: `nsh run` ends with it). Menus are Win32 menus: the application menu is the menu bar (`SetMenu`) of the surface's window and of every normal window of the app's own, each with a menu of its own (a window destroys its menu with it), removed while that window's title bar is hidden or it is in full screen (`&` escaped, the shortcut after a tab); a role acts on the window it was chosen in: the one whose bar sent `WM_COMMAND`, whose context menu showed it, or that had the input for its shortcut, context menus with `TrackPopupMenuEx` (posted as `WM_NSH_MENU`: its modal loop must not run while a batch is applied); dark with the app through uxtheme's `SetPreferredAppMode` / `FlushMenuThemes` (ordinals 135 / 136) and, for the bar, `WM_UAHDRAWMENU` / `WM_UAHDRAWMENUITEM` plus the line under it after `WM_NCPAINT`; shortcuts matched on key downs before the app's key handling (`input::key`) but after `nsh`'s bindings, the editing roles excepted (they send the field its own Ctrl+key). A menu item's `icon` (not the bar's titles) is `SetMenuItemInfoW`'s `hbmpItem`: a 32-bit premultiplied ARGB DIB section (bottom-up) of `SM_CXSMICON` at the window's DPI, made from the images' pipeline (`image::load_menu_icon`, off the main thread) and centered on its square (`desktop::menu_icon::canvas`) so labels line up, freed after its menu (`IconBitmaps`). Win32 has no template bitmaps: an SVG is painted in the menu text's color when it is made (`COLOR_MENUTEXT` / `COLOR_GRAYTEXT`, or the dark theme's), a disabled bitmap dimmed, and the menu bar's made again when the appearance or the DPI changes. Windows does not repaint a popup it is tracking, so a context menu waits for its icons, at most `ICON_WAIT` (100 ms), with the message loop running, before it opens; a failed icon warns and leaves the item as it is |
 | Windows of the app's own (`<Window>`, `Window.open`) | `app_window.rs`, `shell.rs`, `window_state.rs`, `window_close.rs` | A dialog root the runtime opens a window for becomes the root of a top-level window of its own, drawn by `render::window_frame` and sized by `set_root_size`; its input goes through the surface's input in its root (`Surface::input_root`), and hover leaves, the last mouse position (modifier-key `onMouseMove`, keyboard scrolling), and wheel, touchpad, `onWheel`, and Ctrl + wheel zoom latches stay scoped to the window they started in (input in another window ignores or settles them). Each window, the host included, has a `Shell` (`shell.rs`): its kind's window styles and the attributes applied natively. A `pointerEvents: "box-none"` window lets the pointer through where the input's picking finds none of its views under the cursor (`box_none.rs`, `input::takes_pointer`). The close, Escape and blur policies, state and title bar reports, and the main window's close are covered under "Windows" below |
-| Overlays beyond the window (`Popover`, menus, a select's list, tooltips) | `popup.rs`, `render.rs` (`popup_frame`), `window.rs` (`popup_message`) | For every view, top-level or embedded (an embedded view's popups belong to the host's top-level window and follow it through `root_proc`'s `WM_NSH_ROOT` and `WM_NSH_ROOT_PRESS`), each shown window (the surface's top-level window, or a window of the app's own) tells the core the work area of its display in its root view's coordinates at every level (the taskbar is a topmost window too and comes back over the others as it is activated, so no level keeps a window over it, unlike the Dock on macOS) (`set_root_overlay_area`) as it shows, moves, or changes display, scale or work area (a drag or resize by hand once it ends: a press on the frame closed its overlays); the core places that root view's anchored overlays there and marks them `ViewProps::beyond_root`. Each such overlay's view stays a child of its root view (focus, keys, hit testing and UI Automation unchanged; UIA rectangles are on the screen already); the window's pass skips it and its changes are no damage of the window (`NshView::in_popup`, answered at once while the thread shows no popup; where the window drew it before is cleared once). A `WS_POPUP` window (`WS_EX_NOACTIVATE`, `WS_EX_TOOLWINDOW`, `WS_EX_NOREDIRECTIONBITMAP`) owned by the window covers what the overlay draws now (its frame through its transform, out by its shadows and outline: `render::drawn_area`) with 12 points of room, and follows it whenever a frame leaves that room or it shrank to a quarter (layout animations and transitions move it between batches); it draws the overlay whole through a DirectComposition swap chain cleared to transparent when its subtree's change stamp moved or the window is drawn whole (`whole_change`), and shows after its first frame (a failed frame shows nothing; a lost device draws all again). Over the overlay's frame its mouse, touch and pen messages go to its window's input at the same point (`MapWindowPoints`; the app window's input root entered); around it (its shadow, the room for motion) presses reach the window below, of any process, as on a system menu's shadow: the popup is layered and, while one shows, a 16 ms timer sets `WS_EX_TRANSPARENT` on it unless the cursor is over its overlay's frame (as `box_none.rs` does; a held button keeps it as it is, and turning it back reports the pointer, `popup::report_pointer`, since the move that came over the overlay went below), with `WM_NCHITTEST`'s `HTTRANSPARENT` for this thread's windows meanwhile. A leave the popup hears while the cursor is still over it (tracking armed by a reported move) is ignored rather than reported again, which would loop. It keeps its own presses' capture (losing it with a button down cancels the press), passes the wheel and the cursor to its window, and never activates (`MA_NOACTIVATE`), so the window keeps the keyboard and IME. Moving from the window or one popup into another popup of it reports the pointer again after the leave. A press on the window's frame, or another app taking the foreground, is `press_beyond_root_of` that window's root: its overlays hear `onPressOutside`. Popups close as their overlay leaves, stops being beyond the root, or its window hides or goes. Batches without such overlays check each shown window's root once, allocating nothing. UI Automation exposes each open popup as a tree of its own under the popup window, as a system menu's window is beside the window it belongs to (`access/uia.rs` `tree_of`): the popup answers `WM_GETOBJECT` with a fragment root whose children are the overlay (or its elements), its window's tree leaves them out, their `FragmentRoot` and parent are the popup's, point queries over the popup hit them (in the window's root view's coordinates), and their rectangles stay the window's, unclipped by it; their keyboard focus is the window's. A window's dev snapshot (`render::snapshot`, `app.screenshot`) is its client area: overlays over it are drawn in it as the screen shows them there, and what a popup shows past the window is not in it. |
+| Overlays beyond the window (`Popover`, menus, a select's list, tooltips) | `popup.rs`, `render.rs` (`popup_frame`), `window.rs` (`popup_message`) | For every view, top-level or embedded (an embedded view's popups belong to the host's top-level window and follow it through `root_proc`'s `WM_NSH_ROOT` and `WM_NSH_ROOT_PRESS`), each shown window (the surface's top-level window, or a window of the app's own) tells the core the work area of its display in its root view's coordinates at every level (the taskbar is a topmost window too and comes back over the others as it is activated, so no level keeps a window over it, unlike the Dock on macOS) (`set_root_overlay_area`) as it shows, moves, or changes display, scale or work area (a drag or resize by hand once it ends: a press on the frame closed its overlays); the core places that root view's anchored overlays there and marks them `ViewProps::beyond_root`. Each such overlay's view stays a child of its root view (focus, keys, hit testing and UI Automation unchanged; UIA rectangles are on the screen already); the window's pass skips it and its changes are no damage of the window (`NshView::in_popup`, answered at once while the thread shows no popup; where the window drew it before is cleared once). A `WS_POPUP` window (`WS_EX_NOACTIVATE`, `WS_EX_TOOLWINDOW`, `WS_EX_NOREDIRECTIONBITMAP`) owned by the window covers what the overlay draws now (its frame through its transform, out by its shadows and outline: `render::drawn_area`) with 12 points of room, and follows it whenever a frame leaves that room or it shrank to a quarter (layout animations and transitions move it between batches); it draws the overlay whole through a DirectComposition swap chain cleared to transparent when its subtree's change stamp moved or the window is drawn whole (`whole_change`), and shows after its first frame (a failed frame shows nothing; a lost device draws all again). Over the overlay's frame its mouse, touch and pen messages go to its window's input at the same point (`MapWindowPoints`; the app window's input root entered); around it (its shadow, the room for motion) presses reach the window below, of any process, as on a system menu's shadow: the popup is layered and, while one shows, a 16 ms timer sets `WS_EX_TRANSPARENT` on it unless the cursor is over its overlay's frame (as `box_none.rs` does; a held button keeps it as it is, and turning it back reports the pointer, `popup::report_pointer`, since the move that came over the overlay went below), with `WM_NCHITTEST`'s `HTTRANSPARENT` for this thread's windows meanwhile. A leave the popup hears while the cursor is still over it (tracking armed by a reported move) is ignored rather than reported again, which would loop. It keeps its own presses' capture (losing it with a button down cancels the press), passes the wheel and the cursor to its window, and never activates (`MA_NOACTIVATE`), so the window keeps the keyboard and IME. Moving from the window or one popup into another popup of it reports the pointer again after the leave. A press on the window's frame, or another app taking the foreground, is `press_beyond_root_of` that window's root: its overlays hear `onPressOutside`. Popups close as their overlay leaves, stops being beyond the root, or its window hides or goes. Batches without such overlays check each shown window's root once, allocating nothing. UI Automation exposes each open popup as a tree of its own under the popup window, as a system menu's window is beside the window it belongs to (`access/uia.rs` `tree_of`): the popup answers `WM_GETOBJECT` with a fragment root whose children are the overlay (or its elements), its window's tree leaves them out, their `FragmentRoot` and parent are the popup's, point queries over the popup hit them (in the window's root view's coordinates), and their rectangles stay the window's, unclipped by it; their keyboard focus is the window's. A window's dev snapshot (`render::snapshot`, `app.screenshot`) is its client area: overlays over it are drawn in it as the screen shows them there, and what a popup shows past the window is not in it. A popup that closes while a mouse button is held, or while the thread has the capture, is only hidden, and its window is destroyed when the press ends: destroying it earlier breaks the capture of the window the press went to |
 | Login item (`Application.launchAtLogin()`, `setLaunchAtLogin`) | `login_item.rs` | A value of `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` named by the app id (an empty id is `EINVAL`), holding the quoted path of the executable the app started from (`nsh_core::restart::program_path`, taken as the backend is made at the app's start; at most 260 characters, the `Run` key's limit: `ENAMETOOLONG` beyond; a path that is not Unicode, an unpaired UTF-16 surrogate in it, is `EINVAL`, and a value that is not reads as naming no executable); written only when the app asks for a change that differs, since a program the key started should not write to it while it runs. A value naming another executable reads as disabled and stays on disabling (paths compared as Windows compares them: case, separators and a verbatim `\\?\` or `\\?\UNC\` prefix aside). Settings and Task Manager turn an app off in `...\Explorer\StartupApproved\Run` (a binary value of the same name, its first byte odd), read as `requiresApproval` and never written (its format is not documented: a mark missing or of a form not known reads as approved). `AppView::load` gives the engine the backend only in `run_app`'s own view (not one embedded beside it) with `AppOptions::login_item`, which `nsh-windows-app` sets unless `NSH_APP_DIR`; the installer's `[Code]` removes the value on uninstall when its program (read as `names` reads it, the value taken as written or with its environment variables expanded, since Inno Setup does not give its type) is that installation's executable (`nsh-cli` `windows.rs`) |
 | Clipboard | `system.rs` | The Win32 clipboard (`CF_UNICODETEXT`, `HTML Format`, `"PNG"` + `CF_DIB`, `CF_HDROP`); reads are synchronous, so `Clipboard.readText` is answered at once. `Clipboard.writeImage` writes `"PNG"` and a bottom-up 32-bit `CF_DIB`: PNG inputs keep their original bytes, while other `image/*` formats decode via WIC (falling back to the `image` crate when a codec such as WebP is missing), apply EXIF orientation, and encode to PNG alongside `CF_DIB` |
 | Networking | `nsh_engine::net` | ureq (rustls, the system trust store), one thread per request, streaming both ways; only connecting and the response head have deadlines |
@@ -296,7 +296,11 @@ when the pixel scale changes.
   takes the keys it uses (they come as `VK_PROCESSKEY`), so a return that commits a composition submits nothing; one
   that comes anyway with a composition pending only completes it (`CPS_COMPLETE`), and the commit is reported as the
   IME's are. Escape is reported and goes on.
-  Characters come as `WM_CHAR`; control characters (Ctrl+Backspace's 0x7F, Return's `\r`, Tab) are dropped there.
+  `window/characters.rs` accepts UTF-16 code units from `WM_CHAR` and Unicode scalars from `WM_UNICHAR`.
+  A `UNICODE_NOCHAR` probe returns true without typing. The high half of a surrogate pair waits in the
+  receiving window only until its next character, native focus loss or an IME composition message.
+  Both halves must address the same live view or focused dialog input. Incomplete pairs are discarded.
+  Both paths use the same text handlers, which drop control characters (Ctrl+Backspace's 0x7F, Return's `\r`, Tab).
   Typing, editing keys, IME messages, edit-menu `Menu` / `Shift+F10`, keymap editing / composing checks, keyboard
   scroll suppression and caret activation all apply only to a focused field in the window receiving the input
   (`Surface::input_root`, or the IME message's window).
@@ -307,7 +311,8 @@ when the pixel scale changes.
   field, a focusable custom view (`keyboard::is_stop`), or an eligible visible inline text link (`TextLink::focus_stop`
   via `text::visible_link_stops`, immediately after its owning text view in document order, excluding links hidden or
   truncated away by `numberOfLines`) — (a scroll view's content as it is on screen,
-  `nsh_core::scroll::reading_order`: a list's recycled cells are not in their rows' order) within
+  `nsh_core::scroll::reading_order`: a list's recycled cells are not in their rows' order; from the right
+  where it is laid out right to left, `ViewProps::right_to_left`) within
   `navigation::focus_scope` (the newest dialog of the window the input is in, else the surface); a field's text is
   selected as in Windows' dialogs, a custom view reports its focus and scrolls into view, and a focused inline link
   scrolls its own box into view (`scroll::reveal_rect`), draws a rounded accent focus ring over its trimmed line
@@ -323,6 +328,10 @@ under non-Latin layouts (Cyrillic, Greek), so Ctrl+C is the same key on all of t
 `onKeyPress` reports what UIKit's does: the typed text (`"Enter"` for a line break, and for a return that submits),
 `"Backspace"` for a deletion (in an empty field too) and `"Escape"`. Pasted text (Ctrl+V, UI Automation's
 `SetValue`) and undone edits report nothing.
+
+RichEdit can report a selection change outside a window message, leaving it queued on `NOTES_LATER`.
+Before a right click, Shift+F10, the Menu key or UI Automation opens a field's context menu,
+NSH flushes the focused field's pending notifications in that window so `onContextMenu` sees the latest selection.
 
 **App shortcuts** (`nsh`'s `keymap`, `keymap.rs`): `input::key` matches every key down against the mounted table
 (`Keymap::find`) right after the window's shortcuts (`Surface::shortcuts`: full screen, the dev host's reload) and
@@ -460,6 +469,17 @@ show without activating and nothing brings them to the foreground, so the keyboa
 in. The window that would have the keyboard is kept in `window.rs` ("Running in the background"): its fields show
 their caret, the agent's keys go to it, and `WindowState.focused` and `closeOnBlur` follow it. `lifecycle()` stays
 `inactive`.
+
+`nsh test` also passes `--display` (the display `nsh test --display` names, 1-based, else `secondary`) and
+`--keep-window-size` (`AppOptions::display`, `WindowDisplay`, `AppOptions::keep_size`). `Screens::resolve`
+(`window_state/screens.rs`) maps `WindowDisplay::Index` to the 0-based monitor list (primary at index `0`) and
+`WindowDisplay::Secondary` to the first non-primary monitor that does not overlap the primary monitor's bounds, falling
+back to the primary monitor when none exists. Both `place_main_window` (`app.rs`) and `<Window>` placement
+(`app_window.rs`) center windows without an explicit position, display, parent-centered dialog owner or restored
+placement on the resolved host display, using `place_at` (`PLACING` guard) so cross-DPI moves are not double-scaled by
+`WM_DPICHANGED`. With `keep_size`, `opening_rect_in`, `open_in_work_area`, `shell::set_content_size` and
+`WM_GETMINMAXINFO` (`ptMaxTrackSize`) preserve the requested content size even when it exceeds the target display's work
+area, keeping the top-left corner inside the work area when centering.
 
 ```sh
 target\debug\nsh test examples\gallery --target windows
@@ -762,11 +782,20 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   committed text goes to the field/IME), and a key the system sends to a hosted web view or a native component's
   window never reaches these events.
 - **Accessibility** (UI Automation): an input's Text pattern uses RichEdit's
-  displayed rows for point queries, visible ranges and bounding rectangles.
+  displayed rows for point queries, visible ranges, bounding rectangles and
+  `TextUnit_Line`. Line movement and expansion query the current RichEdit
+  layout by UTF-16 offset and row number, including rows outside the viewport.
+  A caret or endpoint can reach the end of the text. A non-empty range stops
+  on the last row with text. Paragraphs and fields without a matching native
+  layout use hard breaks.
+  `ITextProvider2::GetCaretRange` returns a collapsed range at the active end
+  of the selection in a plain input or a drawn alert's field. RichEdit's
+  selection flags distinguish a backward selection from a forward one.
+  The field keeps its position when inactive. Secure inputs and editor
+  keyboard sinks do not advertise TextPattern2.
   `ScrollIntoView` scrolls ranges into view (top- or bottom-aligned) without
-  changing focus or selection.
-  Logical line navigation still follows paragraph breaks. Rectangles respect
-  the input and its clipping ancestors, without testing other windows for
+  changing focus or selection. Rectangles respect the input and its clipping
+  ancestors, without testing other windows for
   occlusion. A secure field exposes no text. An editor's keyboard sink exposes
   the editor document and selection, without geometry for the document.
   Alerts drawn by NSH (`AlertDialog` / action sheets in `system.rs`) are exposed
@@ -896,6 +925,19 @@ chain for a game. A premultiplied composition swap chain avoids that detection
 on affected systems. Without a backdrop or transparency, `app_window::background`
 still clears to the opaque theme color and the system backdrop stays off.
 
+A menu bar is not part of that composition: the system, and `chrome::draw_menu_bar` in the
+dark theme, draw it with GDI into the redirection bitmap, so without one its strip shows
+what is behind the window. A normal window that opens with a menu bar and without
+transparency or a backdrop is therefore made with its redirection bitmap, under the same
+composition (`chrome::opens_with_bar`; the bitmap costs 4 bytes a pixel, so other windows
+go without). The batch that opens the window decides, also when it sets the menu after the
+window, as an effect does. Windows ignores a later change of the style: the bar of a window
+that opened before the app had any menu, or with a hidden title bar or a backdrop, stays
+empty, which `update_bar` warns of. A window with the bitmap that gets a backdrop later has
+its frame extended over the client area and that area cleared (`shell::set_material`), so
+the backdrop shows; the bar keeps its text in the dark theme only, as the system's own black
+text has no alpha there.
+
 ## Local file drops
 
 Views listening to `onFileDrop` register an OLE `IDropTarget` for their surface
@@ -906,19 +948,47 @@ ends when the last destination disappears or the surface stops.
 `DragEnter` reads and retains the `CF_HDROP` filename list (not file contents)
 for `onFileDragEnter`, keeping `QueryGetData` eligibility when `CF_HDROP` fails
 to render at entry and reporting no URL while `CF_HDROP` is offered (unless
-`CF_HDROP` yields no readable path and an inline image format is also offered).
-Moves between destinations reuse the retained offer. `onFileDragOver` and the
-drop's `modifiers` come from the callbacks' `grfKeyState` (`MK_ALT` shares its
-bit with the mouse messages' `MK_XBUTTON1`), the Windows key from
-`GetAsyncKeyState`. When `CF_HDROP` is not
-offered at entry, or yields no readable local file at drop, `DragEnter` and
-`Drop` check `UniformResourceLocatorW` (`CFSTR_INETURLW`, NUL-terminated
-UTF-16) with fallback to `UniformResourceLocator` (`CFSTR_INETURLA`,
-NUL-terminated ANSI), bounded to `MAX_URL_LEN` characters plus NUL. Local
-`file:` URLs (empty or `localhost` host only; remote UNC/SMB hosts are rejected)
-are canonicalized to absolute `file:` URIs and delivered in `uris` alongside
-`CF_HDROP` drags. When no readable local file is offered, encoded image formats
-(`PNG`, `image/png`, `JPEG`, `image/jpeg`, `image/gif`, `image/webp` over
+`CF_HDROP` yields no readable path and promised files or an inline image format
+are also offered). Moves between destinations reuse the retained offer.
+`onFileDragOver` and the drop's `modifiers` come from the callbacks'
+`grfKeyState` (`MK_ALT` shares its bit with the mouse messages' `MK_XBUTTON1`),
+the Windows key from `GetAsyncKeyState`. When `CF_HDROP` is not offered at
+entry, or yields no readable local file at drop, `DragEnter` and `Drop` check
+`UniformResourceLocatorW` (`CFSTR_INETURLW`, NUL-terminated UTF-16) with
+fallback to `UniformResourceLocator` (`CFSTR_INETURLA`, NUL-terminated ANSI),
+bounded to `MAX_URL_LEN` characters plus NUL. Local `file:` URLs (empty or
+`localhost` host only; remote UNC/SMB hosts are rejected) are canonicalized to
+absolute `file:` URIs and delivered in `uris` alongside `CF_HDROP` drags. When
+no readable local file is offered, OLE virtual/promised files advertised via
+`CFSTR_FILEDESCRIPTORW` (with `CFSTR_FILEDESCRIPTORA` fallback) and
+`CFSTR_FILECONTENTS` take precedence over inline images and web links:
+`DragEnter` probes descriptor and contents availability via `QueryGetData` only
+(checking `lindex` `0` and `-1` across `TYMED_ISTREAM`, `TYMED_HGLOBAL` and
+`TYMED_FILE`, never calling `GetData` for `CFSTR_FILECONTENTS`), reporting
+empty `uris` and `mimeTypes` on entry. When the drag also offers a valid web
+link (`http:`/`https:` via `UniformResourceLocatorW`/`A`), `DragEnter` and
+`Drop` inspect `CFSTR_FILEDESCRIPTORW`/`A` metadata (never `CFSTR_FILECONTENTS`)
+and ignore promised groups consisting solely of `.url` Internet Shortcuts (as
+Chromium/Edge attach to dragged links) so browser links continue arriving in
+`links` (and inline images paired with a `.url` shortcut still win over the
+link). On `Drop`, all COM reads (`IDataObject::GetData`, `IStream::Read`,
+`GlobalLock`/`GlobalUnlock`, `ReleaseStgMedium`) run synchronously on the UI
+thread (without `IDataObjectAsyncCapability`, so slow on-demand sources such as
+mail attachments or large archive entries keep the window blocked while their
+bytes are read): descriptors are bounds-checked against `GlobalSize` with
+checked arithmetic and capped at `FilePickRequest::new(true, 0).limit`,
+directory entries (`FD_ATTRIBUTES` with `FILE_ATTRIBUTE_DIRECTORY`) are
+skipped, `cFileName` is sanitized to a safe basename, single-item
+(`cItems == 1`) requests fall back from `lindex = 0` to `-1`, and a total drop
+budget of `MAX_PICKED_FILE_BYTES` (512 MiB) applies across all promised files
+in the drop (`FD_FILESIZE` exceeding the remaining budget records
+`PickedStatus::TooLarge` without requesting `CFSTR_FILECONTENTS`, and
+stream/`HGLOBAL`/`TYMED_FILE` reads enforce the remaining budget without
+unbounded copies before delivering `EventPayload::FileContents` via
+`finish_files`). If promised files are corrupt, empty/all-directories, or all
+fail to read, the drop falls back to inline image data, then to unreadable local
+URIs or a valid web link. For inline images, encoded image formats (`PNG`,
+`image/png`, `JPEG`, `image/jpeg`, `image/gif`, `image/webp` over
 `TYMED_HGLOBAL` or `TYMED_ISTREAM`) and `CF_DIBV5` / `CF_DIB` (`TYMED_HGLOBAL`,
 converted to PNG via WIC off the UI thread) are accepted and delivered in
 `files` as `EventPayload::FileContents`, bounded to `MAX_PICKED_FILE_BYTES`;
@@ -927,19 +997,19 @@ availability (`QueryGetData`) for image formats without reading their data, and
 takes precedence over `http:`/`https:` web links filtered through
 `nsh_core::platform::web_link` (plain-text formats are ignored, and an
 unreadable or rejected URL does not accept the drag). When an inline image
-format cannot be decoded on drop, a valid web link on the same drag is used as
-a fallback. An unreadable single-file `CF_HDROP` or `file:` URL paired with
-inline image data names the dropped image after that file's stem; otherwise it
-is named `image-1.<ext>`. Normal drags with readable files and no image format
-do not probe disk. NSH does not read `FILEDESCRIPTOR`/`FILECONTENTS` on Windows.
-Enter and over callbacks convert screen pixels to client points and use
-retained view hit testing, stopping at a modal root. Eligible targets
-advertise Copy. Drop releases every storage medium with `ReleaseStgMedium`;
-local-only drags keep `EventPayload::FileDrop` / `EventPayload::FileDropAt`,
-while drags with links or image contents send `EventPayload::FileContents` (with
-`pagePosition` on drop). Leave, drop, disablement and deletion clear the active
-destination. Applications decide what to do with the URLs or image bytes;
-receiving a drop does not itself open or transfer a file.
+format cannot be decoded or converted to PNG on drop, unreadable local URIs or a
+valid web link on the same drag are preserved as fallbacks. An unreadable
+single-file `CF_HDROP` or `file:` URL paired with inline image data names the
+dropped image after that file's stem; otherwise it is named `image-1.<ext>`.
+Normal drags with readable files and no promised or image format do not probe
+disk. Enter and over callbacks convert screen pixels to client points and use
+retained view hit testing, stopping at a modal root. Eligible targets advertise
+Copy. Drop releases every storage medium with `ReleaseStgMedium`; local-only
+drags keep `EventPayload::FileDrop` / `EventPayload::FileDropAt`, while drags
+with promised files, links or image contents send `EventPayload::FileContents`
+(with `pagePosition` on drop). Leave, drop, disablement and deletion clear the
+active destination. Applications decide what to do with the URLs or dropped file
+bytes; receiving a drop does not itself open or transfer a file.
 
 This implementation still needs compilation and Explorer drag verification on
 Windows, including target switching, cancellation, modal isolation, directories

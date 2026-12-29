@@ -128,7 +128,9 @@ trusted: every limit and check is enforced in Rust, never in JS.
   carries `code`, `permission` `"network"` and `resource` the request's or the redirect's URL (`access::Refused`,
   `Host::fetch_refused`). A refused source (image, placeholder, video, web view `src` or `html`) shows nothing (a refused `baseUrl` is dropped and
   the HTML loads without it) and
-  reports `onError` with `code` `ERR_ACCESS_DENIED`, as the platforms report a refused navigation. What has no caller
+  reports `onError` with `code` `ERR_ACCESS_DENIED`, as the platforms report a refused navigation. A `javascript:` address
+  is refused as a web view's source and by `load()` for every app, with or without capabilities
+  (`access::is_script_address`): it is a script, no page. What has no caller
   to answer (the status bar, a canvas image) only logs. Rust components' calls keep their Rust types: the core's
   checks answer them as the system would with nothing there (an empty clipboard, no picked files, `open_url` `false`)
   and an `Err` with the message for `fetch`.
@@ -223,7 +225,8 @@ value, since `ShellExecuteW` reads any other as a name of the shell's; a web add
 (`Capabilities::open_url`: `true`, every scheme, or `{ "schemes": [...] }`; `Access::allows_open_url`), in the
 module's call (its promise rejects: a `TypeError` for the URL, `ERR_ACCESS_DENIED` for the capability) and again in
 the core for Rust callers (`false`, logged once). The embedding app's URL
-handler sees only URLs that passed both (`embedding.md` "The host channel").
+handler (on the web the `openUrl` of the page's host) sees only URLs that passed
+both (`embedding.md` "The host channel").
 
 The system's file dialogs and file manager for local paths (`nsh_core::file_dialog`: `FileDialog`,
 `open_path`, `reveal_path`, `move_to_trash`) are no gate for Rust callers: they are native code that reaches the

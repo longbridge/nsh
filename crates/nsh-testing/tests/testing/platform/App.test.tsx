@@ -49,6 +49,22 @@ test("a dialog's answer may come later, as a promise", async () => {
   await app.waitFor("Answer: delete");
 });
 
+test("a dialog that shows along with what waitFor waits for is answered once", async () => {
+  const app = await open("./App.tsx");
+  let asked = 0;
+  app.onDialog(async () => {
+    asked++;
+    // The wait finds its text meanwhile.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return "Delete";
+  });
+  // Neither step resolves before the dialog is answered.
+  const answered = () => app.shows("Answer: delete");
+  const steps = [app.waitFor("Dialogs: 1").then(answered), app.press("Delete").then(answered)];
+  expect(await Promise.all(steps)).toEqual([true, true]);
+  expect(asked).toBe(1);
+});
+
 test("a dialog without a cancel button needs an answer", async () => {
   const app = await open("./App.tsx");
   await expect(() => app.press("Update")).rejects.toThrow("needs an answer");

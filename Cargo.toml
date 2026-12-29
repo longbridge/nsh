@@ -135,7 +135,7 @@ zip = { version = "9.0.1", default-features = false, features = ["deflate"] }
 # The manifests of Android libraries (AARs) `nsh package` merges (`nsh-cli`).
 quick-xml = { version = "0.42", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "matched-path", "tokio", "ws"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 rustc-hash = "2.1"
 # Shaders (`nsh_core::shader`): the WGSL front end and validator wgpu uses, and
@@ -286,12 +286,12 @@ tokio = { version = "1", default-features = false }
 # The same QuickJS binding and standard modules run on every platform; the JIT
 # stays disabled on wasm, preserving the native compiler's bytecode format.
 # `full` is avoided on purpose: it enables `dyn-load` (dlopen2), which does not build for iOS / Catalyst.
-rquickjs = { package = "quickjs-jit", version = "=0.15.3", default-features = false, features = ["std", "futures", "loader", "macro"] }
+rquickjs = { package = "quickjs-jit", version = "=0.15.4", default-features = false, features = ["std", "futures", "loader", "macro"] }
 
 # The standard modules `buffer`, `crypto`, `path`, `url` and `zlib` (all targets): LLRT d9fd873e,
 # vendored by quickjs-jit-stdlib, on NSH's exact QuickJS VM. Privileged I/O stays behind NSH grants.
 # `crypto` and `zlib` are `nsh-js`'s features of those names.
-quickjs-jit-stdlib = { version = "=0.15.3", default-features = false, features = ["buffer", "path"] }
+quickjs-jit-stdlib = { version = "=0.15.4", default-features = false, features = ["buffer", "path"] }
 # 0.4.4: earlier 0.4 releases do not compile the custom backend (the web runtime's) beside the
 # `wasm_js` feature an app's crate may enable (#4711, rust-random/getrandom#876).
 getrandom-04 = { package = "getrandom", version = "0.4.4", default-features = false }
@@ -560,6 +560,7 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
   "CGDirectDisplay",
   "CGDisplayConfiguration",
   "CGEvent",
+  "CGEventSource",
   "CGEventTypes",
   "CGGradient",
   "CGImage",

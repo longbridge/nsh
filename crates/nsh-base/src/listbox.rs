@@ -301,6 +301,17 @@ impl Shown {
     }
 }
 
+/// Shows the padding of `scroll`, the scroll view around a list of `rows`,
+/// beyond the first or the last row once the list scrolled to it: a list
+/// scrolls only as far as its own rows go.
+pub(crate) fn show_padding(scroll: ElementRef, row: usize, rows: usize) {
+    if row + 1 == rows {
+        scroll.scroll_to_end(false);
+    } else if row == 0 {
+        scroll.scroll_to_offset(px(0.0), false);
+    }
+}
+
 /// Where the highlight goes by `by` among `order` (the enabled items
 /// shown, `(row, item)`, both increasing) from the item on row `at` (none,
 /// or a row that is no enabled item's: from its place); `None` when no
@@ -513,6 +524,8 @@ pub(crate) struct Listbox {
     visible: Stored<Option<(usize, usize)>>,
     /// A row to reveal once the list says what is in view.
     reveal: Stored<Option<usize>>,
+    /// The row the list last scrolled to, until it says it is in view.
+    landing: Stored<Option<usize>>,
     /// The list, which scrolls the popup to a row.
     list: ElementRef,
     /// Where the pointer last was over the rows.
@@ -589,6 +602,7 @@ impl Listbox {
             there: stored(false),
             visible: stored(None),
             reveal: stored(None),
+            landing: stored(None),
             list: element_ref(),
             pointer: stored(None),
             pointed: stored(None),
@@ -764,6 +778,7 @@ impl Listbox {
         self.pointer.replace(None);
         self.visible.replace(None);
         self.reveal.replace(None);
+        self.landing.replace(None);
         self.a11y.set(None);
         self.typeahead.with(Typeahead::clear);
         let item = self
@@ -846,13 +861,12 @@ impl Listbox {
                 self.shown
                     .with_untracked(|s| matches!(s.rows.get(r), Some(Row::Header { .. })))
             });
-            self.list.scroll_to_index(
-                header.unwrap_or(row) as u32,
-                Percentage(0.0),
-                px(0.0),
-                false,
-            );
+            let row = header.unwrap_or(row);
+            self.landing.replace(Some(row));
+            self.list
+                .scroll_to_index(row as u32, Percentage(0.0), px(0.0), false);
         } else {
+            self.landing.replace(Some(row));
             self.list
                 .scroll_to_index(row as u32, Percentage(1.0), px(0.0), false);
         }
@@ -861,6 +875,10 @@ impl Listbox {
     /// The rows wholly in view changed.
     fn viewable(self, items: &ViewableItems) {
         self.visible.replace(items.viewable);
+        if let Some(row) = self.landing.replace(None) {
+            let rows = self.shown.with_untracked(|shown| shown.rows.len());
+            show_padding(self.listbox, row, rows);
+        }
         if let Some(visible) = items.viewable
             && let Some(row) = self.reveal.replace(None)
         {

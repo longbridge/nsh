@@ -495,6 +495,7 @@ impl<M: TextEngine> Core<M> {
             (self.nodes[parent as usize].id, next)
         });
         if !in_place && parent != NO_KEY {
+            self.unlink_placement(key);
             self.unlink_inner(key, false, false, false);
         } else if parent != NO_KEY
             && self.nodes[parent as usize]
@@ -841,6 +842,9 @@ impl<M: TextEngine> Core<M> {
             .paragraph
             .font_multiplier(&self.font_scaling, style.font_size);
         let mut style = scaled(style, multiplier);
+        if multiline && style.line_height.0 > 0.0 {
+            style.line_height = self.text_engine.round_input_line_height(style.line_height);
+        }
         if !placeholder && !self.text_engine.supports_input_font_features() {
             style.font_feature_settings = Default::default();
             style.font_variation_settings = Default::default();

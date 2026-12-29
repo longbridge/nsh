@@ -816,11 +816,7 @@ fn centered_origin_in_rect(area: Bounds<Points>, win_size: Size<Points>) -> Poin
 }
 
 fn current_window_size(window: &gtk::Window) -> Size<Points> {
-    let (w, h) = if window.width() > 0 && window.height() > 0 {
-        (window.width(), window.height())
-    } else {
-        window.default_size()
-    };
+    let (w, h) = frame_size(window).unwrap_or_else(|| window.default_size());
     size(
         Points(if w > 0 { w as f32 } else { DEFAULT_SIZE.0 }),
         Points(if h > 0 { h as f32 } else { DEFAULT_SIZE.1 }),
@@ -1009,6 +1005,17 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     );
     crate::navigation::window_opened(surface, view);
     set_attributes(surface, id, &options.attributes);
+    if open.placement.is_some() {
+        // The size of the frame, where `defaultSize` is the content's.
+        let (width, height) = window.default_size();
+        fixed_request(
+            &window,
+            view.upcast_ref(),
+            &options.attributes,
+            Some(Side::Frame(Points(width as f32))),
+            Some(Side::Frame(Points(height as f32))),
+        );
+    }
     // The app's appearance was settled before this window opened (under
     // `run_app`, on the invisible host): it takes it now, or its menus stay
     // light in a dark app until the appearance changes once more.
@@ -1616,13 +1623,16 @@ fn apply(
         window.set_resizable(resizable);
     }
     if diff.min_size.is_some() || diff.resizable.is_some() {
-        size_request(window, content, full, None);
+        size_request(window, content, full);
     }
     if let Some(closable) = diff.closable {
         window.set_deletable(closable);
     }
     if let Some(transparent) = diff.transparent {
         set_class(window, "nsh-transparent", transparent);
+    }
+    if let Some(bar) = &diff.title_bar {
+        set_class(window, "nsh-bare", bar.style == TitleBarStyle::Hidden);
     }
     if let Some(shadow) = diff.shadow {
         set_class(window, "nsh-no-shadow", !shadow);
@@ -1640,30 +1650,65 @@ fn set_class(window: &gtk::Window, class: &str, on: bool) {
     }
 }
 
-/// The least size of the content: `minSize`, and a window the user may
-/// not resize keeps `fixed` (or the size it has).
-fn size_request(
+/// The least size of the content: `minSize`, and a window the user may not
+/// resize keeps the size its content has.
+fn size_request(window: &gtk::Window, content: &gtk::Widget, a: &WindowAttributes) {
+    let (width, height) = min_size(a);
+    window.set_size_request(-1, -1);
+    content.set_size_request(width, height);
+    let (mut width, mut height) = (content.width(), content.height());
+    if width <= 0 || height <= 0 {
+        (width, height) = window.default_size();
+    }
+    let content_side = |v| Some(Side::Content(Points(v as f32)));
+    fixed_request(
+        window,
+        content,
+        a,
+        content_side(width),
+        content_side(height),
+    );
+}
+
+/// How wide or high a window is to be.
+#[derive(Clone, Copy)]
+enum Side {
+    /// With its title bar and its border.
+    Frame(Points),
+    /// Its content (what its root fills).
+    Content(Points),
+}
+
+/// Makes a window the user may not resize ask for its size. A side that is
+/// `None` keeps what is asked for.
+fn fixed_request(
     window: &gtk::Window,
     content: &gtk::Widget,
     a: &WindowAttributes,
-    fixed: Option<(i32, i32)>,
+    width: Option<Side>,
+    height: Option<Side>,
 ) {
-    let (mut width, mut height) = a.min_size.flatten().map_or((-1, -1), |s| {
-        (s.width.0.ceil() as i32, s.height.0.ceil() as i32)
-    });
-    if a.resizable == Some(false) {
-        let (w, h) = fixed.unwrap_or_else(|| {
-            let (w, h) = (content.width(), content.height());
-            if w > 0 && h > 0 {
-                (w, h)
-            } else {
-                window.default_size()
-            }
-        });
-        width = width.max(w);
-        height = height.max(h);
+    if a.resizable != Some(false) {
+        return;
     }
-    content.set_size_request(width, height);
+    let (min, own, inner) = (min_size(a), window.size_request(), content.size_request());
+    // What the window asks for itself, and what its content does.
+    let request = |side, min: i32, now| match side {
+        Some(Side::Frame(v)) => (pixels(v.0), min),
+        Some(Side::Content(v)) => (-1, pixels(v.0).max(min)),
+        None => now,
+    };
+    let width = request(width, min.0, (own.0, inner.0));
+    let height = request(height, min.1, (own.1, inner.1));
+    window.set_size_request(width.0, height.0);
+    content.set_size_request(width.1, height.1);
+}
+
+/// `minSize` as a size request (-1: none).
+fn min_size(a: &WindowAttributes) -> (i32, i32) {
+    a.min_size.flatten().map_or((-1, -1), |s| {
+        (s.width.0.ceil() as i32, s.height.0.ceil() as i32)
+    })
 }
 
 /// Gives window `id` the header its title bar, frame and buttons ask for,
@@ -2259,7 +2304,8 @@ fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
                 .map(|w| w.attributes.clone());
             let origin = frame_origin(surface, id, &window, frame);
             if let (Some(content), Some(a)) = (content, a) {
-                set_size(&window, content.upcast_ref(), &a, frame.width, frame.height);
+                let (width, height) = (frame.width.map(Side::Frame), frame.height.map(Side::Frame));
+                set_size(&window, content.upcast_ref(), &a, width, height);
             }
             if let Some(origin) = origin {
                 let sized = frame.width.is_some() || frame.height.is_some();
@@ -2275,7 +2321,8 @@ fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
                 .get(&id)
                 .map(|w| w.attributes.clone());
             if let (Some(content), Some(a)) = (content, a) {
-                set_content_size(&window, content.upcast_ref(), &a, *width, *height);
+                let (width, height) = (width.map(Side::Content), height.map(Side::Content));
+                set_size(&window, content.upcast_ref(), &a, width, height);
             }
             if let Some(origin) = origin {
                 place(surface, id, &window, origin, true);
@@ -2442,50 +2489,34 @@ fn set_size(
     window: &gtk::Window,
     content: &gtk::Widget,
     a: &WindowAttributes,
-    width: Option<Points>,
-    height: Option<Points>,
-) {
-    if width.is_none() && height.is_none() {
-        return;
-    }
-    let (w, h) = window.default_size();
-    let size = (
-        width.map_or(w, |v| pixels(v.0)),
-        height.map_or(h, |v| pixels(v.0)),
-    );
-    window.set_default_size(size.0, size.1);
-    if a.resizable == Some(false) {
-        size_request(window, content, a, Some(size));
-    }
-}
-
-/// Sizes `window`'s content (`content`, what its root fills): the window's
-/// size is the content's with what the window adds around it (a system
-/// title bar), as it is laid out now.
-fn set_content_size(
-    window: &gtk::Window,
-    content: &gtk::Widget,
-    a: &WindowAttributes,
-    width: Option<Points>,
-    height: Option<Points>,
+    width: Option<Side>,
+    height: Option<Side>,
 ) {
     let (extra_w, extra_h) = content_extra(window, content);
-    set_size(
-        window,
-        content,
-        a,
-        width.map(|w| Points(w.0 + extra_w)),
-        height.map(|h| Points(h.0 + extra_h)),
+    let frame = |side, extra| match side {
+        Side::Frame(v) => pixels(v.0),
+        Side::Content(v) => pixels(v.0 + extra),
+    };
+    let (w, h) = window.default_size();
+    window.set_default_size(
+        width.map_or(w, |side| frame(side, extra_w)),
+        height.map_or(h, |side| frame(side, extra_h)),
     );
+    fixed_request(window, content, a, width, height);
 }
 
 /// What `window`'s size has beside `content`'s: a system title bar's
-/// height. Before it is laid out, the title bar's natural height.
+/// height, a border's sides. Before it is laid out, the title bar's natural
+/// height.
 fn content_extra(window: &gtk::Window, content: &gtk::Widget) -> (f32, f32) {
-    if content.width() > 0 && content.height() > 0 {
+    let (width, height) = (content.width(), content.height());
+    if width > 0
+        && height > 0
+        && let Some(frame) = frame(window)
+    {
         return (
-            (window.width() - content.width()).max(0) as f32,
-            (window.height() - content.height()).max(0) as f32,
+            (frame.width() - width as f32).max(0.0),
+            (frame.height() - height as f32).max(0.0),
         );
     }
     let bar = window
@@ -2504,7 +2535,8 @@ fn set_placement(
 ) {
     set_mode(window, WindowMode::Normal);
     let size = placement.bounds.size;
-    set_size(window, content, a, Some(size.width), Some(size.height));
+    let (width, height) = (Side::Frame(size.width), Side::Frame(size.height));
+    set_size(window, content, a, Some(width), Some(height));
     set_mode(window, placement.mode);
 }
 
@@ -2636,6 +2668,22 @@ fn moved_only(last: &WindowState, next: &WindowState) -> bool {
         && last.scale_factor == next.scale_factor
 }
 
+/// `window`'s outer frame, from the top left of what is in it; `None` before
+/// it has a size. A border its style gives it (every window has one on a
+/// display without a compositor) counts here and in its default size, not
+/// in its `width()` and `height()`.
+pub(crate) fn frame(window: &gtk::Window) -> Option<gtk::graphene::Rect> {
+    if window.width() <= 0 || window.height() <= 0 {
+        return None;
+    }
+    window.compute_bounds(window)
+}
+
+/// The size of `window`'s outer frame, as its default size counts it.
+fn frame_size(window: &gtk::Window) -> Option<(i32, i32)> {
+    frame(window).map(|frame| (frame.width().round() as i32, frame.height().round() as i32))
+}
+
 /// The state of `window`, whose app content is `content`; `normal` keeps
 /// its bounds in the normal mode, which start at its place while it is not
 /// there. `None` before it has a size.
@@ -2644,18 +2692,17 @@ fn state_of(
     content: &gtk::Widget,
     normal: &mut Normal,
 ) -> Option<WindowState> {
-    let (width, height) = (window.width(), window.height());
-    if width <= 0 || height <= 0 {
-        return None;
-    }
+    let frame = frame(window)?;
     let zero = point(Points(0.0), Points(0.0));
     // `client`: where GTK's window starts, under the window manager's title bar.
     let (origin, client) = crate::x11::window_origins(window).unwrap_or((zero, zero));
-    let win_size = size(Points(width as f32), Points(height as f32));
-    let bounds = Bounds::new(origin, win_size);
+    let bounds = Bounds::new(origin, size(Points(frame.width()), Points(frame.height())));
     let content_bounds = content.compute_bounds(window).map_or(bounds, |r| {
         Bounds::new(
-            point(Points(client.x.0 + r.x()), Points(client.y.0 + r.y())),
+            point(
+                Points(client.x.0 + r.x() - frame.x()),
+                Points(client.y.0 + r.y() - frame.y()),
+            ),
             size(Points(r.width()), Points(r.height())),
         )
     });
@@ -2887,7 +2934,7 @@ pub(crate) fn x11_geometry_changed(surface: &Rc<Surface>, id: NodeId) {
 /// before one the app gave since: laid out now, it is out of the way. A
 /// window on its way to another size is laid out anyway.
 fn lay_out_moved(window: &gtk::Window) {
-    if (window.width(), window.height()) == window.default_size()
+    if frame_size(window) == Some(window.default_size())
         && let Some(gdk_surface) = window.surface()
     {
         gdk_surface.request_layout();
@@ -2968,16 +3015,16 @@ fn settle(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window) {
 /// its window manager keeps it. `None` when it is not to go there now.
 fn settle_frame(surface: &Surface, id: NodeId, window: &gtk::Window) -> Option<bool> {
     let shown = window.is_mapped() && in_normal_mode(window);
-    let size = (window.width(), window.height());
+    let size = frame_size(window);
     let origin = with_place(surface, id, |normal, settling| {
         let Some(origin) = normal.place.filter(|_| shown && normal.due) else {
             settling.ticking = false;
             settling.away = normal.due;
             return None;
         };
-        if size.0 <= 0 || size.1 <= 0 {
+        let Some(size) = size else {
             return Some(None);
-        }
+        };
         // The first is before GTK lays out what this frame changes.
         settling.frames += 1;
         let sized = size == window.default_size()
@@ -3275,13 +3322,8 @@ pub(crate) fn main_request(surface: &Rc<Surface>, request: &WindowRequest) {
         WindowRequest::SetMode(mode) => set_mode(&window, *mode),
         WindowRequest::SetBounds(frame) => {
             let origin = frame_origin(surface, ROOT_ID, &window, frame);
-            set_size(
-                &window,
-                surface.root.upcast_ref(),
-                &a,
-                frame.width,
-                frame.height,
-            );
+            let (width, height) = (frame.width.map(Side::Frame), frame.height.map(Side::Frame));
+            set_size(&window, surface.root.upcast_ref(), &a, width, height);
             if let Some(origin) = origin {
                 let sized = frame.width.is_some() || frame.height.is_some();
                 place(surface, ROOT_ID, &window, origin, sized);
@@ -3290,7 +3332,8 @@ pub(crate) fn main_request(surface: &Rc<Surface>, request: &WindowRequest) {
         }
         WindowRequest::SetContentSize { width, height } => {
             let kept = shown_at();
-            set_content_size(&window, surface.root.upcast_ref(), &a, *width, *height);
+            let (width, height) = (width.map(Side::Content), height.map(Side::Content));
+            set_size(&window, surface.root.upcast_ref(), &a, width, height);
             if let Some(origin) = kept {
                 place(surface, ROOT_ID, &window, origin, true);
             }
@@ -4333,6 +4376,97 @@ mod tests {
                 seen.iter().all(|layout| WINDOWS.contains(layout)),
                 "a window was laid out at another window's size: {seen:?}"
             );
+        });
+    }
+
+    /// A window opened with the placement it had is as large as it was. One
+    /// with a border (from a user's theme here, and always on a display
+    /// without a compositor) got smaller each time.
+    #[test]
+    fn a_window_opens_again_as_large_as_it_was() {
+        crate::gtk_test::run(|| {
+            let _theme =
+                crate::gtk_test::UserTheme::new("window.nsh-window { border: 1px solid red; }");
+            let surface = crate::gtk_test::surface();
+            for (resizable, style) in [
+                (true, TitleBarStyle::Hidden),
+                (true, TitleBarStyle::Default),
+                (false, TitleBarStyle::Hidden),
+                (false, TitleBarStyle::Default),
+            ] {
+                let what = format!("resizable: {resizable}, {style:?} title bar");
+                let mut options = OpenWindow::default();
+                options.options.default_size = Some(size(Points(640.0), Points(480.0)));
+                options.options.attributes.resizable = Some(resizable);
+                let mut bar = TitleBarOptions::default();
+                bar.style = style;
+                options.options.attributes.title_bar = Some(bar);
+                for start in 0..3 {
+                    let view = NshView::new(42, nsh_core::ViewKind::View);
+                    open(&surface, &view, &options);
+                    batch_applied(&surface);
+                    let window = surface.windows.borrow()[&42].window.clone();
+                    assert!(crate::gtk_test::wait_until(|| view.width() > 0), "{what}");
+                    let state = state_of(&window, view.upcast_ref(), &mut Normal::default())
+                        .expect("a size");
+                    let (frame, content) = (state.bounds, state.content_bounds);
+                    let border = content.origin.x;
+                    assert!(border > Points(0.0), "{what}: a border");
+                    assert_eq!(content.size.width + border + border, frame.size.width);
+                    if let Some(kept) = options.placement {
+                        assert_eq!(state.placement, kept, "{what}, start {start}");
+                    }
+                    options.placement = Some(state.placement);
+                    let (width, height) = (Some(Points(300.0)), Some(Points(200.0)));
+                    request(
+                        &surface,
+                        42,
+                        &WindowRequest::SetContentSize { width, height },
+                    );
+                    assert!(
+                        crate::gtk_test::wait_until(|| {
+                            (view.width(), view.height()) == (300, 200)
+                        }),
+                        "{what}: {}x{}",
+                        view.width(),
+                        view.height()
+                    );
+                    assert!(removed(&surface, &view));
+                }
+            }
+        });
+    }
+
+    /// `sizeToContent: "width"` asks for a width alone, before the window is
+    /// laid out.
+    #[test]
+    fn a_fixed_window_keeps_the_side_it_is_not_asked_to_change() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let view = NshView::new(42, nsh_core::ViewKind::View);
+            let mut options = OpenWindow::default();
+            options.options.default_size = Some(size(Points(640.0), Points(480.0)));
+            options.options.attributes.resizable = Some(false);
+            open(&surface, &view, &options);
+            let resize = |width: Option<f32>, height: Option<f32>| {
+                let (width, height) = (width.map(Points), height.map(Points));
+                request(
+                    &surface,
+                    42,
+                    &WindowRequest::SetContentSize { width, height },
+                );
+            };
+            let becomes = |size| {
+                crate::gtk_test::wait_until(|| (view.width(), view.height()) == size);
+                assert_eq!((view.width(), view.height()), size);
+            };
+            resize(Some(300.0), None);
+            batch_applied(&surface);
+            becomes((300, 480));
+            resize(None, Some(200.0));
+            resize(Some(250.0), None);
+            becomes((250, 200));
+            assert!(removed(&surface, &view));
         });
     }
 
