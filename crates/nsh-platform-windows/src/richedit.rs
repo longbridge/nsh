@@ -1416,22 +1416,54 @@ impl Editor {
     /// The prefix of up to `max_units` UTF-16 units, lines broken by `\r` as
     /// the services keep them.
     pub(crate) fn try_text_units_up_to(&self, max_units: usize) -> Option<Vec<u16>> {
-        if max_units == 0 {
+        self.try_text_units_in(0, max_units)
+    }
+
+    /// The selected plain text for Copy and Cut, with NSH line breaks.
+    /// Read the raw endpoints: the range read excludes the implicit final
+    /// paragraph mark without asking for the whole text to find its length.
+    pub(crate) fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.raw_selection();
+        if start == end {
+            return None;
+        }
+        let mut units = self.try_text_units_in(start as usize, end as usize)?;
+        for u in &mut units {
+            if *u == u16::from(b'\r') {
+                *u = u16::from(b'\n');
+            }
+        }
+        (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
+    }
+
+    /// Read only the requested UTF-16 span. TOM's story length includes
+    /// rich text's final paragraph mark, which is not part of the field.
+    fn try_text_units_in(&self, start: usize, end: usize) -> Option<Vec<u16>> {
+        if start >= end {
             return Some(Vec::new());
         }
         use windows::Win32::UI::Controls::RichEdit::ITextDocument;
         let bits = self.host().props.borrow().bits;
         if let Ok(doc) = self.services.cast::<ITextDocument>()
-            && let Some(range) = tom_range(&doc, 0, max_units.min(i32::MAX as usize) as i32)
+            && let Some(range) = tom_range(
+                &doc,
+                start.try_into().ok()?,
+                end.min(i32::MAX as usize) as i32,
+            )
             && let Some((mut units, story_len)) = try_tom_range_text(&range)
         {
             let available =
                 story_len.saturating_sub(usize::from(has_implicit_paragraph_mark(bits)));
-            units.truncate(max_units.min(available));
-            return Some(units);
+            let wanted = end.min(available).saturating_sub(start);
+            // Never let Cut remove more than we could put on the clipboard.
+            if units.len() >= wanted {
+                units.truncate(wanted);
+                return Some(units);
+            }
         }
         let mut units = self.try_text_units()?;
-        units.truncate(max_units);
+        units.truncate(end);
+        units.drain(..start.min(units.len()));
         Some(units)
     }
 
@@ -3874,6 +3906,44 @@ pub(crate) mod tests {
                 assert_eq!(e.caret_offset(), None);
             }
         }
+    }
+
+    #[test]
+    fn selected_text_excludes_the_final_mark_and_falls_back_to_the_same_span() {
+        use windows::Win32::UI::Controls::RichEdit::{
+            EM_SETTEXTMODE, TM_MULTICODEPAGE, TM_MULTILEVELUNDO, TM_RICHTEXT, TXTBIT_MULTILINE,
+        };
+        const EM_SETSEL: u32 = 0x00B1;
+        let e = Editor::new(
+            HWND::default(),
+            Props {
+                bits: TXTBIT_RICHTEXT | TXTBIT_MULTILINE,
+                ..Default::default()
+            },
+            Box::new(|| {}),
+            Box::new(|| {}),
+        )
+        .expect("RichEdit");
+        e.send(
+            EM_SETTEXTMODE,
+            (TM_RICHTEXT.0 | TM_MULTILEVELUNDO.0 | TM_MULTICODEPAGE.0) as usize,
+            0,
+        );
+        e.send(EM_SETSEL, 0, -1);
+        assert_eq!(e.selected_text(), None);
+        e.set_text("abc😀\r");
+        e.send(EM_SETSEL, 3, -1);
+        assert_eq!(e.raw_selection(), (3, 7));
+        assert_eq!(e.selected_text().as_deref(), Some("😀\n"));
+        fail_next_tom_text();
+        assert_eq!(e.selected_text().as_deref(), Some("😀\n"));
+        assert!(e.try_set_selection(1, 3));
+        fail_next_tom_text();
+        assert_eq!(e.selected_text().as_deref(), Some("bc"));
+        fail_next_tom_text();
+        e.fail_next_get_text();
+        assert_eq!(e.selected_text(), None);
+        assert_eq!(e.raw_selection(), (1, 3));
     }
 
     #[test]
