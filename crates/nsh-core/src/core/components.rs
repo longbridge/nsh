@@ -9757,6 +9757,9 @@ impl<M: TextEngine> Core<M> {
     fn apply_action(&mut self, action: Action) {
         match action {
             Action::Command(id, command) => {
+                if matches!(command, Command::Focus) {
+                    self.note_focus_asked(id);
+                }
                 let _ = self.apply_op(Op::Command { id, command });
             }
             Action::Listen {

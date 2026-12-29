@@ -295,6 +295,18 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Notes that the focus was asked for node `id`: out of the tree, it left
+    /// with all its watch follows, which the watch was not told of
+    /// ([`Self::dirty_relinked_orders`]).
+    pub(super) fn note_focus_asked(&mut self, id: NodeId) {
+        if self.components.placement_counts.watches.get() > 0
+            && let Ok(key) = self.key(id)
+            && !self.in_tree(key)
+        {
+            self.note_relinked(key);
+        }
+    }
+
     fn note_relinked(&mut self, parent: Key) {
         let id = self.nodes[parent as usize].id;
         let relinked = &mut self.components.relinked;
@@ -418,7 +430,8 @@ impl<M: TextEngine> Core<M> {
     /// a popup's items) are not noticed, nor is their return, so a page or a
     /// panel that comes and goes costs its groups nothing. Nothing in them
     /// has changed by then: their order is the same, and the core blurs a
-    /// focus among them (`blur_detached_focus`).
+    /// focus among them (`blur_detached_focus`). The watch looks again when
+    /// one of them is asked to take the focus ([`Self::note_focus_asked`]).
     fn dirty_relinked_orders(&self, watches: &Watches, relinked: &[NodeId]) {
         let placed = watches.orders.iter().filter(|o| o.placement);
         self.dirty_orders_above(watches, placed, relinked, false);
