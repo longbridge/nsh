@@ -197,6 +197,18 @@ pub(crate) struct ViewState {
 // Keeps the per-view state small (see `ViewState`).
 const _: () = assert!(std::mem::size_of::<ViewState>() <= 640);
 
+/// Whether `transform` does more than move and scale.
+#[inline]
+pub(crate) fn turns(transform: &nsh_core::Transform) -> bool {
+    use TransformKind::*;
+    transform.ops().iter().any(|op| {
+        matches!(
+            op.kind,
+            Rotate | RotateX | RotateY | SkewX | SkewY | Perspective
+        )
+    })
+}
+
 impl ViewState {
     fn new(id: NodeId, kind: ViewKind) -> Self {
         ViewState {

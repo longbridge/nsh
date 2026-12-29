@@ -313,7 +313,15 @@ fn bar_shift(
         }
         (state.resting_frame().size, s.horizontal, s.bar_shift)
     };
-    let shift = shared::visible_bar_shift(size, sight(size), horizontal);
+    // Out of sight along the scroll view, it is where it will come into sight:
+    // moves along it leave the bar alone ([`crate::mount::Mounter`]).
+    let mut sight = sight(size);
+    if horizontal {
+        (sight.origin.x, sight.size.width) = (Points(0.0), size.width);
+    } else {
+        (sight.origin.y, sight.size.height) = (Points(0.0), size.height);
+    }
+    let shift = shared::visible_bar_shift(size, sight, horizontal);
     Some((shift, placed))
 }
 
@@ -1832,6 +1840,29 @@ mod tests {
             let edge = (sight.origin.x + sight.size.width).0 - 390.0;
             assert!((-389.0..-91.0).contains(&edge), "{edge}");
             assert!((shift().0 - edge).abs() < 0.01, "{} {edge}", shift().0);
+            // Out of sight below, an upright bar is where it comes into sight.
+            let list_at = |y: f32| MountItem::Frame {
+                id: 6,
+                frame: crate::gtk_test::frame(0.0, y, 390.0, 300.0),
+            };
+            batch(&[at(0.0, 0.0), list_at(400.0)]);
+            assert_eq!(shift(), (-90.0, 0.0), "below");
+            batch(&[list_at(100.0)]);
+            assert_eq!(shift(), (-90.0, 0.0), "in sight");
+            // The bar of a horizontal list follows a move down.
+            batch(&[MountItem::ScrollConfig {
+                id: 6,
+                horizontal: true,
+                scrollbar_visible: true,
+                replaced: false,
+                scroll_value: None,
+                pull_value: None,
+                keyboard_dismiss: nsh_core::KeyboardDismissMode::default(),
+                mirrored: false,
+            }]);
+            assert_eq!(shift(), (0.0, -100.0), "along the bottom");
+            batch(&[list_at(50.0)]);
+            assert_eq!(shift(), (0.0, -50.0), "moved up");
         });
     }
 }

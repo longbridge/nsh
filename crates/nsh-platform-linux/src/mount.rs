@@ -43,6 +43,9 @@ pub(crate) struct Mounter {
     /// A scroll view has had a built-in bar: before one, nothing that moves is
     /// looked at for bars ([`bars_moved`]).
     pub(crate) has_bars: bool,
+    /// A scroll view has been horizontal, or a view turned: until then every
+    /// bar is upright, and a move up or down leaves all where they are.
+    bars_across: bool,
     /// The last item only moved a view in this parent, which is to place its
     /// children again: the rows of a list move one after the other.
     placed_in: Cell<Option<NodeId>>,
@@ -68,6 +71,7 @@ impl Mounter {
             stale_values: Vec::new(),
             dirty_sticky: FxHashSet::default(),
             has_bars: false,
+            bars_across: false,
             placed_in: Cell::new(None),
         }
     }
@@ -307,6 +311,10 @@ impl Mounter {
                 if self.has_bars
                     && view.scroll_count() > 0
                     && (carried.is_some()
+                        || self.bars_across
+                        || from.origin.x != frame.origin.x
+                        || from.size.width != frame.size.width)
+                    && (carried.is_some()
                         || from.origin != frame.origin
                         || view.state().size_moves_bars())
                 {
@@ -351,6 +359,7 @@ impl Mounter {
                 }
             }
             MountItem::ViewStyle { id, style } => {
+                self.bars_across |= crate::view::turns(&style.transform);
                 let Some(view) = self.get(*id) else { return };
                 let holds_scroll = self.has_bars && view.scroll_count() > 0;
                 let turns_back = holds_scroll && view.state().leaves_target(style);
@@ -439,6 +448,7 @@ impl Mounter {
                 mirrored,
                 ..
             } => {
+                self.bars_across |= *horizontal;
                 if let Some(view) = self.get(*id) {
                     crate::scroll::config(
                         surface,
@@ -448,6 +458,9 @@ impl Mounter {
                         *replaced,
                         *mirrored,
                     );
+                    if self.has_bars {
+                        bars_moved(surface, view);
+                    }
                 }
             }
             MountItem::ScrollContent { id, size } => {
