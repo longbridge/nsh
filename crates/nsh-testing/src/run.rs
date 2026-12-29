@@ -38,6 +38,7 @@ use nsh_engine::{
 
 use crate::{
     MemoryStorage,
+    data_dir::DataDir,
     driver::{Driver, Host, Remote},
     headless::{
         DirectoryAssets, Headless, RecordingNetwork, StubNetwork, UreqNetwork, WAIT, print_batch,
@@ -1134,6 +1135,12 @@ impl Session {
             ),
             None => None,
         };
+        // The app's files, as on a platform's host. Its `Storage` stays the
+        // test's, in memory. A page has no such directory.
+        let data_dir = match platform {
+            Platform::Web => None,
+            _ => Some(DataDir::new().map_err(|e| format!("open({entry:?}): {e}"))?),
+        };
         let default = EngineConfig::new(app);
         let mut config = EngineConfig {
             viewport: nsh_core::Size::new(
@@ -1145,6 +1152,7 @@ impl Session {
             refuse_connections: (!live).then(crate::failure::refuse_connections),
             assets: Some(Arc::new(DirectoryAssets::new(dir, files))),
             storage: Some(storage.clone()),
+            data_dir: data_dir.as_ref().map(|dir| dir.path().to_path_buf()),
             environment: Environment {
                 safe_area: Edges {
                     top: safe_area.top,
@@ -1198,6 +1206,9 @@ impl Session {
         };
         let mut app =
             started.map_err(|e| format!("open({entry:?}): the engine did not start: {e}"))?;
+        if let Some(dir) = data_dir {
+            app.keep_data_dir(dir);
+        }
         if let Some(stub) = &stub {
             app.watch_stub(stub);
         }

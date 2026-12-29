@@ -91,18 +91,24 @@ fn register_app_components(components: &crate::native::Components) {
 }
 
 /// The UI sets engines serve: [`set_ui_sets`]'s, else `nsh/base`'s core
-/// part only. A Rust app makes `nsh/base`'s components by type, so
-/// registering every part would link every component into its binary;
-/// hosts that run JS register the sets their code imports.
+/// part when JS is enabled (or empty for pure-Rust builds, where components
+/// are instantiated directly by Rust type so unused components dead-strip).
 pub(crate) fn ui_sets() -> Vec<nsh_core::element::Registry> {
     UI_SETS
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
         .unwrap_or_else(|| {
-            vec![nsh_base::registry_of([
-                nsh_base::parts::core as nsh_base::parts::Part
-            ])]
+            #[cfg(feature = "js")]
+            {
+                vec![nsh_base::registry_of([
+                    nsh_base::parts::core as nsh_base::parts::Part
+                ])]
+            }
+            #[cfg(not(feature = "js"))]
+            {
+                Vec::new()
+            }
         })
 }
 
@@ -1030,6 +1036,24 @@ define_class!(
         fn did_finish_launching(&self, _notification: &NSNotification) {
             LAUNCHED.set(true);
             start_pending();
+            // Defer Services registration and standard menu bar creation to a
+            // post-launch main-queue turn so they never delay the first frame.
+            dispatch2::DispatchQueue::main().exec_async(|| {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return;
+                };
+                let surface = RUNNING.with(|r| {
+                    r.borrow()
+                        .as_ref()
+                        .map(|running| running.view.surface().clone())
+                });
+                let Some(surface) = surface else {
+                    return;
+                };
+                let app = NSApplication::sharedApplication(mtm);
+                crate::text::register_services(&app);
+                crate::chrome::show_standard_menu(&surface);
+            });
         }
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
@@ -1547,6 +1571,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     options.notifications = true;
     options.handoff |= nsh_platform_apple::handoff::declared();
     let mtm = MainThreadMarker::new().expect("run_app must be called on the main thread");
+    nsh_platform_apple::http_store::guard_shared_cache();
     if options.headless {
         options.background = true;
         nsh_platform_apple::headless::enable(mtm);
@@ -1561,7 +1586,6 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     }
     name_app(&options.title);
     crate::chrome::set_app_name(&options.title);
-    crate::text::register_services(&app);
     let delegate: Retained<Delegate> = unsafe { msg_send![Delegate::alloc(mtm), init] };
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
 
@@ -1714,7 +1738,6 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     if !dev_host {
         start_pending();
     }
-    crate::chrome::show_standard_menu(&view_surface);
     app.run();
     stop_running();
     app.setDelegate(None);

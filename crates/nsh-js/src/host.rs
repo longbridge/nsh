@@ -3903,6 +3903,30 @@ const report = (v) => text(String(v));
         assert_eq!(style.view.opacity, 0.5);
     }
 
+    /// A headless device can report a different time zone without moving
+    /// Windows local time. Even a machine without DST must keep its name.
+    #[cfg(windows)]
+    #[test]
+    fn windows_local_time_keeps_its_name_when_the_device_zone_changes() {
+        use nsh_core::platform::TimeZone;
+
+        let Some(local) = TimeZone::windows() else {
+            // Windows has no ICU mapping for this setting.
+            return;
+        };
+        let host = Host::new().unwrap();
+        for zone in ["Asia/Tokyo", "Europe/Berlin"] {
+            let mut env = Environment::default();
+            env.locale_settings.time_zone = TimeZone::parse(zone).unwrap();
+            host.set_environment(&env);
+            host.eval_source(&format!(
+                "{REPORT} report(new Intl.DateTimeFormat().resolvedOptions().timeZone);"
+            ))
+            .unwrap();
+            assert_eq!(reported(&host), [local.as_str()]);
+        }
+    }
+
     /// `Intl` names local time by the zone it formats it in, whichever the
     /// environment reports (a test's, which moves no local time): the
     /// zone `resolvedOptions()` gives formats as local time does, at any
@@ -3914,10 +3938,9 @@ const report = (v) => text(String(v));
     ///
     /// The fixed-offset environment zones simulate other machines only
     /// where this machine's zone is named or observes no daylight saving:
-    /// where neither the C library nor the platform names it (a bare host
-    /// on Windows), `resolvedOptions()` reports the current offset, local
-    /// time only in the half of the year it was taken from. The named-zone
-    /// iteration runs everywhere; it is what real hosts' platforms report.
+    /// where neither the system nor the platform names it, `resolvedOptions()`
+    /// reports the current offset, local time only in the half of the year
+    /// it was taken from. The named-zone iteration runs everywhere.
     #[test]
     fn names_the_zone_it_formats_local_time_in() {
         let host = Host::new().unwrap();
@@ -4713,6 +4736,24 @@ const report = (v) => text(String(v));
                 "12:00 Eastern Daylight Time",
                 "long",
             ]
+        );
+    }
+
+    /// A named zone keeps its bundled abbreviations and long names even
+    /// on a machine in that zone (e.g. Pacific Standard Time on Windows).
+    #[test]
+    fn an_explicit_zone_keeps_its_bundled_names() {
+        let host = host_with_zones(&["America/Los_Angeles"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(time("america/los_angeles", "short").format(Date.UTC(2026, 0, 15, 20)));
+            report(time("America/Los_Angeles", "long").format(Date.UTC(2026, 6, 15, 19)));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["12:00 PST", "12:00 Pacific Daylight Time"]
         );
     }
 
@@ -5726,6 +5767,42 @@ const report = (v) => text(String(v));
             errors[0]
         );
         assert!(host.fatal().is_some());
+    }
+
+    /// Running out of memory while the web classes are made throws, and the VM
+    /// is still freed: QuickJS aborts the process when an object is left.
+    #[test]
+    fn a_vm_out_of_memory_in_its_first_web_global_is_freed() {
+        use rquickjs::qjs;
+        let limit = |host: &Host, bytes: i64| {
+            host.cx.with(|cx| unsafe {
+                qjs::JS_SetMemoryLimit(qjs::JS_GetRuntime(cx.as_raw().as_ptr()), bytes as _)
+            })
+        };
+        let mut failures = 0;
+        for room in (0..200_000).step_by(97) {
+            let host = Host::with_options(HostOptions {
+                harden: true,
+                ..HostOptions::default()
+            })
+            .unwrap();
+            let used = host.cx.with(|cx| unsafe {
+                let rt = qjs::JS_GetRuntime(cx.as_raw().as_ptr());
+                qjs::JS_RunGC(rt);
+                let mut usage = std::mem::zeroed::<qjs::JSMemoryUsage>();
+                qjs::JS_ComputeMemoryUsage(rt, &mut usage);
+                usage.malloc_size
+            });
+            limit(&host, used + room);
+            let done = host.eval_source("void fetch;").is_ok();
+            limit(&host, 0);
+            drop(host);
+            if done {
+                break;
+            }
+            failures += 1;
+        }
+        assert!(failures > 10, "only {failures} limits were too low");
     }
 
     #[test]
