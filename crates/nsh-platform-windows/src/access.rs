@@ -314,6 +314,8 @@ pub(crate) enum Part {
 #[derive(Debug, Clone, PartialEq)]
 struct Spec {
     part: Part,
+    /// True when the element folds its content into its name.
+    groups: bool,
     /// Its own name (label or text; a grouping element's name from its
     /// content is followed through its texts' changes).
     name: Option<Arc<str>>,
@@ -657,6 +659,7 @@ fn spec_of(s: &ViewState) -> Spec {
         Part::Element(c) => Some(c),
         _ => None,
     };
+    let groups = control.is_some_and(|c| groups(s, c));
     let name = if text_spans::separate_text(s) {
         None
     } else {
@@ -666,6 +669,7 @@ fn spec_of(s: &ViewState) -> Spec {
     };
     Spec {
         part,
+        groups,
         name,
         help: help_of(a, control),
         description: a.description.clone(),
@@ -817,6 +821,7 @@ struct Pending {
 #[derive(Default)]
 struct BatchEvents {
     structure: bool,
+    sync_described_by: bool,
     alerts: Vec<NshView>,
     live: Vec<(NshView, Option<NshView>, String, bool)>,
 }
@@ -873,6 +878,8 @@ thread_local! {
 thread_local! {
     /// A test acts as if a client listened, on a machine without one.
     static LISTENING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Number of [`sync_described_by`] passes executed on this thread.
+    static DESCRIBED_BY_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// True when an assistive technology listens to UIA events.
@@ -1020,7 +1027,9 @@ pub(crate) fn batch_applied(surface: &Rc<Surface>) {
     for view in &dirty {
         update(Some(surface), view, &mut events);
     }
-    sync_described_by(surface);
+    if events.structure || events.sync_described_by || !is_described_by_seeded(surface.key()) {
+        sync_described_by(surface);
+    }
     for (alert, text, assertive) in resolve_alerts(&events.alerts, &said, &gone) {
         uia::live_region_changed(surface, &alert);
         uia::notify(surface, Some(&alert), &text, assertive);
@@ -1075,12 +1084,21 @@ fn collect_described_by_views(view: &NshView, out: &mut Vec<NshView>) {
     });
 }
 
+/// Whether `surface` (`key`) has already been scanned into [`DESCRIBED_BY`]
+/// since clients started listening.
+fn is_described_by_seeded(key: u64) -> bool {
+    DESCRIBED_BY_SEEDED.with_borrow(|seeded| seeded.contains(&key))
+}
+
 /// Seeds [`DESCRIBED_BY`] once per surface after clients start listening, so
 /// referrers mounted while no client listened are tracked for later target
 /// visibility, role, or tree changes.
 fn seed_described_by(surface: &Surface) {
     let key = surface.key();
     let already = DESCRIBED_BY_SEEDED.with_borrow_mut(|seeded| {
+        if seeded.contains(&key) {
+            return true;
+        }
         seeded.retain(|&k| Surface::by_key(k).is_some());
         !seeded.insert(key)
     });
@@ -1101,14 +1119,17 @@ fn seed_described_by(surface: &Surface) {
         if already_tracked {
             continue;
         }
-        let now = resolved_described_by(surface, &view);
-        if let Some(mut s) = view.try_state_mut() {
-            match s.access.spec.as_deref_mut() {
-                Some(spec) => spec.described_by = now,
-                None => {
-                    let mut spec = spec_of(&s);
-                    spec.described_by = now;
-                    s.access.spec = Some(Box::new(spec));
+        let window = crate::app_window::window_of(surface, &view);
+        if !crate::system::dialog_shown_in(surface, window) {
+            let now = resolved_described_by(surface, &view);
+            if let Some(mut s) = view.try_state_mut() {
+                match s.access.spec.as_deref_mut() {
+                    Some(spec) => spec.described_by = now,
+                    None => {
+                        let mut spec = spec_of(&s);
+                        spec.described_by = now;
+                        s.access.spec = Some(Box::new(spec));
+                    }
                 }
             }
         }
@@ -1120,9 +1141,14 @@ fn seed_described_by(surface: &Surface) {
 /// raises `UIA_DescribedByPropertyId` when a target's UIA exposure changed
 /// without the referrer's own props changing.
 fn sync_described_by(surface: &Rc<Surface>) {
+    #[cfg(test)]
+    DESCRIBED_BY_SYNCS.set(DESCRIBED_BY_SYNCS.get() + 1);
     seed_described_by(surface);
     let key = surface.key();
     let ids: Vec<NodeId> = DESCRIBED_BY.with_borrow_mut(|map| {
+        if map.is_empty() {
+            return Vec::new();
+        }
         map.retain(|&k, set| !set.is_empty() && Surface::by_key(k).is_some());
         map.get(&key)
             .map(|set| {
@@ -1183,6 +1209,7 @@ fn reset_tracking_for_test() {
     REPORTED_FOCUS.with_borrow_mut(FxHashMap::clear);
     DESCRIBED_BY.with_borrow_mut(FxHashMap::clear);
     DESCRIBED_BY_SEEDED.with_borrow_mut(FxHashSet::clear);
+    DESCRIBED_BY_SYNCS.set(0);
 }
 
 #[cfg(test)]
@@ -1190,12 +1217,22 @@ fn tracked_described_by_count(key: u64) -> usize {
     DESCRIBED_BY.with_borrow(|map| map.get(&key).map_or(0, FxHashSet::len))
 }
 
+#[cfg(test)]
+fn take_described_by_sync_count() -> usize {
+    DESCRIBED_BY_SYNCS.replace(0)
+}
+
 /// Compares what `view` exposes with what it exposed last, raises immediate
 /// UIA property changes when `surface` is given, and records batch-level
 /// structure, alert, and live-region events in `out`.
 fn update(surface: Option<&Rc<Surface>>, view: &NshView, out: &mut BatchEvents) {
-    let resolved_desc = surface.and_then(|surface| resolved_described_by(surface, view));
-    let (editor, track_desc, rest) = {
+    let dialog_shown = surface.is_some_and(|surface| {
+        crate::system::dialog_shown_in(surface, crate::app_window::window_of(surface, view))
+    });
+    let resolved_desc = (!dialog_shown)
+        .then(|| surface.and_then(|surface| resolved_described_by(surface, view)))
+        .flatten();
+    let (editor, track_desc, sync_desc, rest) = {
         let mut s = view.state_mut();
         let s = &mut *s;
         let doc = editor_raw_text(s).map(|(text, (a, b))| {
@@ -1220,10 +1257,19 @@ fn update(surface: Option<&Rc<Surface>>, view: &NshView, out: &mut BatchEvents) 
         s.access.editor = doc;
         let mut spec = spec_of(s);
         if surface.is_some() {
-            spec.described_by = resolved_desc;
+            spec.described_by = if dialog_shown {
+                s.access.spec.as_deref().and_then(|old| old.described_by)
+            } else {
+                resolved_desc
+            };
         }
         let track_desc =
             s.props.accessibility.described_by.is_some() || spec.described_by.is_some();
+        let sync_desc = s
+            .access
+            .spec
+            .as_deref()
+            .is_none_or(|old| old.part != spec.part || old.groups != spec.groups);
         if spec.part != Part::Element(Control::Alert) {
             s.access.alert_said = None;
         }
@@ -1292,12 +1338,13 @@ fn update(surface: Option<&Rc<Surface>>, view: &NshView, out: &mut BatchEvents) 
         let spans_changed = span_structure_changed || !span_name_changes.is_empty();
         s.access.spans = now_spans;
         if !spec_changed && !text_changed && !text_appeared && !spans_changed {
-            (editor, track_desc, None)
+            (editor, track_desc, sync_desc, None)
         } else {
             let old = s.access.spec.replace(Box::new(spec.clone()));
             (
                 editor,
                 track_desc,
+                sync_desc,
                 Some((
                     spec,
                     old,
@@ -1310,6 +1357,7 @@ fn update(surface: Option<&Rc<Surface>>, view: &NshView, out: &mut BatchEvents) 
             )
         }
     };
+    out.sync_described_by |= sync_desc;
     if let Some(surface) = surface {
         track_described_by(surface.key(), view.id(), track_desc);
     }
@@ -1933,6 +1981,9 @@ pub(crate) fn system_dialog_closed(surface: &Rc<Surface>, window: NodeId) {
         return;
     }
     uia::structure_changed(surface);
+    if !crate::system::dialog_shown_in(surface, window) {
+        sync_described_by(surface);
+    }
     if let Some(next) = crate::system::active_dialog(surface, window) {
         uia::system_dialog_focus_changed(surface, next.serial, next.focus);
     } else if let Some(item) = focused_item_in(surface, window) {
@@ -1954,6 +2005,7 @@ pub(crate) fn system_dialog_cleared(surface: &Surface) {
     }
     if let Some(surface) = Surface::by_key(surface.key()) {
         uia::structure_changed(&surface);
+        sync_described_by(&surface);
     }
 }
 

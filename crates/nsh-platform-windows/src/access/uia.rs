@@ -8844,4 +8844,463 @@ mod tests {
             }]
         );
     }
+
+    #[test]
+    fn described_by_skips_sync_on_unrelated_updates_and_notifies_on_folding_changes() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            Accessibility, AccessibilityRole as Role, AccessibilityState, AccessibilityValue,
+            AttributedText, MountBatch, MountItem, TextLayout, ViewProps,
+        };
+
+        let text_item = |id: NodeId, s: &str| MountItem::Text {
+            id,
+            text: Arc::new(AttributedText {
+                text: s.into(),
+                ..Default::default()
+            }),
+            layout: TextLayout(Arc::new(())),
+            content: Default::default(),
+        };
+        let props_item = |id: NodeId, accessibility: Accessibility| MountItem::ViewProps {
+            id,
+            props: Box::new(ViewProps {
+                accessibility,
+                ..Default::default()
+            }),
+        };
+        let push_view = |items: &mut Vec<MountItem>, parent: NodeId, id: NodeId, kind: ViewKind| {
+            items.push(MountItem::Create { id, kind });
+            items.push(MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+        };
+
+        let guard = ListeningGuard::start();
+        let surface = Surface::new(Default::default());
+        let apply = |items: Vec<MountItem>| surface.apply(&MountBatch { items });
+        let described_events = || -> Vec<RecordedProperty> {
+            guard
+                .take()
+                .into_iter()
+                .filter(|e| e.property == UIA_DescribedByPropertyId)
+                .collect()
+        };
+
+        let mut init = Vec::new();
+        push_view(&mut init, ROOT_ID, 2, ViewKind::View);
+        init.push(props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Password".into()),
+                description: Some("At least 8 characters".into()),
+                described_by: Some(4),
+                ..Default::default()
+            },
+        ));
+        push_view(&mut init, ROOT_ID, 3, ViewKind::View);
+        init.push(props_item(
+            3,
+            Accessibility {
+                role: Role::Group,
+                label: Some("Password rules".into()),
+                ..Default::default()
+            },
+        ));
+        push_view(&mut init, 3, 4, ViewKind::Text);
+        init.push(props_item(4, Accessibility::default()));
+        init.push(text_item(4, "At least 8 characters"));
+
+        push_view(&mut init, ROOT_ID, 10, ViewKind::Text);
+        init.push(props_item(10, Accessibility::default()));
+        init.push(text_item(10, "Counter: 0"));
+        push_view(&mut init, ROOT_ID, 11, ViewKind::View);
+        init.push(props_item(
+            11,
+            Accessibility {
+                role: Role::Button,
+                label: Some("Submit".into()),
+                ..Default::default()
+            },
+        ));
+        push_view(&mut init, ROOT_ID, 12, ViewKind::View);
+        init.push(props_item(
+            12,
+            Accessibility {
+                role: Role::Adjustable,
+                label: Some("Volume".into()),
+                value: Some(AccessibilityValue {
+                    min: Some(0.0),
+                    max: Some(100.0),
+                    now: Some(25.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ));
+        apply(init);
+
+        let field_frag = element(surface.key(), &surface.view(2).unwrap());
+        assert_eq!(
+            read_prop(&field_frag, UIA_DescribedByPropertyId),
+            VarVal::Providers(vec![4])
+        );
+        assert!(super::super::take_described_by_sync_count() >= 1);
+        assert!(described_events().is_empty());
+
+        // Unrelated text, label, state, value, and description-only batches on
+        // an already-seeded surface do not trigger sync_described_by.
+        apply(vec![text_item(10, "Counter: 1")]);
+        apply(vec![MountItem::AccessibilityLabel {
+            id: 11,
+            label: Some("Send".into()),
+        }]);
+        apply(vec![props_item(
+            11,
+            Accessibility {
+                role: Role::Button,
+                label: Some("Send".into()),
+                state: AccessibilityState {
+                    disabled: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )]);
+        apply(vec![props_item(
+            12,
+            Accessibility {
+                role: Role::Adjustable,
+                label: Some("Volume".into()),
+                value: Some(AccessibilityValue {
+                    min: Some(0.0),
+                    max: Some(100.0),
+                    now: Some(60.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )]);
+        apply(vec![props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Password".into()),
+                description: Some("At least 12 characters".into()),
+                described_by: Some(4),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(super::super::take_described_by_sync_count(), 0);
+        assert!(described_events().is_empty());
+        assert_eq!(
+            read_prop(&field_frag, UIA_DescribedByPropertyId),
+            VarVal::Providers(vec![4])
+        );
+
+        // Toggling `accessible: Some(true)` on ancestor 3 keeps `part` as
+        // `Element(Group)` while changing `groups()` from false to true,
+        // folding target 4 out of the tree and notifying referrer 2.
+        apply(vec![props_item(
+            3,
+            Accessibility {
+                role: Role::Group,
+                label: Some("Password rules".into()),
+                accessible: Some(true),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(super::super::take_described_by_sync_count(), 1);
+        assert_eq!(
+            read_prop(&field_frag, UIA_DescribedByPropertyId),
+            VarVal::Empty
+        );
+        assert_eq!(
+            described_events(),
+            vec![RecordedProperty {
+                node: Some(2),
+                property: UIA_DescribedByPropertyId,
+                old: VarVal::Empty,
+                new: VarVal::Empty,
+            }]
+        );
+
+        apply(vec![props_item(
+            3,
+            Accessibility {
+                role: Role::Group,
+                label: Some("Password rules".into()),
+                accessible: None,
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(super::super::take_described_by_sync_count(), 1);
+        assert_eq!(
+            read_prop(&field_frag, UIA_DescribedByPropertyId),
+            VarVal::Providers(vec![4])
+        );
+        assert_eq!(
+            described_events(),
+            vec![RecordedProperty {
+                node: Some(2),
+                property: UIA_DescribedByPropertyId,
+                old: VarVal::Empty,
+                new: VarVal::Providers(vec![4]),
+            }]
+        );
+
+        apply(vec![text_item(10, "Counter: 2")]);
+        assert_eq!(super::super::take_described_by_sync_count(), 0);
+        assert!(described_events().is_empty());
+    }
+
+    #[test]
+    fn described_by_survives_modal_alert_and_syncs_changes_on_alert_close() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            Accessibility, AccessibilityRole as Role, AlertDialogRequest, AttributedText,
+            DialogButton, DialogButtonStyle, MountBatch, MountItem, TextLayout, ViewProps,
+        };
+
+        let text_item = |id: NodeId, s: &str| MountItem::Text {
+            id,
+            text: Arc::new(AttributedText {
+                text: s.into(),
+                ..Default::default()
+            }),
+            layout: TextLayout(Arc::new(())),
+            content: Default::default(),
+        };
+        let props_item = |id: NodeId, accessibility: Accessibility| MountItem::ViewProps {
+            id,
+            props: Box::new(ViewProps {
+                accessibility,
+                ..Default::default()
+            }),
+        };
+        let push_view = |items: &mut Vec<MountItem>, id: NodeId, kind: ViewKind| {
+            items.push(MountItem::Create { id, kind });
+            items.push(MountItem::Insert {
+                parent: ROOT_ID,
+                child: id,
+                before: None,
+            });
+        };
+        let alert_req = |id: u32| AlertDialogRequest {
+            id,
+            title: Some("Confirm".into()),
+            message: None,
+            buttons: vec![DialogButton {
+                text: "OK".into(),
+                style: DialogButtonStyle::Default,
+            }],
+            cancelable: false,
+            sheet: false,
+            input: None,
+        };
+        let close_alert = |surface: &Surface| {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+            };
+
+            let serial = crate::system::active_dialog(surface, ROOT_ID)
+                .expect("active alert")
+                .serial;
+            assert!(crate::system::invoke_dialog_button(surface, serial, 0));
+            let mut msg = MSG::default();
+            // SAFETY: pumps messages queued for this test thread's dispatcher window.
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                // SAFETY: dispatches the retrieved message to its window procedure.
+                unsafe {
+                    let _ = DispatchMessageW(&msg);
+                }
+            }
+        };
+
+        let guard = ListeningGuard::start();
+        let surface = Surface::new(Default::default());
+        let apply = |items: Vec<MountItem>| surface.apply(&MountBatch { items });
+        let described_events = || -> Vec<RecordedProperty> {
+            guard
+                .take()
+                .into_iter()
+                .filter(|e| e.node == Some(2) && e.property == UIA_DescribedByPropertyId)
+                .collect()
+        };
+
+        let mut init = Vec::new();
+        push_view(&mut init, 2, ViewKind::View);
+        init.push(props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Email".into()),
+                description: Some("Invalid domain".into()),
+                described_by: Some(4),
+                ..Default::default()
+            },
+        ));
+        push_view(&mut init, 4, ViewKind::Text);
+        init.push(props_item(4, Accessibility::default()));
+        init.push(text_item(4, "Invalid domain"));
+        push_view(&mut init, 5, ViewKind::Text);
+        init.push(props_item(5, Accessibility::default()));
+        init.push(text_item(5, "Already registered"));
+        push_view(&mut init, 10, ViewKind::Text);
+        init.push(props_item(10, Accessibility::default()));
+        init.push(text_item(10, "Tick 0"));
+        apply(init);
+
+        let field_frag = element(surface.key(), &surface.view(2).unwrap());
+        let _ = super::super::take_described_by_sync_count();
+        assert!(described_events().is_empty());
+
+        // 1. Updating the referrer while a modal alert covers ROOT_ID must not
+        // clobber its recorded `described_by` to `None` or raise a spurious event.
+        crate::system::show_dialog(&surface, ROOT_ID, &alert_req(1));
+        let _ = described_events();
+        apply(vec![props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Work Email".into()),
+                description: Some("Invalid domain".into()),
+                described_by: Some(4),
+                ..Default::default()
+            },
+        )]);
+        assert!(described_events().is_empty());
+
+        close_alert(&surface);
+        assert!(described_events().is_empty());
+
+        let _ = super::super::take_described_by_sync_count();
+        apply(vec![text_item(10, "Tick 1")]);
+        assert_eq!(super::super::take_described_by_sync_count(), 0);
+        assert_eq!(
+            read_prop(&field_frag, UIA_DescribedByPropertyId),
+            VarVal::Providers(vec![4])
+        );
+
+        // Hiding target 4 afterwards still notifies referrer 2 because its
+        // recorded target stayed `Some(4)` across the modal alert.
+        apply(vec![props_item(
+            4,
+            Accessibility {
+                hidden: true,
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            described_events(),
+            vec![RecordedProperty {
+                node: Some(2),
+                property: UIA_DescribedByPropertyId,
+                old: VarVal::Empty,
+                new: VarVal::Empty,
+            }]
+        );
+        apply(vec![props_item(4, Accessibility::default())]);
+        assert_eq!(
+            described_events(),
+            vec![RecordedProperty {
+                node: Some(2),
+                property: UIA_DescribedByPropertyId,
+                old: VarVal::Empty,
+                new: VarVal::Providers(vec![4]),
+            }]
+        );
+
+        // 2. Hiding the target while covered defers the DescribedBy change
+        // until the alert closes.
+        crate::system::show_dialog(&surface, ROOT_ID, &alert_req(2));
+        let _ = described_events();
+        apply(vec![props_item(
+            4,
+            Accessibility {
+                hidden: true,
+                ..Default::default()
+            },
+        )]);
+        assert!(described_events().is_empty());
+
+        close_alert(&surface);
+        assert_eq!(
+            described_events(),
+            vec![RecordedProperty {
+                node: Some(2),
+                property: UIA_DescribedByPropertyId,
+                old: VarVal::Empty,
+                new: VarVal::Empty,
+            }]
+        );
+        assert_eq!(
+            read_prop(&field_frag, UIA_DescribedByPropertyId),
+            VarVal::Empty
+        );
+
+        // 3. Switching and clearing `described_by` on the referrer while
+        // covered also syncs once the alert closes.
+        crate::system::show_dialog(&surface, ROOT_ID, &alert_req(3));
+        let _ = described_events();
+        apply(vec![props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Work Email".into()),
+                description: Some("Already registered".into()),
+                described_by: Some(5),
+                ..Default::default()
+            },
+        )]);
+        assert!(described_events().is_empty());
+
+        close_alert(&surface);
+        assert_eq!(
+            described_events(),
+            vec![RecordedProperty {
+                node: Some(2),
+                property: UIA_DescribedByPropertyId,
+                old: VarVal::Empty,
+                new: VarVal::Providers(vec![5]),
+            }]
+        );
+        assert_eq!(
+            read_prop(&field_frag, UIA_DescribedByPropertyId),
+            VarVal::Providers(vec![5])
+        );
+
+        crate::system::show_dialog(&surface, ROOT_ID, &alert_req(4));
+        let _ = described_events();
+        apply(vec![props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Work Email".into()),
+                description: None,
+                described_by: None,
+                ..Default::default()
+            },
+        )]);
+        assert!(described_events().is_empty());
+
+        close_alert(&surface);
+        assert_eq!(
+            described_events(),
+            vec![RecordedProperty {
+                node: Some(2),
+                property: UIA_DescribedByPropertyId,
+                old: VarVal::Empty,
+                new: VarVal::Empty,
+            }]
+        );
+        assert_eq!(super::super::tracked_described_by_count(surface.key()), 0);
+
+        crate::system::clear(&surface);
+    }
 }
