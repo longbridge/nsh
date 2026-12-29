@@ -2225,15 +2225,7 @@ impl DialogField {
     }
 
     fn selected_text(&self) -> Option<String> {
-        let (start, end) = self.selection();
-        let (start, end) = (start as usize, end as usize);
-        if start >= end {
-            return None;
-        }
-        let units = self.utf16();
-        let start = start.min(units.len());
-        let end = end.min(units.len());
-        (start < end).then(|| String::from_utf16_lossy(&units[start..end]))
+        self.editor.as_ref()?.selected_text()
     }
 
     fn replace_selection(&self, text: &str) {

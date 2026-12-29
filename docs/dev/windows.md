@@ -329,6 +329,11 @@ RichEdit can report a selection change outside a window message, leaving it queu
 Before a right click, Shift+F10, the Menu key or UI Automation opens a field's context menu,
 NSH flushes the focused field's pending notifications in that window so `onContextMenu` sees the latest selection.
 
+Copy and Cut in an input or drawn alert field read the selected UTF-16 range through RichEdit's Text Object
+Model. NSH uses the story length to leave out the implicit final paragraph mark. If the range read fails
+or returns too little text, NSH takes the same slice from the full text. Cut deletes the selection only after
+the clipboard write succeeds.
+
 **App shortcuts** (`nsh`'s `keymap`, `keymap.rs`): `input::key` matches every key down against the mounted table
 (`Keymap::find`) right after the window's shortcuts (`Surface::shortcuts`: full screen, the dev host's reload) and
 the dialogs (`system::key`), and before the application menu's shortcuts (`chrome::shortcut`), the focused field,

@@ -649,6 +649,17 @@ impl InputState {
         self.with_editor(Editor::selection).unwrap_or((0, 0))
     }
 
+    /// Copy routing and menu enablement need only offsets, even when a
+    /// rich-text selection includes the implicit final paragraph mark.
+    fn selection_and_len(&self) -> ((u32, u32), u32) {
+        let len = self.text_len();
+        let selection = self
+            .with_editor(|e| e.try_selection(len))
+            .flatten()
+            .unwrap_or_default();
+        (selection, len as u32)
+    }
+
     fn mark_undone_spelling(&self) {
         self.undone_spelling.replace(Some(self.text()));
     }
@@ -4959,8 +4970,7 @@ fn context_menu_items(
         let c = input.config.borrow();
         (c.editable, c.secure)
     };
-    let (start, end) = input.selection();
-    let len = input.units().len() as u32;
+    let ((start, end), len) = input.selection_and_len();
     let selected = start != end;
     let can_undo = input.send(EM_CANUNDO, 0, 0).0.0 != 0;
     let target = view.clone();
@@ -5136,7 +5146,7 @@ fn send_key(input: &InputState, vk: u16, modifiers: Modifiers) {
 /// field: it selects nothing itself, and a text or a selectable view of the
 /// surface selects something.
 fn copy_is_elsewhere(surface: &Surface, input: &InputState) -> bool {
-    let (start, end) = input.selection();
+    let ((start, end), _) = input.selection_and_len();
     start == end
         && (crate::text::has_selection(surface) || crate::selectable_view::has_selection(surface))
 }
@@ -5430,16 +5440,7 @@ fn selected_text(input: &InputState) -> Option<String> {
     if input.config.borrow().secure {
         return None;
     }
-    let (a, b) = input.selection();
-    let start = a.min(b) as usize;
-    let end = a.max(b) as usize;
-    if start >= end {
-        return None;
-    }
-    let units = input.units();
-    let start = start.min(units.len());
-    let end = end.min(units.len());
-    (start < end).then(|| String::from_utf16_lossy(&units[start..end]))
+    input.with_editor(Editor::selected_text).flatten()
 }
 
 fn write_clipboard_text(owner: HWND, text: &str) -> bool {
@@ -11201,6 +11202,56 @@ mod tests {
         fn drop(&mut self) {
             TEST_CLIPBOARD.with(|slot| *slot.borrow_mut() = None);
         }
+    }
+
+    #[test]
+    fn copying_a_short_selection_does_not_read_the_document() {
+        let clip = TestClipboard::install();
+        let surface = Surface::new(Default::default());
+        let view = NshView::new(99, nsh_core::ViewKind::Input);
+        view.insert_before(&surface.root, None);
+        create(&surface, &view);
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                multiline: true,
+                ..Default::default()
+            },
+        );
+        set_focus(&surface, Some(&view));
+        let input = input_of(&view).unwrap();
+        let prefix = "abcdefghijklmnopqrs\r".repeat(3500);
+        let start = prefix.len() as u32;
+        input.with_editor(|e| {
+            assert!(e.try_set_text(&format!("{prefix}A😀\rBtail")));
+            assert!(e.set_selection_towards(start, start + 5, Some(true)));
+            e.fail_next_get_text();
+        });
+        let ctrl_c = KeyEvent {
+            vk: 0x43,
+            down: true,
+            repeat: false,
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        assert!(key(&surface, &ctrl_c));
+        assert_eq!(clip.text().as_deref(), Some("A😀\nB"));
+        let _ = context_menu_items(&surface, &view, &input);
+        assert!(
+            matches!(input.with_editor(Editor::try_text_units), Some(None)),
+            "Copy and its menu must leave the full-text read failure armed"
+        );
+        assert_eq!(input.selection(), (start, start + 5));
+        assert_eq!(input.with_editor(Editor::selects_backward), Some(true));
+        destroyed(&surface);
     }
 
     /// Regression for Windows windowless RichEdit OLE clipboard crashes:
