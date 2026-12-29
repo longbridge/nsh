@@ -549,7 +549,7 @@ if (BuildConfig.DEBUG) {
 adb reverse tcp:8790 tcp:8790
 ```
 
-否则使用 `nsh dev` 打印的局域网地址。资源通过明文 HTTP 从开发服务器获取，因此 `nsh-dev.aar` 声明了
+否则使用 `nsh dev --server-only` 打印的局域网地址，连同其中的令牌（`ws://192.168.1.20:8790/ws?token=…`），同一应用的令牌保持不变。资源通过明文 HTTP 从开发服务器获取，因此 `nsh-dev.aar` 声明了
 `android:usesCleartextTraffic="true"`，manifest 合并时会把它应用到你的应用上（应用自己的网络安全配置可以覆盖它）。release 版
 `nsh.aar` 没有这项声明。
 
@@ -571,6 +571,8 @@ adb reverse tcp:8790 tcp:8790
   inset。如需全面屏（edge-to-edge）内容，请在系统栏后方绘制，并让应用使用 `env(safe-area-inset-*)` 内边距 / `safeAreaInsets()`（Rust 中是 `safe_area()`）。
 - **隐藏的系统栏。** 应用的弹窗或提示框打开时，宿主隐藏的状态栏和导航栏仍然隐藏。应用自己设置了
   [`statusBar`](../modules/nsh-base.md#status-bar) 时，状态栏由应用决定。
+- **应用停止后的状态栏。** 调用 `destroy()` 后，或视图里换成了不设置状态栏的应用后，宿主原来的状态栏会恢复。
+  如果移除视图时要换成别的状态栏，请在 `destroy()` 之后设置。
 - **配置变更。** 旋转屏幕或切换主题时，Activity 被重建会销毁该视图，应用随之从头启动。若要让它保持运行，请声明由
   Activity 自行处理的配置变更；打包出的 NSH 应用使用的是：
 

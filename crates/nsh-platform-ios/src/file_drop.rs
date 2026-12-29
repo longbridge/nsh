@@ -234,7 +234,7 @@ pub(crate) fn location(
         let view: Option<Retained<objc2_ui_kit::UIView>> = msg_send![interaction, view];
         let view = view?;
         let local: objc2_core_foundation::CGPoint = msg_send![session, locationInView: &*view];
-        Some(view.convertPoint_toView(local, None))
+        Some(view.convertPoint_toView(local, crate::touch::window_of(&view).as_deref()))
     }
 }
 

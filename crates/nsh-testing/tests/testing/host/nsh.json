@@ -1,6 +1,7 @@
 {
   "capabilities": {
     "windows": true,
-    "host": ["echo", "fail", "big", "slow", "later", "note"]
+    "host": ["echo", "fail", "big", "slow", "later", "note"],
+    "openUrl": { "schemes": ["https", "lb"] }
   }
 }

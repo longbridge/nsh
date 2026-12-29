@@ -45,7 +45,10 @@
 // whose `call(name, args)` returns the result or a promise of it; a throw
 // or a rejection rejects the app's call; its optional `post(name, args)`
 // takes the app's `host.post`, which goes to `call` without one, its result
-// and failures dropped; without it `host.available()` is
+// and failures dropped; its optional `openUrl(url)` gets each URL the app
+// opens (`openUrl`, a `TextView`'s links) before the browser does: `true`,
+// or a promise of it, when the page opened it itself, anything else for
+// the browser to open it; without a `host`, `host.available()` is
 // false). The page sends
 // `host.on` listeners events with `player.hostEvent(event, payload)`
 // (JSON; it throws when the payload is not); events sent before the app
@@ -14242,7 +14245,7 @@ class Player {
       case "playerSet": this.playerSet(args[0], { volume: args[1], rate: args[2], loop: args[3] }); break;
       case "playerClose": this.playerClose(args[0]); break;
       case "setBadge": this.setBadge(args[0]); break;
-      case "openUrl": this.event(ROOT_ID, "onOpenUrl", { id: args[0], opened: this.openUrl(args[1]) }); break;
+      case "openUrl": this.hostOpenUrl(args[0], args[1]); break;
       case "setClipboard": this.writeClipboard(args[0], undefined, (written) => this.event(ROOT_ID, "onClipboardWrite", { written })); break;
       case "setClipboardItem": this.writeClipboard(args[0], args[1] ?? undefined, (written) => this.event(ROOT_ID, "onClipboardWrite", { written })); break;
       case "readClipboard": this.readClipboard(args[0], args[1]); break;
@@ -14952,9 +14955,10 @@ class Player {
     }
   }
 
-  // `openUrl` (the URL passed nsh_core::open_url's check): a web page in a
-  // new tab, another scheme (mailto:, tel:, ...) through the browser's
-  // handler. Whether the browser let it open (a blocked pop-up is false).
+  // `openUrl` of a URL the page's host did not take (`hostOpenUrl`; the URL
+  // passed nsh_core::open_url's check): a web page in a new tab, another
+  // scheme (mailto:, tel:, ...) through the browser's handler. Whether the
+  // browser let it open (a blocked pop-up is false).
   openUrl(url) {
     let opened = null;
     try {
@@ -15225,6 +15229,42 @@ class Player {
       const done = typeof host?.post === "function" ? host.post(name, args) : host?.call?.(name, args);
       Promise.resolve(done).catch(() => {});
     } catch {}
+  }
+
+  /**
+   * The app's `openUrl`: `options.host.openUrl(url)` takes the URL when it
+   * answers `true` or a promise of it. Any other answer leaves it to the
+   * browser (`openUrl`), as a throw or a rejection does, which the console
+   * reports. Only a promise is waited for: a browser lets a page open a
+   * tab only shortly after the user's press (Safari is the strictest), so
+   * any other answer goes on in this task.
+   */
+  hostOpenUrl(request, url) {
+    const app = this.app;
+    const settle = (taken) => {
+      // An app replaced meanwhile gets no answer, and its URL stays closed.
+      if (app !== this.app) return;
+      this.event(ROOT_ID, "onOpenUrl", { id: request, opened: taken === true || this.openUrl(url) });
+    };
+    if (!this.options.host?.openUrl) return settle(false);
+    const failed = (err) => {
+      console.warn("[nsh] host.openUrl:", err);
+      settle(false);
+    };
+    // Once the current engine call finished, still in this task: the page
+    // may run another app in this one's place, which stops the engine.
+    this.call(() => {
+      // It did, over an earlier URL of the same batch.
+      if (app !== this.app) return;
+      let taken;
+      try {
+        taken = this.options.host.openUrl(url);
+      } catch (err) {
+        return failed(err);
+      }
+      if (typeof taken?.then === "function") Promise.resolve(taken).then(settle, failed);
+      else settle(taken);
+    });
   }
 
   /**
