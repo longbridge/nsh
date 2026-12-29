@@ -4470,10 +4470,32 @@ fn extend_key(
     Some((movement, direction))
 }
 
-/// Copies the selection to the general pasteboard (the Edit menu's Copy).
+/// Copies the selection to the active clipboard (the Edit menu's Copy).
 /// False if there is none.
 pub(crate) fn copy(surface: &crate::surface::Surface) -> bool {
+    if let Some(clipboard) = surface.test_clipboard() {
+        let Some((text, html)) = selection_content(surface) else {
+            return false;
+        };
+        let mut item = nsh_core::element::ClipboardItem::default();
+        item.text = text;
+        item.html = html;
+        clipboard.set_item(Some(item));
+        return true;
+    }
     write_selection(surface, &objc2_app_kit::NSPasteboard::generalPasteboard())
+}
+
+fn selection_content(surface: &crate::surface::Surface) -> Option<(String, Option<String>)> {
+    // A selectable view's selection also goes as HTML, keeping its bold,
+    // italic and links in a rich text editor.
+    surface.selection.area.copy(surface).or_else(|| {
+        surface
+            .selection
+            .with_range()
+            .and_then(|v| selected_text(&v))
+            .map(|text| (text, None))
+    })
 }
 
 /// Puts the selected text on `board` (Copy, the Services menu). False if
@@ -4482,15 +4504,7 @@ pub(crate) fn write_selection(
     surface: &crate::surface::Surface,
     board: &objc2_app_kit::NSPasteboard,
 ) -> bool {
-    // A selectable view's selection also goes as HTML, keeping its bold,
-    // italic and links in a rich text editor.
-    let Some((text, html)) = surface.selection.area.copy(surface).or_else(|| {
-        surface
-            .selection
-            .with_range()
-            .and_then(|v| selected_text(&v))
-            .map(|text| (text, None))
-    }) else {
+    let Some((text, html)) = selection_content(surface) else {
         return false;
     };
     board.clearContents();
