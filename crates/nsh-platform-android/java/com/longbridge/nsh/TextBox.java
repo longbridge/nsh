@@ -215,6 +215,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
         if (drawnFor != layout) {
             drawnFor = layout;
             drawn = TextLayouts.drawLayout(layout);
+            lineXs = null;
         }
         return drawn;
     }
@@ -224,7 +225,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
 
     private LineXs lineXs() {
         Layout drawn = drawn();
-        if (lineXs == null || lineXs.layout != drawn) lineXs = new LineXs(drawn);
+        if (lineXs == null) lineXs = new LineXs(drawn);
         return lineXs;
     }
 

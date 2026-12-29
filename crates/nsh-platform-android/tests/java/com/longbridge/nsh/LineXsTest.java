@@ -40,6 +40,7 @@ public final class LineXsTest extends android.app.Instrumentation {
             failed[0] += run("runs are where Android has them", LineXsTest::sameAsAndroid);
             failed[0] += run("a line that a right to left run goes on to is Android's", LineXsTest::wrappedRightToLeft);
             failed[0] += run("a line is asked for once", LineXsTest::asksOnce);
+            failed[0] += run("a line is walked once, as far as it is asked for", LineXsTest::walksAsFarAsAsked);
         });
         report.append(failed[0] == 0 ? "ok" : failed[0] + " failed").append('\n');
         android.os.Bundle result = new android.os.Bundle();
@@ -115,20 +116,29 @@ public final class LineXsTest extends android.app.Instrumentation {
 
     private static String sameAsAndroid() {
         for (int seed = 0; seed < 4000; seed++) {
-            String problem = compare(TextLayouts.drawLayout(random(new Random(seed))));
+            Random r = new Random(seed);
+            String problem = compare(TextLayouts.drawLayout(random(r)), r);
             if (problem != null) return "text " + seed + ", " + problem;
         }
         return null;
     }
 
-    /** Where a run of {@code layout} is not where Android has it. */
-    private static String compare(Layout layout) {
+    /** Where a run of {@code layout}, or an offset in one, is not where Android has it, asked for in any order. */
+    private static String compare(Layout layout, Random r) {
         Spanned text = (Spanned) layout.getText();
         LineXs xs = new LineXs(layout);
         for (int line = 0; line < layout.getLineCount(); line++) {
             int end = layout.getLineEnd(line);
-            for (int at = layout.getLineStart(line); at < end;
-                    at = text.nextSpanTransition(at, end, MetricAffectingSpan.class)) {
+            java.util.ArrayList<Integer> offsets = new java.util.ArrayList<>();
+            for (int at = layout.getLineStart(line), next; at < end; at = next) {
+                next = text.nextSpanTransition(at, end, MetricAffectingSpan.class);
+                offsets.add(at);
+                if (r.nextInt(4) == 0) offsets.add(at + r.nextInt(next - at));
+            }
+            // Where a background or an underline that goes on to the next line ends.
+            if (layout.getLineVisibleEnd(line) < end) offsets.add(layout.getLineVisibleEnd(line));
+            if (r.nextInt(4) > 0) java.util.Collections.shuffle(offsets, r);
+            for (int at : offsets) {
                 float x = xs.x(line, at), android = layout.getPrimaryHorizontal(at);
                 if (Math.abs(x - android) > 0.01f) {
                     return "line " + line + ", offset " + at + ": at " + x + ", not " + android;
@@ -149,7 +159,7 @@ public final class LineXsTest extends android.app.Instrumentation {
         for (int width = 40; width < 200; width++) {
             Layout layout = StaticLayout.Builder.obtain(text, 0, text.length(), paint, width).build();
             if (layout.getLineCount() < 2 || layout.getLineStart(1) != words.length()) continue;
-            return compare(layout);
+            return compare(layout, new Random(width));
         }
         return "no width breaks the line after the right to left word";
     }
@@ -173,5 +183,30 @@ public final class LineXsTest extends android.app.Instrumentation {
         LineXs xs = new LineXs(line);
         for (int draw = 0; draw < 2; draw++) for (int i = 0; i < 128; i++) xs.x(0, i);
         return asked[0] <= 1 ? null : "asked " + asked[0] + " times for 128 runs";
+    }
+
+    /** One underlined word near the start of a long line takes the runs before it, not the whole line. */
+    private static String walksAsFarAsAsked() {
+        if (android.os.Build.VERSION.SDK_INT < 29) return null;
+        int[] measured = {0};
+        final class Run extends MetricAffectingSpan {
+            @Override public void updateMeasureState(TextPaint paint) {
+                measured[0]++;
+            }
+
+            @Override public void updateDrawState(TextPaint paint) {}
+        }
+        TextPaint paint = new TextPaint();
+        paint.setTextSize(16);
+        SpannableStringBuilder runs = new SpannableStringBuilder();
+        for (int i = 0; i < 128; i++) runs.append("w", new Run(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        Layout line = StaticLayout.Builder.obtain(runs, 0, runs.length(), paint, 4096).build();
+        LineXs xs = new LineXs(line);
+        xs.x(0, 0);
+        measured[0] = 0;
+        xs.x(0, 2);
+        if (measured[0] != 2) return measured[0] + " runs measured for the third";
+        for (int draw = 0; draw < 2; draw++) for (int i = 127; i >= 0; i--) xs.x(0, i);
+        return measured[0] == 127 ? null : measured[0] + " runs measured for the 127 before the last";
     }
 }
