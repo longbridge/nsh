@@ -617,18 +617,14 @@ pub(crate) fn taken_out(surface: &Surface, view: &NshView) -> bool {
 
 #[inline(never)]
 fn taken_out_meanwhile(removals: &Removals, view: &NshView) -> bool {
-    let (number, dying) = {
-        let s = view.state();
-        (s.leaves_with.get(), animates_out(&s))
+    let Some(parent) = view.parent_view() else {
+        return false;
     };
-    let parent = view.parent_view();
-    if dying && parent.is_some() {
+    if dying(view) {
         return true;
     }
-    if leaves(number) {
-        removals.stays(view);
-    }
-    if let Some(root) = parent.and_then(|p| removals.around_in(p)) {
+    // A number it has is cleared when the app puts it back.
+    if let Some(root) = removals.around_in(parent) {
         move_out(removals, view, None, root);
     }
     false
@@ -1613,6 +1609,39 @@ mod tests {
         }
         assert!(!has_parent(&panel));
         batch(&surface, &[insert(nsh_core::ROOT_ID, 11)]);
+        assert!(has_parent(&card) && !has_parent(&dot));
+    }
+
+    /// So does one carried out between two batches, whatever is deleted in it
+    /// then.
+    #[test]
+    fn a_deleted_view_carried_out_between_batches_still_goes() {
+        let surface = self::surface();
+        let [panel, card, dot] = panel_to_remove(&surface);
+        let items = [(20, nsh_core::ROOT_ID), (13, 12)].map(|(id, parent)| {
+            let create = MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            };
+            let insert = MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            };
+            [create, insert]
+        });
+        batch(&surface, &items.concat());
+        let other = surface.view(20).expect("the view");
+        fade_out(&surface, 10);
+        batch(&surface, &[MountItem::Delete { id: 12 }]);
+        assert!(has_parent(&dot));
+        card.unparent();
+        card.insert_before(&other, None);
+        batch(&surface, &[MountItem::Delete { id: 13 }]);
+        for now in [0.0, 200.0] {
+            step(&surface, &panel, now);
+        }
+        assert!(!has_parent(&panel));
         assert!(has_parent(&card) && !has_parent(&dot));
     }
 
