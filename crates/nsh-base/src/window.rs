@@ -46,6 +46,8 @@ struct Window {
     last: usize,
     /// How much further it reached ahead for the scroll's speed.
     lead: usize,
+    /// The most rows a [`RowWindow::rows_fitting`] window has held.
+    longest: usize,
 }
 
 impl Default for RowWindow {
@@ -91,6 +93,10 @@ impl RowWindow {
     /// rows one more is in view. A window made longer there would let a row
     /// go some frames before the next one comes, and what its views hold
     /// would be dropped and made again. It reaches one row less instead.
+    ///
+    /// In a viewport that was taller the window is that of [`rows`](Self::rows).
+    /// The slots of the longer window stay, so one is empty at any length, and
+    /// a window of one length would empty and fill one with every row.
     pub(crate) fn rows_fitting(
         &self,
         visible: Range<usize>,
@@ -101,6 +107,7 @@ impl RowWindow {
         let all = self.rows(visible, count);
         let len = all.len().min(fit + self.margin * 2);
         let w = self.window.get();
+        let len = if w.longest > len { all.len() } else { len };
         // Several rows at once give up the row behind: with the one ahead,
         // the rows would come in nearer the viewport, where more of them are
         // painted in their commit (`nsh-platform-macos`'s `raster.rs`), each
@@ -118,6 +125,7 @@ impl RowWindow {
             start,
             end,
             last,
+            longest: w.longest.max(len),
             ..w
         });
         start..end
@@ -188,6 +196,7 @@ impl RowWindow {
             first: visible.start,
             last: visible.start,
             lead,
+            longest: w.longest,
         });
         start..end
     }
@@ -265,8 +274,10 @@ mod tests {
         assert_eq!(rows(296..337), 292..340);
         // The last rows.
         assert_eq!(rows(960..1000), 956..1000);
-        // A smaller viewport.
-        assert_eq!(w.rows_fitting(960..971, 10, 1000), 956..974);
+        // A smaller viewport: as `rows` has it, a row more with one more in view.
+        assert_eq!(w.rows_fitting(500..510, 10, 1000), 496..514);
+        assert_eq!(w.rows_fitting(500..511, 10, 1000), 496..515);
+        assert_eq!(w.rows_fitting(501..511, 10, 1000), 497..515);
         // Never past the rows there are.
         assert_eq!(w.rows_fitting(2..12, 10, 12), 0..12);
         assert_eq!(w.rows_fitting(0..5, 10, 5), 0..5);
