@@ -754,7 +754,8 @@ impl Surface {
         crate::media_session::clear(self);
         crate::window::clear(self);
         self.mounter.borrow_mut().clear();
-        self.frame_callbacks.borrow_mut().clear();
+        // One may be all that keeps its view, whose end may add another.
+        drop(self.frame_callbacks.take());
         self.removals.clear();
         self.native.clear();
         *self.anim.borrow_mut() = UiAnimation::default();

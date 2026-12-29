@@ -3084,7 +3084,7 @@ mod tests {
         let _guard = detached_views_lock();
         const ROWS: NodeId = 200;
         const DEPTH: NodeId = 30;
-        for cells_first in [true, false] {
+        for order in ["cells first", "rows first", "put again"] {
             let (surface, [panel, ..]) = panel_to_remove();
             let put = |id, parent| {
                 let create = MountItem::Create {
@@ -3108,15 +3108,22 @@ mod tests {
             surface.apply(&MountBatch { items });
             surface.apply(&fade_out(&[10]));
             let before = surface.removals.looked.get();
-            // New rows come in between, as when a list is replaced.
+            // New rows come in between, as when a list is replaced, or the rows
+            // are put again where they are, as when it is sorted.
             let items = (0..ROWS).flat_map(|row| {
-                let [create, insert] = put(3000 + row, list);
-                let mut ids = [1000 + row, 2000 + row];
-                if cells_first {
+                let [row, cell] = [1000 + row, 2000 + row];
+                let delete = |id| MountItem::Delete { id };
+                if order == "put again" {
+                    let [_, insert] = put(row, list);
+                    return vec![delete(cell), insert];
+                }
+                let [create, insert] = put(row + 2000, list);
+                let mut ids = [cell, row];
+                if order == "rows first" {
                     ids.reverse();
                 }
-                let [first, second] = ids.map(|id| MountItem::Delete { id });
-                [create, insert, first, second]
+                let [first, second] = ids.map(delete);
+                vec![create, insert, first, second]
             });
             surface.apply(&MountBatch {
                 items: items.collect::<Vec<_>>(),
@@ -3124,7 +3131,7 @@ mod tests {
             let looked = surface.removals.looked.get() - before;
             assert!(
                 looked > 0 && looked <= (2 * ROWS + DEPTH + 2) as usize,
-                "{cells_first}: {looked}"
+                "{order}: {looked}"
             );
             assert!(panel.has_parent());
         }
@@ -3239,6 +3246,96 @@ mod tests {
             items: vec![insert(nsh_core::ROOT_ID, 11)],
         });
         assert!(card.has_parent() && !dot.has_parent());
+    }
+
+    /// What is in a view that is taken out, and then put in one that animates
+    /// out, is in that one: before it was found to be in none.
+    #[test]
+    fn a_view_taken_out_and_put_in_a_fading_one_takes_what_is_in_it() {
+        let _guard = detached_views_lock();
+        let (surface, [_, _, dot]) = panel_to_remove();
+        let insert = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let put = |id, parent| {
+            let create = MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            };
+            [create, insert(parent, id)]
+        };
+        let places = [(20, nsh_core::ROOT_ID), (13, 12), (14, 13), (15, 13)];
+        let items = places.map(|(id, parent)| put(id, parent));
+        surface.apply(&MountBatch {
+            items: items.concat(),
+        });
+        let last = surface.mounter.borrow().views[&15].clone();
+        let delete = Some(nsh_core::LayoutTransition::new(
+            nsh_core::LayoutCurve::Linear,
+            100.0,
+        ));
+        let fade = LayoutAnimation {
+            delete,
+            ..Default::default()
+        };
+        // The dot leaves with the panel.
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::LayoutAnimation(fade),
+                MountItem::Remove { id: 12 },
+                MountItem::Remove { id: 10 },
+                MountItem::Remove { id: 20 },
+            ],
+        });
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        surface.frame(now + 0.01, 0.01, true);
+        surface.apply(&MountBatch {
+            items: vec![
+                // The card moves out without the dot, still in it until the end.
+                insert(nsh_core::ROOT_ID, 11),
+                MountItem::Delete { id: 14 },
+                MountItem::Remove { id: 12 },
+                insert(20, 12),
+                MountItem::Delete { id: 15 },
+            ],
+        });
+        assert!(dot.has_parent() && last.has_parent());
+    }
+
+    /// So is what is in one that goes there between two batches, as when a
+    /// navigation shows it elsewhere.
+    #[test]
+    fn a_view_put_in_a_fading_one_between_batches_takes_what_is_in_it() {
+        let _guard = detached_views_lock();
+        let (surface, [_, card, _]) = panel_to_remove();
+        let insert = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let items = [(20, nsh_core::ROOT_ID), (13, 12), (14, 12)].map(|(id, parent)| {
+            let create = MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            };
+            [create, insert(parent, id)]
+        });
+        surface.apply(&MountBatch {
+            items: items.concat(),
+        });
+        let [other, last] = [20, 14].map(|id| surface.mounter.borrow().views[&id].clone());
+        surface.apply(&fade_out(&[20]));
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 13 }],
+        });
+        card.unparent();
+        card.insert_before(&other, None);
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 14 }],
+        });
+        assert!(last.has_parent());
     }
 
     #[test]

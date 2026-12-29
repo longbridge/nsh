@@ -599,7 +599,7 @@ pub(crate) fn moving_elsewhere(surface: &Surface, view: &NshView) {
 #[inline(never)]
 fn moving_meanwhile(removals: &Removals, view: &NshView, parent: Option<&NshView>) {
     if view.state().leaves_with.get() != 0 {
-        if parent.is_some() {
+        if parent.is_some() && parent != view.parent_view().as_ref() {
             removals.look_again_in(view);
         }
         removals.stays(view);
