@@ -2616,6 +2616,9 @@ pub struct Core<M: TextEngine> {
     /// Nodes this commit inserted from outside the tree with a view made
     /// before: a scoped layout animation may be asked for after them.
     put_back: Vec<NodeId>,
+    /// Those nodes while a commit places its frames, empty between commits
+    /// (`layout_scope.rs`).
+    put_back_keys: layout_scope::Keys,
     /// The nodes whose padding or margin uses `env()` (`Node::env`).
     env_styled: rustc_hash::FxHashSet<NodeId>,
     /// The nodes whose corners follow their parent's (`Node::parent_corners`).

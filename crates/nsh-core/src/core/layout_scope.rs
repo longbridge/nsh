@@ -46,6 +46,32 @@ struct Scope {
     transition: LayoutTransition,
 }
 
+/// A set of nodes, a bit each: many rows can come back in one commit, and
+/// every frame of it asks for its node and those around it.
+#[derive(Default)]
+pub(super) struct Keys(pub(super) Vec<u64>);
+
+impl Keys {
+    fn insert(&mut self, key: Key) {
+        let word = key as usize / 64;
+        if word >= self.0.len() {
+            self.0.resize(word + 1, 0);
+        }
+        self.0[word] |= 1 << (key % 64);
+    }
+
+    fn remove(&mut self, key: Key) {
+        if let Some(bits) = self.0.get_mut(key as usize / 64) {
+            *bits &= !(1 << (key % 64));
+        }
+    }
+
+    #[inline]
+    fn contains(&self, key: Key) -> bool {
+        (self.0.get(key as usize / 64)).is_some_and(|bits| bits >> (key % 64) & 1 != 0)
+    }
+}
+
 impl<M: TextEngine> Core<M> {
     /// Whether a layout animation the app asks for plays. With reduced
     /// motion the layout changes at once, on every platform; only what
@@ -88,28 +114,41 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Takes the nodes put back into the tree in this commit, sorted: those
-    /// noted, but the ones that showed until it (it took them out and
-    /// inserted them elsewhere), which move from where they were.
-    fn take_put_back(&mut self) -> Vec<Key> {
+    /// The nodes put back into the tree in this commit: those noted, but
+    /// the ones that showed until it (it took them out and inserted them
+    /// elsewhere), which move from where they were. In a buffer kept from
+    /// commit to commit, which [`Self::end_put_back`] takes back.
+    fn take_put_back(&mut self) -> Keys {
+        let mut keys = std::mem::take(&mut self.put_back_keys);
         if self.put_back.is_empty() {
-            return Vec::new();
+            return keys;
         }
-        let mut taken_out: Vec<NodeId> = (self.mount.iter())
-            .filter_map(|item| match item {
-                MountItem::Remove { id } => Some(*id),
-                _ => None,
-            })
-            .collect();
-        taken_out.sort_unstable();
         // Not those released since: their keys may be other nodes' now.
-        let mut put_back: Vec<Key> = (self.put_back.iter())
-            .filter(|id| taken_out.binary_search(id).is_err())
-            .filter_map(|&id| self.key(id).ok())
-            .collect();
+        for &id in &self.put_back {
+            if let Ok(key) = self.key(id) {
+                keys.insert(key);
+            }
+        }
+        for item in &self.mount {
+            if let MountItem::Remove { id } = item
+                && let Ok(key) = self.key(*id)
+            {
+                keys.remove(key);
+            }
+        }
+        keys
+    }
+
+    /// Forgets the nodes put back, clearing in `keys` those alone: the
+    /// buffer is as long as the tree is large.
+    fn end_put_back(&mut self, mut keys: Keys) {
+        for &id in &self.put_back {
+            if let Ok(key) = self.key(id) {
+                keys.remove(key);
+            }
+        }
         self.put_back.clear();
-        put_back.sort_unstable();
-        put_back
+        self.put_back_keys = keys;
     }
 
     /// Leads each run of frames in the batch with the layout animation it
@@ -122,7 +161,6 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         let requested = std::mem::take(&mut self.scoped_layout);
-        let put_back = self.take_put_back();
         let mut resized = std::mem::take(&mut self.resized);
         let mut restructured = std::mem::take(&mut self.restructured);
         if self
@@ -134,18 +172,20 @@ impl<M: TextEngine> Core<M> {
             self.resized = resized;
             restructured.clear();
             self.restructured = restructured;
+            self.put_back.clear();
             return;
         }
+        let put_back = self.take_put_back();
         let scopes: Vec<Scope> = requested
             .into_iter()
             .filter_map(|(id, transition, own)| {
                 let mut key = self.key(id).ok()?;
                 let mut ancestors = Vec::new();
                 let mut k = key;
-                while k != NO_KEY && !(own && put_back.is_empty()) {
+                while k != NO_KEY && !(own && self.put_back.is_empty()) {
                     let parent = self.nodes[k as usize].parent;
                     // In what is put back, only what that moves animates.
-                    if put_back.binary_search(&k).is_ok() {
+                    if put_back.contains(k) {
                         key = NO_KEY;
                         ancestors.clear();
                     }
@@ -212,13 +252,14 @@ impl<M: TextEngine> Core<M> {
         self.resized = resized;
         restructured.clear();
         self.restructured = restructured;
+        self.end_put_back(put_back);
     }
 
     /// Whether `scope`'s change moves the frame of `key`: `key` is in its
     /// subtree, or reached from one of its ancestors' children through
     /// views that changed size and kept their children. Neither for a view
     /// put back into the tree in this commit, or one in it.
-    fn moves(&self, scope: &Scope, key: Key, resized: &[Key], put_back: &[Key]) -> bool {
+    fn moves(&self, scope: &Scope, key: Key, resized: &[Key], put_back: &Keys) -> bool {
         let mut k = key;
         // Every view between `key` and `k` changed size.
         let mut carried = true;
@@ -226,7 +267,7 @@ impl<M: TextEngine> Core<M> {
             if k == scope.key {
                 return true;
             }
-            if put_back.binary_search(&k).is_ok() {
+            if put_back.contains(k) {
                 return false;
             }
             let parent = self.nodes[k as usize].parent;

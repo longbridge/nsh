@@ -71,13 +71,13 @@ impl<M: TextEngine> Core<M> {
     /// Creates the native views of `key`'s subtree if needed, wiring up the
     /// children in order. Whether it had its view already.
     pub(super) fn ensure_created(&mut self, key: Key) -> bool {
-        let has_attachments = self.attachment_blocks.contains(&key);
         let node = &mut self.nodes[key as usize];
         if node.created || node.layout.is_none() {
             // Put back, or moved: maybe to another window.
             self.smooth_stale |= self.smooth_windows;
             return node.created;
         }
+        let has_attachments = self.attachment_blocks.contains(&key);
         let was_opaque_overlay = node.is_overlay();
         let (parent, u, n) = (
             node.parent,

@@ -752,23 +752,22 @@ impl<M: TextEngine> Core<M> {
                     self.hold_back(scope, child)
                 }
             {
+                // By the nodes' own ids (the ops may name an alias).
+                let id = self.nodes[child as usize].id;
                 if self.ensure_created(child) && old_parent == NO_KEY {
-                    self.put_back.push(self.nodes[child as usize].id);
+                    self.put_back.push(id);
                 }
                 self.note_created_child(parent, child, pos);
                 if self.hold_hidden_modal(child) {
                     if was_attached {
-                        self.mount.push(MountItem::Remove {
-                            id: self.nodes[child as usize].id,
-                        });
+                        self.mount.push(MountItem::Remove { id });
                     }
                     return Ok(());
                 }
                 let before = self.native_before_at(parent, child, pos);
-                // By the nodes' own ids (the ops may name an alias).
                 self.mount.push(MountItem::Insert {
                     parent: self.nodes[parent as usize].id,
-                    child: self.nodes[child as usize].id,
+                    child: id,
                     before,
                 });
                 if let Some(root) = self.nodes[child as usize].root.as_mut() {

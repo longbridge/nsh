@@ -1094,6 +1094,7 @@ fn motions(c: &mut Core<FakeEngine>, ops: Vec<Op>) -> std::collections::BTreeMap
     }
     // Whatever the commit had, what it noted goes with it.
     assert!(c.put_back.is_empty());
+    assert!(c.put_back_keys.0.iter().all(|&bits| bits == 0));
     out
 }
 

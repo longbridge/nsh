@@ -183,6 +183,7 @@ impl<M: TextEngine> Core<M> {
             resized: Vec::new(),
             restructured: Vec::new(),
             put_back: Vec::new(),
+            put_back_keys: Default::default(),
             env_styled: Default::default(),
             parent_cornered: Default::default(),
             env_scratch: Vec::new(),
