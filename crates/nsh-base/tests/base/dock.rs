@@ -1571,6 +1571,33 @@ fn a_dock_s_last_tab_dragged_out_moves_and_the_dock_gives_back_its_room() {
 }
 
 #[test]
+fn an_emptied_dock_leaves_the_dock_across_from_it_its_room() {
+    let region = |panel: &'static str, size| {
+        let mut region = DockRegion::new(DockLayout::tabs().panel(panel));
+        region.size = Some(px(size));
+        region
+    };
+    let layout = DockAreaLayout::new(DockLayout::tabs().panel("a"))
+        .with_dock(DockPlacement::Left, region("files", 500.0))
+        .with_dock(DockPlacement::Right, region("outline", 700.0));
+    let mut app = start_in(layout, 1000.0, Some((1000.0, 600.0)), Some(false));
+    app.wait_for("Panel outline").unwrap();
+    // The two docks share what the center's minimum leaves.
+    assert!(sizes(&app)["files"].0 < 500.0, "{:?}", sizes(&app));
+    // The right dock's only tab into the center's content.
+    app.drag(
+        "id:tab-outline",
+        point(px(-240.0), px(288.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([a *outline]) left [*files] open 500")
+        .unwrap();
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    assert_eq!(sizes(&app)["files"].0, 500.0, "{:?}", sizes(&app));
+}
+
+#[test]
 fn a_dock_with_two_tabs_still_gives_one_away_and_keeps_its_room() {
     let layout = with_files().with_dock(
         DockPlacement::Bottom,
