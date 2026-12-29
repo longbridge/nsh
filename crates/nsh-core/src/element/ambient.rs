@@ -767,26 +767,6 @@ pub fn announce_for_accessibility(message: impl Into<String>) {
     act(super::services::announce(message.into()));
 }
 
-/// Holds the screen to `orientations` until [`unlock_orientation`] or another
-/// call (TS: `ScreenOrientation.lock` of `nsh/mobile`), over what the page
-/// shown says ([`super::NavPage::supported_orientations`]): for something the
-/// app shows full screen without a page of its own, a video or a remote
-/// screen. A phone held upright turns at once for a landscape one. None: as
-/// [`unlock_orientation`]. iOS and Android, where it is a request: iPadOS
-/// ignores it for an app that shares the screen with others, and Android 16
-/// on displays of 600dp or more. Elsewhere nothing happens.
-pub fn lock_orientation(orientations: impl IntoIterator<Item = super::Orientation>) {
-    act(super::services::lock_orientation(orientations));
-}
-
-/// Lets the screen turn again as the page shown and the app allow (TS:
-/// `ScreenOrientation.unlock` of `nsh/mobile`): one [`lock_orientation`]
-/// turned goes back to how the device is held, or, on a device lying flat, to
-/// how it was before.
-pub fn unlock_orientation() {
-    act(super::services::lock_orientation([]));
-}
-
 /// Hides the system's bars until [`show_system_bars`] (TS: `SystemBars.hide`
 /// of `nsh/mobile`), over what the page shown says of the status bar
 /// ([`super::NavPage::status_bar`]): for something that fills the screen, a

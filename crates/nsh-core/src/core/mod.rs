@@ -2632,9 +2632,6 @@ pub struct Core<M: TextEngine> {
     /// The pages with a `supportedOrientations` (their
     /// [`crate::ModalConfig::PORTRAIT`] bits), in the order they got it.
     orientation_pages: Vec<(Key, u8)>,
-    /// The orientations the app locks the screen to, over the pages'
-    /// ([`Core::lock_orientation`]; 0: none).
-    orientation_lock: u8,
     /// What [`Command::Orientations`] last said (0: the app's own).
     orientations_shown: u8,
     /// Nodes whose classes say `pointer-events-none`: without any, moving

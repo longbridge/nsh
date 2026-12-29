@@ -1259,7 +1259,6 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         // The status bar is a phone's; layout animations arrive as mount
         // items.
         Command::StatusBar(_)
-        | Command::Orientations(_)
         | Command::SetStatusBar(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress

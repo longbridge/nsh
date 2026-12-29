@@ -134,14 +134,6 @@ pub(crate) fn haptic(haptic: crate::Haptic) -> Action {
     Action::Command(ROOT_ID, Command::Haptic(haptic))
 }
 
-/// Holds the screen to `orientations` over the pages' (none: the pages'
-/// again).
-pub(crate) fn lock_orientation(
-    orientations: impl IntoIterator<Item = super::Orientation>,
-) -> Action {
-    Action::LockOrientation(orientations.into_iter().fold(0, |bits, o| bits | o.bits()))
-}
-
 /// Hides the system's bars over what the pages say, or shows them again.
 pub(crate) fn hide_system_bars(hide: bool) -> Action {
     Action::FullScreenBars(hide)
