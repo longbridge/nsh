@@ -333,10 +333,19 @@ impl super::Runtime {
         }
     }
 
-    /// `host` goes: its insets are no longer read.
-    pub(crate) fn forget_host(&self, host: NodeId) {
+    /// `host` goes: its insets are no longer read, and `heard`, the nested
+    /// hosts it listened to, have no handler any more. One entry for them
+    /// all: every component released comes here.
+    pub(crate) fn forget_host(&self, host: NodeId, heard: impl Iterator<Item = NodeId>) {
         let _entered = self.enter();
-        with_data(|d| d.ambient.insets.remove(&host));
+        with_data(|d| {
+            if !d.ambient.insets.is_empty() {
+                d.ambient.insets.remove(&host);
+            }
+            for id in heard {
+                d.listened.remove(&id);
+            }
+        });
     }
 }
 

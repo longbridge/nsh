@@ -66,7 +66,7 @@ pub(crate) struct RustData {
     /// Hosts with at least one event handler registered (the core keeps
     /// this in step with its handler lists; see
     /// [`super::Scope::has_listeners`]).
-    listened: rustc_hash::FxHashSet<crate::NodeId>,
+    pub(super) listened: rustc_hash::FxHashSet<crate::NodeId>,
     /// What components read of the core (the free functions of [`super`]).
     pub(crate) ambient: super::Ambient,
     /// The APIs views registered, by host ([`super::Scope::methods`]).
@@ -415,6 +415,15 @@ impl Runtime {
     pub(crate) fn is_listened(&self, host: crate::NodeId) -> bool {
         let _entered = self.enter();
         has_listeners(host)
+    }
+
+    /// Every host recorded as having a handler, in order.
+    #[cfg(test)]
+    pub(crate) fn listened(&self) -> Vec<crate::NodeId> {
+        let _entered = self.enter();
+        let mut hosts: Vec<_> = graph().data.listened.iter().copied().collect();
+        hosts.sort_unstable();
+        hosts
     }
 
     /// The user typed into `input`, whose text computation `value` gives.

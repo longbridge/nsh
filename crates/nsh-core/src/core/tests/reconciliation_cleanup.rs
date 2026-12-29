@@ -27,6 +27,11 @@ thread_local! {
     static LIFETIMES: RefCell<Vec<Weak<()>>> = const { RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// What each [`Pulse`] that went read of its listeners in its cleanup.
+    static HEARD_AT_CLEANUP: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+}
+
 #[derive(Event)]
 enum PulseEvent {
     Fired,
@@ -34,6 +39,9 @@ enum PulseEvent {
 
 #[component]
 fn Pulse(cx: Scope<PulseEvent>) -> impl IntoElement {
+    crate::element::cleanup(move || {
+        HEARD_AT_CLEANUP.with(|heard| heard.borrow_mut().push(cx.has_listeners()));
+    });
     text("pulse").on_press(move || cx.emit(PulseEvent::Fired))
 }
 
@@ -928,6 +936,221 @@ fn nested_component_event_listeners_preserve_order_and_track_has_listeners() {
     c.commit();
     assert_eq!(LISTENED_SNAPSHOT.with(Cell::get), Some(true));
     assert_eq!(ORDER.with(|o| o.borrow().clone()), vec![10, 20]);
+}
+
+/// What a [`Listening`] shows its listened components in.
+#[derive(Clone, Copy, Debug)]
+enum Shown {
+    View,
+    When,
+    Each,
+    Dynamic,
+    List,
+    Modal,
+    Window,
+    /// The listened component is the view's root.
+    Root,
+    /// Passed on to another component as its content.
+    Content,
+}
+
+thread_local! {
+    static SHOWN: Cell<Shown> = const { Cell::new(Shown::View) };
+}
+
+fn heard_pulse() -> AnyElement {
+    pulse().0.on_event(|_: &PulseEvent| {}).into_element()
+}
+
+#[component]
+fn Listening() -> impl IntoElement {
+    let yes = signal(true);
+    match SHOWN.with(Cell::get) {
+        Shown::View => view().child(heard_pulse()).into_element(),
+        Shown::When => view().child(when(yes, heard_pulse)).into_element(),
+        Shown::Each => view()
+            .child(each(|| vec![1, 2, 3], |row| *row, |_, _| heard_pulse()))
+            .into_element(),
+        Shown::Dynamic => view()
+            .child(dynamic(move || yes.get().then(heard_pulse)))
+            .into_element(),
+        Shown::List => list(3_usize, |_| view().h(px(20.0)).child(heard_pulse()))
+            .h(px(200.0))
+            .into_element(),
+        Shown::Modal => modal().child(heard_pulse()).into_element(),
+        Shown::Window => crate::element::desktop::window()
+            .id("nested")
+            .content(heard_pulse)
+            .into_element(),
+        Shown::Root => heard_pulse(),
+        Shown::Content => passing().child(heard_pulse()).into_element(),
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct PassingProps {
+    children: Children,
+}
+
+#[component]
+fn Passing(props: PassingProps) -> impl IntoElement {
+    view().child(props.children)
+}
+
+/// The hosts the core's views listen to, in order.
+fn heard_hosts(c: &Core<FakeEngine>) -> Vec<NodeId> {
+    let mut hosts: Vec<_> = c
+        .components
+        .instances
+        .values()
+        .flat_map(|inst| inst.event_handlers.nodes())
+        .collect();
+    hosts.sort_unstable();
+    hosts
+}
+
+fn desktop_core() -> Core<FakeEngine> {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c
+}
+
+/// A component that goes takes along the records of the nested components it
+/// listened to, whatever it showed them in (#8712).
+#[test]
+fn a_released_view_leaves_no_listened_records() {
+    thread_local! {
+        static OPEN: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+        static IN_WINDOW: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[component]
+    fn Opens() -> impl IntoElement {
+        let open = signal(false);
+        OPEN.with(|saved| saved.set(Some(open)));
+        if IN_WINDOW.with(Cell::get) {
+            view().child(
+                crate::element::desktop::window()
+                    .id("probe")
+                    .open(open)
+                    .content(listening),
+            )
+        } else {
+            view().child(when(open, listening))
+        }
+    }
+
+    for in_window in [true, false] {
+        for shown in [
+            Shown::View,
+            Shown::When,
+            Shown::Each,
+            Shown::Dynamic,
+            Shown::List,
+            Shown::Modal,
+            Shown::Window,
+            Shown::Root,
+            Shown::Content,
+        ] {
+            IN_WINDOW.with(|saved| saved.set(in_window));
+            SHOWN.with(|saved| saved.set(shown));
+            let mut c = desktop_core();
+            c.mount_root(&Root::of::<Opens>());
+            while c.commit().is_some() {}
+            let set = |c: &mut Core<FakeEngine>, open| {
+                {
+                    let _entered = c.components.runtime.enter();
+                    OPEN.with(Cell::get).unwrap().set(open);
+                }
+                while c.commit().is_some() {}
+            };
+            for cycle in 0..3 {
+                set(&mut c, true);
+                let listened = c.components.runtime.listened();
+                assert!(!listened.is_empty(), "{shown:?} in_window={in_window}");
+                assert_eq!(listened, heard_hosts(&c), "{shown:?}");
+                HEARD_AT_CLEANUP.with(|heard| heard.borrow_mut().clear());
+                set(&mut c, false);
+                // Its listeners go after its cleanup, as when it goes alone.
+                let heard = HEARD_AT_CLEANUP.with(|heard| heard.borrow().clone());
+                assert!(!heard.is_empty(), "{shown:?} in_window={in_window}");
+                assert!(
+                    heard.iter().all(|&heard| heard),
+                    "{shown:?} in_window={in_window}: {heard:?}"
+                );
+                let left = c.components.runtime.listened();
+                assert!(
+                    left.is_empty(),
+                    "{shown:?} in_window={in_window} cycle={cycle}: {left:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The record of a component JS made and listens to is JS's: it stays when
+/// the view it was placed in goes.
+#[test]
+fn a_released_view_keeps_the_records_of_what_js_placed_in_it() {
+    #[component]
+    fn Around(props: PassingProps) -> impl IntoElement {
+        view().child(heard_pulse()).child(props.children)
+    }
+
+    const AROUND: NodeId = 2;
+    const INSIDE: NodeId = 4;
+    let mut c = core();
+    let mut registry = crate::element::Registry::new();
+    registry.register::<Around>();
+    registry.register::<Pulse>();
+    c.set_components(registry);
+    let host = |id, name: &str| Op::SetProp {
+        id,
+        prop: crate::Prop::Component(name.into()),
+    };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: AROUND,
+                tag: Tag::View,
+            },
+            host(AROUND, std::any::type_name::<Around>()),
+            Op::Create {
+                id: INSIDE,
+                tag: Tag::View,
+            },
+            host(INSIDE, std::any::type_name::<Pulse>()),
+            Op::SetListened {
+                host: INSIDE,
+                listened: true,
+            },
+            insert(AROUND, INSIDE),
+            insert(ROOT_ID, AROUND),
+        ],
+    );
+    while c.commit().is_some() {}
+    assert_eq!(c.components.runtime.listened().len(), 2);
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: ROOT_ID,
+                child: AROUND,
+            },
+            Op::Release { id: AROUND },
+        ],
+    );
+    while c.commit().is_some() {}
+    assert_eq!(c.components.runtime.listened(), [INSIDE]);
 }
 
 #[test]
