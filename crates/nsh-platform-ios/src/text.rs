@@ -1009,6 +1009,20 @@ impl CoreTextEngine {
                     language.as_ref(),
                 );
             }
+            // Before the spans: their own letter spacing replaces it, and
+            // has the same effect.
+            if let Some(kern) =
+                nsh_platform_apple::core_text::cjk_latin_kern(&text.text, locale.language())
+            {
+                set(
+                    CFRange {
+                        location: 0,
+                        length,
+                    },
+                    unsafe { kCTKernAttributeName },
+                    CFNumber::new_cgfloat(kern).as_ref(),
+                );
+            }
         }
         for span in &text.spans {
             let range = CFRange {
