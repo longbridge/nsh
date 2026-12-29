@@ -673,15 +673,19 @@ struct AppliedDynamic {
     shader_args: Vec<(u16, AnimationValue)>,
 }
 
-/// A removed view that animates out (a layout animation's `delete`) before it
-/// leaves its superview. JS releases what it removes at once, so the batch
-/// that starts the animation usually deletes the whole subtree too: what is
-/// deleted in it stays, drawing as it did, until the animation ends.
+/// A removed view that animates out (a layout animation's `delete`, a modal
+/// UIKit dismisses) before it leaves its superview. JS releases what it
+/// removes at once, so the batch that starts the animation usually deletes
+/// the whole subtree too: what is deleted in it stays, drawing as it did,
+/// until the animation ends.
 struct Leaving {
     id: NodeId,
     view: Retained<UIView>,
     /// Tells its end from that of an earlier removal of the same view.
     run: u64,
+    /// The modal it is the content of: it ends once that one is gone
+    /// ([`Mounter::drop_gone_modals`]).
+    modal: Option<Retained<crate::navigation::ModalController>>,
     /// The nodes deleted in it since, itself among them.
     deleted: Vec<(NodeId, Box<Slot>)>,
 }
@@ -1265,6 +1269,9 @@ impl Mounter {
     fn apply_batch(&mut self, batch: MountBatch) {
         let initial_inputs = initial_input_layouts(&batch.items);
         let previews = crate::system_context_menu::active_previews();
+        if !self.modal_attached.is_empty() {
+            self.keep_leaving_modals(&batch.items);
+        }
         let mut animation_changed = false;
         let mut backdrop_changed = false;
         for item in batch.items {
@@ -1972,7 +1979,7 @@ impl Mounter {
                 let leaving = self
                     .slot(id)
                     .and_then(|s| self.leaving_around(s.native.view()));
-                if leaving.is_some() {
+                if leaving.is_some() && self.modal(id).is_none() {
                     // A page or a header item stays where it shows.
                     self.hosts.remove(&id);
                 } else {
@@ -5933,17 +5940,19 @@ impl Mounter {
     }
 
     /// Presents the modals waiting for a transition to end
-    /// ([`Mounter::wait_for`]) and reports the taken ones hidden since
-    /// (`closing_taken`), on the main queue's next turn: the controller
-    /// that left is out of the presentation by then. One still in the way
-    /// of another transition waits again.
+    /// ([`Mounter::wait_for`]), reports the taken ones hidden since
+    /// (`closing_taken`) and drops the content of those gone, on the main
+    /// queue's next turn: the controller that left is out of the
+    /// presentation by then. One still in the way of another transition
+    /// waits again.
     fn present_waiting(shared: &SharedMounter) {
         let shared = shared.clone();
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("main queue");
-            if let Some(m) = shared.get(mtm).borrow_mut().as_mut()
-                && !(m.waiting_modals.is_empty() && m.closing_taken.is_empty())
-            {
+            let mut mounter = shared.get(mtm).borrow_mut();
+            let Some(m) = mounter.as_mut() else { return };
+            m.drop_gone_modals();
+            if !(m.waiting_modals.is_empty() && m.closing_taken.is_empty()) {
                 let waiting = std::mem::take(&mut m.waiting_modals);
                 m.dirty_modals.extend(waiting);
                 m.finish_navigation();
@@ -7732,8 +7741,56 @@ impl Mounter {
             id,
             view,
             run,
+            modal: None,
             deleted: Vec::new(),
         });
+    }
+
+    /// Keeps the content of the modals `items` delete while they show, until
+    /// UIKit's motion took them off the screen: JS releases a modal the app
+    /// closes at once, with all in it, and an empty sheet would slide down.
+    /// Before any item applies: what is in a modal may be deleted first.
+    fn keep_leaving_modals(&mut self, items: &[MountItem]) {
+        for item in items {
+            let MountItem::Delete { id } = *item else {
+                continue;
+            };
+            if !self.modal_attached.iter().any(|&(m, _)| m == id) {
+                continue;
+            }
+            let Some(modal) = self.modal(id) else {
+                continue;
+            };
+            if modal.config.animation == nsh_core::ModalAnimation::None || modal.gone() {
+                continue;
+            }
+            let controller = modal.controller.clone();
+            let view = Retained::into_super(modal.view.clone());
+            // One the app dismisses, or that goes with one under it, ends
+            // with that dismissal ([`Mounter::present_waiting`]).
+            let shared = self.shared.clone();
+            controller.when_closed_natively(move || Self::present_waiting(&shared));
+            self.leaving_run += 1;
+            self.leaving.push(Leaving {
+                id,
+                view,
+                run: self.leaving_run,
+                modal: Some(controller),
+                deleted: Vec::new(),
+            });
+        }
+    }
+
+    /// Takes down the content kept for modals that are gone by now
+    /// ([`Mounter::keep_leaving_modals`]).
+    fn drop_gone_modals(&mut self) {
+        let gone: Vec<u64> = (self.leaving.iter())
+            .filter(|l| (l.modal.as_ref()).is_some_and(|c| c.presentingViewController().is_none()))
+            .map(|l| l.run)
+            .collect();
+        for run in gone {
+            self.disappeared(run);
+        }
     }
 
     /// The removal animation `run` finished.
