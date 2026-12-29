@@ -249,16 +249,18 @@ impl Pictures {
 struct SpaceColors {
     space: CFRetained<CGColorSpace>,
     matching: Matching,
+    /// The last ones matched: a frame of a resize has none that are new.
+    last: Generations<u32, [f32; 4], 256>,
 }
 
 /// How a color gets from sRGB to another space.
 enum Matching {
     /// That space is sRGB.
     Same,
-    /// All stops in one call, at a tenth of the cost of one color after another.
+    /// All new colors in one call, at a tenth of the cost of one after another.
     AtOnce(ConvertData, CFRetained<CGColorConversionInfo>),
-    /// Before macOS 15, which has no such call: the last colors are kept.
-    OneByOne(Generations<u32, [f32; 4], 256>),
+    /// Before macOS 15, which has no such call.
+    OneByOne,
 }
 
 /// `CGColorConversionInfoConvertData`.
@@ -292,46 +294,41 @@ impl SpaceColors {
             let info = || CGColorConversionInfo::new(srgb.as_deref(), Some(&space));
             match convert_data().and_then(|convert| Some((convert, info()?))) {
                 Some((convert, info)) => Matching::AtOnce(convert, info),
-                None => Matching::OneByOne(Generations::default()),
+                None => Matching::OneByOne,
             }
         };
-        SpaceColors { space, matching }
+        SpaceColors {
+            space,
+            matching,
+            last: Generations::default(),
+        }
     }
 
     /// `stops` with their colors in the space, premultiplied, up to 255.
     fn premultiplied(&mut self, stops: &[Stop]) -> Vec<([f32; 4], Percentage)> {
-        let mut colors: Vec<_> = (stops.iter())
-            .map(|(c, _)| <[f64; 4]>::from(c.to_f64()).map(|v| v as f32))
-            .collect();
-        match &mut self.matching {
-            Matching::Same => {}
-            Matching::AtOnce(convert, info) => {
-                let format = CGColorBufferFormat {
-                    version: 0,
-                    bitmapInfo: CGBitmapInfo(
-                        CGImageAlphaInfo::Last.0
-                            | CGImageByteOrderInfo::Order32Little.0
-                            | CGImageComponentInfo::Float.0,
-                    ),
-                    bitsPerComponent: 32,
-                    bitsPerPixel: 128,
-                    bytesPerRow: size_of_val(&colors[..]),
-                };
-                let from = colors.clone();
-                let [to, from] = [&colors, &from].map(|c| NonNull::from(&c[..]).cast());
-                // SAFETY: two rows of as many pixels in this format, and no
-                // options.
-                unsafe { convert(info, stops.len(), 1, to, format, from, format, None) };
-            }
-            Matching::OneByOne(last) => {
-                for (to, &(c, _)) in colors.iter_mut().zip(stops) {
-                    *to = last.get_or_insert_with(c.0, || matched(c, &self.space));
-                }
+        let SpaceColors {
+            space,
+            matching,
+            last,
+        } = self;
+        if let Matching::AtOnce(convert, info) = matching {
+            let mut new: Vec<_> = (stops.iter().map(|s| s.0))
+                .filter(|c| !last.contains(&c.0))
+                .collect();
+            new.sort_unstable_by_key(|c| c.0);
+            new.dedup();
+            for (c, matched) in new.iter().zip(all_matched(&new, *convert, info)) {
+                last.get_or_insert_with(c.0, || matched);
             }
         }
-        (colors.iter().zip(stops))
-            .map(|(&[r, g, b, a], &(_, at))| ([r * a, g * a, b * a, a].map(|v| v * 255.0), at))
-            .collect()
+        let color = |&(c, at): &Stop| {
+            let [r, g, b, a] = match matching {
+                Matching::Same => components(c),
+                _ => last.get_or_insert_with(c.0, || matched(c, space)),
+            };
+            ([r * a, g * a, b * a, a].map(|v| v * 255.0), at)
+        };
+        stops.iter().map(color).collect()
     }
 }
 
@@ -353,6 +350,40 @@ fn screen_space() -> CFRetained<CGColorSpace> {
     }
     // SAFETY: a constant of Core Graphics.
     CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).expect("sRGB")
+}
+
+/// `color` in sRGB.
+fn components(color: Color) -> [f32; 4] {
+    <[f64; 4]>::from(color.to_f64()).map(|v| v as f32)
+}
+
+/// `colors` in the color space `info` converts them to.
+fn all_matched(
+    colors: &[Color],
+    convert: ConvertData,
+    info: &CGColorConversionInfo,
+) -> Vec<[f32; 4]> {
+    let source: Vec<_> = colors.iter().map(|&c| components(c)).collect();
+    let mut colors = source.clone();
+    if source.is_empty() {
+        return colors;
+    }
+    let format = CGColorBufferFormat {
+        version: 0,
+        bitmapInfo: CGBitmapInfo(
+            CGImageAlphaInfo::Last.0
+                | CGImageByteOrderInfo::Order32Little.0
+                | CGImageComponentInfo::Float.0,
+        ),
+        bitsPerComponent: 32,
+        bitsPerPixel: 128,
+        bytesPerRow: size_of_val(&source[..]),
+    };
+    let from = NonNull::from(&source[..]).cast();
+    let to = NonNull::from(&mut colors[..]).cast();
+    // SAFETY: two rows of as many pixels in this format, and no options.
+    unsafe { convert(info, source.len(), 1, to, format, from, format, None) };
+    colors
 }
 
 /// `color` in the RGB color space `space`.
@@ -571,9 +602,12 @@ mod tests {
         assert_eq!(bytes(&mut colors), [[128.0, 0.0, 0.0, 128.0], blue]);
         // Red is 234, 51, 35 there, and blue 0, 0, 245.
         let in_p3 = [[117.0, 26.0, 18.0, 128.0], [0.0, 0.0, 245.0, 255.0]];
-        let mut colors = SpaceColors::new(p3);
+        let mut colors = SpaceColors::new(p3.clone());
         assert_eq!(bytes(&mut colors), in_p3);
-        colors.matching = Matching::OneByOne(Generations::default());
+        let mut colors = SpaceColors {
+            matching: Matching::OneByOne,
+            ..SpaceColors::new(p3)
+        };
         assert_eq!(bytes(&mut colors), in_p3);
     }
 
