@@ -91,8 +91,9 @@ reach, so no slot is made or dropped while scrolling, however far, and the cost 
 Away from the ends of the rows the window of rows is as long at every offset (`RowWindow::rows_fitting`), though one
 row more is in view between two rows. So a row leaves and the next one comes in one commit, and what `renderCell` drew
 for the one is replaced by what it draws for the other, in the same holder (another slot's in a table that once held
-more rows). A jump past the reach takes every row in reach, one more or less: there rows come and go in one commit
-anyway. The content itself is made for each row: its signals, inputs and focus are that row's, never the next one's.
+more rows). It is never a row longer, not after a jump either: the slots are as many as the window ever held, and one
+more of them gives every row in view another slot, so another view. The content itself is made for each row: its
+signals, inputs and focus are that row's, never the next one's.
 
 `onScroll` and `scrollOffset()` use the body's logical offsets (`Geo.cx`, `Geo.cy`).
 `Dt::report` reads the same geometry for visible ranges, content and viewport sizes,

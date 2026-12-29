@@ -1052,11 +1052,12 @@ fn drawn_cells_that_come_replace_those_that_left() {
         }
     });
     let check = |app: &mut Headless| {
-        for points in [9.0, -5.0] {
+        // Within the reach, back, and past it.
+        for points in [9.0, -5.0, 150.0] {
             batches.lock().unwrap().clear();
             scroll(app, points);
             let batches = batches.lock().unwrap();
-            assert!(!batches.is_empty());
+            assert!(!batches.is_empty(), "{points}");
             for (made, dropped) in batches.iter() {
                 assert_eq!(made, dropped, "{batches:?}");
             }

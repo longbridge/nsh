@@ -90,11 +90,6 @@ impl RowWindow {
     /// rows one more is in view. A window made longer there would let a row
     /// go some frames before the next one comes, and what its views hold
     /// would be dropped and made again. It reaches one row less instead.
-    ///
-    /// A jump past the margin brings rows in as others leave, whatever its
-    /// length, so there it is the window [`rows`](Self::rows) makes, and
-    /// stays so until that is the shorter one: a row more is not given up on
-    /// its own.
     pub(crate) fn rows_fitting(
         &self,
         visible: Range<usize>,
@@ -102,14 +97,9 @@ impl RowWindow {
         count: usize,
     ) -> Range<usize> {
         let all = self.rows(visible, count);
+        let len = all.len().min(fit + self.margin * 2);
         let w = self.window.get();
-        let short = fit + self.margin * 2;
-        let jumped = all.start.abs_diff(w.start) > self.margin || w.end - w.start > short;
-        let len = match jumped {
-            true => all.len(),
-            false => all.len().min(short),
-        };
-        let start = w.start.clamp(all.start, all.start + all.len() - len);
+        let start = w.start.clamp(all.start, all.end - len);
         let end = start + len;
         self.window.set(Window { start, end, ..w });
         start..end
@@ -245,18 +235,12 @@ mod tests {
         // Up: the same the other way, and nothing for a row it still has.
         assert_eq!(rows(5..46), 2..50);
         assert_eq!(rows(5..45), 1..49);
-        // A jump takes every row in reach, and so do the moves after it
-        // until one row less is in view.
-        assert_eq!(rows(500..541), 496..545);
-        assert_eq!(rows(500..541), 496..545);
-        assert_eq!(rows(501..542), 497..546);
-        assert_eq!(rows(502..542), 498..546);
-        assert_eq!(rows(502..543), 498..546);
-        assert_eq!(rows(503..543), 499..547);
-        assert_eq!(rows(300..341), 296..345);
-        assert_eq!(rows(299..340), 295..344);
-        assert_eq!(rows(299..339), 295..343);
-        assert_eq!(rows(298..339), 295..343);
+        // A jump makes no row more either: it would take a slot more, and
+        // every row in view another slot.
+        assert_eq!(rows(500..541), 496..544);
+        assert_eq!(rows(501..542), 497..545);
+        assert_eq!(rows(300..341), 297..345);
+        assert_eq!(rows(300..340), 296..344);
         // The last rows.
         assert_eq!(rows(960..1000), 956..1000);
         // A smaller viewport.
