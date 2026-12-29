@@ -19,6 +19,8 @@ mod backdrop_text;
 #[cfg(target_os = "macos")]
 mod blur_focus;
 #[cfg(target_os = "macos")]
+mod canvas_arc_color;
+#[cfg(target_os = "macos")]
 mod canvas_bounds;
 #[cfg(target_os = "macos")]
 mod canvas_tiles;
@@ -178,6 +180,8 @@ mod reload_prompt;
 mod removed_focus;
 #[cfg(target_os = "macos")]
 mod rgba_pages_bench;
+#[cfg(target_os = "macos")]
+mod right_to_left_tab;
 #[cfg(target_os = "macos")]
 mod scaled_input;
 #[cfg(target_os = "macos")]
@@ -489,6 +493,8 @@ fn main() {
                 disabled_region_tab::run();
             } else if std::env::var_os("NSH_RAISED_INPUT_TAB_CHECK_ONLY").is_some() {
                 raised_input_tab::run();
+            } else if std::env::var_os("NSH_RIGHT_TO_LEFT_TAB_CHECK_ONLY").is_some() {
+                right_to_left_tab::run();
             } else if std::env::var_os("NSH_FITTING_INPUT_CHECK_ONLY").is_some() {
                 fitting_input::run();
             } else if std::env::var_os("NSH_FPS_COLLAPSE_CHECK_ONLY").is_some() {
@@ -600,6 +606,8 @@ fn main() {
                 embedded_scroll::run();
             } else if std::env::var_os("NSH_VIEW_SCALE_CHECK_ONLY").is_some() {
                 canvas_bounds::run_scale();
+            } else if std::env::var_os("NSH_CANVAS_ARC_COLOR_CHECK_ONLY").is_some() {
+                canvas_arc_color::run();
             } else if std::env::var_os("NSH_CANVAS_BOUNDS_CHECK_ONLY").is_some() {
                 canvas_bounds::run();
             } else if std::env::var_os("NSH_CANVAS_TILES_CHECK_ONLY").is_some() {
@@ -683,6 +691,7 @@ fn main() {
                 window_screen_effect::run();
                 #[cfg(feature = "shader")]
                 gpu_view::run();
+                canvas_arc_color::run();
                 canvas_bounds::run();
                 canvas_bounds::run_scale();
                 canvas_tiles::run();
@@ -718,6 +727,7 @@ fn main() {
                 mount::native_layout();
                 disabled_region_tab::run();
                 raised_input_tab::run();
+                right_to_left_tab::run();
                 input_clip::run();
                 inserted_text::run();
                 image_filter_transition::run();

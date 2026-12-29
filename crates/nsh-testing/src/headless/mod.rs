@@ -529,8 +529,12 @@ pub struct Headless {
     /// ([`Headless::start_at_page`]).
     history: Option<browser::History>,
     /// The app's turn to have its fakes installed, while its sets give
-    /// any; last, so it ends after the engine stopped.
+    /// any; after the engine, so it ends once that stopped.
     _fakes_turn: Option<FakesTurn>,
+    /// The app's data directory ([`Headless::keep_data_dir`]), removed
+    /// after the engine stopped too.
+    #[cfg(feature = "js")]
+    _data_dir: Option<crate::data_dir::DataDir>,
 }
 
 /// The fakes installed for the headless apps running in the process, and
@@ -782,7 +786,15 @@ impl Headless {
             windows,
             history: None,
             _fakes_turn: fakes_turn,
+            #[cfg(feature = "js")]
+            _data_dir: None,
         })
+    }
+
+    /// Keeps `dir`, the one the app's config names, until the app closed.
+    #[cfg(feature = "js")]
+    pub(crate) fn keep_data_dir(&mut self, dir: crate::data_dir::DataDir) {
+        self._data_dir = Some(dir);
     }
 
     /// The app's clock (`EngineConfig::clock`).
@@ -3384,16 +3396,7 @@ impl Headless {
         if let Some(cover) = self.screen.dialog_over(id) {
             return Err(self.covered_by(cover, selector));
         }
-        if self.screen.focused() != Some(id) {
-            if let Some(old) = self.screen.focused() {
-                self.set_focused_state(old, false);
-                self.send(old, EventKind::Blur, EventPayload::None);
-            }
-            self.screen.set_focused(Some(id));
-            self.set_focused_state(id, true);
-            self.send(id, EventKind::Focus, EventPayload::None);
-            self.select_on_focus(id);
-        }
+        self.move_focus(Some(id));
         Ok(id)
     }
 
@@ -7798,6 +7801,46 @@ mod tests {
         assert!(rows.len() > 10, "{rows:?}");
         assert!(rows.windows(2).all(|w| w[1] == w[0] + 1), "{rows:?}");
         assert_eq!(app.screen().tab_stops().len(), rows.len());
+    }
+
+    /// Two horizontal rows of buttons, the first laid out right to left.
+    #[component]
+    fn RowsBothWays() -> impl IntoElement {
+        let row = |name: &'static str, direction| {
+            scroll()
+                .horizontal()
+                .direction(direction)
+                .h(px(40.0))
+                .children((1..=3).map(move |at| {
+                    view()
+                        .size(px(40.0))
+                        .on_press(|| {})
+                        .child(text(format!("{name}{at}")))
+                }))
+        };
+        view()
+            .flex_1()
+            .child(row("R", LayoutDirection::Rtl))
+            .child(row("L", LayoutDirection::Ltr))
+    }
+
+    /// What reads the screen, and Tab, go through a horizontal scroll view
+    /// laid out right to left from its right.
+    #[test]
+    fn a_right_to_left_scroll_view_is_read_from_its_right() {
+        let mut app =
+            Headless::start(EngineConfig::new(crate::windowed_root::<RowsBothWays>())).unwrap();
+        app.first_render().unwrap();
+        assert_eq!(app.screen().texts(), ["R1", "R2", "R3", "L1", "L2", "L3"]);
+        let screen = app.screen();
+        let lefts = screen.tab_stops().into_iter().map(|id| {
+            let frame = screen.bounds_in_root(id).expect("a stop is on screen");
+            frame.origin.x.0
+        });
+        let lefts: Vec<_> = lefts.collect();
+        assert_eq!(lefts.len(), 6);
+        assert!(lefts[..3].is_sorted_by(|a, b| a > b), "{lefts:?}");
+        assert!(lefts[3..].is_sorted_by(|a, b| a < b), "{lefts:?}");
     }
 
     /// A short list of 30 rows of its own, four on screen, each a button

@@ -198,7 +198,9 @@ The app's colors are read as meanings, so an app designed for screens reads well
   cyan, blue or magenta;
 - a neutral color is the terminal's foreground, and a low-contrast one (secondary text, placeholders, separators) a
   fade of it;
-- canvases, color swatches and syntax highlighting keep their own colors, at the terminal's color depth.
+- code is read as text: a `syntax` color, the theme's or the built-in one, is drawn as the terminal's accent of its hue,
+  so two colors of the same hue look the same;
+- canvases and color swatches keep their own colors, at the terminal's color depth.
 
 Text colors and fills are read by different rules, so a text color and the same color as a background do not
 draw the same Cell color, and there is no way to opt a text or a fill out of the mapping. A half block (`▐`, `▌`)

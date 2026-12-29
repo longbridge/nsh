@@ -181,7 +181,7 @@ const page = signal({ start: 0, rows: load(0) });
 
 `onSelectionChange` 和表格引用的 `selection()` 都会返回 `{ row, column, range: { start, end, active? } }`。区域包含起点和终点，每个坐标包含零起始的行索引和列定义索引，区间内的列按屏幕上的顺序计算，包含夹在中间的 `selectable: false` 列。鼠标框选的起点和终点都在可选列上。`active` 缺省时使用 `start`，外层的 `row` 和 `column` 指向活动单元格。应用也可以通过 `selection` 或 `select()` 设置该区域。方向键从活动单元格移动。
 
-复制快捷键和 `copy()` 从选区顶部开始，最多复制前 100,000 行。每行都按显示顺序复制选中的全部列。单元格以制表符分隔，行以换行分隔。选中多个单元格时，包含制表符、换行或引号的文本加引号，便于粘贴到电子表格。复制使用表格收到的 `data`，包括视口以外的单元格。缺少的值留空。
+复制快捷键和 `copy()` 从选区顶部开始，最多复制前 100,000 行。每行都按显示顺序复制选中的全部列。单元格以制表符分隔，行以换行分隔。选中多个单元格时，包含制表符、换行或引号的文本加引号，便于粘贴到电子表格，同时在不超过 10,000 个单元格且 HTML 不超过 1 MiB 时附带一份 HTML `<table>`，让富文本编辑器和电子表格保留行列结构、空白和多行换行（换行使用 `mso-data-placement:same-cell` 以保持在 Excel 的同一单元格内）。超出上限的选区、单个单元格、整行、整列以及终端中只复制纯文本；GPUI 仅保留纯文本。复制使用表格收到的 `data`，包括视口以外的单元格。缺少的值留空。
 
 用 `selectionFill` 和 `selectionOutline` 设置选区样式。表格自动为选区内的行号应用 `rowHeaderHighlighted`，为列标题应用 `headerCellSelected`。
 
@@ -380,7 +380,7 @@ const status: DataTableColumn = {
 | `setColumnWidth(key, width)` | 在限制范围内设置列宽。 |
 | `fitColumn(key)` | 把列设为其最宽文字和标题所需的宽度，范围是视野中的行及其周围最多一千行。返回宽度。 |
 | `dump(start?, end?)` | 给定行（默认全部已持有的行）和标题的文字，与显示一致：`{ headers, rows }`，用于导出。 |
-| `copy()` | 把选中内容的文字放到剪贴板，列以制表符分隔，行以换行分隔。 |
+| `copy()` | 把选中内容的文字放到剪贴板，列以制表符分隔，行以换行分隔；多单元格选区同时附带 HTML `<table>`。 |
 | `focus()`、`blur()` | 让表格获得或交出键盘。 |
 | `menuTarget()`、`clearMenuTarget()` | 上一次请求上下文菜单的位置（`{ row?, column? }`，由 `cellActive` / `rowActive` 标记），以及在应用的菜单关闭时清除该标记。 |
 

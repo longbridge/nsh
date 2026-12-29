@@ -34,6 +34,7 @@ mod overlay;
 mod pace;
 mod parent_viewport;
 mod phases;
+mod placement;
 mod props;
 mod relations;
 mod renders;
@@ -227,6 +228,8 @@ mod dirty {
     pub(super) const INPUT_MEASURE: u32 = 1 << 21;
     /// The screen's pending config changes its pop transition.
     pub(super) const SCREEN_ANIMATION: u32 = 1 << 22;
+    /// Tell which way it is laid out ([`crate::MountItem::Directions`]).
+    pub(super) const DIRECTION: u32 = 1 << 23;
 }
 
 /// What a node's props say in a bit each (`Node::prop_bits`).
@@ -240,6 +243,9 @@ mod prop_bit {
     /// setting any prop writes: in [`super::ScrollState`] it would be one
     /// more cache line.
     pub(super) const OWN_SMOOTH_WHEEL: u8 = 2;
+    /// The platform was told which way it is laid out
+    /// ([`crate::MountItem::Directions`]).
+    pub(super) const TOLD_DIRECTION: u8 = 4;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each
@@ -841,6 +847,13 @@ impl SharedDefault for TextStyle {
 }
 
 impl<T: SharedDefault + Clone> Sparse<T> {
+    fn make_mut(&mut self) -> &mut T {
+        let rc = self
+            .0
+            .get_or_insert_with(|| Rc::new(T::shared_default().clone()));
+        Rc::make_mut(rc)
+    }
+
     fn set(&mut self, value: T) {
         // Mutate in place when uniquely owned; clear to `None` or replace
         // with a new `Rc` when shared with a cached resolved style.
@@ -919,6 +932,9 @@ impl Positional {
     /// It only wraps its content: a view that passes its position on, or a
     /// render's placeholder.
     const WRAPS: Self = Self(Self::PASS.0 | Self::RENDER_PLACE.0);
+    /// A placement watch has recorded a container here or below
+    /// (`Components::placement_marks`).
+    const PLACEMENT: Self = Self(128);
 
     fn has(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
@@ -1458,6 +1474,7 @@ impl Node {
         if self.overlay_watched & (overlay::watch::HINT | overlay::watch::CUT) != 0 {
             events.set(EventKind::MouseEnter, true);
             events.set(EventKind::MouseLeave, true);
+            events.set_first_move(true);
         }
         // A list that follows its end listens to the scroll lifecycle
         // itself (`ListState::scroll_lifecycle`), whether JS subscribed
@@ -1559,6 +1576,25 @@ impl Node {
         self.rtl
             && self.kind == Kind::Scroll
             && self.scroll.as_ref().is_some_and(|scroll| scroll.horizontal)
+    }
+
+    /// What [`MountItem::Directions`] says of it: its direction (`None`: as
+    /// what it shows in), and whether its children go from the left all the
+    /// same. It is the view's own, not next to the view around it, so a view
+    /// with a `direction` has nothing to say when that one turns. What shows
+    /// apart from the view it is in has another around it on screen, so it
+    /// says its direction once some view has a `direction` (`directed`).
+    #[inline]
+    fn told_direction(&self, directed: bool) -> (Option<bool>, bool) {
+        let from_left = self.rtl && self.list.as_ref().is_some_and(|l| l.cells_from_left());
+        let own = directed
+            && (self.direction.is_some() || self.shows_apart())
+            // Nothing in them for Tab to order (a text's inline views aside).
+            && !matches!(
+                self.kind,
+                Kind::Text | Kind::RawText | Kind::Input | Kind::Image
+            );
+        ((from_left || own).then_some(self.rtl), from_left)
     }
 
     /// The touch, accessibility and test properties as platforms take
@@ -2413,6 +2449,9 @@ pub struct Core<M: TextEngine> {
     font_sized_pending: Vec<Key>,
     /// Live canvases with [`Rare::canvas_font_size`] set.
     font_sized_readers: usize,
+    /// A view got a `direction` of its own: until then every view is laid
+    /// out in the root's, and what shows apart need not say so.
+    directed: bool,
     /// Scroll views and lists that show a built-in bar.
     decorated: Vec<Key>,
     /// Sticky views came, went or moved: their ranges are worked out

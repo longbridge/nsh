@@ -784,6 +784,56 @@ impl ScrollingPlatform {
     }
 }
 
+/// A list's scroll view as a platform keeps it: the offset clamped to the
+/// content and the viewport whenever one of them changes (see "Platforms
+/// clamp scroll offsets to the content" in `docs/dev/pitfalls.md`).
+#[derive(Default)]
+struct ClampingScroll {
+    id: NodeId,
+    viewport: f32,
+    content: f32,
+    offset: f32,
+    /// The core's scrolls applied, as a platform counts them.
+    applied: u32,
+}
+
+impl ClampingScroll {
+    fn of(id: NodeId) -> Self {
+        Self {
+            id,
+            ..Self::default()
+        }
+    }
+
+    fn apply(&mut self, batch: &MountBatch) {
+        for item in &batch.items {
+            match item {
+                MountItem::Frame { id, frame } if *id == self.id => {
+                    self.viewport = frame.size.height.0;
+                }
+                MountItem::ScrollContent { id, size } if *id == self.id => {
+                    self.content = size.height.0;
+                }
+                MountItem::ScrollBy { id, dy, .. } if *id == self.id => {
+                    self.offset += dy.0;
+                    self.applied += 1;
+                }
+                MountItem::Command {
+                    id,
+                    command: Command::ScrollTo { y, .. },
+                } if *id == self.id => {
+                    self.offset = y.0;
+                    self.applied += 1;
+                }
+                _ => continue,
+            }
+            self.offset = self
+                .offset
+                .clamp(0.0, (self.content - self.viewport).max(0.0));
+        }
+    }
+}
+
 /// What `ref.measureScrollPosition()` of node `id` answers.
 fn scroll_position(c: &mut Core<FakeEngine>, id: NodeId) -> crate::JsonValue {
     c.apply(Op::Command {
