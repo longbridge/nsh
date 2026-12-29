@@ -34,10 +34,11 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    with HTTP `Range`), checks its size (at most 4 GiB when the manifest says none) and SHA-256 (and
    ZIP/APK structure on Android via `nsh_updater::apk::validate_apk`), and renames it to `download-<sha256>`. When `Available::delta`
    offers a patch from the running version on desktop it goes first: the installed app written as the patch's reference
-   (`delta::base`: entries sorted, no modes, owners or times, so publisher and app write the same bytes) must hash to
-   `base`, the patch downloads resumably as `delta-<result>.patch`, and what it makes, a `.tar` of the new app, must
-   hash to `result`. That `.tar` may take 2 GiB of disk at most; memory is not bounded further there, because a result
-   that large needs the largest zstd window. Any failure logs and downloads the archive. `{ signal }`
+   (`delta::base`: entries sorted, no modes, owners or times, and not the uninstaller a Windows installer added, so
+   publisher and app write the same bytes) must hash to `base`, the patch downloads resumably as `delta-<result>.patch`,
+   and what it makes, a `.tar` of the new app, must hash to `result`. That `.tar` may take 2 GiB of disk at most; memory
+   is not bounded further there, because a result that large needs the largest zstd window. Any failure logs and
+   downloads the archive. `{ signal }`
    (`updater/abort.rs`) rejects at once with `AbortError` and lets the blocking transfer stop at its next chunk, retry
    wait or stall timeout, deleting its `.part` files; the next download waits for that transfer to end first.
 5. `installAndRestart`:
@@ -216,7 +217,8 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
   the lock, letting `installAndRestart` finish the stage in `run_at_exit` (retrying briefly for async handle release)
   after the windows and views have been dropped. Locks held by other processes or of unknown ownership fail immediately
   (keeping the app open and the downloaded archive on disk) and include the other process names in the error when
-  Restart Manager reports them.
+  Restart Manager reports them. After the swap `uninstall_entry` writes the new version into the entry that
+  `nsh package`'s installer made in Settings › Apps, when that entry is of this installation.
 - **Restarting** is `Application.restart()`'s path, the one way an NSH app starts again: the app quits as the user's
   quit does (storage written, windows closed), and the new version starts only after this process has exited, so the
   two never run side by side. Everything that can refuse the new app (its id, its executable, its signature) is
