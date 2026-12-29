@@ -1941,8 +1941,11 @@ fn a_tsx_slots_element_anchors_overlays_by_its_own_box() {
     );
     c.commit().unwrap();
     assert_eq!(
-        c.components.adopted.get(&6).map(|a| &a.holders[..]),
-        Some(&[4][..]),
+        c.components
+            .adopted
+            .get(&6)
+            .map(|a| a.holders().collect::<Vec<_>>()),
+        Some(vec![4]),
         "the app's element takes the slot's ref"
     );
     let trigger = c.measure(6).expect("laid out");

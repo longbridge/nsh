@@ -2888,17 +2888,26 @@ impl<M: TextEngine> Core<M> {
 
     /// Ops from JS on a component's host take its place; others pass
     /// (`Some`).
-    pub(super) fn intercept(&mut self, op: Op) -> Result<Option<Op>, ApplyError> {
+    pub(super) fn intercept(&mut self, mut op: Op) -> Result<Option<Op>, ApplyError> {
         // The app's elements that take a slot's props: their props combine
         // with the component's ([`super::slots`]).
         // A component's host among them takes them from its view: JS's
         // ops on it are its component's.
-        if !self.components.adopted.is_empty()
-            && let Op::SetProp { id, .. } | Op::Listen { id, .. } | Op::Release { id } = &op
-            && self.components.adopted.contains_key(id)
-            && !self.is_host(*id)
-        {
-            return Ok(self.js_slot_op(op));
+        if !self.components.adopted.is_empty() {
+            match &mut op {
+                Op::SetProp { id, .. } | Op::Release { id }
+                    if self.components.adopted.contains_key(id) && !self.is_host(*id) =>
+                {
+                    return Ok(self.js_slot_op(op));
+                }
+                Op::Listen { id, event, enabled } => {
+                    if let Some(any) = self.js_listens_beside_slots(*id, *event, *enabled) {
+                        *enabled = any;
+                        return Ok(Some(op));
+                    }
+                }
+                _ => {}
+            }
         }
         match op {
             // The app's style on a host goes after the root's own.
@@ -8858,7 +8867,12 @@ impl<M: TextEngine> Core<M> {
             // The component whose view makes the host's node handles them,
             // after those whose slots' props it takes.
             let base = self.base_of(id);
-            for slot in self.adopted_hosts(base).rev().collect::<Vec<_>>() {
+            let (slot, passed_on) = self.slot_hearing(base);
+            let within = passed_on.then(|| self.slots_within(base));
+            if let Some(slot) = slot {
+                self.handle(slot, base, kind, payload);
+            }
+            for slot in within.into_iter().flatten() {
                 self.handle(slot, base, kind, payload);
             }
             let own = self.handle(base, base, kind, payload);
@@ -8882,16 +8896,21 @@ impl<M: TextEngine> Core<M> {
         // app's list of an `Items` prop has the app's handlers). So does the
         // app's element that takes the slot's props (those of every slot it
         // was passed through, the outermost first), then JS.
-        let slots_of: Vec<NodeId> = match self.components.slot_hosts.get(&id) {
-            Some(&host) => vec![host],
-            None => self.adopted_hosts(id).rev().collect(),
+        let (slot_of, passed_on) = match self.components.slot_hosts.get(&id) {
+            Some(&host) => (Some(host), false),
+            None => self.slot_hearing(id),
         };
+        let within = passed_on.then(|| self.slots_within(id));
         let owner = self.components.owners.get(&id).copied();
-        for &host in &slots_of {
+        if let Some(host) = slot_of {
+            self.handle(host, id, kind, payload);
+        }
+        for &host in within.iter().flatten() {
             self.handle(host, id, kind, payload);
         }
         if let Some(host) = owner
-            && !slots_of.contains(&host)
+            && Some(host) != slot_of
+            && !within.is_some_and(|within| within.contains(&host))
         {
             self.handle(host, id, kind, payload);
         }
@@ -8903,7 +8922,7 @@ impl<M: TextEngine> Core<M> {
                 .key(id)
                 .ok()
                 .is_some_and(|key| !self.nodes[key as usize].events.contains(kind));
-        (!slots_of.is_empty() || owner.is_some()) && id % 2 == 1 || swallowed
+        (slot_of.is_some() || owner.is_some()) && id % 2 == 1 || swallowed
     }
 
     /// A scroll lifecycle event on a list that follows its end updates
