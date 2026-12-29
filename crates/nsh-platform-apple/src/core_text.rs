@@ -14,8 +14,8 @@ use objc2_core_foundation::{
 use objc2_core_graphics::{CGColor, CGContext, CGLineCap, CGPath};
 use objc2_core_text::{
     CTFont, CTFontDescriptor, CTFontSymbolicTraits, CTFontUIFontType, CTFrame, CTFramesetter,
-    CTLine, CTRun, kCTFontAttributeName, kCTFontTraitsAttribute, kCTFontWeightTrait,
-    kCTRunDelegateAttributeName,
+    CTLine, CTLineBoundsOptions, CTRun, kCTFontAttributeName, kCTFontTraitsAttribute,
+    kCTFontWeightTrait, kCTRunDelegateAttributeName,
 };
 
 struct CFStringKey(CFRetained<CFString>);
@@ -685,6 +685,90 @@ pub fn line_underline_reach(line: &CTLine) -> CGFloat {
         .iter()
         .flatten()
         .map(RunUnderline::reach)
+        .fold(0.0, CGFloat::max)
+}
+
+/// How far below its baseline the glyphs of `line` themselves end (negative:
+/// above it), if it has any to draw.
+fn line_ink_descent(line: &CTLine) -> Option<CGFloat> {
+    #[cfg(test)]
+    INK_QUERIES.with(|n| n.set(n.get() + 1));
+    // SAFETY: a valid line.
+    let ink = unsafe { line.bounds_with_options(CTLineBoundsOptions::UseGlyphPathBounds) };
+    // Null bounds, at infinity, or empty ones: spaces alone.
+    (ink.origin.y.is_finite() && ink.size.height > 0.0).then_some(-ink.origin.y)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many lines [`line_ink_descent`] measured on this thread.
+    static INK_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The furthest the glyphs of `text` can reach below a baseline, whose fonts
+/// reach `descent` and are `size` at most: their descent, which holds the
+/// glyphs of Latin, Chinese, Japanese and Korean text, or a quarter of the size
+/// for an emoji, which the system draws larger in small text. Glyphs of other
+/// scripts can pass it (Thai's lower vowels, `ģ`, a box drawing line), by less
+/// than the font's size.
+pub fn glyph_reach(text: &str, descent: CGFloat, size: CGFloat) -> CGFloat {
+    let within = |c: char| {
+        matches!(
+            c,
+            '\0'..='\u{B7}'
+                | '\u{B9}'..='\u{C6}'
+                | '\u{C8}'..='\u{E6}'
+                | '\u{E8}'..='\u{FF}'
+                | '\u{2010}'..='\u{2016}'
+                | '\u{2018}'..='\u{2027}'
+                | '\u{2E80}'..='\u{9FFF}'
+                | '\u{AC00}'..='\u{D7A3}'
+                | '\u{F900}'..='\u{FAFF}'
+                | '\u{FF00}'..='\u{FF20}'
+                | '\u{20000}'..='\u{3FFFF}'
+        )
+    };
+    let emoji = |c: char| {
+        matches!(
+            c,
+            '\u{200D}' | '\u{FE0F}' | '\u{1F1E6}'..='\u{1F1FF}' | '\u{1F300}'..='\u{1F9FF}'
+        )
+    };
+    if text.is_ascii() || text.chars().all(within) {
+        descent
+    } else if text.chars().all(|c| within(c) || emoji(c)) {
+        descent.max(size / 4.0)
+    } else {
+        descent.max(size)
+    }
+}
+
+/// How far glyphs reach below the bottom of a box `height` tall (0: none
+/// does), whose `lines` of a fixed `line_height` come top down, each with how
+/// far its baseline is above that bottom. A line's glyphs are measured only
+/// where `reach` ([`glyph_reach`]) passes the bottom. Lines past a box too
+/// short for them are not counted: it cuts them. A baseline between two device
+/// pixels (`scale` per point) is drawn at the lower one, as CoreGraphics does.
+pub fn ink_overhang<'a>(
+    lines: impl IntoIterator<Item = (&'a CTLine, CGFloat)>,
+    reach: CGFloat,
+    line_height: CGFloat,
+    height: CGFloat,
+    scale: CGFloat,
+) -> CGFloat {
+    let drawn = |baseline: CGFloat| {
+        // One an `f32` left a hair past its pixel is on it.
+        height - ((height - baseline) * scale - 1e-3).ceil() / scale
+    };
+    // Half a line of slack: a box's height is rounded to device pixels.
+    lines
+        .into_iter()
+        .enumerate()
+        .take_while(|&(i, _)| (i as CGFloat + 0.5) * line_height <= height)
+        .map(|(_, (line, baseline))| (line, drawn(baseline)))
+        .filter(|&(_, baseline)| reach > baseline + 0.01)
+        .filter_map(|(line, baseline)| Some(line_ink_descent(line)? - baseline))
+        .filter(|&over| over > 0.01)
         .fold(0.0, CGFloat::max)
 }
 
@@ -2410,6 +2494,52 @@ mod tests {
     };
 
     use super::*;
+
+    /// Only a line that may pass the box is asked for its glyphs' bounds: no
+    /// line of a text with room for its fonts, one of a tight text.
+    #[test]
+    fn only_lines_that_may_pass_the_box_are_measured() {
+        let line = make_line("gjpqy");
+        let queries = |reach: CGFloat, baselines: &[CGFloat], height: CGFloat| {
+            INK_QUERIES.with(|n| n.set(0));
+            let lines = baselines.iter().map(|&y| (&*line, y));
+            let over = ink_overhang(lines, reach, 16.0, height, 2.0);
+            (INK_QUERIES.with(std::cell::Cell::get), over)
+        };
+        assert_eq!(queries(3.4, &[36.0, 20.0, 4.0], 48.0), (0, 0.0));
+        let (asked, over) = queries(3.4, &[34.0, 18.0, 2.0], 48.0);
+        assert_eq!(asked, 1);
+        assert!(over > 0.5 && over < 1.8, "{over}");
+        // A baseline between two pixels is drawn at the lower one.
+        assert_eq!(queries(3.4, &[3.75], 16.0).0, 0);
+        assert_eq!(queries(3.4, &[3.45], 16.0).0, 1);
+        // A line of spaces draws nothing, wherever its baseline is.
+        let blank = make_line(" ");
+        assert_eq!(ink_overhang([(&*blank, -2.0)], 3.4, 16.0, 16.0, 2.0), 0.0);
+        // A box too short for the line cuts it.
+        assert_eq!(queries(3.4, &[-10.0], 4.0), (0, 0.0));
+    }
+
+    /// Common text is within its fonts' descent; other scripts can pass it.
+    #[test]
+    fn glyphs_reach_their_fonts_descent_or_their_size() {
+        for text in [
+            "Sign in, 1,234",
+            "Café",
+            "国家，中文",
+            "한국어",
+            "ぱジ",
+            "“…”",
+        ] {
+            assert_eq!(glyph_reach(text, 3.4, 16.0), 3.4, "{text}");
+        }
+        for text in ["👨‍👩‍👧🇨🇳", "Hi 😀"] {
+            assert_eq!(glyph_reach(text, 3.4, 16.0), 4.0, "{text}");
+        }
+        for text in ["ç", "Ģ", "ผู้", "عيج", "│"] {
+            assert_eq!(glyph_reach(text, 3.4, 16.0), 16.0, "{text}");
+        }
+    }
 
     /// A default underline sits where the browser puts it (a 1 pt line
     /// whose top is 1 pt below the baseline at 16 pt, whatever the font)
