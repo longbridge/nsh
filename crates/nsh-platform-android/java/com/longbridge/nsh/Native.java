@@ -603,6 +603,9 @@ final class Native {
      */
     static native float[] scroll(long handle, int id, float x, float y, int applied);
 
+    /** An animated scroll the core asked for left the view where it is: a list pinned to its target learns it. */
+    static native void scrollUnmoved(long handle, int id, float x, float y, int applied);
+
     /**
      * How far a multiline input's text scrolled ({@code y}), the size of that
      * text and of the input's viewport, in points; sent while a built-in bar

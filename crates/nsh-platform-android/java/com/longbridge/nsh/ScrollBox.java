@@ -1705,10 +1705,9 @@ final class ScrollBox extends FrameLayout implements Node {
         Glide glide = scroller instanceof VScroll ? ((VScroll) scroller).glide
                 : scroller instanceof HScroll ? ((HScroll) scroller).glide : null;
         if (glide != null) glide.stop();
-        // A list stays pinned to an animated scroll's target until its report, and the platform's listener hears
-        // nothing of one that moves nothing.
+        // The platform's listener hears nothing of one that moves nothing.
         if (animated && toX == scroller.getScrollX() && toY == scroller.getScrollY()) {
-            mounter.scroll(id, toX / mounter.density, toY / mounter.density, applied);
+            mounter.scrollUnmoved(id, toX / mounter.density, toY / mounter.density, applied);
         }
         if (animated && glide != null) {
             if (horizontal) glide.scrollTo(scroller.getScrollX(), toX);

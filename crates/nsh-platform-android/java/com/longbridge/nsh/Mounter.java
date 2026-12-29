@@ -6240,6 +6240,12 @@ final class Mounter {
         if (start != 0) Native.perfWork(handle, NshView.PERF_SCROLL, System.nanoTime() - start, true);
     }
 
+    /** See {@link Native#scrollUnmoved}. */
+    void scrollUnmoved(int id, float x, float y, int applied) {
+        long handle = handle();
+        if (handle != 0) Native.scrollUnmoved(handle, id, x, y, applied);
+    }
+
     void inputScroll(int id, float y, float contentWidth, float contentHeight, float width, float height) {
         long handle = handle();
         if (handle == 0) return;

@@ -1633,11 +1633,101 @@ mount(App);
     );
 }
 
-/// A platform reports an animated scroll that moved nothing like any other.
-/// The app does not hear of it again, or two views that scroll each other in
-/// their `onScroll` would never stop.
+/// A platform that tells only of offsets that change says so of an animated
+/// scroll to where the list is: the list lets go of the scroll's target, and
+/// follows its end as its viewport shrinks. The app hears nothing of it.
 #[test]
-fn a_report_that_changes_nothing_runs_no_on_scroll() {
+fn a_list_follows_its_end_after_an_animated_scroll_that_moved_nothing() {
+    use nsh_core::{Command, EventKind, EventPayload, geometry::point};
+
+    let mut app = Paced::start(
+        r#"
+import { List, Text, View, mount, signal } from "nsh";
+const rows = Array.from({ length: 40 }, (_, i) => i);
+const log = signal("");
+const bar = signal(false);
+let list;
+function App() {
+  return <View style={{ flex: 1 }}>
+    <Text>{log()}</Text>
+    <View testID="show" onPress={() => list.scrollToIndex({ index: 39, viewOffset: 350, animated: true })} />
+    <View testID="bar" onPress={() => bar.set(true)} />
+    <List ref={r => (list = r)} testID="list" each={rows} estimatedItemSize={50} alignment="bottom"
+          style={{ height: bar() ? 332 : 400 }} onScroll={e => log.update(s => s + e.offset.y + " ")}
+          maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }}>
+      {() => <View style={{ height: 50 }} />}
+    </List>
+  </View>;
+}
+mount(App);
+"#,
+    );
+    let control = app.engine.control();
+    let id = |app: &Paced, name: &str| {
+        app.items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    // The platform: it applies the scrolls it is sent and reports as UIKit,
+    // Android and browsers do.
+    let (mut read, mut offset, mut applied) = (0, 0.0_f32, 0);
+    let mut unmoved = 0;
+    let mut platform = |app: &mut Paced, height: f32| {
+        for _ in 0..20 {
+            app.settle(|_, _| {});
+            let list = id(app, "list");
+            let sent = read;
+            read = app.items.len();
+            for item in &app.items[sent..] {
+                let (to, animated) = match item {
+                    MountItem::ScrollBy { id, dy, .. } if *id == list => (offset + dy.0, false),
+                    MountItem::Command {
+                        id,
+                        command: Command::ScrollTo { y, animated, .. },
+                    } if *id == list => (y.0, *animated),
+                    _ => continue,
+                };
+                applied += 1;
+                let to = to.clamp(0.0, 2000.0 - height);
+                let at = point(px(0.0), px(to));
+                if to != offset {
+                    offset = to;
+                    control.scroll(list, at, applied);
+                } else if animated {
+                    unmoved += 1;
+                    control.scroll_unmoved(list, at, applied);
+                }
+            }
+            if read == app.items.len() && sent == read {
+                break;
+            }
+        }
+        (offset, unmoved)
+    };
+    let press = |app: &Paced, name: &str| {
+        app.engine
+            .control()
+            .dispatch_event(id(app, name), EventKind::Press, EventPayload::None);
+    };
+    assert_eq!(platform(&mut app, 400.0), (1600.0, 0));
+    let heard = app.texts.values().cloned().collect::<Vec<_>>();
+    press(&app, "show");
+    assert_eq!(platform(&mut app, 400.0), (1600.0, 1));
+    assert_eq!(app.texts.values().cloned().collect::<Vec<_>>(), heard);
+    press(&app, "bar");
+    assert_eq!(platform(&mut app, 332.0).0, 1668.0);
+}
+
+/// A component that takes an offset as reached when it asks for it hears
+/// where the platform stopped, though that is where the view was before.
+#[test]
+fn a_report_of_the_same_offset_runs_on_scroll() {
     use nsh_core::geometry::point;
 
     let mut app = Paced::start(
@@ -1667,14 +1757,12 @@ mount(App);
         })
         .unwrap();
     let control = app.engine.control();
-    for y in [0.0, 0.0, 5.0, 5.0, 6.0, 6.0, 5.0] {
-        control.scroll(view, point(px(0.0), px(y)), u32::MAX);
+    for _ in 0..2 {
+        control.scroll(view, point(px(0.0), px(900.0)), u32::MAX);
         app.settle(|_, _| {});
     }
     assert!(
-        app.texts
-            .values()
-            .any(|s| s.trim() == "at:0 at:5 at:6 at:5"),
+        app.texts.values().any(|s| s.trim() == "at:900 at:900"),
         "{:?}",
         app.texts
     );

@@ -17514,8 +17514,13 @@ class Player {
     }
     // Nor does one follow an animation to where it is, but for a pixel's
     // rounding. Told as soon as the engine listens: a viewport that changes
-    // before that would send the list back.
-    if (this.scrolledTo(el, x, y, 1)) this.reportOffset(el);
+    // before that would send a list back.
+    if (this.scrolledTo(el, x, y, 1)) {
+      this.call((w) => {
+        if (this.view(el._id) !== el) return;
+        return w.nsh_scroll_unmoved(el._id, this.offsetX(el), el.scrollTop - (el._pull ?? 0), el._applied);
+      });
+    }
     // The animation below ends the scroll it takes over, so the glide
     // only stops.
     this.cancelGlide(el);
@@ -17527,16 +17532,9 @@ class Player {
   reportHeld(el) {
     el._heldFrame ||= requestAnimationFrame(() => {
       el._heldFrame = 0;
-      this.reportOffset(el);
-    });
-  }
-
-  /** Reports where `el` is, as a scroll event would. */
-  reportOffset(el) {
-    this.call((w) => {
       if (this.view(el._id) !== el) return;
       const x = (el._told = this.offsetX(el));
-      return w.nsh_scroll(el._id, x, el.scrollTop - (el._pull ?? 0), el._applied);
+      this.call((w) => w.nsh_scroll(el._id, x, el.scrollTop - (el._pull ?? 0), el._applied));
     });
   }
 
@@ -17597,9 +17595,10 @@ class Player {
     if (reached) this.ownEnd(el);
   }
 
-  /** Whether `el` is where a scroll to (`x`, `y`) leaves it, within `slack`
-   * px: browsers clamp the offsets of scrolls. A fractional destination they round
-   * away from lands elsewhere, and ends on the fallback below. */
+  /** Whether `el` is within `slack` px of where a scroll to (`x`, `y`)
+   * leaves it: browsers clamp the offsets of scrolls. A fractional
+   * destination they round away from lands elsewhere, and ends on the
+   * fallback below. */
   scrolledTo(el, x, y, slack = 0) {
     const at = (to, pos, max) => Math.abs(Math.min(Math.max(to, 0), max) - pos) <= slack;
     return at(x, el.scrollLeft, el.scrollWidth - el.clientWidth) && at(y, el.scrollTop, el.scrollHeight - el.clientHeight);

@@ -570,7 +570,10 @@ define_class!(
                 }
             }
             // Lists need offsets to pick rows; the engine coalesces them.
-            self.report_offset(scroll);
+            let applied = self.ivars().scrolls_applied.borrow().get(&id).copied().unwrap_or(0);
+            self.ivars()
+                .control
+                .scroll(id, point(px(offset.x as f32), px(offset.y as f32)), applied);
             let discrete = self.ivars().discrete_scroll.get()
                 && !scroll.isDragging()
                 && !scroll.isDecelerating();
@@ -598,7 +601,11 @@ define_class!(
             self.ivars().control.zoom(id, scroll.zoomScale() as f32);
             self.with_mounter(move |m| m.zoomed(id));
             // The new scale goes out with an offset report.
-            self.report_offset(scroll);
+            let offset = scroll.contentOffset();
+            let applied = self.ivars().scrolls_applied.borrow().get(&id).copied().unwrap_or(0);
+            self.ivars()
+                .control
+                .scroll(id, point(px(offset.x as f32), px(offset.y as f32)), applied);
         }
 
         #[unsafe(method(scrollViewDidEndZooming:withView:atScale:))]
@@ -801,45 +808,25 @@ impl EventTarget {
     }
 
     /// Counts a scroll the core asked for, before applying it (UIKit
-    /// reports the new offset synchronously).
-    pub(crate) fn scroll_applied(&self, id: NodeId) {
-        *self
-            .ivars()
-            .scrolls_applied
-            .borrow_mut()
-            .entry(id)
-            .or_default() += 1;
+    /// reports the new offset synchronously). Returns how many it makes.
+    pub(crate) fn scroll_applied(&self, id: NodeId) -> u32 {
+        let mut applied = self.ivars().scrolls_applied.borrow_mut();
+        let applied = applied.entry(id).or_default();
+        *applied += 1;
+        *applied
     }
 
-    /// Applies a scroll the core asked for. A list stays pinned to an
-    /// animated one's target until its report, and UIKit tells its delegate
-    /// nothing of one that moves nothing.
+    /// Applies a scroll the core asked for. UIKit tells its delegate nothing
+    /// of one that moves nothing (`EngineControl::scroll_unmoved`).
     pub(crate) fn scroll_to(&self, scroll: &UIScrollView, offset: CGPoint, animated: bool) {
-        self.scroll_applied(scroll.tag() as NodeId);
-        let there = animated && {
-            let from = scroll.contentOffset();
-            (from.x - offset.x).abs() < 1.0 && (from.y - offset.y).abs() < 1.0
-        };
-        self.set_offset(scroll, offset, animated);
-        if there {
-            self.report_offset(scroll);
-        }
-    }
-
-    /// Reports where `scroll` is, with the core's scrolls it has applied.
-    fn report_offset(&self, scroll: &UIScrollView) {
         let id = scroll.tag() as NodeId;
-        let offset = scroll.contentOffset();
-        let applied = self
-            .ivars()
-            .scrolls_applied
-            .borrow()
-            .get(&id)
-            .copied()
-            .unwrap_or(0);
-        self.ivars()
-            .control
-            .scroll(id, point(px(offset.x as f32), px(offset.y as f32)), applied);
+        let applied = self.scroll_applied(id);
+        let at = scroll.contentOffset();
+        if animated && (at.x - offset.x).abs() < 1.0 && (at.y - offset.y).abs() < 1.0 {
+            let at = point(px(at.x as f32), px(at.y as f32));
+            self.ivars().control.scroll_unmoved(id, at, applied);
+        }
+        self.set_offset(scroll, offset, animated);
     }
 
     /// Scrolls `scroll` to `offset`. The end of an animation this replaces

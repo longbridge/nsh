@@ -2416,6 +2416,7 @@ enum Message {
     TrayMenu(u32, Box<dyn FnOnce() + Send>),
     Event(NodeId, EventKind, EventPayload, Option<Arc<MenuLifetime>>),
     Scroll(NodeId, Point<Points>, u32),
+    ScrollUnmoved(NodeId, Point<Points>, u32),
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
     Kept(Vec<NodeId>),
     /// All the texts of a selectable view, for a copy, once the rows the
@@ -2762,6 +2763,14 @@ impl EngineControl {
     /// engine frame.
     pub fn scroll(&self, id: NodeId, offset: Point<Points>, applied: u32) {
         let _ = self.tx.send(Message::Scroll(id, offset, applied));
+    }
+
+    /// An animated scroll the core asked for left `id` where it is, at
+    /// `offset`, on a platform that tells only of offsets that change. A
+    /// list stays pinned to the scroll's target until it hears where it
+    /// is. The app hears nothing: nothing scrolled.
+    pub fn scroll_unmoved(&self, id: NodeId, offset: Point<Points>, applied: u32) {
+        let _ = self.tx.send(Message::ScrollUnmoved(id, offset, applied));
     }
 
     /// A scroll key for `id`. Native desktops delegate vertical Home and
@@ -7123,7 +7132,7 @@ fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
             }
         }
         Message::Event(_, _, payload, _) => payload.unscale(s),
-        Message::Scroll(_, offset, _) => point(offset),
+        Message::Scroll(_, offset, _) | Message::ScrollUnmoved(_, offset, _) => point(offset),
         Message::KeyScrolled(_, nsh_core::scroll::KeyMove::Points(by)) => *by /= s,
         Message::InputScroll(_, offset, content, viewport) => {
             point(offset);
@@ -7464,14 +7473,14 @@ fn handle_in_app_points<M: TextEngine>(
                     last: None,
                     pending: true,
                 });
-                // A platform reports an animated scroll that moved nothing
-                // too: the app hears only of what changed.
-                let at = (x, y, content, viewport, zoom);
-                event.pending |=
-                    at != (event.x, event.y, event.content, event.viewport, event.zoom);
-                (event.x, event.y, event.content, event.viewport, event.zoom) = at;
+                (event.x, event.y, event.content, event.viewport, event.zoom) =
+                    (x, y, content, viewport, zoom);
                 event.throttle = scroll_throttle(throttle_ms);
+                event.pending = true;
             }
+        }
+        Message::ScrollUnmoved(id, offset, applied) => {
+            state.core.set_scroll_offset(id, offset, applied);
         }
         Message::KeyScrolled(id, key_move) => state.core.key_scrolled(id, key_move),
         Message::Kept(nodes) => state.core.set_kept(&nodes),

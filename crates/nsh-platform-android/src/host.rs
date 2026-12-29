@@ -3514,6 +3514,25 @@ extern "system" fn Java_com_longbridge_nsh_Native_scroll(
     finish_outputs(&mut env, host, ui)
 }
 
+/// An animated scroll the core asked for left the view where it is
+/// (`EngineControl::scroll_unmoved`).
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_scrollUnmoved(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    x: jfloat,
+    y: jfloat,
+    applied: jint,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    if let Some(control) = host.control() {
+        control.scroll_unmoved(id as NodeId, point(px(x), px(y)), applied as u32);
+    }
+}
+
 /// A multiline input's text scrolled, or its text or size changed, while a
 /// bar of the app's follows it (`InputConfig::report_scroll`): the engine
 /// learns the offset, the text's size and the viewport's (points).

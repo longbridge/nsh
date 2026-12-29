@@ -2621,6 +2621,13 @@ pub extern "C" fn nsh_scroll(id: u32, x: f32, y: f32, applied: u32) -> f64 {
     })
 }
 
+/// An animated scroll the core asked for left scroll view `id` where it is
+/// (`EngineControl::scroll_unmoved`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_scroll_unmoved(id: u32, x: f32, y: f32, applied: u32) -> f64 {
+    send(|app| app.control.scroll_unmoved(id, point(px(x), px(y)), applied))
+}
+
 /// The user moved scroll view `id` with a scroll key, which the page
 /// animates (`EngineControl::key_scrolled`; a list follows its end from
 /// End on). `kind` is the key's move, as `scrollKey` of `web/nsh.js`
