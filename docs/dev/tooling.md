@@ -188,6 +188,10 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   `.attach` file in `dev-sessions/` (mode `0600` on Unix; the user's cache directory elsewhere) while it runs, and gives
   it to the server (`DevServer::set_attach_token`). The file goes when the session ends, unless a later session on the
   port wrote its own.
+- A server that listens on the network answers other machines only with the app's host token
+  (`crates/nsh-dev/src/host_token.rs`), which the CLI keeps per app and puts in the addresses it prints and gives to
+  devices (`dev::ws_url`). Hosts on this machine need none. A new route needs the token too, and a log line never has
+  it. `--without-token` turns the check off.
 - `dev::ignored_dirs` resolves relative `watch.ignore` entries from the directory containing `nsh.json`.
   Both the source and Rust watchers match paths such as `../shared` against canonical directories.
 - Imported source directories and theme files outside the entry directory are watched too, using the last

@@ -417,6 +417,13 @@ enum Command {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         auto_reload: bool,
+        /// Answer every device on the network, without asking for the app's
+        /// token (the `?token=…` of the addresses printed for this
+        /// network). Anyone on the network can then read the app's source
+        /// and act as one of its hosts: only for a network you trust, with
+        /// a host whose address cannot carry the token.
+        #[arg(long)]
+        without_token: bool,
     },
     /// Package an installable app from the prebuilt runtime (no Rust
     /// needed). Metadata comes from `nsh.json` next to the entry, overridden
@@ -535,6 +542,13 @@ enum Command {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         auto_reload: bool,
+        /// Answer every device on the network, without asking for the app's
+        /// token (the `?token=…` of the addresses printed for this
+        /// network). Anyone on the network can then read the app's source
+        /// and act as one of its hosts: only for a network you trust, with
+        /// a host whose address cannot carry the token.
+        #[arg(long)]
+        without_token: bool,
     },
     /// Create a signing key: `<name>.secret` (keep it offline for a root)
     /// and `<name>.pub` (what apps trust, for a root).
@@ -1818,9 +1832,11 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             device,
             server_only,
             auto_reload,
+            without_token,
         } => {
             no_limits_for_rust(&entry, limits)?;
             dev::set_auto_reload(auto_reload);
+            dev::set_without_token(without_token);
             let listen = dev_listen(port, target, server_only, host);
             if server_only {
                 let session = dev::DevSession::start(&entry, listen, release, limits, None)?;
@@ -1922,12 +1938,14 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             profile,
             extensions,
             auto_reload,
+            without_token,
         } => {
             no_limits_for_rust(&entry, limits)?;
             if target == run::Target::Ios {
                 ios_device::set_signing(sign.clone(), profile);
             }
             dev::set_auto_reload(auto_reload);
+            dev::set_without_token(without_token);
             extension::set_dev_entries(
                 extensions
                     .iter()
@@ -2171,6 +2189,20 @@ mod command_tests {
             "--auto-reload",
             "--server-only"
         ]));
+    }
+
+    #[test]
+    fn other_machines_need_the_token_unless_told_otherwise() {
+        let without = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Run { without_token, .. } | Command::Dev { without_token, .. } => {
+                without_token
+            }
+            _ => unreachable!(),
+        };
+        for command in ["run", "dev"] {
+            assert!(!without(&["nsh", command]), "{command}");
+            assert!(without(&["nsh", command, "--without-token"]), "{command}");
+        }
     }
 
     #[test]
