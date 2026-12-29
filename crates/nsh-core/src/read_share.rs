@@ -26,9 +26,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// time as one that brings this many.
 const READ: usize = 4096;
 
-/// What a poll reads before it looks at the clock, so that one that only
-/// takes a small message does not pay for it.
-const UNTIMED: usize = 16 * 1024;
+/// What a poll reads before its clock starts, and from one look at it to the
+/// next: 32 KiB or eight reads, whichever comes first ([`READ`]). TLS reads 4
+/// KiB at a time, so a look at each read is felt in ordinary messages.
+const UNTIMED: usize = 32 * 1024;
 
 /// The time a task reads in one poll, known to the task
 /// ([`ReadShare::run`]) and to its stream ([`ReadShare::stream`]). `run`
@@ -53,7 +54,7 @@ struct Spent {
 }
 
 impl ReadShare {
-    /// A share of `time` for every poll, from its first 16 KiB on. What was
+    /// A share of `time` for every poll, from its first 32 KiB on. What was
     /// read is not taken back, so a poll may last a buffer longer.
     pub fn new(time: Duration) -> Self {
         Self {
@@ -110,7 +111,7 @@ pub struct SharedStream<S> {
     stream: S,
     time: Duration,
     spent: Arc<Spent>,
-    /// Bytes read in this poll, up to [`UNTIMED`].
+    /// What this poll read since it last looked at the clock, or began.
     read: usize,
     /// When this poll had read that many.
     since: Option<Instant>,
@@ -128,20 +129,21 @@ impl<S: AsyncRead + Unpin> AsyncRead for SharedStream<S> {
             self.read = 0;
             self.since = None;
         }
-        if let Some(since) = self.since
-            && since.elapsed()
-                >= self
-                    .time
-                    .saturating_add(Duration::from_nanos(self.spent.apart.load(Relaxed)))
+        if self.read >= UNTIMED
+            && let Some(since) = self.since
         {
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
+            let apart = Duration::from_nanos(self.spent.apart.load(Relaxed));
+            if since.elapsed() >= self.time.saturating_add(apart) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.read = 0;
         }
         let before = buf.filled().len();
         let polled = Pin::new(&mut self.stream).poll_read(cx, buf);
-        if polled.is_ready() && self.since.is_none() {
+        if polled.is_ready() {
             self.read += (buf.filled().len() - before).max(READ);
-            if self.read >= UNTIMED {
+            if self.read >= UNTIMED && self.since.is_none() {
                 self.since = Some(Instant::now());
                 self.spent.apart.store(0, Relaxed);
                 self.spent.timed.store(true, Relaxed);
@@ -278,7 +280,7 @@ mod tests {
     fn a_poll_ends_when_its_share_is_over() {
         // Reads of 8 KiB count for what they bring, those of 2 bytes for
         // `READ`.
-        for (step, reads) in [(8 * 1024, 2), (2, UNTIMED / READ)] {
+        for (step, reads) in [(8 * 1024, 4), (2, UNTIMED / READ)] {
             assert_eq!(reading(NONE, 10 * reads, step), 10, "{step} bytes a read");
             assert_eq!(reading(ENDLESS, 10 * reads, step), 1);
         }
@@ -317,6 +319,29 @@ mod tests {
                 stream.read_exact(&mut buf).await.unwrap();
             }));
             assert_eq!(polls, polled, "{hours} hours");
+        }
+    }
+
+    #[test]
+    fn the_clock_is_not_looked_at_for_every_read() {
+        use tokio::io::AsyncReadExt;
+        // Reads of 2 bytes, which count for `READ` each: after a look that
+        // finds time left, as many again go without one.
+        const READS: usize = UNTIMED / READ;
+        for more in [0, 1] {
+            let share = ReadShare::new(NONE);
+            let mut stream = share.stream(Ready::new(vec![0; 64 * READS], 2));
+            let (_, polls) = polls(share.run(async {
+                let mut buf = [0; 2];
+                for read in 0..2 * READS + more {
+                    // An hour is the handler's at the first look only.
+                    let hours = u64::from(read == READS);
+                    let nanos = hours * 3600 * 1_000_000_000;
+                    share.spent.apart.store(nanos, Relaxed);
+                    stream.read_exact(&mut buf).await.unwrap();
+                }
+            }));
+            assert_eq!(polls, 1 + more);
         }
     }
 
