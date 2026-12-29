@@ -1256,6 +1256,66 @@ mount(App);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A list that holds only so many rows drops as many at its end as a page
+/// brings to its start: it asks again while it is still near the start.
+#[test]
+fn list_loads_more_at_its_start_while_its_row_count_stays() {
+    let app = r#"
+import { List, mount, signal, Text, View } from "nsh";
+const rows = signal(Array.from({ length: 100 }, (_, i) => 100 + i));
+const starts = signal(0);
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <Text>{`starts ${starts()}`}</Text>
+      <List each={rows()} estimatedItemSize={50} style={{ flex: 1 }}
+            onLoadMoreAtStart={() => {
+              starts.set(starts() + 1);
+              rows.update((r) => [r[0] - 2, r[0] - 1, ...r.slice(0, -2)]);
+            }}>
+        {(row) => <View style={{ height: 50 }}><Text>{`row ${row()}`}</Text></View>}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#;
+    let (engine, rx, dir) = start(app);
+    let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let list = first
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Create {
+                id,
+                kind: ViewKind::Scroll,
+            } => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    let scroll = |y: f32| {
+        engine
+            .control()
+            .scroll(list, nsh_core::geometry::point(px(0.0), px(y)), u32::MAX)
+    };
+    let drain = || {
+        std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(500)).ok())
+            .flat_map(|b| texts(&b))
+            .collect::<Vec<_>>()
+    };
+    scroll(2000.0);
+    drain();
+    // A page of 100 pt leaves the list within a viewport of its start.
+    scroll(0.0);
+    let shown = drain();
+    let starts = shown
+        .iter()
+        .filter_map(|t| t.strip_prefix("starts ")?.parse::<u32>().ok())
+        .max();
+    assert!(starts > Some(1), "{shown:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `ref.measureScrollPosition()` answers, after the layout of the turn
 /// that asks, which row the viewport starts in and how far into it, as
 /// the list lays out its rows of different sizes.
