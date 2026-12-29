@@ -348,6 +348,8 @@ Different, or not supported:
   language > Typing > Touch keyboard lets it (by default, when no keyboard is attached); `focus()` does not. Keyboard
   types and autofill do not apply. Tab moves between text fields. A right click opens the edit menu (Undo, Cut, Copy,
   Paste, Delete, Select All), as on selectable text (Copy, Select All).
+  When a screen reader moves by character in an `Input` through UI Automation, it steps over a letter with
+  combining marks or a joined emoji in one move.
   In a multiline `Input`, screen readers using UI Automation can move by the lines shown on screen, including
   automatic wraps. Moving by paragraph still follows the line breaks in the text.
 - **Input accessory views** and the **status bar** (no desktop equivalent).
