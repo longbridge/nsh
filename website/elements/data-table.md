@@ -224,7 +224,7 @@ that active cell. Set a range through `selection` or `select()`. Arrow keys move
 
 The copy shortcut and `copy()` copy up to the first 100,000 rows of the rectangle. Each copied row includes
 every selected column in displayed order. Tabs separate cells and line breaks separate rows. In a multi-cell range, text containing tabs, line breaks or quotes is quoted for pasting
-into a spreadsheet. Copy uses the table's supplied `data`, including cells outside the viewport. Missing values
+into a spreadsheet, and an HTML `<table>` is written alongside the plain text (up to 10,000 cells and 1 MiB of HTML) so rich-text editors and spreadsheets preserve rows, columns, whitespace and multiline breaks (using `mso-data-placement:same-cell` for Excel). Larger ranges, single cells, rows, columns and terminals copy as plain text; GPUI keeps plain text. Copy uses the table's supplied `data`, including cells outside the viewport. Missing values
 are empty fields.
 
 Style the range with `selectionFill` and `selectionOutline`. The table uses `rowHeaderHighlighted` and
@@ -461,7 +461,7 @@ and logs a warning naming the method and the value; `fitColumn` rejects with a `
 | `setColumnWidth(key, width)` | Sets a column's width, within its limits. |
 | `fitColumn(key)` | Sets a column as wide as its widest text and its title need, among the rows in view and up to a thousand more around them. It returns the width. |
 | `dump(start?, end?)` | The texts of the rows given (default all those held) and of the titles, as shown: `{ headers, rows }`, for export. |
-| `copy()` | Puts the selection's text on the clipboard. Tabs separate columns and line breaks separate rows. |
+| `copy()` | Puts the selection's text on the clipboard. Tabs separate columns and line breaks separate rows; multi-cell ranges also include an HTML `<table>`. |
 | `focus()`, `blur()` | Gives the keyboard to the table or takes it. |
 | `menuTarget()`, `clearMenuTarget()` | What the last context menu was asked for at (`{ row?, column? }`, marked by `cellActive` / `rowActive`), and dropping that mark when the app's menu closes. |
 

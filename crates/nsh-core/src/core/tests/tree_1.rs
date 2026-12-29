@@ -3422,6 +3422,77 @@ fn overflowing_children_mount_their_area() {
     assert_eq!(overflow(&batch, 2), Some(None));
 }
 
+/// A panel (4) that opens above a box of a fixed size (2), hung from a view
+/// of no height (3) as a composer's suggestions are, in a card (5). Only the
+/// box is laid out again, and Taffy counts no overflow for a view of no
+/// height, so the card's layout stands: its area still follows.
+#[test]
+fn a_view_opened_out_of_a_relayout_boundary_grows_the_areas_around() {
+    let mut c = core();
+    let create = |id| Op::Create { id, tag: Tag::View };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let above = |id, height, bottom| {
+        style_op(
+            id,
+            &[
+                ("position", StyleValue::Str("absolute")),
+                ("left", StyleValue::Number(0.0)),
+                ("right", StyleValue::Number(0.0)),
+                ("bottom", StyleValue::Number(bottom)),
+                ("height", StyleValue::Number(height)),
+            ],
+        )
+    };
+    apply(
+        &mut c,
+        vec![
+            create(5),
+            create(2),
+            create(3),
+            style_op(
+                5,
+                &[
+                    ("height", StyleValue::Number(40.0)),
+                    ("marginTop", StyleValue::Number(100.0)),
+                ],
+            ),
+            style_op(
+                2,
+                &[
+                    ("flexGrow", StyleValue::Number(1.0)),
+                    ("flexShrink", StyleValue::Number(1.0)),
+                    ("flexBasis", StyleValue::Number(0.0)),
+                ],
+            ),
+            above(3, 0.0, 40.0),
+            insert(2, 3),
+            insert(5, 2),
+            insert(ROOT_ID, 5),
+        ],
+    );
+    c.commit().unwrap();
+    apply(&mut c, vec![create(4), above(4, 60.0, 0.0), insert(3, 4)]);
+    let batch = c.commit().unwrap();
+    let width = frame_of(&batch, 4).unwrap().size.width.0;
+    assert!(frame_of(&batch, 5).is_none());
+    let area = Some(Some(rect(0.0, -60.0, width, 100.0)));
+    assert_eq!(overflow(&batch, 2), area);
+    assert_eq!(overflow(&batch, 5), area);
+    // Closed, it leaves none behind.
+    c.apply(Op::Remove {
+        parent: 3,
+        child: 4,
+    })
+    .unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(overflow(&batch, 2), Some(None));
+    assert_eq!(overflow(&batch, 5), Some(None));
+}
+
 /// A row (2) as tall as its 24pt button (4), whose hit slop of 10 reaches
 /// out of the row, in a card (5) with padding 20: the row's area takes in
 /// the slop, so a touch above the row, in the slop, reaches the button;

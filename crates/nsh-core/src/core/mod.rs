@@ -242,6 +242,56 @@ mod prop_bit {
     pub(super) const OWN_SMOOTH_WHEEL: u8 = 2;
 }
 
+/// What a node's `pointer-events-*` classes and style say in a bit each
+/// (`Node::pointer_bits`), for the walks and hit tests that ask it of every
+/// view they pass.
+mod pointer_bit {
+    use crate::props::PointerEvents;
+
+    /// Its own value is `none`.
+    pub(super) const NONE: u8 = 1;
+    /// Its own value is `auto`.
+    pub(super) const AUTO: u8 = 2;
+    /// Its own value is `box-none`.
+    pub(super) const BOX_NONE: u8 = 4;
+    /// Its own value is `box-only`.
+    pub(super) const BOX_ONLY: u8 = 8;
+    /// It has a value of its own that is not `none`.
+    pub(super) const OTHER: u8 = AUTO | BOX_NONE | BOX_ONLY;
+    /// A popup or dialog: its native view is in the root view (or the
+    /// dialog) it shows in, not in the view that opens it, so it inherits
+    /// no value from there. Not a `position: fixed` view, which inherits as
+    /// in CSS. Set as it is made (`Core::became`).
+    pub(super) const APART: u8 = 16;
+    /// A `pointer-events-auto` is inside it, under a `pointer-events-none`,
+    /// or it is a dialog a popup opens in (scratch of
+    /// `update_pointer_events`).
+    pub(super) const AUTO_INSIDE: u8 = 32;
+
+    /// The bit of a value of its own.
+    pub(super) fn of_value(value: Option<PointerEvents>) -> u8 {
+        match value {
+            None => 0,
+            Some(PointerEvents::None) => NONE,
+            Some(PointerEvents::Auto) => AUTO,
+            Some(PointerEvents::BoxNone) => BOX_NONE,
+            Some(PointerEvents::BoxOnly) => BOX_ONLY,
+        }
+    }
+
+    /// The value of its own it has, `auto` for none and for `none`, which
+    /// depends on what is inside it.
+    pub(super) fn other(bits: u8) -> PointerEvents {
+        if bits & BOX_NONE != 0 {
+            PointerEvents::BoxNone
+        } else if bits & BOX_ONLY != 0 {
+            PointerEvents::BoxOnly
+        } else {
+            PointerEvents::Auto
+        }
+    }
+}
+
 /// A layout root other than the surface's: screens, modals and header
 /// items are laid out on their own, at a size their container gives them.
 #[derive(Debug, Default)]
@@ -975,9 +1025,8 @@ struct Node {
     /// What its view takes from the `pointer-events-*` classes around it
     /// (`classes.rs` `update_pointer_events`); an explicit prop wins.
     class_pointer: crate::props::PointerEvents,
-    /// A `pointer-events-auto` is inside it, under a `pointer-events-none`
-    /// (scratch of `update_pointer_events`).
-    pointer_auto_inside: bool,
+    /// What those classes say of it, in a bit each ([`pointer_bit`]).
+    pointer_bits: u8,
     events: EventMask,
     /// `zIndex`: native views are ordered by it (stable) among siblings.
     z_index: i32,
@@ -1409,6 +1458,7 @@ impl Node {
         if self.overlay_watched & (overlay::watch::HINT | overlay::watch::CUT) != 0 {
             events.set(EventKind::MouseEnter, true);
             events.set(EventKind::MouseLeave, true);
+            events.set_first_move(true);
         }
         // A list that follows its end listens to the scroll lifecycle
         // itself (`ListState::scroll_lifecycle`), whether JS subscribed
@@ -1596,7 +1646,7 @@ impl Node {
             decoration: false,
             ring_inside: false,
             class_pointer: crate::props::PointerEvents::Auto,
-            pointer_auto_inside: false,
+            pointer_bits: 0,
             events: EventMask::default(),
             z_index: 0,
             rtl: false,

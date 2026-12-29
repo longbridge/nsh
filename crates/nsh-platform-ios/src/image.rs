@@ -256,6 +256,22 @@ impl ImageCaches {
 }
 
 #[cfg(test)]
+impl DecodedImage {
+    pub(crate) fn from_test_image(image: Retained<UIImage>, width: u32, height: u32) -> Self {
+        Self {
+            image,
+            width,
+            height,
+            natural: nsh_core::image::Natural::Pixels(width, height),
+            cost: (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4),
+            can_sharpen: false,
+        }
+    }
+}
+
+#[cfg(test)]
 impl ImageCaches {
     /// Keeps a decoded image and fetched bytes under `key`.
     pub(crate) fn fill(&self, key: &str) {
@@ -357,7 +373,7 @@ impl ImageLoader {
             access,
             files,
             disk,
-            session: Box::new(NSURLSession::sharedSession),
+            session: Box::new(nsh_platform_apple::http_store::shared_session),
         }
     }
 
@@ -872,28 +888,7 @@ fn first_frame(decoded: &DecodedImage) -> Result<CFRetained<CGImage>, String> {
 /// `data`'s bytes as an `NSData`, not copied: the `NSData` keeps `data`
 /// alive until it is deallocated.
 fn ns_data(data: &ImageData) -> Retained<NSData> {
-    use std::ffi::c_void;
-
-    use block2::{DynBlock, RcBlock};
-    let keep = data.clone();
-    let bytes = keep.bytes();
-    let (ptr, len) = (bytes.as_ptr() as *mut c_void, bytes.len());
-    // Dropping the block (when the NSData goes) drops `keep`.
-    let dealloc = RcBlock::new(move |_: *mut c_void, _: usize| {
-        let _ = &keep;
-    });
-    let dealloc: &DynBlock<dyn Fn(*mut c_void, usize) + 'static> = &dealloc;
-    // SAFETY: an immutable NSData only reads the bytes, which the
-    // deallocator block keeps alive (`ImageData` is shared and immutable)
-    // for as long as the NSData lives.
-    unsafe {
-        msg_send![
-            NSData::alloc(),
-            initWithBytesNoCopy: ptr,
-            length: len,
-            deallocator: dealloc,
-        ]
-    }
+    nsh_platform_apple::shared_data::shared_data(data.clone())
 }
 
 /// An object moved to another thread.
