@@ -152,6 +152,43 @@ test('a nested horizontal bar sits on the visible part of its view', () => {
   }
 });
 
+test('a scaled view keeps its bars on its own edge', () => {
+  const p = Object.create(Player.prototype);
+  // A 1040 x 760 panel that clips, with an 800 x 760 scroll view at its
+  // right, drawn at `scale` times `zoom`; `cut` layout pixels of the view's
+  // right are past the panel.
+  const visible = (scale, { zoom = 1, cut = 0, width = 800 } = {}) => {
+    const k = scale * zoom;
+    const rect = (left, w) => () => ({
+      left: 100 + left * k, top: 50, right: 100 + (left + w) * k, bottom: 50 + 760 * k, width: w * k, height: 760 * k,
+    });
+    const panel = { _id: 1, _clips: true, parentElement: null, getBoundingClientRect: rect(0, 240 + width - cut) };
+    const el = {
+      _id: 2, _clips: true, parentElement: panel, currentCSSZoom: zoom,
+      clientWidth: Math.round(width), clientHeight: 760,
+      // The client size says it all: no more layout is read than without a scale.
+      get offsetWidth() { throw new Error('a nested bar must not read the offset size'); },
+      get offsetHeight() { throw new Error('a nested bar must not read the offset size'); },
+      getBoundingClientRect: rect(240, width),
+    };
+    return { el, part: p.barVisible(el) };
+  };
+  const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-6, `${actual} is not ${expected}`);
+  for (const [scale, zoom] of [[1, 1], [0.25, 1], [1.5, 1], [1, 2], [0.25, 2]]) {
+    // All of it is in sight, however small it is drawn.
+    let { el, part } = visible(scale, { zoom });
+    near(part.right, 800);
+    near(part.bottom, 760);
+    near(p.builtInBarShift(el, part)[0], 0);
+    // What the panel does cut off is measured in the view's own pixels.
+    ({ el, part } = visible(scale, { zoom, cut: 60 }));
+    near(part.right, 740);
+    near(p.builtInBarShift(el, part)[0], -60);
+  }
+  // A fractional width, which `clientWidth` rounds, is not a scale.
+  near(visible(1, { width: 800.4, cut: 60 }).part.right, 740.4);
+});
+
 test('unnested scroll skips layout reads and nested scroll batches reads before writes without querySelectorAll', () => {
   const p = Object.create(Player.prototype);
   p.idiom = 'desktop';

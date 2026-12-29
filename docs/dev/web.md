@@ -1030,8 +1030,9 @@ browsers' touches into what phones report:
   the view scrolls or the mouse reaches its draggable thumb and fades 700 ms after.   The thumb runs along the part of the view the scroll views and clips around it leave in sight, so a horizontal
   scroll view taller than the vertical one it is in (an `Editor`'s lines) keeps its bar at the bottom of the
   viewport; unnested views skip ancestor layout reads (`_clips` tracked on style/create), and nested updates walk
-  only live scroll views (`scrolls`) with reads batched before writes. A built-in bar is translated to that same
-  visible part.
+  only live scroll views (`scrolls`) with reads batched before writes. That part is measured in the view's own layout
+  pixels (`barScale`), so a bar placed while a transform scales the view (a dialog zooming in) is on its edge once
+  the animation ends. A built-in bar is translated to that same visible part.
   Hovering content leaves its visibility and fade timer unchanged. Views along one axis with `scrollbar`, and
   horizontal ones always, have one. A mouse press within 12 px of the edge on the thumb, faded or not, drags it
   (`grabBar`: `onScrollDragStart` / `EndDrag`, snapping off while it is held, a snapping view then settles on the

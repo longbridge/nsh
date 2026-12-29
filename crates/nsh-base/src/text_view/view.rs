@@ -1261,7 +1261,8 @@ impl Cx {
                     // A terminal's blank row before it is the one every
                     // block after another takes (`block`).
                     .mt(px(h.margin_top(before)))
-                    .role(AccessibilityRole::Header);
+                    .role(AccessibilityRole::Header)
+                    .accessibility_level(u32::from(*level));
                 self.parts(el, &[Part::Heading, part]).into_element()
             }
             Block::Blockquote {
@@ -1418,7 +1419,8 @@ impl Cx {
                 .font_weight(FontWeight::BOLD)
                 .text_color(color)
                 .when(self.selectable, |t| t.select_text())
-                .role(AccessibilityRole::Header),
+                .role(AccessibilityRole::Header)
+                .accessibility_level(u32::from(level)),
             tail,
         );
         view()

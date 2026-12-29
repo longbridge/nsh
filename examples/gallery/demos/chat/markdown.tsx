@@ -2,6 +2,10 @@ import { type JSX, signal } from "nsh";
 import { TextView, type TextViewImage } from "nsh/base";
 import { colors } from "../../ui";
 import { ImageViewer } from "../ImageViewer";
+import { Citation } from "./scenes/Sources";
+
+/** `[1]` in a reply that searched: a source by its number. */
+const CITATIONS = [{ name: "source", pattern: "\\[([1-9])\\]" }];
 
 /**
  * A reply's Markdown, shown by `TextView` at a chat's scale (its default
@@ -20,6 +24,8 @@ export function Markdown(props: {
   md: string;
   id: string;
   streaming?: boolean;
+  /** Its bracketed numbers are sources. */
+  cites?: boolean;
   caret?: JSX.Element;
 }) {
   const viewing = signal<TextViewImage | null>(null);
@@ -29,6 +35,9 @@ export function Markdown(props: {
       <TextView
         markdown={props.md}
         options={{ streaming: !!props.streaming }}
+        extensions={props.cites ? CITATIONS : undefined}
+        renderCustom={(node) => <Citation n={Number(node.attributes?.["1"])} />}
+        links="open"
         selectable
         codeBlockScrollbar={false}
         streamingCaret={props.caret}
