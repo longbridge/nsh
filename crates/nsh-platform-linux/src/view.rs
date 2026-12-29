@@ -546,11 +546,11 @@ impl ViewState {
         live.is_some_and(|l| l.style_target().is_some())
     }
 
-    /// Whether a new frame at rest, `to` after `from`, may move what is in
-    /// sight of what it holds. A new size alone does where it clips, scrolls
-    /// or has a transform: not in a column that grows with its last row.
-    pub(crate) fn moves_bars(&self, from: Bounds<Points>, to: Bounds<Points>) -> bool {
-        from.origin != to.origin || self.clips() || !self.resting_style().transform.ops().is_empty()
+    /// Whether a new size alone may move what is in sight of what it holds: it
+    /// does where it clips, scrolls or has a transform, not in a column that
+    /// grows with its last row.
+    pub(crate) fn size_moves_bars(&self) -> bool {
+        self.clips() || !self.resting_style().transform.ops().is_empty()
     }
 
     pub(crate) fn size_at(&self, rest: bool) -> Size<Points> {
@@ -563,7 +563,40 @@ impl ViewState {
 
     /// Where it goes in `parent`, and its zoom there and its transform, as
     /// shown or at `rest`. Matches `size_allocate` without waiting for it.
+    #[inline]
     pub(crate) fn place_in(
+        &self,
+        parent: &ViewState,
+        rest: bool,
+    ) -> ((f32, f32), f32, Option<gsk::Transform>) {
+        match self.plain_place_in(parent, rest) {
+            Some(at) => (at, 1.0, None),
+            None => self.any_place_in(parent, rest),
+        }
+    }
+
+    /// [`ViewState::place_in`] of a view that nothing moves or transforms, in
+    /// one that does not zoom or mirror: most are.
+    #[inline]
+    fn plain_place_in(&self, parent: &ViewState, rest: bool) -> Option<(f32, f32)> {
+        if self.live.is_some() || !self.style.transform.ops().is_empty() {
+            return None;
+        }
+        let (mut x, mut y) = (self.frame.origin.x.0, self.frame.origin.y.0);
+        if !(rest && matches!(self.kind, ViewKind::Screen | ViewKind::Modal)) {
+            (x, y) = (x + self.shift.0, y + self.shift.1);
+        }
+        let Some(s) = &parent.scroll else {
+            return Some((x, y));
+        };
+        if s.mirrored || s.zoom != 1.0 || s.zooms() {
+            return None;
+        }
+        let o = s.origin();
+        Some((x - o.x.0, y - o.y.0))
+    }
+
+    fn any_place_in(
         &self,
         parent: &ViewState,
         rest: bool,
@@ -1525,11 +1558,17 @@ impl NshView {
 
     /// Its frame, transform or shift changed: the parent places it again.
     pub(crate) fn moved(&self) {
-        bump_reading_order_epoch();
-        self.invalidate_culled();
         if let Some(parent) = self.parent() {
             parent.queue_allocate();
         }
+        self.moved_beside();
+    }
+
+    /// [`NshView::moved`] when its parent is to place its children again
+    /// already.
+    pub(crate) fn moved_beside(&self) {
+        bump_reading_order_epoch();
+        self.invalidate_culled();
         self.queue_draw();
         crate::shader::ui_changed(self);
     }

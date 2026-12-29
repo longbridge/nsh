@@ -3,7 +3,7 @@
 //! [`crate::text_input`], [`crate::navigation`], ...); this file only
 //! keeps the view table and the tree.
 
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use gtk4::prelude::*;
 use nsh_core::{Command, LayoutAnimation, MountItem, NodeId, PointerEvents, ROOT_ID, ViewKind};
@@ -43,6 +43,9 @@ pub(crate) struct Mounter {
     /// A scroll view has had a built-in bar: before one, nothing that moves is
     /// looked at for bars ([`bars_moved`]).
     pub(crate) has_bars: bool,
+    /// The last item only moved a view in this parent, which is to place its
+    /// children again: the rows of a list move one after the other.
+    placed_in: Cell<Option<NodeId>>,
 }
 
 /// The batch moves `view`, which holds scroll views: their bars are placed
@@ -65,6 +68,7 @@ impl Mounter {
             stale_values: Vec::new(),
             dirty_sticky: FxHashSet::default(),
             has_bars: false,
+            placed_in: Cell::new(None),
         }
     }
 
@@ -98,6 +102,7 @@ impl Mounter {
                 }
             }
         }
+        self.forget_placed();
         self.layout_animation = None;
         self.frame_content = None;
         self.carried.clear();
@@ -110,6 +115,11 @@ impl Mounter {
         crate::view::warm_spares();
     }
 
+    /// GTK may place children from here on, so the next move asks for it again.
+    pub(crate) fn forget_placed(&self) {
+        self.placed_in.set(None);
+    }
+
     fn get(&self, id: NodeId) -> Option<&NshView> {
         let view = self.views.get(&id);
         if view.is_none() {
@@ -119,6 +129,7 @@ impl Mounter {
     }
 
     pub(crate) fn apply(&mut self, surface: &Rc<Surface>, item: &MountItem) {
+        let placed_in = self.placed_in.take();
         match item {
             MountItem::Create { id, kind } => {
                 let view = NshView::new(*id, *kind);
@@ -263,23 +274,28 @@ impl Mounter {
                 if *id == ROOT_ID || crate::window::is_window(surface, *id) {
                     return;
                 }
+                // Compared with where a running layout animation is headed,
+                // not with the in-between frame it shows: a frame set back
+                // to the shown one must still stop the animation.
+                let (kind, shown, target, live) = {
+                    let s = view.state();
+                    let live = s.live.as_ref();
+                    let target = live.and_then(|l| l.frame_target());
+                    (s.kind, s.frame, target, live.is_some())
+                };
+                let from = target.unwrap_or(shown);
                 let mut frame = *frame;
-                if view.kind() == ViewKind::Modal {
+                if kind == ViewKind::Modal {
                     // Where a modal sits is the platform's (a sheet is a
                     // card inside the window): the core only sizes it.
-                    let old = view.state().frame;
-                    (frame.origin.x.0, frame.origin.y.0) = (old.origin.x.0, old.origin.y.0);
+                    (frame.origin.x.0, frame.origin.y.0) = (shown.origin.x.0, shown.origin.y.0);
                 }
                 let start = frame;
                 if let Some(carried) = &carried {
                     frame = carried.shown(start);
                 }
                 let frame = &frame;
-                // Compared with where a running layout animation is headed,
-                // not with the in-between frame it shows: a frame set back
-                // to the shown one must still stop the animation.
-                let target = crate::transition::frame_target(view);
-                if carried.is_none() && target.unwrap_or(view.state().frame) == *frame {
+                if carried.is_none() && from == *frame {
                     // It goes on with the move it took over, its content
                     // following as the batch says.
                     if let Some((_, resize, size)) = content {
@@ -290,30 +306,38 @@ impl Mounter {
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
                 if self.has_bars
                     && view.scroll_count() > 0
-                    && (carried.is_some() || view.state().moves_bars(target.unwrap_or(old), *frame))
+                    && (carried.is_some()
+                        || from.origin != frame.origin
+                        || view.state().size_moves_bars())
                 {
                     bars_moved(surface, view);
                 }
-                if old.size.width.0 != frame.size.width.0
+                let parent = if old.size.width.0 != frame.size.width.0
                     || old.size.height.0 != frame.size.height.0
                 {
                     view.queue_allocate();
                     crate::scroll::resized(surface, view);
+                    None
+                } else {
+                    view.parent_id()
+                };
+                if parent.is_some() && parent == placed_in {
+                    view.moved_beside();
+                } else {
+                    view.moved();
                 }
-                view.moved();
-                crate::transition::frame_changed(
-                    surface,
-                    view,
-                    old,
-                    self.layout_animation.as_ref(),
-                );
+                self.placed_in.set(parent);
+                let animation = self.layout_animation.as_ref();
+                if live || animation.is_some() {
+                    crate::transition::frame_changed(surface, view, old, animation);
+                }
                 if let Some(carried) = carried {
                     crate::transition::resume_frame(surface, view, carried, start);
                 }
                 if let Some((_, resize, size)) = content {
                     crate::transition::follow_content(view, resize, size);
                 }
-                match view.kind() {
+                match kind {
                     ViewKind::Stack => crate::navigation::stack_resized(surface, view),
                     ViewKind::Canvas => view.changed(),
                     ViewKind::Image => {

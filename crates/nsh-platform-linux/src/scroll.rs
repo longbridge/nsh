@@ -324,16 +324,16 @@ struct BarsInSight<'a> {
     /// The views around the bar looked at last, the root first, each with the
     /// part of its plane that will be in sight: left, top, right, bottom.
     /// `None` under a transform or zoom, where only the whole way up counts.
-    around: Vec<(NodeId, &'a NshView, Option<[f32; 4]>)>,
-    up: Vec<(NodeId, &'a NshView)>,
+    around: Vec<(NodeId, &'a NshView, Sight)>,
 }
+
+type Sight = Option<[f32; 4]>;
 
 impl<'a> BarsInSight<'a> {
     fn new(views: &'a FxHashMap<NodeId, NshView>) -> Self {
         Self {
             views,
             around: Vec::new(),
-            up: Vec::new(),
         }
     }
 
@@ -355,46 +355,36 @@ impl<'a> BarsInSight<'a> {
     }
 
     /// What the views around `view` leave in sight, in its coordinates.
-    fn sight(&mut self, view: &NshView) -> Option<[f32; 4]> {
-        // Up to one that was around the last bar too.
-        let mut shared = 0;
-        let mut next = view.parent_id();
-        self.up.clear();
-        while let Some(id) = next {
-            if let Some(at) = self.around.iter().rposition(|(v, ..)| *v == id) {
-                shared = at + 1;
-                break;
-            }
-            // Gone from the tree and still shown on its way out: not here.
-            let parent = self.views.get(&id)?;
-            self.up.push((id, parent));
-            next = parent.parent_id();
-        }
-        self.around.truncate(shared);
-        while let Some((id, v)) = self.up.pop() {
-            let mut sight = self.sight_in(v);
-            let state = v.state();
-            if let Some([left, top, right, bottom]) = &mut sight
-                && state.clips()
-            {
-                let size = state.size_at(true);
-                (*left, *top) = (left.max(0.0), top.max(0.0));
-                (*right, *bottom) = (right.min(size.width.0), bottom.min(size.height.0));
-            }
-            self.around.push((id, v, sight));
-        }
-        self.sight_in(view)
-    }
-
-    /// The part in sight of the last of `around`, in its child `child`'s
-    /// coordinates.
-    fn sight_in(&self, child: &NshView) -> Option<[f32; 4]> {
-        let Some((_, parent, sight)) = self.around.last() else {
+    fn sight(&mut self, view: &NshView) -> Sight {
+        let Some(parent) = view.parent_id() else {
             return Some([f32::MIN, f32::MIN, f32::MAX, f32::MAX]);
         };
-        let [left, top, right, bottom] = (*sight)?;
-        let ((x, y), zoom, own) = child.state().place_in(&parent.state(), true);
+        let (parent, sight) = self.inside(parent)?;
+        let [left, top, right, bottom] = sight?;
+        let ((x, y), zoom, own) = view.state().place_in(&parent.state(), true);
         (zoom == 1.0 && own.is_none()).then_some([left - x, top - y, right - x, bottom - y])
+    }
+
+    /// View `id` and the part of its plane in sight. `None` for one gone from
+    /// the tree and still shown on its way out: it is not in `views`.
+    fn inside(&mut self, id: NodeId) -> Option<(&'a NshView, Sight)> {
+        if let Some(at) = self.around.iter().rposition(|(v, ..)| *v == id) {
+            self.around.truncate(at + 1);
+            let (_, view, sight) = self.around[at];
+            return Some((view, sight));
+        }
+        let view = self.views.get(&id)?;
+        let mut sight = self.sight(view);
+        let state = view.state();
+        if let Some([left, top, right, bottom]) = &mut sight
+            && state.clips()
+        {
+            let size = state.size_at(true);
+            (*left, *top) = (left.max(0.0), top.max(0.0));
+            (*right, *bottom) = (right.min(size.width.0), bottom.min(size.height.0));
+        }
+        self.around.push((id, view, sight));
+        Some((view, sight))
     }
 }
 
