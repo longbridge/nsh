@@ -1301,6 +1301,38 @@ fn draw_outline(cx: &mut DrawCx<'_>, o: &Outline, w: f32, h: f32, radii: CornerR
         return;
     }
     if o.style == BorderStyle::Solid {
+        let half = width / 2.0;
+        let line = rect_f(
+            -d + half,
+            -d + half,
+            (ow - width).max(0.0),
+            (oh - width).max(0.0),
+        );
+        // Stroking the middle line is exact while the inner corners stay round
+        // (or square), matching `draw_borders` and avoiding a thin ring path.
+        if let Some(radius) = uniform_radius(radii) {
+            if radius <= 0.0 {
+                // SAFETY: COM calls between BeginDraw and EndDraw.
+                unsafe { cx.dc.DrawRectangle(&line, cx.solid(o.color), width, None) };
+                return;
+            }
+            let (iw, ih) = (w + 2.0 * off, h + 2.0 * off);
+            if radius + off >= 0.0 && iw > 0.0 && ih > 0.0 {
+                let inner_r = (radius + off).min(iw * 0.5).min(ih * 0.5);
+                let mid_r = inner_r + half;
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: line,
+                    radiusX: mid_r,
+                    radiusY: mid_r,
+                };
+                // SAFETY: COM calls between BeginDraw and EndDraw.
+                unsafe {
+                    cx.dc
+                        .DrawRoundedRectangle(&rr, cx.solid(o.color), width, None)
+                };
+                return;
+            }
+        }
         let kind = GeometryKind::Outline {
             width: width.to_bits(),
             offset: off.to_bits(),
