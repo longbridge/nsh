@@ -1652,7 +1652,6 @@ pub(crate) fn reveal_on_frames(toplevel: &gtk::Widget) {
             clock.connect_layout(|_| {
                 crate::canvas::reveal();
                 crate::shader::reveal();
-                crate::composite::settle();
             });
         }
     });

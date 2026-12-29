@@ -23,7 +23,6 @@ mod app;
 mod audio;
 mod canvas;
 mod chrome;
-mod composite;
 mod decor;
 mod desktop_file;
 #[cfg(feature = "dev")]
