@@ -6695,26 +6695,30 @@ class Player {
     const textbox = p.role === "textbox";
     // A spinbutton's field is the spinbutton, with its range attributes.
     const spinbutton = p.role === "spinbutton";
-    set("role", combobox ? "combobox" : textbox ? "textbox" : spinbutton ? "spinbutton" : null);
-    if (combobox || textbox || spinbutton) setAriaAttribute(el, "role", null);
+    const role = combobox || textbox || spinbutton ? p.role : null;
+    const had = field._role ?? null;
+    if (role !== had) {
+      field._role = role;
+      set("role", role);
+      // The wrapper held it until now, as it did the name.
+      if (role) setAriaAttribute(el, "role", null);
+    }
     set("aria-multiline", textbox && field.tagName === "TEXTAREA" ? "true" : null);
     set("aria-expanded", combobox && p.expanded != null ? String(p.expanded) : null);
     set("aria-haspopup", combobox && p.hasPopup && "listbox");
     // Any other field has no range to write, nor one to clear.
-    if (spinbutton || field._ranged) {
+    if (spinbutton || had === "spinbutton") {
       const [min, max, now, text] = (spinbutton && p.value) || [];
       set("aria-valuemin", min);
       set("aria-valuemax", max);
       set("aria-valuenow", now);
       set("aria-valuetext", text);
-      if (!field._ranged) {
-        // The wrapper held the range until now, as it did the name.
+      if (had !== "spinbutton") {
         setAriaAttribute(el, "aria-valuemin", null);
         setAriaAttribute(el, "aria-valuemax", null);
         setAriaAttribute(el, "aria-valuenow", null);
         setAriaAttribute(el, "aria-valuetext", null);
       }
-      field._ranged = spinbutton;
     }
     // A field made after the relations takes them (`linkRelations`).
     if (el._related) (this.relating ??= new Set()).add(el);
