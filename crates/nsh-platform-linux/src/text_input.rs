@@ -40,6 +40,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    ops::Range,
     rc::{Rc, Weak},
 };
 
@@ -1085,8 +1086,8 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
             t.connect_delete_text(move |_, start, end| {
                 if let Some(secret) = &secret {
                     let mut secret = secret.borrow_mut();
-                    let range = byte_at(&secret, start)..byte_at(&secret, end);
-                    secret.replace_range(range, "");
+                    let deleted = deleted_bytes(&secret, start, end);
+                    secret.replace_range(deleted, "");
                 }
                 if start != end
                     && let Some(input) = c.user_edit()
@@ -2894,6 +2895,18 @@ fn byte_at(s: &str, at: i32) -> usize {
         .map_or(s.len(), |(byte, _)| byte)
 }
 
+/// The bytes GTK's `delete-text` of characters `start..end` takes from `s`: up
+/// to the end when `end` is below `start`, none when `start` is below 0.
+fn deleted_bytes(s: &str, start: i32, end: i32) -> Range<usize> {
+    let from = byte_at(s, start);
+    let to = if end < start {
+        s.len()
+    } else {
+        byte_at(s, end)
+    };
+    from..to.max(from)
+}
+
 /// The UTF-16 offset of character `chars` of `s` (clamped to its end).
 fn char_to_utf16(s: &str, chars: usize) -> u32 {
     s.chars().take(chars).map(char::len_utf16).sum::<usize>() as u32
@@ -4414,6 +4427,23 @@ mod tests {
         let long: Vec<f32> = (0..=20_000).map(|i| i as f32).collect();
         assert_eq!(at(&"x".repeat(20_000), 7_000.2, &long), 7_000);
         assert!(asked.get() < 40, "asked for {} carets", asked.get());
+    }
+
+    #[test]
+    fn deleted_ranges() {
+        let s = "sé€ret";
+        for (start, end, deleted) in [
+            (1, 3, "é€"),
+            (4, 9, "et"),
+            (4, -1, "et"),
+            (5, 2, "t"),
+            (-1, 2, ""),
+            (-1, -1, ""),
+            (9, 2, ""),
+        ] {
+            let bytes = deleted_bytes(s, start, end);
+            assert_eq!(&s[bytes], deleted, "{start}..{end}");
+        }
     }
 
     #[test]
