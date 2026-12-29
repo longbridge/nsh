@@ -438,3 +438,75 @@ fn rule_context() {
         r#"doc(paragraph("a"), blockquote(heading{level=1}("b")))"#
     );
 }
+
+#[test]
+fn white_space_pre_wrap_keeps_spaces_and_tabs() {
+    use crate::rich_editor::extensions::{ExtensionManager, kit};
+
+    assert_eq!(
+        parse(r#"<p style="white-space: pre-wrap">   </p>"#),
+        r#"doc(paragraph("   "))"#
+    );
+    assert_eq!(
+        parse("<p style=\"white-space: pre-wrap\">\t</p>"),
+        r#"doc(paragraph("\t"))"#
+    );
+    assert_eq!(
+        parse("<p style=\"white-space: pre-wrap\">  a  \n  b  </p>"),
+        r#"doc(paragraph("  a  ", hardBreak, "  b  "))"#
+    );
+    assert_eq!(
+        parse(r#"<div style="white-space: pre-wrap"><p>trail  </p></div>"#),
+        r#"doc(paragraph("trail  "))"#
+    );
+    assert_eq!(
+        parse(r#"<div style="white-space: pre-wrap"><p>   </p></div><p>  after  </p>"#),
+        r#"doc(paragraph("   "), paragraph("after"))"#
+    );
+
+    // An inline pre-wrap span must not leak OPT_PRESERVE_WS onto the
+    // auto-opened non-solid paragraph around it.
+    assert_eq!(
+        parse("<ul><li><span style=\"white-space: pre-wrap\">Hello</span>\n      world</li></ul>"),
+        r#"doc(bulletList(listItem(paragraph("Hello world"))))"#
+    );
+    // Trailing space on the preceding text node causes add_text to strip the
+    // collapsed leading space of the following text node ("  a  " + "b").
+    for html in [
+        "<div><span style=\"white-space: pre-wrap\">  a  </span>\n    b</div>",
+        "<span style=\"white-space: pre-wrap\">  a  </span>\n    b",
+    ] {
+        assert_eq!(parse(html), r#"doc(paragraph("  a  b"))"#);
+    }
+
+    let manager = ExtensionManager::with_core(vec![kit::starter_kit(), kit::table_kit()]).unwrap();
+    let parser = DomParser::from_schema(manager.schema());
+    let loose = parser.parse(
+        "<table><tbody><tr><td><span style=\"white-space: pre-wrap\">  a  </span>\n    b</td></tr></tbody></table>",
+        &ParseOptions::default(),
+    );
+    loose.check().expect("a valid document");
+    let loose_cell = loose.child(0).child(0).child(0);
+    assert_eq!(show(loose_cell.child(0)), r#"paragraph("  a  b")"#);
+
+    let table = parser.parse(
+        "<table style=\"white-space: pre-wrap;\"><tbody><tr>\
+         <td></td>\
+         <td>   </td>\
+         <td><p>   </p></td>\
+         <td><p><span>   <br>   </span></p></td>\
+         <td>  lead  </td>\
+         </tr></tbody></table>",
+        &ParseOptions::default(),
+    );
+    table.check().expect("a valid document");
+    let row = table.child(0).child(0);
+    assert_eq!(show(row.child(0).child(0)), "paragraph()");
+    assert_eq!(show(row.child(1).child(0)), "paragraph()");
+    assert_eq!(show(row.child(2).child(0)), r#"paragraph("   ")"#);
+    assert_eq!(
+        show(row.child(3).child(0)),
+        r#"paragraph("   ", hardBreak, "   ")"#
+    );
+    assert_eq!(show(row.child(4).child(0)), r#"paragraph("  lead  ")"#);
+}

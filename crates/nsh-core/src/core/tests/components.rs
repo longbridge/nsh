@@ -6420,6 +6420,95 @@ fn replaced_keyed_rows_are_measured_before_the_rows_after_them_are_placed() {
     }
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct GrownRowsProps {
+    /// In the viewport of a scroll view around it, else in its own.
+    parent: bool,
+}
+
+/// Forty keyed rows of 40 points, `r0`..; rows named `n...` are taller than
+/// the estimate. A press replaces row `r5` with three of those.
+#[component]
+fn GrownRows(props: GrownRowsProps) -> impl IntoElement {
+    let rows = signal((0..40).map(|i| format!("r{i}")).collect::<Vec<_>>());
+    let list = list(
+        move || rows.with(Vec::len),
+        move |at| {
+            let tall = move || rows.with(|r| r.get(at.index()).is_some_and(|r| r.starts_with('n')));
+            view()
+                .h(move || px(if tall() { 100.0 } else { 40.0 }))
+                .child(text(move || {
+                    rows.with(|r| r.get(at.index()).cloned().unwrap_or_default())
+                }))
+        },
+    )
+    .keys(move || rows.get())
+    .estimated_item_size(px(40.0));
+    let page = view()
+        .flex_1()
+        .child(view().h(px(20.0)).on_press(move |_: &()| {
+            rows.update(|r| {
+                r.splice(5..6, ["n1", "n2", "n3"].map(String::from));
+            })
+        }));
+    if props.parent {
+        page.child(
+            scroll()
+                .flex_1()
+                .child(list.viewport(crate::ListViewport::Parent)),
+        )
+    } else {
+        page.child(list.flex_1())
+    }
+}
+
+/// A row above the viewport replaced by taller ones: the cell that takes
+/// back the new row at its index is measured without a render, and its
+/// growth past the estimate scrolls the list as the others' does. Without
+/// it, the rows being read moved down by 60 points (#8866).
+#[test]
+fn rows_replaced_by_taller_ones_above_the_viewport_leave_the_rows_being_read_in_place() {
+    // Row `r10` at the viewport's start, and 8 points below it.
+    for (parent, from_top) in [(false, 0.0), (false, 8.0), (true, 0.0), (true, 8.0)] {
+        let mut c = core();
+        c.mount_root(&crate::element::Root::new::<GrownRows>(move || {
+            GrownRowsProps { parent }
+        }));
+        while c.commit().is_some() {}
+        let of = |of: &dyn Fn(&super::super::Node) -> bool| {
+            let found = c.nodes.iter().find(|(_, n)| of(n));
+            found.map(|(k, n)| (k as Key, n.id)).expect("the node")
+        };
+        let (list, _) = of(&|n| n.list.is_some());
+        let (_, button) = of(&|n| n.events.contains(EventKind::Press));
+        let (_, scrolls) = of(&|n| n.scroll.is_some() && n.list.is_none() == parent);
+        let mut y = 400.0 - from_top;
+        c.set_scroll_offset(scrolls, point(px(0.0), px(y)), 0);
+        while c.commit().is_some() {}
+        assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+        while let Some(batch) = c.commit() {
+            for item in &batch.items {
+                if let MountItem::ScrollBy { id, dy, .. } = item
+                    && *id == scrolls
+                {
+                    y += dy.0;
+                }
+            }
+        }
+        let l = c.nodes[list as usize].list.as_ref().unwrap();
+        let at = (l.slots.iter())
+            .filter(|s| s.ready().is_some())
+            .find(|s| texts_in(&c, s.cell) == "r10")
+            .map(|s| c.nodes[s.cell as usize].frame.origin.y.0);
+        // Three rows of 100 points where one of 40 was.
+        assert_eq!(
+            (at, y),
+            (Some(660.0), 660.0 - from_top),
+            "in its parent's viewport: {parent}, {from_top} from the top"
+        );
+    }
+}
+
 /// The raw texts inside cell `cell`, joined.
 fn texts_in(c: &Core<FakeEngine>, cell: Key) -> String {
     let mut out = String::new();
@@ -7121,6 +7210,89 @@ fn virtual_lists_follow_their_end() {
     assert_eq!(scrolled(&c.commit().unwrap()), 0.0);
     assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
     assert_eq!(scrolled(&c.commit().unwrap()), 0.0);
+}
+
+thread_local! {
+    /// How tall [`Working`]'s new rows turn out.
+    static NEW_ROW: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
+/// A chat over a bar that shows while the answer is written: a press shows
+/// it, the next one takes it away as the answer arrives.
+#[component]
+fn Working() -> impl IntoElement {
+    let rows = signal(40usize);
+    let bar = signal(0.0f32);
+    view()
+        .flex_1()
+        .child(
+            list(
+                move || rows.get(),
+                move |at| view().h(move || px(if at.index() < 40 { 50.0 } else { NEW_ROW.get() })),
+            )
+            .estimated_item_size(px(64.0))
+            .alignment(crate::ListAlignment::Bottom)
+            .follow_end(px(40.0))
+            .flex_1(),
+        )
+        .child(view().h(move || px(bar.get())).on_press(|_: &()| ()))
+        .child(view().h(px(20.0)).on_press(move |_: &()| {
+            if bar.get_untracked() == 0.0 {
+                bar.set(68.0);
+            } else {
+                bar.set(0.0);
+                rows.update(|n| *n += 1);
+            }
+        }))
+}
+
+/// The answer arrives as the bar goes away: the row is measured a round
+/// after the viewport grew, in the same commit. A platform that clamps the
+/// offset as the frame grows must not have it moved from there again.
+#[test]
+fn a_row_measured_after_the_viewport_grew_leaves_the_list_at_its_end() {
+    for new_row in [10.0, 53.0, 64.0, 68.0, 80.0, 200.0] {
+        NEW_ROW.set(new_row);
+        let mut c = core();
+        c.mount_root(&crate::element::Root::new::<Working>(|| ()));
+        let mut batch = c.commit().unwrap();
+        let list = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Scroll,
+                } => Some(*id),
+                _ => None,
+            })
+            .expect("a list");
+        let button = batch
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            })
+            .expect("the button");
+        let mut platform = ClampingScroll::of(list);
+        for step in 0..4 {
+            platform.apply(&batch);
+            for _ in 0..5 {
+                c.set_scroll_offset(list, point(px(0.0), px(platform.offset)), platform.applied);
+                let Some(next) = c.commit() else { break };
+                platform.apply(&next);
+            }
+            assert_eq!(
+                platform.offset,
+                platform.content - platform.viewport,
+                "new rows of {new_row}, step {step}"
+            );
+            assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+            batch = c.commit().expect("the bar changes");
+        }
+    }
 }
 
 #[component]
@@ -9526,6 +9698,82 @@ fn a_components_root_draws_as_any_shader_element() {
                 "{role:?} in root {at}"
             );
         }
+    }
+}
+
+#[test]
+fn shader_transition_skips_when_reduce_motion_is_enabled() {
+    for element in [shader_transition, screen_transition] {
+        ROOT_SHADER.set(element);
+        let mut c = core();
+        let root = crate::element::Root::new::<RootShader>(|| ());
+        c.mount_root(&root);
+        let batch = c.commit().unwrap();
+        let [(id, _)] = layers(&batch)[..] else {
+            panic!("expected one shader layer");
+        };
+        let value = ROOT_VALUE.get().unwrap();
+
+        c.set_class_environment(crate::tailwind::ClassEnvironment {
+            reduce_motion: true,
+            ..Default::default()
+        });
+        {
+            let _entered = c.components.runtime.enter();
+            value.set(1);
+        }
+        let runs_reduced = c.commit().is_some_and(|batch| {
+            batch
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::ShaderTransition { id: at, .. } if *at == id))
+        });
+        assert!(!runs_reduced, "reduce_motion should suppress transitions");
+
+        c.set_class_environment(crate::tailwind::ClassEnvironment {
+            reduce_motion: false,
+            ..Default::default()
+        });
+        {
+            let _entered = c.components.runtime.enter();
+            value.set(2);
+        }
+        let runs_normal = c.commit().is_some_and(|batch| {
+            batch.items.iter().any(|item| {
+                matches!(
+                    item,
+                    MountItem::ShaderTransition {
+                        id: at,
+                        reverse: false,
+                        ..
+                    } if *at == id
+                )
+            })
+        });
+        assert!(
+            runs_normal,
+            "transition should resume cleanly once reduce_motion is off"
+        );
+
+        // Changing back while reduce_motion is enabled must not emit a reversal either.
+        c.set_class_environment(crate::tailwind::ClassEnvironment {
+            reduce_motion: true,
+            ..Default::default()
+        });
+        {
+            let _entered = c.components.runtime.enter();
+            value.set(1);
+        }
+        let runs_reversal = c.commit().is_some_and(|batch| {
+            batch
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::ShaderTransition { id: at, .. } if *at == id))
+        });
+        assert!(
+            !runs_reversal,
+            "reduce_motion should suppress transition reversals too"
+        );
     }
 }
 

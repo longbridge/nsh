@@ -120,6 +120,7 @@ impl<M: TextEngine> Core<M> {
             fitted_pending: Vec::new(),
             font_sized_pending: Vec::new(),
             font_sized_readers: 0,
+            directed: false,
             decorated: Vec::new(),
             sticky_changed: false,
             followers: Vec::new(),

@@ -727,17 +727,22 @@ impl Ed {
 
     /// Runs `command` at the selections.
     pub(crate) fn run(&self, command: Command) {
+        let from_history = matches!(command, Command::Undo | Command::Redo);
         let outcome = {
             let mut st = self.st.borrow_mut();
             let page = st.page_rows(self.viewport.get_untracked().height);
             st.editing(page, |e| e.run(command))
         };
-        self.after(outcome);
+        self.after_with_history(outcome, from_history);
     }
 
     /// What follows a command: the state brought up to date, the view
     /// told, the app told, the caret shown.
     pub(crate) fn after(&self, outcome: Outcome) {
+        self.after_with_history(outcome, false);
+    }
+
+    fn after_with_history(&self, outcome: Outcome, from_history: bool) {
         match outcome {
             Outcome::Nothing => {}
             Outcome::Moved => {
@@ -781,7 +786,7 @@ impl Ed {
                 self.schedule_highlight();
                 self.show_caret();
                 self.completion_edited(&changes);
-                self.snippet_edited(&changes);
+                self.snippet_edited(&changes, from_history);
             }
         }
         self.restart_blink();
@@ -1011,7 +1016,7 @@ impl Ed {
             self.report_search();
             self.schedule_highlight();
             self.show_caret();
-            self.snippet_edited(&changes);
+            self.snippet_edited(&changes, false);
             self.restart_blink();
         }
     }
@@ -1214,6 +1219,7 @@ impl Ed {
         if started {
             self.hide_completions();
             self.hide_inline_completion();
+            self.hide_choice_menu();
         }
         if let Some(held) = held {
             self.without_completions(|| self.sink_edited(&held));

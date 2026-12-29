@@ -178,7 +178,7 @@ fn headless_runs_play_the_platform_s_part() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 16);
+    assert_eq!(results.len(), 17);
 }
 
 #[test]
@@ -529,7 +529,7 @@ fn a_manual_clock_moves_as_the_test_says() {
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 19);
+    assert_eq!(results.len(), 20);
 }
 
 #[test]
@@ -959,7 +959,7 @@ fn the_page_s_host_answers_the_apps_tests_open() {
         assert!(failed.is_empty(), "{file}: {failed:#?}");
         results.len()
     };
-    assert_eq!(run(Some("host.js"), "Host.test.tsx"), 10);
+    assert_eq!(run(Some("host.js"), "Host.test.tsx"), 13);
     assert_eq!(run(None, "NoHost.test.tsx"), 5);
     assert_eq!(run(Some("none.js"), "Broken.test.tsx"), 1);
 }
@@ -1064,6 +1064,122 @@ test("passes viewport only when width and height are both given", async () => {
             (Some(Size::new(Points(900.0), Points(844.0))), None),
         ]
     );
+}
+
+#[test]
+fn other_steps_take_their_turn_on_a_host_while_wait_for_waits() {
+    use std::{
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
+        time::Duration,
+    };
+
+    use nsh_dev::protocol::TestStep;
+    use nsh_testing::{Host, HostOptions, HostTarget, Platform};
+
+    /// A host whose app shows the name of the last event the test sent it,
+    /// and "Saved" once its manual clock moved three seconds.
+    #[derive(Default)]
+    struct StubHost {
+        event: Mutex<String>,
+        clock: AtomicU64,
+    }
+
+    impl StubHost {
+        fn shows(&self, selector: &str) -> bool {
+            *self.event.lock().unwrap() == selector
+                || selector == "Saved" && self.clock.load(Ordering::Relaxed) >= 3000
+        }
+    }
+
+    impl Host for StubHost {
+        fn step(&self, step: TestStep, _timeout: Duration) -> Result<serde_json::Value, String> {
+            match step {
+                TestStep::HostSend { name, .. } => *self.event.lock().unwrap() = name,
+                TestStep::NextFrame { ms } => {
+                    self.clock.fetch_add(ms, Ordering::Relaxed);
+                }
+                TestStep::NextChange { timeout_ms } => {
+                    std::thread::sleep(Duration::from_millis(timeout_ms));
+                }
+                // As an agent's wait: no other step comes until it ends.
+                TestStep::WaitFor {
+                    selector,
+                    timeout_ms,
+                    gone,
+                } => {
+                    if self.shows(&selector) == gone {
+                        std::thread::sleep(Duration::from_millis(timeout_ms));
+                        let what = if gone { "gone" } else { "showing" };
+                        return Err(format!(
+                            "`{selector}` {what} never happened in {timeout_ms} ms; on screen: []"
+                        ));
+                    }
+                }
+                TestStep::Texts { .. } => return Ok(serde_json::json!([])),
+                _ => {}
+            }
+            Ok(serde_json::Value::Null)
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("nsh-remote-wait-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("nsh.json"), "{}").unwrap();
+    std::fs::write(dir.join("App.tsx"), "export {};\n").unwrap();
+    let file = dir.join("App.test.ts");
+    std::fs::write(
+        &file,
+        r#"import { expect, open, test } from "nsh/test";
+
+for (const clock of [undefined, {}]) {
+  test(`a step ends a waitFor on ${clock ? "a manual" : "the system's"} clock`, async () => {
+    const app = await open("./App.tsx", { clock });
+    await Promise.all([app.waitFor("Ada", { timeout: 2000 }), app.host.send("Ada")]);
+    await Promise.all([app.waitFor("Ada", { state: "gone", timeout: 2000 }), app.host.send("Bob")]);
+  });
+}
+
+test("a timer far away on a manual clock comes in a moment", async () => {
+  const app = await open("./App.tsx", { clock: {} });
+  const started = Date.now();
+  await app.waitFor("Saved", { timeout: 5000 });
+  expect(Date.now() - started).toBeLessThan(2000);
+});
+
+test("a waitFor that fails names its whole time and takes it", async () => {
+  const app = await open("./App.tsx");
+  const started = Date.now();
+  await expect(() => app.waitFor("Eve", { timeout: 300 })).rejects.toThrow(
+    "`Eve` showing never happened in 300 ms; on screen: []",
+  );
+  expect(Date.now() - started).toBeGreaterThanOrEqual(290);
+});
+"#,
+    )
+    .unwrap();
+
+    let mut target = HostTarget::default();
+    target.name = "windows".into();
+    target.platform = Platform::Windows;
+    target.sized = true;
+    let run = TestRun {
+        work_dir: dir.join(".nsh/test"),
+        host: Some(Arc::new(|_entry: &Path, _options: &HostOptions| {
+            Ok(Box::new(StubHost::default()) as Box<dyn Host>)
+        })),
+        target: Some(target),
+        ..test_run(None)
+    };
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 4);
 }
 
 #[test]
@@ -1237,7 +1353,7 @@ fn a_test_plays_the_embedding_app() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 6);
+    assert_eq!(results.len(), 12);
 }
 
 #[test]
@@ -1479,6 +1595,22 @@ fn data_table_rows_follow_new_arrays_of_kept_and_new_rows() {
         .parent()
         .unwrap()
         .join("queries/DataTableRows.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
+fn a_data_table_takes_as_many_fields_as_rows() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/DataTableManyFields.test.tsx");
     let results = run_file(&run, &file, &mut |_| {}).unwrap();
     assert_eq!(results.len(), 1);
     assert!(results[0].failure.is_none(), "{:?}", results[0]);
