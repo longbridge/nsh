@@ -753,6 +753,10 @@ impl<M: TextEngine> Core<M> {
                     self.deny("trusted web view input is not granted: add `\"input\": true` to capabilities.webview in nsh.json".into());
                     continue;
                 }
+                Command::Load(load) if crate::access::is_script_address(&load.src) => {
+                    self.deny(SCRIPT_ADDRESS.into());
+                    continue;
+                }
                 // As a `src` the capability does not allow: the page is
                 // not loaded, so its headers go nowhere.
                 Command::Load(load)
