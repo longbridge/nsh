@@ -419,7 +419,7 @@ fn host_rect(view: &crate::view::NshView, rect: NSRect) -> Option<(Retained<NSVi
             if cur.ns().isHidden() {
                 return None;
             }
-            let o = cur.ns().frame().origin;
+            let o = cur.view_frame().origin;
             at.origin.x += o.x;
             at.origin.y += o.y;
             cur = cur.parent_view()?;

@@ -374,8 +374,18 @@ final class Mounter {
         heldGlass.clear();
     }
 
+    /** When the touch that goes on began (uptime ms); later than any without one. */
+    private long touchedSince = Long.MAX_VALUE;
+
+    /** Whether a finger that is down went to {@code v} or into it. */
+    private boolean touched(View v) {
+        return v instanceof Box ? ((Box) v).tookSince(touchedSince)
+                : v instanceof ScrollBox && ((ScrollBox) v).tookSince(touchedSince);
+    }
+
     /** A finger went down at the screen point: a tap away from the selection will end it ({@link #touchUp}). */
-    void touchDown(float rawX, float rawY) {
+    void touchDown(float rawX, float rawY, long time) {
+        touchedSince = time;
         letGlassGo();
         tapEndsSelection = selectedArea != null && !selectedArea.selectionContains(rawX, rawY);
         tapX = rawX;
@@ -392,6 +402,7 @@ final class Mounter {
 
     /** The gesture ended ({@code tap}: lifted, not cancelled): a tap ends the selection. */
     void touchUp(boolean tap) {
+        touchedSince = Long.MAX_VALUE;
         letGlassGo();
         if (!tapEndsSelection) return;
         tapEndsSelection = false;
@@ -1385,6 +1396,12 @@ final class Mounter {
             Dynamic d = statics.get(childId);
             applyDynamic(child, d != null ? d : new Dynamic());
         }
+        // Under a finger it stays in the window: removing it cancels the touch, and a drag with it.
+        if (child.getParent() == group && group instanceof Box && touched(child)) {
+            ((Box) group).moveChild(child, beforeId >= 0 ? views.get(beforeId) : null);
+            if (parent instanceof ScrollBox) markStickyDirty((ScrollBox) parent);
+            return;
+        }
         // Moved with the focus inside (the views of a layout-only parent that gets an Android view, #5929):
         // removing it gives the focus to the window's root, and the keys typed next with it. The focus is
         // taken back once the view is in again, a move the app does not hear (`moving`).
@@ -2096,14 +2113,15 @@ final class Mounter {
 
     /**
      * The numbers a style transition moves, in its {@link Tween}: these, then those of the clip path. Its colors are the
-     * fill and the four borders.
+     * fill, the four borders and the outline.
      */
-    private static final int OPACITY = 0, TX = 1, TY = 2, SX = 3, SY = 4, ROTATE = 5, SKEW = 6, RADII = 7, WIDTHS = 11, CLIP = 15;
+    private static final int OPACITY = 0, TX = 1, TY = 2, SX = 3, SY = 4, ROTATE = 5, SKEW = 6,
+            RADII = 7, WIDTHS = 11, OUTLINE_WIDTH = 15, CLIP = 16;
 
     /** What a transition starts from. */
     private static final class Snapshot {
         final float[] numbers = new float[CLIP];
-        final int[] colors = new int[5];
+        final int[] colors = new int[6];
         /** The clip path on screen (mid-transition included), or null. */
         final float[] clipPath;
         final int clipKind;
@@ -2124,6 +2142,7 @@ final class Mounter {
         static void look(Decor decor, int[] colors) {
             colors[0] = decor.fill;
             System.arraycopy(decor.borderColors, 0, colors, 1, 4);
+            colors[5] = decor.outlineColor;
         }
 
         static void look(Decor decor, Dynamic d, float[] numbers) {
@@ -2137,6 +2156,7 @@ final class Mounter {
             if (decor == null) return;
             System.arraycopy(decor.radii, 0, numbers, RADII, 4);
             System.arraycopy(decor.borderWidths, 0, numbers, WIDTHS, 4);
+            numbers[OUTLINE_WIDTH] = decor.outlineWidth;
         }
     }
 
@@ -2175,7 +2195,7 @@ final class Mounter {
             System.arraycopy(from.clipPath, 0, starts, CLIP, clipTo.length);
             System.arraycopy(clipTo, 0, ends, CLIP, clipTo.length);
         }
-        int[] fills = new int[5];
+        int[] fills = new int[6];
         if (decor != null) Snapshot.look(decor, fills);
         final AnimatorTween tween = fx.transition(running, starts, ends, colors ? from.colors : fills, fills);
         if (running != null) running.cancel();
@@ -2184,6 +2204,8 @@ final class Mounter {
         a.setStartDelay((long) fx.transitionDelay);
         a.setInterpolator(tween);
         Dynamic now = new Dynamic();
+        // Most transitions move no outline, and pay nothing for it in a frame.
+        final boolean outline = colors && from.colors[5] != fills[5] || starts[OUTLINE_WIDTH] != ends[OUTLINE_WIDTH];
         Runnable show = () -> {
             if (decor != null) {
                 if (colors) {
@@ -2206,6 +2228,13 @@ final class Mounter {
                     // Same as above: the ripple's cached mask must follow the
                     // animated shape (e.g. the press corner morph).
                     rippleMaskDirty(id);
+                }
+                if (outline) {
+                    boolean visible = decor.hasVisibleOutline();
+                    if (colors) decor.outlineColor = tween.color(5);
+                    if (shape) decor.outlineWidth = Decor.snapWidth(Math.max(0, tween.value(OUTLINE_WIDTH)));
+                    // It clips another way while it shows (`Box.outlinePathClip`).
+                    if (v instanceof Box && decor.hasVisibleOutline() != visible) ((Box) v).updateClip();
                 }
                 if (clip) {
                     for (int i = 0; i < clipNow.length; i++) clipNow[i] = tween.value(CLIP + i);

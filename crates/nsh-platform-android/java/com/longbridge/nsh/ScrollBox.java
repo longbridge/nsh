@@ -734,6 +734,11 @@ final class ScrollBox extends FrameLayout implements Node {
         return this.downTime == downTime;
     }
 
+    /** As {@link #took}, of the touch that began at {@code downTime} or of a finger that joined it later. */
+    boolean tookSince(long downTime) {
+        return this.downTime >= downTime;
+    }
+
     /** Whether this view moves its content along that axis: a zooming one along both. */
     boolean scrollsAlong(boolean horizontal) {
         return zooms || this.horizontal == horizontal;

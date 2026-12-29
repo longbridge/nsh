@@ -91,7 +91,7 @@ final class TouchTracker {
                 if (action == MotionEvent.ACTION_DOWN) {
                     tracked.clear();
                     endGate();
-                    mounter.touchDown(e.getRawX(), e.getRawY());
+                    mounter.touchDown(e.getRawX(), e.getRawY(), e.getDownTime());
                 } else {
                     // Two fingers may zoom or scroll what is under them: nothing waits for an edge pan then.
                     if (tracked.isEmpty() && gateState == 0) endGate();
