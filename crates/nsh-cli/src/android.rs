@@ -253,6 +253,13 @@ impl Sdk {
             .arg(library))
     }
 
+    /// The NDK's `ld.lld`, when an NDK is installed.
+    pub(crate) fn ndk_linker(&self) -> Option<PathBuf> {
+        let name = if cfg!(windows) { "ld.lld.exe" } else { "ld.lld" };
+        let lld = self.ndk_toolchain().ok()?.join("bin").join(name);
+        lld.is_file().then_some(lld)
+    }
+
     /// Writes `library` to `to` without its debug info, keeping its symbol
     /// table (the names in crash reports and backtraces): an app's or the
     /// development host's debug `libnsh.so`, whose debug info is most of it

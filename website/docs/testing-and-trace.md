@@ -919,6 +919,11 @@ running app with the platform's own input. `app` is that app, at once: nothing w
 The macOS, Linux, Windows, GPUI, iOS and Android development hosts take attached steps. The other hosts (the
 terminal and the browser) say that they take none.
 
+A GPUI app of your own that embeds an `AppView` and connects it with `connect_dev_server` takes them too
+([GPUI](./gpui.md)). The steps act in that view: `layout()` is relative to it, and `screenshot(path)` shows the view
+without the rest of your window. Your app's window keeps its size and stays open. As in the development host on macOS
+and Windows, a screenshot needs the feature `shot` of `nsh-platform-gpui`.
+
 Only this machine can drive a session. The dev server takes attached steps on loopback only, refuses any web page
 (even its own), and asks for a token that the session writes to a file only your user can read. Other machines on
 the network, other users of this machine and pages open in a browser cannot drive your app.

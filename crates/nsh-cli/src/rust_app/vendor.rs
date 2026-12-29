@@ -46,6 +46,11 @@ pub(crate) fn go_offline(app_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether this command builds with no network ([`go_offline`]).
+pub(crate) fn is_offline() -> bool {
+    OFFLINE.get().is_some()
+}
+
 /// The configuration of the vendored sources in `dir`, made to name `dir`
 /// where it is now: a vendored directory moved or checked out elsewhere
 /// (a build sandbox) still works.

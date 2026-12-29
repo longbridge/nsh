@@ -798,6 +798,10 @@ echo 'console.log(app.texts()); await app.press("text:+1"); await app.screenshot
 
 macOS、Linux、Windows、GPUI、iOS 和 Android 的开发宿主接受附着的步骤。其他宿主（终端和浏览器）会明确报告不接受。
 
+你自己的 GPUI 应用嵌入了 `AppView`，并用 `connect_dev_server` 连上开发服务器时，也接受附着的步骤（见 [GPUI](./gpui.md)）。
+步骤作用在这个视图里：`layout()` 的坐标相对于它，`screenshot(path)` 只拍这个视图，不带窗口里的其他内容。你的应用的窗口
+大小不变，也不会被关闭。和开发宿主一样，在 macOS 和 Windows 上截图需要 `nsh-platform-gpui` 的 feature `shot`。
+
 只有本机能驱动会话。开发服务器只在回环地址上接受附着的步骤，拒绝任何网页（包括它自己的页面），还要求一个令牌。会话把令牌
 写在只有你的用户能读的文件里。网络上的其他机器、本机的其他用户和浏览器里打开的网页都无法驱动你的应用。
 
