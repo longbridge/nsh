@@ -2802,12 +2802,13 @@ lap is one branch. `WorkCounts` also counts cache hits beside the misses it had 
 `text_cache_hits`), the class styles resolved or taken from `resolved_styles` (`style_cache_misses`,
 `style_cache_hits`) and the list cells handed out to bind (`list_binds`), an add each, always on. `CommitTiming::work`
 holds a wake-up's counts and `PerfSnapshot` gives each phase's distribution (`phases`) and the window's counts (`work`).
-`--trace` prints two lines after each `commit:` line:
+`--trace` prints two lines after each `commit:` line. In `work`, `typeset` is `text_prepares`: more of them than texts
+measured says that texts were typeset again, as shrinking to fit does (the `work` line is from 2026-12-27):
 
 ```text
 perf commit: 56 ops, 559µs (list js 6µs), 50 mount items, 15 nodes
 perf phases: apply 274µs, components 12µs, flush 71µs, layout 154µs, cull 0µs, lists 2µs, text 27µs, commands 3µs, mount 0µs
-perf work: layouts 39 computed / 7 cached, texts 10 measured / 18 cached, class styles 0 resolved / 0 cached, 0 list cells bound
+perf work: layouts 39 computed / 7 cached, texts 10 measured / 22 cached, 8 typeset, class styles 0 resolved / 0 cached, 0 list cells bound
 ```
 
 `printf 'await app.press("+1");\n' | nsh test examples/counter/App.tsx --trace` (debug, three runs) keeps 56 ops,

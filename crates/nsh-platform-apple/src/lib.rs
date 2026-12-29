@@ -83,11 +83,20 @@ pub mod outline;
 // NSH keeps compatible.
 #[doc(hidden)]
 pub mod picked_image;
+// The videos `nsh-extra`'s `Photos.pickVideo` hands over, no API of apps':
+// hidden from the docs, so it stays out of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod picked_video;
 // Pixel buffers as Core Graphics images for the macOS and iOS image loaders,
 // no API of apps': hidden from the docs, so it stays out of what NSH keeps
 // compatible.
 #[doc(hidden)]
 pub mod rgba;
+// Rust's bytes as `NSData` without a copy, for the backends' images and
+// request bodies, no API of apps': hidden from the docs, so it stays out of
+// what NSH keeps compatible.
+#[doc(hidden)]
+pub mod shared_data;
 // Whether a view shows through the ancestors that clip it, for the backends'
 // view trees, no API of apps': hidden from the docs, so it stays out of what
 // NSH keeps compatible.
