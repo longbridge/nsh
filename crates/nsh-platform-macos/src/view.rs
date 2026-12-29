@@ -55,9 +55,10 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSDragOperation, NSDraggingDestination, NSDraggingInfo,
-    NSEvent, NSEventType, NSResponder, NSTextInputClient, NSTextInputContext, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSWindowOrderingMode,
+    NSAccessibility, NSAccessibilityUnignoredChildren, NSApplication, NSDragOperation,
+    NSDraggingDestination, NSDraggingInfo, NSEvent, NSEventType, NSResponder, NSTextInputClient,
+    NSTextInputContext, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSViewLayerContentsRedrawPolicy, NSWindowOrderingMode,
 };
 use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGContext;
@@ -1785,6 +1786,12 @@ define_class!(
                                 &NshView(self.retain()),
                             )
                         })
+                } else if selector == sel!(setAccessibilityFocused:)
+                    && self.menu_surface().is_some_and(|surface| {
+                        crate::navigation::is_behind_modal(&surface, self)
+                    })
+                {
+                    false
                 } else if selector == sel!(accessibilityPerformIncrement) {
                     crate::access::offers(&NshView(self.retain()), "increment")
                 } else if selector == sel!(accessibilityPerformDecrement) {
@@ -1895,6 +1902,15 @@ define_class!(
         fn accessibility_children(&self) -> Option<Retained<NSArray>> {
             crate::access::on_main(|| {
                 crate::access::settle_children(&NshView(self.retain()));
+                let modal = self.content_surface().and_then(|surface| {
+                    crate::navigation::modal_over(&surface, &NshView(self.retain()))
+                });
+                if let Some(modal) = modal {
+                    // SAFETY: an array of a view.
+                    return Some(unsafe {
+                        NSAccessibilityUnignoredChildren(&NSArray::from_slice(&[modal.ns().as_ref()]))
+                    });
+                }
                 let reached = self
                     .ivars()
                     .state

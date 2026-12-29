@@ -15511,3 +15511,8 @@ test("dragAnchor caches the initial caret, honors Shift-click, and invalidates o
     else globalThis.document = savedDocument;
   }
 });
+
+test("base and focus view rules initialize outline to 0 solid transparent", () => {
+  assert.match(source, /\.nsh-v \{ [^}]*outline: 0 solid transparent; \}/);
+  assert.match(source, /\.nsh-v:focus \{ outline: 0 solid transparent; \}/);
+});

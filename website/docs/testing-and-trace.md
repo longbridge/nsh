@@ -245,7 +245,7 @@ real export returns:
 | Stand-in | What the app gets |
 |---|---|
 | A value | The value at once: an export that is a function becomes a synchronous function returning it, any other export becomes the value. |
-| A function | A promise from every call, synchronous exports included: the function gets the call's arguments, the promise resolves to what it returns (or to what its promise resolves to), and what it throws rejects the promise. |
+| A function | A promise from every call, synchronous exports included: the function gets the call's arguments, the promise resolves to what it returns (or to what its promise resolves to), and what it throws rejects the promise, an error with its `name`, `message`, `code` and other properties. |
 
 A function the app calls synchronously keeps its synchronous shape when its stand-in is a value; give a function
 stand-in to the functions the app awaits.
@@ -265,10 +265,10 @@ await app.press("Sign out");
 expect(saved).toEqual([["token", null]]);
 ```
 
-Arguments and answers cross as JSON values. Faking runs headless only: with `--target`, `modules` rejects
-with `ERR_NSH_TEST_UNSUPPORTED`. With `--target` the test file itself runs in `nsh`, not in the host, so it
-can import the app's native modules but cannot call them: their exports are placeholders that throw when used.
-Reach the module through the app `open` starts.
+Arguments, answers and an error's properties cross as JSON values. Faking runs headless only: with `--target`,
+`modules` rejects with `ERR_NSH_TEST_UNSUPPORTED`. With `--target` the test file itself runs in `nsh`, not in the
+host, so it can import the app's native modules but cannot call them: their exports are placeholders that throw
+when used. Reach the module through the app `open` starts.
 
 Keys name an export or one of its own members, such as a class's static methods: instances keep their class's
 methods, and a value stand-in for a `#[class]` export replaces the class as a whole. A key that names no export or
@@ -579,7 +579,7 @@ a test matches the code:
 |---|---|
 | `ERR_NSH_TEST_NOT_FOUND` | Nothing on screen matches the selector, or the open menu has no such item. |
 | `ERR_NSH_TEST_DISABLED` | The view the selector names is disabled (a scroll view the user cannot scroll, a disabled menu item). |
-| `ERR_NSH_TEST_COVERED` | Another view is drawn over the one `press` names and would take a finger there (an overlay over a button, a bar over a row scrolled under it, a selection's edit menu over a view). Views are where their transforms draw them, animated ones at their current value: a scrim moved off screen covers nothing. A view on top covers with its [hit slop](./touch-and-gestures.md#hit-areas-hitslop) too. |
+| `ERR_NSH_TEST_COVERED` | Another view is drawn over the one `press` names and would take a finger there (an overlay over a button, a bar over a row scrolled under it, a selection's edit menu over a view). Views are where their transforms draw them, animated ones at their current value: a scrim moved off screen covers nothing. A view on top covers with its [hit slop](./touch-and-gestures.md#hit-areas-hitslop) too. `type`, `clear`, `paste` and `submit` fail with it for an input under an open dialog. An iOS sheet at its `largestUndimmedDetent` or lower covers only what is under it. |
 | `ETIMEDOUT` | `waitFor` or `waitUntil` ran out of time, or the app rendered nothing after `open`. |
 | `ERR_NSH_TEST_NO_BACK` | `back()` found nothing to go back from. |
 | `ERR_NSH_TEST_UNSUPPORTED` | `open` with `--target` was given an option the target's platform cannot honor: `width` or `height` on iOS and Android, a phone's `platform` on a desktop or the web, a desktop's or the other phone's on iOS or Android, `host.handlers`, `modules`, `urlScheme`, `reservedRegions`. The message names it. Also `forward()` off `--target web`, and `performance.now()` in a test while an app it opened with `clock` on `--target` is open. |
@@ -653,7 +653,8 @@ that only a real platform can do:
 - **Going back** pops screens and closes modals as a platform does (`app.back()`).
 - **Dialogs are answered**: by the test's `onDialog`, else by their cancel button, else they are closed when they can
   be; a dialog that only its other buttons answer fails the step that showed it until the test says which to press.
-- **The clipboard holds text**: what the app copies, read back when it pastes (`clipboard` to start with some).
+- **The clipboard holds text or an image**: what the app copies, read back when it pastes (`clipboard` to start with
+  some text).
 - **The page's host answers `host`** when the app's `nsh.json` names one in `web.host` ([The page's
   host](#the-pages-host)).
 - **The app runs under its capabilities**: what its `nsh.json` declares in `capabilities` is enforced as on a device,
@@ -668,7 +669,7 @@ that only a real platform can do:
 - **Sound plays to a fake speaker**: sounds decode as WAV (their length from the header; other bytes fail with `decode`), players play a minute of their source at once and end at `endAudio()`.
 - **Modals show at once**: `onShow` comes when one is presented.
 - **Images are not loaded**: no `onLoad` comes, nor `onError` unless the test fails the image (`app.failImages`), and `Image.getSize` and `Image.prefetch` reject, in the app and in the test file alike. A `blob:` URL's size is read from its bytes, so `Image.getSize` of one resolves.
-- **What only a real platform answers fails the step**: an image or files on the clipboard.
+- **What only a real platform answers fails the step**: files on the clipboard.
 
 ### The page's host
 
@@ -910,7 +911,7 @@ running app with the platform's own input. `app` is that app, at once: nothing w
 - `--target`, `--trace`, `--fps`, `--display`, `--foreground` and `--headless` set up an app a test opens, and don't go with
   `--attach`.
 
-The macOS, Linux, Windows, GPUI and iOS development hosts take attached steps. The other hosts (Android, the
+The macOS, Linux, Windows, GPUI, iOS and Android development hosts take attached steps. The other hosts (the
 terminal and the browser) say that they take none.
 
 Only this machine can drive a session. The dev server takes attached steps on loopback only, refuses any web page
@@ -1025,7 +1026,8 @@ event mask; unchanged frames are not sent. A frame of scrolling that reveals no 
 > [!NOTE]
 > Text is measured with an approximate text engine headless, so text sizes differ a little from a device, which uses
 > CoreText or Android's text layout. Explicit `lineHeight` is respected; without it, lines are 1.2 times the
-> font size. Character widths remain approximate. Layout logic, view counts and operation counts are the same.
+> font size. A line with an inline view or image is as tall as that needs. Character widths remain approximate.
+> Layout logic, view counts and operation counts are the same.
 
 Single-run timings depend a lot on the CPU's clock state (a machine that just woke from idle is slow). Compare runs on
 the same machine, look at the minimum of several runs, and trust the op and item counts more than the microseconds.

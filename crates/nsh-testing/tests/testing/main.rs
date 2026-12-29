@@ -178,7 +178,7 @@ fn headless_runs_play_the_platform_s_part() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 15);
+    assert_eq!(results.len(), 16);
 }
 
 #[test]
@@ -606,6 +606,20 @@ fn a_press_reaches_a_view_across_a_scroll_view_s_fold() {
 }
 
 #[test]
+fn a_focused_view_is_clear_of_the_content_inset() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/scroll-focus-inset");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 7);
+}
+
+#[test]
 fn wrapped_text_scroll_width() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],
@@ -787,6 +801,19 @@ fn an_input_that_selects_on_focus_selects_its_text_as_it_takes_the_focus() {
 }
 
 #[test]
+fn a_step_on_a_field_takes_the_focus_from_a_view_as_tab_does() {
+    let run = TestRun {
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/focus-events");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 5);
+}
+
+#[test]
 fn typing_replaces_the_range_an_app_selected() {
     let run = TestRun {
         compile: compiler(vec![nsh_base::registry()]),
@@ -815,7 +842,7 @@ fn an_edit_reports_its_caret_and_text_in_the_platform_s_order() {
 }
 
 #[test]
-fn escape_reaches_a_dialog_over_a_focused_field() {
+fn a_dialog_over_a_field_takes_escape_and_keeps_text_from_the_field() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],
         compile: compiler(vec![nsh_base::registry()]),
@@ -825,7 +852,7 @@ fn escape_reaches_a_dialog_over_a_focused_field() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 12);
+    assert_eq!(results.len(), 17);
 }
 
 #[test]
@@ -933,7 +960,7 @@ fn the_page_s_host_answers_the_apps_tests_open() {
         results.len()
     };
     assert_eq!(run(Some("host.js"), "Host.test.tsx"), 10);
-    assert_eq!(run(None, "NoHost.test.tsx"), 3);
+    assert_eq!(run(None, "NoHost.test.tsx"), 5);
     assert_eq!(run(Some("none.js"), "Broken.test.tsx"), 1);
 }
 

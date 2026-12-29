@@ -3248,10 +3248,7 @@ fn a_right_to_left_scroll_view_is_read_from_the_right() {
             },
         ];
         if !direction.is_empty() {
-            ops.push(style_op(
-                id,
-                &[("direction", StyleValue::Str(direction.into()))],
-            ));
+            ops.push(style_op(id, &[("direction", StyleValue::Str(direction))]));
         }
         ops
     };
@@ -3266,7 +3263,7 @@ fn a_right_to_left_scroll_view_is_read_from_the_right() {
     apply(&mut c, create(5, Tag::View, ROOT_ID, "rtl"));
     apply(&mut c, create(6, Tag::Scroll, 5, ""));
     assert_eq!(read(&mut c, 6), Some(true));
-    let direct = |to: &'static str| vec![style_op(2, &[("direction", StyleValue::Str(to.into()))])];
+    let direct = |to: &'static str| vec![style_op(2, &[("direction", StyleValue::Str(to))])];
     apply(&mut c, direct("ltr"));
     assert_eq!(read(&mut c, 2), Some(false));
     apply(&mut c, direct("rtl"));

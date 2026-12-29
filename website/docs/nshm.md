@@ -180,7 +180,7 @@ crate, imported from `nsh-extra` in TSX and called as `nsh_extra::<module>` in R
 |---|---|---|
 | `camera` | `Camera` | Takes a photo with the system's camera on iOS and Android |
 | `location` | `Location` | Reads the device's position once the user allows it, on macOS, iOS, Android, Windows and the web |
-| `photos` | `Photos` | Reads the user's recent photos on iOS, once the user allows it |
+| `photos` | `Photos` | Reads the user's recent photos on iOS, once the user allows it, and lets the user pick a video |
 | `push` | `Push` | Receives remote notifications from any push service on iOS, and on Android through the service's binding |
 | `share` | `Share` | Hands text, a link or local files to the system's share sheet on iOS, Android, macOS, Windows and the web |
 | `speech` | `Speech` | Turns what the user says into text as they speak, on macOS, iOS, Android, Windows and the web |
@@ -321,6 +321,46 @@ Photos.on("change", () => refreshStrip());
 The feature adds the library's usage description to the packaged iOS app (an app sets its own wording with
 `ios.infoPlist`'s `NSPhotoLibraryUsageDescription`). Rust code uses `nsh_extra::photos`, and a `PhotosBackend` set with
 `set_backend` answers in place of the system's library (an embedding app's own, or a test's).
+
+#### Picking a video
+
+`Photos.pickVideo()` shows the system's photo picker with the user's videos and resolves with the one the user chose,
+`null` when the user cancels. It needs no access to the library, so the app asks for none.
+
+```tsx
+import { signal, Text, Video, View } from "nsh";
+import { Photos } from "nsh-extra";
+
+function Clip() {
+  const src = signal("");
+  const pick = async () => {
+    const video = await Photos.pickVideo();
+    // video.size in pixels, upright; video.duration in seconds.
+    if (video) src.set(URL.createObjectURL(video.file));
+  };
+  return (
+    <View>
+      <View onPress={pick}><Text>Pick a video</Text></View>
+      <Video src={src()} class="h-80" />
+    </View>
+  );
+}
+```
+
+- `file` is a `File` with the video's name, type and size in bytes. Its bytes stay on disk, so a clip of hundreds of
+  megabytes does not fill the app's memory, and the file goes once the app holds the `File` no longer. Revoke its object
+  URL when it is not needed.
+- The video can hold the place it was filmed at, as its other metadata. Remove it before others get the video.
+- The promise resolves after the picker has closed, so show that the app is waiting. A video stored only in iCloud is
+  downloaded first. One in HEVC is converted to H.264, which takes a while for a long video.
+- It rejects when the video cannot be read, with the code `ENOSPC` when the device has no room for it. A cancel is always
+  `null`. One picker shows at a time.
+- It is available on iOS. Elsewhere it rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. Desktop apps choose a video
+  with `FileDialog.openFile`, web apps with `Picker.pickFiles`.
+- It needs the `picker` capability, as the rest of `Photos` does.
+
+Rust code calls `nsh_extra::photos::pick_video`, whose `PickedVideo` has the `file`, with its bytes and its size in
+pixels, and the `duration`; a `PhotosBackend` answers it with its `pick_video`.
 
 #### The embedded picker
 

@@ -26,7 +26,7 @@ use crate::{
     protocol::Warnings,
     rejections::Rejections,
     sandbox::{self, Budget, Phase},
-    standard::scheduler::{Context, Scheduler},
+    standard::scheduler::{Context, Scheduler, VmThread},
     timers::Timers,
     web,
 };
@@ -192,6 +192,22 @@ pub struct HostOptions {
     pub base_url: Option<String>,
 }
 
+type RejectionTracker = Box<dyn for<'js> Fn(Ctx<'js>, Value<'js>, Value<'js>, bool) + Send>;
+
+/// Keeps the promises rejected with no handler in `shared`.
+fn rejection_tracker(shared: Rc<Shared>) -> RejectionTracker {
+    // SAFETY: only the runtime it is set on calls and drops the tracker, on the
+    // VM's thread (see `VmThread`).
+    let shared = unsafe { VmThread::new(shared) };
+    Box::new(move |cx, promise, reason, handled| {
+        shared
+            .get()
+            .rejections
+            .borrow_mut()
+            .track(&cx, promise, reason, handled);
+    })
+}
+
 impl Host {
     /// Creates a runtime with the default limits, not hardened, and installs
     /// `console`, timers and the op bridge.
@@ -219,15 +235,8 @@ impl Host {
             scheduler: Rc::downgrade(&scheduler),
             ..Shared::default()
         });
-        let tracked = shared.clone();
-        scheduler.ready(rt.set_host_promise_rejection_tracker(Some(Box::new(
-            move |cx, promise, reason, handled| {
-                tracked
-                    .rejections
-                    .borrow_mut()
-                    .track(&cx, promise, reason, handled);
-            },
-        ))));
+        scheduler
+            .ready(rt.set_host_promise_rejection_tracker(Some(rejection_tracker(shared.clone()))));
         // SAFETY: the context is live; its runtime outlives it.
         let raw_rt = cx.with(|cx| unsafe { qjs::JS_GetRuntime(cx.as_raw().as_ptr()) });
         // Construct `Host` before installing context state so any early error
@@ -1164,6 +1173,22 @@ impl Host {
         self.guarded(Phase::Call, || {
             self.cx.with(|cx| {
                 crate::host_channel::settle(cx.as_raw().as_ptr(), id, result);
+            });
+            self.run_jobs();
+        });
+    }
+
+    /// Rejects call `id` of a stand-in with what the test's function threw
+    /// ([`Exception::thrown`](nsh_core::element::Exception::thrown)).
+    /// `nsh test`'s hook, not part of the embedding API.
+    #[doc(hidden)]
+    pub fn throw_module_fake(&self, id: u64, e: &nsh_core::element::Exception) {
+        if !self.cx.is_live() {
+            return;
+        }
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                crate::host_channel::throw_fake(cx.as_raw().as_ptr(), id, e);
             });
             self.run_jobs();
         });
@@ -5382,6 +5407,167 @@ const report = (v) => text(String(v));
                 "detail:end:true",
             ]
         );
+    }
+
+    /// A view whose function Rust keeps (`build` gives it, the function
+    /// reaching it): mounted, then let go of while `ops` hold the function,
+    /// as the core does until the view is released.
+    fn assert_collected(build: &str) {
+        let host = Host::with_options(HostOptions {
+            ui_sets: vec![nsh_base::registry()],
+            ..Default::default()
+        })
+        .unwrap();
+        host.eval_source(&format!(
+            r#"import {{ component, element, prop }} from "nsh:rt";
+            import {{ mount }} from "nsh";
+            import {{ Calendar, DataTable }} from "nsh/base";
+            import {{ PlotAxis }} from "nsh/base/plot";
+            const build = {build};
+            (() => {{
+                let view;
+                const reaches = () => view;
+                globalThis.weak = new WeakRef(reaches);
+                globalThis.dispose = mount(() => view = build(reaches));
+                globalThis.kept = view;
+            }})();"#
+        ))
+        .unwrap();
+        let held = ops(&host);
+        let id = held
+            .iter()
+            .find_map(|op| match op {
+                Op::Create { id, .. } => Some(*id),
+                _ => None,
+            })
+            .expect("a view");
+        let released = |host: &Host| {
+            ops(host)
+                .iter()
+                .any(|op| matches!(op, Op::Release { id: gone } if *gone == id))
+        };
+        let there = |host: &Host| {
+            host.eval_source(&format!("{REPORT}report(String(!!weak.deref()));"))
+                .unwrap();
+            reported(host)
+        };
+        // Off the tree but held by the app, which may insert it again: the
+        // function is there for it.
+        host.eval_script("unmount.js", "dispose(); dispose = null;")
+            .unwrap();
+        host.collect_garbage();
+        assert!(!released(&host), "{build}: the app holds the view");
+        assert_eq!(there(&host), ["true"], "{build}");
+        host.eval_script("forget.js", "kept = null;").unwrap();
+        host.collect_garbage();
+        assert!(released(&host), "{build}: the function kept the view");
+        assert_eq!(there(&host), ["false"], "{build}");
+        // What Rust still holds lets go after the VM without a trace.
+        drop(host);
+        drop(held);
+    }
+
+    #[test]
+    fn a_function_rust_keeps_for_a_view_does_not_keep_the_view() {
+        for build in [
+            "(f) => component(DataTable, { columns: [{ key: 'a', renderCell: f }] })",
+            "(f) => component(Calendar, { disabledMatcher: f })",
+            "(f) => component(PlotAxis, { placement: 'left', format: f })",
+            "(f) => { const v = element('view'); prop(v, 'canDrop', f); return v; }",
+        ] {
+            assert_collected(build);
+        }
+    }
+
+    #[test]
+    fn functions_of_a_view_go_in_any_order() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"import { element, prop } from "nsh:rt";
+            globalThis.view = element("view");
+            const it = new WeakRef(view);
+            globalThis.weak = [0, 1, 2, 3, 4].map((i) => {
+                const own = it.deref(), f = () => [i, own];
+                prop(view, "canDrop", f);
+                return new WeakRef(f);
+            });
+            globalThis.give = () => prop(view, "canDrop", () => view);"#,
+        )
+        .unwrap();
+        let there = |host: &Host| {
+            host.eval_source(&format!(
+                "{REPORT}report(weak.map((w) => w.deref() ? 1 : 0).join(''));"
+            ))
+            .unwrap();
+            reported(host)
+        };
+        let mut held = ops(&host)
+            .into_iter()
+            .filter(|op| !matches!(op, Op::Create { .. }))
+            .collect::<Vec<_>>();
+        assert_eq!(held.len(), 5);
+        // One between two others, the last one given and the first.
+        for (at, left) in [(2, "11011"), (3, "11010"), (0, "01010")] {
+            drop(held.remove(at));
+            host.collect_garbage();
+            assert_eq!(there(&host), [left]);
+        }
+        // Another one takes a place that is free.
+        host.eval_script("give.js", "give();").unwrap();
+        let another = ops(&host);
+        host.collect_garbage();
+        assert_eq!(there(&host), ["01010"]);
+        // The rest go with the view.
+        host.eval_script("forget.js", "view = null; give = null;")
+            .unwrap();
+        host.collect_garbage();
+        assert_eq!(there(&host), ["00000"]);
+        // Their callbacks find other functions in those places, and leave
+        // them.
+        host.eval_source(
+            r#"import { element, prop } from "nsh:rt";
+            globalThis.view = element("view");
+            globalThis.weak = [0, 1, 2].map(() => {
+                const f = () => view;
+                prop(view, "canDrop", f);
+                return new WeakRef(f);
+            });"#,
+        )
+        .unwrap();
+        let new = ops(&host);
+        drop(held);
+        drop(another);
+        host.collect_garbage();
+        assert_eq!(there(&host), ["111"]);
+        drop(new);
+        assert_eq!(there(&host), ["000"]);
+    }
+
+    #[test]
+    fn a_function_rust_let_go_of_goes_with_no_collection() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"import { element, prop } from "nsh:rt";
+            globalThis.view = element("view");
+            globalThis.give = () => {
+                const f = () => true;
+                prop(view, "canDrop", f);
+                return new WeakRef(f);
+            };
+            globalThis.first = give();
+            globalThis.second = give();"#,
+        )
+        .unwrap();
+        // The core drops the first function as it takes the second.
+        let mut held = ops(&host);
+        let second = held.pop();
+        drop(held);
+        host.eval_source(&format!(
+            "{REPORT}report(!!first.deref() + ' ' + !!second.deref());"
+        ))
+        .unwrap();
+        assert_eq!(reported(&host), ["false true"]);
+        drop(second);
     }
 
     #[test]
