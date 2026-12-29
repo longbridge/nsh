@@ -8932,6 +8932,26 @@ fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
             },
         );
         let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
+        let bar = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .find_map(|item| match item {
+                MountItem::Component { id, .. } if is_tab_bar(item) => Some(*id),
+                _ => None,
+            })
+            .expect("the system bar");
+        let opts_out = batches.iter().flat_map(|batch| &batch.items).any(|item| {
+            matches!(
+                item,
+                MountItem::ViewStyle { id, style }
+                    if *id == bar && style.overflow_visible
+            )
+        });
+        assert_eq!(
+            opts_out,
+            os == Os::Android,
+            "the bar opts out of the Android box clip ({os:?})"
+        );
         let props = batches.iter().find_map(|batch| {
             batch.items.iter().find_map(|i| match i {
                 MountItem::ComponentProps { props, .. } => Some(props.clone()),

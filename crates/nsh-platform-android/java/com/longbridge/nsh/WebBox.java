@@ -243,7 +243,7 @@ final class WebBox extends WidgetBox {
 
         /**
          * Until its page first paints, a WebView fills all it may draw on with its color ({@code Canvas.drawColor}).
-         * Boxes do not clip their children ({@link Box#drawsInside}), so that was the whole window.
+         * Ordinary boxes do not clip their children ({@link Box#drawsInside}), so that was the whole window.
          */
         @Override
         protected void onDraw(android.graphics.Canvas canvas) {
