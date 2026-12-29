@@ -203,6 +203,8 @@ pub(crate) struct Input {
     /// A Control-click (the secondary click) is down: its left-button
     /// release is the secondary button's (`onMouseUp` reports `right`).
     control_click: Cell<bool>,
+    /// Whether the content moved since the mouse did ([`content_moved`]).
+    rest: input::MouseRest,
     /// Hovered views and the cursor are picked again on the main queue
     /// (what is under the mouse moved).
     repick: Cell<bool>,
@@ -227,7 +229,7 @@ pub(crate) struct Input {
     hosted_last: Cell<Option<MouseMark>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct PointerPosition {
     root: NodeId,
     x: f32,
@@ -982,12 +984,13 @@ fn hover_link(surface: &Surface, view: Option<&NshView>, x: f32, y: f32) {
             && listens(&l)
         {
             let (lx, ly) = local(surface, &v, x, y);
-            let event = MouseEvent::new(
+            let mut event = MouseEvent::new(
                 point(Points(lx), Points(ly)),
                 point(Points(x), Points(y)),
                 mouse.modifiers,
                 mouse.pressed,
             );
+            event.at_rest = input.rest.is_at_rest();
             surface.event(l.node, kind, EventPayload::Mouse(event));
         }
     }
@@ -1006,6 +1009,14 @@ fn remember_pointer(surface: &Surface, position: PointerPosition, event: &NSEven
         && previous.root != position.root
     {
         leave_pointer_root(surface, previous.root, Mouse::of(event), false);
+    }
+    // AppKit tells of a mouse at rest as well: that it entered a window it
+    // is in, or which cursor to show.
+    let rest = &surface.input.rest;
+    if rest.is_at_rest()
+        && (surface.input.last.get() != Some(position) || event.r#type() == NSEventType::MouseMoved)
+    {
+        rest.moved();
     }
     surface.input.last.set(Some(position));
 }
@@ -1201,6 +1212,7 @@ const REPICK_MS: f64 = 120.0;
 /// wait a frame.
 pub(crate) fn content_moved(surface: &Surface, scrolled: Option<&NshView>) {
     let input = &surface.input;
+    input.rest.rest();
     let Some((position, root)) = pointer_root(surface) else {
         input.cursor_dirty.set(false);
         return;
@@ -2599,7 +2611,9 @@ pub(crate) fn unproject(m: &nsh_core::Matrix, p: (f32, f32)) -> Option<(f32, f32
 
 /// `view` and its ancestors, innermost first.
 fn chain(view: &NshView) -> Vec<NshView> {
-    let mut out = vec![view.clone()];
+    // Every move of the mouse asks: no growing for the first few.
+    let mut out = Vec::with_capacity(8);
+    out.push(view.clone());
     let mut current = view.parent_view();
     while let Some(v) = current {
         current = v.parent_view();
@@ -2636,7 +2650,7 @@ pub(crate) fn to_top(view: &NshView, p: (f32, f32), transforms: bool) -> Option<
         if transforms && let Some(m) = child.state().transform() {
             p = project(&m, p)?;
         }
-        let origin = child.ns().frame().origin;
+        let origin = child.view_frame().origin;
         let (o, z) = container_offset(parent);
         p = (
             (p.0 + origin.x as f32 - o.0) * z,
@@ -4176,8 +4190,13 @@ fn set_hovered(surface: &Surface, views: Vec<NshView>, x: f32, y: f32, mouse: Mo
     if views.is_empty() {
         surface.input.hover_target.borrow_mut().take();
     }
-    let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
-    let (left, entered) = input::hover_changes(&old, &views);
+    let mut hovered = surface.input.hovered.borrow_mut();
+    if *hovered == views {
+        return;
+    }
+    let old = std::mem::replace(&mut *hovered, views.clone());
+    drop(hovered);
+    let (left, entered) = surface.input.rest.hover_changes(&old, &views);
     for v in left {
         set_state(surface, v, HOVERED, false);
         mouse_event(surface, v, EventKind::MouseLeave, x, y, mouse);
@@ -4193,6 +4212,15 @@ fn set_hovered(surface: &Surface, views: Vec<NshView>, x: f32, y: f32, mouse: Mo
 /// `(x, y)` (root coordinates) in each. Only for the mouse's own moves and
 /// modifier changes: content moving under it (a repick) moves nothing.
 fn mouse_moved(surface: &Surface, x: f32, y: f32, mouse: Mouse) {
+    let input = &surface.input;
+    if input.rest.is_first_move() {
+        let brought = input
+            .rest
+            .first_move(&input.hovered.borrow(), |v| v.state().events);
+        for v in &brought {
+            tell_mouse(surface, v, EventKind::MouseMove, x, y, mouse);
+        }
+    }
     // Collected so no borrow is held while the events go out; empty (no
     // allocation) when none listens, as on most moves.
     let listeners: Vec<NshView> = surface
@@ -4208,7 +4236,7 @@ fn mouse_moved(surface: &Surface, x: f32, y: f32, mouse: Mouse) {
     }
     watch_flags(surface);
     for v in &listeners {
-        mouse_event(surface, v, EventKind::MouseMove, x, y, mouse);
+        tell_mouse(surface, v, EventKind::MouseMove, x, y, mouse);
     }
 }
 
@@ -4537,17 +4565,19 @@ fn modifiers_changed(surface: &Surface, event: &NSEvent) {
     mouse_moved(surface, position.x, position.y, mouse);
 }
 
-/// `onMouseEnter`, `onMouseMove` or `onMouseLeave` of `view`, if it
-/// listens, with the mouse at `(x, y)` (root coordinates) in it.
+/// `onMouseEnter` or `onMouseLeave` of `view`, if it listens, with the mouse
+/// at `(x, y)` (root coordinates) in it.
 fn mouse_event(surface: &Surface, view: &NshView, kind: EventKind, x: f32, y: f32, mouse: Mouse) {
-    let (id, listens) = {
-        let s = view.state();
-        (s.id, s.events.contains(kind))
-    };
-    if !listens {
-        return;
+    let listens = view.state().events.contains(kind);
+    if listens {
+        tell_mouse(surface, view, kind, x, y, mouse);
     }
-    let event = mouse_at(surface, view, x, y, mouse);
+}
+
+fn tell_mouse(surface: &Surface, view: &NshView, kind: EventKind, x: f32, y: f32, mouse: Mouse) {
+    let mut event = mouse_at(surface, view, x, y, mouse);
+    event.at_rest = surface.input.rest.is_at_rest();
+    let id = view.state().id;
     surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
 }
 
@@ -5230,6 +5260,41 @@ pub(crate) fn window_drag(surface: &Surface, x: f32, y: f32) -> bool {
     // Nothing decided: the strip of a hidden title bar drags the window,
     // as the system's bar would (#2274).
     in_hidden_title_bar(surface, &root, y)
+}
+
+/// Whether the press AppKit is about to hand `root` leaves the keyboard
+/// focus on the control that has it: one on a control, which takes no focus
+/// from a pointer ([`down`]), or in the focused view. AppKit offers the root
+/// the focus before the press reaches it; one elsewhere (a text to select,
+/// the page) still gives it to the root.
+pub(crate) fn press_keeps_focus(surface: &Surface, root: &NshView, event: &NSEvent) -> bool {
+    let Some(focused) = root
+        .ns()
+        .window()
+        .and_then(|window| window.firstResponder())
+        .and_then(|r| {
+            r.downcast_ref::<ViewObj>()
+                .and_then(|v| NshView::from_ns(v))
+        })
+        .filter(|view| view.ns() != root.ns() && is_key_stop(view))
+    else {
+        return false;
+    };
+    let Some(p) = crate::popup::event_point(root, event) else {
+        return false;
+    };
+    let (x, y) = (p.x as f32, p.y as f32);
+    // AppKit hands a press in that strip only to a view that takes the focus.
+    if in_hidden_title_bar(surface, root, y) {
+        return false;
+    }
+    pick(root, x, y).is_some_and(|hit| {
+        hit.native.is_none()
+            && chain(&hit.view).iter().any(|view| {
+                let events = view.state().events;
+                view.ns() == focused.ns() || has_press(events) || events.contains(EventKind::Touch)
+            })
+    })
 }
 
 /// Whether `y` (root coordinates) is in `root`'s window's hidden title bar.

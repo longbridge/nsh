@@ -132,6 +132,9 @@ step, the details only when something fails. Every command prints through it:
   `• Mac Catalyst connected, build 1`, and a host that cannot run the app as one `warn` line
   (`warn Android Emulator: its host has no gallery/native (it was built for another app): nsh run examples/gallery-rs
   --target android installs this app's host`; "Dev server" below).
+- Text from hosts (device names, log lines, why a step failed) is made fit for a terminal as the dev server receives it
+  (`crates/nsh-dev/src/terminal.rs`): lines, tabs and an app's colors stay, other control sequences go. Log lines and
+  the test results pass through it as well, since they quote what apps show. What a test's query gives stays exact.
 - Verbose (`-v` / `--verbose` on any command, or `NSH_VERBOSE=1`; an app's headless runner forwards its debug lines then): no spinner,
   and everything as it comes: every log line with its level and target, cargo's and the hosts' output.
 
