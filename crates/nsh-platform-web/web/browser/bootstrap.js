@@ -6315,6 +6315,11 @@
 				setTheme(theme) {
 					write(406, [theme]);
 					tokens.update((value) => value + 1);
+				},
+				setSnapToWindowMargin(points) {
+					if (!Number.isFinite(points) || points < 0) throw new TypeError("setSnapToWindowMargin: expected a number of points, 0 or more");
+					dom.rootProp("snapToWindowMargin", points);
+					wake();
 				}
 			},
 			insets,
@@ -7361,6 +7366,9 @@
 			displays: () => [],
 			Menu: {
 				setApplicationMenu() {},
+				setDockMenu() {},
+				setMenuBar() {},
+				perform() {},
 				popup: () => Promise.resolve()
 			},
 			Tray: { set() {} },
@@ -7370,6 +7378,12 @@
 				unregisterAll() {}
 			}
 		});
+		const childless = /* @__PURE__ */ new Set([
+			"webview",
+			"video",
+			"screeneffect",
+			"screentransition"
+		]);
 		for (const [name, tag] of Object.entries({
 			View: "view",
 			Text: "text",
@@ -7378,12 +7392,16 @@
 			Image: "image",
 			WebView: "webview",
 			Video: "video",
-			Shader: "shader"
+			Shader: "shader",
+			ShaderEffect: "shadereffect",
+			ShaderTransition: "shadertransition",
+			ScreenEffect: "screeneffect",
+			ScreenTransition: "screentransition"
 		})) {
 			const Component = (props) => {
 				const node = dom.rt.element(tag);
 				dom.rt.spread(node, props);
-				if ("children" in props) dom.rt.insert(node, () => props.children);
+				if ("children" in props && !childless.has(tag)) dom.rt.insert(node, () => props.children);
 				return node;
 			};
 			nsh[name] = Object.assign(Component, nsh[name]);
@@ -7443,6 +7461,14 @@
 				"landscape-right"
 			];
 			if (!Array.isArray(orientations) || ![...orientations].every((name) => names.includes(name))) throw new TypeError("setSupportedOrientations: expected a list of orientation names");
+		};
+		mobile.Icon = (props) => {
+			const icon = {};
+			for (const key of ["svg", "symbol"]) {
+				const value = props?.[key];
+				if (typeof value === "string") icon[key] = value;
+			}
+			return icon;
 		};
 		modules.exports.set("nsh/mobile", mobile);
 		const base = modules.exports.get("nsh/base");

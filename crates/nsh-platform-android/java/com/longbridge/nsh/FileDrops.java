@@ -7,7 +7,6 @@ import android.content.ContentResolver;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.database.Cursor;
-import android.graphics.Matrix;
 import android.net.Uri;
 import android.provider.OpenableColumns;
 import android.util.Log;
@@ -215,21 +214,9 @@ final class FileDrops implements View.OnDragListener {
         long handle = mounter.handle();
         if (v == null || handle == 0 || !mounter.wants(id, Native.FILE_DRAG_OVER)) return;
         float[] at = {x, y};
-        toLocal(root, v, at);
+        TouchTracker.toLocal(root, v, at);
         float d = mounter.density;
         Native.mouse(handle, id, Native.FILE_DRAG_OVER, at[0] / d, at[1] / d, x / d, y / d, 0, 0);
-    }
-
-    /** Takes {@code point} of {@code root} into {@code v} in it, as {@link TouchTracker#deepest} goes down. */
-    private static void toLocal(View root, View v, float[] point) {
-        ViewParent p = v.getParent();
-        if (v == root || !(p instanceof View)) return;
-        View parent = (View) p;
-        toLocal(root, parent, point);
-        point[0] += parent.getScrollX() - v.getLeft();
-        point[1] += parent.getScrollY() - v.getTop();
-        Matrix m = Skew.matrix(v), inverse = new Matrix();
-        if (!m.isIdentity() && m.invert(inverse)) inverse.mapPoints(point);
     }
 
     /**

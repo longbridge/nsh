@@ -477,7 +477,8 @@ impl Out {
     }
 }
 
-/// `events` as the names of their props: `["onPress", ...]`.
+/// `events` as the names of their props: `["onPress", ...]`, and
+/// `"firstMove"` ([`EventMask::first_move`]).
 fn push_events(s: &mut String, events: EventMask) {
     s.push('[');
     let mut first = true;
@@ -489,6 +490,13 @@ fn push_events(s: &mut String, events: EventMask) {
             first = false;
             push_str(s, kind.prop_name());
         }
+    }
+    if events.first_move() {
+        s.push_str(if first {
+            "\"firstMove\""
+        } else {
+            ",\"firstMove\""
+        });
     }
     s.push(']');
 }

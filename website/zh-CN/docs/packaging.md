@@ -904,6 +904,7 @@ nsh package --target windows --format msix --sign cert.pfx  # 签名后可在 St
 | `id` | 安装程序的 AppId、开始菜单快捷方式的 AppUserModelID | 用于在任务栏中归组应用的窗口，并在通知中标识应用；相同 id 的新版安装程序会升级已安装的应用。保持不变。 |
 | `name` | `<Name>.exe`、安装目录和开始菜单项 | |
 | `version` | 安装程序的版本和“已安装的应用”中的条目 | 必须是 semver，并且要递增才能[自我更新](./app-updates.md)。 |
+| `windows.publisherDisplayName` | “已安装的应用”条目中的发布者 | 默认为 `name`。[MSIX](#msix) 显示的也是它。 |
 | `icon`（或 `icon.windows`） | 嵌入 `<Name>.exe`，并写为 `nsh\icon.ico` | 在 Windows 上打包：只有 Windows 能嵌入图标（[图标](./packaging.md#icons)）。 |
 
 #### 构建

@@ -571,7 +571,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn remeasure_changed_texts(&mut self) {
         let changed = std::mem::take(&mut self.remeasure);
         if self.text_engine.prepares_in_batches() {
-            let mut unknown = Vec::new();
+            let mut unknown: Vec<(LayoutId, Option<Points>)> = Vec::new();
             for &(layout, measured_in) in &changed {
                 let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) else {
                     continue;
@@ -584,10 +584,10 @@ impl<M: TextEngine> Core<M> {
                         .is_some()
                 });
                 if !known && !cx.deferred && cx.prepared.is_none() && !cx.text.text.is_empty() {
-                    unknown.push(layout);
+                    unknown.push((layout, measured_in.flatten().map(Points)));
                 }
             }
-            self.prepare_texts(unknown);
+            self.prepare_texts_with_widths(unknown);
         }
         for (layout, _) in changed {
             let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
