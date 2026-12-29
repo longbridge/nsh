@@ -371,6 +371,8 @@ fn the_set_declares_the_library() {
         "selectionLimit",
         "\"livePhotos\"",
         "deselect(",
+        "pickVideo(): Promise<PickedVideo | null>",
+        "duration: number",
     ] {
         assert!(ts.contains(declared), "{declared} is not declared:\n{ts}");
     }
@@ -501,6 +503,74 @@ fn a_picked_photo_is_prepared_as_requested() {
     assert_eq!(error.message, "the provider failed");
     let error = ready(load_picked("no-such-id", request)).unwrap_err();
     assert_eq!(error.code.as_deref(), Some(NOT_FOUND));
+}
+
+/// A library whose picker gives `0`, whatever access it has.
+struct TestVideos(Option<PickedVideo>);
+
+impl PhotosBackend for TestVideos {
+    fn access(&self) -> Access {
+        Access::Denied
+    }
+
+    fn request_access(&self) -> AccessFuture {
+        Box::pin(std::future::ready(Access::Denied))
+    }
+
+    fn recent(&self, _: u32) -> PhotosFuture<Vec<Asset>> {
+        unreachable!("not asked")
+    }
+
+    fn thumbnail(&self, _: String, _: PhotoRequest) -> PhotosFuture<PickedFile> {
+        unreachable!("not asked")
+    }
+
+    fn load(&self, _: String, _: PhotoRequest) -> PhotosFuture<PickedFile> {
+        unreachable!("not asked")
+    }
+
+    fn pick_video(&self) -> PhotosFuture<Option<PickedVideo>> {
+        Box::pin(std::future::ready(Ok(self.0.clone())))
+    }
+}
+
+#[test]
+fn a_picked_video_needs_no_access_and_shares_its_bytes() {
+    let _turn = BACKEND_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let data = ImageData::from(b"a clip".to_vec());
+    let mut file = PickedFile::default();
+    file.name = "IMG_0042.MOV".into();
+    file.data = data.clone();
+    file.size = size(1080, 1920);
+    let video = PickedVideo::new(file, std::time::Duration::from_millis(1500));
+    set_backend(Some(Arc::new(TestVideos(Some(video)))));
+    let picked = ready(pick_video()).unwrap().unwrap();
+    // The user cancels.
+    set_backend(Some(Arc::new(TestVideos(None))));
+    let cancelled = ready(pick_video()).unwrap();
+    // A backend made before videos were picked.
+    set_backend(Some(TestLibrary::new(Access::Full, 1)));
+    let error = ready(pick_video()).unwrap_err();
+    set_backend(None);
+
+    assert_eq!(picked.file.name, "IMG_0042.MOV");
+    assert_eq!(picked.file.mime, "video/quicktime");
+    assert_eq!(picked.file.len, 6);
+    assert_eq!(picked.file.size, size(1080, 1920));
+    assert_eq!(picked.duration.as_secs_f64(), 1.5);
+    // Equal when shared: no byte was copied.
+    assert_eq!(picked.file.data, data);
+    assert_eq!(cancelled, None);
+    assert_eq!(error.code.as_deref(), Some(UNAVAILABLE));
+}
+
+#[cfg(not(target_os = "ios"))]
+#[test]
+fn videos_are_picked_on_ios_only() {
+    let _turn = BACKEND_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    set_backend(None);
+    let error = ready(pick_video()).unwrap_err();
+    assert_eq!(error.code.as_deref(), Some(UNAVAILABLE));
 }
 
 #[cfg(not(target_os = "ios"))]

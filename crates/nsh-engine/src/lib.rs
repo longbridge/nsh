@@ -7312,7 +7312,15 @@ fn handle_in_app_points<M: TextEngine>(
                     *view == id && *kind == event
                 };
                 match state.mouse_moves.iter_mut().find(same) {
-                    Some((_, _, pending)) => *pending = payload,
+                    Some((_, _, pending)) => {
+                        // The mouse moved, if it did in one of the two.
+                        if let EventPayload::Mouse(before) = pending
+                            && let EventPayload::Mouse(mouse) = &mut payload
+                        {
+                            mouse.at_rest &= before.at_rest;
+                        }
+                        *pending = payload;
+                    }
                     None => state.mouse_moves.push((id, event, payload)),
                 }
                 return true;
@@ -7734,11 +7742,12 @@ fn trace_phases(phases: &nsh_core::CommitPhases) -> String {
 fn trace_work(work: &nsh_core::WorkCounts) -> String {
     format!(
         "work: layouts {} computed / {} cached, texts {} measured / {} cached, \
-         class styles {} resolved / {} cached, {} list cells bound",
+         {} typeset, class styles {} resolved / {} cached, {} list cells bound",
         work.layouts,
         work.layout_cache_hits,
         work.text_measures,
         work.text_cache_hits,
+        work.text_prepares,
         work.style_cache_misses,
         work.style_cache_hits,
         work.list_binds,

@@ -280,7 +280,8 @@
   Every backend answers once with the root `Pick` event, `EventPayload::Picked { id, files }`, the bytes in
   `ImageData` (no base64 anywhere); the core cuts the list to the limit and fills in sizes, types and file extensions
   from the bytes (`PickedFile::fill_in`, `imagesize`), and `nsh-js` makes each a `File` over a `Blob` sharing those
-  bytes, so `URL.createObjectURL(file)` shows it in an `Image` and `fetch` / `FormData` upload it without a copy in JS.
+  bytes, so `URL.createObjectURL(file)` shows it in an `Image` and `fetch` sends it as a body without a copy in memory
+  (`HttpBody::Shared`, which a `Network` must not copy whole); a `FormData` with it is encoded into bytes of its own.
   An embedder's `PickerBackend` (`EngineConfig::picker`) answers in place of the platform: no command is sent.
 - **Picked files** (`Picker.pickFiles`, `nsh_core::picker::FilePickRequest`): `Command::PickFiles` with a limit and the
   `file_dialog::FileFilter`s offered, gated by the same `picker` capability and answered by the same `Pick` event. The

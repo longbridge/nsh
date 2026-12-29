@@ -31,13 +31,14 @@
 //! while the overlay is in the view on a desktop; the pointer resting on it
 //! for the hint's delay shows the hint (a task of the components' executor
 //! wakes the engine then), the pointer leaving or pressing it hides it, as
-//! GPUI's tooltips do. Once the pointer showed one, it moves on without
-//! waiting: the pointer coming to an anchor within the hint's grace period
-//! after it left one whose hint it showed, or while one it showed is still
-//! in the view, shows it at once ([`Core::hint_skips_delay`],
-//! `gpui-base`'s `TooltipDefaults` grace period, Radix's
-//! `skipDelayDuration`); a press on an anchor ends the period, and the
-//! focus starts none. In every idiom the focus the keyboard moved
+//! GPUI's tooltips do. An anchor the content brings under the pointer waits
+//! for the pointer to move ([`Overlays::resting`]). Once the pointer showed
+//! one, it moves on without waiting: the pointer coming to an anchor within
+//! the hint's grace period after it left one whose hint it showed, or while
+//! one it showed is still in the view, shows it at once
+//! ([`Core::hint_skips_delay`], `gpui-base`'s `TooltipDefaults` grace
+//! period, Radix's `skipDelayDuration`); a press on an anchor ends the
+//! period, and the focus starts none. In every idiom the focus the keyboard moved
 //! shows it too, as WAI-ARIA's tooltips: the focus that Tab, an arrow, a
 //! shortcut or the app's `focus()` after a key brought to its anchor (or
 //! into it, outside an overlay, the nearest hint's) shows it at once until
@@ -59,8 +60,8 @@ use taffy::NodeId as LayoutId;
 
 use super::{Core, Key, Kind, NO_KEY, definite};
 use crate::{
-    ContextMenuEvent, EventKind, EventPayload, NodeId, PayloadValue, PointerType, Prop, ROOT_ID,
-    Tag, TextEngine, TouchEvent, TouchPhase,
+    ContextMenuEvent, EventKind, EventPayload, MouseEvent, NodeId, PayloadValue, PointerType, Prop,
+    ROOT_ID, Tag, TextEngine, TouchEvent, TouchPhase,
     element::{
         HintReason,
         task::{Action, Task, act_after},
@@ -318,6 +319,10 @@ pub(super) struct Overlays {
     /// leaves the child, or the child stops listening to it:
     /// [`Core::sync_hovered_anchors`]).
     pub(super) hovered_anchors: Vec<Key>,
+    /// The anchors the content brought under the pointer at rest: nobody
+    /// points at them, so their hints wait for its first move on them, which
+    /// the platforms tell ([`crate::input::MouseRest`]).
+    pub(super) resting: Vec<NodeId>,
     /// The cut text the pointer is on, with the hint made for it
     /// (`cut_text.rs`).
     pub(super) cut_text: Option<super::cut_text::CutText>,
@@ -1744,15 +1749,57 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The pointer came over node `id`, moved on it or left it (`kind`), at
-    /// `at` in its root view: the hints it anchors wait for it to rest, or
-    /// hide. A hint on a link of a text follows the pointer while it waits,
-    /// so it shows below where the pointer rests, as the systems' tooltips
-    /// do, not where it happened to come over the link's line.
-    pub(super) fn overlay_hover(&mut self, id: NodeId, kind: EventKind, at: Option<Point<Points>>) {
+    /// The pointer (`mouse`) came over node `id`, moved on it or left it
+    /// (`kind`): the hints it anchors wait for it to rest, or hide. When the
+    /// content came under the pointer instead, they wait for it to move first,
+    /// as Radix's and GPUI's tooltips do: a scroll or an update under a pointer
+    /// left somewhere brings up none. A hint on a link of a text follows the
+    /// pointer while it waits, so it shows below where the pointer rests, as
+    /// the systems' tooltips do, not where it happened to come over the link's
+    /// line.
+    pub(super) fn overlay_hover(
+        &mut self,
+        id: NodeId,
+        mut kind: EventKind,
+        mouse: Option<&MouseEvent>,
+    ) {
         let Ok(anchor) = self.key(id) else {
             return;
         };
+        if self.nodes[anchor as usize].overlay_watched & (watch::HINT | watch::CUT) == 0
+            && !self.has_cut_text(id)
+        {
+            return;
+        }
+        let at = mouse.map(|m| m.page_position);
+        let at_rest = kind != EventKind::MouseLeave && mouse.is_some_and(|m| m.at_rest);
+        if let Some(i) = self.overlay_state.resting.iter().position(|&r| r == id) {
+            if at_rest {
+                return;
+            }
+            self.overlay_state.resting.swap_remove(i);
+            // A drag does not point at what it crosses. The platforms tell no
+            // press on a cut text, so its wait ends here.
+            let held = mouse.is_some_and(|m| m.pressed_button.is_some());
+            if kind == EventKind::MouseLeave || held {
+                return;
+            }
+            // Its first move is what brings the pointer over the node.
+            kind = EventKind::MouseEnter;
+        } else if kind == EventKind::MouseEnter
+            && at_rest
+            // An anchor put back in the page under the pointer is entered
+            // again without a leave: its hint waits or shows already.
+            && !self.overlay_state.hovered_anchors.contains(&anchor)
+            && !self.has_cut_text(id)
+        {
+            // Those that went meanwhile told nothing.
+            let mut resting = std::mem::take(&mut self.overlay_state.resting);
+            resting.retain(|&r| self.key(r).is_ok());
+            resting.push(id);
+            self.overlay_state.resting = resting;
+            return;
+        }
         if kind == EventKind::MouseEnter {
             self.show_cut_text(anchor);
         }
@@ -2035,7 +2082,15 @@ impl<M: TextEngine> Core<M> {
     /// pointer shows or waits for hides, as the systems' tooltips do on a
     /// click. It shows again only once the pointer comes to an anchor anew.
     /// A hint the keyboard focus shows stays.
-    pub(super) fn overlay_pressed(&mut self) {
+    pub(super) fn overlay_pressed(&mut self, press: &EventPayload) {
+        // A key presses what has the focus, not what is under the pointer.
+        let by_key = match press {
+            EventPayload::ContextMenu(menu) => menu.pointer_type.is_none(),
+            press => matches!(press, EventPayload::None),
+        };
+        if !by_key {
+            self.overlay_state.resting.clear();
+        }
         if self.overlay_state.active_hints.is_empty() {
             return;
         }
@@ -2630,6 +2685,7 @@ impl<M: TextEngine> Core<M> {
         if touch.phase != TouchPhase::Start {
             return;
         }
+        self.overlay_state.resting.clear();
         if !self.overlay_state.hinting.is_empty() {
             self.hint_touches(touch);
         }
@@ -3093,33 +3149,16 @@ impl<M: TextEngine> Core<M> {
                 },
             }),
             OverlayAnchor::Bounds(bounds) => Some(bounds),
-            OverlayAnchor::Node(id) => self.measure(id).map(|m| Bounds {
-                origin: m.page,
-                size: m.frame.size,
-            }),
+            OverlayAnchor::Node(id) => self.shown_bounds(id),
             OverlayAnchor::Content(id) => self.content_bounds(self.content_anchor(id)),
             OverlayAnchor::Beside { node, edges } => {
-                match (self.measure(node), self.measure(edges)) {
+                match (self.shown_bounds(node), self.shown_bounds(edges)) {
                     (Some(n), Some(e)) => Some(if config.placement.is_horizontal() {
-                        rect(
-                            e.page.x.0,
-                            n.page.y.0,
-                            e.frame.size.width.0,
-                            n.frame.size.height.0,
-                        )
+                        rect(e.origin.x.0, n.origin.y.0, e.size.width.0, n.size.height.0)
                     } else {
-                        rect(
-                            n.page.x.0,
-                            e.page.y.0,
-                            n.frame.size.width.0,
-                            e.frame.size.height.0,
-                        )
+                        rect(n.origin.x.0, e.origin.y.0, n.size.width.0, e.size.height.0)
                     }),
-                    (Some(n), None) => Some(Bounds {
-                        origin: n.page,
-                        size: n.frame.size,
-                    }),
-                    _ => None,
+                    (n, _) => n,
                 }
             }
         };
@@ -3750,37 +3789,41 @@ impl<M: TextEngine> Core<M> {
         size: Size<Points>,
     ) -> Option<Bounds<Points>> {
         let cover = config.cover?;
-        let inner = self.measure(cover)?;
+        let inner = self.key(cover).ok()?;
+        let (shown, _) = self.shown(inner)?;
         // Its frame in its parent: a scroll moves the parent's content,
         // not this; a row inserted before it does. Its size too: placed
         // while the overlay's own frame is out, the view still has its
         // former one (its frame comes out after), and the end of the
         // commit, which places the overlay again, must not keep that.
-        let place = inner.frame;
+        let place = self.nodes[inner as usize].frame;
         if let Some((at, kept, was)) = self.overlay(key)?.covered
             && kept == size
             && was == place
         {
             return Some(at);
         }
-        let id = self.nodes[key as usize].id;
-        let outer = self.measure(id)?;
+        let (outer, _) = self.shown(key)?;
         let at = Bounds {
-            origin: point(inner.page.x - outer.page.x, inner.page.y - outer.page.y),
-            size: inner.frame.size,
+            origin: point(
+                shown.origin.x - outer.origin.x,
+                shown.origin.y - outer.origin.y,
+            ),
+            size: shown.size,
         };
         self.overlay_mut(key)?.covered = Some((at, size, place));
         Some(at)
     }
 
-    /// The box around what view `id` draws in its root view: around its
+    /// The box around what view `id` draws in its root view, as large as
+    /// it shows there ([`Self::shown_bounds`]): around its
     /// children's frames, or its own while it has none (laid out ones only).
     /// Only along an axis its style leaves the size `auto` (a wrapper its
     /// parent stretches): along one it sets (a trigger 28 points tall with
     /// its label centered), its own box is what shows.
     fn content_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
-        let own = self.measure(id)?;
         let key = self.key(id).ok()?;
+        let (own, zoom) = self.shown(key)?;
         let mut out: Option<(f32, f32, f32, f32)> = None;
         let count = self.nodes[key as usize].children.len();
         for i in 0..count {
@@ -3792,11 +3835,11 @@ impl<M: TextEngine> Core<M> {
             if n.is_overlay() || n.layout.is_none() {
                 continue;
             }
-            let Some(m) = self.measure(n.id) else {
+            let Some((shown, _)) = self.shown(c) else {
                 continue;
             };
-            let (x0, y0) = (m.page.x.0, m.page.y.0);
-            let (x1, y1) = (x0 + m.frame.size.width.0, y0 + m.frame.size.height.0);
+            let (x0, y0) = (shown.origin.x.0, shown.origin.y.0);
+            let (x1, y1) = (shown.right().0, shown.bottom().0);
             out = Some(match out {
                 None => (x0, y0, x1, y1),
                 Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
@@ -3807,33 +3850,29 @@ impl<M: TextEngine> Core<M> {
             // around them (a trigger draws those too), within its frame.
             Some((x0, y0, x1, y1)) => {
                 let l = self.rounded_layout(self.nodes[key as usize].layout?);
-                let (left, top) = (own.page.x.0, own.page.y.0);
-                let (right, bottom) =
-                    (left + own.frame.size.width.0, top + own.frame.size.height.0);
+                let (left, top) = (own.origin.x.0, own.origin.y.0);
+                let (right, bottom) = (own.right().0, own.bottom().0);
                 let size = self.layout.style(self.nodes[key as usize].layout?).size;
                 let auto = taffy::Dimension::auto();
                 let (x0, x1) = if size.width == auto {
                     (
-                        (x0 - l.padding.left - l.border.left).max(left),
-                        (x1 + l.padding.right + l.border.right).min(right),
+                        (x0 - (l.padding.left + l.border.left) * zoom).max(left),
+                        (x1 + (l.padding.right + l.border.right) * zoom).min(right),
                     )
                 } else {
                     (left, right)
                 };
                 let (y0, y1) = if size.height == auto {
                     (
-                        (y0 - l.padding.top - l.border.top).max(top),
-                        (y1 + l.padding.bottom + l.border.bottom).min(bottom),
+                        (y0 - (l.padding.top + l.border.top) * zoom).max(top),
+                        (y1 + (l.padding.bottom + l.border.bottom) * zoom).min(bottom),
                     )
                 } else {
                     (top, bottom)
                 };
                 rect(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
             }
-            None => Bounds {
-                origin: own.page,
-                size: own.frame.size,
-            },
+            None => own,
         })
     }
 

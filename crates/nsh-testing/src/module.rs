@@ -25,7 +25,7 @@ use nsh_core::{
     host_channel::ModuleFake,
     prelude::*,
 };
-use nsh_engine::{HostCall, HostChannel, HttpBody, HttpRequest};
+use nsh_engine::{HostCall, HostChannel, HttpRequest};
 
 use crate::{
     MemoryStorage,
@@ -1757,7 +1757,7 @@ impl From<nsh_dev::protocol::ViewLayout> for ViewLayout {
     }
 }
 
-/// A view's frame in the window's points (`app.layoutTree`).
+/// A view's frame in the root's points (`app.layoutTree`).
 #[derive(Debug, Clone, PartialEq, JsObject)]
 #[non_exhaustive]
 pub struct LayoutFrame {
@@ -2143,10 +2143,8 @@ impl From<&HttpRequest> for StubRequest {
             method: request.method.clone(),
             url: request.url.clone(),
             headers: Entries(request.headers.iter().cloned().collect()),
-            body: match &request.body {
-                HttpBody::Bytes(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
-                _ => None,
-            },
+            body: (request.body.as_bytes())
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
         }
     }
 }
@@ -3222,7 +3220,7 @@ impl App {
     }
 
     /// The views on screen as a tree, for layout checks: each node has its
-    /// `type`, `testID` (absent without one), `frame` in the window's
+    /// `type`, `testID` (absent without one), `frame` in the root's
     /// points, `hidden`, `clipped` and the nodes inside it (`children`).
     /// Styles are not here: read them with `viewStyle` and `spanStyle`.
     pub fn layout_tree(&self) -> Result<Vec<LayoutTreeNode>, JsError> {

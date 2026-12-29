@@ -243,7 +243,7 @@ and the catalog's workflow dispatches
 `/effects` (`src/components/EffectsWall.astro`, `EffectDetail.astro`) shows motion
 and visual effects from the catalog in
 [`longbridge/nsh-effects`](https://github.com/longbridge/nsh-effects): one folder per
-effect with its source (`App.tsx`), what its page says (`effect.json`) and its media,
+effect with its source (`App.tsx`), what its page says (`effect.json`), the brief its "Copy prompt" copies (`prompt.md`) and its media,
 the wall's order (`order.json`) and the photographs the effects share. What an effect
 has to have is described and checked there; its README tells how to add one.
 `src/lib/effects.ts` reads the catalog. For a local preview, clone it next to this

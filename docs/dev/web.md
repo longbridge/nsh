@@ -1030,8 +1030,9 @@ browsers' touches into what phones report:
   the view scrolls or the mouse reaches its draggable thumb and fades 700 ms after.   The thumb runs along the part of the view the scroll views and clips around it leave in sight, so a horizontal
   scroll view taller than the vertical one it is in (an `Editor`'s lines) keeps its bar at the bottom of the
   viewport; unnested views skip ancestor layout reads (`_clips` tracked on style/create), and nested updates walk
-  only live scroll views (`scrolls`) with reads batched before writes. A built-in bar is translated to that same
-  visible part.
+  only live scroll views (`scrolls`) with reads batched before writes. That part is measured in the view's own layout
+  pixels (`barScale`), so a bar placed while a transform scales the view (a dialog zooming in) is on its edge once
+  the animation ends. A built-in bar is translated to that same visible part.
   Hovering content leaves its visibility and fade timer unchanged. Views along one axis with `scrollbar`, and
   horizontal ones always, have one. A mouse press within 12 px of the edge on the thumb, faded or not, drags it
   (`grabBar`: `onScrollDragStart` / `EndDrag`, snapping off while it is held, a snapping view then settles on the
@@ -1356,8 +1357,8 @@ list isolates that z-index (`nsh-sticky`): as natively, a sticky cell never cove
 bar the content scrolls under. The next sticky cell's track starts where it pushes the cell out, the last one's ends
 with the content, and a cell no longer sticky goes back to its frame (a cell with the focus in it keeps it both ways:
 `placeFocused`, which also puts the offsets back where Chromium's `moveBefore` scrolled to the focus). A `bottom` / `right` sticky cell's track instead
-runs from its containing block's start to its place, led by a spacer to that place, and the cell sticks with
-`bottom` / `right`; its range travels backwards (`placeTrack`). Entering a track cancels any frame
+runs from its containing block's start to its place, the cell rests at its end (`nsh-track-bottom`, `nsh-track-right`)
+and sticks with `bottom` / `right`; its range travels backwards (`placeTrack`). Entering a track cancels any frame
 animation already running on the cell, so its content coordinates cannot override the sticky insets. The cells of a
 list in the scroll view's viewport (`viewport="parent"`) are in that list: their tracks go there, the list isolates
 their z-index, and their insets add where the list is in the scroll view's content (`trackOrigin`, the frames
@@ -1445,8 +1446,10 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
 - **Web views** are `<iframe>`s. HTML loads as `srcdoc` in a sandbox without `allow-same-origin` (an origin of its
   own: it cannot reach the player's page), after a bridge script (`webBridge`): the first message from the player
   carrying a random token hands it a `MessageChannel` port, over which `window.nsh.postMessage` reaches
-  `onMessage` and `injectJavaScript` and `goBack` / `goForward` run; the page's own `message` listeners never see that
-  message. The injected scripts are `<script>`s at the start and end (after a doctype). A source that comes before
+  `onMessage` and the ref's `postMessage` the page (the bridge dispatches it as a `message` event, whose `isTrusted` is `false` as on the native backends), and
+  `injectJavaScript` and `goBack` / `goForward` run; the page's own `message` listeners never see that
+  message. The frame may show another site's page by the time the app posts: only the HTML's bridge sends the token
+  back, and until it does what the app sends is kept (the last 1000), also from before the HTML has loaded. The injected scripts are `<script>`s at the start and end (after a doctype). A source that comes before
   a first page has loaded gets a new `<iframe>` over the last one, which goes as the new page comes in (`op_web`):
   Chrome drops a navigation that starts as the first page commits in a process of its own, and that page stays.
   A URL loads as it is, keeping
