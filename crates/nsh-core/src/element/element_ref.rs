@@ -482,9 +482,11 @@ impl ElementRef {
     ///
     /// `known` is the scale the caller goes by now. `handler` hears each one
     /// that differs from what it knows, in the batch that changes it, until
-    /// the current owner is disposed. The ref keeps `handler`, so what it
-    /// captures must not keep the ref's target alive, as an element that
-    /// carries the ref does: neither would be freed. The ref itself is a
+    /// the current owner is disposed. The ref keeps `handler` until then, so
+    /// what it captures should not keep the ref's target alive, as an element
+    /// that carries the ref does: a watch that does not end would free
+    /// neither. That is one made without an owner, and one still there when
+    /// the whole surface goes, which runs no cleanups. The ref itself is a
     /// handle and may be captured.
     #[doc(hidden)]
     pub fn watch_shown_scale(&self, known: f32, handler: impl Fn(f32) + 'static) {

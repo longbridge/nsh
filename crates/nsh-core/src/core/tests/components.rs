@@ -4239,10 +4239,50 @@ fn ManyWatched() -> impl IntoElement {
     view()
 }
 
+/// The scale view `id` shows at, worked out here from the tree alone: the
+/// zooms of the scroll views around it, up to a view fixed to the window; 1
+/// out of the tree.
+fn zooms_around(core: &Core<FakeEngine>, id: NodeId) -> f32 {
+    let mut key = core.key(id).unwrap();
+    let (mut scale, mut fixed) = (1.0, false);
+    while key != core.root {
+        let node = &core.nodes[key as usize];
+        if node.parent == NO_KEY {
+            return 1.0;
+        }
+        fixed |= node.fixed_view;
+        key = node.parent;
+        if let Some(scroll) = &core.nodes[key as usize].scroll
+            && !fixed
+        {
+            scale *= scroll.zoom;
+        }
+    }
+    scale
+}
+
+/// The view `out` places out from the element carrying `target`, or the
+/// outermost below the root.
+fn view_around(
+    core: &Core<FakeEngine>,
+    target: &crate::element::RefTarget,
+    out: u64,
+) -> Option<NodeId> {
+    let mut key = core.key(target.node()?).unwrap();
+    for _ in 0..out {
+        let parent = core.nodes[key as usize].parent;
+        if parent == NO_KEY || parent == core.root {
+            break;
+        }
+        key = parent;
+    }
+    Some(core.nodes[key as usize].id)
+}
+
 /// Views that come, move, are fixed to the window, go and are made again, at
 /// once or later, refs that go from one to another, watches that start and
-/// end, and zooms, some of each in a round: after it each watch holds what
-/// looking at all of them again gives.
+/// end, and zooms, some of each in a round: after it each watch holds the
+/// zooms around its element.
 #[test]
 fn scale_watches_hold_what_looking_at_all_again_gives() {
     const PAGES: std::ops::Range<NodeId> = 9_000..9_003;
@@ -4271,8 +4311,18 @@ fn scale_watches_hold_what_looking_at_all_again_gives() {
         },
     };
     apply(&mut core, (PAGES.start..VIEWS.end).map(create).collect());
-    let (mut told, mut reordered, mut left) = (0, 0, 0);
+    let scales = |core: &Core<FakeEngine>| -> Vec<f32> {
+        let scale = |id| zooms_around(core, id);
+        let nodes = targets.iter().map(|target| target.node());
+        nodes.map(|node| node.map_or(1.0, scale)).collect()
+    };
+    let mut last = scales(&core);
+    // How many scales a round changed, and in how many rounds a release and
+    // a view fixed or no longer so changed one.
+    let (mut changed, mut by_release, mut by_fixed) = (0, 0, 0);
+    let mut reordered = 0;
     for round in 0..6_000 {
+        let mut released = [false; 6];
         for _ in 0..=below(4) {
             let id = PAGES.start + below(13) as NodeId;
             if core.key(id).is_err() {
@@ -4294,8 +4344,18 @@ fn scale_watches_hold_what_looking_at_all_again_gives() {
                         reordered += 1;
                     }
                 }
-                // Into the page or a view that is not in it.
+                // Into the page or a view that is not in it. Half of the time
+                // one that is in nothing, or most would be.
                 1..5 => {
+                    let loose = |&id: &NodeId| {
+                        let key = core.key(id);
+                        key.is_ok_and(|key| core.nodes[key as usize].parent == NO_KEY)
+                    };
+                    let id = if below(2) == 0 {
+                        (PAGES.start..VIEWS.end).find(loose).unwrap_or(id)
+                    } else {
+                        id
+                    };
                     let into = PAGES.start + below(13) as NodeId;
                     let Ok(mut at) = core.key(into) else {
                         continue;
@@ -4304,11 +4364,8 @@ fn scale_watches_hold_what_looking_at_all_again_gives() {
                         at = core.nodes[at as usize].parent;
                     }
                     if at == NO_KEY {
-                        put(
-                            &mut core,
-                            id,
-                            Some(if below(3) == 0 { ROOT_ID } else { into }),
-                        );
+                        let page = PAGES.contains(&id) && below(4) != 0;
+                        put(&mut core, id, Some(if page { ROOT_ID } else { into }));
                     }
                 }
                 5 => {
@@ -4329,16 +4386,20 @@ fn scale_watches_hold_what_looking_at_all_again_gives() {
                 }
                 9 if below(2) == 0 => {
                     // Gone for good, what is in it left; another with its id
-                    // comes at once, or later.
+                    // comes at once, or later. One around a watched element.
+                    let target = &targets[below(6) as usize];
+                    let id = view_around(&core, target, below(3)).unwrap_or(id);
                     for target in targets.iter().filter(|t| t.node() == Some(id)) {
                         target.detach(id);
                     }
+                    let before = scales(&core);
                     if core.nodes[core.key(id).unwrap() as usize].parent != NO_KEY {
                         put(&mut core, id, None);
                     }
-                    let children = &core.nodes[core.key(id).unwrap() as usize].children;
-                    left += children.len();
                     apply(&mut core, vec![Op::Release { id }]);
+                    for (at, scale) in scales(&core).into_iter().enumerate() {
+                        released[at] |= scale != before[at];
+                    }
                     if below(2) == 0 {
                         apply(&mut core, vec![create(id)]);
                     }
@@ -4348,10 +4409,15 @@ fn scale_watches_hold_what_looking_at_all_again_gives() {
                     let twice = WATCHED_TWICE.get().unwrap();
                     twice.set(twice.get_untracked() ^ 1 << below(6));
                 }
-                10 if VIEWS.contains(&id) => {
-                    let position = ["fixed", "relative"][below(2) as usize];
-                    let position = [("position", StyleValue::Str(position))];
-                    apply(&mut core, vec![style_op(id, &position)]);
+                10 => {
+                    let target = &targets[below(6) as usize];
+                    let id = view_around(&core, target, below(3)).unwrap_or(id);
+                    if VIEWS.contains(&id) {
+                        let fixed = core.nodes[core.key(id).unwrap() as usize].fixed_view;
+                        let position = if fixed { "relative" } else { "fixed" };
+                        let position = [("position", StyleValue::Str(position))];
+                        apply(&mut core, vec![style_op(id, &position)]);
+                    }
                 }
                 _ => {
                     let page = PAGES.start + below(3) as NodeId;
@@ -4359,20 +4425,26 @@ fn scale_watches_hold_what_looking_at_all_again_gives() {
                 }
             }
         }
+        // Of the tree, the commit itself changes only which views are fixed.
+        let before = scales(&core);
         core.commit();
-        let watches = core.components.executor.watches.borrow();
-        for target in watches.scales.refs() {
-            let key = target.node().map(|id| core.key(id).unwrap());
-            let scale = key.map_or(1.0, |key| core.shown_scale(key));
-            told += usize::from(scale != 1.0);
+        let now = scales(&core);
+        for (target, &scale) in targets.iter().zip(&now) {
             for watch in target.scales().iter() {
                 assert_eq!(watch.last, scale, "round {round}");
             }
         }
+        // Those of the round, when it ends with another scale than it began.
+        let moved: Vec<_> = (0..6).filter(|&at| now[at] != last[at]).collect();
+        changed += moved.len();
+        by_release += usize::from(moved.iter().any(|&at| released[at]));
+        by_fixed += usize::from(moved.iter().any(|&at| now[at] != before[at]));
+        last = now;
     }
-    assert!(told > 1_000, "few were zoomed: {told}");
+    assert!(changed > 300, "few scales changed: {changed}");
+    assert!(by_release > 10, "few by a release: {by_release}");
+    assert!(by_fixed > 10, "few by a fixed view: {by_fixed}");
     assert!(reordered > 300, "few were reordered: {reordered}");
-    assert!(left > 100, "few were left: {left}");
 }
 
 /// A view is released and what is in it is not: the watched element is out of
