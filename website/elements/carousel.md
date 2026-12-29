@@ -231,8 +231,8 @@ animated, when the app keeps the `index` it had. Without `index` the carousel ke
 A slide's width is its own class's, so a row of cards is several slides in the viewport. Each slide is a snap point
 where it starts: the content rests with that slide where the first one rests, so a padding before the first is kept
 before each. At the end of the range the slides that cannot reach that place rest with the last one, and next stops
-there. `index` names the slide in the first place; the slides that rest with the last one show the same place, and a
-swipe there reports the first of them:
+there. `index` names the slide in the first place; the slides that rest with the last one show the same place. A
+swipe there from another place reports the first of them; the one that shows already stays:
 
 ```tsx
 <Carousel accessibilityLabel="Collections">

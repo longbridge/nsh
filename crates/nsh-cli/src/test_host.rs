@@ -427,6 +427,7 @@ pub(crate) fn serve(
 ) -> Result<DevServer, String> {
     serve_on(
         "127.0.0.1:0".parse().expect("an address"),
+        None,
         entry,
         options,
         release,
@@ -435,9 +436,11 @@ pub(crate) fn serve(
 }
 
 /// [`serve`] listening on `addr`: every interface for a physical iOS
-/// device, which reaches this machine over the local network.
+/// device, which reaches this machine over the local network and brings
+/// `token`.
 pub(crate) fn serve_on(
     addr: std::net::SocketAddr,
+    token: Option<&str>,
     entry: &Path,
     options: &HostOptions,
     release: bool,
@@ -468,34 +471,33 @@ pub(crate) fn serve_on(
         .and_then(|built| built.asset_root.clone())
         .unwrap_or_else(|| nsh_bundler::app_dir::app_dir_of(entry));
     let trace = options.trace.clone();
-    let server =
-        DevServer::start(
-            addr,
-            nsh_js::BYTECODE_VERSION,
-            Some(dir),
-            move |event| match event {
-                // The app's log lines, as `nsh run` shows them (a traced app's
-                // commit timings among them); the host's own coming and going
-                // is the test's business.
-                ClientEvent::Log(log) => {
-                    let level = match log.level {
-                        LogLevel::Error => log::Level::Error,
-                        LogLevel::Warn => log::Level::Warn,
-                        LogLevel::Info => log::Level::Info,
-                        LogLevel::Debug => log::Level::Debug,
-                        LogLevel::Trace => log::Level::Trace,
-                    };
-                    crate::logger::forward(level, &log.target, &log.message);
-                }
-                ClientEvent::Trace { items } => {
-                    if let Some(trace) = &trace {
-                        trace(items);
-                    }
-                }
-                _ => {}
-            },
-        )
-        .map_err(|e| format!("cannot start a dev server: {e}"))?;
+    let on_event = move |event| match event {
+        // The app's log lines, as `nsh run` shows them (a traced app's
+        // commit timings among them); the host's own coming and going
+        // is the test's business.
+        ClientEvent::Log(log) => {
+            let level = match log.level {
+                LogLevel::Error => log::Level::Error,
+                LogLevel::Warn => log::Level::Warn,
+                LogLevel::Info => log::Level::Info,
+                LogLevel::Debug => log::Level::Debug,
+                LogLevel::Trace => log::Level::Trace,
+            };
+            crate::logger::forward(level, &log.target, &log.message);
+        }
+        ClientEvent::Trace { items } => {
+            if let Some(trace) = &trace {
+                trace(items);
+            }
+        }
+        _ => {}
+    };
+    let bytecode = nsh_js::BYTECODE_VERSION;
+    let server = match token {
+        Some(token) => DevServer::start_with_host_token(addr, bytecode, Some(dir), token, on_event),
+        None => DevServer::start(addr, bytecode, Some(dir), on_event),
+    }
+    .map_err(|e| format!("cannot start a dev server: {e}"))?;
     server.serve_files(build::crate_assets().map(|a| (a.path, a.source)));
     server.test_session();
     // What the app starts with and what answers its requests: the test's.
