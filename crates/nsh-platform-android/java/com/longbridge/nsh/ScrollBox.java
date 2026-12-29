@@ -258,6 +258,7 @@ final class ScrollBox extends FrameLayout implements Node {
             if (scroller instanceof ZScroll) {
                 content.setScaleX(1);
                 content.setScaleY(1);
+                mounter.transformed(content, false);
                 content.setTranslationX(0);
                 content.setTranslationY(0);
                 mounter.zoom(id, 1);
@@ -2044,7 +2045,7 @@ final class ScrollBox extends FrameLayout implements Node {
             content.setPivotY(0);
             content.setScaleX(scale);
             content.setScaleY(scale);
-            if (scale != 1) mounter.transforms = true;
+            mounter.transformed(content, scale != 1);
             content.setTranslationX(offsetX(scale));
             content.setTranslationY(offsetY(scale));
             // The zoom changes the range: scaling the content alone does not draw the fades again.

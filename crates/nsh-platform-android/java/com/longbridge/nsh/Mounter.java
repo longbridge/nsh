@@ -1399,6 +1399,7 @@ final class Mounter {
                 if (before != null) index = group.indexOfChild(before);
             }
             add(group, child, index);
+            transformChanges++;
             if (focus != null && !focus.isFocused() && focus.isAttachedToWindow()) focus.requestFocus();
         } finally {
             moving = wasMoving;
@@ -1463,12 +1464,12 @@ final class Mounter {
         a.setStartDelay(t.delay);
         a.setInterpolator(tween(t, null, null));
         float alpha = v.getAlpha(), sx = v.getScaleX(), sy = v.getScaleY();
-        if (t.property == 1) transforms = true;
         a.addUpdateListener(x -> {
             float f = 1 - (float) x.getAnimatedValue();
             if (t.property == 1) {
                 v.setScaleX(sx * f);
                 v.setScaleY(sy * f);
+                transformed(v);
                 Skew.moved(v);
             } else {
                 v.setAlpha(alpha * f);
@@ -1556,9 +1557,9 @@ final class Mounter {
             if (v == null || v.getParent() == null) continue;
             float alpha = v.getAlpha(), sx = v.getScaleX(), sy = v.getScaleY();
             if (t.property == 1) {
-                transforms = true;
                 v.setScaleX(0);
                 v.setScaleY(0);
+                transformed(v, true);
             } else {
                 v.setAlpha(0);
             }
@@ -1577,6 +1578,7 @@ final class Mounter {
                     float bx = look.scaleX(mirror != 0 ? -sx : sx);
                     v.setScaleX((mirror != 0 ? -bx : bx) * f);
                     v.setScaleY(look.scaleY(sy) * f);
+                    transformed(v);
                     Skew.moved(v);
                 } else {
                     v.setAlpha(look.alpha(alpha) * f);
@@ -2588,7 +2590,7 @@ final class Mounter {
         v.setRotation(back * turn);
         v.setRotationX(turnX);
         v.setRotationY(back * turnY);
-        if (mirror != 0 || sx != 1 || sy != 1 || turn != 0 || turnX != 0 || turnY != 0 || skew != 0) transforms = true;
+        transformed(v, mirror != 0 || sx != 1 || sy != 1 || turn != 0 || turnX != 0 || turnY != 0 || skew != 0);
         setPerspective(v, look.perspective(d.perspective));
         // A sticky cell's translation is where its scroll view pins it: pin it
         // again over the style's. The first batch sets a cell's style after
@@ -3221,8 +3223,6 @@ final class Mounter {
     /** Sets animated transform property `prop` of `v`, its accessibility report held ({@link #animating}). */
     private void transform(View v, int prop, float value) {
         animating = v;
-        // 3 to 5 scale, the others above 2 turn.
-        if (prop > 2 && value != (prop < 6 ? 1 : 0)) transforms = true;
         try {
             switch (prop) {
                 case 1: v.setTranslationX((mirror(v) == 2 ? -1 : 1) * value * density); break;
@@ -3237,6 +3237,11 @@ final class Mounter {
             }
         } finally {
             animating = null;
+        }
+        // 3 to 5 scale, the others above 2 turn. Back at rest in this one, it may still be transformed by another.
+        if (prop > 2) {
+            if (value != (prop < 6 ? 1 : 0)) transformed(v, true);
+            else transformed(v);
         }
     }
 
@@ -3268,7 +3273,7 @@ final class Mounter {
             case 13: {
                 Decor decor = decor(v);
                 if (decor != null) Skew.set(v, decor, value);
-                if (value != 0) transforms = true;
+                transformed(v);
                 break;
             }
             case 7: {
@@ -5254,11 +5259,41 @@ final class Mounter {
         return (events.get(id) & (1L << kind)) != 0;
     }
 
+    /** On a view that is scaled, turned or skewed now, which moving it is not ({@link #transformed(View, boolean)}). */
+    private static final int R_TRANSFORMED = 0x7f0e7f06;
+    /** Whether a view ever was: without one {@link #transformedIn} has nothing to look for. */
+    private boolean transforms;
+    /** Counts what may change {@link #transformedIn} for a view: a mark set or cleared, a view put into another. */
+    int transformChanges;
+
+    /** Marks {@code v} as scaled, turned or skewed, or as no longer so. */
+    void transformed(View v, boolean is) {
+        if (is == (v.getTag(R_TRANSFORMED) != null)) return;
+        v.setTag(R_TRANSFORMED, is ? Boolean.TRUE : null);
+        transforms = true;
+        transformChanges++;
+    }
+
+    /** Marks {@code v} as its properties say. */
+    void transformed(View v) {
+        transformed(v, v.getScaleX() != 1 || v.getScaleY() != 1 || v.getRotation() != 0 || v.getRotationX() != 0
+                || v.getRotationY() != 0 || Skew.of(v) != 0);
+    }
+
     /**
-     * Whether a view was ever scaled, turned or skewed, which moving it is not. Until then a view's corner places the
-     * touches in it ({@link TouchTracker}).
+     * Whether {@code view} or a view around it, inside {@code top} (null: the window), is scaled, turned or skewed. If
+     * not, the distance between their corners places a point of one in the other, which costs less than their matrices.
+     * It reads no property of a view, each a native call.
      */
-    boolean transforms;
+    boolean transformedIn(View view, View top) {
+        if (!transforms) return false;
+        for (View v = view; v != null && v != top; ) {
+            if (v.getTag(R_TRANSFORMED) != null) return true;
+            ViewParent parent = v.getParent();
+            v = parent instanceof View ? (View) parent : null;
+        }
+        return false;
+    }
 
     /** Whether a box that says its steps ({@link Box#saysSteps}) was ever mounted: most apps have none. */
     boolean steppers;

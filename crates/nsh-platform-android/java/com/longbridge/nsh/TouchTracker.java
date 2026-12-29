@@ -60,6 +60,9 @@ final class TouchTracker {
         /** Takes a point of the root into {@code view}, set by a report that says {@link #mapped}. */
         final Matrix into = new Matrix();
         boolean mapped;
+        /** Whether a transform is around {@code view}, as of {@link Mounter#transformChanges} {@link #asked}. */
+        boolean transformed;
+        int asked = -1;
     }
 
     /** Doubles per merged sample in {@link Tracked#history}. */
@@ -536,10 +539,8 @@ final class TouchTracker {
         int pathTotal = 0, sampleTotal = 0;
         float d = mounter.density;
         int[] rootAt = new int[2], at = new int[2];
-        // This runs for every move, so the matrices are for an app that has transformed a view. Without one, a view's
-        // corner says where a finger is in it.
-        boolean transforms = mounter.transforms, placed = false;
-        if (!transforms) root.getLocationInWindow(rootAt);
+        root.getLocationInWindow(rootAt);
+        boolean placed = false;
         for (int i = 0; i < n; i++) {
             Tracked t = tracked.get(i);
             ids[i] = t.id;
@@ -549,10 +550,14 @@ final class TouchTracker {
                 pathLengths[i] = t.path.length;
                 pathTotal += t.path.length;
             }
-            if (transforms) {
-                placed |= place(t);
-                if (!t.mapped) root.getLocationInWindow(rootAt);
+            // This runs for every move: a view's corner says where a finger is in it, and the matrices only where a
+            // transform is around it.
+            if (t.asked != mounter.transformChanges) {
+                t.asked = mounter.transformChanges;
+                t.transformed = mounter.transformedIn(t.view, root);
             }
+            t.mapped = t.transformed && place(t);
+            placed |= t.mapped;
             if (!t.mapped) t.view.getLocationInWindow(at);
             coords[i * 10] = t.x / d;
             coords[i * 10 + 1] = t.y / d;
@@ -601,8 +606,7 @@ final class TouchTracker {
      * view left the root under the finger: its corner says it then, as without transforms.
      */
     private boolean place(Tracked t) {
-        t.mapped = into(root, t.view, t.into);
-        if (!t.mapped) return false;
+        if (!into(root, t.view, t.into)) return false;
         point[0] = t.x;
         point[1] = t.y;
         t.into.mapPoints(point);

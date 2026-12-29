@@ -620,11 +620,11 @@ final class ModalHost {
         float scale = backPreview.scale(fade);
         float alpha = backPreview.alpha();
         java.util.ArrayList<BackPanel> panels = held();
-        if (scale != 1) mounter.transforms = true;
         for (int i = 0; i < panels.size(); i++) {
             BackPanel panel = panels.get(i);
             panel.pivot();
             panel.follow(translationY, scale, alpha);
+            mounter.transformed(panel.view);
         }
     }
 
@@ -689,7 +689,10 @@ final class ModalHost {
     private void resetBackTransform() {
         cancelBackSettle();
         backPreview.reset();
-        for (int i = 0; i < backHeld.size(); i++) backHeld.get(i).follow(0, 1, 1);
+        for (int i = 0; i < backHeld.size(); i++) {
+            backHeld.get(i).follow(0, 1, 1);
+            mounter.transformed(backHeld.get(i).view);
+        }
         backHeld.clear();
         mounter.backPreviews.remove(this);
     }
