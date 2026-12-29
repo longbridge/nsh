@@ -3908,7 +3908,8 @@ fn a_scale_watch_follows_zooms_retarget_and_detach_while_it_is_watched() {
     let [outer, inner] = scrolls[..] else {
         panic!("two scroll views: {scrolls:?}");
     };
-    let watched = |c: &Core<FakeEngine>| c.components.executor.watches.borrow().scales.len();
+    let watched =
+        |c: &Core<FakeEngine>| c.components.executor.watches.borrow().scales.refs().count();
     let shows = |c: &mut Core<FakeEngine>, what: &str| {
         let batch = c.commit().expect("the scale is told in the batch");
         assert!(
@@ -3993,9 +3994,14 @@ fn Watched() -> impl IntoElement {
 
 /// The scroll views of [`Watched`], the pane in each and its box.
 fn two_pages() -> (Core<FakeEngine>, [[NodeId; 3]; 2]) {
+    pages_of::<Watched>()
+}
+
+/// Those of a component that has them.
+fn pages_of<C: crate::element::Component<Props = ()>>() -> (Core<FakeEngine>, [[NodeId; 3]; 2]) {
     SCALES.take();
     let mut core = core();
-    core.mount_root(&crate::element::Root::new::<Watched>(|| ()));
+    core.mount_root(&crate::element::Root::new::<C>(|| ()));
     core.commit();
     let page = |scroll: &Node| {
         let pane = &core.nodes[scroll.children[0] as usize];
@@ -4012,6 +4018,13 @@ fn two_pages() -> (Core<FakeEngine>, [[NodeId; 3]; 2]) {
 fn heard(core: &mut Core<FakeEngine>) -> Vec<f32> {
     core.commit();
     SCALES.take()
+}
+
+/// The ref of the scale watch at `at`, the oldest first.
+fn scale_target(core: &Core<FakeEngine>, at: usize) -> crate::element::RefTarget {
+    let watches = core.components.executor.watches.borrow();
+    let target = watches.scales.refs().nth(at);
+    target.expect("a scale watch").clone()
 }
 
 /// Puts `child` into `parent`, or takes it out of the tree.
@@ -4102,6 +4115,292 @@ fn a_scale_watch_hears_its_element_leave_and_come_to_another_zoom() {
     assert_eq!(heard(&mut core), [2.0]);
 }
 
+/// Two zooming scroll views as [`Watched`]'s. The scale of the first's box is
+/// watched, from stage 1 on the second's too, and at stage 2 twice: each goes
+/// to [`SCALES`], with 10, 20 or 30 added.
+#[component]
+fn WatchedLater() -> impl IntoElement {
+    let stage = signal(0_u8);
+    DIRECTION_STAGE.set(Some(stage));
+    let (first, second) = (element_ref(), element_ref());
+    let page = |r| {
+        let pane = view().w(px(60.0)).h(px(20.0)).element_ref(r);
+        scroll().w(px(200.0)).h(px(100.0)).child(view().child(pane))
+    };
+    let say = |name: f32| {
+        move |scale| SCALES.with_borrow_mut(|heard: &mut Vec<f32>| heard.push(name + scale))
+    };
+    first.watch_shown_scale(1.0, say(10.0));
+    effect(move || {
+        let stage = stage.get();
+        if stage > 0 {
+            second.watch_shown_scale(1.0, say(20.0));
+        }
+        if stage > 1 {
+            second.watch_shown_scale(1.0, say(30.0));
+        }
+    });
+    view().child(page(&first)).child(page(&second))
+}
+
+/// A watch that is new looks at its own element only, and what moves at what
+/// is in it: together in a round, whichever comes first, each is told.
+#[test]
+fn a_new_scale_watch_and_what_moves_in_the_same_round_are_both_told() {
+    type Pages = [[NodeId; 3]; 2];
+    type Act = fn(&mut Core<FakeEngine>, Pages);
+    let acts: [(Act, f32); 4] = [
+        (|core, [[first, ..], _]| core.set_zoom(first, 4.0), 14.0),
+        (|core, [[_, pane, _], _]| put(core, pane, None), 11.0),
+        (
+            |core, [[_, pane, _], [_, other, _]]| put(core, pane, Some(other)),
+            13.0,
+        ),
+        (
+            |core, [[first, pane, _], [second, ..]]| {
+                put(core, pane, None);
+                put(core, pane, Some(second));
+                core.set_zoom(first, 5.0);
+            },
+            13.0,
+        ),
+    ];
+    let watch = |core: &mut Core<FakeEngine>, stage| {
+        let _entered = core.components.runtime.enter();
+        DIRECTION_STAGE.get().unwrap().set(stage);
+    };
+    for (act, told) in acts {
+        for watch_first in [true, false] {
+            let (mut core, pages) = pages_of::<WatchedLater>();
+            core.set_zoom(pages[0][0], 2.0);
+            core.set_zoom(pages[1][0], 3.0);
+            assert_eq!(heard(&mut core), [12.0]);
+            if watch_first {
+                watch(&mut core, 2);
+                act(&mut core, pages);
+            } else {
+                act(&mut core, pages);
+                watch(&mut core, 2);
+            }
+            let mut all = heard(&mut core);
+            all.sort_by(f32::total_cmp);
+            assert_eq!(all, [told, 23.0, 33.0], "the watch first: {watch_first}");
+            assert!(heard(&mut core).is_empty());
+        }
+    }
+}
+
+/// A row that comes into a zoomed page looks at its own elements, however many
+/// the page has.
+#[test]
+fn a_new_scale_watch_and_a_ref_that_goes_elsewhere_look_alone() {
+    let (mut core, [[first, ..], [second, _, target]]) = pages_of::<WatchedLater>();
+    core.set_zoom(first, 2.0);
+    core.set_zoom(second, 3.0);
+    let marked = |core: &Core<FakeEngine>| {
+        let watches = core.components.executor.watches.borrow();
+        let marked = watches.scales.refs().map(|target| target.scale_marked());
+        marked.collect::<Vec<_>>()
+    };
+    assert_eq!(heard(&mut core), [12.0]);
+    {
+        let _entered = core.components.runtime.enter();
+        DIRECTION_STAGE.get().unwrap().set(1);
+    }
+    assert_eq!(marked(&core), [false, true]);
+    assert_eq!(heard(&mut core), [23.0]);
+    assert_eq!(marked(&core), [false, false]);
+    let carried = scale_target(&core, 1);
+    carried.detach(target);
+    assert_eq!(marked(&core), [false, true]);
+    assert_eq!(heard(&mut core), [21.0]);
+}
+
+thread_local! {
+    /// Which refs of [`ManyWatched`] have a second watch, a bit each.
+    static WATCHED_TWICE: Cell<Option<crate::element::Signal<u8>>> = const { Cell::new(None) };
+}
+
+/// Six refs whose scale is watched, on no element yet; a bit for each says
+/// whether it has a second watch.
+#[component]
+fn ManyWatched() -> impl IntoElement {
+    let twice = signal(0_u8);
+    WATCHED_TWICE.set(Some(twice));
+    for at in 0..6 {
+        let target = element_ref();
+        target.watch_shown_scale(1.0, |_| {});
+        effect(move || {
+            if twice.get() >> at & 1 != 0 {
+                target.watch_shown_scale(1.0, |_| {});
+            }
+        });
+    }
+    view()
+}
+
+/// Views that come, move, go and are made again, refs that go from one to
+/// another, watches that start and end, and zooms, some of each in a round:
+/// after it each watch holds what looking at all of them again gives.
+#[test]
+fn scale_watches_hold_what_looking_at_all_again_gives() {
+    const PAGES: std::ops::Range<NodeId> = 9_000..9_003;
+    const VIEWS: std::ops::Range<NodeId> = 9_003..9_013;
+    let mut random = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut below = |n: u64| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        random % n
+    };
+    let mut core = core();
+    core.mount_root(&crate::element::Root::new::<ManyWatched>(|| ()));
+    core.commit();
+    let targets: Vec<_> = {
+        let watches = core.components.executor.watches.borrow();
+        watches.scales.refs().cloned().collect()
+    };
+    assert_eq!(targets.len(), 6);
+    let create = |id| Op::Create {
+        id,
+        tag: if PAGES.contains(&id) {
+            Tag::Scroll
+        } else {
+            Tag::View
+        },
+    };
+    apply(&mut core, (PAGES.start..VIEWS.end).map(create).collect());
+    let (mut told, mut reordered) = (0, 0);
+    for round in 0..4_000 {
+        for _ in 0..=below(4) {
+            let id = PAGES.start + below(13) as NodeId;
+            match below(12) {
+                // To another place in what it is in, one or a few times.
+                0 => {
+                    let at = core.nodes[core.key(id).unwrap() as usize].parent;
+                    if at != NO_KEY {
+                        let into = core.nodes[at as usize].id;
+                        put(&mut core, id, Some(into));
+                        if below(2) == 0 {
+                            put(&mut core, id, None);
+                            put(&mut core, id, Some(into));
+                        }
+                        reordered += 1;
+                    }
+                }
+                // Into the page or a view that is not in it.
+                1..5 => {
+                    let into = PAGES.start + below(13) as NodeId;
+                    let mut at = core.key(into).unwrap();
+                    while at != NO_KEY && core.nodes[at as usize].id != id {
+                        at = core.nodes[at as usize].parent;
+                    }
+                    if at == NO_KEY {
+                        put(
+                            &mut core,
+                            id,
+                            Some(if below(3) == 0 { ROOT_ID } else { into }),
+                        );
+                    }
+                }
+                5 => {
+                    if core.nodes[core.key(id).unwrap() as usize].parent != NO_KEY {
+                        put(&mut core, id, None);
+                    }
+                }
+                6..9 => {
+                    let target = &targets[below(6) as usize];
+                    let was = target.node();
+                    // As a render does: from the old element, to the new.
+                    if let Some(was) = was {
+                        target.detach(was);
+                    }
+                    if below(4) != 0 {
+                        target.attach(id);
+                    }
+                }
+                9 if below(2) == 0 => {
+                    // Gone for good, and another with its id.
+                    for target in targets.iter().filter(|t| t.node() == Some(id)) {
+                        target.detach(id);
+                    }
+                    if core.nodes[core.key(id).unwrap() as usize].parent != NO_KEY {
+                        put(&mut core, id, None);
+                    }
+                    apply(&mut core, vec![Op::Release { id }, create(id)]);
+                }
+                9 => {
+                    let _entered = core.components.runtime.enter();
+                    let twice = WATCHED_TWICE.get().unwrap();
+                    twice.set(twice.get_untracked() ^ 1 << below(6));
+                }
+                _ => {
+                    let page = PAGES.start + below(3) as NodeId;
+                    core.set_zoom(page, 1.0 + below(3) as f32);
+                }
+            }
+        }
+        core.commit();
+        let watches = core.components.executor.watches.borrow();
+        for target in watches.scales.refs() {
+            let key = target.node().map(|id| core.key(id).unwrap());
+            let scale = key.map_or(1.0, |key| core.shown_scale(key));
+            told += usize::from(scale != 1.0);
+            for watch in target.scales().iter() {
+                assert_eq!(watch.last, scale, "round {round}");
+            }
+        }
+    }
+    assert!(told > 1_000, "few were zoomed: {told}");
+    assert!(reordered > 300, "few were reordered: {reordered}");
+}
+
+/// A row that goes, or that takes another place among its siblings, as one
+/// dragged there does, changes no scale: the page's watches do not look.
+#[test]
+fn rows_that_go_or_change_places_have_no_scale_watch_look() {
+    let (mut core, [[first, pane, target], [second, other, _]]) = two_pages();
+    core.set_zoom(first, 2.0);
+    core.set_zoom(second, 3.0);
+    assert_eq!(heard(&mut core), [2.0]);
+    let row = 9_000;
+    let create = Op::Create {
+        id: row,
+        tag: Tag::View,
+    };
+    apply(&mut core, vec![create]);
+    put(&mut core, row, Some(first));
+    core.commit();
+    let looks = |core: &mut Core<FakeEngine>| {
+        core.settle_scale_moved();
+        scale_target(core, 0).scale_marked()
+    };
+    put(&mut core, pane, Some(first));
+    assert!(core.scale_moved.is_empty(), "nothing to settle");
+    assert!(!looks(&mut core), "in another order");
+    put(&mut core, pane, None);
+    put(&mut core, pane, Some(first));
+    assert!(!looks(&mut core), "taken out and put back");
+    assert!(heard(&mut core).is_empty());
+    // By way of another place, and to one.
+    put(&mut core, pane, Some(other));
+    put(&mut core, pane, Some(first));
+    assert!(!looks(&mut core), "back again");
+    put(&mut core, pane, Some(row));
+    assert!(looks(&mut core), "into a row");
+    assert!(heard(&mut core).is_empty(), "of the same page");
+    put(&mut core, pane, Some(other));
+    assert_eq!(heard(&mut core), [3.0]);
+    // For good, with what is in it.
+    scale_target(&core, 0).detach(target);
+    assert_eq!(heard(&mut core), [1.0]);
+    put(&mut core, pane, None);
+    let release = [pane, target].map(|id| Op::Release { id });
+    apply(&mut core, release.into());
+    assert!(!looks(&mut core), "released");
+    assert!(heard(&mut core).is_empty());
+}
+
 #[test]
 fn a_scale_watch_starts_in_a_zoomed_view_with_nothing_mounted() {
     let (mut core, [[first, ..], [second, ..]]) = two_pages();
@@ -4122,9 +4421,7 @@ fn a_scale_watch_hears_its_ref_go_to_another_element() {
     core.set_zoom(second, 3.0);
     assert_eq!(heard(&mut core), [2.0]);
     // As a render that puts the ref on another element does.
-    let carried = core.components.executor.watches.borrow().scales[0]
-        .target
-        .clone();
+    let carried = scale_target(&core, 0);
     carried.detach(target);
     assert_eq!(heard(&mut core), [1.0]);
     carried.attach(other);
@@ -4202,7 +4499,7 @@ fn LateRow(props: LateRowProps) -> impl IntoElement {
         move |n, _| {
             let row = view().h(px(20.0));
             if n.get_untracked() == 32 {
-                row.child(children.clone())
+                row.child(children)
             } else {
                 row
             }
@@ -4251,9 +4548,7 @@ fn a_scale_watch_hears_what_is_around_a_row_made_in_its_placeholders_place() {
     let page = core.nodes.iter().find(|(_, n)| n.scroll.is_some());
     let page = page.expect("the scroll view").1;
     let (page, around) = (page.id, core.nodes[page.children[0] as usize].id);
-    let carried = core.components.executor.watches.borrow().scales[0]
-        .target
-        .clone();
+    let carried = scale_target(&core, 0);
     carried.attach(inside);
     core.set_zoom(page, 2.0);
     assert!(heard(&mut core).is_empty(), "out of the tree");
@@ -4271,9 +4566,12 @@ fn a_zoomed_page_that_scrolls_or_changes_looks_at_no_scale() {
     let (mut core, [[first, ..], [_, other, _]]) = two_pages();
     core.set_zoom(first, 2.0);
     assert_eq!(heard(&mut core), [2.0]);
-    let dirty = |core: &Core<FakeEngine>| core.components.executor.watches.borrow().shown_dirty;
+    let dirty = |core: &Core<FakeEngine>| {
+        let watches = core.components.executor.watches.borrow();
+        watches.shown_dirty != 0
+    };
     core.set_scroll_offset(first, point(px(0.0), px(5.0)), 0);
-    assert_eq!(dirty(&core), 0);
+    assert!(!dirty(&core));
     core.commit();
     // Nor one where other views come and go, as a long list's rows do.
     let row = Op::Create {
@@ -4285,7 +4583,7 @@ fn a_zoomed_page_that_scrolls_or_changes_looks_at_no_scale() {
     put(&mut core, 9_000, Some(first));
     core.commit();
     put(&mut core, 9_000, None);
-    assert_eq!(dirty(&core), 0);
+    assert!(!dirty(&core));
 }
 
 /// A pane that keeps its width and moves when `MEASURED_OPEN` changes,

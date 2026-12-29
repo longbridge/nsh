@@ -162,6 +162,8 @@ impl<M: TextEngine> Core<M> {
             track_tree_order: false,
             tree_order_changed: false,
             zoomed: false,
+            scale_moved: Vec::new(),
+            scale_released: false,
             tree_order_on_restack: false,
             z_restacked: false,
             tab_places_stale: false,

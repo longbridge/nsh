@@ -15,7 +15,7 @@
 //! does.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell, RefMut},
     fmt,
     marker::PhantomData,
     rc::{Rc, Weak},
@@ -26,7 +26,7 @@ use super::{
     reactive::Kept,
     signal,
     task::{Action, Executor},
-    watch::shown_bit,
+    watch::{ScaleWatch, shown_bit},
 };
 use crate::{
     Command, EditAction, EventKind, EventPayload, JsonValue, LayoutAnimation, LayoutTransition,
@@ -51,6 +51,7 @@ pub(crate) struct Target {
     executor: Weak<Executor>,
     /// What watches follow of how it shows ([`shown_bit`]).
     watched: Cell<u8>,
+    scales: RefCell<Vec<ScaleWatch>>,
 }
 
 /// What the element carrying a ref holds, to tell the ref where it is.
@@ -82,8 +83,52 @@ impl RefTarget {
         if watched != 0
             && let Some(executor) = self.0.executor.upgrade()
         {
-            executor.watches.borrow_mut().shown_dirty |= watched;
+            let mut watches = executor.watches.borrow_mut();
+            watches.shown_dirty |= watched & (shown_bit::DIRECTION | shown_bit::SCALE);
+            if watched & shown_bit::SCALE != 0 {
+                watches.scales.mark(self);
+            }
         }
+    }
+
+    pub(crate) fn add_scale(&self, watch: ScaleWatch) {
+        self.0.watched.update(|bits| bits | shown_bit::SCALE);
+        self.0.scales.borrow_mut().push(watch);
+    }
+
+    pub(crate) fn remove_scale(&self, id: u32) -> Option<ScaleWatch> {
+        let mut scales = self.0.scales.borrow_mut();
+        let at = scales.iter().position(|watch| watch.id == id)?;
+        let removed = scales.remove(at);
+        if scales.is_empty() {
+            self.0.watched.update(|bits| bits & !shown_bit::SCALE);
+        }
+        Some(removed)
+    }
+
+    /// Its scale watches.
+    pub(crate) fn scales(&self) -> RefMut<'_, Vec<ScaleWatch>> {
+        self.0.scales.borrow_mut()
+    }
+
+    /// Its scale is to be looked at; whether it was not already.
+    pub(crate) fn mark_scale(&self) -> bool {
+        let watched = self
+            .0
+            .watched
+            .replace(self.0.watched.get() | shown_bit::SCALE_MARKED);
+        watched & shown_bit::SCALE_MARKED == 0
+    }
+
+    pub(crate) fn unmark_scale(&self) {
+        self.0
+            .watched
+            .update(|bits| bits & !shown_bit::SCALE_MARKED);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scale_marked(&self) -> bool {
+        self.0.watched.get() & shown_bit::SCALE_MARKED != 0
     }
 }
 
@@ -121,6 +166,7 @@ impl FollowTarget {
             node: Cell::new(node),
             executor: Weak::new(),
             watched: Cell::new(0),
+            scales: RefCell::default(),
         })))
     }
 }
@@ -394,6 +440,7 @@ impl ElementRef {
             node: Cell::new(0),
             executor: Rc::downgrade(executor),
             watched: Cell::new(0),
+            scales: RefCell::default(),
         })))
     }
 
@@ -441,7 +488,6 @@ impl ElementRef {
         if let Some(target) = self.target()
             && let Some(executor) = target.0.executor.upgrade()
         {
-            target.0.watched.update(|bits| bits | shown_bit::SCALE);
             let watches = executor.watches.clone();
             let id = watches
                 .borrow_mut()

@@ -571,7 +571,8 @@ impl<M: TextEngine> Core<M> {
         }
         let node = &mut self.nodes[child as usize];
         node.parent = parent;
-        if node.prop_bits & prop_bit::SCALE_WATCHED != 0 {
+        // Among its siblings it shows at the scale it did.
+        if old_parent != parent && node.prop_bits & prop_bit::SCALE_WATCHED != 0 {
             self.scale_watched_linked(child);
         }
         self.group_readers_linked(child, true);
@@ -924,11 +925,11 @@ impl<M: TextEngine> Core<M> {
         }
         let was_inline = self.nodes[key as usize].inline;
         self.group_readers_linked(key, false);
-        let node = &mut self.nodes[key as usize];
-        node.parent = NO_KEY;
-        if node.prop_bits & prop_bit::SCALE_WATCHED != 0 {
-            self.scales_changed();
+        // Not deferred, it is put back at once, and that says what changed.
+        if can_defer && self.nodes[key as usize].prop_bits & prop_bit::SCALE_WATCHED != 0 {
+            self.scale_watched_moves(key, self.scale_place(key));
         }
+        self.nodes[key as usize].parent = NO_KEY;
         if child_overlays > 0 {
             self.queue_subtree_overlays(key);
         } else if was_inline && !self.overlay_state.explicit_anchors.is_empty() {
@@ -1300,6 +1301,16 @@ impl<M: TextEngine> Core<M> {
                 && child.parent == key
             {
                 child.parent = NO_KEY;
+            }
+        }
+        if node.prop_bits & prop_bit::SCALE_WATCHED != 0 {
+            self.scale_released = true;
+            // A child that stays is out of the tree now.
+            for &child in &node.children {
+                let watched = self.nodes.get(child as usize);
+                if watched.is_some_and(|n| n.prop_bits & prop_bit::SCALE_WATCHED != 0) {
+                    self.scale_watched_moves(child, (0, false));
+                }
             }
         }
         if node.states & crate::tailwind::state::FOCUS_WITHIN != 0 {

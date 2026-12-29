@@ -134,15 +134,63 @@ pub(crate) struct DirectionWatch {
 /// A scale watch's handler: the scale its element shows at now.
 pub(crate) type ScaleHandler = Rc<dyn Fn(f32)>;
 
-/// How large the node carrying an element ref shows, as a scale of its
-/// layout size.
+/// A watch of how large the element carrying a ref shows, as a scale of its
+/// layout size; the ref has it.
 pub(crate) struct ScaleWatch {
     pub(crate) id: u32,
-    pub(crate) target: RefTarget,
     /// Hears a scale other than the last.
     pub(crate) handler: ScaleHandler,
     /// What the watching view goes by.
     pub(crate) last: f32,
+}
+
+/// The scale watches of a commit round's end. There may be one in each row of
+/// a long page, so what one row costs must not grow with them: the refs to
+/// look at are listed as something happens to them, not searched for.
+#[derive(Default)]
+pub(crate) struct ScaleWatches {
+    /// Each watch's ref, oldest first.
+    refs: Vec<(u32, RefTarget)>,
+    /// Whether a scroll view was ever zoomed. Until then each scale is 1,
+    /// which every watch knows, and there is nothing to list.
+    zoomed: bool,
+    /// Those to look at, each once ([`RefTarget::mark_scale`]).
+    marked: Vec<RefTarget>,
+}
+
+impl ScaleWatches {
+    /// All look at the end of the round: a zoom changed, or what can change
+    /// the scale of any.
+    pub(crate) fn mark_all(&mut self) {
+        self.zoomed = true;
+        for at in 0..self.refs.len() {
+            let target = self.refs[at].1.clone();
+            self.mark(&target);
+        }
+    }
+
+    /// `target`'s look at the end of the round.
+    pub(crate) fn mark(&mut self, target: &RefTarget) {
+        if self.zoomed && target.mark_scale() {
+            self.marked.push(target.clone());
+        }
+    }
+
+    /// The refs to look at now.
+    pub(crate) fn take_marked(&mut self) -> Vec<RefTarget> {
+        std::mem::take(&mut self.marked)
+    }
+
+    /// Whether watch `id` has not ended.
+    pub(crate) fn has(&self, id: u32) -> bool {
+        self.refs.binary_search_by_key(&id, |&(id, _)| id).is_ok()
+    }
+
+    /// The refs watched.
+    #[cfg(test)]
+    pub(crate) fn refs(&self) -> impl Iterator<Item = &RefTarget> {
+        self.refs.iter().map(|(_, target)| target)
+    }
 }
 
 /// The views' watches, oldest first.
@@ -158,7 +206,7 @@ pub(crate) struct Watches {
     pub(crate) focus: Vec<FocusWatch>,
     pub(crate) measures: Vec<MeasureWatch>,
     pub(crate) directions: Vec<DirectionWatch>,
-    pub(crate) scales: Vec<ScaleWatch>,
+    pub(crate) scales: ScaleWatches,
     /// What may have changed of how elements show ([`shown_bit`]).
     pub(crate) shown_dirty: u8,
 }
@@ -166,7 +214,10 @@ pub(crate) struct Watches {
 /// What a watch follows of how an element shows, in a bit each.
 pub(crate) mod shown_bit {
     pub(crate) const DIRECTION: u8 = 1;
+    /// The scale: [`super::ScaleWatches`] has whose.
     pub(crate) const SCALE: u8 = 1 << 1;
+    /// A ref's scale watches wait to look.
+    pub(crate) const SCALE_MARKED: u8 = 1 << 2;
 }
 
 impl Watches {
@@ -298,21 +349,20 @@ impl Watches {
     pub(crate) fn add_scale(&mut self, target: RefTarget, last: f32, handler: ScaleHandler) -> u32 {
         let id = self.next;
         self.next += 1;
-        self.scales.push(ScaleWatch {
-            id,
-            target,
-            handler,
-            last,
-        });
+        target.add_scale(ScaleWatch { id, handler, last });
         self.shown_dirty |= shown_bit::SCALE;
+        self.scales.mark(&target);
+        self.scales.refs.push((id, target));
         id
     }
 
     /// Removes scale watch `id`; returns it so it is dropped outside the
     /// borrow.
     pub(crate) fn remove_scale(&mut self, id: u32) -> Option<ScaleWatch> {
-        let i = self.scales.iter().position(|w| w.id == id)?;
-        Some(self.scales.remove(i))
+        let scales = &mut self.scales;
+        let at = scales.refs.binary_search_by_key(&id, |&(id, _)| id).ok()?;
+        let (_, target) = scales.refs.remove(at);
+        target.remove_scale(id)
     }
 }
 

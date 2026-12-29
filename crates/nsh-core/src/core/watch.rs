@@ -9,11 +9,11 @@ use std::{cell::Cell, rc::Rc};
 
 use rustc_hash::FxHashSet;
 
-use super::{Core, Key, NO_KEY, prop_bit};
+use super::{Core, Key, NO_KEY, ScalePlace, prop_bit};
 use crate::{
     Measurement, NodeId, TextEngine,
     element::{
-        ElementRef, ScrollEvent, caught, untracked,
+        ElementRef, RefTarget, ScrollEvent, caught, untracked,
         watch::{
             FocusHandler, MeasureHandler, Order, OrderElements, OrderHandler, ScrollHandler,
             shown_bit,
@@ -77,6 +77,10 @@ impl<M: TextEngine> Core<M> {
     fn sync_shown_watches(&mut self) -> bool {
         let watches = &self.components.executor.watches;
         let dirty = std::mem::take(&mut watches.borrow_mut().shown_dirty);
+        #[cfg(test)]
+        if dirty == 0 {
+            self.check_scales_not_marked();
+        }
         dirty != 0 && self.sync_changed_shown_watches(dirty)
     }
 
@@ -89,10 +93,15 @@ impl<M: TextEngine> Core<M> {
         directed || scaled
     }
 
-    /// The scale a watched element shows at may have changed: the scale
+    /// The scale any watched element shows at may have changed: the scale
     /// watches look at the end of the round.
     pub(super) fn scales_changed(&mut self) {
-        self.components.executor.watches.borrow_mut().shown_dirty |= shown_bit::SCALE;
+        // Before the first zoom each is 1, wherever it is.
+        if self.zoomed {
+            let mut watches = self.components.executor.watches.borrow_mut();
+            watches.shown_dirty |= shown_bit::SCALE;
+            watches.scales.mark_all();
+        }
     }
 
     /// `key`, with an element in it whose scale is watched, came to its
@@ -100,7 +109,43 @@ impl<M: TextEngine> Core<M> {
     #[inline(never)]
     pub(super) fn scale_watched_linked(&mut self, key: Key) {
         self.note_scale_watched(self.nodes[key as usize].parent);
-        self.scales_changed();
+        // Unless it left one before in this round, it was in none.
+        self.scale_watched_moves(key, (0, false));
+    }
+
+    /// `key`, with an element in it whose scale is watched, comes, moves or
+    /// goes, and was at `place`. Whether that changes a scale is known at the
+    /// end of the round: mostly it goes for good, as a row does, and its
+    /// watches with it, or comes back to where it was, in another order.
+    #[inline(never)]
+    pub(super) fn scale_watched_moves(&mut self, key: Key, place: ScalePlace) {
+        self.scale_moved.push((self.nodes[key as usize].id, place));
+        self.components.executor.watches.borrow_mut().shown_dirty |= shown_bit::SCALE;
+    }
+
+    /// Where view `key` is, as far as the scale of what is in it goes.
+    pub(super) fn scale_place(&self, key: Key) -> ScalePlace {
+        let node = &self.nodes[key as usize];
+        let around = self.nodes.get(node.parent as usize).map_or(0, |n| n.id);
+        (around, node.is_overlay() || self.own_root_view(key))
+    }
+
+    /// Has all scale watches look when a view of [`Self::scale_moved`] is
+    /// still there, and elsewhere: which of them are in it is not known.
+    pub(super) fn settle_scale_moved(&mut self) {
+        let released = std::mem::take(&mut self.scale_released);
+        let mut moved = std::mem::take(&mut self.scale_moved);
+        // Where each was as the round began. No node is written here: that
+        // would have the page origins of all worked out again.
+        moved.sort_by_key(|&(id, _)| id);
+        moved.dedup_by_key(|&mut (id, _)| id);
+        let elsewhere = moved.iter().any(|&(id, place)| {
+            self.key(id)
+                .is_ok_and(|key| released || self.scale_place(key) != place)
+        });
+        if elsewhere {
+            self.scales_changed();
+        }
     }
 
     /// Notes on `key` and on what it is in that a scale watch follows an
@@ -144,40 +189,68 @@ impl<M: TextEngine> Core<M> {
         changed
     }
 
-    /// Tells the scale watches of a scale other than the one they know;
-    /// whether one ran.
-    fn sync_scale_watches(&mut self) -> bool {
-        if self.components.executor.watches.borrow().scales.is_empty() {
-            return false;
+    /// Each scale watch that has nothing to look at knows its scale.
+    #[cfg(test)]
+    fn check_scales_not_marked(&self) {
+        for target in self.components.executor.watches.borrow().scales.refs() {
+            if self.zoomed && !target.scale_marked() {
+                let scale = self.scale_of(target);
+                for watch in target.scales().iter() {
+                    assert_eq!(watch.last, scale, "a scale changed unmarked");
+                }
+            }
         }
+    }
+
+    /// The scale the element carrying `target` shows at.
+    fn scale_of(&self, target: &RefTarget) -> f32 {
+        let key = target.node().and_then(|id| self.key(id).ok());
+        key.map_or(1.0, |key| self.shown_scale(key))
+    }
+
+    /// Tells the scale watches of the refs marked of a scale other than the
+    /// one they know; whether one ran.
+    fn sync_scale_watches(&mut self) -> bool {
+        self.settle_scale_moved();
+        #[cfg(test)]
+        self.check_scales_not_marked();
         let watches = self.components.executor.watches.clone();
-        let keys: Vec<_> = watches
-            .borrow()
-            .scales
-            .iter()
-            .map(|watch| watch.target.node().and_then(|id| self.key(id).ok()))
-            .collect();
+        let marked = {
+            let mut watches = watches.borrow_mut();
+            watches.shown_dirty &= !shown_bit::SCALE;
+            watches.scales.take_marked()
+        };
         // All first: a note makes the page origins below stale.
-        for &key in keys.iter().flatten() {
-            self.note_scale_watched(key);
+        for target in &marked {
+            target.unmark_scale();
+            if !target.scales().is_empty()
+                && let Some(id) = target.node()
+                && let Ok(key) = self.key(id)
+            {
+                self.note_scale_watched(key);
+            }
         }
         let mut changed = Vec::new();
-        for (watch, key) in watches.borrow_mut().scales.iter_mut().zip(keys) {
-            let scale = key.map_or(1.0, |key| self.shown_scale(key));
-            if std::mem::replace(&mut watch.last, scale) != scale {
-                changed.push((watch.id, watch.handler.clone(), scale));
+        for target in &marked {
+            let scale = self.scale_of(target);
+            for watch in target.scales().iter_mut() {
+                if std::mem::replace(&mut watch.last, scale) != scale {
+                    changed.push((watch.id, watch.handler.clone(), scale));
+                }
             }
         }
         if changed.is_empty() {
             return false;
         }
+        // The oldest first, whatever happened to them first.
+        changed.sort_unstable_by_key(|&(id, ..)| id);
         // A handler may end watches, its own too, and add some: none is
         // borrowed here, and a new one is looked at in the next round.
         let _entered = self.components.runtime.enter();
         let mut ran = false;
         for (id, handler, scale) in changed {
             // Ended by an earlier handler: it hears nothing more.
-            if !watches.borrow().scales.iter().any(|w| w.id == id) {
+            if !watches.borrow().scales.has(id) {
                 continue;
             }
             if let Err(message) = caught(|| handler(scale)) {

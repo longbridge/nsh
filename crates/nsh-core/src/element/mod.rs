@@ -79,6 +79,7 @@ pub(crate) mod watch;
 
 #[doc(hidden)]
 pub use events::scroll_landed;
+pub(crate) use element_ref::RefTarget;
 pub(crate) use events::{download_target, with_scroll_landed};
 
 /// Whether this build carries the text of declarations: the documentation
