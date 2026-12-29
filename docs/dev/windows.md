@@ -922,18 +922,28 @@ no readable local file is offered, OLE virtual/promised files advertised via
 `CFSTR_FILECONTENTS` take precedence over inline images and web links:
 `DragEnter` probes descriptor and contents availability via `QueryGetData` only
 (checking `lindex` `0` and `-1` across `TYMED_ISTREAM`, `TYMED_HGLOBAL` and
-`TYMED_FILE`, never calling `GetData`), reporting empty `uris` and `mimeTypes`
-on entry. On `Drop`, all COM reads (`IDataObject::GetData`, `IStream::Read`,
-`GlobalLock`/`GlobalUnlock`, `ReleaseStgMedium`) run on the UI thread:
-descriptors are bounds-checked against `GlobalSize` with checked arithmetic and
-capped at `FilePickRequest::new(true, 0).limit`, directory entries
-(`FD_ATTRIBUTES` with `FILE_ATTRIBUTE_DIRECTORY`) are skipped, `cFileName` is
-sanitized to a safe basename, single-item (`cItems == 1`) requests fall back
-from `lindex = 0` to `-1`, `FD_FILESIZE` exceeding `MAX_PICKED_FILE_BYTES`
-records `PickedStatus::TooLarge` without requesting `CFSTR_FILECONTENTS`, and
-stream/`HGLOBAL`/`TYMED_FILE` reads enforce `MAX_PICKED_FILE_BYTES` without
+`TYMED_FILE`, never calling `GetData` for `CFSTR_FILECONTENTS`), reporting
+empty `uris` and `mimeTypes` on entry. When the drag also offers a valid web
+link (`http:`/`https:` via `UniformResourceLocatorW`/`A`), `DragEnter` and
+`Drop` inspect `CFSTR_FILEDESCRIPTORW`/`A` metadata (never `CFSTR_FILECONTENTS`)
+and ignore promised groups consisting solely of `.url` Internet Shortcuts (as
+Chromium/Edge attach to dragged links) so browser links continue arriving in
+`links` (and inline images paired with a `.url` shortcut still win over the
+link). On `Drop`, all COM reads (`IDataObject::GetData`, `IStream::Read`,
+`GlobalLock`/`GlobalUnlock`, `ReleaseStgMedium`) run synchronously on the UI
+thread (without `IDataObjectAsyncCapability`, so slow on-demand sources such as
+mail attachments or large archive entries keep the window blocked while their
+bytes are read): descriptors are bounds-checked against `GlobalSize` with
+checked arithmetic and capped at `FilePickRequest::new(true, 0).limit`,
+directory entries (`FD_ATTRIBUTES` with `FILE_ATTRIBUTE_DIRECTORY`) are
+skipped, `cFileName` is sanitized to a safe basename, single-item
+(`cItems == 1`) requests fall back from `lindex = 0` to `-1`, and a total drop
+budget of `MAX_PICKED_FILE_BYTES` (512 MiB) applies across all promised files
+in the drop (`FD_FILESIZE` exceeding the remaining budget records
+`PickedStatus::TooLarge` without requesting `CFSTR_FILECONTENTS`, and
+stream/`HGLOBAL`/`TYMED_FILE` reads enforce the remaining budget without
 unbounded copies before delivering `EventPayload::FileContents` via
-`finish_files`. If promised files are corrupt, empty/all-directories, or all
+`finish_files`). If promised files are corrupt, empty/all-directories, or all
 fail to read, the drop falls back to inline image data, then to unreadable local
 URIs or a valid web link. For inline images, encoded image formats (`PNG`,
 `image/png`, `JPEG`, `image/jpeg`, `image/gif`, `image/webp` over

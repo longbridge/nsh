@@ -453,6 +453,49 @@ fn has_promised_files(data: &IDataObject) -> bool {
     has_promised_descriptor(data) && has_promised_contents(data)
 }
 
+/// Whether `name` is a Windows Internet Shortcut (`.url`, case-insensitive)
+/// such as the promised file Chromium/Edge attach to dragged web links.
+fn is_url_shortcut_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".url")
+}
+
+/// Whether `group` consists solely of `.url` shortcut descriptors.
+fn is_url_shortcut_group(group: &PromisedGroup) -> bool {
+    !group.items.is_empty()
+        && group
+            .items
+            .iter()
+            .all(|item| is_url_shortcut_name(&item.name))
+}
+
+/// Whether a drag advertising promised files should be treated as a promised
+/// file drag on `DragEnter`. When no web link is offered, this stays purely
+/// `QueryGetData`-based. When a web link is also offered (as in Chromium/Edge
+/// link drags that pair `UniformResourceLocatorW` with a `<Title>.url`
+/// shortcut), this inspects only `CFSTR_FILEDESCRIPTOR*` metadata (never
+/// `CFSTR_FILECONTENTS`) and skips `.url`-only groups so the drag still enters
+/// and drops as a web link.
+fn offers_non_shortcut_promised(data: &IDataObject, web_link: Option<bool>) -> bool {
+    let has_web_link = web_link.unwrap_or_else(|| {
+        has_url(data)
+            .then(|| url_text(data))
+            .flatten()
+            .as_deref()
+            .and_then(nsh_core::platform::web_link)
+            .is_some()
+    });
+    if !has_web_link {
+        return true;
+    }
+    let limit = FilePickRequest::new(true, 0).limit.max(1) as usize;
+    match read_promised_descriptors(data, limit) {
+        Some(group) => !group.items.is_empty() && !is_url_shortcut_group(&group),
+        // Source deferred descriptor rendering until drop; accept tentatively.
+        None => true,
+    }
+}
+
 /// Queries whether the drag offers an inline image format without calling
 /// `GetData`, returning the MIME type that the drop will deliver.
 fn offered_image_mime(data: &IDataObject) -> Option<&'static str> {
@@ -1032,8 +1075,15 @@ fn read_promised_item_bytes(
 }
 
 /// Reads promised virtual files on the UI thread during `IDropTarget::Drop`,
-/// honoring `FilePickRequest::new(true, 0)` item limits and `max_bytes`.
-fn read_promised_files(data: &IDataObject, max_bytes: usize) -> Vec<PickedFile> {
+/// honoring `FilePickRequest::new(true, 0)` item limits and a total byte budget
+/// of `max_bytes` across the drop. When `skip_url_shortcuts` is true (the drag
+/// also carries a web link), a group consisting solely of `.url` shortcuts is
+/// ignored without calling `GetData(CFSTR_FILECONTENTS)`.
+fn read_promised_files(
+    data: &IDataObject,
+    max_bytes: usize,
+    skip_url_shortcuts: bool,
+) -> Vec<PickedFile> {
     let Some(contents_cf) = registered_cf(CFSTR_FILECONTENTS) else {
         return Vec::new();
     };
@@ -1041,10 +1091,14 @@ fn read_promised_files(data: &IDataObject, max_bytes: usize) -> Vec<PickedFile> 
     let Some(group) = read_promised_descriptors(data, limit) else {
         return Vec::new();
     };
+    if group.items.is_empty() || (skip_url_shortcuts && is_url_shortcut_group(&group)) {
+        return Vec::new();
+    }
+    let mut remaining = max_bytes;
     let mut files = Vec::new();
     for desc in group.items {
         if let Some(size) = desc.declared_size
-            && size > max_bytes as u64
+            && size > remaining as u64
         {
             let mut file = PickedFile::too_large(desc.name, "", size);
             file.last_modified = desc.last_modified;
@@ -1057,9 +1111,10 @@ fn read_promised_files(data: &IDataObject, max_bytes: usize) -> Vec<PickedFile> 
             desc.lindex,
             group.single_item,
             desc.declared_size,
-            max_bytes,
+            remaining,
         ) {
             ReadMedium::Bytes(bytes) => {
+                remaining = remaining.saturating_sub(bytes.len());
                 let mut file = PickedFile::default();
                 file.name = desc.name;
                 file.size = nsh_core::picker::image_size(&bytes).unwrap_or_default();
@@ -1245,12 +1300,10 @@ fn read_enter(data: &IDataObject) -> (bool, Offered) {
     // checks.
     if has_format(data, &format(CF_HDROP.0)) {
         let uris = files(data);
-        let promised_offered = has_promised_files(data);
-        let image_mime = (!promised_offered)
-            .then(|| offered_image_mime(data))
-            .flatten();
+        let promised_raw = has_promised_files(data);
+        let image_mime = offered_image_mime(data);
         if !uris.is_empty() {
-            if (!promised_offered && image_mime.is_none())
+            if (!promised_raw && image_mime.is_none())
                 || uris.iter().any(|uri| is_readable_uri(uri))
             {
                 return (
@@ -1262,19 +1315,29 @@ fn read_enter(data: &IDataObject) -> (bool, Offered) {
                     },
                 );
             }
-            if promised_offered {
+            if promised_raw && offers_non_shortcut_promised(data, None) {
                 return (true, Offered::default());
+            }
+            if let Some(mime) = image_mime {
+                return (
+                    true,
+                    Offered {
+                        uris: Vec::new(),
+                        mime_types: vec![mime.to_owned()],
+                        links: Vec::new(),
+                    },
+                );
             }
             return (
                 true,
                 Offered {
-                    uris: Vec::new(),
-                    mime_types: vec![image_mime.unwrap_or_default().to_owned()],
+                    uris,
+                    mime_types: Vec::new(),
                     links: Vec::new(),
                 },
             );
         }
-        return if promised_offered {
+        return if promised_raw && offers_non_shortcut_promised(data, None) {
             (true, Offered::default())
         } else if let Some(mime) = image_mime {
             (
@@ -1291,7 +1354,12 @@ fn read_enter(data: &IDataObject) -> (bool, Offered) {
     }
 
     let url = has_url(data).then(|| url_text(data)).flatten();
-    let promised_offered = has_promised_files(data);
+    let has_web_link = url
+        .as_deref()
+        .and_then(nsh_core::platform::web_link)
+        .is_some();
+    let promised_offered =
+        has_promised_files(data) && offers_non_shortcut_promised(data, Some(has_web_link));
     let image_mime = (!promised_offered)
         .then(|| offered_image_mime(data))
         .flatten();
@@ -1466,6 +1534,10 @@ fn read_drop_limited(data: &IDataObject, max_bytes: usize) -> DropData {
     }
 
     let url = has_url(data).then(|| url_text(data)).flatten();
+    let has_web_link = url
+        .as_deref()
+        .and_then(nsh_core::platform::web_link)
+        .is_some();
     let file_uri = if hdrop_uris.is_empty() {
         url.as_deref().and_then(local_file_url)
     } else {
@@ -1482,7 +1554,7 @@ fn read_drop_limited(data: &IDataObject, max_bytes: usize) -> DropData {
     }
 
     if promised_offered {
-        let promised = read_promised_files(data, max_bytes);
+        let promised = read_promised_files(data, max_bytes, has_web_link);
         if !promised.is_empty() {
             return DropData::Files(promised);
         }
@@ -3412,7 +3484,8 @@ mod tests {
             !pil_calls
                 .borrow()
                 .iter()
-                .any(|&(cf, _)| cf == cf_desc_w || cf == cf_contents || cf == cf_png)
+                .any(|&(cf, _)| cf == cf_contents || cf == cf_png),
+            "DragEnter must not read CFSTR_FILECONTENTS or inline images"
         );
         let DropData::Files(files) = read_drop(&promised_over_image_and_link) else {
             panic!("expected promised files to beat inline image and web link");
@@ -3547,6 +3620,200 @@ mod tests {
         );
         assert!(contents.files[0].data.is_empty());
         assert_eq!(contents.files[0].len, 64);
+
+        // 5. Total drop byte budget applies across multiple promised files:
+        //    files exceeding remaining budget report TooLarge without consuming
+        //    remaining capacity, while later smaller or 0-byte files still read.
+        let (multi_budget, budget_calls) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[
+                    descriptor_w("a.bin", None, Some(6), None),
+                    descriptor_w("b-declared.bin", None, Some(6), None),
+                    descriptor_w("c-stream.bin", None, None, None),
+                    descriptor_w("d-fits.bin", None, Some(4), None),
+                    descriptor_w("e-over.bin", None, Some(1), None),
+                    descriptor_w("f-empty.txt", None, None, None),
+                ]),
+            ),
+            MockFormat::stream(cf_contents, 0, vec![1u8; 6]),
+            MockFormat::stream(cf_contents, 1, vec![2u8; 6]),
+            MockFormat::stream(cf_contents, 2, vec![3u8; 6]),
+            MockFormat::stream(cf_contents, 3, vec![4u8; 4]),
+            MockFormat::stream(cf_contents, 4, vec![5u8; 1]),
+            MockFormat::stream(cf_contents, 5, Vec::new()),
+        ]);
+        let DropData::Files(files) = read_drop_limited(&multi_budget, 10) else {
+            panic!("expected multi-file budgeted promised files");
+        };
+        assert!(
+            !budget_calls.borrow().contains(&(cf_contents, 1)),
+            "declared size over remaining budget must not call GetData(CFSTR_FILECONTENTS)"
+        );
+        assert!(
+            !budget_calls.borrow().contains(&(cf_contents, 4)),
+            "declared size over exhausted budget must not call GetData(CFSTR_FILECONTENTS)"
+        );
+        let Some(EventPayload::FileContents(contents)) = build_files_payload(files, at) else {
+            panic!("expected FileContents");
+        };
+        assert_eq!(contents.files.len(), 6);
+        assert_eq!(
+            contents.files[0].status,
+            nsh_core::picker::PickedStatus::Read
+        );
+        assert_eq!(contents.files[0].len, 6);
+        assert_eq!(
+            contents.files[1].status,
+            nsh_core::picker::PickedStatus::TooLarge
+        );
+        assert_eq!(contents.files[1].len, 6);
+        assert_eq!(
+            contents.files[2].status,
+            nsh_core::picker::PickedStatus::TooLarge
+        );
+        assert_eq!(
+            contents.files[3].status,
+            nsh_core::picker::PickedStatus::Read
+        );
+        assert_eq!(contents.files[3].len, 4);
+        assert_eq!(
+            contents.files[4].status,
+            nsh_core::picker::PickedStatus::TooLarge
+        );
+        assert_eq!(contents.files[4].len, 1);
+        assert_eq!(
+            contents.files[5].status,
+            nsh_core::picker::PickedStatus::Read
+        );
+        assert_eq!(contents.files[5].len, 0);
+    }
+
+    #[test]
+    fn chromium_link_drag_with_url_shortcut_promise_delivers_web_link() {
+        let cf_desc_w = reg_cf(CFSTR_FILEDESCRIPTORW);
+        let cf_contents = reg_cf(CFSTR_FILECONTENTS);
+        let cf_url_w = reg_cf(CFSTR_INETURLW);
+        let cf_png = reg_cf(windows::core::w!("PNG"));
+        let at = drop_at(14.0, 22.0);
+        let shortcut = b"[InternetShortcut]\r\nURL=https://example.com/article\r\n".to_vec();
+
+        // 1. Chromium/Edge link drag: UniformResourceLocatorW + `<Title>.url`
+        //    promised file -> enters and drops as `links`, never reading contents.
+        let (chrome_link, calls) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[descriptor_w(
+                    "Example Article.url",
+                    None,
+                    Some(shortcut.len() as u64),
+                    None,
+                )]),
+            ),
+            MockFormat::hglobal(cf_contents, 0, shortcut.clone()),
+            MockFormat::hglobal(cf_url_w, -1, wide_nul("https://example.com/article")),
+        ]);
+        let (accepted, entered) = read_enter(&chrome_link);
+        assert!(accepted);
+        assert!(entered.uris.is_empty());
+        assert!(entered.mime_types.is_empty());
+        assert_eq!(entered.links, ["https://example.com/article"]);
+        assert!(
+            !calls.borrow().iter().any(|&(cf, _)| cf == cf_contents),
+            "DragEnter must not read CFSTR_FILECONTENTS for a browser link drag"
+        );
+        match read_drop(&chrome_link) {
+            DropData::Urls(offered) => {
+                assert!(offered.uris.is_empty());
+                assert_eq!(offered.links, ["https://example.com/article"]);
+                let EventPayload::FileContents(contents) = offered.drop_payload(at) else {
+                    panic!("expected FileContents link payload");
+                };
+                assert!(contents.files.is_empty());
+                assert_eq!(contents.links, ["https://example.com/article"]);
+            }
+            _ => panic!("expected Chromium link drag to deliver web link, not .url file"),
+        }
+        assert!(
+            !calls.borrow().iter().any(|&(cf, _)| cf == cf_contents),
+            "Drop must not read CFSTR_FILECONTENTS for a .url-only browser link drag"
+        );
+
+        // 2. Uppercase `.URL` shortcut paired with an inline image and web link
+        //    falls through the shortcut promise so the inline image wins over the link.
+        let (linked_image, img_calls) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[descriptor_w("Docs.URL", None, None, None)]),
+            ),
+            MockFormat::hglobal(cf_contents, 0, shortcut.clone()),
+            MockFormat::hglobal(cf_png, -1, RED_1X1_PNG.to_vec()),
+            MockFormat::hglobal(cf_url_w, -1, wide_nul("https://example.com/docs")),
+        ]);
+        let (accepted, entered) = read_enter(&linked_image);
+        assert!(accepted);
+        assert_eq!(entered.mime_types, ["image/png"]);
+        assert!(entered.links.is_empty());
+        assert!(!img_calls.borrow().iter().any(|&(cf, _)| cf == cf_contents));
+        match read_drop(&linked_image) {
+            DropData::Image { image, .. } => match image {
+                TakenImage::Ready { mime, .. } => assert_eq!(mime, "image/png"),
+                _ => panic!("expected ready inline PNG"),
+            },
+            _ => panic!("expected inline image after ignoring .URL shortcut promise"),
+        }
+        assert!(!img_calls.borrow().iter().any(|&(cf, _)| cf == cf_contents));
+
+        // 3. A promised group containing real files alongside a `.url` shortcut
+        //    is not `.url`-only and stays a promised-file drop.
+        let (mixed, _) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[
+                    descriptor_w("report.pdf", None, None, None),
+                    descriptor_w("Reference.url", None, None, None),
+                ]),
+            ),
+            MockFormat::stream(cf_contents, 0, b"%PDF-1.7".to_vec()),
+            MockFormat::stream(cf_contents, 1, shortcut.clone()),
+            MockFormat::hglobal(cf_url_w, -1, wide_nul("https://example.com/report")),
+        ]);
+        let (accepted, entered) = read_enter(&mixed);
+        assert!(accepted);
+        assert!(entered.is_empty());
+        let DropData::Files(files) = read_drop(&mixed) else {
+            panic!("expected mixed promised group to deliver files");
+        };
+        let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["report.pdf", "Reference.url"]);
+
+        // 4. A standalone `.url` promised file without a web link (e.g. dragged
+        //    out of a ZIP archive) still delivers as a promised file.
+        let (zip_url, zip_calls) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[descriptor_w("bookmark.url", None, None, None)]),
+            ),
+            MockFormat::stream(cf_contents, 0, shortcut.clone()),
+        ]);
+        let (accepted, entered) = read_enter(&zip_url);
+        assert!(accepted);
+        assert!(entered.is_empty());
+        assert!(
+            zip_calls.borrow().is_empty(),
+            "non-link promised drag must make zero GetData calls on DragEnter"
+        );
+        let DropData::Files(files) = read_drop(&zip_url) else {
+            panic!("expected standalone .url promised file to deliver in files");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "bookmark.url");
+        assert_eq!(&*files[0].data, shortcut.as_slice());
     }
 
     #[test]

@@ -188,7 +188,7 @@ view()
 
 在 AppKit 上，以图片数据形式携带图片的拖动也会被接收。聊天应用等 App 就这样拖出图片：有时只有图片数据，有时图片旁还带着一个文件 URL，指向它们自己容器里、你的应用读不到的文件。这类拖动常常只提供通用（generic）拖放操作而不提供 Copy，NSH 同样接收。它的放下方式与承诺文件相同：`onFileDragEnter` 给出 `uris: []` 和图片的 `mimeTypes`；`onFileDrop` 给出 `uris: []`，内容在 `files` 里，顺序与拖动项一致，并带 `pagePosition`。图片保持原有类型，只有 TIFF 和 BMP 转成 PNG；文件名取旁边那个文件的名字，没有时为 `image-<n>`。同一次拖动里可读的文件也读进 `files`，目录不包含在内。拖动项全是可读的文件（或旁边没有图片的文件）时，仍按上文给出 `uris`；承诺提供文件的拖动给出那些文件，而不是图片。
 
-在 Win32 上，Native Shell 接收承诺提供的虚拟文件（`FileGroupDescriptorW` 或 `FileGroupDescriptor` 搭配 `FileContents`），例如邮件客户端的附件或压缩包里拖出的文件。这类文件在松手后才读取，因此 `onFileDragEnter` 给出空的 `uris` 和 `mimeTypes`；`onFileDrop` 给出 `uris: []`、放在 `files` 中的文件（每项包含 `file`、`name`、`type`、`size` 和 `status`），以及 `mimeTypes`、`pagePosition` 和 `modifiers`。目录项会被跳过，超过 512 MiB 限制的文件直接报告 `status: "tooLarge"`，不读取其字节。
+在 Win32 上，Native Shell 接收承诺提供的虚拟文件（`FileGroupDescriptorW` 或 `FileGroupDescriptor` 搭配 `FileContents`），例如邮件客户端的附件或压缩包里拖出的文件。这类文件在松手后才读取，因此 `onFileDragEnter` 给出空的 `uris` 和 `mimeTypes`（浏览器拖出网页链接时附带的纯 `.url` 快捷方式承诺会被忽略，链接仍按 `links` 送达）。`onFileDrop` 在松手时于 UI 线程同步读取承诺文件内容（按需生成数据的慢来源会在读取期间阻塞窗口），给出 `uris: []`、放在 `files` 中的文件（每项包含 `file`、`name`、`type`、`size` 和 `status`），以及 `mimeTypes`、`pagePosition` 和 `modifiers`。目录项会被跳过，单次拖放总大小上限为 512 MiB，超出剩余配额的文件直接报告 `status: "tooLarge"`，不读取其字节。
 
 在 Win32 上，Native Shell 也接收以图片数据形式携带的图片（`PNG`、`image/png`、`JPEG`、`image/jpeg`、`image/gif`、`image/webp`、`CF_DIBV5` 或 `CF_DIB`），无论图片单独出现，还是旁边带着一个不可读的本地文件路径。`onFileDragEnter` 在不读取字节的情况下给出 `uris: []` 和图片的 MIME 类型；`onFileDrop` 给出 `uris: []`，内容在 `files` 里，并带 `pagePosition`。编码图片保留原有类型，BMP 和 TIFF 转成 PNG；`CF_DIBV5` 和 `CF_DIB` 也会转成 PNG。图片文件名取旁边不可读文件的名字，没有时为 `image-1.<ext>`。可读的本地文件优先于承诺文件和图片数据，承诺文件优先于图片数据。
 
