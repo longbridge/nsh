@@ -165,8 +165,12 @@ impl<M: TextEngine> Core<M> {
             if self.nodes[key as usize].kind == Kind::Text {
                 self.queue_text(key);
             } else {
-                // The platform resolves the input's font again.
-                self.mark(key, dirty::INPUT);
+                if let Some(input) = self.nodes[key as usize].input.as_mut() {
+                    input.empty_line = None;
+                }
+                // The platform resolves the input's font and any density-rounded
+                // line height again.
+                self.mark(key, dirty::INPUT | dirty::INPUT_MEASURE);
             }
         }
     }

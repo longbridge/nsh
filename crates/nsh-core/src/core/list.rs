@@ -1103,7 +1103,10 @@ impl ListState {
         let resized = viewport != self.viewport;
         self.viewport = viewport;
         let before = self.offset;
-        self.moved_to(offset - start, settled);
+        // A splice moved the offset already, not yet the view, as in
+        // [`Self::reported`].
+        let spliced = self.splice_anchor;
+        self.moved_to(offset - start + spliced, settled && spliced == 0.0);
         resized || before != self.offset
     }
 
@@ -2562,19 +2565,26 @@ impl ListState {
         }
     }
 
-    /// Records the size of item `i` when it has none yet, without
-    /// scrolling: for a cell the window just bound to the row it already
-    /// shows (a cell that took back the row now at its index after the
-    /// items changed, [`Self::adopt_orphans`]). No render lays it out
-    /// again, so it is measured where it is placed, in the same commit, and
-    /// the rows after it move with it. The window was set from the
-    /// estimate: the list updates again in the next commit.
-    pub(super) fn measured_unknown(&mut self, i: u32, size: f32) {
+    /// Records the size of item `i` when it has none yet: for a cell the
+    /// window just bound to the row it already shows (a cell that took back
+    /// the row now at its index after the items changed,
+    /// [`Self::adopt_orphans`]). No render lays it out again, so it is
+    /// measured where it is placed, in the same commit, and the rows after
+    /// it move with it. The window was set from the estimate: the list
+    /// updates again in the next commit.
+    ///
+    /// Returns the scroll that keeps the rows being read in place, as
+    /// [`Self::measured`] does, for a row above the item that change kept in
+    /// place ([`Self::kept_item`]). The offset, and the end the list last
+    /// anchored to, moved by it already.
+    pub(super) fn measured_unknown(&mut self, i: u32, size: f32) -> f32 {
         if i >= self.count || size.is_nan() || self.sizes.items.contains_key(&i) {
-            return;
+            return 0.0;
         }
         let row = self.row_of(i);
+        let keep = self.above_kept_item(row) && self.keeps_visible_rows();
         let before = self.row_size(row);
+        let (end, leading) = (self.own_end(), self.leading());
         self.sizes.items.insert(i, size);
         let after = self.row_size(row);
         if after != before {
@@ -2583,6 +2593,16 @@ impl ListState {
                 .set(row, after as f64 - self.estimated as f64);
         }
         self.dirty = true;
+        if !keep {
+            return 0.0;
+        }
+        // Rows of a bottom-aligned list shorter than its viewport move up
+        // as it fills the space before them.
+        let scroll = after - before + (self.leading() - leading);
+        self.offset += scroll;
+        // NaN before the first anchoring, and stays so.
+        self.anchored_end += self.own_end() - end;
+        scroll
     }
 
     /// Records the size of an extra cell; returns the anchoring change as

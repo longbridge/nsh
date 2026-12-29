@@ -38,13 +38,15 @@ final class ForeignIntents {
      *   <li>It is not the one Recents opens the task with again, which repeats the intent the task started with.
      *   <li>Its action is none (an intent naming the activity), {@code ACTION_MAIN} (the launch intent) or the app's
      *       or an SDK's own; the system's other actions mean something else ({@code ACTION_VIEW} is a link, which
-     *       {@code NshView.handleUrlSchemeIntent} hands to the app, {@code ACTION_SEND} a share).
+     *       {@code NshView.handleUrlSchemeIntent} hands to the app, as is ChromeOS's own action for one, and {@code
+     *       ACTION_SEND} a share).
      *   <li>It carries extras other than NSH's own ({@link #own}): a plain launch has none.
      * </ul>
      */
     static boolean isPress(String action, int flags, Iterable<String> keys) {
         if ((flags & FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return false;
         if (action != null && !action.equals(ACTION_MAIN) && action.startsWith("android.")) return false;
+        if (LinkIntents.ACTION_ARC_VIEW.equals(action)) return false;
         if (keys == null) return false;
         for (String key : keys) {
             if (key != null && !own(key)) return true;

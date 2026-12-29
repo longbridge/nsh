@@ -707,6 +707,7 @@ pub(crate) fn build_apk(sdk: &Sdk, apk: &Apk<'_>, out: &Path) -> anyhow::Result<
 pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> anyhow::Result<()> {
     let work = out.with_extension(format!("{}-work", format.extension()));
     let dir = out.parent().context("output directory")?;
+    crate::output_dir::check(dir, out)?;
     crate::output_dir::remove(dir, &work)?;
     fs::create_dir_all(&work)?;
 
@@ -875,6 +876,7 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         let unsigned = work.join("unsigned.aab");
         write_bundle(&base, &unsigned, apk, &java, compressed)?;
         sign_bundle(&apk.signing, &unsigned)?;
+        crate::output_dir::check(dir, out)?;
         fs::rename(&unsigned, out)?;
         crate::output_dir::remove(dir, &work)?;
         return Ok(());
@@ -890,6 +892,7 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         .arg(&unaligned)
         .arg(&aligned))?;
     sign(sdk, &apk.signing, &aligned)?;
+    crate::output_dir::check(dir, out)?;
     fs::rename(&aligned, out)?;
     crate::output_dir::remove(dir, &work)?;
     Ok(())
