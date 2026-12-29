@@ -172,15 +172,16 @@ impl SurfaceGpu {
         true
     }
 
-    /// Hands view `id`'s renderer its bound props that moved.
+    /// Hands view `id`'s renderer its bound props that moved; returns whether
+    /// any prop changed.
     pub(crate) fn animated(
         &mut self,
         id: NodeId,
         bindings: &[(AnimationProp, AnimationNode)],
         animator: &Animator,
-    ) {
+    ) -> bool {
         let (Some(state), Some(views)) = (self.shown.get_mut(&id), self.views.as_mut()) else {
-            return;
+            return false;
         };
         let mut any = false;
         state.bound.moved(bindings, animator, |name, value| {
@@ -190,6 +191,7 @@ impl SurfaceGpu {
         if any {
             self.start();
         }
+        any
     }
 
     /// View `id`'s bindings changed: what is bound is handed over again.

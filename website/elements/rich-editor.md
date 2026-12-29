@@ -316,6 +316,11 @@ returns the document with its attribute defaults filled in. `nodes`, `marks` and
 maps to the starter schema's names (`paragraph`, `heading`, `blockquote`, `codeBlock`, `bulletList`,
 `orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`).
 
+Markdown beside Chinese, Japanese and Korean characters reads as in [`TextView`](./text-view.md#the-document):
+`**注意：**请看` is bold up to the colon and stays bold when you export and reimport it, and
+`https://example.com。下一句` links `https://example.com`. Strikethrough takes two tildes (`~~gone~~`). A single one is
+text, as in `1~3天`.
+
 Bold and italic can start together and end at different points. After you export and reimport
 `**_Note_: save**` as Markdown, the whole phrase stays bold and only `Note` stays italic.
 
@@ -961,6 +966,13 @@ A fold that holds nothing — an empty summary line and an empty body — is del
 anywhere in it: there is nothing inside to join, and `details` cannot lose its summary or its
 content, so the whole block goes. A paragraph takes its place, joined into the textblock before
 when there is one, which takes the caret.
+
+With `Details` enabled, Markdown import and export preserve collapsible blocks as `<details>` or
+`<details open>` with a single-line `<summary>` HTML element and a Markdown body, which `TextView`
+also renders. Toggling a fold in the view leaves the document's `open` attribute unchanged, so
+`getMarkdown()` exports its initial open state. Inline formatting and escaped characters in the
+summary are kept, and raw line endings are written as `&#13;` and `&#10;`. Unclosed `<details>`
+tags, stray `</details>` tags, and documents in schemas without `Details` remain literal text.
 
 ## Tables
 

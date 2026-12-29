@@ -4798,7 +4798,7 @@ fn rect_in(target: &NshView, rect: CGRect, scroll: &NshView) -> CGRect {
     let (mut x, mut y, mut scale) = (rect.origin.x, rect.origin.y, 1.0);
     let mut current = target.clone();
     while let Some(parent) = current.parent_view() {
-        let frame = current.ns().frame();
+        let frame = current.view_frame();
         let (ox, oy) = bounds_origin(&parent);
         let z = f64::from(zoom(&parent));
         x = (frame.origin.x + x - f64::from(ox)) * z;

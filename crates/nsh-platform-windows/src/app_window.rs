@@ -599,18 +599,23 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     // uses premultiplied alpha even when `background` clears it opaque.
     let compose_normal = options.kind == WindowKind::Normal
         && crate::shell::system_backdrop(Backdrop::Window) != Backdrop::None;
-    let composed = compose_normal
-        || resolved.transparent
+    let see_through = resolved.transparent
         || crate::shell::system_backdrop(resolved.backdrop) != Backdrop::None
         || resolved.click_through
         || resolved.box_none;
+    let composed = compose_normal || see_through;
+    // The system draws a menu bar with GDI, into the redirection bitmap: a
+    // window made without one shows an empty strip in its place (#8769).
+    // The composition covers the client area either way.
+    let redirected =
+        !see_through && crate::chrome::opens_with_bar(surface, options.kind, &resolved);
     let hwnd = match crate::window::create_app_window(
         surface,
         id,
         options.kind,
         &attributes,
         owner,
-        composed,
+        composed && !redirected,
     ) {
         Ok(hwnd) => hwnd,
         Err(err) => return log::error!("window: cannot create a window: {err}"),
@@ -1079,12 +1084,14 @@ pub(crate) fn background(surface: &Surface, id: NodeId) -> Color {
     }
 }
 
-/// Fills the redirection surface of window `hwnd` (root `id`) with its
-/// background, unless it is see-through.
+/// Fills the redirection surface of window `hwnd` (root `id`), if it has
+/// one, with its background.
 fn fill_background(surface: &Surface, id: NodeId, hwnd: HWND) {
     let color = background(surface, id);
     if color.0 & 0xff != 0 {
         crate::window::fill(hwnd, color);
+    } else if !crate::window::is_unredirected(hwnd) {
+        crate::window::fill_clear(hwnd);
     }
 }
 
@@ -3450,6 +3457,16 @@ pub(crate) mod tests {
         let second = open_test_window(surface, 4, None);
         assert!(!menu_bar(second).is_invalid(), "a window opening shows it");
         assert_ne!(menu_bar(first), menu_bar(second), "each its own menu");
+        assert!(
+            !crate::window::is_unredirected(second),
+            "its bar has a surface to show on"
+        );
+        let window = get(surface, 4).unwrap();
+        assert_eq!(
+            window.composition.is_some(),
+            crate::shell::system_backdrop(Backdrop::Window) != Backdrop::None,
+            "its content is composed as without a bar"
+        );
 
         // A title bar of the app's own has no menu bar; the system's again
         // shows it.
@@ -3480,6 +3497,87 @@ pub(crate) mod tests {
         crate::chrome::command(surface, &DesktopCommand::SetMenu(None));
         assert!(menu_bar(first).is_invalid());
         assert!(crate::chrome::bar_windows(surface).is_empty());
+
+        close_all(surface);
+        // SAFETY: the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    /// The system draws a window's menu bar into its redirection bitmap,
+    /// which only a window being made can have (#8769): one opening in the
+    /// batch that sets the menu, before or after it, has it, one that shows
+    /// no bar goes without.
+    #[test]
+    fn a_window_opening_with_a_menu_bar_has_a_redirection_bitmap() {
+        use nsh_core::{
+            Command, MountBatch, MountItem,
+            desktop::{MenuItem, WindowKind, WindowOptions},
+        };
+        if crate::shell::system_backdrop(Backdrop::Window) == Backdrop::None {
+            // No normal window is composed there.
+            return;
+        }
+        let menu = |items: Option<Vec<MenuItem>>| MountItem::Command {
+            id: ROOT_ID,
+            command: Command::Desktop(Box::new(DesktopCommand::SetMenu(items.map(Into::into)))),
+        };
+        let file = || {
+            Some(vec![MenuItem::Submenu {
+                label: "File".into(),
+                enabled: true,
+                items: Vec::new(),
+                icon: None,
+                symbol: None,
+                inline: false,
+            }])
+        };
+        let open = |id: NodeId, style: TitleBarStyle| {
+            let mut opts = OpenWindow::default();
+            opts.options = WindowOptions::new(format!("window-{id}"));
+            opts.options.attributes = WindowAttributes::for_kind(WindowKind::Normal);
+            let mut title_bar = TitleBarOptions::default();
+            title_bar.style = style;
+            opts.options.attributes.title_bar = Some(title_bar);
+            [
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Modal,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Command {
+                    id,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(opts)))),
+                },
+            ]
+        };
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let apply = |items: Vec<MountItem>| surface.apply(&MountBatch { items });
+        let shows = |id| {
+            let hwnd = hwnd_of(surface, id).unwrap();
+            (
+                !crate::window::is_unredirected(hwnd),
+                !menu_bar(hwnd).is_invalid(),
+            )
+        };
+        let default = TitleBarStyle::Default;
+
+        apply(open(2, default).into());
+        assert_eq!(shows(2), (false, false), "no menu");
+        apply(open(3, default).into_iter().chain([menu(file())]).collect());
+        assert_eq!(shows(3), (true, true), "the menu comes after the window");
+        apply(open(4, default).into());
+        assert_eq!(shows(4), (true, true), "the menu was set before");
+        apply(open(5, TitleBarStyle::Hidden).into());
+        assert_eq!(shows(5), (false, false), "a title bar of the app's own");
+        apply(open(6, default).into_iter().chain([menu(None)]).collect());
+        assert_eq!(shows(6), (false, false), "the menu goes with the batch");
+        apply([menu(file())].into_iter().chain(open(7, default)).collect());
+        assert_eq!(shows(7), (true, true), "the menu comes before the window");
 
         close_all(surface);
         // SAFETY: the test app host window.

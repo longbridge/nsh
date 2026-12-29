@@ -4823,6 +4823,39 @@ fn release_runners_build_with_fat_lto_and_no_symbols_in_a_profile_of_their_own()
     assert!(!manifest.contains("[profile.release]"), "{manifest}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+/// `--release` optimizes every program a development command runs the app in
+/// (#8807), except in a shared workspace, whose `dev` profile is optimized.
+#[test]
+fn release_hosts_build_with_release_unless_the_workspace_is_shared() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-dev-rel-{}", std::process::id()));
+    let mut app = app(&dir, &[("app-native", dir.join("native"))], None);
+    let build = |app: &RustApp, asked| app.development_build(asked, "the runner".into());
+    assert_eq!(build(&app, false), (false, "the runner".into()));
+    assert_eq!(
+        build(&app, true),
+        (true, "the runner (release build)".into())
+    );
+    app.shared = true;
+    assert_eq!(
+        build(&app, true),
+        (false, "the runner (release build)".into())
+    );
+}
+
+/// An optimized development library and a debug one never share a directory:
+/// the older of the two would not replace the other.
+#[test]
+fn an_optimized_android_development_library_has_its_own_directory() {
+    for rust in [false, true] {
+        for development in [false, true] {
+            assert_ne!(
+                super::android_runtime_dir(rust, true, development, true),
+                super::android_runtime_dir(rust, true, development, false)
+            );
+        }
+    }
+}
+
 #[test]
 fn a_development_session_links_the_android_library_without_the_runner_profile() {
     // `nsh run --target android`: rebuilt on every Rust change.
@@ -4840,20 +4873,23 @@ fn a_development_session_links_the_android_library_without_the_runner_profile() 
 #[test]
 fn a_development_session_writes_the_android_runtime_where_packaging_will_not() {
     assert_eq!(
-        super::android_runtime_dir(true, false, true),
+        super::android_runtime_dir(true, false, true, false),
         "android-rust-run"
     );
     assert_eq!(
-        super::android_runtime_dir(true, false, false),
+        super::android_runtime_dir(true, false, false, false),
         "android-rust-release"
     );
     assert_eq!(
-        super::android_runtime_dir(true, true, true),
+        super::android_runtime_dir(true, true, true, false),
         "android-rust-dev"
     );
-    assert_eq!(super::android_runtime_dir(false, true, true), "android-dev");
     assert_eq!(
-        super::android_runtime_dir(false, false, false),
+        super::android_runtime_dir(false, true, true, false),
+        "android-dev"
+    );
+    assert_eq!(
+        super::android_runtime_dir(false, false, false, false),
         "android-release"
     );
 }

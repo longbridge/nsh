@@ -170,7 +170,7 @@ libc.workspace = true
 
 # `process`'s children on Windows: their jobs (`runtime/process.rs`); the
 # machine's memory for the image budget (`image/memory.rs`); Windows OS error
-# names (`element/system.rs`).
+# names (`element/system.rs`); the local time zone (`platform/windows_zone.rs`).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
@@ -180,9 +180,11 @@ windows-sys = { workspace = true, features = [
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_IO",
   "Win32_System_JobObjects",
+  "Win32_System_LibraryLoader",
   "Win32_System_Registry",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
+  "Win32_System_Time",
 ] }
 
 [dev-dependencies]

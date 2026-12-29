@@ -2618,8 +2618,8 @@ style_keys! {
     AlignContent = "alignContent": Layout "Distribute",
     Width = "width": Layout "DimensionValue | \"min-content\" | \"max-content\" | \"fit-content\"",
     Height = "height": Layout "DimensionValue | \"min-content\" | \"max-content\" | \"fit-content\"",
-    MinWidth = "minWidth": Layout "LengthValue",
-    MinHeight = "minHeight": Layout "LengthValue",
+    MinWidth = "minWidth": Layout "DimensionValue" "Default 0; `\"auto\"` is CSS's automatic minimum, which keeps a flex item from shrinking below its content's smallest size.",
+    MinHeight = "minHeight": Layout "DimensionValue" "Default 0; `\"auto\"` is CSS's automatic minimum, which keeps a flex item from shrinking below its content's smallest size.",
     MaxWidth = "maxWidth": Layout "LengthValue",
     MaxHeight = "maxHeight": Layout "LengthValue",
     AspectRatio = "aspectRatio": Layout "number | \"auto\" | `${number}/${number}` | `${number} / ${number}`" "Width over height: a number (`1.5`) or CSS's ratio (`\"16 / 9\"`); `\"auto\"` is none.",
@@ -6039,6 +6039,24 @@ mod tests {
             StyleKey::Top.parse_value(StyleValue::Str("auto"))
         );
         assert!(StyleKey::Padding.length_value(Length::Auto).is_err());
+    }
+
+    /// A key that takes `"auto"` says so in its TypeScript type.
+    #[test]
+    fn keys_that_take_auto_are_declared_with_it() {
+        let undeclared: Vec<_> = STYLE_TYPES
+            .iter()
+            .filter(|t| {
+                let key = StyleKey::parse(t.name).unwrap();
+                key.parse_value(StyleValue::Str("auto")).is_ok()
+                    && !["\"auto\"", "DimensionValue", "string"]
+                        .iter()
+                        .any(|ty| t.ts.contains(ty))
+            })
+            .map(|t| t.name)
+            .collect();
+        // CSS has no `auto` maximum: it is read as none, but not declared.
+        assert_eq!(undeclared, ["maxWidth", "maxHeight"]);
     }
 
     #[test]
