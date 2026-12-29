@@ -169,7 +169,9 @@ impl Resolved {
     /// installed from nsh's repository, which is without the crates it
     /// depends on there: its features are the names in its `[features]`.
     pub(crate) fn features(&self) -> anyhow::Result<Vec<String>> {
-        if fetch::own_crate(&self.locked.name, &self.origin).is_none() {
+        let from_nsh = fetch::own_crate(&self.locked.name, &self.origin)
+            .is_some_and(|dir| self.dir.ends_with(dir));
+        if !from_nsh {
             return cargo_toml::crate_features(&self.dir);
         }
         let manifest = fs::read_to_string(self.dir.join("Cargo.toml"))?;
@@ -1374,7 +1376,14 @@ mod tests {
         assert_eq!(r[0].locked.path.as_deref(), Some("../extra-fork"));
         assert!(!r[0].own);
         // Cargo names a feature after an optional dependency, too.
-        assert_eq!(r[0].features().unwrap(), ["camera", "speech", "url"]);
+        let mut fork = r[0].clone();
+        assert_eq!(fork.features().unwrap(), ["camera", "speech", "url"]);
+        // From a repository of its own, it is installed whole.
+        fork.origin = Origin::Git {
+            url: "https://example.com/extra-fork".into(),
+            reference: Ref::Rev(rev.into()),
+        };
+        assert_eq!(fork.features().unwrap(), ["camera", "speech", "url"]);
         fs::remove_dir_all(&f.root).unwrap();
     }
 
