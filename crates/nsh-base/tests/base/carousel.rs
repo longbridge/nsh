@@ -331,6 +331,15 @@ fn content_of(items: &[MountItem]) -> NodeId {
         .expect("the content's behavior")
 }
 
+/// The platform reports that the user started dragging the content.
+fn drag(app: &App, content: NodeId) {
+    app.engine().control().dispatch_event(
+        content,
+        EventKind::ScrollDragStart,
+        EventPayload::Scroll(point(px(0.0), px(0.0))),
+    );
+}
+
 /// The platform reports that the content came to rest at `x`.
 fn rest(app: &mut App, content: NodeId, x: f32) {
     app.engine().control().dispatch_event(
@@ -717,6 +726,103 @@ fn several_slides_per_view_rest_with_the_last_at_the_end() {
     assert_eq!(scrolls(&items), []);
     app.press_button("Previous");
     app.wait_for("text:index:1").unwrap();
+}
+
+/// The last three slides rest at the same place. The rest of the scroll to
+/// one of them (and a drag that comes back there) does not show another.
+#[test]
+fn a_slide_that_rests_with_the_last_stays_when_the_scroll_arrives() {
+    for (controlled, press, index, changes) in [
+        (false, "role:button[Go to 5]", 4, 1),
+        (true, "role:button[Go to 5]", 4, 1),
+        (true, "text:Jump", 3, 0),
+    ] {
+        let mut app = start(
+            HarnessProps {
+                per_view: 3,
+                controlled,
+                ..HarnessProps::default()
+            },
+            false,
+        );
+        let content = content_of(&app.take());
+        app.press(press).unwrap();
+        let shown = format!("text:index:{index}");
+        app.wait_for(&shown).unwrap();
+        rest(&mut app, content, 200.0);
+        drag(&app, content);
+        rest(&mut app, content, 200.0);
+        app.wait_for(&shown).unwrap();
+        app.wait_for(&format!("text:changes:{changes}")).unwrap();
+        // A swipe away and back there reports the first of them.
+        drag(&app, content);
+        rest(&mut app, content, 100.0);
+        app.wait_for("text:index:1").unwrap();
+        drag(&app, content);
+        rest(&mut app, content, 200.0);
+        app.wait_for("text:index:2").unwrap();
+    }
+}
+
+/// Once the scroll to the last slide arrived, End has nowhere to go, and a
+/// slide added before it keeps it in place, at once.
+#[test]
+fn the_last_slide_stays_for_end_and_as_slides_are_added() {
+    let mut app = start(
+        HarnessProps {
+            per_view: 3,
+            ..HarnessProps::default()
+        },
+        false,
+    );
+    let content = content_of(&app.take());
+    app.press_button("Go to 5");
+    app.wait_for("text:index:4").unwrap();
+    rest(&mut app, content, 200.0);
+    app.press_key("tab").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("end").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    app.wait_for("text:index:4").unwrap();
+    app.wait_for("text:changes:1").unwrap();
+    app.take();
+    app.press("text:Prepend").unwrap();
+    app.wait_for("text:Slide 6").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    assert_eq!(scrolls(&app.take()), [(300.0, false)]);
+}
+
+/// An app that keeps its slide among those hears of the swipe away only:
+/// not of the spring back, nor of a drag back that was on when it answered.
+#[test]
+fn a_slide_kept_among_those_that_rest_with_the_last_is_not_reported() {
+    for dragged_again in [false, true] {
+        let mut app = start(
+            HarnessProps {
+                per_view: 3,
+                start: 4,
+                ..refusing()
+            },
+            false,
+        );
+        let content = content_of(&app.take());
+        drag(&app, content);
+        if dragged_again {
+            app.engine().control().dispatch_event(
+                content,
+                EventKind::ScrollEnd,
+                EventPayload::Scroll(point(px(100.0), px(0.0))),
+            );
+            drag(&app, content);
+            app.run_for(Duration::from_millis(50)).unwrap();
+        } else {
+            rest(&mut app, content, 100.0);
+        }
+        rest(&mut app, content, 200.0);
+        app.wait_for("text:changes:1").unwrap();
+        app.wait_for("text:index:4").unwrap();
+        assert!(app.screen().selected("role:button[Go to 5]").unwrap());
+    }
 }
 
 #[test]

@@ -77,6 +77,10 @@ enum Task {
         /// Only classes.dex: no libnsh.so (an app builds its own).
         #[arg(long)]
         dex_only: bool,
+        /// With `--release`: also make each library's link kit, as the
+        /// distribution has it (a fat LTO build, minutes per ABI).
+        #[arg(long, requires = "release", conflicts_with_all = ["dev", "dex_only"])]
+        link_kits: bool,
     },
     /// Run clippy on the Android crate and `nsh-extra`'s modules for
     /// Android (with the NDK set up).
@@ -161,13 +165,14 @@ fn task(task: Task) -> anyhow::Result<()> {
             dev,
             abi,
             dex_only,
+            link_kits,
         } => {
             let abis = if abi.is_empty() {
                 android::ABIS.iter().map(|a| a.to_string()).collect()
             } else {
                 abi
             };
-            android::build(release, dev, &abis, dex_only, None).map(|_| ())
+            android::build(release, dev, &abis, dex_only, link_kits, None).map(|_| ())
         }
         Task::ClippyAndroid => android::clippy(),
         Task::AndroidEmbed(options) => android::embed(options).map(|out| term::note(out.display())),

@@ -453,6 +453,9 @@ pub(crate) struct Surface {
     /// test --target`), or a development session's (`nsh test --attach`).
     #[cfg(feature = "dev")]
     test_model: RefCell<Option<std::sync::Arc<nsh_testing::agent::Model>>>,
+    /// Shared with Core so native edit actions see the test's writes and vice versa.
+    #[cfg(feature = "dev")]
+    test_clipboard: RefCell<Option<std::sync::Arc<dyn nsh_core::clipboard::ClipboardBackend>>>,
     /// Whether a test drives the app (`nsh test --target`), not only an
     /// attached session's steps ([`Surface::testing`]).
     #[cfg(feature = "dev")]
@@ -523,9 +526,9 @@ pub(crate) struct Surface {
     /// [`crate::text_input::sync`]: it follows them every frame, as nothing
     /// else tells it they moved ([`Surface::tick`]).
     pub(crate) inputs_lifted: Cell<bool>,
-    /// Animated values were written since the last tick: a gesture (pan,
-    /// pinch) writes its bound values from the event, with no batch,
-    /// animation or frame callback, and can put a transform above an input.
+    /// Animated values were written to an input or a view that holds one
+    /// since the last tick, by an animation or from a gesture's event (pan,
+    /// pinch): they can put a transform above the input.
     values_written: Cell<bool>,
     /// Frame callbacks this tick that move no input relative to its
     /// window's geometry ([`Surface::leaves_inputs`]).
@@ -659,6 +662,8 @@ impl Surface {
             #[cfg(feature = "dev")]
             test_model: RefCell::default(),
             #[cfg(feature = "dev")]
+            test_clipboard: RefCell::default(),
+            #[cfg(feature = "dev")]
             testing: Cell::new(false),
             #[cfg(feature = "dev")]
             held_by: Cell::new(0.0),
@@ -780,6 +785,7 @@ impl Surface {
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.test_model.borrow() {
             model.set_up_engine(&mut config);
+            self.test_clipboard.replace(config.clipboard.clone());
         }
         let (tx, rx) = crossbeam_channel::unbounded();
         self.raster_scrolls
@@ -1333,10 +1339,11 @@ impl Surface {
     pub(crate) fn write_animations(&self) {
         #[cfg(test)]
         self.animation_writes.set(self.animation_writes.get() + 1);
-        self.values_written.set(true);
         let (finished, mut moved, repick) = {
             let mut anim = self.anim.borrow_mut();
-            anim.write(&self.mounter.borrow());
+            if anim.write(&self.mounter.borrow()) {
+                self.values_written.set(true);
+            }
             let mut moved = Vec::new();
             anim.write_components(
                 |id| crate::native::has_component(self, id) || crate::gpu_view::has(self, id),
@@ -1374,13 +1381,15 @@ impl Surface {
         self.ensure_ticking();
     }
 
-    /// The frame callback running now moves no input's pad: a scroll step,
+    /// The frame callback running now moves no input's pad: a transition or
+    /// keyframes of a view that holds no input, or a scroll step,
     /// whose views carry their inputs' pads with them (by the container
     /// layer's transform, or by live bounds around an edited input,
     /// `crate::scroll`), while a pad hosted above transforms is followed
     /// anyway ([`Self::inputs_lifted`]). Such a
     /// frame skips [`crate::text_input::sync`]'s walk of the tree, which
-    /// would otherwise run on every frame of a scroll (T-H0195).
+    /// would otherwise run on every frame of a scroll (T-H0195) or of an
+    /// endless animation.
     pub(crate) fn leaves_inputs(&self) {
         self.calls_leaving_inputs
             .set(self.calls_leaving_inputs.get() + 1);
@@ -1504,6 +1513,16 @@ impl Surface {
             || self.native.hosted_content_loading()
     }
 
+    /// Only a configured test session owns a private clipboard.
+    pub(crate) fn test_clipboard(
+        &self,
+    ) -> Option<std::sync::Arc<dyn nsh_core::clipboard::ClipboardBackend>> {
+        #[cfg(feature = "dev")]
+        return self.test_clipboard.borrow().clone();
+        #[cfg(not(feature = "dev"))]
+        None
+    }
+
     /// Keeps the model the agent's steps see of the app
     /// ([`nsh_testing::agent::Model`]): every batch applied and every error
     /// go to it from now on. `testing`: a test drives the app (`nsh test
@@ -1515,6 +1534,7 @@ impl Surface {
         model: Option<std::sync::Arc<nsh_testing::agent::Model>>,
         testing: bool,
     ) {
+        self.test_clipboard.replace(None);
         self.testing.set(testing && model.is_some());
         *self.test_model.borrow_mut() = model;
     }
@@ -2122,13 +2142,13 @@ impl Surface {
         // A pad hosted above its input's transforms takes the place those
         // transforms show, so it follows them this frame. Only what can
         // move, show or hide an input, or put a transform above it, asks
-        // for a walk: a batch, an animation whose values changed, a frame
-        // callback (transitions, navigation), values a gesture wrote, a
-        // move, or a pad lifted already. A still frame skips it, and so
-        // does an animating frame whose values held, as does a frame that
-        // only scrolled ([`Self::leaves_inputs`]) (T-H0195).
+        // for a walk: a batch, a frame callback (transitions, navigation),
+        // values an animation or a gesture wrote to a view that holds an
+        // input, a move, or a pad lifted already. A still frame skips it,
+        // and so does a frame that only scrolled or animated views without
+        // inputs ([`Self::leaves_inputs`]) (T-H0195).
         let written = self.values_written.replace(false);
-        if applied || changed || called || moved || written || self.inputs_lifted.get() {
+        if applied || called || moved || written || self.inputs_lifted.get() {
             crate::text_input::sync(self);
         }
     }
@@ -2370,6 +2390,34 @@ mod tests {
         // every view on this thread.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         Surface::detached_for_tests(mtm, Environment::default())
+    }
+
+    /// A view that only says its direction (`MountItem::Directions`) stays a
+    /// leaf, as one that says nothing does.
+    #[test]
+    fn a_direction_leaves_a_view_a_leaf() {
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        let mut items = Vec::new();
+        for (id, parent) in [(10, nsh_core::ROOT_ID), (11, 10)] {
+            items.push(MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            });
+            items.push(MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+        }
+        surface.apply(&MountBatch { items });
+        let view = surface.mounter.borrow().views[&11].clone();
+        for rtl in [Some(true), Some(false), None] {
+            let items = vec![MountItem::Directions(vec![(11, rtl, false)])];
+            surface.apply(&MountBatch { items });
+            assert_eq!(view.state().right_to_left, rtl);
+            assert!(view.is_leaf_layer());
+        }
     }
 
     fn hide_bound_view(surface: &Rc<Surface>) {
