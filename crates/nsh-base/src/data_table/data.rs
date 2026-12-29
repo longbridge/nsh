@@ -50,6 +50,22 @@ impl PartialEq for Cell {
 static EMPTY: Cell = Cell::Empty;
 
 impl Cell {
+    /// Puts a clone of the cell in `place`, which must be empty: what it holds
+    /// is neither read nor dropped. Each kind is written on its own:
+    /// `*place = self.clone()` builds the cell on the stack first, in parts
+    /// that are then loaded as one, which waits for them.
+    #[inline(always)]
+    fn clone_to_empty(&self, place: &mut Cell) {
+        debug_assert!(matches!(place, Cell::Empty));
+        let mut put = |cell| std::mem::forget(std::mem::replace(place, cell));
+        match self {
+            Cell::Empty => {}
+            Cell::Number(n) => put(Cell::Number(*n)),
+            Cell::Bool(b) => put(Cell::Bool(*b)),
+            Cell::Text(text) => put(Cell::Text(text.clone())),
+        }
+    }
+
     /// The text a cell shows: numbers without a trailing `.0`, booleans as
     /// words, a gap as nothing.
     pub(crate) fn text(&self) -> SharedString {
@@ -652,16 +668,13 @@ impl Filling {
         match cells {
             RowCells::Array(cells) => {
                 for (c, cell) in cells {
-                    let cell = cell.clone();
                     if *c >= self.data.indexed.len() {
                         self.add_indexed(*c);
                     }
-                    let column = &mut self.data.indexed[*c];
-                    // Compared rather than `get_mut`: fewer instructions a cell.
-                    if r < column.len() {
-                        column[r] = cell;
-                    } else {
-                        self.put_loose(r, ColumnId::indexed(*c), cell);
+                    match self.data.indexed[*c].get_mut(r) {
+                        // A row has one cell for each position.
+                        Some(place) => cell.clone_to_empty(place),
+                        None => self.put_loose(r, ColumnId::indexed(*c), cell.clone()),
                     }
                 }
             }
@@ -671,10 +684,15 @@ impl Filling {
                         Some(&c) => c,
                         None => self.add_named(key),
                     };
-                    let cell = cell.clone();
                     match self.data.named[c].get_mut(r) {
-                        Some(place) => *place = cell,
-                        None => self.put_loose(r, ColumnId::named(c), cell),
+                        Some(place) => {
+                            // Two names of one row can read as the same field.
+                            if !matches!(place, Cell::Empty) {
+                                *place = Cell::Empty;
+                            }
+                            cell.clone_to_empty(place);
+                        }
+                        None => self.put_loose(r, ColumnId::named(c), cell.clone()),
                     }
                 }
             }
