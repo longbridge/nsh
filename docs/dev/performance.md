@@ -90,6 +90,15 @@ scenes (`proc_pid_rusage` `RUSAGE_INFO_V4`, medians of 3 runs per animation scen
 348 ms; animation `frame_p95 = 0.58 ms`, `gap_p95 = 8.33 ms`, `over_pct = 0`; scroll `frame_p95 = 1.69 ms`,
 `gap_p95 = 8.34 ms`, `over_pct = 0`).
 
+RichEditor word steps (`nsh-base` `rich_editor/view/controller.rs`, 2026-12-30, Apple M5, against
+`9d81f1660`). Looking up the next word edge halfway through a 13,000 UTF-16 unit paragraph of mixed text,
+including resolving the position and building the paragraph text, took 143.07 µs before and 53.83 µs after
+stopping at the requested edge (release without LTO, median of 15 alternating pairs). In headless debug
+`nsh test --trace`, 40 alternating Option+Right and Option+Left steps halfway through a 21,000-unit
+paragraph took 138.03 ms before and 102.82 ms after (median of nine alternating pairs, from the first key event
+line to the 41st on the trace reader). The commit after dispatch took 151 µs before and 168 µs after
+(median of 369 keys per build, zero ops, six mount items and 23 nodes each).
+
 RichEditor logical caret steps (`nsh-base` `rich_editor/view/controller.rs`, 2026-12-29, Apple M5, against
 `eb705aec5`). Near the end of 65,520 bytes of repeated `demo 中 👩‍💻 `, a single boundary lookup took
 34.97 µs before and 20.31 µs after keeping the converted UTF-16 position (release, median of 21 paired
