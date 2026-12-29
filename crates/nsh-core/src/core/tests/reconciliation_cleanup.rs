@@ -1434,39 +1434,265 @@ fn Groups() -> impl IntoElement {
         .child(when(shown, late_group))
 }
 
-/// Members leave their group by its signal as it goes, when a `when` stops
-/// showing it and when the app ends: its children, those in a `when` beside
-/// them, and those made before the signal.
+/// The numbers members left since the last call, in order of size.
+fn left() -> Vec<usize> {
+    let mut left = LEFT.with(|log| std::mem::take(&mut *log.borrow_mut()));
+    left.sort_unstable();
+    left
+}
+
+/// Commits, and returns the views that hear a press.
+fn commit_pressables(c: &mut Core<FakeEngine>) -> Vec<NodeId> {
+    let batch = c.commit().unwrap();
+    let pressable = |item: &MountItem| match item {
+        MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+        _ => None,
+    };
+    batch.items.iter().filter_map(pressable).collect()
+}
+
+/// Members leave their group by its signal as it goes: its children, those in
+/// a `when` among them or beside them, and those made before the signal.
 #[test]
-// The cleanup of the member in the `when` among the children still panics.
-// Once https://github.com/longbridge/nsh/pull/8751 fixes that, this test
-// fails until `should_panic` is removed.
-#[should_panic(expected = "left: [0, 1, 1, 2]")]
 fn members_of_a_group_that_goes_update_its_signal() {
-    let gone = || LEFT.with(|log| std::mem::take(&mut *log.borrow_mut()));
     let mut c = core();
     c.mount_root(&Root::of::<Groups>());
-    let batch = c.commit().unwrap();
-    let host = batch
-        .items
-        .iter()
-        .find_map(|item| match item {
-            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
-            _ => None,
-        })
-        .unwrap();
+    let host = commit_pressables(&mut c)[0];
     // Three members in the one group, two in the other.
-    let mut toggle = || {
+    for _ in 0..2 {
         c.component_event(host, EventKind::Press, &EventPayload::None);
         let _ = c.commit();
+        assert_eq!(left(), [0, 0, 1, 1, 2]);
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert!(left().is_empty());
+    }
+}
+
+/// Provides nothing.
+#[component]
+fn Plain(props: GroupProps) -> impl IntoElement {
+    view().child(props.children)
+}
+
+#[component]
+fn NestedGroups() -> impl IntoElement {
+    let shown = signal(true);
+    view()
+        .on_press(move || shown.update(|shown| *shown = !*shown))
+        .child(when(shown, || {
+            group()
+                .child(when(|| true, || group().child(member())))
+                .child(when(|| true, || plain().child(member())))
+        }))
+}
+
+/// A component that goes with the group around it, before the `when` that
+/// made it, takes its own members along.
+#[test]
+fn members_of_groups_in_a_group_that_goes_update_their_signal() {
+    let mut c = core();
+    c.mount_root(&Root::of::<NestedGroups>());
+    let host = commit_pressables(&mut c)[0];
+    // Two members in either group.
+    for _ in 0..2 {
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert_eq!(left(), [0, 0, 1, 1]);
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert!(left().is_empty());
+    }
+}
+
+/// Shows its members only while it is open.
+#[component]
+fn Folder(props: GroupProps) -> impl IntoElement {
+    let all = signal(Vec::new());
+    provide_context(Members(all));
+    let open = signal(true);
+    view()
+        .on_press(move || open.update(|open| *open = !*open))
+        .child(when(open, move || props.children))
+}
+
+#[component]
+fn FolderHost() -> impl IntoElement {
+    let shown = signal(true);
+    view()
+        .on_press(move || shown.update(|shown| *shown = !*shown))
+        .child(when(shown, || folder().child(when(|| true, member))))
+}
+
+/// What a group holds goes with the group, not with the region of it that
+/// shows them.
+#[test]
+fn members_stay_while_their_group_hides_them() {
+    let mut c = core();
+    c.mount_root(&Root::of::<FolderHost>());
+    let pressables = commit_pressables(&mut c);
+    let [host, folder] = pressables[..] else {
+        panic!("{pressables:?}");
     };
-    toggle();
-    let mut left = gone();
-    left.sort_unstable();
-    assert_eq!(left, [0, 0, 1, 1, 2]);
-    toggle();
-    drop(c);
-    let mut left = gone();
-    left.sort_unstable();
-    assert_eq!(left, [0, 0, 1, 1, 2]);
+    for _ in 0..2 {
+        c.component_event(folder, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert!(left().is_empty());
+    }
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let _ = c.commit();
+    assert_eq!(left(), [0]);
+}
+
+/// A group in the view of another component.
+#[component]
+fn WrappedGroup(props: GroupProps) -> impl IntoElement {
+    view().child(group().child(props.children))
+}
+
+#[component]
+fn WrappedHost() -> impl IntoElement {
+    let shown = signal(true);
+    view()
+        .on_press(move || shown.update(|shown| *shown = !*shown))
+        .child(when(shown, || {
+            wrapped_group().child(member()).child(when(
+                || true,
+                || wrapped_group().child(when(|| true, member)),
+            ))
+        }))
+}
+
+/// What a component gives a group in its view goes before the group, too.
+#[test]
+fn members_of_a_wrapped_group_that_goes_update_its_signal() {
+    let mut c = core();
+    c.mount_root(&Root::of::<WrappedHost>());
+    let host = commit_pressables(&mut c)[0];
+    // Two members in either group.
+    for _ in 0..2 {
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert_eq!(left(), [0, 0, 1, 1]);
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert!(left().is_empty());
+    }
+}
+
+/// Has groups in its view, one of them in another component's.
+#[component]
+fn Panel() -> impl IntoElement {
+    view()
+        .child(group().child(when(|| true, member)))
+        .child(wrapped_group().child(when(|| true, member)))
+}
+
+#[component]
+fn PanelHost() -> impl IntoElement {
+    let shown = signal(true);
+    view()
+        .on_press(move || shown.update(|shown| *shown = !*shown))
+        .child(plain().child(when(shown, panel)))
+}
+
+/// The same when the component whose view has the groups is itself placed in
+/// a component another run made: it goes with its run, not with its place.
+#[test]
+fn members_in_a_component_placed_in_another_update_their_signal() {
+    let mut c = core();
+    c.mount_root(&Root::of::<PanelHost>());
+    let host = commit_pressables(&mut c)[0];
+    // Two members in either group.
+    for _ in 0..2 {
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert_eq!(left(), [0, 0, 1, 1]);
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert!(left().is_empty());
+    }
+}
+
+/// Logs 9 when it goes, and uses no group.
+#[component]
+fn Guest() -> impl IntoElement {
+    cleanup(|| LEFT.with(|log| log.borrow_mut().push(9)));
+    text("guest")
+}
+
+/// Has its children in a group only while it is open.
+#[component]
+fn Drawer(props: GroupProps) -> impl IntoElement {
+    let open = signal(true);
+    view()
+        .on_press(move || open.update(|open| *open = !*open))
+        .child(when(open, move || group().child(props.children)))
+}
+
+#[component]
+fn DrawerHost() -> impl IntoElement {
+    let shown = signal(true);
+    view()
+        .on_press(move || shown.update(|shown| *shown = !*shown))
+        .child(when(shown, || {
+            drawer().child(guest()).child(when(|| true, guest))
+        }))
+}
+
+/// A group made around children it is given goes without them: they show in
+/// the next one.
+#[test]
+fn children_outlive_a_group_made_around_them() {
+    let mut c = core();
+    c.mount_root(&Root::of::<DrawerHost>());
+    let pressables = commit_pressables(&mut c);
+    let [host, drawer] = pressables[..] else {
+        panic!("{pressables:?}");
+    };
+    for _ in 0..2 {
+        // The group's own member goes with it.
+        c.component_event(drawer, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert_eq!(left(), [0]);
+        c.component_event(drawer, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert!(left().is_empty());
+    }
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let _ = c.commit();
+    assert_eq!(left(), [0, 9, 9]);
+}
+
+#[component]
+fn DrawerOfMembersHost() -> impl IntoElement {
+    let shown = signal(true);
+    view()
+        .on_press(move || shown.update(|shown| *shown = !*shown))
+        .child(when(shown, || {
+            folder().child(drawer().child(when(|| true, inner_member)))
+        }))
+}
+
+/// A member of the group [`Drawer`] makes around it.
+#[component]
+fn InnerMember() -> impl IntoElement {
+    member()
+}
+
+/// Such a group and what it was made around go together, when all of it does.
+#[test]
+fn members_in_a_group_made_around_them_update_its_signal() {
+    let mut c = core();
+    c.mount_root(&Root::of::<DrawerOfMembersHost>());
+    let host = commit_pressables(&mut c)[0];
+    // One member in the drawer's group, beside the group's own.
+    for _ in 0..2 {
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert_eq!(left(), [0, 1]);
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert!(left().is_empty());
+    }
 }
