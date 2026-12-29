@@ -481,8 +481,11 @@ pub(crate) fn set_titlebar(window: &gtk::Window, titlebar: Option<&gtk::Widget>)
         .surface()
         .and_downcast::<gdk::Toplevel>()
         .is_some_and(|toplevel| sized_by_tiling(toplevel.state()));
-    if mapped && tiled && window.width() > 0 && window.height() > 0 {
-        window.set_default_size(window.width(), window.height());
+    if mapped
+        && tiled
+        && let Some(frame) = crate::window::frame(window)
+    {
+        window.set_default_size(frame.width() as i32, frame.height() as i32);
     }
     if widget.is_realized() {
         widget.unrealize();
