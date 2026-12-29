@@ -147,6 +147,9 @@ impl<M: TextEngine> Core<M> {
     /// Tells the scale watches of a scale other than the one they know;
     /// whether one ran.
     fn sync_scale_watches(&mut self) -> bool {
+        if self.components.executor.watches.borrow().scales.is_empty() {
+            return false;
+        }
         let watches = self.components.executor.watches.clone();
         let keys: Vec<_> = watches
             .borrow()
@@ -165,11 +168,15 @@ impl<M: TextEngine> Core<M> {
                 changed.push((watch.id, watch.handler.clone(), scale));
             }
         }
+        if changed.is_empty() {
+            return false;
+        }
+        // A handler may end watches, its own too, and add some: none is
+        // borrowed here, and a new one is looked at in the next round.
         let _entered = self.components.runtime.enter();
         let mut ran = false;
         for (id, handler, scale) in changed {
-            // Removed by an earlier handler (its owner went): it hears
-            // nothing more.
+            // Ended by an earlier handler: it hears nothing more.
             if !watches.borrow().scales.iter().any(|w| w.id == id) {
                 continue;
             }

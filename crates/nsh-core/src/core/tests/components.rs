@@ -4032,6 +4032,58 @@ fn put(core: &mut Core<FakeEngine>, child: NodeId, parent: Option<NodeId>) {
     apply(core, vec![op]);
 }
 
+/// A box in a zooming scroll view, watched by 10, 20 and 30: what they hear
+/// goes to [`SCALES`] with that added. The first ends its own watch and the
+/// third's as it hears, and starts 40's.
+#[component]
+fn Ending() -> impl IntoElement {
+    use std::{cell::RefCell, rc::Rc};
+    let target = element_ref();
+    let watch = move |name: f32, then: Rc<dyn Fn()>| {
+        crate::element::create_root(|| {
+            target.watch_shown_scale(1.0, move |scale| {
+                SCALES.with_borrow_mut(|heard| heard.push(name + scale));
+                then();
+            });
+        })
+        .0
+    };
+    let nothing: Rc<dyn Fn()> = Rc::new(|| ());
+    let ends = Rc::new(RefCell::new(Vec::<Owner>::new()));
+    let (ended, quiet) = (ends.clone(), nothing.clone());
+    let first = watch(
+        10.0,
+        Rc::new(move || {
+            for owner in ended.take() {
+                owner.dispose();
+            }
+            watch(40.0, quiet.clone());
+        }),
+    );
+    watch(20.0, nothing.clone());
+    let third = watch(30.0, nothing);
+    ends.borrow_mut().extend([first, third]);
+    scroll()
+        .w(px(200.0))
+        .h(px(100.0))
+        .child(view().w(px(60.0)).h(px(20.0)).element_ref(&target))
+}
+
+#[test]
+fn a_scale_watchs_handler_may_end_watches_and_start_one() {
+    SCALES.take();
+    let mut core = core();
+    core.mount_root(&crate::element::Root::new::<Ending>(|| ()));
+    core.commit();
+    let page = core.nodes.iter().find(|(_, n)| n.scroll.is_some());
+    let page = page.expect("the scroll view").1.id;
+    core.set_zoom(page, 2.0);
+    // The new one in the same commit; the third, ended first, not at all.
+    assert_eq!(heard(&mut core), [12.0, 22.0, 42.0]);
+    core.set_zoom(page, 3.0);
+    assert_eq!(heard(&mut core), [23.0, 43.0]);
+}
+
 #[test]
 fn a_scale_watch_hears_its_element_leave_and_come_to_another_zoom() {
     let (mut core, [[first, pane, _], [second, other, _]]) = two_pages();
