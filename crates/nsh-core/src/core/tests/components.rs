@@ -6715,6 +6715,58 @@ fn a_clipboard_of_the_embedders_own_answers_in_place_of_the_platform() {
     assert_eq!(clipboard.text(), None);
 }
 
+/// A 3×2 PNG's signature and header.
+const COPIED: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAAA=";
+
+/// Copies an image when pressed, and shows what the clipboard holds then.
+#[component]
+fn ImageCopier() -> impl IntoElement {
+    let held = signal(String::new());
+    view()
+        .child(text(move || format!("held {}", held.get())))
+        .child(view().h(px(10.0)).on_press(move |_: &()| {
+            set_clipboard_image(COPIED);
+            let (has_text, has, image) = (
+                clipboard_has_text(),
+                clipboard_has_image(),
+                clipboard_image(),
+            );
+            spawn(async move {
+                let (has_text, has, image) = (has_text.await, has.await, image.await);
+                let size = image.map(|i| (i.size.width.0, i.size.height.0));
+                held.set(format!("text {has_text}, image {has} {size:?}"));
+            });
+        }))
+}
+
+#[test]
+fn an_image_copied_to_the_embedders_clipboard_is_read_back() {
+    use crate::clipboard::{ClipboardBackend, MemoryClipboard};
+    let clipboard = std::sync::Arc::new(MemoryClipboard::new(Some("hello".into())));
+    let mut c = core();
+    c.set_clipboard(Some(clipboard.clone()));
+    c.mount_root(&crate::element::Root::new::<ImageCopier>(|| ()));
+    let batch = c.commit().unwrap();
+    let button = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the button");
+    assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+    let shown = run_until(&mut c, |s| s.iter().any(|t| t.starts_with("held t")));
+    assert_eq!(
+        shown.last().unwrap(),
+        "held text false, image true Some((3, 2))"
+    );
+    assert_eq!(clipboard.image().map(|i| i.url).as_deref(), Some(COPIED));
+    // A text replaces it.
+    clipboard.set_text(Some("hello".into()));
+    assert_eq!(clipboard.image(), None);
+}
+
 /// Copies twice when pressed and shows what became of each write.
 #[component]
 fn Copier() -> impl IntoElement {
@@ -8002,7 +8054,9 @@ fn Notifier() -> impl IntoElement {
     let add = move |line: String| shown.set(format!("{} {line}", untracked(|| shown.get())));
     spawn(async move {
         loop {
-            add(format!("pressed {}", next_notification_press().await));
+            let press = next_notification_press().await;
+            let action = press.action.map_or_else(String::new, |a| format!("/{a}"));
+            add(format!("pressed {}{action}", press.id));
         }
     });
     view()
@@ -8122,12 +8176,15 @@ fn notifications_go_through_the_platform() {
     );
     notification_event(
         &mut c,
-        vec![(Field::PRESSED, PayloadValue::Str("b".into()))],
+        vec![
+            (Field::PRESSED, PayloadValue::Str("b".into())),
+            (Field::ACTION, PayloadValue::Str("reply".into())),
+        ],
     );
     let shown = run_until(&mut c, |s| s.iter().any(|t| t.contains("pressed b")));
     assert_eq!(
         shown.last().unwrap(),
-        "said granted shown true pressed a pressed b"
+        "said granted shown true pressed a pressed b/reply"
     );
 }
 
@@ -8425,6 +8482,31 @@ fn ShaderCheck() -> impl IntoElement {
     view()
         .child(text(move || format!("shaders {}", shaders_available())))
         .child(when(shaders_available, || text("shader")).otherwise(|| text("canvas")))
+}
+
+#[test]
+fn a_rust_gpu_view_receives_the_missing_renderer_error() {
+    #[component]
+    fn MissingRenderer() -> impl IntoElement {
+        let message = signal(String::new());
+        view()
+            .child(
+                gpu_view()
+                    .renderer_named("test/missing")
+                    .on_error(move |event: &GpuViewErrorEvent| message.set(event.message.clone())),
+            )
+            .child(text(move || message.get()))
+    }
+
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<MissingRenderer>(|| ()));
+    c.commit().unwrap();
+    let events = js_events(&mut c);
+    let [(id, EventKind::Error, payload)] = &events[..] else {
+        panic!("expected a missing renderer: {events:?}");
+    };
+    assert!(c.component_event(*id, EventKind::Error, payload));
+    assert!(texts(&c.commit().unwrap())[0].contains("test/missing"));
 }
 
 #[component]

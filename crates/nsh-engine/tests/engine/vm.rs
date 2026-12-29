@@ -178,12 +178,3 @@ pub(crate) fn script(entry: &std::path::Path, code: String) -> Bundle {
     let _ = entry;
     Bundle::source(code)
 }
-
-/// Waits until the app just started sent a batch (at most 5 s): compiling
-/// it may take longer than a test waits for what an app does.
-pub(crate) fn started<T>(rx: &crossbeam_channel::Receiver<T>) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while rx.is_empty() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-}

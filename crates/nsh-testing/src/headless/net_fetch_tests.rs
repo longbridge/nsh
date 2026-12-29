@@ -36,7 +36,7 @@ impl Bridge {
         self.host.take_network(&mut queue);
         for (id, operation) in queue.ops {
             match operation {
-                FetchOp::Start(request) => {
+                FetchOp::Start(request) | FetchOp::StartWithoutCookies(request) => {
                     let tx = self.tx.clone();
                     self.tasks.insert(
                         id,

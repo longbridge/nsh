@@ -480,7 +480,7 @@ fn drawn(view: &UIView) -> Option<Retained<UIView>> {
                 // Put back before the transaction ends: it never shows.
                 let radius = layer.cornerRadius();
                 crate::decor::quiet(|| layer.setCornerRadius(0.0));
-                layer.renderInContext(cg);
+                nsh_platform_apple::layer_picture::render(&layer, cg);
                 crate::decor::quiet(|| layer.setCornerRadius(radius));
             }
         });
@@ -738,7 +738,7 @@ fn image_of(layer: &CALayer, rect: CGRect) -> Option<Retained<AnyObject>> {
         let draw = RcBlock::new(|context: *mut AnyObject| {
             let cg: *mut CGContext = objc2::msg_send![context, CGContext];
             if let Some(cg) = cg.as_ref() {
-                layer.renderInContext(cg);
+                nsh_platform_apple::layer_picture::render(layer, cg);
             }
         });
         objc2::msg_send![&*renderer, imageWithActions: &*draw]

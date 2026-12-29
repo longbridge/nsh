@@ -63,18 +63,20 @@ use nsh_core::{
     web_resource::AppPage,
     webview::{WebViewOperation, WebViewRequest},
 };
-use nsh_engine::{Access, App, EngineControl, Policy};
-use nsh_platform_apple::web_download;
+use nsh_engine::{Access, App, EngineControl};
+use nsh_platform_apple::{web_download, web_frame};
 use objc2::{
     DefinedClass, Encode, Encoding, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Allocated, Retained},
-    runtime::{AnyClass, AnyObject, Bool, ProtocolObject},
+    runtime::{AnyClass, AnyObject, Bool, ClassBuilder, ProtocolObject, Sel},
 };
-use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow};
+use objc2_app_kit::{
+    NSEvent, NSEventModifierFlags, NSEventType, NSResponder, NSTextView, NSView, NSWindow,
+};
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
     NSArray, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSOperationQueue,
-    NSPoint, NSRect, NSString, NSURL,
+    NSPoint, NSRect, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, ns_string,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -313,15 +315,10 @@ impl NativeState {
         *self.asset_base.borrow_mut() = base;
     }
 
-    /// `app` is about to start: its web views are limited to what its
-    /// policy grants.
+    /// `app` is about to start: its web views are limited to what it may
+    /// reach.
     pub(crate) fn set_app(&self, app: &App) {
-        let access = match app {
-            App::Js(bundle) => bundle.policy.access(),
-            // Native code reaches what the platform allows.
-            App::Rust(_) => Policy::default().access(),
-        };
-        *self.access.borrow_mut() = Some(Arc::new(access));
+        *self.access.borrow_mut() = Some(Arc::new(app.access()));
     }
 
     /// What the running app may reach (all before an app starts): what
@@ -429,6 +426,63 @@ struct Waiting {
     /// Tells this wait from a later one of a node with the same id.
     serial: u64,
     sent: Vec<Sent>,
+    /// `focus()` on a web view whose page is not there yet.
+    focus: Option<WaitingFocus>,
+}
+
+/// A `focus()` that waits for the `WKWebView` it goes to.
+struct WaitingFocus {
+    /// The view scrolls into view (`Command::Focus`).
+    reveal: bool,
+    /// The window the view was in, and what had its keyboard, when it was
+    /// asked for.
+    window: objc2::rc::Weak<NSWindow>,
+    from: objc2::rc::Weak<NSResponder>,
+}
+
+/// What has the keyboard focus of `window`: its first responder, or the
+/// field its field editor edits (the fields of a window share one).
+fn keyboard_owner(window: &NSWindow) -> Option<Retained<NSResponder>> {
+    let responder = crate::popup::focus_window(window).firstResponder()?;
+    let field = responder
+        .downcast_ref::<NSTextView>()
+        .filter(|editor| editor.isFieldEditor())
+        .and_then(|editor| editor.delegate())
+        .and_then(|field| field.downcast::<NSResponder>().ok());
+    Some(field.unwrap_or(responder))
+}
+
+impl WaitingFocus {
+    fn new(view: &NshView, reveal: bool) -> Self {
+        let window = view.key_window();
+        let owner = window.as_deref().and_then(keyboard_owner);
+        WaitingFocus {
+            reveal,
+            window: window
+                .as_ref()
+                .map_or_else(Default::default, objc2::rc::Weak::from_retained),
+            from: owner
+                .as_ref()
+                .map_or_else(Default::default, objc2::rc::Weak::from_retained),
+        }
+    }
+
+    /// Whether no other view took the keyboard meanwhile (the user clicked
+    /// a field and types): the page then leaves it there.
+    fn stands(&self, surface: &Surface, view: &NshView) -> bool {
+        let Some(window) = view.key_window() else {
+            return false;
+        };
+        let Some(now) = keyboard_owner(&window) else {
+            return true;
+        };
+        // The window itself or its root has it when no view does.
+        now.downcast_ref::<NSWindow>().is_some()
+            || now
+                .downcast_ref::<NSView>()
+                .is_some_and(|v| v == crate::input::root_in(surface, &window).ns())
+            || self.from.load().is_some_and(|from| from == now)
+    }
 }
 
 /// One thing a waiting video or web view was sent.
@@ -459,6 +513,7 @@ fn start_later(surface: &Rc<Surface>, view: &NshView) {
         Waiting {
             serial,
             sent: Vec::new(),
+            focus: None,
         },
     );
     let (id, weak) = (view.id(), objc2::rc::Weak::new(&**view));
@@ -494,18 +549,23 @@ fn start_later(surface: &Rc<Surface>, view: &NshView) {
         if step {
             return later;
         }
-        let sent = surface
+        let (sent, focus) = surface
             .native
             .waiting
             .borrow_mut()
             .remove(&id)
-            .map(|w| w.sent)
+            .map(|w| (w.sent, w.focus))
             .unwrap_or_default();
         for sent in sent {
             match sent {
                 Sent::Props(p) => apply_props(surface, &view, &p),
                 Sent::Command(c) => apply_command(surface, &view, &c),
             }
+        }
+        if let Some(focus) = focus
+            && focus.stands(surface, &view)
+        {
+            focus_page(surface, &view, focus.reveal);
         }
         Next::Done
     });
@@ -685,9 +745,9 @@ struct SpareWeb {
 
 /// Warms WebKit's process-wide state once per process, at idle moments
 /// after `surface`'s app started, when the app may show web views: its
-/// capabilities declare `webview`. An app without that grant (or one
-/// whose policy restricts nothing, a Rust app's, which says nothing about
-/// web views) never loads WebKit for it.
+/// capabilities declare `webview`. An app without that grant (or without
+/// a declaration, which says nothing about web views) never loads WebKit
+/// for it; nor does a Rust app, which the caller leaves out.
 pub(crate) fn warm_web_later(surface: &Surface) {
     thread_local! {
         static SCHEDULED: Cell<bool> = const { Cell::new(false) };
@@ -786,6 +846,122 @@ fn set_inspectable(web: &AnyObject) {
     }
 }
 
+/// Keeps the page of `web` visible while other windows or the lock screen
+/// cover its window, when a test drives the surface of `key`: a test's
+/// window opens behind the one the user works in. WebKit hides the page of
+/// a covered window (`document.visibilityState`), stops its frames and
+/// drops what it painted, so a picture of the window shows it blank. The
+/// window's own `occlusionState` stays true: the surface reads from it
+/// whether display links fire.
+#[cfg(feature = "dev")]
+fn show_covered_in_tests(web: &AnyObject, key: u64) {
+    if !crate::surface::Surface::with_key(key).is_some_and(|s| s.testing()) {
+        return;
+    }
+    // SAFETY: WebKit's own switch for its test runner, which takes a `BOOL`;
+    // private, so only development hosts name it, and sent only where it
+    // exists.
+    unsafe {
+        let detect = objc2::sel!(_setWindowOcclusionDetectionEnabled:);
+        let responds: bool = msg_send![web, respondsToSelector: detect];
+        if responds {
+            let _: () = msg_send![web, _setWindowOcclusionDetectionEnabled: false];
+        }
+    }
+}
+
+/// The `WKWebView` the web views are: one that reports its page taking and
+/// leaving the keyboard, which a click does without NSH ([`page_focus`]).
+/// Made at run time, as WebKit is loaded then.
+fn web_view_class() -> Option<&'static AnyClass> {
+    const NAME: &CStr = c"NshWKWebView";
+    if let Some(made) = class(NAME) {
+        return Some(made);
+    }
+    let mut builder = ClassBuilder::new(NAME, class(c"WKWebView")?)?;
+    // SAFETY: both methods have `NSResponder`'s signatures.
+    unsafe {
+        builder.add_method(
+            objc2::sel!(becomeFirstResponder),
+            become_first_responder as unsafe extern "C-unwind" fn(_, _) -> _,
+        );
+        builder.add_method(
+            objc2::sel!(resignFirstResponder),
+            resign_first_responder as unsafe extern "C-unwind" fn(_, _) -> _,
+        );
+    }
+    Some(builder.register())
+}
+
+unsafe extern "C-unwind" fn become_first_responder(this: &AnyObject, _: Sel) -> Bool {
+    let Some(superclass) = class(c"WKWebView") else {
+        return Bool::NO;
+    };
+    // SAFETY: NSView's standard responder transition.
+    let accepted: bool = unsafe { msg_send![super(this, superclass), becomeFirstResponder] };
+    if accepted {
+        page_focus(this, true);
+    }
+    Bool::new(accepted)
+}
+
+unsafe extern "C-unwind" fn resign_first_responder(this: &AnyObject, _: Sel) -> Bool {
+    let Some(superclass) = class(c"WKWebView") else {
+        return Bool::NO;
+    };
+    // SAFETY: NSView's standard responder transition.
+    let accepted: bool = unsafe { msg_send![super(this, superclass), resignFirstResponder] };
+    if accepted {
+        page_focus(this, false);
+    }
+    Bool::new(accepted)
+}
+
+/// The page of `web` took or left the keyboard: its node's view has
+/// `focus:` and reports it, as [`NshView`] does for itself.
+fn page_focus(web: &AnyObject, on: bool) {
+    if crate::popup::refocusing() {
+        return;
+    }
+    let Some((surface, view)) = page_host(web) else {
+        return;
+    };
+    if on {
+        // SAFETY: a WKWebView is an NSView.
+        focus_moved(Some(unsafe { as_view(web) }));
+    }
+    // A `focusable` view that handed the focus to its page has it already.
+    let focused = view.state().states & nsh_core::tailwind::state::FOCUSED != 0;
+    if focused == on {
+        return;
+    }
+    crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, on);
+    let kind = if on {
+        EventKind::Focus
+    } else {
+        EventKind::Blur
+    };
+    surface.event(view.id(), kind, EventPayload::None);
+}
+
+/// The surface and node view of the web view `object` is, if it is one with
+/// a host (a spare one has none yet). Found through its delegate: in
+/// WebKit's full-screen window its superviews are not ours.
+pub(crate) fn page_host(object: &AnyObject) -> Option<(Rc<Surface>, NshView)> {
+    let web_class = class(c"NshWKWebView")?;
+    // SAFETY: `isKindOfClass:` of any object.
+    let web: bool = unsafe { msg_send![object, isKindOfClass: web_class] };
+    if !web {
+        return None;
+    }
+    // SAFETY: a WKWebView getter.
+    let delegate: Option<Retained<AnyObject>> = unsafe { msg_send![object, navigationDelegate] };
+    let delegate = delegate?;
+    let emitter = &delegate.downcast_ref::<WebHandler>()?.ivars().emitter;
+    let view = emitter.view.load().and_then(|v| NshView::from_ns(&v))?;
+    Some((emitter.surface.upgrade()?, view))
+}
+
 /// Makes a spare `WKWebView` ([`SpareWeb`]) unless there is one.
 fn make_spare_web() {
     if WEB_SPARE.with(|s| s.borrow().is_some()) || !webkit() {
@@ -798,7 +974,7 @@ fn make_spare_web() {
             if let Some(pool) = WEB_POOL.with(|p| p.borrow().clone()) {
                 let _: () = msg_send![&config, setProcessPool: &*pool];
             }
-            let alloc: Allocated<AnyObject> = msg_send![class(c"WKWebView")?, alloc];
+            let alloc: Allocated<AnyObject> = msg_send![web_view_class()?, alloc];
             let web: Retained<AnyObject> =
                 msg_send![alloc, initWithFrame: NSRect::ZERO, configuration: &*config];
             let no: Retained<AnyObject> = msg_send![class(c"NSNumber")?, numberWithBool: false];
@@ -904,10 +1080,59 @@ pub(crate) fn component_props(
 /// A command for a web view, video or component.
 pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
     if let Some(waiting) = surface.native.waiting.borrow_mut().get_mut(&view.id()) {
-        waiting.sent.push(Sent::Command(command.clone()));
+        match command {
+            Command::Focus | Command::FocusInPlace => {
+                waiting.focus = Some(WaitingFocus::new(view, matches!(command, Command::Focus)));
+            }
+            _ => waiting.sent.push(Sent::Command(command.clone())),
+        }
         return;
     }
     apply_command(surface, view, command);
+}
+
+/// `command`, a `focus()` or `blur()` on `view` (node `id`), ends the
+/// `focus()` calls before it that still wait for their page: a `focus()`
+/// those in its window, a `blur()` its own, the root's
+/// (`dismiss_keyboard`) all.
+pub(crate) fn end_waiting_focus(
+    surface: &Surface,
+    id: NodeId,
+    view: Option<&NshView>,
+    command: &Command,
+) {
+    let mut waiting = surface.native.waiting.borrow_mut();
+    let mut asked = waiting
+        .iter_mut()
+        .filter(|(_, w)| w.focus.is_some())
+        .peekable();
+    if asked.peek().is_none() {
+        return;
+    }
+    let window = view.and_then(NshView::key_window);
+    for (at, w) in asked {
+        let ends = match command {
+            Command::Blur => id == nsh_core::ROOT_ID || *at == id,
+            _ => w.focus.as_ref().and_then(|f| f.window.load()) == window,
+        };
+        if ends {
+            w.focus = None;
+        }
+    }
+}
+
+/// `focus()` on a web view ([`crate::input::focus_page`]); without WebKit
+/// there is no page to take it.
+pub(crate) fn focus_page(surface: &Rc<Surface>, view: &NshView, reveal: bool) {
+    // The hosts are not borrowed while the first responder moves.
+    let web = match surface.native.hosts.borrow().get(&view.id()) {
+        Some(Host::Web(web)) => web.web.clone(),
+        _ => None,
+    };
+    if let Some(web) = web {
+        // SAFETY: a WKWebView is an NSView.
+        crate::input::focus_page(surface, view, unsafe { as_view(&web) }, reveal);
+    }
 }
 
 /// Carries out `command` on the control of `view`.
@@ -924,6 +1149,8 @@ fn apply_command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
                 put_component(surface, view.id(), component);
             }
         }
+        Command::Focus => focus_page(surface, view, true),
+        Command::FocusInPlace => focus_page(surface, view, false),
         Command::SendInput(input) => {
             let web = match surface.native.hosts.borrow().get(&view.id()) {
                 Some(Host::Web(web)) => web.web.clone(),
@@ -1019,25 +1246,24 @@ pub(crate) fn passes_wheel(surface: &Surface, native: &NSView) -> bool {
 /// Whether the keyboard focus is in one of the surface's web views (the
 /// page has it).
 pub(crate) fn web_focused(surface: &Surface) -> bool {
-    let Some(responder) = crate::input::event_root(surface)
+    crate::input::event_root(surface)
         .ns()
         .window()
-        .and_then(|w| crate::popup::focus_window(&w).firstResponder())
-    else {
-        return false;
-    };
-    let Some(focused) = responder.downcast_ref::<NSView>() else {
-        return false;
-    };
-    let Ok(hosts) = surface.native.hosts.try_borrow() else {
-        return false;
-    };
-    hosts.values().any(|host| match host {
+        .is_some_and(|window| focused_web(surface, &window).is_some())
+}
+
+/// The web view whose page has the keyboard focus of `window`, if one has.
+pub(crate) fn focused_web(surface: &Surface, window: &NSWindow) -> Option<NodeId> {
+    let responder = crate::popup::focus_window(window).firstResponder()?;
+    let focused = responder.downcast_ref::<NSView>()?;
+    let hosts = surface.native.hosts.try_borrow().ok()?;
+    hosts.iter().find_map(|(id, host)| match host {
         Host::Web(WebHost { web: Some(web), .. }) => {
             // SAFETY: a WKWebView is an NSView.
-            focused.isDescendantOf(unsafe { as_view(web) })
+            let web = unsafe { as_view(web) };
+            focused.isDescendantOf(web).then_some(*id)
         }
-        _ => false,
+        _ => None,
     })
 }
 
@@ -1302,16 +1528,28 @@ pub(crate) fn moving_focus<R>(direction: FocusDirection, f: impl FnOnce() -> R) 
 /// Whether `view` resigns the first responder to a view of its component
 /// ([`NativeComponent::focus`]): it keeps NSH's focus.
 pub(crate) fn handing_in(view: &NshView) -> bool {
-    HANDING_IN.get() == Some(view.id()) && view.kind() == ViewKind::Native
+    HANDING_IN.get() == Some(view.id())
+        && matches!(view.kind(), ViewKind::Native | ViewKind::WebView)
+}
+
+/// The keyboard moves from `view`, a `focusable` web view with NSH's focus,
+/// to its page (`page`, in `window`): the view keeps `focus:` as it resigns,
+/// and the page reports the blur once it resigns ([`page_focus`]).
+pub(crate) fn hand_to_page(view: &NshView, window: &NSWindow, page: &NSView) {
+    let was = HANDING_IN.replace(Some(view.id()));
+    crate::popup::make_first_responder(window, Some(page));
+    HANDING_IN.set(was);
 }
 
 /// Whether `view` holds NSH's keyboard focus through its component's own
-/// views.
-pub(crate) fn holds_focus(view: &NshView) -> bool {
+/// views, or is a web view whose page has it.
+pub(crate) fn holds_focus(surface: &Surface, view: &NshView) -> bool {
     FOCUSED.with_borrow(|f| {
         f.as_ref()
             .is_some_and(|f| f.handed && *f.view == *view.ns())
-    })
+    }) || view
+        .key_window()
+        .is_some_and(|window| focused_web(surface, &window) == Some(view.id()))
 }
 
 /// The first responder of `window` (or of the overlay panel that has its
@@ -2147,7 +2385,8 @@ fn report(player: &AnyObject, emitter: &Emitter, status: &Status) {
     }
 }
 
-/// Lets pages talk to the app: `window.nsh.postMessage(data)`.
+/// Lets pages talk to the app: `window.nsh.postMessage(data)`. Only the page
+/// itself, not its frames ([`web_frame::posted_by_page`]).
 const BRIDGE: &str = "window.nsh = window.nsh || { postMessage: function (data) { window.webkit.messageHandlers.nsh.postMessage(String(data)); } };";
 
 /// Ivars of [`WebHandler`].
@@ -2172,10 +2411,8 @@ struct WebIvars {
     /// The page of a URL scheme the web view serves that the app itself
     /// opened last, if it did: its pages may link to each other.
     app_page: RefCell<AppPage>,
-    /// The web view's `allowOrigin`, from its latest props.
-    allow_origin: RefCell<Option<nsh_core::access::WebOrigin>>,
-    /// The web view's `allowNavigation`, from its latest props.
-    allow_navigation: RefCell<Option<nsh_core::access::WebHosts>>,
+    /// The web view's `allowOrigin` and `allowNavigation`.
+    limits: Rc<web_download::WebLimits>,
     /// `evaluate()`'s requests in this web view.
     evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
     /// A navigation whose page may not have painted yet is under way.
@@ -2195,6 +2432,9 @@ define_class!(
     impl WebHandler {
         #[unsafe(method(userContentController:didReceiveScriptMessage:))]
         fn did_receive_message(&self, _controller: &AnyObject, message: &AnyObject) {
+            if !web_frame::posted_by_page(message) {
+                return;
+            }
             // SAFETY: `body` of a WKScriptMessage.
             let body: Option<Retained<AnyObject>> = unsafe { msg_send![message, body] };
             let data = body.map(|b| describe(&b)).unwrap_or_default();
@@ -2231,13 +2471,14 @@ define_class!(
                 .allows(ivars.access.as_deref(), &url)
                 || navigation_allowed(
                     ivars.access.as_deref(),
-                    ivars.allow_origin.borrow().as_ref(),
+                    ivars.limits.origin.borrow().as_ref(),
                     ivars.file.borrow().as_deref(),
                     main,
                     &url,
                 ) && (!main
                     || ivars
-                        .allow_navigation
+                        .limits
+                        .navigation
                         .borrow()
                         .as_ref()
                         .is_none_or(|h| h.allows(&url)));
@@ -2265,13 +2506,15 @@ define_class!(
         }
 
         /// The page's `getUserMedia` gets what the app's `webview.media`
-        /// capability grants; the system still asks the user.
+        /// capability grants, and so do its frames the web view may show;
+        /// the system still asks the user. WebKit's origin is the page's,
+        /// also when a frame asks.
         #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
         fn media_capture(
             &self,
             _web: &AnyObject,
-            _origin: &AnyObject,
-            _frame: &AnyObject,
+            page: &AnyObject,
+            frame: &AnyObject,
             kind: isize,
             decide: &block2::Block<dyn Fn(isize)>,
         ) {
@@ -2288,6 +2531,17 @@ define_class!(
             if !granted {
                 log::warn!(target: "js", "web view media capture is not granted: add it to capabilities.webview.media");
             }
+            let limits = &self.ivars().limits;
+            let granted = granted
+                && web_frame::may_capture(page, frame, |origin| {
+                    access.is_some_and(|a| {
+                        a.allows_webview_in(
+                            origin,
+                            limits.origin.borrow().as_ref(),
+                            limits.navigation.borrow().as_ref(),
+                        )
+                    })
+                });
             // WKPermissionDecisionGrant = 1, Deny = 2.
             decide.call((if granted { 1 } else { 2 },));
         }
@@ -2414,6 +2668,7 @@ impl WebHandler {
         mtm: MainThreadMarker,
         emitter: Emitter,
         access: Option<Arc<Access>>,
+        limits: Rc<web_download::WebLimits>,
         download: Rc<web_download::Transport>,
         evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
         loading: Rc<Cell<bool>>,
@@ -2427,8 +2682,7 @@ impl WebHandler {
             downloading: RefCell::default(),
             file: RefCell::new(None),
             app_page: RefCell::default(),
-            allow_origin: RefCell::default(),
-            allow_navigation: RefCell::default(),
+            limits,
             evaluations,
             loading,
         });
@@ -2457,13 +2711,13 @@ impl WebHandler {
 
     /// The web view's `allowOrigin`: its next navigations are checked with it.
     fn set_allow_origin(&self, origin: Option<nsh_core::access::WebOrigin>) {
-        *self.ivars().allow_origin.borrow_mut() = origin;
+        *self.ivars().limits.origin.borrow_mut() = origin;
     }
 
     /// The web view's `allowNavigation`: its next navigations are checked
     /// with it.
     fn set_allow_navigation(&self, hosts: Option<nsh_core::access::WebHosts>) {
-        *self.ivars().allow_navigation.borrow_mut() = hosts;
+        *self.ivars().limits.navigation.borrow_mut() = hosts;
     }
 
     fn failed(&self, navigation: Option<&AnyObject>, err: &AnyObject) {
@@ -2478,7 +2732,7 @@ impl WebHandler {
         // for the navigation we deliberately converted into a download.
         let (domain, code): (Retained<NSString>, isize) =
             unsafe { (msg_send![err, domain], msg_send![err, code]) };
-        if downloading && domain.to_string() == "WebKitErrorDomain" && code == 102 {
+        if ignore_navigation_error(&domain, code, downloading) {
             return;
         }
         // SAFETY: `localizedDescription` of an NSError.
@@ -2494,6 +2748,14 @@ impl WebHandler {
 /// The identity of a native object (a download, a navigation) in a map.
 fn download_key(download: &AnyObject) -> usize {
     download as *const AnyObject as usize
+}
+
+/// Whether a WebKit navigation error is a benign cancellation or download
+/// handoff that should not surface as `onError`.
+fn ignore_navigation_error(domain: &NSString, code: isize, downloading: bool) -> bool {
+    // SAFETY: Foundation exports NSURLErrorDomain as an immutable NSString.
+    (code == NSURLErrorCancelled && domain.isEqualToString(unsafe { NSURLErrorDomain }))
+        || (downloading && code == 102 && domain.isEqualToString(ns_string!("WebKitErrorDomain")))
 }
 
 /// `{ url, title, loading, canGoBack, canGoForward }` of a WKWebView.
@@ -2702,16 +2964,29 @@ impl WebHost {
                 control.dispatch_event(node, kind, payload);
             }
         });
-        // A download's redirects take the grant its navigations do.
-        let grant = access.clone();
-        let allows: web_download::Allows =
-            Rc::new(move |url: &str| navigation_allowed(grant.as_deref(), None, None, true, url));
+        // A download's redirects are held to what its navigations are.
+        let limits = Rc::new(web_download::WebLimits::default());
+        let (grant, own) = (access.clone(), limits.clone());
+        let allows: web_download::Allows = Rc::new(move |url: &str| {
+            navigation_allowed(
+                grant.as_deref(),
+                own.origin.borrow().as_ref(),
+                None,
+                true,
+                url,
+            ) && own
+                .navigation
+                .borrow()
+                .as_ref()
+                .is_none_or(|h| h.allows(url))
+        });
         let download = web_download::Transport::new(surface.mtm, emit, allows);
         let loading = Rc::new(Cell::new(false));
         let handler = WebHandler::new(
             surface.mtm,
             Emitter::new(surface, view),
             access,
+            limits,
             download,
             evaluations,
             loading.clone(),
@@ -2773,6 +3048,8 @@ impl WebHost {
         }
         self.config = Some(spare.config);
         set_inspectable(&spare.web);
+        #[cfg(feature = "dev")]
+        show_covered_in_tests(&spare.web, self.surface);
         self.web = Some(spare.web);
         self.sync_background();
         self.handler.ivars().evaluations.set_web(self.web.as_ref());
@@ -2847,7 +3124,7 @@ impl WebHost {
             // SAFETY: WebKit's documented API, sent dynamically; a
             // WKWebView is an NSView.
             unsafe {
-                let alloc: Allocated<AnyObject> = msg_send![class(c"WKWebView")?, alloc];
+                let alloc: Allocated<AnyObject> = msg_send![web_view_class()?, alloc];
                 let web: Retained<AnyObject> = msg_send![
                     alloc,
                     initWithFrame: NSRect::ZERO,
@@ -2866,6 +3143,8 @@ impl WebHost {
         });
         if let Some(web) = &web {
             set_inspectable(web);
+            #[cfg(feature = "dev")]
+            show_covered_in_tests(web, self.surface);
         }
         self.web = web;
         self.handler.ivars().evaluations.set_web(self.web.as_ref());
@@ -3084,16 +3363,19 @@ impl Drop for WebHost {
         // and stops the page.
         unsafe {
             if let Some(web) = &self.web {
-                let _: () = msg_send![web, stopLoading];
                 let _: () = msg_send![web, setNavigationDelegate: std::ptr::null::<AnyObject>()];
                 let _: () = msg_send![web, setUIDelegate: std::ptr::null::<AnyObject>()];
             }
-            let Some(config) = &self.config else { return };
-            let content: Retained<AnyObject> = msg_send![config, userContentController];
-            let _: () = msg_send![
-                &content,
-                removeScriptMessageHandlerForName: &*NSString::from_str("nsh")
-            ];
+            if let Some(config) = &self.config {
+                let content: Retained<AnyObject> = msg_send![config, userContentController];
+                let _: () = msg_send![
+                    &content,
+                    removeScriptMessageHandlerForName: &*NSString::from_str("nsh")
+                ];
+            }
+            if let Some(web) = &self.web {
+                let _: () = msg_send![web, stopLoading];
+            }
         }
     }
 }
@@ -3438,7 +3720,7 @@ mod tests {
     #[test]
     fn a_web_view_opens_only_files_in_the_folder_it_was_given() {
         let dir = "/tmp/opened/7f/";
-        let native = Policy::default().access();
+        let native = nsh_engine::Policy::default().access();
         let go = |loaded: Option<&str>, url: &str| {
             navigation_allowed(Some(&native), None, loaded, true, url)
         };
@@ -3603,5 +3885,34 @@ mod tests {
         assert!(components.factory(&"com.example.map".into()).is_some());
         assert!(components.factory(&"com.example.none".into()).is_none());
         assert_eq!(format!("{components:?}"), r#"{"com.example.map"}"#);
+    }
+
+    #[test]
+    fn ignores_cancelled_and_download_handoff_navigation_errors() {
+        // SAFETY: Foundation exports NSURLErrorDomain as an immutable NSString.
+        let url_domain = unsafe { NSURLErrorDomain };
+        let webkit_domain = ns_string!("WebKitErrorDomain");
+        let other_domain = ns_string!("OtherErrorDomain");
+
+        assert!(ignore_navigation_error(
+            url_domain,
+            NSURLErrorCancelled,
+            false
+        ));
+        assert!(ignore_navigation_error(
+            url_domain,
+            NSURLErrorCancelled,
+            true
+        ));
+        assert!(!ignore_navigation_error(url_domain, -1009, false));
+        assert!(!ignore_navigation_error(
+            other_domain,
+            NSURLErrorCancelled,
+            false
+        ));
+
+        assert!(ignore_navigation_error(webkit_domain, 102, true));
+        assert!(!ignore_navigation_error(webkit_domain, 102, false));
+        assert!(!ignore_navigation_error(webkit_domain, 101, true));
     }
 }

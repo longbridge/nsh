@@ -57,7 +57,6 @@ use nsh_core::{
         modal_in_offset, modal_out_offset, pop_offsets, push_offsets, transition_payload,
     },
 };
-use nsh_engine::ColorScheme;
 use objc2::{
     MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::AnyObject,
 };
@@ -214,11 +213,21 @@ struct ModalNav {
     /// the app's removal only forgets it.
     closed: bool,
     reported: Reported,
-    /// The input or Tab stop that had the keyboard focus when it was
-    /// presented (a popover's trigger, a field; held weakly, as the app
-    /// may remove it meanwhile): it gets the focus back when the modal
-    /// closes, as on the other desktops.
-    focus_before: Option<objc2::rc::Weak<ViewObj>>,
+    /// What had the keyboard focus when it was presented (a popover's
+    /// trigger, a field): it gets the focus back when the modal closes, as
+    /// on the other desktops.
+    focus_before: Option<FocusBefore>,
+}
+
+/// What had the keyboard focus as a modal was presented.
+#[derive(Clone)]
+struct FocusBefore {
+    /// The input, Tab stop or web view; held weakly, as the app may remove
+    /// it meanwhile.
+    view: objc2::rc::Weak<ViewObj>,
+    /// The page of `view`, a web view, had it rather than the view (a
+    /// `focusable` web view is a stop itself).
+    page: bool,
 }
 
 /// What leaves the screen during a pop.
@@ -425,10 +434,6 @@ fn page_events_at_once(surface: &Surface, page: &NshView, closing: bool) {
     }
 }
 
-fn dark(surface: &Surface) -> bool {
-    surface.environment.get().color_scheme == ColorScheme::Dark
-}
-
 fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<Points> {
     Bounds {
         origin: Point {
@@ -508,40 +513,49 @@ fn modal_host(surface: &Surface, id: NodeId, config: &ModalConfig) -> NshView {
     surface.root.clone()
 }
 
-/// The input or Tab stop that has the keyboard focus in the window of
-/// `root` (not the root, which holds it when nothing else does). A field
-/// edits in the window's shared field editor, a subview of the field only
-/// while it edits, and a text view sits in a scroll view: the input is the
-/// responder's nearest view of ours.
-fn focused(root: &NshView) -> Option<objc2::rc::Weak<ViewObj>> {
+/// The input, Tab stop or web view that has the keyboard focus in the
+/// window of `root` (not the root, which holds it when nothing else does).
+/// A field edits in the window's shared field editor, a subview of the
+/// field only while it edits, a text view sits in a scroll view, and a
+/// page's `WKWebView` in its web view: it is the responder's nearest view
+/// of ours. A web view is no Tab stop by default, but its page takes the
+/// keyboard, unless `focusable={false}` or `disabled` keeps it out.
+fn focused(root: &NshView) -> Option<FocusBefore> {
     let root = root.ns();
     let responder = crate::popup::focus_window(&*root.window()?).firstResponder()?;
-    let mut at = responder.downcast::<NSView>().ok()?;
-    if !crate::view::is_descendant(&at, root) {
+    let responder = responder.downcast::<NSView>().ok()?;
+    if !crate::view::is_descendant(&responder, root) {
         return None;
     }
+    let mut at = responder.clone();
     while &*at != root {
         if let Some(view) = NshView::from_ns(&at)
-            && (view.kind() == ViewKind::Input || crate::input::is_key_stop(&view))
+            && (view.kind() == ViewKind::Input
+                || view.kind() == ViewKind::WebView && view.state().props().focus_stop(true)
+                || crate::input::is_key_stop(&view))
         {
             let obj: &ViewObj = &view;
-            return Some(objc2::rc::Weak::from(obj));
+            return Some(FocusBefore {
+                view: objc2::rc::Weak::from(obj),
+                page: view.kind() == ViewKind::WebView && at != responder,
+            });
         }
         at = crate::view::superview(&at)?;
     }
     None
 }
 
-/// Gives the keyboard focus back to `view` (what had it before a modal
+/// Gives the keyboard focus back to `before` (what had it before a modal
 /// opened), if the focus fell to the root or the window meanwhile and
-/// `view` can still take it inside `scope` (the newest modal still
+/// it can still take it inside `scope` (the newest modal still
 /// presented, else the root). A field gets the caret at the end, as
-/// `focus()` puts it (AppKit would select its whole text).
-fn restore_focus(surface: &Surface, scope: &NSView, view: Option<objc2::rc::Weak<ViewObj>>) {
-    let Some(view) = view
-        .and_then(|w| w.load())
-        .and_then(|v| NshView::from_ns(&v))
-    else {
+/// `focus()` puts it (AppKit would select its whole text), and a page
+/// gets it through its web view.
+fn restore_focus(surface: &Rc<Surface>, scope: &NSView, before: Option<FocusBefore>) {
+    let Some(before) = before else {
+        return;
+    };
+    let Some(view) = before.view.load().and_then(|v| NshView::from_ns(&v)) else {
         return;
     };
     let Some(window) = scope.window() else {
@@ -565,6 +579,8 @@ fn restore_focus(surface: &Surface, scope: &NSView, view: Option<objc2::rc::Weak
         {
             crate::text_input::focus(&view);
         }
+    } else if before.page {
+        crate::native::focus_page(surface, &view, false);
     } else if crate::input::is_key_stop(&view) {
         crate::popup::make_first_responder(&window, Some(view.ns()));
     }
@@ -654,7 +670,7 @@ fn image_of(surface: &Surface, view: &NshView) -> Option<CFRetained<CGImage>> {
         if detached {
             layer.setGeometryFlipped(true);
         }
-        layer.renderInContext(&context);
+        nsh_platform_apple::layer_picture::render(&layer, &context);
         if detached {
             layer.setGeometryFlipped(false);
         }
@@ -817,7 +833,7 @@ impl Nav {
     fn screen(&mut self, surface: &Surface, view: &NshView) -> &mut ScreenNav {
         self.screens
             .entry(view.id())
-            .or_insert_with(|| ScreenNav::new(view, dark(surface)))
+            .or_insert_with(|| ScreenNav::new(view, crate::system::dark(surface)))
     }
 
     /// Ends the transitions `which` selects at once.
@@ -1287,9 +1303,12 @@ impl Nav {
     /// Where the keyboard focus may go in the window of `root`
     /// ([`focus_scope`]).
     fn scope(&self, root: &NshView) -> Retained<NSView> {
-        self.newest_in(root)
-            .and_then(|id| self.modals.get(&id)?.view.as_ref())
-            .map_or_else(|| Retained::from(root.ns()), |v| Retained::from(v.ns()))
+        Retained::from(self.modal_over(root).unwrap_or(root).ns())
+    }
+
+    /// The view of the newest modal presented over `root`.
+    fn modal_over(&self, root: &NshView) -> Option<&NshView> {
+        self.modals.get(&self.newest_in(root)?)?.view.as_ref()
     }
 
     /// The newest modal presented over `root`.
@@ -1346,7 +1365,7 @@ impl Nav {
             if let Some(n) = self.modals.get_mut(&newer)
                 && n.focus_before
                     .as_ref()
-                    .and_then(|w| w.load())
+                    .and_then(|before| before.view.load())
                     .is_some_and(|v| crate::view::is_descendant(&v, view.ns()))
             {
                 n.focus_before = focus_before.clone();
@@ -1543,7 +1562,7 @@ impl Nav {
     /// Colors the screens' backgrounds for the appearance, when it changed
     /// since they were colored.
     fn follow_appearance(&mut self, surface: &Surface) {
-        let dark = dark(surface);
+        let dark = crate::system::dark(surface);
         if self.dark.replace(dark).is_none_or(|d| d == dark) {
             return;
         }
@@ -1565,6 +1584,19 @@ pub(crate) fn focus_scope(surface: &Surface) -> Retained<NSView> {
     }
 }
 
+/// The newest modal over the content of window root `root`: accessibility
+/// clients reach it alone, as the keyboard focus does.
+pub(crate) fn modal_over(surface: &Surface, root: &NshView) -> Option<NshView> {
+    surface.nav.try_borrow().ok()?.modal_over(root).cloned()
+}
+
+/// Whether a modal is over `view` in its window.
+pub(crate) fn is_behind_modal(surface: &Surface, view: &NSView) -> bool {
+    view.window()
+        .and_then(|window| modal_over(surface, &crate::input::root_in(surface, &window)))
+        .is_some_and(|modal| !crate::view::is_descendant(view, modal.ns()))
+}
+
 /// Goes back (the newest modal, the innermost stack or the app's
 /// `onBackPress`): whether something took it. The mouse's back button
 /// calls it too.
@@ -1580,15 +1612,17 @@ fn go_back_in(surface: &Rc<Surface>, root: &NshView) -> bool {
     }
 }
 
-/// `Command::Back`: goes back as without the app's listeners, once the
-/// batch being applied is in.
-pub(crate) fn default_back(surface: &Rc<Surface>) {
+/// `Command::Back`: goes back as without the app's listeners in window
+/// `window` (its root), if it is still open, once the batch being applied
+/// is in.
+pub(crate) fn default_back(surface: &Rc<Surface>, window: NodeId) {
     let key = surface.key();
     dispatch2::DispatchQueue::main().exec_async(move || {
         if let Some(surface) = Surface::with_key(key)
+            && let Some(root) = crate::window::root_view(&surface, window)
             && let Ok(mut nav) = surface.nav.try_borrow_mut()
         {
-            crate::surface::quiet(|| nav.default_back(&surface, &surface.root));
+            crate::surface::quiet(|| nav.default_back(&surface, &root));
         }
     });
 }
@@ -1624,11 +1658,7 @@ fn focus_in_modal(surface: &Surface, root: &NshView) -> bool {
     let Some(focus) = focus.downcast_ref::<NSView>() else {
         return false;
     };
-    surface.nav.try_borrow().is_ok_and(|nav| {
-        nav.newest_in(root)
-            .and_then(|id| nav.modals.get(&id)?.view.as_ref())
-            .is_some_and(|modal| focus.isDescendantOf(modal.ns()))
-    })
+    modal_over(surface, root).is_some_and(|modal| focus.isDescendantOf(modal.ns()))
 }
 
 thread_local! {

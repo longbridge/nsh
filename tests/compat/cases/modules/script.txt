@@ -161,8 +161,8 @@ expect Permission: unknown
 tap id:notify
 expect Permission: unavailable unavailable
 expect Closed: undefined
-expect Refused: RangeError RangeError
-expect Shown: false false
+expect Refused: RangeError RangeError RangeError
+expect Shown: false false false false
 covers [nsh] Notifications
 # mod-media-session
 tap id:case-mod-media-session

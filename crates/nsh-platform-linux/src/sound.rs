@@ -148,9 +148,10 @@ fn duration_of(frames: usize) -> Duration {
 /// Decodes `bytes` into memory, at most `max` of them. Blocks: off the main
 /// thread.
 pub(crate) fn decode(bytes: Vec<u8>, max: Duration) -> Result<Decoded, Failure> {
-    if let Some(samples) = wav::read(&bytes) {
+    let limit = (max.as_secs_f64() * f64::from(RATE)).ceil() as usize;
+    // One frame more tells a sound that is cut.
+    if let Some(samples) = wav::read(&bytes, limit + 1) {
         let samples = samples?;
-        let limit = (max.as_secs_f64() * f64::from(RATE)).ceil() as usize;
         let truncated = samples.len() / CHANNELS > limit;
         let mut out = Vec::with_capacity(samples.len().min(limit * CHANNELS) * 4);
         for v in samples.iter().take(limit * CHANNELS) {
@@ -653,7 +654,19 @@ impl Pipeline {
         }
     }
 
+    /// Stops `voice` and takes it out of the pipeline.
+    ///
+    /// The pipeline may be changing state at the same time, on a thread of
+    /// GStreamer's: starting ends there, once the output has its first
+    /// samples, by setting every element to playing. A source stopped here
+    /// and not yet out of the pipeline was started again by it, then freed
+    /// here with its thread running: a crash, or a GStreamer assertion that
+    /// aborts the app. Locked first, then stopped, it stays stopped: the stop
+    /// waits for a change that already reached it, and a later one skips it.
+    /// (Taking it out of the pipeline first is not enough: the other thread
+    /// may hold it already.)
     fn remove(&self, voice: Voice) {
+        voice.src.lock_state();
         let _ = voice.src.set_state(gst::STATE_NULL);
         if let Some(src_pad) = voice.src.static_pad("src") {
             src_pad.unlink_pad(&voice.pad);
@@ -684,12 +697,13 @@ mod wav {
 
     /// The samples of `bytes` as [`RATE`] stereo floats, interleaved:
     /// `None` when they are not a WAV file, an error when it is one this
-    /// cannot read (compressed, damaged).
-    pub(super) fn read(bytes: &[u8]) -> Option<Result<Vec<f32>, String>> {
+    /// cannot read (compressed, damaged). At most `limit` of them (a sample
+    /// of each side).
+    pub(super) fn read(bytes: &[u8], limit: usize) -> Option<Result<Vec<f32>, String>> {
         if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
             return None;
         }
-        Some(samples(bytes))
+        Some(samples(bytes, limit))
     }
 
     fn u16_at(b: &[u8], at: usize) -> u16 {
@@ -700,7 +714,7 @@ mod wav {
         u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
     }
 
-    fn samples(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    fn samples(bytes: &[u8], limit: usize) -> Result<Vec<f32>, String> {
         // (format, channels, rate, bits)
         let mut format = None;
         let mut data = None;
@@ -748,7 +762,11 @@ mod wav {
         };
         let width = usize::from(bits / 8);
         let frame = width * channels;
-        let frames = data.len() / frame;
+        let step = f64::from(rate) / f64::from(RATE);
+        // Only what `limit` needs, and the one after it to resample with: a
+        // low rate makes a small file hours long.
+        let needed = (limit as f64 * step).ceil() as usize;
+        let frames = (data.len() / frame).min(needed.saturating_add(1));
         // The first two channels; a mono sound on both sides.
         let source: Vec<[f32; CHANNELS]> = (0..frames)
             .map(|i| {
@@ -764,12 +782,12 @@ mod wav {
             .collect();
         // Linear resampling to [`RATE`]: sounds are short, and their
         // highs are far below where it would fold them back.
-        let step = f64::from(rate) / f64::from(RATE);
         let count = if rate == RATE {
             frames
         } else {
             (frames as f64 / step).floor() as usize
-        };
+        }
+        .min(limit);
         let mut out = Vec::with_capacity(count * CHANNELS);
         for i in 0..count {
             let at = i as f64 * step;
@@ -817,6 +835,38 @@ mod tests {
         a.abs_diff(b) < Duration::from_millis(20)
     }
 
+    /// An 8-bit mono WAV of `seconds` at 1 Hz: a byte a second.
+    fn slow(seconds: u32) -> Vec<u8> {
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + seconds).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend([1, 0, 1, 0]);
+        wav.extend(1u32.to_le_bytes());
+        wav.extend(1u32.to_le_bytes());
+        wav.extend([1, 0, 8, 0]);
+        wav.extend(b"data");
+        wav.extend(seconds.to_le_bytes());
+        wav.extend((0..seconds).map(|i| if i % 2 == 0 { 0 } else { 255 }));
+        wav
+    }
+
+    #[test]
+    fn a_low_rate_reads_no_more_than_the_longest_sound() {
+        // 28 hours, 38 GB at the rate played.
+        let max = Duration::from_secs(5);
+        let decoded = decode(slow(100_000), max).unwrap();
+        assert!(decoded.truncated);
+        assert_eq!(decoded.duration, max);
+        // The same start as a file that is no longer than what is kept.
+        let whole = decode(slow(8), max).unwrap();
+        assert_eq!(decoded.pcm.0, whole.pcm.0);
+        // One that fits is whole.
+        let short = decode(slow(5), max).unwrap();
+        assert!(!short.truncated);
+        assert_eq!(short.duration, max);
+    }
+
     #[test]
     fn decodes_a_sound_into_memory() {
         let decoded = decode(tone(500), Duration::from_secs(5)).unwrap();
@@ -859,7 +909,9 @@ mod tests {
 
     #[test]
     fn reads_a_wav_file_without_gstreamer() {
-        let samples = wav::read(&stereo_float(200, 0.5)).unwrap().unwrap();
+        let samples = wav::read(&stereo_float(200, 0.5), usize::MAX)
+            .unwrap()
+            .unwrap();
         // Resampled to 48 kHz, its channels kept apart.
         assert_eq!(samples.len() / CHANNELS, 9600);
         assert!(
@@ -867,7 +919,7 @@ mod tests {
                 .chunks(2)
                 .all(|f| (f[0] - 0.5).abs() < 1e-6 && f[1] == 0.0)
         );
-        assert!(wav::read(b"not a sound at all").is_none());
+        assert!(wav::read(b"not a sound at all", usize::MAX).is_none());
     }
 
     #[test]
@@ -1004,6 +1056,35 @@ mod tests {
             mixer.play(1, &pcm, 1.0, 1.0).unwrap();
         }
         assert_eq!(mixer.voices(), MAX_VOICES);
+    }
+
+    /// A voice stopped while the pipeline still starts stays stopped. The
+    /// end of the start, on a thread of GStreamer's, used to set it playing
+    /// again before it was out of the pipeline, and it was freed with its
+    /// thread running, which aborted the process.
+    #[test]
+    fn a_voice_stopped_during_the_start_stays_stopped() {
+        let pcm = decode(tone(1000), Duration::from_secs(5)).unwrap().pcm;
+        let mut running = 0;
+        for _ in 0..100 {
+            let mut mixer = Pipeline::started("fakesink");
+            // Kept, so that one left running is not freed.
+            let mut sources = Vec::new();
+            for sound in 0..40 {
+                mixer.play(sound, &pcm, 1.0, 1.0).unwrap();
+                sources.push(mixer.voices[0].src.clone());
+                mixer.stop(sound);
+            }
+            assert_eq!(mixer.pipeline.state(), gst::STATE_PLAYING);
+            drop(mixer);
+            for source in sources {
+                if source.state() != gst::STATE_NULL {
+                    running += 1;
+                    let _ = source.set_state(gst::STATE_NULL);
+                }
+            }
+        }
+        assert_eq!(running, 0, "stopped voices run again");
     }
 
     /// Plays and stops overlapping voices as fast as an app may, through

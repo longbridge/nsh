@@ -155,8 +155,8 @@ enum Phase {
     Thumb { start: f32 },
     /// Wheel or touchpad input: the last at `last` (ms), `total` points
     /// so far; `gesture` for touchpads (begin / end), not mouse wheels.
-    /// A `smoothWheel` view's notches glide (`glide`, [`wheel_glide`]) to
-    /// `raw`, where they point; otherwise `raw` is where the view is.
+    /// A `smoothWheel` or `wheelMomentum` view's notches glide (`glide`,
+    /// [`wheel_glide`]) to `raw`, where they point; otherwise `raw` is where the view is.
     Wheel {
         last: f64,
         total: f32,
@@ -823,11 +823,16 @@ impl ScrollState {
 
     /// Where the offset is headed: the end of a running animated scroll,
     /// else the offset (a key repeat or a reveal continues from there).
-    fn goal(&self) -> f32 {
+    fn headed(&self) -> Offset {
         match self.live.phase {
-            Phase::Animate { to, .. } => to.along(self.horizontal),
-            _ => self.offset(),
+            Phase::Animate { to, .. } => to,
+            _ => self.pos(),
         }
+    }
+
+    /// [`ScrollState::headed`] along the main axis.
+    fn goal(&self) -> f32 {
+        self.headed().along(self.horizontal)
     }
 
     /// The viewport's length along the main axis, in a view of `size`.
@@ -846,6 +851,18 @@ impl ScrollState {
         } else {
             self.behavior.content_inset.top.0
         }
+    }
+
+    /// The viewport's length along the main axis between the content
+    /// insets, in a view of `size`: what bars floating there leave.
+    fn clear(&self, size: Size<Points>) -> f32 {
+        let inset = self.behavior.content_inset;
+        let trail = if self.horizontal {
+            inset.right.0
+        } else {
+            inset.bottom.0
+        };
+        self.viewport(size) - self.lead() - trail
     }
 
     /// The rest limits along the main axis (the top is lower while the
@@ -1116,7 +1133,8 @@ fn enabled(host: &impl ScrollHost) -> bool {
     host.scroll(|s, _| s.behavior.enabled).unwrap_or(false)
 }
 
-/// Sends `kind` with the offset if JS listens to it.
+/// Sends `kind` with the offset if JS listens to it, once `onScroll` has
+/// told of that offset.
 fn emit(host: &impl ScrollHost, kind: EventKind) {
     if kind == EventKind::ScrollEnd {
         host.settled();
@@ -1124,20 +1142,26 @@ fn emit(host: &impl ScrollHost, kind: EventKind) {
     if !host.listens(kind) {
         return;
     }
+    report(host);
     let offset = host.scroll(|s, size| s.reported(size)).unwrap_or_default();
     host.event(kind, EventPayload::Scroll(offset));
 }
 
-/// Ends a glide or a snap a new input interrupts (`onMomentumEnd`,
-/// as UIKit sends when a drag catches a glide).
+/// Ends what moves or holds the view as something else takes it: a glide
+/// or a snap (`onMomentumEnd`, as UIKit sends when a drag catches a glide),
+/// or the user's drag (`onScrollDragEnd`, which letting go then does not
+/// send again).
 fn interrupt(host: &impl ScrollHost) {
-    let momentum = matches!(
-        phase(host),
-        Phase::Glide { .. } | Phase::Animate { momentum: true, .. }
-    );
+    let ended = match phase(host) {
+        Phase::Glide { .. } | Phase::Animate { momentum: true, .. } => Some(EventKind::MomentumEnd),
+        Phase::Drag { .. } | Phase::Thumb { .. } | Phase::Wheel { gesture: true, .. } => {
+            Some(EventKind::ScrollDragEnd)
+        }
+        _ => None,
+    };
     set_phase(host, Phase::Idle);
-    if momentum {
-        emit(host, EventKind::MomentumEnd);
+    if let Some(kind) = ended {
+        emit(host, kind);
     }
 }
 
@@ -1796,7 +1820,7 @@ pub fn scroll_by(host: &impl ScrollHost, delta: Point<Points>) {
 
 /// `ScrollBehavior`.
 pub fn behavior(host: &impl ScrollHost, behavior: &ScrollBehavior) {
-    let Some((inset, refresh, held, zoom)) = host.scroll_mut(|s, _| {
+    let Some((inset, refresh, held, zoom, stopped)) = host.scroll_mut(|s, _| {
         // Zooming and centering place the children too.
         let inset = s.behavior.content_inset != behavior.content_inset
             || s.can_zoom
@@ -1810,14 +1834,12 @@ pub fn behavior(host: &impl ScrollHost, behavior: &ScrollBehavior) {
         } else {
             1.0
         };
-        if !behavior.enabled
+        // The user scrolls it and may not any more.
+        let stopped = !behavior.enabled
             && matches!(
                 s.live.phase,
                 Phase::Drag { .. } | Phase::Thumb { .. } | Phase::Wheel { .. }
-            )
-        {
-            s.live.phase = Phase::Idle;
-        }
+            );
         // A refresh in progress keeps the room of the indicator now showing.
         let held = (refresh
             && !s.horizontal
@@ -1825,7 +1847,8 @@ pub fn behavior(host: &impl ScrollHost, behavior: &ScrollBehavior) {
             && s.offset() < 0.0
             && !matches!(s.live.phase, Phase::Drag { .. }))
         .then(|| behavior.refresh_inset().0);
-        (inset, refresh, held, (zoom != s.zoom).then_some(zoom))
+        let zoom = (zoom != s.zoom).then_some(zoom);
+        (inset, refresh, held, zoom, stopped)
     }) else {
         return;
     };
@@ -1839,7 +1862,10 @@ pub fn behavior(host: &impl ScrollHost, behavior: &ScrollBehavior) {
     if refresh {
         host.redraw();
     }
-    if let Some(room) = held {
+    if stopped {
+        end_input(host);
+    } else if let Some(room) = held {
+        interrupt(host);
         animate_along(host, -room, ANIMATION, false, false);
     }
 }
@@ -1874,8 +1900,10 @@ pub fn refreshing(host: &impl ScrollHost, refreshing: bool) {
         return;
     }
     if refreshing && pos <= 0.5 {
+        interrupt(host);
         animate_along(host, -inset, ANIMATION, false, false);
     } else if !refreshing && pos < 0.0 {
+        interrupt(host);
         animate_along(host, 0.0, ANIMATION, false, false);
     }
 }
@@ -1892,7 +1920,7 @@ pub fn command(host: &impl ScrollHost, command: &Command) {
         let center = center.map(|c| Offset::new(c.x.0, c.y.0));
         return zoom_to(host, scale, center, animated);
     }
-    let Some(Some((target, animated))) = host.scroll_mut(|s, size| {
+    let Some(Some((target, animated))) = host.scroll(|s, size| {
         let range = s.range(size);
         let inset = s.behavior.content_inset;
         let (target, animated) = match *command {
@@ -1917,13 +1945,17 @@ pub fn command(host: &impl ScrollHost, command: &Command) {
             }
             _ => return None,
         };
-        s.applied = s.applied.wrapping_add(1);
-        s.live.report = true;
         Some((target.clamp(range), animated))
     }) else {
         return;
     };
+    // Before the scroll counts as applied: the end of a glide tells where
+    // that one was.
     interrupt(host);
+    host.scroll_mut(|s, _| {
+        s.applied = s.applied.wrapping_add(1);
+        s.live.report = true;
+    });
     if animated {
         animate_to(host, target, ANIMATION, false, true);
     } else {
@@ -2279,16 +2311,19 @@ pub fn thumb_move(host: &impl ScrollHost, moved: Point<Points>) {
     moved_along(host, pos);
 }
 
-/// The grabbed indicator was let go: it fades from now, snapping views
-/// settle on a snap point.
+/// The grabbed indicator was let go.
 pub fn thumb_end(host: &impl ScrollHost) {
-    if !matches!(phase(host), Phase::Thumb { .. }) {
-        return;
+    if matches!(phase(host), Phase::Thumb { .. }) {
+        end_input(host);
     }
-    set_phase(host, Phase::Idle);
+}
+
+/// The user's scroll ends where it is: the indicator fades from now, the
+/// view springs back from past an edge or settles on a snap point.
+fn end_input(host: &impl ScrollHost) {
+    interrupt(host);
     host.scroll_mut(|s, _| s.live.shown = host.now());
     ensure_ticking(host);
-    emit(host, EventKind::ScrollDragEnd);
     release(host, Offset::default(), 0.0);
 }
 
@@ -2317,25 +2352,27 @@ pub fn wheel_begin(host: &impl ScrollHost) {
 /// Scrolls the view by `delta` (positive toward the end). Without
 /// [`wheel_begin`] it is a mouse wheel, which settles when idle.
 pub fn wheel(host: &impl ScrollHost, delta: Point<Points>) {
-    wheel_by(host, delta, false);
+    wheel_by(host, delta, None);
 }
 
 /// A mouse wheel's notch of `delta` on a view that [`smooth_wheel`]s: it
 /// glides there as Chromium's does ([`wheel_glide`]), and a notch during
 /// the glide moves where it goes on from where the last one pointed, at the
-/// speed it has, so a run of notches is one motion. It settles as
-/// [`wheel`] does.
+/// speed it has, so a run of notches is one motion; with momentum where the
+/// view has it (`wheelMomentum`), by how many `notches` the wheel turned
+/// and when. It settles as [`wheel`] does.
 #[doc(hidden)]
-pub fn wheel_smooth(host: &impl ScrollHost, delta: Point<Points>) {
-    wheel_by(host, delta, true);
+pub fn wheel_smooth(host: &impl ScrollHost, delta: Point<Points>, notches: wheel_glide::Notches) {
+    wheel_by(host, delta, Some(notches));
 }
 
-/// Whether a mouse wheel's notches glide on the view (`smoothWheel`): not
-/// where they step through snap points or pages, or zoom.
+/// Whether a mouse wheel's notches glide on the view (`smoothWheel`,
+/// `wheelMomentum`): not where they step through snap points or pages, or zoom.
 #[doc(hidden)]
 pub fn smooth_wheel(host: &impl ScrollHost) -> bool {
     host.scroll(|s, _| {
-        s.behavior.smooth_wheel && !s.zooms() && !s.behavior.snaps() && !s.behavior.paging
+        let b = &s.behavior;
+        (b.smooth_wheel || b.wheel_momentum) && !s.zooms() && !b.snaps() && !b.paging
     })
     .unwrap_or(false)
 }
@@ -2363,7 +2400,7 @@ pub fn wheel_line(
     point(axis(delta.x, line.x), axis(delta.y, line.y))
 }
 
-fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, smooth: bool) {
+fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, notches: Option<wheel_glide::Notches>) {
     let (dx, dy) = (delta.x.0, delta.y.0);
     if !enabled(host) {
         return;
@@ -2381,9 +2418,10 @@ fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, smooth: bool) {
             (false, 0.0, None)
         }
     };
-    let smooth = smooth && !gesture;
+    let notches = notches.filter(|_| !gesture);
+    let smooth = notches.is_some();
     let now = host.now();
-    let Some((pos, to, total)) = host.scroll(|s, size| {
+    let Some((to, total, glide)) = host.scroll(|s, size| {
         let (min, max) = s.range(size);
         let d = if s.zooms() {
             Offset::new(dx, dy)
@@ -2395,31 +2433,45 @@ fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, smooth: bool) {
             // Vertical wheels scroll horizontal views too.
             Offset::new(dy, 0.0)
         };
+        let total = total + d.along(s.horizontal);
         let pos = s.pos();
+        // Past an edge (the refresh space) wheels only move back.
+        let stop = |from: Offset, d: Offset| {
+            let one =
+                |p: f32, d: f32, min: f32, max: f32| (p + d).clamp(min.min(p), max.max(min).max(p));
+            Offset::new(
+                one(from.x, d.x, min.x, max.x),
+                one(from.y, d.y, min.y, max.y),
+            )
+        };
+        if let Some(notches) = notches
+            && s.behavior.wheel_momentum
+        {
+            let (glide, to) = wheel_glide::Glide::notch(
+                last.map(|(raw, glide)| (glide, raw.into())),
+                pos.into(),
+                d.into(),
+                notches,
+                now,
+                |from, d| stop(from.into(), d.into()).into(),
+            );
+            return (to.into(), total, glide);
+        }
         // A smooth wheel's notches add up from where the last one pointed,
         // not from where its glide has got to.
         let from = match last {
             Some((raw, _)) if smooth => raw,
             _ => pos,
         };
-        // Past an edge (the refresh space) wheels only move back.
-        let one =
-            |p: f32, d: f32, min: f32, max: f32| (p + d).clamp(min.min(p), max.max(min).max(p));
-        (
-            pos,
-            Offset::new(
-                one(from.x, d.x, min.x, max.x),
-                one(from.y, d.y, min.y, max.y),
-            ),
-            total + d.along(s.horizontal),
-        )
+        let to = stop(from, d);
+        let glide = match last {
+            _ if !smooth => wheel_glide::Glide::default(),
+            Some((raw, g)) if now < g.end() => g.retargeted(raw.into(), to.into(), now),
+            _ => wheel_glide::Glide::new(pos.into(), to.into(), now),
+        };
+        (to, total, glide)
     }) else {
         return;
-    };
-    let glide = match last {
-        _ if !smooth => wheel_glide::Glide::default(),
-        Some((raw, g)) if now < g.end() => g.retargeted(raw.into(), to.into(), now),
-        _ => wheel_glide::Glide::new(pos.into(), to.into(), now),
     };
     set_phase(
         host,
@@ -2622,7 +2674,7 @@ fn key_target(m: KeyMove, base: f32, viewport: f32, min: f32, max: f32) -> f32 {
 
 /// Scrolls by a key on an NSH desktop surface. Vertical document edges go
 /// through the engine so it can mount the destination before exposing it.
-pub fn desktop_key_scroll(host: &impl ScrollHost, m: KeyMove, flip: bool) {
+pub fn desktop_key_scroll(host: &impl ScrollHost, m: KeyMove, horizontal: bool) {
     if matches!(m, KeyMove::Start | KeyMove::End)
         && host
             .scroll(|s, _| !s.horizontal && !s.behavior.zooms())
@@ -2632,19 +2684,26 @@ pub fn desktop_key_scroll(host: &impl ScrollHost, m: KeyMove, flip: bool) {
         report(host);
         host.key_scrolled(m);
     } else {
-        key_scroll(host, m, flip);
+        key_scroll(host, m, horizontal);
     }
 }
 
-/// Scrolls the view by the key move `m`, animated; a repeat continues
-/// from where the running scroll goes. With `flip`, a move by points goes
-/// the other way in a mirrored view (Left and Right follow what they show
-/// in a right-to-left list). Tells the host the key's move once the
-/// scroll started ([`ScrollHost::key_scrolled`]).
-pub fn key_scroll(host: &impl ScrollHost, m: KeyMove, flip: bool) {
-    let Some((base, viewport, min, max, flip)) = host.scroll(|s, size| {
-        let (min, max) = s.limits(size);
-        (s.goal(), s.viewport(size), min, max, flip && s.mirrored)
+/// Scrolls the view by the key move `m` of a key along the `horizontal`
+/// axis (Left, Right) or the vertical one, animated; a repeat continues
+/// from where the running scroll goes. Zoomed content moves along the
+/// key's axis, any other along its own. Left and Right go the other way in
+/// a mirrored view: they follow what they show in a right-to-left list.
+/// Tells the host the key's move once the scroll started
+/// ([`ScrollHost::key_scrolled`]).
+pub fn key_scroll(host: &impl ScrollHost, m: KeyMove, horizontal: bool) {
+    let Some((base, axis, viewport, (min, max), flip)) = host.scroll(|s, size| {
+        let (axis, flip) = if s.zooms() {
+            (horizontal, false)
+        } else {
+            (s.horizontal, horizontal && s.mirrored)
+        };
+        let viewport = if axis { size.width.0 } else { size.height.0 };
+        (s.headed(), axis, viewport, s.range(size), flip)
     }) else {
         return;
     };
@@ -2652,22 +2711,22 @@ pub fn key_scroll(host: &impl ScrollHost, m: KeyMove, flip: bool) {
         KeyMove::Points(d) if flip => KeyMove::Points(-d),
         m => m,
     };
-    let to = key_target(moved, base, viewport, min, max);
+    let from = base.along(axis);
+    let to = key_target(moved, from, viewport, min.along(axis), max.along(axis));
     interrupt(host);
     // Home and End from far away jump: an animation would fly through
     // content that is not made yet (culled views, estimated text), blank
     // for each of its frames. The core makes what shows at the edge in
     // the batch its report brings (`edge_pin.rs`).
     let far = matches!(moved, KeyMove::Start | KeyMove::End)
-        && (to - base).abs() > KEY_JUMP_PAGES * viewport;
+        && (to - from).abs() > KEY_JUMP_PAGES * viewport;
+    let to = base.with(axis, to);
     if far {
-        if let Some(to) = host.scroll(|s, _| s.pos().with(s.horizontal, to)) {
-            moved_to(host, to);
-            emit(host, EventKind::ScrollEnd);
-            report(host);
-        }
+        moved_to(host, to);
+        emit(host, EventKind::ScrollEnd);
+        report(host);
     } else {
-        animate_along(host, to, KEY_ANIMATION, false, true);
+        animate_to(host, to, KEY_ANIMATION, false, true);
     }
     // A list follows its real end from here on (rows never rendered are
     // only estimated), and the other keys leave it. The key's own move,
@@ -2677,10 +2736,15 @@ pub fn key_scroll(host: &impl ScrollHost, m: KeyMove, flip: bool) {
 
 /// Room kept around a view scrolled into view.
 const REVEAL_MARGIN: f32 = 16.0;
+/// How much longer than the viewport a span may be and still count as one
+/// that fits: at a width that is no round number, a page of a pager comes out
+/// a hair longer than the pager.
+const ROUNDING: f32 = 0.5;
 
 /// How far a scroll view must move along an axis so that the span
 /// `[start, end)` (viewport coordinates) shows in `[0, viewport)`, with
-/// a margin; the start wins when the span does not fit.
+/// a margin where there is room for one; the start wins when the span does
+/// not fit.
 pub fn reveal_delta(start: Points, end: Points, viewport: Points) -> Points {
     Points(reveal_by(start.0, end.0, viewport.0))
 }
@@ -2689,13 +2753,22 @@ pub fn reveal_delta(start: Points, end: Points, viewport: Points) -> Points {
 /// the viewport that shows already stays where it is. It could only show
 /// in part anyway, and moving it would move what the pointer is on (a web
 /// view the height of its page, focused by a click near its end or by its
-/// context menu).
+/// context menu). A backend gives both as they are between the view's content
+/// insets, where bars may float.
 pub fn reveal_focus_delta(start: Points, end: Points, viewport: Points) -> Points {
     Points(reveal_focus_by(start.0, end.0, viewport.0))
 }
 
 fn reveal_by(start: f32, end: f32, viewport: f32) -> f32 {
-    let margin = REVEAL_MARGIN.min(viewport / 4.0);
+    // Content insets can leave none.
+    let viewport = viewport.max(0.0);
+    let mut margin = REVEAL_MARGIN.min(viewport / 4.0);
+    let room = viewport - (end - start);
+    if room >= -ROUNDING {
+        // A span that fits shows whole: one as long as the viewport (a page
+        // of a pager) has no margin.
+        margin = margin.min(room.max(0.0) / 2.0);
+    }
     if start < margin {
         start - margin
     } else if end > viewport - margin {
@@ -2706,7 +2779,7 @@ fn reveal_by(start: f32, end: f32, viewport: f32) -> f32 {
 }
 
 fn reveal_focus_by(start: f32, end: f32, viewport: f32) -> f32 {
-    if end - start > viewport && end > 0.0 && start < viewport {
+    if end - start > viewport + ROUNDING && end > 0.0 && start < viewport {
         0.0
     } else {
         reveal_by(start, end, viewport)
@@ -2715,9 +2788,10 @@ fn reveal_focus_by(start: f32, end: f32, viewport: f32) -> f32 {
 
 /// Scrolls the view (animated) so that the span of `len` points at
 /// `start` along its main axis (viewport coordinates, as measured now)
-/// shows, as iOS and Android do for the focused field; how far it moves
-/// (0 when it shows already). Backends call it on each scroll view around
-/// the field, innermost first, less what the inner ones moved.
+/// shows between the content insets, as iOS and Android do for the focused
+/// field; how far it moves (0 when it shows already). Backends call it on
+/// each scroll view around the field, innermost first, less what the inner
+/// ones moved.
 ///
 /// A view the user is holding (a content drag or a grabbed indicator)
 /// stays where they put it: a reveal then would end their gesture, and
@@ -2727,14 +2801,14 @@ pub fn reveal(host: &impl ScrollHost, start: Points, len: Points) -> Points {
         return Points(0.0);
     }
     let (start, len) = (start.0, len.0);
-    let Some((base, pos, dim, min, max)) = host.scroll(|s, size| {
+    let Some((base, pos, lead, dim, min, max)) = host.scroll(|s, size| {
         let (min, max) = s.limits(size);
-        (s.goal(), s.offset(), s.viewport(size), min, max)
+        (s.goal(), s.offset(), s.lead(), s.clear(size), min, max)
     }) else {
         return Points(0.0);
     };
     // Pending animations count from where they are headed.
-    let start = start - (base - pos);
+    let start = start - (base - pos) - lead;
     let delta = reveal_focus_by(start, start + len, dim);
     let to = (base + delta).clamp(min, max.max(min));
     if (to - base).abs() < 0.5 {
@@ -3523,9 +3597,22 @@ mod tests {
         assert_eq!(reveal_focus_by(200.0, 900.0, 400.0), 0.0);
         assert_eq!(reveal_focus_by(-2000.0, 300.0, 400.0), 0.0);
         assert_eq!(reveal_focus_by(-2000.0, 900.0, 400.0), 0.0);
+        // No room at all: its start shows.
+        assert_eq!(reveal_focus_by(100.0, 140.0, -200.0), 100.0);
         // One that fits the viewport, but not with both margins, still
-        // shows whole.
-        assert_eq!(reveal_focus_by(-100.0, 290.0, 400.0), -116.0);
+        // shows whole, in its middle.
+        assert_eq!(reveal_focus_by(-100.0, 290.0, 400.0), -105.0);
+        assert_eq!(reveal_focus_by(20.0, 410.0, 400.0), 15.0);
+        // One that fills it goes to its edge, and stays there.
+        assert_eq!(reveal_focus_by(400.0, 800.0, 400.0), 400.0);
+        assert_eq!(reveal_focus_by(-150.0, 250.0, 400.0), -150.0);
+        assert_eq!(reveal_focus_by(0.0, 400.0, 400.0), 0.0);
+        // Also one whose length is rounded up, the third page of a pager a
+        // third of 1280 points wide.
+        let (width, start) = (1280.0_f32 / 3.0, 2560.0 / 3.0);
+        assert!(start + width - start > width);
+        assert_eq!(reveal_focus_by(start, start + width, width), start);
+        assert_eq!(reveal_focus_by(0.0, 400.5, 400.0), 0.0);
         assert_eq!(
             reveal_focus_delta(Points(200.0), Points(900.0), Points(400.0)),
             Points(0.0)
@@ -3756,6 +3843,8 @@ mod tests {
         wakes: std::cell::RefCell<Vec<u64>>,
         /// What it reported, in order: `zoom <scale>` and `scroll <x> <y>`.
         reports: std::cell::RefCell<Vec<String>>,
+        /// The same with `events` among them, by their names.
+        log: std::cell::RefCell<Vec<String>>,
         /// The key moves it was told of, in order.
         key_moves: std::cell::RefCell<Vec<KeyMove>>,
         events: std::cell::RefCell<Vec<EventKind>>,
@@ -3774,6 +3863,7 @@ mod tests {
                 ticks_started: std::cell::Cell::new(0),
                 wakes: Default::default(),
                 reports: Default::default(),
+                log: Default::default(),
                 key_moves: Default::default(),
                 events: Default::default(),
                 settles: std::cell::Cell::new(0),
@@ -3802,9 +3892,11 @@ mod tests {
         }
         fn event(&self, kind: EventKind, _: EventPayload) {
             self.events.borrow_mut().push(kind);
+            self.log.borrow_mut().push(format!("{kind:?}"));
         }
         fn report(&self, offset: Point<Points>, _: u32) {
             let line = format!("scroll {} {}", offset.x.0, offset.y.0);
+            self.log.borrow_mut().push(line.clone());
             self.reports.borrow_mut().push(line);
         }
         fn report_zoom(&self, scale: f32) {
@@ -3871,6 +3963,55 @@ mod tests {
         command(&host, &to(100.0));
         assert_eq!(*host.events.borrow(), [EventKind::ScrollEnd]);
         assert_eq!(host.settles.get(), 1);
+    }
+
+    #[test]
+    fn a_scroll_reports_where_it_ends_before_it_ends() {
+        let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+        let to = Command::ScrollTo {
+            x: Points(0.0),
+            y: Points(400.0),
+            animated: true,
+        };
+        command(&host, &to);
+        while host.tick(host.clock.get() + 60.0) {}
+        let log = host.log.take();
+        assert_eq!(log[log.len() - 2..], ["scroll 0 400", "ScrollEnd"]);
+        // Fingers that lift between two frames too.
+        drag_begin(&host);
+        drag_move(&host, pt(0.0, -50.0));
+        drag_end(&host, 0.0, 0.0);
+        host.tick(host.clock.get() + 60.0);
+        assert_eq!(
+            host.log.take(),
+            [
+                "ScrollDragStart",
+                "scroll 0 450",
+                "ScrollDragEnd",
+                "ScrollEnd"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_jump_out_of_a_glide_reports_only_where_it_goes() {
+        let host = TestHost::new(scroll_state((300.0, 5000.0), false));
+        drag_begin(&host);
+        drag_move(&host, pt(0.0, -50.0));
+        drag_end(&host, 0.0, -2000.0);
+        host.tick(50.0);
+        host.log.take();
+        // The core takes an offset with the jump's count for the jump's own.
+        let to = Command::ScrollTo {
+            x: Points(0.0),
+            y: Points(4000.0),
+            animated: false,
+        };
+        command(&host, &to);
+        assert_eq!(
+            host.log.take(),
+            ["MomentumEnd", "scroll 0 4000", "ScrollEnd"]
+        );
     }
 
     #[test]
@@ -3977,6 +4118,42 @@ mod tests {
         assert_eq!(host.state.borrow().live.alpha, 0.0);
         hold_ended(&host);
         assert_eq!(host.ticks_started.get(), starts);
+    }
+
+    /// Bars float where a view has content insets: a focused view shows
+    /// between them, with the margin.
+    #[test]
+    fn a_reveal_keeps_clear_of_the_content_insets() {
+        let by = |horizontal: bool, start: f32| {
+            let size = if horizontal {
+                (10_000.0, 300.0)
+            } else {
+                (300.0, 10_000.0)
+            };
+            let mut s = scroll_state(size, horizontal);
+            (s.x, s.y) = if horizontal {
+                (Points(1000.0), Points(0.0))
+            } else {
+                (Points(0.0), Points(1000.0))
+            };
+            s.behavior.content_inset = EdgeInsets {
+                top: Points(60.0),
+                left: Points(60.0),
+                bottom: Points(80.0),
+                right: Points(80.0),
+            };
+            let host = TestHost::new(s);
+            let viewport = host.scroll(|s, size| s.viewport(size)).unwrap();
+            // Counted from the viewport's end when negative.
+            let start = if start < 0.0 { viewport + start } else { start };
+            reveal(&host, Points(start), Points(30.0)).0
+        };
+        for horizontal in [false, true] {
+            assert_eq!(by(horizontal, 76.0), 0.0);
+            assert_eq!(by(horizontal, 40.0), -36.0);
+            assert_eq!(by(horizontal, -126.0), 0.0);
+            assert_eq!(by(horizontal, -100.0), 26.0);
+        }
     }
 
     #[test]
@@ -4130,14 +4307,14 @@ mod tests {
         smooth.behavior.smooth_wheel = true;
         let host = TestHost::new(smooth);
         assert!(smooth_wheel(&host));
-        wheel_smooth(&host, pt(0.0, 40.0));
+        wheel_smooth(&host, pt(0.0, 40.0), notch(host.now()));
         // It eases there instead of jumping.
         assert_eq!(host.state.borrow().y.0, 0.0);
         frame(&host, 60.0);
         let y = host.state.borrow().y.0;
         assert!(y > 0.0 && y < 40.0, "{y}");
         // A notch during the glide goes on from where the last pointed.
-        wheel_smooth(&host, pt(0.0, 40.0));
+        wheel_smooth(&host, pt(0.0, 40.0), notch(host.now()));
         assert!(matches!(
             host.state.borrow().live.phase,
             Phase::Wheel { gesture: false, raw, .. } if raw.y == 80.0
@@ -4157,6 +4334,63 @@ mod tests {
         assert!(!smooth_wheel(&host));
         let mut paging = scroll_state((300.0, 10_000.0), false);
         paging.behavior.smooth_wheel = true;
+        paging.behavior.paging = true;
+        assert!(!smooth_wheel(&TestHost::new(paging)));
+    }
+
+    /// A whole notch of a mouse wheel at `time` (ms).
+    fn notch(time: f64) -> wheel_glide::Notches {
+        wheel_glide::Notches::new(1.0, time)
+    }
+
+    #[test]
+    fn wheel_momentum_leaves_slow_notches_their_length() {
+        // Ten notches 125 ms apart of a line that grows with the view
+        // (Linux): as far as without it.
+        let mut state = scroll_state((900.0, 50_000.0), false);
+        state.behavior.wheel_momentum = true;
+        let host = TestHost::new(state);
+        let mut now = 0.0;
+        for i in 0..10 {
+            now = f64::from(i) * 125.0;
+            host.tick(now);
+            wheel_smooth(&host, pt(0.0, 86.2), notch(now));
+        }
+        while let Some(next) = deadline(&host, now) {
+            now = next;
+            host.tick(now);
+        }
+        let y = host.state.borrow().y.0;
+        assert!((y - 862.0).abs() < 0.5, "{y}");
+    }
+
+    #[test]
+    fn wheel_momentum_coasts_after_a_fast_run() {
+        let mut state = scroll_state((300.0, 10_000.0), false);
+        state.behavior.wheel_momentum = true;
+        let host = TestHost::new(state);
+        assert!(smooth_wheel(&host));
+        let y = || host.state.borrow().y.0;
+        wheel_smooth(&host, pt(0.0, 20.0), notch(host.now()));
+        host.tick(0.0);
+        // Most of a notch lands in the first frame.
+        assert!((y() - 12.0).abs() < 0.01, "{}", y());
+        for i in 1..10 {
+            host.tick(f64::from(i) * 22.0);
+            wheel_smooth(&host, pt(0.0, 20.0), notch(host.now()));
+        }
+        let mut now = 198.0;
+        host.tick(now);
+        let stopped = y();
+        while let Some(next) = deadline(&host, now) {
+            now = next;
+            host.tick(now);
+        }
+        assert!(y() > stopped + 100.0, "{stopped} {}", y());
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+        // Not where notches step through pages.
+        let mut paging = scroll_state((300.0, 10_000.0), false);
+        paging.behavior.wheel_momentum = true;
         paging.behavior.paging = true;
         assert!(!smooth_wheel(&TestHost::new(paging)));
     }
@@ -4213,6 +4447,79 @@ mod tests {
         let host = paged();
         wheel_end(&host, 0.0, 0.0);
         assert_eq!(settle(&host), 0.0);
+    }
+
+    /// A finger's, the thumb's or a touchpad's drag that something else ends
+    /// is told, once: letting go afterwards adds nothing.
+    #[test]
+    fn a_drag_that_something_else_ends_is_told() {
+        use EventKind::{ScrollDragEnd, ScrollDragStart, ScrollEnd};
+        type Act = fn(&TestHost);
+        let drags: [(Act, Act); 3] = [
+            (
+                |h| {
+                    drag_begin(h);
+                    drag_move(h, pt(0.0, -50.0));
+                },
+                |h| drag_end(h, 0.0, 0.0),
+            ),
+            (
+                |h| {
+                    thumb_begin(h);
+                    thumb_move(h, pt(0.0, 50.0));
+                },
+                |h| thumb_end(h),
+            ),
+            (
+                |h| {
+                    wheel_begin(h);
+                    wheel(h, pt(0.0, 50.0));
+                },
+                |h| wheel_end(h, 0.0, 0.0),
+            ),
+        ];
+        let turn_off: Act = |h| {
+            let off = ScrollBehavior {
+                enabled: false,
+                ..Default::default()
+            };
+            behavior(h, &off);
+        };
+        let scroll_to: Act = |h| {
+            let to = Command::ScrollTo {
+                x: Points(0.0),
+                y: Points(300.0),
+                animated: false,
+            };
+            command(h, &to);
+        };
+        for (drag, let_go) in drags {
+            for end in [turn_off, scroll_to] {
+                let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+                drag(&host);
+                end(&host);
+                let_go(&host);
+                assert_eq!(
+                    *host.events.borrow(),
+                    [ScrollDragStart, ScrollDragEnd, ScrollEnd]
+                );
+            }
+        }
+        // Past an edge the view springs back, as when the finger lifts.
+        let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+        drag_begin(&host);
+        drag_move(&host, pt(0.0, 100.0));
+        assert!(host.state.borrow().y.0 < 0.0);
+        turn_off(&host);
+        assert_eq!(*host.events.borrow(), [ScrollDragStart, ScrollDragEnd]);
+        host.tick(ANIMATION);
+        assert_eq!(host.state.borrow().y.0, 0.0);
+        assert_eq!(host.events.borrow().last(), Some(&ScrollEnd));
+        // The room of a refresh that begins takes the view from a touchpad.
+        let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+        wheel_begin(&host);
+        refreshing(&host, true);
+        assert_eq!(*host.events.borrow(), [ScrollDragStart, ScrollDragEnd]);
     }
 
     #[test]
@@ -4328,6 +4635,20 @@ mod tests {
         command(&host, &zoom_to(2.0, None, false));
         assert_eq!(zoom_and_offset(&host), (2.0, 150.0, 250.0));
         assert_eq!(*host.reports.borrow(), ["zoom 2", "scroll 150 250"]);
+    }
+
+    #[test]
+    fn keys_move_zoomed_content_along_their_own_axis() {
+        let host = zooming((300.0, 500.0));
+        command(&host, &zoom_to(2.0, None, false));
+        assert_eq!(zoom_and_offset(&host), (2.0, 150.0, 250.0));
+        key_scroll(&host, KeyMove::Points(KEY_LINE), true);
+        assert_eq!(host.state.borrow().headed(), Offset::new(190.0, 250.0));
+        // The next key goes on from where that one is headed.
+        key_scroll(&host, KeyMove::Points(KEY_LINE), false);
+        assert_eq!(host.state.borrow().headed(), Offset::new(190.0, 290.0));
+        key_scroll(&host, KeyMove::End, false);
+        assert_eq!(host.state.borrow().headed(), Offset::new(190.0, 500.0));
     }
 
     #[test]

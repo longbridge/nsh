@@ -189,7 +189,7 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
         net_fetch: env.get_static_method_id(
             net_class,
             "fetch",
-            "(JLjava/lang/String;Ljava/lang/String;[Ljava/lang/String;[BZZ)V",
+            "(JLjava/lang/String;Ljava/lang/String;[Ljava/lang/String;[BJZZ)V",
         )?,
         net_send: env.get_static_method_id(net_class, "send", "(J[B)V")?,
         net_finish: env.get_static_method_id(net_class, "finish", "(J)V")?,
@@ -263,7 +263,11 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
         view: view.clone(),
         view_new: env.get_method_id(view_class, "<init>", "(Landroid/content/Context;J)V")?,
         view_submit: env.get_method_id(view_class, "submit", "([B[Ljava/lang/Object;J)V")?,
-        view_report_error: env.get_method_id(view_class, "reportError", "(Ljava/lang/String;)V")?,
+        view_report_error: env.get_method_id(
+            view_class,
+            "reportError",
+            "(ILjava/lang/String;Ljava/lang/String;)V",
+        )?,
         view_read_asset: env.get_method_id(view_class, "readAsset", "(Ljava/lang/String;)[B")?,
         view_request_frame: env.get_method_id(view_class, "requestJsFrame", "()V")?,
         view_run_main_thread_tasks: env.get_method_id(view_class, "runMainThreadTasks", "()V")?,

@@ -7,11 +7,11 @@ use std::{
     time::Duration,
 };
 
-use nsh_core::{element::Os, keymap::When, prelude::*};
+use nsh_core::{element::Os, keymap::When, platform::FontScaling, prelude::*};
 
 use super::{
-    EditorCommand, EditorContextMenuEvent, EditorEvent, EditorFoldRange, EditorPosition,
-    EditorProps, EditorSelection,
+    EditorChange, EditorCommand, EditorContextMenuEvent, EditorEvent, EditorFoldRange,
+    EditorPosition, EditorProps, EditorSelection,
     commands::{Case, Command, EditOptions, Outcome},
     diagnostics,
     fold::FoldRange,
@@ -23,7 +23,7 @@ use super::{
     state::{Composing, Font, State},
     types::{Selection, Selections},
 };
-use crate::sink_text::{sink_edit, utf16_to_byte};
+use crate::sink_text::{COMPOSITION_END_WAIT, HeldPress, sink_edit, utf16_to_byte};
 
 /// The sink is emptied once it holds this many bytes (and no composition
 /// is in progress).
@@ -159,6 +159,8 @@ pub(crate) struct Ed {
     /// What the sink input holds (its controlled value).
     pub(crate) sink_value: Signal<String>,
     sink: Rc<RefCell<Sink>>,
+    /// The press that waits for a composition to end.
+    held_press: HeldPress<Ed>,
     drag: Rc<Cell<Option<Drag>>>,
     /// The last text copied from carets (whole lines), to paste it as
     /// lines again.
@@ -244,7 +246,7 @@ impl Ed {
             untracked(|| super::languages::resolve(name.as_deref().unwrap_or("")));
         let options = options_of(&props, language);
         let mut state = State::new(&text, language, options, font, measure);
-        state.font_scale = untracked(text_scale);
+        state.font_scaling = untracked(font_scaling);
         state.set_measure_font(Rc::new(|font: &Font| measurer(font)));
         state.set_language(language, syntax);
         state.reported = Some((state.buffer.version(), text));
@@ -271,6 +273,7 @@ impl Ed {
             blink: signal(true),
             sink_value: signal(String::new()),
             sink: Rc::default(),
+            held_press: HeldPress::default(),
             drag: Rc::default(),
             line_copy: Rc::default(),
             highlighting: Rc::default(),
@@ -419,25 +422,29 @@ impl Ed {
                 ed.props.font_size.get(),
                 ed.props.line_height.get(),
             );
-            let scale = text_scale();
+            let scaling = font_scaling();
             let mut st = ed.st.borrow_mut();
             st.display.set_cells(crate::terminal::is_terminal());
-            if st.font != font {
+            if st.font != font || st.font_scaling != scaling {
                 st.display.set_measure(measurer(&font));
                 st.font = font;
-                st.font_scale = scale;
+                st.font_scaling = scaling;
                 st.relayout();
                 drop(st);
                 ed.bump_text();
             }
         });
         let ed = self.clone();
-        effect(move || {
-            let wrap = ed.props.soft_wrap.get();
+        // Lines that do not wrap keep their layout at any width.
+        let wrap_width = computed(move || {
             let width = ed.text_width.get();
+            (ed.props.soft_wrap.get() && width.0 > 0.0).then_some(width)
+        });
+        let ed = self.clone();
+        effect(move || {
+            let wrap_width = wrap_width.get();
             let mut st = ed.st.borrow_mut();
             let st = &mut *st;
-            let wrap_width = (wrap && width.0 > 0.0).then_some(width);
             st.display.set_wrap_width(wrap_width);
             st.display.rebuild(&st.buffer);
             ed.bump_text();
@@ -558,18 +565,29 @@ impl Ed {
             }
             // A text reported before the last one, from an app that passes
             // `onChange` back: an older report, the newer ones on their way.
-            // (An app that does not pass reports back sets its own texts.)
-            let key = (st.echoes && !st.unechoed.is_empty()).then(|| echo_key(value));
-            if let Some(i) = key.and_then(|key| st.unechoed.iter().position(|k| *k == key)) {
-                st.unechoed.drain(..=i);
-                return;
+            // Until a report has come back (`!st.echoes`), only the oldest
+            // pending report (`front`) counts, so an app that does not pass
+            // reports back still sets its own texts.
+            if !st.unechoed.is_empty() {
+                let key = echo_key(value);
+                let at = match st.echoes {
+                    true => st.unechoed.iter().position(|k| *k == key),
+                    false => (st.unechoed.front() == Some(&key)).then_some(0),
+                };
+                if let Some(i) = at {
+                    st.unechoed.drain(..=i);
+                    st.echoes = true;
+                    return;
+                }
             }
             st.unechoed.clear();
-            let before = st.selections.clone();
-            let changes = st.buffer.set_text(value, &before, &before);
+            let state = &mut *st;
+            let changes = state.buffer.set_text(value, &mut state.selections);
             st.changed(&changes);
             st.reported = Some((st.buffer.version(), value.to_owned().into()));
             st.reported_pending = false;
+            let st = &mut *st;
+            st.edit_log.reset(&st.buffer);
             changes
         };
         if !changes.is_empty() {
@@ -698,17 +716,22 @@ impl Ed {
 
     /// Runs `command` at the selections.
     pub(crate) fn run(&self, command: Command) {
+        let from_history = matches!(command, Command::Undo | Command::Redo);
         let outcome = {
             let mut st = self.st.borrow_mut();
             let page = st.page_rows(self.viewport.get_untracked().height);
             st.editing(page, |e| e.run(command))
         };
-        self.after(outcome);
+        self.after_with_history(outcome, from_history);
     }
 
     /// What follows a command: the state brought up to date, the view
     /// told, the app told, the caret shown.
     pub(crate) fn after(&self, outcome: Outcome) {
+        self.after_with_history(outcome, false);
+    }
+
+    fn after_with_history(&self, outcome: Outcome, from_history: bool) {
         match outcome {
             Outcome::Nothing => {}
             Outcome::Moved => {
@@ -752,7 +775,7 @@ impl Ed {
                 self.schedule_highlight();
                 self.show_caret();
                 self.completion_edited(&changes);
-                self.snippet_edited(&changes);
+                self.snippet_edited(&changes, from_history);
             }
         }
         self.restart_blink();
@@ -982,7 +1005,7 @@ impl Ed {
             self.report_search();
             self.schedule_highlight();
             self.show_caret();
-            self.snippet_edited(&changes);
+            self.snippet_edited(&changes, false);
             self.restart_blink();
         }
     }
@@ -1185,6 +1208,7 @@ impl Ed {
         if started {
             self.hide_completions();
             self.hide_inline_completion();
+            self.hide_choice_menu();
         }
         if let Some(held) = held {
             self.without_completions(|| self.sink_edited(&held));
@@ -1200,6 +1224,28 @@ impl Ed {
             self.composition_rev.update(|r| *r += 1);
         }
         self.bump_selection();
+        if !composing && let Some(turn) = self.held_press.turn() {
+            self.held_press.make(self, &turn);
+        }
+    }
+
+    /// Makes `press` once what an input method composes, if anything, has
+    /// ended where it was typed ([`HeldPress`]).
+    pub(super) fn after_composition(&self, press: impl FnOnce(&Self) + 'static) {
+        if !(self.sink.borrow().composing) {
+            return press(self);
+        }
+        let turn = self.held_press.hold(press);
+        let ed = self.clone();
+        self.owner.run(|| {
+            drop(set_timeout(COMPOSITION_END_WAIT, move || {
+                ed.held_press.make(&ed, &turn);
+            }));
+        });
+        // Now, not with the press: a browser's touch closes the keyboard
+        // unless the press that starts it focuses the field.
+        self.focus();
+        self.input.commit_composition();
     }
 
     /// A key the sink reports (soft keyboards: Backspace in an empty
@@ -1358,6 +1404,9 @@ impl Ed {
 
     /// The pointer moved to `page` (in the root view) while pressed.
     pub(crate) fn drag_to(&self, page: Point<Points>) {
+        if self.held_press.is_held() {
+            return;
+        }
         let Some(drag) = self.drag.get() else { return };
         let at = page + drag.shift + (self.scroll_offset() - drag.scroll);
         if let Some(from) = drag.block {
@@ -1407,6 +1456,9 @@ impl Ed {
 
     /// The press ended.
     pub(crate) fn release(&self) {
+        if self.held_press.let_go(Self::release) {
+            return;
+        }
         self.autoscroll.borrow_mut().stop();
         if self.drag.take().is_some() {
             // What the drag selected is a step `undoSelection` goes back from.
@@ -1467,6 +1519,7 @@ impl Ed {
             EditorEvent::Blur
         });
         if !focused {
+            self.held_press.forget();
             self.drag.set(None);
             self.completion_blurred();
         }
@@ -1515,8 +1568,8 @@ impl Ed {
     pub(crate) fn set_text(&self, text: &str) {
         let changes = {
             let mut st = self.st.borrow_mut();
-            let before = st.selections.clone();
-            let changes = st.buffer.set_text(text, &before, &before);
+            let state = &mut *st;
+            let changes = state.buffer.set_text(text, &mut state.selections);
             st.unechoed.clear();
             st.reported_pending = false;
             st.changed(&changes);
@@ -1596,20 +1649,21 @@ impl Ed {
             st.editing(1, |e| e.replace(vec![(range, text)]))
         };
         self.after(outcome);
-        // Advance from the end of the replaced range rather than calling
-        // `find(true)`: when the replacement itself contains the query, the
-        // selection spans the whole replacement so `current_match()` is `None`,
-        // and `find(true)` would search from `primary.start()` and re-select
-        // the match inside the replacement. Reading the post-edit primary
-        // selection's end also handles no-op replacements (where `e.replace`
-        // returns `Outcome::Nothing`) and `e.replace` normalizing `\r\n` to
-        // `\n`.
         {
             let mut st = self.st.borrow_mut();
+            // Start at the end of the replacement so a match inside it
+            // stays skipped. The selection accounts for no-ops and CRLF
+            // normalization, and is a caret after an insertion.
             let from = st.selections.primary().end();
-            let Some(index) = search::next_match(&st.matches, from) else {
+            let Some(mut index) = search::next_match(&st.matches, from) else {
                 return;
             };
+            // Like search::scan, skip an empty match exactly where the
+            // last one ended. With `[ ]*$` this visits each line once,
+            // whether or not the line had trailing spaces.
+            if st.matches[index] == (from..from) {
+                index = (index + 1) % st.matches.len();
+            }
             let range = st.matches[index].clone();
             st.selections = Selections::single(Selection::new(range.start, range.end));
         }
@@ -1737,7 +1791,7 @@ impl Ed {
     }
 
     fn report_text(&self) {
-        let text = {
+        let change = {
             let mut st = self.st.borrow_mut();
             let version = st.buffer.version();
             if st.reported.as_ref().is_some_and(|(v, _)| *v == version) {
@@ -1758,9 +1812,13 @@ impl Ed {
                 st.unechoed.push_back(echo_key(&last));
             }
             st.reported_pending = true;
-            text
+            let st = &mut *st;
+            EditorChange {
+                value: text,
+                edits: st.edit_log.take(&st.buffer),
+            }
         };
-        self.cx.emit(EditorEvent::Change(text));
+        self.cx.emit(EditorEvent::Change(change));
     }
 
     pub(crate) fn report_selections(&self) {
@@ -1799,6 +1857,11 @@ impl Ed {
 
     /// Scrolls the primary caret into view.
     pub(crate) fn show_caret(&self) {
+        // The press that ended a composition shows the caret where it lands,
+        // not where the commit leaves it.
+        if self.held_press.is_held() {
+            return;
+        }
         let (point, height) = {
             let st = self.st.borrow();
             st.caret_box(st.primary_head())
@@ -2300,21 +2363,21 @@ pub(crate) fn font_family(family: Option<SharedString>) -> SharedString {
 /// text's (`fontScale`; a terminal's Cells stay as they are). Columns, rows
 /// and widths are measured in it, so a line fits where it is drawn.
 pub(crate) fn drawn_font(family: SharedString, size: Points, line_height: Points) -> Font {
-    let scale = text_scale();
+    let scaling = font_scaling();
     Font {
         family,
-        size: size * scale,
+        size: scaling.drawn(size),
         weight: FontWeight::NORMAL,
-        line_height: crate::terminal::row_height(line_height * scale),
+        line_height: crate::terminal::row_height(line_height * scaling.multiplier(size)),
     }
 }
 
-/// How much the core grows a code view's font sizes: the user's text size
-/// (`fontScale`), 1 in a terminal (its Cells stay as they are).
-fn text_scale() -> f32 {
+/// How the core grows a code view's font sizes: the user's text size
+/// (`fontScale`), not at all in a terminal (its Cells stay as they are).
+fn font_scaling() -> FontScaling {
     match crate::terminal::is_terminal() {
-        true => 1.0,
-        false => nsh_core::element::font_scale(),
+        true => FontScaling::NONE,
+        false => nsh_core::element::font_scaling(),
     }
 }
 

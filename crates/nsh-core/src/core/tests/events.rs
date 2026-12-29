@@ -768,6 +768,106 @@ fn pointer_events_regions_are_worked_out_once_a_round_with_the_tree_it_left() {
     assert_eq!(pointer(&batch, 2), Some(P::BoxNone));
 }
 
+/// A popup or dialog is hit over the page, not in the view that opens it: a
+/// `none` around that view neither reaches its views nor opens to
+/// `box-none` for one of them that takes touches (#8598). A `fixed` view
+/// inherits, as in CSS.
+#[test]
+fn pointer_events_none_around_a_popup_does_not_reach_into_it() {
+    use crate::props::PointerEvents as P;
+    for (tag, fixed) in [
+        (Tag::Overlay, false),
+        (Tag::Modal, false),
+        (Tag::View, true),
+    ] {
+        let mut c = core();
+        // 2 none { 4 popup { 6, 8 auto }, 10 }
+        view_with_classes(&mut c, 2, "pointer-events-none");
+        let mut ops = Vec::new();
+        for (id, parent, tag, classes) in [
+            (4, 2, tag, if fixed { "fixed" } else { "p-1" }),
+            (6, 4, Tag::View, "p-1"),
+            (8, 4, Tag::View, "pointer-events-auto"),
+            (10, 2, Tag::View, "p-1"),
+        ] {
+            ops.extend([
+                Op::Create { id, tag },
+                class_op(id, classes),
+                Op::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ]);
+        }
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        let mounted = |c: &Core<FakeEngine>, id| c.nodes[c.key(id).unwrap() as usize].class_pointer;
+        let (around, inside) = if fixed {
+            (P::BoxNone, P::None)
+        } else {
+            (P::None, P::Auto)
+        };
+        assert_eq!(mounted(&c, 2), around, "{tag:?}");
+        assert_eq!(mounted(&c, 6), inside, "{tag:?}");
+        assert_eq!(mounted(&c, 8), P::Auto, "{tag:?}");
+        // Later changes in it are worked out from the popup on.
+        c.apply(class_op(6, "pointer-events-none")).unwrap();
+        c.apply(class_op(8, "p-1")).unwrap();
+        c.commit().unwrap();
+        assert_eq!(mounted(&c, 2), P::None, "{tag:?}");
+        // Under a `none` that blocks it, a `fixed` view mounts nothing.
+        if !fixed {
+            assert_eq!(mounted(&c, 6), P::None, "{tag:?}");
+        }
+        assert_eq!(mounted(&c, 8), P::Auto, "{tag:?}");
+    }
+}
+
+/// The native view of a popup opened in a dialog is in the dialog's, so a
+/// dialog that is `none` itself lets touches through while one is in it.
+#[test]
+fn a_dialog_that_takes_no_pointer_lets_it_through_to_its_popups() {
+    use crate::props::PointerEvents as P;
+    // 2 none { 4 dialog none { 6, 8 popup { 10 } } }
+    let mut c = core();
+    view_with_classes(&mut c, 2, "pointer-events-none");
+    let mut ops = Vec::new();
+    for (id, parent, tag, classes) in [
+        (4, 2, Tag::Modal, "pointer-events-none"),
+        (6, 4, Tag::View, "p-1"),
+        (8, 4, Tag::Overlay, "p-1"),
+        (10, 8, Tag::View, "p-1"),
+    ] {
+        ops.extend([
+            Op::Create { id, tag },
+            class_op(id, classes),
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    let mounted = |c: &Core<FakeEngine>| {
+        [2, 4, 6, 8, 10].map(|id| c.nodes[c.key(id).unwrap() as usize].class_pointer)
+    };
+    assert_eq!(
+        mounted(&c),
+        [P::None, P::BoxNone, P::None, P::Auto, P::Auto]
+    );
+    // Closed, it takes none again.
+    c.apply(Op::Remove {
+        parent: 4,
+        child: 8,
+    })
+    .unwrap();
+    c.commit().unwrap();
+    assert_eq!(mounted(&c)[..3], [P::None, P::None, P::Auto]);
+}
+
 #[test]
 fn a_part_projected_focused_follows_a_press_moving_the_focus() {
     use crate::{
@@ -870,6 +970,73 @@ fn presses_outside_a_clip_path_pass_through() {
     // Clipped out, and in its rounded corner: the view behind.
     for at in [point(px(25.0), px(75.0)), point(px(51.0), px(1.0))] {
         assert_eq!(c.press_target(2, at), Some(PressTarget::Press(2, at)));
+    }
+}
+
+/// A press passed on into an element counts the `pointer-events` set in it
+/// alone: a `none` around it does not reach the views beside one with a
+/// value of its own (#8598), and one in it still does.
+#[test]
+fn presses_passed_on_count_the_pointer_events_inside_the_element() {
+    // 2 none { 4 row { 6, 8 .. { 16 }, 10 none { 12, 14 auto } } }, each 20 wide.
+    for beside in ["", "none", "auto", "box-none", "box-only"] {
+        let mut c = core();
+        view_with_classes(&mut c, 2, "pointer-events-none");
+        let mut ops = Vec::new();
+        for (id, parent, classes) in [
+            (4, 2, "flex-row".to_owned()),
+            (6, 4, "w-[20px] h-[20px]".to_owned()),
+            (8, 4, {
+                let set = match beside {
+                    // `box-only` is a value of the style alone.
+                    "" | "box-only" => String::new(),
+                    value => format!("pointer-events-{value}"),
+                };
+                format!("w-[20px] h-[20px] {set}")
+            }),
+            (10, 4, "flex-row pointer-events-none".to_owned()),
+            (12, 10, "w-[20px] h-[20px]".to_owned()),
+            (14, 10, "w-[20px] h-[20px] pointer-events-auto".to_owned()),
+            (16, 8, "w-[20px] h-[20px]".to_owned()),
+        ] {
+            ops.extend([
+                Op::Create { id, tag: Tag::View },
+                class_op(id, &classes),
+                Op::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ]);
+            if id != 4 {
+                ops.push(Op::Listen {
+                    id,
+                    event: EventKind::Press,
+                    enabled: true,
+                });
+            }
+        }
+        if beside == "box-only" {
+            ops.push(style_op(
+                8,
+                &[("pointerEvents", StyleValue::Str("box-only"))],
+            ));
+        }
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        let pressed = |x| {
+            c.press_target(4, point(px(x), px(10.0)))
+                .map(PressTarget::node)
+        };
+        assert_eq!(pressed(10.0), Some(6), "beside {beside:?}");
+        let takes = match beside {
+            "none" => None,
+            "box-only" => Some(8),
+            _ => Some(16),
+        };
+        assert_eq!(pressed(30.0), takes, "{beside:?} itself");
+        assert_eq!(pressed(50.0), None, "in a `none` of the element's");
+        assert_eq!(pressed(70.0), Some(14), "an `auto` in that");
     }
 }
 
@@ -1117,9 +1284,19 @@ fn file_drop_callbacks_keep_urls_and_disabled_targets_unmount_their_events() {
             .on_file_drag_enter(move |event: &crate::element::FileDragEvent| {
                 received.set(format!("enter {}", event.uris.join("\n")))
             })
+            .on_file_drag_over(move |event: &crate::MouseEvent| {
+                received.set(format!(
+                    "over {:?} {}",
+                    event.position.x, event.modifiers.ctrl
+                ))
+            })
             .on_file_drag_leave(|_: &()| {})
             .on_file_drop(move |event: &crate::element::FileDropEvent| {
-                received.set(event.uris.join("\n"))
+                received.set(format!(
+                    "{} {}",
+                    event.uris.join("\n"),
+                    event.modifiers.ctrl
+                ))
             })
             .child(text(move || received.get()))
     }
@@ -1146,14 +1323,28 @@ fn file_drop_callbacks_keep_urls_and_disabled_targets_unmount_their_events() {
     let entered = c.commit().unwrap();
     assert!(entered.items.iter().any(|item| matches!(item,
         MountItem::Text { text, .. } if text.text == format!("enter {}", uris.join("\n")))));
+    let at = crate::geometry::point(Points(4.0), Points(6.0));
+    let ctrl = crate::keymap::Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    let over = crate::MouseEvent::new(at, at, ctrl, None);
+    assert!(c.component_event(host, EventKind::FileDragOver, &EventPayload::Mouse(over)));
+    let moved = c.commit().unwrap();
+    assert!(moved.items.iter().any(|item| matches!(item,
+        MountItem::Text { text, .. } if text.text == format!("over {:?} true", at.x))));
     assert!(c.component_event(
         host,
         EventKind::FileDrop,
-        &EventPayload::FileDrop(uris.clone())
+        &EventPayload::FileDropAt {
+            uris: uris.clone(),
+            page_position: at,
+            modifiers: ctrl,
+        }
     ));
     let delivered = c.commit().unwrap();
     assert!(delivered.items.iter().any(|item| matches!(item,
-        MountItem::Text { text, .. } if text.text == uris.join("\n"))));
+        MountItem::Text { text, .. } if text.text == format!("{} true", uris.join("\n")))));
     assert!(c.component_event(host, EventKind::Press, &EventPayload::None));
     let disabled = c.commit().unwrap();
     let events = disabled
@@ -1166,6 +1357,7 @@ fn file_drop_callbacks_keep_urls_and_disabled_targets_unmount_their_events() {
         .unwrap();
     for event in [
         EventKind::FileDragEnter,
+        EventKind::FileDragOver,
         EventKind::FileDragLeave,
         EventKind::FileDrop,
     ] {
@@ -1839,6 +2031,79 @@ fn a_click_that_focuses_the_trigger_leaves_its_tooltip_to_the_pointer() {
     c.component_event(2, EventKind::MouseLeave, &mouse);
     c.commit();
     assert!(!tooltip_shown(&c, 2));
+}
+
+#[test]
+fn a_tooltip_the_content_brings_under_the_pointer_waits_for_it_to_move() {
+    use StyleValue::Number;
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Linux,
+        idiom: crate::platform::Idiom::Desktop,
+        ..crate::element::Environment::default()
+    });
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    // Asked for with the listeners themselves, not once it comes under the pointer.
+    let asks = |c: &mut Core<FakeEngine>| {
+        let items = c.commit().map(|batch| batch.items).unwrap_or_default();
+        items
+            .iter()
+            .any(|item| matches!(item, MountItem::Events { id: 2, events } if events.first_move()))
+    };
+    assert!(!asks(&mut c));
+    give_tooltip(&mut c, 2, 4, "Saves it");
+    assert!(asks(&mut c));
+    let still = EventPayload::Mouse(crate::MouseEvent {
+        at_rest: true,
+        ..Default::default()
+    });
+    let moved = EventPayload::Mouse(crate::MouseEvent::default());
+    let press = touch_down(vec![2, ROOT_ID]);
+    use EventKind::{MouseEnter, MouseLeave, MouseMove, PressDown, Touch};
+    // Whether the tooltip shows `wait` ms after the event.
+    let shows = |c: &mut Core<FakeEngine>, kind, event, wait| {
+        // The platforms tell touches on the root.
+        c.component_event(if kind == Touch { ROOT_ID } else { 2 }, kind, event);
+        clock.advance_to(crate::time::now() + std::time::Duration::from_millis(wait));
+        c.run_component_tasks();
+        c.commit();
+        tooltip_shown(c, 2)
+    };
+    // A scroll that takes the trigger through under the pointer mounts nothing.
+    for (kind, event) in [(MouseEnter, &still), (MouseLeave, &still)] {
+        c.component_event(2, kind, event);
+        assert!(c.commit().is_none());
+    }
+    // A modifier key is told as a move where the pointer rests, and it may
+    // press something elsewhere.
+    for (kind, event, wait, shown) in [
+        (MouseEnter, &still, 500, false),
+        (MouseMove, &still, 500, false),
+        (PressDown, &EventPayload::None, 500, false),
+        (MouseMove, &moved, 400, false),
+        // Put back in the page under the pointer: no leave comes first.
+        (MouseEnter, &still, 100, true),
+        (MouseEnter, &still, 500, true),
+        (MouseLeave, &moved, 1000, false),
+        (MouseEnter, &moved, 100, false),
+        (MouseEnter, &still, 100, false),
+        (MouseLeave, &moved, 1000, false),
+        // Gone before the pointer moved, or pressed: nothing waits for it.
+        (MouseEnter, &still, 500, false),
+        (MouseLeave, &still, 500, false),
+        (MouseMove, &moved, 500, false),
+        (MouseEnter, &still, 500, false),
+        (Touch, &press, 500, false),
+        (MouseMove, &moved, 500, false),
+    ] {
+        assert_eq!(
+            shows(&mut c, kind, event, wait),
+            shown,
+            "{kind:?} {event:?}"
+        );
+    }
 }
 
 #[test]

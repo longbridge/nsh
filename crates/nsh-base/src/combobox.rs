@@ -37,14 +37,16 @@
 use std::rc::Rc;
 
 use nsh_core::{
-    element::{InputPartStyle, Style, TextPartStyle, input},
+    element::{InputPartStyle, Style, TextPartStyle, input, os},
     keymap::When,
+    platform::Os,
     prelude::*,
 };
 
 use crate::{
     MenuPresentation, SelectEntry, SelectGroup, SelectItem,
     listbox::{self, Footer, Hooks, Listbox, Move, Parts, Query, Shown},
+    otp_input::utf16_len,
     popup::{DropdownFrame, OpenChangeReason, OpenState, PopupPlatform},
     terminal::{CLEAR, SELECT_ARROW, is_terminal, mark_slot},
 };
@@ -439,6 +441,10 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     // input still holds it (its value not written back yet), it is not
     // part of the query.
     let replaced = stored(None::<String>);
+    // The chosen title the input last reported a selection in, or a caret
+    // before its end: what is typed next goes over it, not after it.
+    let selected_in = stored(None::<String>);
+    let composing = stored(false);
     let width = signal(None::<Points>);
     let focused = signal(false);
     // The focus a press gave opened the list (a touch screen): that
@@ -732,8 +738,28 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             })
         })
     };
+    // Not every platform reports a caret for a title put in the input: the
+    // selection in the one before is not in it.
+    effect(move || {
+        let title = chosen_title();
+        selected_in.with(|t| t.take_if(|t| *t != title));
+    });
+    // Whether it shows the query. It does while the two are the same too,
+    // so the first letter typed writes nothing the input's text reads: that
+    // would put the input back to its text at once (`docs/dev/elements.md`,
+    // "Controlled inputs"), and an app that sets `query` may answer the
+    // letter later, or never. Written only when it changes, as that too
+    // counts as a write.
+    let by_query = move || props.multiple.get() || typed.get() || chosen_title() == lb.query();
+    let shows_query = signal(untracked(by_query));
+    effect(move || {
+        let now = by_query();
+        if shows_query.get_untracked() != now {
+            shows_query.set(now);
+        }
+    });
     let shown_text = move || {
-        if typed.get() || props.multiple.get() {
+        if shows_query.get() {
             lb.query()
         } else {
             chosen_title()
@@ -806,8 +832,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             if !props.multiple.get_untracked() && !typed.get_untracked() {
                 let title = untracked(chosen_title);
                 if !title.is_empty() {
-                    let end = u32::try_from(title.encode_utf16().count()).unwrap_or(u32::MAX);
-                    field.set_selection(0, end);
+                    field.set_selection(0, utf16_len(&title));
                 }
             }
         })
@@ -833,6 +858,23 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             opening.replace(Opening::Press);
             press_change(!shown_untracked(), OpenChangeReason::TriggerPress);
         })
+        // A composition's carets are its text's, which these platforms
+        // report only once it is committed.
+        .on_composition_change(move |c: &nsh_core::element::Composition| {
+            composing.replace(c.composing && matches!(os(), Os::MacOs | Os::Windows));
+        })
+        // Past the title, it is where an edit left the caret, which some
+        // platforms report before the edit's text.
+        .on_selection_change(move |s: &nsh_core::element::Selection| {
+            if composing.get() || props.multiple.get_untracked() || typed.get_untracked() {
+                return;
+            }
+            let title = untracked(chosen_title);
+            let end = utf16_len(&title);
+            if s.end <= end {
+                selected_in.replace((s.start < end).then_some(title));
+            }
+        })
         .on_change(move |text: &str| {
             if props.disabled.get_untracked() {
                 return;
@@ -844,7 +886,14 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             } else if typed.get_untracked() {
                 replaced.with(|r| r.clone()).unwrap_or_default()
             } else {
-                untracked(chosen_title)
+                // Over a selection, a text that starts as the title does is
+                // all new (`USD` pasted over `US`).
+                let title = untracked(chosen_title);
+                if selected_in.replace(None).as_ref() == Some(&title) {
+                    String::new()
+                } else {
+                    title
+                }
             };
             let text = match text.strip_prefix(title.as_str()) {
                 Some(rest) if !title.is_empty() && !rest.is_empty() => {

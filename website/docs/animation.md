@@ -334,14 +334,14 @@ pub fn App() -> impl IntoElement {
 
 | Style | Rust | Type | Description |
 |---|---|---|---|
-| `transitionProperty` | `.transition()`, `.transition_all()`, `.transition_colors()`, `.transition_opacity()`, `.transition_transform()`, `.transition_shadow()` | `string` | What animates, comma-separated: `"all"`, `"colors"`, `"opacity"`, `"transform"`, `"box-shadow"`, `"border-radius"`, ... |
+| `transitionProperty` | `.transition()`, `.transition_all()`, `.transition_colors()`, `.transition_opacity()`, `.transition_transform()`, `.transition_shadow()`, `.transition_filter()` | `string` | What animates, comma-separated: `"all"`, `"colors"`, `"opacity"`, `"transform"`, `"box-shadow"`, `"filter"`, `"border-radius"`, ... |
 | `transitionDuration` | `.duration(ms)` | `number \| "150ms" \| "0.2s"` | Milliseconds as a number, or a CSS time. |
 | `transitionDelay` | `.delay(ms)` | `number \| "150ms" \| "0.2s"` | Before it starts. |
 | `transitionTimingFunction` | `.ease_linear()`, `.ease_in()`, `.ease_out()`, `.ease_in_out()`, `.ease_bezier(..)`, `.ease_spring(..)` | `"linear" \| "ease" \| "ease-in" \| "ease-out" \| "ease-in-out" \| "cubic-bezier(…)" \| "spring(…)"` | The curve, or a spring (stiffness, damping, mass) that times itself until it settles, the duration unused. |
 
-Properties that transition, by group: **colors** (background, border, outline, shadow and text colors, gradient stops), **opacity**, **transform**, **shadows** (`box-shadow`) and **shape** (border radius and width). CSS names and their camel-case forms both work (`background-color`, `backgroundColor`, `transform`, `scale`, ...). Layout changes animate with [layout animations](#layoutanimation).
+Properties that transition, by group: **colors** (background, border, outline, shadow and text colors, gradient stops), **opacity**, **transform**, **shadows** (`box-shadow`), **filters** (Windows, Linux and the web) and **shape** (border radius and width). CSS names and their camel-case forms both work (`background-color`, `backgroundColor`, `transform`, `scale`, ...). Layout changes animate with [layout animations](#layoutanimation).
 
-With Tailwind, the same thing is `transition` (colors, opacity, shadows and transforms), `transition-all`, `transition-colors`, `transition-opacity`, `transition-transform`, `transition-shadow`, with `duration-*`, `delay-*` and `ease-*`. Combined with the pressed state (`.active(..)`, `active:`) it gives pressed states that animate:
+With Tailwind, the same thing is `transition` (colors, opacity, shadows, transforms and filters), `transition-all`, `transition-colors`, `transition-opacity`, `transition-transform`, `transition-shadow`, `transition-[filter]`, with `duration-*`, `delay-*` and `ease-*`. Combined with the pressed state (`.active(..)`, `active:`) it gives pressed states that animate:
 
 ```tsx tabs
 <View onPress={save} class="rounded-xl bg-blue-600 px-5 py-3 transition duration-150 active:scale-95 active:bg-blue-800">
@@ -613,7 +613,7 @@ view()
 | Option | Rust | Description |
 |---|---|---|
 | `inputRange` | the input slice | Increasing input stops. |
-| `outputRange` | the output slice, or `AnimationOutput` | One output per stop: numbers, colors (`"#rrggbb"`, `"rgba(…)"`, named) or angles (`"45deg"`, `"1rad"`). |
+| `outputRange` | the output slice, or `AnimationOutput` | One output per stop: numbers, colors (`"#rrggbb"`, `"rgba(…)"`, named) or angles (`"45deg"`, `"1rad"`). Colors mix with premultiplied alpha, as in CSS: a fade to `"transparent"` keeps its hue. |
 | `extrapolate` | `Interpolation::extrapolate(Extrapolate::Extend)` | Outside the input range: `"clamp"` (default), `"extend"` (continue the end segments) or `"identity"` (pass the input through). |
 | `extrapolateLeft`, `extrapolateRight` | `extrapolate_left`, `extrapolate_right` | The same, for one side. |
 | `easing` | `easing` | Shapes each segment. |
@@ -870,7 +870,7 @@ animate_layout(LayoutAnimation {
 
 A layout animation covers every frame the update changes, anywhere on the screen: a list that refreshes or live data that lands in the same update moves with it.
 
-In a `List`, the rows already shown slide to their new places and a row that comes in appears in its own, as UIKit's batch updates do: a chat's new message at the bottom of an `inverted` list pushes the messages above it up, while the list keeps its distance from the end. A new row that takes a recycled cell shows at its place at once. To animate only what one element's change moves, call `ElementRef::animate_layout(transition)` in Rust or `ref.animateLayout(transition)` in TSX (`transition` is a phase as above; easing in and out over 300 ms without one): the element's own frame and its content's, and those of the views its size pushes along (its siblings and theirs, up to the screen, and the content of those it resizes). The update's other frames change at once: a list that gains or loses rows in the same update does not move its rows with it, even when it grows with the change. Insertions and removals are not animated, and a `configureNext` in the same update animates every frame instead. This is how `nsh/base`'s `Collapsible` and `AccordionPanel` reveal their content, and how a header collapses over a list that keeps updating.
+In a `List`, the rows already shown slide to their new places and a row that comes in appears in its own, as UIKit's batch updates do: a chat's new message at the bottom of an `inverted` list pushes the messages above it up, while the list keeps its distance from the end. A new row that takes a recycled cell shows at its place at once, and what the cell showed before is gone at once. To animate only what one element's change moves, call `ElementRef::animate_layout(transition)` in Rust or `ref.animateLayout(transition)` in TSX (`transition` is a phase as above; easing in and out over 300 ms without one): the element's own frame and its content's, and those of the views its size pushes along (its siblings and theirs, up to the screen, and the content of those it resizes). The update's other frames change at once: a list that gains or loses rows in the same update does not move its rows with it, even when it grows with the change. Insertions and removals are not animated, and a `configureNext` in the same update animates every frame instead. This is how `nsh/base`'s `Collapsible` and `AccordionPanel` reveal their content, and how a header collapses over a list that keeps updating.
 
 ```rust
 use nsh_core::element::{LayoutTransition, Spring};
@@ -901,7 +901,7 @@ const collapse = () => {
 <View ref={(r) => (header = r)} style={{ height: compact() ? 56 : 120 }} />;
 ```
 
-A spring given by its physics, as design systems give theirs, is `LayoutTransition::spring(spring)` with gpui-base's `Spring`: `Spring::new(response_ms)` (the period of the undamped spring, critically damped) or `Spring::from_stiffness(stiffness)` (a mass of 1), each shaped by `.damping_ratio(ζ)`. The animation lasts until the spring stays within a thousandth of its target (`Spring::settle_ms`), whatever duration the transition was given, and moves by the same physics on every platform (`LayoutCurve::Spring`). In TSX, a `"spring"` phase that names `stiffness`, `damping` (the damping coefficient, not a ratio) or `mass` is that spring, the others `Animated.spring`'s defaults (170, 26 and 1); its `duration` and `springDamping` are not used. It works in `configureNext` and `ref.animateLayout` alike. A `LayoutCurve::FittedSpring { damping_ratio }` is the spring a `"spring"` phase without them names (`springDamping`): its stiffness is fitted to the transition's duration.
+A spring given by its physics, as design systems give theirs, is `LayoutTransition::spring(spring)` with gpui-base's `Spring`: `Spring::new(response_ms)` (the period of the undamped spring, critically damped) or `Spring::from_stiffness(stiffness)` (a mass of 1), each shaped by `.damping_ratio(ζ)`. The animation lasts until the spring stays within a thousandth of its target (`Spring::settle_ms`), whatever duration the transition was given, and moves by the same physics on every platform (`LayoutCurve::Spring`). In TSX, a `"spring"` phase that names `stiffness`, `damping` (the damping coefficient, not a ratio) or `mass` is that spring, the others `Animated.spring`'s defaults (170, 26 and 1); its `duration` and `springDamping` are not used. It works in `configureNext` and `ref.animateLayout` alike. A `LayoutCurve::FittedSpring { damping_ratio }` is the spring a `"spring"` phase without them names (`springDamping`): its stiffness is fitted to the transition's duration. A spring that interrupts another keeps its speed: a panel sent back halfway slows down and turns.
 
 ```tsx tabs
 // Stiffness 620, damping 36, mass 1: a damping ratio of about 0.72, settled in about 380 ms.
@@ -1091,6 +1091,8 @@ drivers and `Animated` composites play as written.
 When the user asks for less motion (iOS "Reduce Motion", Android "Remove animations"), `reduce_motion()` in Rust and `reduceMotion()` from `nsh` in TSX are `true`, and the `motion-reduce:` / `motion-safe:` Tailwind variants apply.
 
 [Motions](#motion) follow the setting on their own: `play` and `enter` land where the motion ends at once, without moving, and the answer is that it finished (`true`), as for a motion that played. An exit still ends hidden, an entrance still ends at rest. Pass `ignoreReduceMotion: true` (`play_ignoring_reduce_motion` in Rust) for a motion that carries meaning the user needs, such as a progress spinner.
+
+[Layout animations](#layoutanimation) follow it too: views take their new places at once. Only a layout animation on the keyboard's curve (`type: "keyboard"`) still plays, because the system goes on sliding the keyboard in.
 
 Transitions, keyframe animations, animated values, keyframes and composites play as written; use these to choose a calmer alternative:
 

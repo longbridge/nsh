@@ -10,14 +10,19 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * `fetch` on HttpURLConnection (crates/nsh-platform-android/src/net.rs): one pooled thread per request reports the
  * response head, then the body in chunks as they arrive (waiting while paused: the back pressure); a streamed request
- * body is written with chunked transfer encoding, each chunk asked for when the last one is written.
+ * body is written with chunked transfer encoding, each chunk asked for when the last one is written. A body whose bytes
+ * Rust shares (a {@code File}'s) is written in parts too, at its length.
  */
 final class Net {
     private Net() {}
@@ -25,6 +30,8 @@ final class Net {
     private static final int CHUNK = 64 * 1024;
     /** The end of a streamed body (also sent on cancellation). */
     private static final byte[] END = new byte[0];
+    /** How long a redirect's head waits for its body ({@link #run}), as long as the system gives one it follows. */
+    private static final int REDIRECT_BODY_MS = 100;
 
     private static final ExecutorService POOL = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "nsh-net");
@@ -38,6 +45,8 @@ final class Net {
     static native void nativeEnd(long key);
     static native void nativeFail(long key, String message);
     static native void nativeBodyWanted(long key);
+    /** Copies the request's shared body from {@code at} on into {@code into}: how many bytes, or -1 once cancelled. */
+    static native int nativeBodyPart(long key, long at, byte[] into);
 
     /** A request in flight. */
     private static final class Call {
@@ -69,11 +78,12 @@ final class Net {
         }
     }
 
-    static void fetch(long key, String method, String url, String[] headers, byte[] body, boolean streamed,
-                      boolean follow) {
+    /** {@code shared}: the length of a body that {@link #nativeBodyPart} gives, or -1. */
+    static void fetch(long key, String method, String url, String[] headers, byte[] body, long shared,
+                      boolean streamed, boolean follow) {
         Call call = new Call(key);
         ACTIVE.put(key, call);
-        POOL.execute(() -> run(call, method, url, headers, body, streamed, follow));
+        POOL.execute(() -> run(call, method, url, headers, body, shared, streamed, follow));
     }
 
     static void send(long key, byte[] chunk) {
@@ -96,8 +106,8 @@ final class Net {
         if (call != null) call.cancel();
     }
 
-    private static void run(Call call, String method, String url, String[] headers, byte[] body, boolean streamed,
-                            boolean follow) {
+    private static void run(Call call, String method, String url, String[] headers, byte[] body, long shared,
+                            boolean streamed, boolean follow) {
         long key = call.key;
         HttpURLConnection c = null;
         try {
@@ -111,7 +121,7 @@ final class Net {
             for (int i = 0; i + 1 < headers.length; i += 2) c.addRequestProperty(headers[i], headers[i + 1]);
             // HttpURLConnection names a body whose type nobody gave a submitted form, which servers then parse as one.
             // It cannot send none, so the type that stands for an unknown one (RFC 9110, 8.3).
-            if ((streamed || body != null) && c.getRequestProperty("Content-Type") == null) {
+            if ((streamed || shared >= 0 || body != null) && c.getRequestProperty("Content-Type") == null) {
                 c.setRequestProperty("Content-Type", "application/octet-stream");
             }
             if (streamed) {
@@ -124,6 +134,18 @@ final class Net {
                         if (chunk == END || call.cancelled) break;
                         out.write(chunk);
                         out.flush();
+                    }
+                }
+            } else if (shared >= 0) {
+                c.setDoOutput(true);
+                c.setFixedLengthStreamingMode(shared);
+                try (OutputStream out = c.getOutputStream()) {
+                    byte[] part = new byte[CHUNK];
+                    for (long at = 0; at < shared; ) {
+                        int n = nativeBodyPart(key, at, part);
+                        if (n <= 0 || call.cancelled) return;
+                        out.write(part, 0, n);
+                        at += n;
                     }
                 }
             } else if (body != null) {
@@ -143,11 +165,30 @@ final class Net {
                     flat.add(v);
                 }
             }
+            // The engine follows a redirect by itself (`follow` is false): on its head it cancels this request and sends
+            // the next one. That closes a connection whose body is not read to its end, and the next request, mostly
+            // to the same server, had to open another. So the body comes first, unless it is long or slow.
+            Future<byte[]> early = null;
+            if (!follow && status >= 300 && status < 400 && c.getHeaderField("Location") != null) {
+                InputStream redirect = c.getInputStream();
+                early = POOL.submit(() -> readChunk(redirect));
+                try {
+                    early.get(REDIRECT_BODY_MS, TimeUnit.MILLISECONDS);
+                } catch (TimeoutException | ExecutionException e) {
+                    // Reported below, after the head.
+                }
+            }
             String finalUrl = c.getURL().toString();
             nativeHead(key, status, finalUrl, !finalUrl.equals(url), flat.toArray(new String[0]));
             InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream();
             if (in != null) {
                 try (InputStream input = in) {
+                    if (early != null) {
+                        byte[] first = early.get();
+                        call.awaitResumed();
+                        if (call.cancelled) return;
+                        if (first.length > 0) nativeData(key, first);
+                    }
                     byte[] buf = new byte[CHUNK];
                     while (true) {
                         call.awaitResumed();
@@ -159,12 +200,21 @@ final class Net {
                 }
             }
             if (!call.cancelled) nativeEnd(key);
-        } catch (Exception e) {
+        } catch (Exception thrown) {
+            Throwable e = thrown instanceof ExecutionException ? thrown.getCause() : thrown;
             if (!call.cancelled) nativeFail(key, String.valueOf(e.getMessage() != null ? e.getMessage() : e));
         } finally {
             ACTIVE.remove(key);
             if (c != null) c.disconnect();
         }
+    }
+
+    /** The next {@link #CHUNK} bytes of {@code in}, fewer at its end. */
+    private static byte[] readChunk(InputStream in) throws java.io.IOException {
+        byte[] buf = new byte[CHUNK];
+        int length = 0;
+        for (int n; length < CHUNK && (n = in.read(buf, length, CHUNK - length)) >= 0; ) length += n;
+        return Arrays.copyOf(buf, length);
     }
 
     /** A GET to the dev server, bypassing the system proxy, which cannot reach its loopback address. */

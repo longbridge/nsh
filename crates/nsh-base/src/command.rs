@@ -593,6 +593,8 @@ struct Palette {
     visible: Stored<Option<(usize, usize)>>,
     /// A row to reveal once the list says what is in view.
     reveal: Stored<Option<usize>>,
+    /// The row the list last scrolled to, until it says it is in view.
+    landing: Stored<Option<usize>>,
     /// The list, which scrolls its scroll view to a row.
     list: ElementRef,
     /// Where the pointer last was over the rows.
@@ -719,13 +721,12 @@ impl Palette {
                 self.shown
                     .with_untracked(|s| matches!(s.rows.get(r), Some(Row::Header { .. })))
             });
-            self.list.scroll_to_index(
-                header.unwrap_or(row) as u32,
-                Percentage(0.0),
-                px(0.0),
-                false,
-            );
+            let row = header.unwrap_or(row);
+            self.landing.replace(Some(row));
+            self.list
+                .scroll_to_index(row as u32, Percentage(0.0), px(0.0), false);
         } else {
+            self.landing.replace(Some(row));
             self.list
                 .scroll_to_index(row as u32, Percentage(1.0), px(0.0), false);
         }
@@ -734,6 +735,10 @@ impl Palette {
     /// The rows wholly in view changed.
     fn viewable(self, items: &ViewableItems) {
         self.visible.replace(items.viewable);
+        if let Some(row) = self.landing.replace(None) {
+            let rows = self.shown.with_untracked(|shown| shown.rows.len());
+            listbox::show_padding(self.listbox, row, rows);
+        }
         if let Some(visible) = items.viewable
             && let Some(row) = self.reveal.replace(None)
         {
@@ -900,6 +905,7 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
         highlighted: stored(None),
         visible: stored(None),
         reveal: stored(None),
+        landing: stored(None),
         list: element_ref(),
         pointer: stored(None),
         typeahead: stored(Typeahead::default()),
@@ -1096,9 +1102,17 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
         move || crate::terminal::is_terminal() && props.searchable.get(),
         crate::terminal::rule_line,
     );
-    // The field went: its focus too.
+    // The field went, or the root stopped being a focus stop: its focus
+    // goes too.
     effect(move || {
-        if !props.searchable.get() {
+        if props.searchable.get() {
+            untracked(|| {
+                if root_focused.get() {
+                    root_focused.set(false);
+                    root.blur();
+                }
+            });
+        } else {
             untracked(|| field_focused.set(false));
         }
     });
@@ -1150,7 +1164,11 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
     view()
         .element_ref(&root)
         .focusable(move || !props.searchable.get())
-        .on_focus(move || root_focused.set(true))
+        .on_focus(move || {
+            if !props.searchable.get_untracked() {
+                root_focused.set(true);
+            }
+        })
         .on_blur(move || root_focused.set(false))
         .child(props.header.place(|e| e))
         .child(search)

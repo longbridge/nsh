@@ -18,7 +18,7 @@ use nsh_platform_macos::{
     objc2_app_kit::{
         NSAccessibility, NSApplication, NSBackingStoreType, NSEvent, NSEventMask,
         NSEventModifierFlags, NSEventType, NSTrackingAreaOptions, NSView, NSWindow,
-        NSWindowStyleMask,
+        NSWindowSharingType, NSWindowStyleMask,
     },
     objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSProcessInfo, NSRect, NSSize},
 };
@@ -258,12 +258,19 @@ pub(super) fn run() {
         });
     };
     leave();
+    // The host takes its window out of screen captures meanwhile.
+    window.setSharingType(NSWindowSharingType::None);
     move_to(&root, &window, middle(2));
     until("tooltip 2 showing", || {
         panel_with(&window, "tip-2").is_some()
     });
     let again = panel_with(&window, "tip-2").expect("its panel");
     assert!(panels.contains(&again), "a gap took the panel away");
+    assert_eq!(
+        again.sharingType(),
+        NSWindowSharingType::None,
+        "a spare panel shows in captures, unlike its window"
+    );
 
     // An overlay that takes the pointer has a panel of its own, and the next
     // tooltip shows over it, not in the panel under it.

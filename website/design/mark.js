@@ -125,6 +125,19 @@ vec3 onyx(vec2 v,vec3 T,float e){float q2=min(dot(v,v),.9995),q=sqrt(q2),ax=dot(
  float x=q*10.,sd_=ax/max(q,1e-3),tt=smoothstep(.44,1.,sd_),hw=.44*tt*tt+.001,ac=clamp((x-(9.02-hw))/(2.*hw),0.,1.),lum=smoothstep(.45,1.,sd_)*mix(.45,1.,ac);
  b=mix(b,mix(mix(W,T*.6+.12,day),W,smoothstep(.05,.55,lum)),smoothstep(e*9.+.05,-e*9.-.03,abs(x-9.02)-hw)*smoothstep(.42,.62,sd_)*mix(.45,.98,smoothstep(0.,.7,lum)));
  return clamp(mix(b,mix(vec3(.50,.72,.48),vec3(.012,.035,.018),day),smoothstep(9.45,9.95,x)*mix(.6,.85,day)),0.,1.);}
+// the last step of the logo on a light ground: its bright greens are a little less bright, so the arch does not glare on
+// white. Lightness is lowered in OKLCH: the hue stays, and so do the white lines, the bead and the pale light on the ground
+vec3 dec(vec3 c){return mix(c/12.92,pow((c+.055)/1.055,vec3(2.4)),step(.04045,c));}
+vec3 enc(vec3 c){c=clamp(c,0.,1.);return mix(c*12.92,1.055*pow(c,vec3(1./2.4))-.055,step(.0031308,c));}
+vec3 toRgb(float L,vec2 k){vec3 v=vec3(L)+k.x*vec3(.3963377774,-.1055613458,-.0894841775)+k.y*vec3(.2158037573,-.0638541728,-1.291485548);v*=v*v;
+ return vec3(dot(v,vec3(4.0767416621,-3.3077115913,.2309699292)),dot(v,vec3(-1.2684380046,2.6097574011,-.3413193965)),dot(v,vec3(-.0041960863,-.7034186147,1.707614701)));}
+vec3 calm(vec3 c){if(max(c.r,max(c.g,c.b))-min(c.r,min(c.g,c.b))<.08)return c;vec3 l=dec(c);
+ vec3 v=pow(vec3(dot(l,vec3(.4122214708,.5363325363,.0514459929)),dot(l,vec3(.2119034982,.6806995451,.1073969566)),dot(l,vec3(.0883024619,.2817188376,.6299787005))),vec3(1./3.));
+ float L=dot(v,vec3(.2104542553,.793617785,-.0040720468));vec2 k=vec2(dot(v,vec3(1.9779984951,-2.428592205,.4505937099)),dot(v,vec3(.0259040371,.7827717662,-.808675766)));
+ float w=smoothstep(.06,.16,length(k))*smoothstep(.60,.86,L);if(w<=0.)return c;L-=.05*w;
+ // a green too strong for sRGB at the new lightness gives up just enough colour to fit
+ vec3 o=toRgb(L,k);for(int i=1;i<50;i++){if(min(o.r,min(o.g,o.b))>=-.0005&&max(o.r,max(o.g,o.b))<=1.0005)break;o=toRgb(L,k*(1.-.01*float(i)));}
+ return enc(o);}
 void main(){vec3 sumc=vec3(0.);float suma=0.;vec2 pxl=box.zw/res;
  for(int S0=0;S0<4;S0++){vec2 jit=S0==0?vec2(-.125,-.375):S0==1?vec2(.375,-.125):S0==2?vec2(.125,.375):vec2(-.375,.125);
  vec2 p=box.xy+(vec2(gl_FragCoord.x,res.y-gl_FragCoord.y)+jit)*pxl;float px=pxl.x*.5;vec3 o=vec3(0.);float al=0.;float s;vec2 n;vec3 T=tint;
@@ -153,7 +166,8 @@ void main(){vec3 sumc=vec3(0.);float suma=0.;vec2 pxl=box.zw/res;
    k=mix(k,vec3(.012,.035,.018),smoothstep(.93,.99,length(u))*.8);k=mix(k,vec3(.97,1.,.96),max(smoothstep(.31,.23,length(u-K*.50)),smoothstep(.13,.07,length(u+K*.42))*.75));c=mix(c,k,m);}
   o=o*(1.-cv)+c*cv;al=al*(1.-cv)+cv;}
  sumc+=clamp(o,0.,1.);suma+=clamp(al,0.,1.);}
- gl_FragColor=vec4(sumc/4.,suma/4.);}`;
+ vec4 px4=vec4(sumc/4.,suma/4.);if(day>.5&&kind<.5&&eyes<.5&&px4.a>0.)px4.rgb=calm(clamp(px4.rgb/px4.a,0.,1.))*px4.a;
+ gl_FragColor=px4;}`;
 const VERTEX = "attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}";
 const KINDS = { mark: 0, clear: 1, white: 2, lit: 4, rainbow: 5, colour: 6 };
 // The colour versions, beside the brand's green.

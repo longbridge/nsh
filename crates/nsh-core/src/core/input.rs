@@ -34,6 +34,7 @@ impl<M: TextEngine> Core<M> {
             input.value.push_str(text);
             self.measure_input(key);
         }
+        self.typed_over(id);
     }
 
     /// An input method composes in input `id`: `shown` is what the input

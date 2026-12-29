@@ -397,6 +397,14 @@ impl Attrs {
         self.rare.as_mut().and_then(|r| r.component_ref.take())
     }
 
+    /// Its refs alone, without the props.
+    pub(crate) fn refs(&self) -> Self {
+        let mut refs = Self::default();
+        refs.set_element_ref(self.element_ref().cloned());
+        refs.set_component_ref(self.component_ref().cloned());
+        refs
+    }
+
     #[inline]
     pub(crate) fn insets(&self) -> (Option<EdgeInsets>, Option<EdgeInsets>) {
         match &self.rare {
@@ -812,7 +820,26 @@ crate::static_reactive!(crate::Cursor: crate::Cursor);
 crate::static_reactive!(KeyCapture: KeyCapture);
 
 /// A bound part of an element's props.
-pub(crate) type BoundAttrs = Rc<dyn Fn(&mut Attrs)>;
+#[derive(Clone)]
+pub(crate) enum BoundAttrs {
+    /// Sets the fields it binds.
+    Set(Rc<dyn Fn(&mut Attrs)>),
+    /// An input's text ([`Prop::Value`]). Apart from the others, as the core
+    /// makes it a computation of its own: the input goes back to it when
+    /// what it reads is written, not when what the element's other props
+    /// read is.
+    Value(Rc<dyn Fn() -> String>),
+}
+
+impl BoundAttrs {
+    /// Sets on `attrs` what it gives now.
+    pub(crate) fn apply(&self, attrs: &mut Attrs) {
+        match self {
+            Self::Set(set) => set(attrs),
+            Self::Value(text) => super::host::set_in(&mut attrs.props, Prop::Value(text())),
+        }
+    }
+}
 
 impl ElNode {
     /// Applies `value` to the props with `apply`: now when it is static,
@@ -824,7 +851,9 @@ impl ElNode {
     ) {
         match value.into_reactive() {
             Reactive::Static(v) => apply(&mut self.attrs, v),
-            Reactive::Bound(f) => self.bound_attrs.push(Rc::new(move |a| apply(a, f()))),
+            Reactive::Bound(f) => self
+                .bound_attrs
+                .push(BoundAttrs::Set(Rc::new(move |a| apply(a, f())))),
         }
     }
 
@@ -841,7 +870,7 @@ impl ElNode {
     pub(crate) fn resolved_attrs(&self) -> Attrs {
         let mut attrs = self.attrs.clone();
         for part in &self.bound_attrs {
-            part(&mut attrs);
+            part.apply(&mut attrs);
         }
         attrs
     }
@@ -1274,8 +1303,11 @@ pub trait Element: IntoElement + Sized {
     /// view's place, not theirs among its children. For a view that only
     /// wraps its content, as the root an [`each`](super::each) row needs
     /// around a [`dynamic`](super::dynamic): the content then styles as
-    /// though it were the row. Off by default. Internal: only the base
-    /// components (`TextView`) use it; not part of the public API.
+    /// though it were the row. In a text its one child counts as the view
+    /// there: the child's `vertical_align` places it in the line, its
+    /// `copy_text` is what a copy has, and its percentages are of the
+    /// text's width. Off by default. Internal: only the base components
+    /// (`TextView`) use it; not part of the public API.
     #[doc(hidden)]
     fn __pass_position(mut self, pass: impl IntoReactive<bool>) -> Self {
         self.node().bind_attr(pass, |a, pass| {
@@ -2067,6 +2099,19 @@ pub trait Interactive: Element {
         self.on(
             EventKind::FileDragEnter,
             events::typed(listener.into_listener(), events::file_drag),
+        )
+    }
+
+    /// A local file drag moved over this drop destination (an element with
+    /// [`Interactive::on_file_drop`]), or a modifier key changed while it
+    /// rests there: where, in it and in its root view, and with which
+    /// modifier keys, at most once per frame, on the desktops, Android and the
+    /// Web.
+    /// The files are those [`Interactive::on_file_drag_enter`] told.
+    fn on_file_drag_over<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
+        self.on(
+            EventKind::FileDragOver,
+            events::typed(listener.into_listener(), events::mouse),
         )
     }
 
@@ -4123,6 +4168,13 @@ pub trait ComponentBuilder: Element {
     fn on_file_drag_enter<M>(self, listener: impl IntoListener<events::FileDragEvent, M>) -> Self {
         let listener = events::typed(listener.into_listener(), events::file_drag);
         self.__listen(EventKind::FileDragEnter, listener)
+    }
+
+    /// A local file drag moved over its root, or a modifier key changed
+    /// while it rests there, as [`Interactive::on_file_drag_over`].
+    fn on_file_drag_over<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
+        let listener = events::typed(listener.into_listener(), events::mouse);
+        self.__listen(EventKind::FileDragOver, listener)
     }
 
     /// A local file drag left its root, as

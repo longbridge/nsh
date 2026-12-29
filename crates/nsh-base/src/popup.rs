@@ -173,8 +173,11 @@ impl OpenState {
 ///
 /// All there is rendered: `open` waits for the commit after the one that
 /// made the content, whose refs then name its views, so the app's
-/// `focus()` in `onOpen` reaches them. A popup gone before then neither
-/// opens nor closes.
+/// `focus()` in `onOpen` reaches them. Only a wait begun once the content
+/// is made ([`nsh_core::element::after_render`]) is one for that commit:
+/// more input in the turn that opened the popup (the release of the key
+/// that pressed its trigger) hands the events over before it. A popup gone
+/// before then neither opens nor closes.
 pub(crate) fn lifecycle(
     shown: impl Fn() -> bool + 'static,
     open: impl Fn() + 'static,
@@ -189,12 +192,16 @@ pub(crate) fn lifecycle(
         move || {
             let current = generation.get().wrapping_add(1);
             generation.replace(current);
-            let open = open.clone();
-            after_answer(move || {
-                if generation.get() == current {
-                    opened.replace(true);
-                    untracked(|| open());
-                }
+            let (open, owner) = (open.clone(), Owner::current());
+            nsh_core::element::after_render(move || {
+                owner.run(|| {
+                    after_answer(move || {
+                        if generation.get() == current {
+                            opened.replace(true);
+                            untracked(|| open());
+                        }
+                    });
+                });
             });
         },
         move || {
@@ -417,24 +424,26 @@ impl PopupPresence {
             generation: stored(0),
             at_once,
         };
-        // Runs again only when it opens or closes (not when what `open`
-        // reads changes and it stays as it was): each run is a change, and
-        // the frames, timers and exit it starts belong to it, ended by the
-        // next.
+        // Runs again only when `open` or `reduce_motion` flips (not when
+        // unrelated signals read inside them change): each run is a change,
+        // and the frames, timers and exit it starts belong to it, ended by
+        // the next.
         let open = computed(open);
         effect(move || {
             let open = open.get();
-            untracked(|| presence.follow(open));
+            let reduced = reduce_motion();
+            untracked(|| presence.follow(open, reduced));
         });
         presence
     }
 
-    fn follow(self, open: bool) {
+    fn follow(self, open: bool, reduced: bool) {
         let status = self.status.get_untracked();
         if open {
             if self.mounted.get_untracked() {
-                // Opened again on its way out: back to open.
-                if status == Status::Ending {
+                // Opened again on its way out, or Reduce Motion enabled while
+                // still in its starting frame: settle open at once.
+                if status == Status::Ending || (reduced && status == Status::Starting) {
                     self.next_change();
                     self.status.set(Status::Open);
                 }
@@ -442,7 +451,7 @@ impl PopupPresence {
             }
             let generation = self.next_change();
             let at_once = self.at_once.replace(false);
-            let starting = !reduce_motion() && !at_once && self.looks.has_starting();
+            let starting = !reduced && !at_once && self.looks.has_starting();
             self.status.set(if starting {
                 Status::Starting
             } else {
@@ -462,13 +471,17 @@ impl PopupPresence {
                 request_animation_frame(move |_| enter());
                 set_timeout(Duration::from_millis(FIRST_FRAME_MS), enter);
             }
-        } else if self.mounted.get_untracked() && status != Status::Ending {
-            let generation = self.next_change();
-            if reduce_motion() || !self.looks.has_ending() {
+        } else if self.mounted.get_untracked() {
+            if reduced || !self.looks.has_ending() {
+                self.next_change();
                 self.mounted.set(false);
                 self.status.set(Status::Open);
                 return;
             }
+            if status == Status::Ending {
+                return;
+            }
+            let generation = self.next_change();
             self.status.set(Status::Ending);
             // Gone once: a later change, or the other way here, finds it
             // gone already.
@@ -1210,11 +1223,69 @@ fn presented(
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use nsh_core::{
+        ApproxTextEngine, Core, Size,
+        element::{Environment, IntoElement, Root, effect, view},
+        geometry::px,
+        prelude::component,
+    };
+
+    use super::{PopupPresence, Prop, SharedString, StateLooks, Status, Style};
+
     #[test]
     fn state_classes_are_important() {
         assert_eq!(
             &*super::important("opacity-0 dark:bg-black/50 !p-2 m-1!"),
             "opacity-0! dark:bg-black/50! !p-2 m-1!"
+        );
+    }
+
+    #[test]
+    fn enabling_reduce_motion_during_starting_snaps_status_open() {
+        thread_local! {
+            static OBSERVED: std::cell::RefCell<Option<Rc<Cell<Status>>>> = const { std::cell::RefCell::new(None) };
+        }
+        #[component]
+        fn StartingHost() -> impl IntoElement {
+            let looks = StateLooks {
+                class: None,
+                style: None,
+                starting_class: Prop::from(Some(SharedString::from("opacity-0"))),
+                starting_style: Prop::from(Style::default()),
+                ending_class: Prop::from(Some(SharedString::from("opacity-0"))),
+                ending_style: Prop::from(Style::default()),
+                platform: None,
+            };
+            let presence = PopupPresence::new(|| true, looks);
+            let sink = OBSERVED.with(|s| s.borrow().clone()).expect("sink");
+            effect(move || sink.set(presence.status.get()));
+            view()
+        }
+
+        let observed = Rc::new(Cell::new(Status::Open));
+        OBSERVED.with(|s| *s.borrow_mut() = Some(observed.clone()));
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(390.0), px(844.0)));
+        core.mount_root(&Root::of::<StartingHost>());
+        let _ = core.commit();
+        OBSERVED.with(|s| *s.borrow_mut() = None);
+        assert_eq!(
+            observed.get(),
+            Status::Starting,
+            "mounted in Starting before the first display frame"
+        );
+
+        let env = Environment {
+            reduce_motion: true,
+            ..Environment::default()
+        };
+        core.set_environment(env);
+        let _ = core.commit();
+        assert_eq!(
+            observed.get(),
+            Status::Open,
+            "enabling Reduce Motion mid-Starting must settle Open immediately"
         );
     }
 }

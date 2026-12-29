@@ -48,7 +48,7 @@ use std::{
 };
 
 use nsh_core::{
-    Color, EventKind, EventPayload, ImageSource, PayloadValue, ROOT_ID,
+    Color, Command, EventKind, EventPayload, ImageSource, MountItem, PayloadValue, ROOT_ID,
     desktop::{
         DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut, WindowControl,
         WindowKind, WindowRequest, menu_icon,
@@ -206,6 +206,9 @@ pub(crate) struct Chrome {
     /// The application menu shown: the app's, completed with the standard
     /// menus ([`nsh_core::desktop::menu_bar`]), titled in the current labels.
     menu: RefCell<Option<Arc<[MenuItem]>>>,
+    /// The batch being applied sets the application menu after the window it
+    /// opens: `Some(true)` with a menu, `Some(false)` to none.
+    menu_coming: Cell<Option<bool>>,
     /// The menu bars shown: one per window that shows the application menu
     /// ([`shows_bar`]).
     bars: RefCell<Vec<Bar>>,
@@ -496,6 +499,9 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
     match command {
         DesktopCommand::SetAttributes(diff) => crate::shell::apply(surface, hwnd, diff),
         DesktopCommand::Request(request) => {
+            if crate::app_window::deferred(surface, ROOT_ID, hwnd, request) {
+                return;
+            }
             // SAFETY: a plain query on the surface's live window.
             let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
             match request {
@@ -2389,34 +2395,48 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
     }
 }
 
+thread_local! {
+    /// [`icon_format`], kept from its first use (`Some(None)`: no such font).
+    static ICON_FORMAT: RefCell<Option<Option<IDWriteTextFormat>>> = const { RefCell::new(None) };
+}
+
+/// Drops this UI thread's caption glyph format.
+pub(crate) fn clear_thread_cache() {
+    let _ = ICON_FORMAT.try_with(|format| format.borrow_mut().take());
+}
+
+#[cfg(test)]
+pub(crate) fn is_cached() -> bool {
+    ICON_FORMAT.with_borrow(Option::is_some)
+}
+
 /// The caption glyphs' font, the one the system's title bars use, centered
 /// in a button; `None` when no such font is installed.
-fn icon_format() -> Option<IDWriteTextFormat> {
-    thread_local! {
-        static FORMAT: Option<IDWriteTextFormat> = icon_font().and_then(|family| {
-            let factory = crate::gfx::dwrite();
-            // SAFETY: COM calls with valid strings.
-            unsafe {
-                let format = factory
-                    .CreateTextFormat(
-                        &HSTRING::from(family),
-                        None,
-                        DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        // The size Windows' caption buttons use.
-                        10.0,
-                        &HSTRING::new(),
-                    )
-                    .ok()?;
-                let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                Some(format)
-            }
-        });
+pub(crate) fn icon_format() -> Option<IDWriteTextFormat> {
+    ICON_FORMAT.with_borrow_mut(|format| format.get_or_insert_with(make_icon_format).clone())
+}
+
+fn make_icon_format() -> Option<IDWriteTextFormat> {
+    let family = icon_font()?;
+    // SAFETY: COM calls with valid strings.
+    unsafe {
+        let format = crate::gfx::dwrite()
+            .CreateTextFormat(
+                &HSTRING::from(family),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                // The size Windows' caption buttons use.
+                10.0,
+                &HSTRING::new(),
+            )
+            .ok()?;
+        let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        Some(format)
     }
-    FORMAT.with(Clone::clone)
 }
 
 /// The installed icon font with the caption glyphs, newest first.
@@ -2797,6 +2817,38 @@ fn shows_bar(surface: &Surface, hwnd: HWND) -> bool {
     eligible && !custom_caption(hwnd) && !crate::window::is_full_screen(hwnd)
 }
 
+/// Whether a window of `kind` opening with `attrs` gets the menu bar
+/// ([`shows_bar`]): the application has a menu, or gets one with the batch
+/// that opens the window ([`batch_opens_window`]).
+pub(crate) fn opens_with_bar(
+    surface: &Surface,
+    kind: WindowKind,
+    attrs: &crate::shell::Attrs,
+) -> bool {
+    let c = &surface.chrome;
+    let coming = c.menu_coming.take();
+    kind == WindowKind::Normal
+        && !attrs.custom_caption()
+        && coming.unwrap_or_else(|| c.menu.borrow().is_some())
+}
+
+/// A window opens with item `at` of `items`, a batch: whether the batch sets
+/// the application menu after it ([`opens_with_bar`]), as an effect of the
+/// component that opens the window does.
+pub(crate) fn batch_opens_window(surface: &Surface, items: &[MountItem], at: usize) {
+    let menu = items[at + 1..].iter().rev().find_map(|item| match item {
+        MountItem::Command {
+            command: Command::Desktop(command),
+            ..
+        } => match &**command {
+            DesktopCommand::SetMenu(menu) => Some(menu.is_some()),
+            _ => None,
+        },
+        _ => None,
+    });
+    surface.chrome.menu_coming.set(menu);
+}
+
 /// Shows the application menu as the menu bar of every window that shows
 /// it ([`shows_bar`]).
 fn show_menu_bar(surface: &Surface) {
@@ -2833,6 +2885,7 @@ fn update_bar(surface: &Surface, hwnd: HWND) {
     if old.is_none() && shown.is_none() {
         return;
     }
+    let first = old.is_none();
     // The old bar's loads end now: they set items of a menu about to go.
     if let Some(old) = &mut old {
         old.icons.loads.clear();
@@ -2866,6 +2919,13 @@ fn update_bar(surface: &Surface, hwnd: HWND) {
     };
     drop(old);
     if let Some(menu) = bar {
+        // The surface's own window is the hidden host.
+        if first && hwnd != surface.hwnd() && crate::window::is_unredirected(hwnd) {
+            log::warn!(
+                "window: the menu bar shows empty: the window opened before the app had a \
+                 menu, or with a hidden title bar or a backdrop"
+            );
+        }
         let bitmaps = Rc::default();
         let loads = load_icons(surface, hwnd, icons, &bitmaps);
         c.bars.borrow_mut().push(Bar {

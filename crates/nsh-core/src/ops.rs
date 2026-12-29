@@ -193,7 +193,7 @@ events! {
     LoadMore = "onLoadMore": "A list was scrolled close to its end.",
     ScrollEnd = "onScrollEnd": "Scrolling came to rest (payload: [`EventPayload::Scroll`]).",
     Load = "onLoad": "An image loaded (payload: [`EventPayload::Image`]).",
-    Error = "onError": "A source failed to load or a shader fill's pipeline was refused.",
+    Error = "onError": "A source failed to load, a shader fill's pipeline was refused or a GPU view could not draw.",
     ChangeText = "onChangeText" as "onChange": "The user edited an input (payload: [`EventPayload::Text`]).",
     SubmitEditing = "onSubmitEditing" as "onSubmit": "The return key was pressed in an input (payload: [`EventPayload::Text`]).",
     Focus = "onFocus": "An input, or a view that takes presses, took the keyboard focus.",
@@ -296,6 +296,7 @@ events! {
     AuxClick = "onAuxClick": "A non-primary mouse button was pressed and released within the press slop without an existing action taking either transition, bubbling from the nearest live shared ancestor after `onMouseUp` (payload: [`EventPayload::AuxClick`]; desktops, the terminal and the web).",
     MediaSession = "onMediaSession" as "": "The user pressed a system media control (root only; payload: `action`, [`crate::media_session::ACTION`]).",
     TextInput = "onTextInput": "Text committed into a focused view that listens with `onTextInput`: an input method's result string, and the characters a key types directly (payload: `text`). Text inputs report edits as `onChangeText` instead. Raised only while the view holds the focus; nothing while it composes.",
+    FileDragOver = "onFileDragOver": "A drag of local files or web links moved over its drop destination, or a modifier key changed while it rests there (payload: [`EventPayload::Mouse`]; at most one per frame; desktops, Android and the Web).",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -547,6 +548,12 @@ pub struct MouseEvent {
     pub tilt_x: f32,
     /// The pen's tilt in degrees, as [`TouchPoint::tilt_y`].
     pub tilt_y: f32,
+    /// Whether the mouse rests (for platforms:
+    /// [`MouseRest`](crate::input::MouseRest)): since it last moved, the
+    /// content under it did, so a view it enters came to the mouse, and what
+    /// it moves is a modifier key. A tooltip waits for the mouse's own move.
+    #[doc(hidden)]
+    pub at_rest: bool,
 }
 
 impl Default for MouseEvent {
@@ -561,6 +568,7 @@ impl Default for MouseEvent {
             pressure: 0.0,
             tilt_x: 0.0,
             tilt_y: 0.0,
+            at_rest: false,
         }
     }
 }
@@ -1342,10 +1350,10 @@ fn image_type(data: &[u8]) -> (&'static str, &'static str) {
     }
 }
 
-// Every kind has a bit of [`EventMask`].
-const _: () = assert!(EventKind::ALL.len() <= 128, "EventMask has 128 bits");
+// Every kind has a bit of [`EventMask`], whose last one is `first_move`'s.
+const _: () = assert!(EventKind::ALL.len() < 128, "EventMask has 128 bits");
 
-/// A set of [`EventKind`]s: one bit per kind, room for 128. Two words, not
+/// A set of [`EventKind`]s: one bit per kind, room for 127. Two words, not
 /// a `u128`: views keep it in Objective-C ivars, which take no 16-byte
 /// alignment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1383,6 +1391,23 @@ impl EventMask {
         } else {
             self.0[k / 64] &= !(1 << (k % 64));
         }
+    }
+
+    /// Whether the view's tooltip waits for the mouse's first move on it once
+    /// the content brought it under the mouse (for platforms:
+    /// [`MouseRest::first_move`](crate::input::MouseRest::first_move)), so it
+    /// hears that move also when it does not listen to moves.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn first_move(self) -> bool {
+        self.0[1] & (1 << 63) != 0
+    }
+
+    /// Sets [`Self::first_move`].
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_first_move(&mut self, enabled: bool) {
+        self.0[1] = self.0[1] & !(1 << 63) | (enabled as u64) << 63;
     }
 
     /// Returns true if no event is set.
@@ -1432,6 +1457,9 @@ pub struct FileContents {
     /// The `http:` and `https:` links the drag offers, in its order
     /// ([`crate::platform::web_link`] passed each).
     pub links: Vec<String>,
+    /// The modifier keys held as the files were let go, from backends that
+    /// know them.
+    pub modifiers: crate::keymap::Modifiers,
 }
 
 impl FileContents {
@@ -1458,6 +1486,12 @@ impl FileContents {
     /// These contents with the web `links` the drag offers.
     pub fn with_links(mut self, links: Vec<String>) -> Self {
         self.links = links;
+        self
+    }
+
+    /// These contents let go with `modifiers` held.
+    pub fn with_modifiers(mut self, modifiers: crate::keymap::Modifiers) -> Self {
+        self.modifiers = modifiers;
         self
     }
 }
@@ -1550,6 +1584,9 @@ pub enum EventPayload {
         uris: Vec<String>,
         /// The drop point in the window's coordinates.
         page_position: Point<Points>,
+        /// The modifier keys held as they were let go; none from backends
+        /// that do not know them.
+        modifiers: crate::keymap::Modifiers,
     },
     /// Files a drag offers or drops where the platform hands over their
     /// contents rather than local paths (the Web), or a drag that carries
@@ -2338,7 +2375,8 @@ pub enum ScrollProp {
     /// `snapToInterval`: stops at multiples of this length (0: off).
     #[prop(js = "snapToInterval", on = SCROLLING)]
     SnapInterval(Points),
-    /// `snapToOffsets`: stops at these offsets.
+    /// `snapToOffsets`: stops at these offsets. A fling past the last or first
+    /// one goes on to that end of the content, except on the web.
     #[prop(js = "snapToOffsets", on = SCROLLING)]
     SnapOffsets(Vec<Points>),
     /// `snapToAlignment`: which point of an item aligns with the viewport with
@@ -2360,13 +2398,21 @@ pub enum ScrollProp {
     ScrollsToTop(bool),
     /// `smoothWheel`: a mouse wheel's notches glide to where they point,
     /// eased in and out over 100–200 ms as Chromium's do, a run of notches
-    /// one motion (default false: the platform's own, which lands at once
-    /// on macOS and Linux and glides briefly on Windows). The desktops
+    /// one motion; false is the platform's own, which lands at once on
+    /// macOS and glides on Windows and Linux. Unset, the view
+    /// follows its window's `smoothWheel` (default false). The desktops
     /// (macOS, Windows, Linux, GPUI); iOS and Android scroll with the
     /// system's views, the web with the browser's (both ignore it), as
     /// they do when the system reduces motion.
     #[prop(js = "smoothWheel", on = SCROLLING)]
-    SmoothWheel(bool),
+    SmoothWheel(Option<bool>),
+    /// `wheelMomentum`: a mouse wheel scrolls with momentum: a notch moves
+    /// at once and eases to rest, a fast run goes farther by the notch and
+    /// coasts on a little once it stops, and turning back stops it (default
+    /// false). In place of `smoothWheel`'s glide, on the same platforms and
+    /// likewise not while the system reduces motion.
+    #[prop(js = "wheelMomentum", on = SCROLLING)]
+    WheelMomentum(bool),
     /// `wheelLineHeight`: how far a mouse wheel's line scrolls, in points (0,
     /// the default: the platform's own, 10 on macOS, 16 on Windows, a
     /// notch's length after the view's on Linux). A line is the platform's:
@@ -3281,7 +3327,9 @@ pub enum Command {
     PushAppUrl(String),
     /// What the back button does when none of the app's listeners took
     /// it: the innermost stack pops (or asks, with `popOnBack` false); with
-    /// none, the app leaves on Android (on the root).
+    /// none, the app leaves on Android (on the root). On the root of a
+    /// window of the app's own, a desktop goes back in that window: an
+    /// Escape in its newest dialog that a view passed on and nothing took.
     Back,
     /// Reload a web view.
     Reload,
@@ -3400,8 +3448,9 @@ pub enum Command {
     /// Put an input's caret where a press at this point (the input's
     /// coordinates) would: a press a component passes on to the input
     /// (`ElementRef::press_at`), sent after [`Command::FocusInPlace`].
-    /// Platforms that cannot place it leave the caret where the focus put
-    /// it.
+    /// Nothing while the input is not edited, nor over the text its focus
+    /// just selected (`selectTextOnFocus`), as a click's. The GPUI
+    /// backend leaves the caret where the focus put it.
     SetSelectionAt(Point<Points>),
     /// Insert text into an input in place of its selection, as the user's
     /// edit: the input's `maxLength` and line rules apply, `onChangeText`
@@ -4237,9 +4286,23 @@ pub enum Prop {
     /// `autoCapitalize`: automatic capitalization (default `"sentences"`).
     #[prop(js = "autoCapitalize", on = INPUT)]
     AutoCapitalize(AutoCapitalize),
-    /// `autoCorrect`: the system's corrections (default true).
+    /// `autoCorrect`: the system's autocorrection and, on iOS and macOS, smart
+    /// quotes, dashes and text replacement (default true), separate from
+    /// `spellCheck`.
     #[prop(js = "autoCorrect", default = true, on = INPUT)]
     AutoCorrect(bool),
+    /// `spellCheck`: whether misspelled words are underlined, with the
+    /// system's suggestions. Unset follows `autoCorrect` on Android, Windows,
+    /// the web and macOS multiline fields, leaves the choice to the system on
+    /// iOS (which underlines nothing while `autoCorrect` is off), and keeps
+    /// AppKit's own state on macOS single-line fields. Linux ignores it
+    /// and draws no underline. Passwords and read-only Windows fields never
+    /// check. On Android, spelling off asks the keyboard for no suggestions and
+    /// `autoCorrect` off does not ask it for autocorrection; the keyboard
+    /// decides, and Gboard may correct words in either case. On Windows,
+    /// spelling off also stops autocorrection.
+    #[prop(js = "spellCheck", on = INPUT)]
+    SpellCheck(Option<bool>),
     /// `multiline`: several lines; return inserts a line break.
     #[prop(js = "multiline", on = INPUT)]
     Multiline(bool),
@@ -4257,7 +4320,8 @@ pub enum Prop {
     /// unfocuses), `"newline"` (inserts a line break; multiline inputs
     /// only). Default: `"blurAndSubmit"` for one line, `"newline"` for
     /// several. A multiline input that submits still takes line breaks
-    /// from Shift+Return or Option / Alt+Return on desktops.
+    /// from Shift+Return or Option / Alt+Return on hardware keyboards,
+    /// and on Android those the on-screen keyboard types.
     #[prop(js = "submitBehavior", on = INPUT)]
     SubmitBehavior(Option<SubmitBehavior>),
     /// `pasteBehavior`: what a paste does: `"insert"` (default) inserts its
@@ -4347,6 +4411,10 @@ pub enum Prop {
     /// which a plain view's `onContextMenu` leaves to the browser.
     #[doc(hidden)]
     ContextMenuTrigger(bool),
+    /// Internal (components): scales a fitted canvas's natural size by
+    /// its resolved font size over this reference font size.
+    #[doc(hidden)]
+    CanvasFontSize(Points),
     /// `activeStyle`: the style while pressed (and not disabled), over the
     /// view's style; applied natively, no JS round trip.
     ActiveStyle(Option<std::rc::Rc<StylePatch>>),
@@ -4615,8 +4683,10 @@ pub enum Prop {
     DocumentLine(Option<u32>),
     /// The view's children take its own position among its siblings
     /// (`first:`, `last:`, `odd:`, `even:`, `only:`), not theirs among
-    /// its children: a node that only wraps its content. Set by
-    /// components (`Element::__pass_position`), never by JS.
+    /// its children: a node that only wraps its content. In a text it is
+    /// aligned and copied as its one child is, whose percentages are of the
+    /// text's width. Set by components (`Element::__pass_position`), never
+    /// by JS.
     PassPosition(bool),
     /// The view's `onContextMenu` is a fallback: a secondary click on it
     /// goes to the nearest view around it that listens, when one does,
@@ -4715,10 +4785,11 @@ pub enum NativeProp {
     /// navigate to, narrower than `webview.hosts`: the same host patterns
     /// (`*`, `*.example.com`, a host name), and an empty list refuses every
     /// web page ([`crate::access::WebHosts`]). The platform refuses any
-    /// other `http` or `https` page before its request is made and reports
-    /// `onError` with `ERR_ACCESS_DENIED` and the `url`. It never widens
-    /// the app's grant. A list with a pattern that does not read is refused
-    /// with a message and the web view is not narrowed.
+    /// other `http` or `https` page before its request is made (on Windows
+    /// its `GET` may still be sent) and reports `onError` with
+    /// `ERR_ACCESS_DENIED` and the `url`. It never widens the app's grant. A
+    /// list with a pattern that does not read is refused with a message and
+    /// the web view is not narrowed.
     #[prop(js = "allowNavigation", on = WEBVIEW)]
     AllowNavigation(Option<Vec<Arc<str>>>),
     /// `injectedJavaScript` (web views): runs after each page loads.
@@ -4747,10 +4818,12 @@ pub enum NativeProp {
     BackForwardGestures(bool),
     /// `incognito` (web views): the page's website data (cookies, storage,
     /// the cache) lives only as long as the web view, apart from the app's
-    /// other web views; on Android, where every web view shares the app's
-    /// cookies and storage, it loads without the HTTP cache and saves no
-    /// form data. Read when the web view is made; a later change is ignored
-    /// (with a warning): render a new element to change it.
+    /// other web views; on Windows the incognito web views open at the same
+    /// time share theirs, until the last of them closes; on Android, where
+    /// every web view shares the app's cookies and storage, it loads without
+    /// the HTTP cache and saves no form data. Read when the web view is
+    /// made; a later change is ignored (with a warning): render a new
+    /// element to change it.
     #[prop(js = "incognito", on = WEBVIEW)]
     Incognito(bool),
     /// `zoomable` (web views): the person can pinch to zoom the page, also
@@ -4969,6 +5042,13 @@ impl Template {
 /// A mutation produced by the JS renderer.
 #[derive(Debug)]
 pub enum Op {
+    /// The app is a development bundle that takes hot updates: sent before
+    /// its first views (`core/hot_focus.rs`).
+    #[doc(hidden)]
+    TakeHotUpdates,
+    /// A hot update runs: sent before the ops of the modules it runs again.
+    #[doc(hidden)]
+    HotUpdate,
     /// `ref.evaluate(script, { timeout })` of a web view, in order with
     /// the UI's ops: JS promise `call` settles with its result.
     Evaluate {

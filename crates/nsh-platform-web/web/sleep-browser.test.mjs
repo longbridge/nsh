@@ -24,6 +24,8 @@ async function runPage(url, profile) {
     buf = Buffer.concat([buf, chunk]);
     for (let i; (i = buf.indexOf(0)) >= 0; buf = buf.subarray(i + 1)) {
       const message = JSON.parse(buf.subarray(0, i).toString('utf8'));
+      // A crashed page answers nothing more.
+      if (message.method === 'Inspector.targetCrashed') for (const { reject } of pending.values()) reject(Error('the page crashed'));
       const call = pending.get(message.id);
       pending.delete(message.id);
       if (message.error) call?.reject(Error(message.error.message));
@@ -40,7 +42,10 @@ async function runPage(url, profile) {
     while (Date.now() < deadline) {
       if (!session) {
         const page = (await send('Target.getTargets')).targetInfos.find((t) => t.type === 'page' && t.url.startsWith('file://'));
-        if (page) session = (await send('Target.attachToTarget', { targetId: page.targetId, flatten: true })).sessionId;
+        if (page) {
+          session = (await send('Target.attachToTarget', { targetId: page.targetId, flatten: true })).sessionId;
+          await send('Inspector.enable', {}, session);
+        }
       } else {
         const expression = '[document.body?.dataset.result ?? "", document.body?.dataset.press ?? ""].join("|")';
         const [result, press] = (await send('Runtime.evaluate', { expression }, session)).result.value.split('|');
@@ -195,6 +200,60 @@ test('a scroll view in a sleeping view keeps its offset', { skip: !chromium }, (
   show(3);
   await drawn();
   check(scroll.scrollTop === 900 && area.scrollTop === 300, 'offset lost awake: ' + scroll.scrollTop + ' ' + area.scrollTop);
+`));
+
+// Chromium crashes the page over a `reading-flow` in content it skips from its first layout on.
+test('a scroll view made in a sleeping view is read on screen order once shown', { skip: !chromium }, () => run(`
+  const flow = (el) => getComputedStyle(el).readingFlow;
+  if (CSS.supports('reading-flow', 'source-order')) {
+    // Three rows, their DOM order not their order on screen.
+    const rows = (scroll, parent) => {
+      add(scroll, parent, 'scroll');
+      for (const [i, y] of [200, 0, 100].entries()) {
+        stop(scroll + 1 + i, scroll);
+        p.apply([['f', scroll + 1 + i, 0, y, 300, 100]]);
+      }
+      return p.view(scroll + 1).parentNode.closest('.nsh-reading');
+    };
+    const order = (...ids) => ids.map((id) => p.view(id));
+    const tabs = async (...ids) => {
+      for (const el of order(...ids)) {
+        await tab();
+        check(document.activeElement === el, 'Tab went to ' + document.activeElement?._id + ', not ' + el._id);
+      }
+      document.activeElement.blur();
+    };
+    const before = stop(9, 2);
+    const host = rows(10, 4);
+    await drawn();
+    check(skipped(p.view(11)) && flow(host) === 'normal', 'reading flow asleep: ' + flow(host));
+    // A second sleeping view in the first, and a row more.
+    const inner = add(20, 4);
+    hide(20);
+    rows(30, 20);
+    stop(14, 10);
+    p.apply([['f', 14, 0, 50, 300, 50]]);
+    await drawn();
+    // All of it can be reached, in the DOM's order.
+    before.focus();
+    await tabs(11, 12, 13, 14);
+    show(3);
+    await drawn();
+    check(flow(host) === 'source-order' && flow(p.view(31).parentNode.closest('.nsh-reading')) === 'normal', 'the inner view woke');
+    before.focus();
+    await tabs(12, 14, 13, 11);
+    show(20);
+    await drawn();
+    p.view(11).focus();
+    await tabs(32, 33, 31);
+    hide(3);
+    await drawn();
+    check(flow(host) === 'normal', 'reading flow asleep again: ' + flow(host));
+    show(3);
+    await drawn();
+    before.focus();
+    await tabs(12, 14, 13, 11);
+  }
 `));
 
 // Chromium checks each element with `content-visibility: auto` against the viewport every frame.

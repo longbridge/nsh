@@ -6,7 +6,8 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use nsh_engine::{App, Bundle, Root};
+use dispatch2::MainThreadBound;
+use nsh_engine::{App, AppError, AppErrorKind, Bundle, Root};
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_core_foundation::CGRect;
 use objc2_ui_kit::{UIView, UIViewAutoresizing};
@@ -27,10 +28,18 @@ pub(crate) struct Inner {
     /// Hosts the surface and, in development, overlays above it.
     pub(crate) container: Retained<UIView>,
     state: RefCell<State>,
+    /// This view, for the app's launcher to run in it again
+    /// ([`Inner::relaunch`]). After `state`: the engine's thread, which
+    /// shares it, has ended when the last of it goes, here on the main
+    /// thread.
+    #[cfg_attr(not(feature = "js"), allow(dead_code))]
+    this: std::sync::Arc<MainThreadBound<Weak<Inner>>>,
 }
 
-/// Receives fatal app errors.
+/// Receives the app's errors as text.
 type ErrorHandler = Rc<dyn Fn(&str)>;
+/// Receives the app's errors with their parts.
+type AppErrorHandler = Rc<dyn Fn(&AppError)>;
 
 struct State {
     surface: Option<Surface>,
@@ -42,6 +51,7 @@ struct State {
     /// Font files the embedding app registers.
     fonts: Vec<Vec<u8>>,
     on_error: Option<ErrorHandler>,
+    on_app_error: Option<AppErrorHandler>,
     /// URLs opened ([`AppView::open_url`]) before any app was loaded.
     urls: Vec<String>,
     #[cfg(feature = "dev")]
@@ -60,8 +70,9 @@ impl AppView {
         );
         crate::register_app_components(&options.components);
         AppView {
-            inner: Rc::new(Inner {
+            inner: Rc::new_cyclic(|this| Inner {
                 container,
+                this: std::sync::Arc::new(MainThreadBound::new(this.clone(), mtm)),
                 state: RefCell::new(State {
                     surface: None,
                     options,
@@ -69,6 +80,7 @@ impl AppView {
                     host_tokens: None,
                     fonts: Vec::new(),
                     on_error: None,
+                    on_app_error: None,
                     urls: Vec::new(),
                     #[cfg(feature = "dev")]
                     dev: None,
@@ -93,6 +105,14 @@ impl AppView {
     /// the running app.
     pub fn run(&self, root: Root) {
         Inner::load(&self.inner, App::Rust(root));
+    }
+
+    /// Stops the running app. The app's launcher picks what runs next only
+    /// after it: the updates are the running app's until then, as its trial
+    /// ends with its engine and its package's files may go.
+    #[cfg(feature = "js")]
+    pub(crate) fn stop(&self) {
+        self.inner.stop();
     }
 
     /// Hands `url`, a link the system opened the standalone app with, to
@@ -237,6 +257,9 @@ impl AppView {
     /// [`Appearance::System`]: nsh_core::platform::Appearance::System
     pub fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
         crate::system::set_host_appearance(appearance, &self.inner.container);
+        if let Some(surface) = &self.inner.state.borrow().surface {
+            surface.host_appearance_changed();
+        }
     }
 
     /// The embedding app's locale, which stands in for the user's: what
@@ -320,11 +343,21 @@ impl AppView {
         self.inner.reconfigure(change);
     }
 
-    /// Receives fatal app errors (bundle failed to load, uncaught JS
-    /// exceptions) on the main thread. They are always logged; development
-    /// builds also show them over the app.
+    /// Receives the app's errors as text (the bundle failed to load, an
+    /// uncaught JS exception, which the app outlives, a stopped VM) on the
+    /// main thread. They are always logged; development builds also show
+    /// them over the app. [`AppView::on_app_error`] tells them apart.
     pub fn set_error_handler(&self, handler: impl Fn(&str) + 'static) {
         self.inner.state.borrow_mut().on_error = Some(Rc::new(handler));
+    }
+
+    /// Receives the app's errors with their parts on the main thread: what
+    /// went wrong ([`AppError::kind`]; [`AppError::is_fatal`] when the app
+    /// cannot go on, where a host falls back to another build), the message
+    /// and the stack. A handler of [`AppView::set_error_handler`] hears the
+    /// same errors, first. The handler may load another app in this view.
+    pub fn on_app_error(&self, handler: impl Fn(&AppError) + 'static) {
+        self.inner.state.borrow_mut().on_app_error = Some(Rc::new(handler));
     }
 
     /// Loads bundles from a `nsh dev` server (`ws://host:port/ws`) and
@@ -361,7 +394,51 @@ impl Inner {
         }
     }
 
+    /// [`AppView::stop`].
+    #[cfg(feature = "js")]
+    fn stop(&self) {
+        self.reconfigure(|_| {});
+    }
+
+    /// Runs what the app's launcher picks now in place of the running app
+    /// (`restartToPackage`).
+    #[cfg(feature = "js")]
+    fn relaunch(this: &Rc<Inner>, launcher: &nsh_engine::updates::Launcher) {
+        this.stop();
+        let launch = match launcher.launch() {
+            Ok(launch) => launch,
+            Err(err) => {
+                let message = format!("cannot read the app's bundle again: {err}");
+                log::error!("{message}");
+                let error = AppError::new(AppErrorKind::Load, &message);
+                return Rc::clone(this).report(&error);
+            }
+        };
+        this.reconfigure(|options| {
+            options.asset_base = Some(crate::AssetBase::Directory(launch.assets));
+        });
+        Inner::load(this, App::Js(launch.bundle));
+    }
+
     pub(crate) fn load(this: &Rc<Inner>, app: App) {
+        // A launched app can be launched again in this view, when its files
+        // are the app's own: others may have changed.
+        #[cfg(feature = "js")]
+        let app = match app {
+            App::Js(bundle) => App::Js(match bundle.launcher() {
+                Some(launcher) if launcher.is_inside(crate::in_app_bundle) => {
+                    let view = this.this.clone();
+                    bundle.with_relaunch(move || {
+                        let mtm = MainThreadMarker::new().expect("called on the main thread");
+                        if let Some(view) = view.get(mtm).upgrade() {
+                            Inner::relaunch(&view, &launcher);
+                        }
+                    })
+                }
+                _ => bundle,
+            }),
+            app => app,
+        };
         let mut state = this.state.borrow_mut();
         if let Some(surface) = &state.surface {
             return surface.reload(app);
@@ -375,7 +452,8 @@ impl Inner {
                 drop(state);
                 let message = format!("failed to start the engine: {err}");
                 log::error!("{message}");
-                return Rc::clone(this).report_error(&message);
+                let error = AppError::new(AppErrorKind::Load, &message);
+                return Rc::clone(this).report(&error);
             }
         };
         surface.view().setAutoresizingMask(
@@ -387,9 +465,9 @@ impl Inner {
         #[cfg(feature = "dev")]
         surface.set_test_model(state.test_model.clone());
         let weak: Weak<Inner> = Rc::downgrade(this);
-        surface.set_error_handler(move |message| {
+        surface.on_app_error(move |error| {
             if let Some(inner) = weak.upgrade() {
-                inner.report_error(message);
+                inner.report(error);
             }
         });
         #[cfg(feature = "dev")]
@@ -465,14 +543,21 @@ impl Inner {
         std::cell::Ref::map(self.state.borrow(), |s| &s.dev)
     }
 
-    fn report_error(&self, message: &str) {
+    fn report(&self, error: &AppError) {
+        let message = error.to_string();
+        // Handlers may configure or reload this same view: neither runs
+        // while the state is borrowed.
         let handler = self.state.borrow().on_error.clone();
         if let Some(handler) = handler {
-            handler(message);
+            handler(&message);
+        }
+        let handler = self.state.borrow().on_app_error.clone();
+        if let Some(handler) = handler {
+            handler(error);
         }
         #[cfg(feature = "dev")]
         if let Some(dev) = &self.state.borrow().dev {
-            dev.show_error(&self.container, "Uncaught error", message);
+            dev.show_error(&self.container, "Uncaught error", &message);
         }
     }
 }

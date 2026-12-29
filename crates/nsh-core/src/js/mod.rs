@@ -285,6 +285,7 @@ mod tests {
             ("MacOSHostProps", "  backdrop?: MacOsBackdrop;"),
             ("WindowsHostProps", "  backdrop?: WindowsBackdrop;"),
             ("InputHostProps", "  keyboardType?: KeyboardType;"),
+            ("InputHostProps", "  spellCheck?: boolean;"),
             (
                 "InputHostProps",
                 "  onChange?: (e: { value: string }) => void;",

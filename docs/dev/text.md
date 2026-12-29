@@ -28,7 +28,13 @@
   encoder writes the run's `-webkit-font-smoothing` CSS, which affects rendering in browsers on macOS. Web inputs
   also inherit the setting.
   macOS inputs follow it too, for their text and placeholders ([macOS](macos.md)). `adjustsFontSizeToFit` shrinks
-  the fonts (down to `minimumFontScale`, at least 0.1) until the text fits its box and lines (`Paragraph::fit`, a binary search in the core).
+  the fonts (down to `minimumFontScale`, at least 0.1) until the text fits its box and lines (`Paragraph::fit`): the core
+  tries the scale the text's size at full scale gives and a few around it (`text_measure.rs` `fitted`). Only the
+  smallest scale tells that a text fits at none. It goes first when the whole lines the box has room for say that the
+  text may not fit, and with hard line breaks. A text on one line goes by its widths otherwise, and any other goes to
+  the smallest once the estimate does not fit. So a text that fits at none is typeset no more often than by a
+  bisection. Fonts are not as wide as their size says and line heights are
+  rounded, so a size measured at one scale only suggests that of another.
   On iOS and macOS, a positive fixed-height box keeps its first line even when that line is taller than the box
   (Dynamic Type on iOS; on both, a box a fraction of a point shorter than the line's measured height).
   CoreText positions it from the same top edge as an unconstrained line; the view's drawing bounds clip the
@@ -56,7 +62,12 @@
   On CoreText a line cut before another paragraph ends with its own (`clamped_last_line`, for measuring and drawing):
   the break has no width, so the next paragraph would continue on the line. `"First\nSecond"` in one line is `First…`,
   though `First` fits, and `First` with `"clip"`; an empty line is a bare `…`, as with `-webkit-line-clamp`.
-  `"ellipsis-start"` and `"ellipsis-middle"` still cut the rest of the text as one line.
+  A box sized by its content holds that line and its `…`, typeset once more to know their width (still capped by
+  any width constraint). A line that wraps holds the rest of its paragraph, cut at the box, so the box takes all the
+  width there is, as on the web, and nothing else is typeset; as wide as the words before the break, it would cut the
+  line a second time.
+  `"ellipsis-start"` and `"ellipsis-middle"` still cut the rest of the text as one line, and a box sized by its
+  content is as wide as that line, up to the width there is.
   The last line of a paragraph includes the whitespace hanging past its end in its width, unless an ellipsis
   replaces it: a caret after typed spaces (`RichEditor` puts one at the line's width) stands past them on every
   engine. A line broken inside a paragraph keeps its width within the box; a caret after its break-space stands
@@ -86,8 +97,11 @@
   it prepares in batches (`TextEngine::prepares_in_batches`) and there are 8 or more, prepares them with one
   `TextEngine::prepare_batch` call: each distinct text once, a text whose state the commit already has takes that
   state without a request, and the results are shared like the others. CoreText says so and prepares a batch of 32 texts
-  or more on up to four threads, at least 8 texts each (its font and paragraph-style caches are behind locks). The other
-  engines prepare one text at a time, as layout first needs it.
+  or more on up to four threads, at least 8 texts each (its font and paragraph-style caches are behind locks). Android
+  prepares a batch of 24 texts or more on up to four threads, the engine's and workers that live as long as it; each
+  takes the next text when it is done with one, as a phone's cores differ several times in speed. The other engines
+  prepare one text at a time, as layout first needs it. The texts a scroll view holds back are not in such a batch:
+  they are estimated, and measured one by one as their views are made (`Core::measure_for_real`).
 - **Paragraph indents**: `textIndent` is resolved with the text's other paragraph options (`TextOptions::indent`,
   `em` at the node whose font size it is set with) and reaches the engines through `TextEngine::prepare_with`, with a
   default that calls `prepare_aligned`: `AttributedText` stays what it was, so engines outside this repository compile
@@ -124,6 +138,14 @@
   or for flush-left text any width from its widest line to the one measured, and tall enough) takes those lines
   instead of typesetting them again (`Measured::fits`), so a measure and the layout after it, `first_baseline`'s
   too, break the lines once. A text cut by `numberOfLines` is measured by CoreText alone and typeset again.
+- Under a fixed `lineHeight` CoreText places a baseline a whole number of points below its line's top. Laying a text out
+  on macOS and iOS then moves all its lines together to the device pixel a browser has them on
+  (`core_text::strut_baseline`, CSS's half-leading as Blink rounds it: the ascent and descent to device pixels, the half
+  above them down to one, the font's line gap left out, which CoreText adds below the line), so 12/16 text of the system
+  font stands at 12.5 on a 2x screen, not at 13. The lines' boxes stay, and with them the carets and selections. An
+  attachment that would stick out of its line, or that grows it, keeps the whole text where CoreText placed it. The
+  engine reads the screen's scale from the `DeviceScale` it shares with its surface, which sets it before it tells the
+  core of a new pixel ratio; the core then prepares every text again (`Core::pixel_ratio_changed`).
 - A text its line limit cuts shows all of itself in a hint while the pointer rests on it (`core/cut_text.rs`), as
   AppKit's expansion tooltips do, with no API: whether a text is cut is the framework's to know, not the app's to work
   out. A text that can be cut hears `MouseEnter` / `MouseLeave` (one bit of its mounted events, no `Touch`); the pointer
@@ -282,15 +304,17 @@
   app's items alone to their popup, GTK builds the popover from `app_menu` alone, iOS 16's `menu_with` uses the app's
   items alone (groups between separators are inline sections; iOS 15 shows no menu when `contextMenu` is set), and
   Android's `SelectableView.onCreateActionMode` adds only the app's items (`encode.rs` `context_menu`, a count of `-1`
-  when unset; an empty menu hides the toolbar without clearing the selection), with their icons (`loadIcons`: AOSP's
-  toolbar shows no app's icon; ColorOS's shows every item's in the overflow and leaves a gap for an item without one).
+  when unset; an empty menu hides the toolbar without clearing the selection), with their icons (`loadIcons`: the
+  toolbar shows them in its overflow, for items of the group `android.R.id.textAssist` alone, so an item with an icon
+  is in that group; ColorOS's leaves a gap for an item without one).
   The web shows the browser's menu alone: the browser's renderer drops the prop.
 - **Color changes**: a text whose spans change only their colors (text, decoration and background) or which of them
   are hidden keeps its typesetting, measurements and layout where the platform draws colors from the text it mounts
   (`TextEngine::draws_colors_from_text`: macOS, Windows, Linux and GPUI, which also read `hidden` there): only the new
   text is mounted with the layout, so a word fading in, or shown after waiting hidden, costs one draw, not a new layout
   of its paragraph. macOS draws again only the lines of the characters drawn otherwise
-  (`AttributedText::recolored_ranges`, `text::damage`). The other backends typeset it again.
+  (`AttributedText::recolored_ranges`, `text::damage`). The other backends typeset it again; the terminal
+  keeps its measurements then, as a span cut there never changes a width (`TextEngine::shapes_across_paint_spans`).
 - **Span states**: a nested `<Text>` has no view to report its interaction states, so the core takes them from the
   events of its link. A span whose classes or state styles read `hover:` is a link hearing `MouseEnter` /
   `MouseLeave` (as a hinted one: no press, no stop of Tab, none inside a span taking presses), and a link reading
@@ -381,7 +405,11 @@
 - **Inline attachments**: any other element inside a `<Text>` (also inside its spans) is an attachment: laid out as its own
   layout root in the text's content width (`update_attachments`, `attachment_space`), as CSS lays out an `inline-block`
   in its containing block: its percentages are of that width, it shrinks to fit it (its own max-content width when
-  narrower, its min-content width at least) and takes its content's height. The width is that of the text's last final
+  narrower, its min-content width at least) and takes its content's height. Views that only wrap one the app made are
+  as wide as that one: a render's placeholder, JS's holder in it, and a component's own box that passes its position on
+  (`Element::__pass_position`: the view that takes the press on `TextView`'s images). There the app's view counts
+  (`Core::attachment_content`): its percentages are of the text's width (`LayoutTree::fix_percentages`), and its
+  `verticalAlign` and `copyText` are the attachment's. The width is that of the text's last final
   layout (`TextContext::attachment_width`), max-content before it has one: `flush_text` lays the attachments out again
   when the text's content box has another width (`fit_attachments`), and when one of them changes size it skips that
   final layout, builds the text again and lays it out in another round of the commit (`attachments_resized`), so the
@@ -415,7 +443,8 @@
   font variant and resolved line height count): a smaller nested span never lowers the paragraph or moves its baseline.
   The core always sets it; a directly constructed text without one keeps the engines' historic first-span fallback
   (`AttributedText::paragraph_strut_or_first`). Windows, Linux and GPUI put that box into every custom line;
-  CoreText uses it for the paragraph height and returns smaller-span-only lines to the strut baseline; Android gives
+  CoreText uses it for the paragraph height and returns smaller-span-only lines to the strut baseline (a line cut
+  with an ellipsis too, by the metrics of the line it replaces, which CoreText placed); Android gives
   a line with no larger run or attachment the strut's box (`TextLayouts.Strut`). CSS's
   `top` / `bottom` (the line box's) and `sub` / `super` / lengths are not offered: the engines size placeholders
   before lines exist. The headless engine's natural font is 1.2 em (ascent 1.2 em, descent 0, x height 0.5 em), with explicit `lineHeight` spread around that ascent by half-leading. After the final layout the core places its native view, a child of the text view (Android's

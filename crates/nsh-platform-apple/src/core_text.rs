@@ -1,13 +1,20 @@
-use std::{ptr::NonNull, sync::OnceLock};
+use std::{
+    ptr::NonNull,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use nsh_core::{FamilyName, ResolvedTextStyle, TextAlign};
 use objc2_core_foundation::{
-    CFAttributedString, CFDictionary, CFIndex, CFMutableAttributedString, CFRange, CFRetained,
-    CFString, CFType, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
+    CFAttributedString, CFDictionary, CFIndex, CFMutableAttributedString, CFNumber, CFRange,
+    CFRetained, CFString, CFType, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{CGColor, CGContext, CGLineCap, CGPath};
 use objc2_core_text::{
-    CTFont, CTFontSymbolicTraits, CTFrame, CTFramesetter, CTLine, CTRun, kCTFontAttributeName,
+    CTFont, CTFontDescriptor, CTFontSymbolicTraits, CTFontUIFontType, CTFrame, CTFramesetter,
+    CTLine, CTRun, kCTFontAttributeName, kCTFontTraitsAttribute, kCTFontWeightTrait,
     kCTRunDelegateAttributeName,
 };
 
@@ -110,6 +117,48 @@ pub fn oblique(font: &CTFont) -> CFRetained<CTFont> {
     };
     // SAFETY: a valid font; size 0 keeps its size; a live matrix.
     unsafe { font.copy_with_attributes(0.0, &skew, None) }
+}
+
+/// CoreText's own `kind` of system font at `weight` (an `NSFontWeight` /
+/// `UIFontWeight`), for when AppKit or UIKit answers no font (#8422):
+/// rarely, as an app starts, for a reason not known. `None` when CoreText
+/// has none either.
+#[cold]
+pub fn fallback_ui_font(
+    kind: CTFontUIFontType,
+    size: CGFloat,
+    weight: CGFloat,
+) -> Option<CFRetained<CTFont>> {
+    log::warn!("the system gave no font (size {size}, weight {weight}); asking CoreText for one");
+    // SAFETY: a plain constructor; no language is the system's.
+    let font = unsafe { CTFont::new_ui_font_for_language(kind, size, None) }?;
+    let weight = CFNumber::new_cgfloat(weight);
+    // SAFETY: immutable CoreText constants.
+    let (traits, weight_trait) = unsafe { (kCTFontTraitsAttribute, kCTFontWeightTrait) };
+    let weight = CFDictionary::<CFString, CFType>::from_slices(&[weight_trait], &[weight.as_ref()]);
+    let attributes = CFDictionary::<CFString, CFType>::from_slices(&[traits], &[weight.as_ref()]);
+    // SAFETY: the attribute's value has the type CoreText documents; size 0
+    // and a null matrix keep the font's.
+    Some(unsafe {
+        let descriptor = CTFontDescriptor::with_attributes(attributes.as_opaque());
+        font.copy_with_attributes(0.0, std::ptr::null(), Some(&descriptor))
+    })
+}
+
+/// [`fallback_ui_font`] of the system font. Text needs some font: Helvetica when
+/// CoreText has no system font, since it answers a name with a font always.
+#[cold]
+pub fn fallback_system_font(size: CGFloat, weight: CGFloat) -> CFRetained<CTFont> {
+    fallback_ui_font(CTFontUIFontType::System, size, weight).unwrap_or_else(|| {
+        // SAFETY: a plain constructor; a null matrix is the identity.
+        unsafe {
+            CTFont::with_name(
+                &CFString::from_static_str("Helvetica"),
+                size,
+                std::ptr::null(),
+            )
+        }
+    })
 }
 
 /// Apply the style to a face selected from `family`. System UI faces already
@@ -976,16 +1025,27 @@ pub fn ends_paragraph(unit: u16) -> bool {
         .is_some_and(|c| unicode_bidi::bidi_class(c) == unicode_bidi::BidiClass::B)
 }
 
+/// The last UTF-16 unit of the characters `range` of `string`.
+fn last_unit(string: &CFAttributedString, range: CFRange) -> Option<u16> {
+    let end = range.location + range.length;
+    let chars = string.string()?;
+    (end > range.location.max(0) && end <= chars.length())
+        // SAFETY: an index within the string.
+        .then(|| unsafe { chars.character_at_index(end - 1) })
+}
+
 /// Whether the characters `range` of `string` end with a paragraph
 /// separator ([`ends_paragraph`]; not U+2028, which breaks a line inside
 /// its paragraph).
 pub fn line_ends_paragraph(string: &CFAttributedString, range: CFRange) -> bool {
-    let end = range.location + range.length;
-    end > range.location.max(0)
-        && string.string().is_some_and(|chars| {
-            // SAFETY: an index within the string.
-            end <= chars.length() && ends_paragraph(unsafe { chars.character_at_index(end - 1) })
-        })
+    last_unit(string, range).is_some_and(ends_paragraph)
+}
+
+/// Whether the characters `range` of `string` end with a mandatory line
+/// break (one that [`segment_content_end`] finds). Reads one character,
+/// however long the text is.
+pub fn line_ends_at_break(string: &CFAttributedString, range: CFRange) -> bool {
+    last_unit(string, range).is_some_and(|unit| hard_break_set().is_character_member(unit))
 }
 
 /// UTF-16 end of the mandatory-break segment starting at `start` (the
@@ -1036,6 +1096,19 @@ pub fn line_has_ellipsis_token(line: &CTLine) -> bool {
     false
 }
 
+/// The line's typographic width without its trailing whitespace, as drawn.
+pub fn trimmed_line_width(line: &CTLine) -> CGFloat {
+    // SAFETY: `line` is a live CTLine.
+    let w = unsafe {
+        line.typographic_bounds(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    w - unsafe { line.trailing_whitespace_width() }
+}
+
 /// The last line of a text cut by `numberOfLines` or the box's height, shared
 /// by `truncate` and `truncation_growth` so what is measured is what is drawn.
 /// `start` is the cut line's source start.
@@ -1047,7 +1120,8 @@ pub fn line_has_ellipsis_token(line: &CTLine) -> bool {
 ///   has no width: the line's own paragraph without its trailing whitespace.
 ///   `Tail` cuts it to `width`, or puts one `…` after it if it fits, as text
 ///   is left out either way: an empty line is a bare `…`, as with the
-///   browser's `-webkit-line-clamp`. `Clip` leaves it as it is.
+///   browser's `-webkit-line-clamp`. `Clip` leaves it as it is (`None` for an
+///   empty line, which stays as set).
 pub fn clamped_last_line(
     source: &CFAttributedString,
     typesetter: &objc2_core_text::CTTypesetter,
@@ -1104,32 +1178,29 @@ pub fn clamped_last_line(
     {
         trim_end -= 1;
     }
-    if ellipsize == nsh_core::EllipsizeMode::Clip {
+    // An empty line has no `base`: CoreText takes an empty range for all of
+    // the rest, which is the next paragraph.
+    let base = (trim_end > start_c).then(|| {
         // SAFETY: `start_c..trim_end` lies within `source`.
-        return Some(unsafe {
+        unsafe {
             typesetter.line(CFRange {
                 location: start_c,
                 length: trim_end - start_c,
             })
-        });
+        }
+    });
+    if ellipsize == nsh_core::EllipsizeMode::Clip {
+        return base;
     }
     // `Tail`: cut `base` (`start_c..trim_end`) to `width` with CoreText first;
     // when `base` is wider than the box it adds the token itself.
     let idx = attr_index.clamp(0, (len - 1).max(0));
-    // SAFETY: `start_c..trim_end` lies within `source` and `idx` below `len`.
-    let (base, token) = unsafe {
-        (
-            typesetter.line(CFRange {
-                location: start_c,
-                length: trim_end - start_c,
-            }),
-            ellipsis_token(source, idx),
-        )
-    };
+    // SAFETY: `idx` lies below `len`.
+    let token = unsafe { ellipsis_token(source, idx) };
     // SAFETY: valid line and token.
-    if let Some(cut) =
-        unsafe { base.truncated_line(width, CTLineTruncationType::End, Some(&token)) }
-        && line_has_ellipsis_token(&cut)
+    if let Some(cut) = base.and_then(|base| unsafe {
+        base.truncated_line(width, CTLineTruncationType::End, Some(&token))
+    }) && line_has_ellipsis_token(&cut)
     {
         return Some(cut);
     }
@@ -1953,6 +2024,71 @@ pub fn placed_line_ascent(
     } else {
         (line_top - origin_y).max(ascent.round())
     }
+}
+
+/// Distance from a line's top to the baseline of a font of `ascent` and
+/// `descent` under a fixed `line_height`, on a screen of `scale` device
+/// pixels per point, as a browser places it: the font's extents rounded to
+/// device pixels, and the half of what the line has left above them rounded
+/// down to one (CSS's half-leading in Blink; a font's line gap has no part
+/// in it).
+///
+/// CoreText places it a whole number of points down instead
+/// ([`placed_line_ascent`]): 13 for the system font at 12/16, where a
+/// browser has 12.5 on a 2x screen, so the text sat low in its line.
+pub fn strut_baseline(
+    ascent: CGFloat,
+    descent: CGFloat,
+    line_height: CGFloat,
+    scale: CGFloat,
+) -> CGFloat {
+    let (up, down) = ((ascent * scale).round(), (descent * scale).round());
+    // A line height an `f32` left a hair under its device pixel is on it.
+    let left = line_height * scale - (up + down) + 1e-3;
+    (up + (left / 2.0).floor()) / scale
+}
+
+/// The device pixels per point a surface's texts are laid out for
+/// ([`strut_baseline`]), shared by its text engine: the main thread follows
+/// the surface's screen here before it tells the core, which prepares every
+/// text again for a new ratio.
+#[derive(Clone)]
+pub struct DeviceScale(Arc<AtomicU64>);
+
+impl Default for DeviceScale {
+    /// One device pixel per point, as the core starts with.
+    fn default() -> Self {
+        Self::new(1.0)
+    }
+}
+
+impl DeviceScale {
+    pub fn new(scale: CGFloat) -> Self {
+        let shared = Self(Arc::default());
+        shared.set(scale);
+        shared
+    }
+
+    pub fn get(&self) -> CGFloat {
+        CGFloat::from_bits(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Lays texts out for `scale` from now on. One that is not finite and
+    /// positive counts as 1.0, as it does in the core.
+    pub fn set(&self, scale: CGFloat) {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        self.0.store(scale.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// A line's ascent, descent and leading (`CTLineGetTypographicBounds`).
+pub fn line_metrics(line: &CTLine) -> (CGFloat, CGFloat, CGFloat) {
+    // SAFETY: a valid line.
+    unsafe { line_bounds(line) }
 }
 
 /// Height CoreText omitted from the last line of `frame` (laid out in a
@@ -3115,6 +3251,13 @@ mod tests {
             ("14pt", &font_14),
             ("tnr14", &tnr_14),
         ] {
+            // CoreText (macOS 27.0) sets the first Chinese text of a process
+            // in the 20 point system font 2 points higher than any later
+            // one. The reference typesets anew, so the text compared with it
+            // must not be the first.
+            let (first, whole) = set_in(sample, font);
+            // SAFETY: a valid attributed string and its range.
+            unsafe { frame_slot(&CTFramesetter::with_attributed_string(&first), whole) };
             for lh in [0.0, 20.0, 24.0] {
                 let (attr, range) = set_in(sample, font);
                 if lh > 0.0 {
@@ -3881,6 +4024,51 @@ mod tests {
         assert_eq!((effective.location, effective.length), (0, range.length));
     }
 
+    /// The system font's baselines at 1x, 2x and 3x, as Chromium 159 places
+    /// them on macOS, and Arial's, whose line gap a browser leaves out.
+    #[test]
+    fn a_strut_stands_on_the_browsers_device_pixel() {
+        // Ascent and descent per em, then size, line height and the
+        // baseline at each scale.
+        let system = (0.966_796_875, 0.210_937_5);
+        let arial = (0.905_273_437_5, 0.211_914_062_5);
+        for ((ascent, descent), size, line_height, browser) in [
+            (system, 11.0, 15.0, [12.0, 11.5, 11.0 + 2.0 / 3.0]),
+            (system, 12.0, 16.0, [12.0, 12.5, 12.0 + 1.0 / 3.0]),
+            (system, 12.0, 17.0, [13.0, 13.0, 13.0]),
+            (system, 12.0, 18.0, [13.0, 13.5, 13.0 + 1.0 / 3.0]),
+            (system, 13.0, 20.0, [15.0, 15.0, 15.0]),
+            (system, 13.0, 21.0, [15.0, 15.5, 15.0 + 1.0 / 3.0]),
+            (system, 14.0, 20.0, [15.0, 15.0, 15.0 + 1.0 / 3.0]),
+            (system, 16.0, 24.0, [18.0, 18.0, 18.0]),
+            (system, 20.0, 28.0, [21.0, 21.5, 21.0 + 1.0 / 3.0]),
+            // A line height below the font's own.
+            (system, 12.0, 12.0, [10.0, 10.5, 10.0 + 1.0 / 3.0]),
+            (arial, 14.0, 20.0, [15.0, 14.5, 14.0 + 2.0 / 3.0]),
+        ] {
+            for (scale, browser) in [1.0, 2.0, 3.0].into_iter().zip(browser) {
+                let placed = strut_baseline(ascent * size, descent * size, line_height, scale);
+                assert!(
+                    (placed - browser).abs() < 1e-9,
+                    "{size}/{line_height} at {scale}x: {placed}, not {browser}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_device_scale_is_shared_and_never_nothing() {
+        let scale = DeviceScale::default();
+        let engine = scale.clone();
+        assert_eq!(engine.get(), 1.0);
+        scale.set(2.0);
+        assert_eq!(engine.get(), 2.0);
+        for bad in [0.0, -1.0, CGFloat::NAN, CGFloat::INFINITY] {
+            scale.set(bad);
+            assert_eq!(engine.get(), 1.0, "{bad}");
+        }
+    }
+
     #[test]
     fn placed_line_ascent_distinguishes_expanded_and_natural_fast_path_lines() {
         // Expanded fixed-height line (small 12.6pt span inside 22.75pt line
@@ -4435,6 +4623,17 @@ mod hard_break_clamp_tests {
     }
 
     #[test]
+    fn an_empty_cut_line_takes_nothing_of_the_next_paragraph() {
+        let s = attributed("First\n\nThird, a paragraph wider than its box");
+        // SAFETY: valid source.
+        let ts = unsafe { CTFramesetter::with_attributed_string(&s).typesetter() };
+        let cut = |ellipsize| clamped_last_line(&s, &ts, 6, ellipsize, 6, 60.0);
+        let info = runs_info(&cut(nsh_core::EllipsizeMode::Tail).unwrap());
+        assert!(info.len() == 1 && info[0].2, "only the ellipsis: {info:?}");
+        assert!(cut(nsh_core::EllipsizeMode::Clip).is_none());
+    }
+
+    #[test]
     fn segment_content_end_finds_every_mandatory_break_kind() {
         for sep in [
             "\n", "\r", "\r\n", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}",
@@ -4442,6 +4641,13 @@ mod hard_break_clamp_tests {
             let s = attributed(&format!("abc{sep}def"));
             assert_eq!(segment_content_end(&s, 0), 3, "{sep:?}");
             assert_eq!(segment_content_end(&s, 3), 3, "from break {sep:?}");
+            let line = |length| CFRange {
+                location: 0,
+                length,
+            };
+            let break_end = 3 + sep.encode_utf16().count() as CFIndex;
+            assert!(line_ends_at_break(&s, line(break_end)), "{sep:?}");
+            assert!(!line_ends_at_break(&s, line(3)), "before {sep:?}");
         }
         let plain = attributed("no breaks here");
         assert_eq!(segment_content_end(&plain, 2), 14);

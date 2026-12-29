@@ -1,26 +1,28 @@
 //! `nsh/base`'s `ContextMenu` given `items`, on iOS: the system's context
-//! menu (`UIContextMenuInteraction`), made from the mounted items and
-//! answered natively; the trigger is what the system lifts, or the app's
-//! preview when it has one. JS hears about it afterwards: `open`, then a
-//! chosen action's `select` with the app's id (or `previewPress`), then
-//! `close`.
+//! menu (`UIContextMenuInteraction`), made from the mounted items, which
+//! change an open one too, and answered natively; the trigger is what the
+//! system lifts, or the app's preview when it has one. JS hears about it
+//! afterwards: `open`, then a chosen action's `select` with the app's id
+//! (or `previewPress`), then `close`; an action that keeps the menu open is a `selectOpen`, told at
+//! once.
 
 use std::{
     cell::{Cell, RefCell},
     ptr::NonNull,
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, MainThreadBound};
+use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
 use nsh_core::JsonValue;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Retained, Weak},
     runtime::ProtocolObject,
 };
-use objc2_core_foundation::CGPoint;
-use objc2_foundation::{NSArray, NSCopying, NSObject, NSObjectProtocol, NSString};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_foundation::{NSArray, NSCopying, NSObject, NSObjectProtocol};
 use objc2_ui_kit::{
     UIContextMenuConfiguration, UIContextMenuInteraction, UIContextMenuInteractionAnimating,
     UIContextMenuInteractionAppearance, UIContextMenuInteractionCommitAnimating,
@@ -32,7 +34,9 @@ use objc2_ui_kit::{
 use crate::{
     component::{ComponentContext, ComponentFactory, NativeComponent},
     decor::PreviewBorder,
-    system_menu_button::{Choose, Entry, elements, keep_item_order, parse_items},
+    system_menu_button::{
+        Choose, Chosen, Entry, keep_item_order, parse_items, update_open, whole_menu,
+    },
 };
 
 /// One opening of the menu. UIKit runs a chosen action's handler around
@@ -48,8 +52,8 @@ struct Opening {
 
 /// What the user chose in the menu.
 enum Choice {
-    /// An action, by the app's id.
-    Action(String),
+    /// An action.
+    Action(Chosen),
     /// The app's preview.
     Preview,
 }
@@ -57,7 +61,7 @@ enum Choice {
 impl Choice {
     fn tell(self, context: &ComponentContext) {
         match self {
-            Choice::Action(id) => context.emit("select", JsonValue::from(id)),
+            Choice::Action(chosen) => chosen.tell(context),
             Choice::Preview => context.emit("previewPress", JsonValue::Null),
         }
     }
@@ -71,6 +75,9 @@ pub(crate) struct Ivars {
     previews: Cell<bool>,
     /// The menu is up: from `willDisplay` to `willEnd`.
     shown: Cell<bool>,
+    /// The items changed since the opening's menu was made, before it was
+    /// up.
+    stale: Cell<bool>,
     /// Menus going away: from `willEnd` until their `close` is told, after
     /// the dismissal animation. No menu opens meanwhile (#3158).
     ending: Rc<Ending>,
@@ -83,6 +90,188 @@ pub(crate) struct Ivars {
     preview_border: RefCell<Option<PreviewBorder>>,
     /// The opening the last configuration made, until its menu ends.
     opening: RefCell<Option<Rc<Opening>>>,
+    /// The custom preview controller shown for the current opening, if any.
+    active_preview: RefCell<Option<ActivePreview>>,
+    /// Coalesced refresh generation and dirty/queued flags for `active_preview`.
+    refresh: PreviewRefresh,
+}
+
+// Live `NshContextMenu` instances that currently hold an active custom
+// preview controller. Empty whenever no custom preview is up so normal mount
+// batches pay a single emptiness check.
+thread_local! {
+    static ACTIVE_PREVIEWS: RefCell<Vec<Weak<NshContextMenu>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The UIKit preview controller currently displayed for one menu opening.
+/// Weak references avoid retain cycles and let UIKit release the preview if a
+/// peek is cancelled before `willDisplay` without calling `willEnd`.
+struct ActivePreview {
+    controller: Weak<UIViewController>,
+    image_view: Weak<UIView>,
+    size: Cell<CGSize>,
+    generation: u64,
+}
+
+/// Minimum interval between repeated redraws of the same live custom preview.
+/// The first change after opening draws at once; further changes within this
+/// window coalesce into one trailing redraw so rapid updates (such as streaming
+/// text or ticking numbers) stay bounded without losing the final state.
+const REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Small slack added past a UIKit / Core Animation nominal `delay + run_ms` so
+/// the transaction commit and final presentation frame land before snapshotting.
+const SETTLE_SLACK: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RefreshSchedule {
+    generation: u64,
+    token: u64,
+    delay: Duration,
+}
+
+/// Converts a UIKit / Core Animation nominal `delay_ms + run_ms` into a settle
+/// delay (including [`SETTLE_SLACK`] for transaction commit), or `None` when
+/// the animation has no finite positive duration.
+pub(crate) fn animation_settle_delay(delay_ms: f32, run_ms: f32) -> Option<Duration> {
+    if !delay_ms.is_finite() || !run_ms.is_finite() || run_ms <= 0.0 {
+        return None;
+    }
+    let total_ms = delay_ms.max(0.0) as f64 + run_ms as f64;
+    // Cap at one hour so `DispatchTime::NOW.time(nanos as i64)` cannot overflow.
+    let secs = (total_ms / 1000.0).min(3600.0);
+    Some(Duration::from_secs_f64(secs) + SETTLE_SLACK)
+}
+
+/// Tracks one active custom preview's refresh generation, throttle window,
+/// pending UIKit animation settle deadline, and coalesced redraw queue.
+///
+/// Each opening gets a fresh `generation`. Clearing the preview (on
+/// `willEnd`, `willPerformPreviewAction`, `detach`, or a new opening) bumps
+/// `generation` and clears `active`, so any immediate or delayed refresh
+/// already queued on the main queue becomes a no-op and content changes during
+/// dismissal never schedule another draw.
+#[derive(Default)]
+struct PreviewRefresh {
+    active: Cell<bool>,
+    generation: Cell<u64>,
+    token: Cell<u64>,
+    dirty: Cell<bool>,
+    queued_at: Cell<Option<Instant>>,
+    last_draw: Cell<Option<Instant>>,
+    settle_at: Cell<Option<Instant>>,
+}
+
+impl PreviewRefresh {
+    fn activate(&self) -> u64 {
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        self.token.set(self.token.get().wrapping_add(1));
+        self.active.set(true);
+        self.dirty.set(false);
+        self.queued_at.set(None);
+        self.last_draw.set(None);
+        self.settle_at.set(None);
+        generation
+    }
+
+    fn clear(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+        self.token.set(self.token.get().wrapping_add(1));
+        self.active.set(false);
+        self.dirty.set(false);
+        self.queued_at.set(None);
+        self.last_draw.set(None);
+        self.settle_at.set(None);
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.get()
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.dirty.get()
+    }
+
+    #[cfg(test)]
+    fn is_queued(&self) -> bool {
+        self.queued_at.get().is_some()
+    }
+
+    fn is_current(&self, generation: u64) -> bool {
+        self.active.get() && self.generation.get() == generation
+    }
+
+    fn mark_dirty(&self) -> bool {
+        if !self.active.get() {
+            return false;
+        }
+        self.dirty.set(true);
+        true
+    }
+
+    fn note_settle_at(&self, target: Instant) -> bool {
+        if !self.active.get() {
+            return false;
+        }
+        let next = self
+            .settle_at
+            .get()
+            .map_or(target, |existing| existing.max(target));
+        self.settle_at.set(Some(next));
+        true
+    }
+
+    fn take_schedule(&self, now: Instant) -> Option<RefreshSchedule> {
+        if !self.active.get() {
+            return None;
+        }
+        let throttle_at = self
+            .last_draw
+            .get()
+            .map_or(now, |last| last + REFRESH_MIN_INTERVAL);
+        let desired_at = if self.dirty.get() {
+            throttle_at.max(now)
+        } else {
+            self.settle_at.get()?.max(throttle_at).max(now)
+        };
+        if self
+            .queued_at
+            .get()
+            .is_some_and(|scheduled| scheduled <= desired_at)
+        {
+            return None;
+        }
+        let token = self.token.get().wrapping_add(1);
+        self.token.set(token);
+        self.queued_at.set(Some(desired_at));
+        Some(RefreshSchedule {
+            generation: self.generation.get(),
+            token,
+            delay: desired_at.saturating_duration_since(now),
+        })
+    }
+
+    fn begin(&self, generation: u64, token: u64, now: Instant) -> bool {
+        if !self.is_current(generation)
+            || self.queued_at.get().is_none()
+            || self.token.get() != token
+        {
+            return false;
+        }
+        self.queued_at.set(None);
+        self.dirty.set(false);
+        if self.settle_at.get().is_some_and(|target| now >= target) {
+            self.settle_at.set(None);
+        }
+        true
+    }
+
+    fn note_drawn(&self, generation: u64, now: Instant) {
+        if self.is_current(generation) {
+            self.last_draw.set(Some(now));
+        }
+    }
 }
 
 define_class!(
@@ -177,6 +366,7 @@ define_class!(
             _configuration: &UIContextMenuConfiguration,
             animator: &ProtocolObject<dyn UIContextMenuInteractionCommitAnimating>,
         ) {
+            self.clear_active_preview();
             animator.setPreferredCommitStyle(UIContextMenuInteractionCommitStyle::Dismiss);
             if let Some(opening) = self.ivars().opening.borrow().clone() {
                 opening.choose(Choice::Preview, &self.ivars().context);
@@ -192,6 +382,9 @@ define_class!(
         ) {
             let ivars = self.ivars();
             ivars.shown.set(true);
+            if ivars.stale.take() {
+                self.update_soon();
+            }
             // Rich: a held finger, the lifted preview; compact: the
             // secondary button's menu at the pointer.
             let by = if interaction.menuAppearance() == UIContextMenuInteractionAppearance::Compact
@@ -210,6 +403,7 @@ define_class!(
             _configuration: &UIContextMenuConfiguration,
             animator: Option<&ProtocolObject<dyn UIContextMenuInteractionAnimating>>,
         ) {
+            self.clear_active_preview();
             let ivars = self.ivars();
             ivars.shown.set(false);
             let ending = ivars.ending.clone();
@@ -293,12 +487,15 @@ impl NshContextMenu {
             disabled: Cell::new(false),
             previews: Cell::new(false),
             shown: Cell::new(false),
+            stale: Cell::new(false),
             ending: Rc::default(),
             context,
             interaction: RefCell::default(),
             trigger: RefCell::default(),
             preview_border: RefCell::default(),
             opening: RefCell::default(),
+            active_preview: RefCell::default(),
+            refresh: PreviewRefresh::default(),
         });
         // SAFETY: UIView's designated initializer.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -316,18 +513,169 @@ impl NshContextMenu {
         Some((host, wrapper))
     }
 
-    /// The app's preview, laid out out of sight beside the component's
-    /// container: the holder's content.
-    fn preview_view(&self) -> Option<Retained<UIView>> {
-        let container = self.superview()?;
-        let wrapper = container.superview()?;
+    /// The view holding the app's off-screen preview beside the component's
+    /// container, and the menu's wrapper that owns both.
+    fn preview_holder_and_wrapper(&self) -> (Option<Retained<UIView>>, Option<Retained<UIView>>) {
+        let Some(container) = self.superview() else {
+            return (None, None);
+        };
+        let Some(wrapper) = container.superview() else {
+            return (None, None);
+        };
         let holder = wrapper
             .subviews()
             .iter()
-            .find(|view| !std::ptr::eq::<UIView>(&**view, &*container))?;
+            .find(|view| !std::ptr::eq::<UIView>(&**view, &*container));
+        (holder, Some(wrapper))
+    }
+
+    /// The view holding the app's off-screen preview beside the component's
+    /// container.
+    fn preview_holder(&self) -> Option<Retained<UIView>> {
+        self.preview_holder_and_wrapper().0
+    }
+
+    /// The app's preview, laid out out of sight beside the component's
+    /// container: the holder's content.
+    fn preview_view(&self) -> Option<Retained<UIView>> {
+        let holder = self.preview_holder()?;
         let preview = holder.subviews().firstObject()?;
         let size = preview.bounds().size;
         (preview.window().is_some() && size.width >= 1.0 && size.height >= 1.0).then_some(preview)
+    }
+
+    /// Snapshots the app's preview into a `UIViewController` and registers it
+    /// so later content, size, or image updates redraw it while it stays up.
+    fn build_preview(&self, mtm: MainThreadMarker) -> Option<Retained<UIViewController>> {
+        self.clear_active_preview();
+        let preview = self.preview_view()?;
+        let (controller, image_view, size) = make_preview(&preview, mtm)?;
+        self.start_active_preview(&controller, &image_view, size);
+        Some(controller)
+    }
+
+    fn start_active_preview(
+        &self,
+        controller: &UIViewController,
+        image_view: &UIView,
+        size: CGSize,
+    ) {
+        let generation = self.ivars().refresh.activate();
+        self.ivars().active_preview.replace(Some(ActivePreview {
+            controller: Weak::from_retained(&controller.retain()),
+            image_view: Weak::from_retained(&image_view.retain()),
+            size: Cell::new(size),
+            generation,
+        }));
+        register_active(self);
+    }
+
+    fn clear_active_preview(&self) {
+        self.ivars().refresh.clear();
+        self.ivars().active_preview.replace(None);
+        unregister_active(self);
+    }
+
+    fn load_active_preview(
+        &self,
+    ) -> Option<(Retained<UIViewController>, Retained<UIView>, CGSize, u64)> {
+        let (controller, image_view, size, generation) = {
+            let active = self.ivars().active_preview.borrow();
+            let active = active.as_ref()?;
+            if !self.ivars().refresh.is_current(active.generation) {
+                return None;
+            }
+            (
+                active.controller.clone(),
+                active.image_view.clone(),
+                active.size.get(),
+                active.generation,
+            )
+        };
+        Some((controller.load()?, image_view.load()?, size, generation))
+    }
+
+    fn has_live_preview(&self) -> bool {
+        let live = self.load_active_preview().is_some();
+        if !live && self.ivars().refresh.is_active() {
+            self.clear_active_preview();
+        }
+        live
+    }
+
+    fn schedule_refresh(&self, schedule: RefreshSchedule) {
+        let this = MainThreadBound::new(Weak::from_retained(&self.retain()), self.mtm());
+        if schedule.delay.is_zero() {
+            DispatchQueue::main().exec_async(move || {
+                let mtm = MainThreadMarker::new().expect("the main queue");
+                if let Some(menu) = this.into_inner(mtm).load() {
+                    menu.refresh_now(schedule.generation, schedule.token);
+                }
+            });
+            return;
+        }
+        let nanos = schedule.delay.as_nanos().min(i64::MAX as u128) as i64;
+        let when = DispatchTime::NOW.time(nanos);
+        if DispatchQueue::main()
+            .after(when, move || {
+                let mtm = MainThreadMarker::new().expect("the main queue");
+                if let Some(menu) = this.into_inner(mtm).load() {
+                    menu.refresh_now(schedule.generation, schedule.token);
+                }
+            })
+            .is_err()
+        {
+            let this = MainThreadBound::new(Weak::from_retained(&self.retain()), self.mtm());
+            DispatchQueue::main().exec_async(move || {
+                let mtm = MainThreadMarker::new().expect("the main queue");
+                if let Some(menu) = this.into_inner(mtm).load() {
+                    menu.refresh_now(schedule.generation, schedule.token);
+                }
+            });
+        }
+    }
+
+    fn refresh_now(&self, generation: u64, token: u64) {
+        let ivars = self.ivars();
+        if !ivars.refresh.begin(generation, token, Instant::now()) {
+            return;
+        }
+        let Some((controller, image_view, prev_size, _)) = self
+            .load_active_preview()
+            .filter(|(_, _, _, g)| *g == generation)
+        else {
+            if ivars.refresh.is_current(generation) {
+                self.clear_active_preview();
+            }
+            return;
+        };
+        // Keep no RefCell borrowed across UIKit layout, snapshotting, or
+        // preferredContentSize updates.
+        if let Some(preview) = self.preview_view()
+            && let Some((image, size)) = snapshot(&preview)
+        {
+            if !ivars.refresh.is_current(generation) {
+                return;
+            }
+            // SAFETY: `image_view` is the UIImageView created in `make_preview`
+            // and `image` is a valid UIImage, both used on the main thread.
+            let () = unsafe { msg_send![&*image_view, setImage: &*image] };
+            if image_view.superview().is_none() {
+                image_view.setFrame(CGRect::new(CGPoint::ZERO, size));
+            }
+            if size != prev_size {
+                if let Some(active) = ivars.active_preview.borrow().as_ref()
+                    && active.generation == generation
+                {
+                    active.size.set(size);
+                }
+                controller.setPreferredContentSize(size);
+            }
+            ivars.refresh.note_drawn(generation, Instant::now());
+        }
+        if let Some(next) = ivars.refresh.take_schedule(Instant::now()) {
+            self.schedule_refresh(next);
+        }
     }
 
     /// Puts the interaction on the view around the trigger, moving it there
@@ -359,6 +707,7 @@ impl NshContextMenu {
     }
 
     fn detach(&self) {
+        self.clear_active_preview();
         self.restore_preview_border();
         if let Some((interaction, view)) = self.ivars().interaction.take()
             && let Some(view) = view.load()
@@ -389,20 +738,14 @@ impl NshContextMenu {
         let host = interaction.view()?;
         let (_, wrapper) = self.host()?;
         let trigger = drawn(trigger_at(&host, &wrapper, location)?);
+        self.clear_active_preview();
         self.restore_preview_border();
         ivars.trigger.replace(Some(Weak::from_retained(&trigger)));
         let mtm = self.mtm();
         let opening = Rc::new(Opening::default());
         ivars.opening.replace(Some(opening.clone()));
-        let context = ivars.context.clone();
-        // A menu made on each open shows the app's checks without help.
-        let choose: Choose = Rc::new(move |id, _| opening.choose(Choice::Action(id), &context));
-        let children = elements(&ivars.entries.borrow(), false, &choose, mtm);
-        let menu = UIMenu::menuWithTitle_children(
-            &NSString::from_str(&ivars.title.borrow()),
-            &children,
-            mtm,
-        );
+        ivars.stale.set(false);
+        let menu = self.menu(&opening);
         // The menu is made now, from the items mounted beforehand; the
         // system's suggested elements are left out, as the app's menu is
         // all it shows.
@@ -415,10 +758,7 @@ impl NshContextMenu {
         let this = Weak::from_retained(&self.retain());
         let content = ivars.previews.get().then(|| {
             RcBlock::new(move || -> *mut UIViewController {
-                let picture = this
-                    .load()
-                    .and_then(|menu| menu.preview_view())
-                    .and_then(|view| picture(&view, mtm));
+                let picture = this.load().and_then(|menu| menu.build_preview(mtm));
                 // A block returns its object autoreleased.
                 picture.map_or(std::ptr::null_mut(), Retained::autorelease_return)
             })
@@ -440,6 +780,62 @@ impl NshContextMenu {
         };
         keep_item_order(&configuration);
         Some(configuration)
+    }
+
+    /// The menu of the items for `opening`.
+    fn menu(&self, opening: &Rc<Opening>) -> Retained<UIMenu> {
+        let ivars = self.ivars();
+        let mtm = self.mtm();
+        let choose: Choose = {
+            let (opening, context) = (opening.clone(), ivars.context.clone());
+            let this = Weak::from_retained(&self.retain());
+            Rc::new(move |chosen: Chosen| {
+                if !chosen.stays_open {
+                    return opening.choose(Choice::Action(chosen), &context);
+                }
+                let single = chosen.single;
+                chosen.tell(&context);
+                // UIKit moves a single-selection menu's check itself: made
+                // again, on the main queue's next turn, the menu shows the
+                // app's.
+                if single && let Some(this) = this.load() {
+                    this.update_soon();
+                }
+            })
+        };
+        whole_menu(&ivars.title.borrow(), &ivars.entries.borrow(), &choose, mtm)
+    }
+
+    /// New items or a new title: an open menu shows them; without items it
+    /// closes.
+    fn update_shown(&self) {
+        let ivars = self.ivars();
+        if !ivars.shown.get() {
+            ivars.stale.set(true);
+            return;
+        }
+        let opening = ivars.opening.borrow().clone();
+        let interaction = ivars.interaction.borrow().as_ref().map(|(i, _)| i.clone());
+        let (Some(opening), Some(interaction)) = (opening, interaction) else {
+            return;
+        };
+        if ivars.entries.borrow().is_empty() {
+            self.clear_active_preview();
+            interaction.dismissMenu();
+        } else {
+            update_open(&interaction, &self.menu(&opening));
+        }
+    }
+
+    /// [`Self::update_shown`] on the main queue's next turn.
+    fn update_soon(&self) {
+        let this = MainThreadBound::new(Weak::from_retained(&self.retain()), self.mtm());
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("the main queue");
+            if let Some(menu) = this.into_inner(mtm).load() {
+                menu.update_shown();
+            }
+        });
     }
 
     /// The trigger as the system lifts it: itself, clipped to its outline
@@ -471,14 +867,17 @@ impl NshContextMenu {
     }
 }
 
-/// A controller showing a picture of `view` at its size: what the system
-/// lifts beside the menu.
-fn picture(view: &UIView, mtm: MainThreadMarker) -> Option<Retained<UIViewController>> {
-    let bounds = view.bounds();
+/// Draws `view` at its current bounds into a `UIImage`, returning the image
+/// and its size in points.
+fn snapshot(view: &UIView) -> Option<(Retained<objc2::runtime::AnyObject>, CGSize)> {
     view.layoutIfNeeded();
-    // SAFETY: UIGraphicsImageRenderer draws on this (main) thread; the
-    // block runs inside `imageWithActions:`. UIImageView takes the image.
-    let shown: Retained<UIView> = unsafe {
+    let bounds = view.bounds();
+    if bounds.size.width < 1.0 || bounds.size.height < 1.0 {
+        return None;
+    }
+    // SAFETY: UIGraphicsImageRenderer draws on the main thread; the block runs
+    // synchronously inside `imageWithActions:`.
+    let image: Option<Retained<objc2::runtime::AnyObject>> = unsafe {
         let renderer_class = objc2::runtime::AnyClass::get(c"UIGraphicsImageRenderer")?;
         let renderer: Retained<objc2::runtime::AnyObject> =
             msg_send![msg_send![renderer_class, alloc], initWithBounds: bounds];
@@ -487,17 +886,242 @@ fn picture(view: &UIView, mtm: MainThreadMarker) -> Option<Retained<UIViewContro
             let _: bool =
                 msg_send![&*source, drawViewHierarchyInRect: bounds, afterScreenUpdates: true];
         });
-        let image: Option<Retained<objc2::runtime::AnyObject>> =
-            msg_send![&*renderer, imageWithActions: &*draw];
-        let image = image?;
+        msg_send![&*renderer, imageWithActions: &*draw]
+    };
+    Some((image?, bounds.size))
+}
+
+/// A controller showing a picture of `view` at its size: what the system
+/// lifts beside the menu, together with its image view and initial size.
+fn make_preview(
+    view: &UIView,
+    mtm: MainThreadMarker,
+) -> Option<(Retained<UIViewController>, Retained<UIView>, CGSize)> {
+    let (image, size) = snapshot(view)?;
+    // SAFETY: UIImageView is initialized on the main thread with a valid UIImage.
+    let shown: Retained<UIView> = unsafe {
         let image_view_class = objc2::runtime::AnyClass::get(c"UIImageView")?;
         msg_send![msg_send![image_view_class, alloc], initWithImage: &*image]
     };
     let controller = UIViewController::new(mtm);
-    shown.setFrame(bounds);
+    shown.setFrame(CGRect::new(CGPoint::ZERO, size));
     controller.setView(Some(&shown));
-    controller.setPreferredContentSize(bounds.size);
-    Some(controller)
+    controller.setPreferredContentSize(size);
+    Some((controller, shown, size))
+}
+
+fn register_active(menu: &NshContextMenu) {
+    ACTIVE_PREVIEWS.with(|slot| {
+        let mut list = slot.borrow_mut();
+        let mut present = false;
+        list.retain(|weak| match weak.load() {
+            Some(existing) if std::ptr::eq::<NshContextMenu>(&*existing, menu) => {
+                present = true;
+                true
+            }
+            Some(_) => true,
+            None => false,
+        });
+        if !present {
+            list.push(Weak::from_retained(&menu.retain()));
+        }
+    });
+}
+
+fn unregister_active(menu: &NshContextMenu) {
+    ACTIVE_PREVIEWS.with(|slot| {
+        slot.borrow_mut().retain(|weak| {
+            weak.load()
+                .is_some_and(|existing| !std::ptr::eq::<NshContextMenu>(&*existing, menu))
+        });
+    });
+}
+
+fn active_menus() -> Vec<Retained<NshContextMenu>> {
+    ACTIVE_PREVIEWS.with(|slot| {
+        let mut list = slot.borrow_mut();
+        if list.is_empty() {
+            return Vec::new();
+        }
+        let mut menus = Vec::with_capacity(list.len());
+        list.retain(|weak| {
+            if let Some(menu) = weak.load() {
+                menus.push(menu);
+                true
+            } else {
+                false
+            }
+        });
+        menus
+    })
+}
+
+/// Returns whether any context menu currently holds a live custom preview,
+/// pruning entries whose controller UIKit already released.
+pub(crate) fn has_active_preview() -> bool {
+    let mut any = false;
+    for menu in active_menus() {
+        if menu.has_live_preview() {
+            any = true;
+        }
+    }
+    any
+}
+
+struct ActivePreviewEntry {
+    menu: Retained<NshContextMenu>,
+    holder: Option<Retained<UIView>>,
+    wrapper: Option<Retained<UIView>>,
+}
+
+impl ActivePreviewEntry {
+    fn contains_view(&self, view: &UIView) -> bool {
+        self.holder
+            .as_deref()
+            .is_some_and(|holder| view.isDescendantOfView(holder))
+    }
+
+    fn owns_view(&self, view: &UIView) -> bool {
+        if let Some(holder) = self.holder.as_deref() {
+            return view.isDescendantOfView(holder);
+        }
+        // If the holder was transiently unmounted while the preview is still
+        // up, match an insert back into the menu's wrapper so a remounted
+        // holder refreshes once laid out.
+        self.wrapper
+            .as_deref()
+            .is_some_and(|wrapper| std::ptr::eq::<UIView>(wrapper, view))
+    }
+}
+
+/// Live custom context menu previews and their holders, captured once per
+/// batch or frame so per-item checks only run `isDescendantOfView`.
+pub(crate) struct ActivePreviews {
+    entries: Vec<ActivePreviewEntry>,
+}
+
+/// Captures all currently live custom previews once, pruning entries whose
+/// controller UIKit already released. Returns `None` with no allocation when
+/// no custom preview is active.
+#[inline]
+pub(crate) fn active_previews() -> Option<ActivePreviews> {
+    if ACTIVE_PREVIEWS.with(|slot| slot.borrow().is_empty()) {
+        return None;
+    }
+    capture_active_previews()
+}
+
+#[cold]
+fn capture_active_previews() -> Option<ActivePreviews> {
+    let menus = active_menus();
+    if menus.is_empty() {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(menus.len());
+    for menu in menus {
+        if menu.has_live_preview() {
+            let (holder, wrapper) = menu.preview_holder_and_wrapper();
+            entries.push(ActivePreviewEntry {
+                menu,
+                holder,
+                wrapper,
+            });
+        }
+    }
+    (!entries.is_empty()).then_some(ActivePreviews { entries })
+}
+
+impl ActivePreviews {
+    pub(crate) fn has_live(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.menu.has_live_preview())
+    }
+
+    pub(crate) fn contains_view(&self, view: &UIView) -> bool {
+        self.entries.iter().any(|entry| entry.contains_view(view))
+    }
+
+    pub(crate) fn mark_view_dirty(&self, view: &UIView) {
+        for entry in &self.entries {
+            if entry.menu.ivars().refresh.is_dirty() {
+                continue;
+            }
+            if entry.owns_view(view) {
+                entry.menu.ivars().refresh.mark_dirty();
+            }
+        }
+    }
+
+    pub(crate) fn mark_contained_dirty(&self, view: &UIView) -> bool {
+        let mut inside = false;
+        for entry in &self.entries {
+            if entry.contains_view(view) {
+                inside = true;
+                if !entry.menu.ivars().refresh.is_dirty() {
+                    entry.menu.ivars().refresh.mark_dirty();
+                }
+            }
+        }
+        inside
+    }
+
+    pub(crate) fn mark_all_dirty(&self) {
+        for entry in &self.entries {
+            if !entry.menu.ivars().refresh.is_dirty() {
+                entry.menu.ivars().refresh.mark_dirty();
+            }
+        }
+    }
+
+    /// Marks any live preview owning `view` dirty unless a settle redraw is
+    /// already due within [`REFRESH_MIN_INTERVAL`], in which case that settle
+    /// pass captures the completed removal without adding an extra draw.
+    pub(crate) fn mark_view_removed(&self, view: &UIView) {
+        let soon = Instant::now() + REFRESH_MIN_INTERVAL;
+        for entry in &self.entries {
+            let refresh = &entry.menu.ivars().refresh;
+            if refresh.is_dirty() || refresh.settle_at.get().is_some_and(|target| target <= soon) {
+                continue;
+            }
+            if entry.owns_view(view) {
+                refresh.mark_dirty();
+            }
+        }
+    }
+
+    /// Records that a finite UIKit / Core Animation animation started inside
+    /// any live preview owning `view` will finish after `delay`, ensuring one
+    /// follow-up redraw lands on its end state.
+    pub(crate) fn mark_view_settled_after(&self, view: &UIView, delay: Duration) {
+        let target = Instant::now() + delay;
+        for entry in &self.entries {
+            if entry
+                .menu
+                .ivars()
+                .refresh
+                .settle_at
+                .get()
+                .is_some_and(|existing| existing >= target)
+            {
+                continue;
+            }
+            if entry.owns_view(view) {
+                entry.menu.ivars().refresh.note_settle_at(target);
+            }
+        }
+    }
+
+    pub(crate) fn flush(&self) {
+        let now = Instant::now();
+        for entry in &self.entries {
+            if entry.menu.has_live_preview()
+                && let Some(schedule) = entry.menu.ivars().refresh.take_schedule(now)
+            {
+                entry.menu.schedule_refresh(schedule);
+            }
+        }
+    }
 }
 
 /// The trigger at `location` in `host`: its topmost subview there, other
@@ -569,12 +1193,12 @@ impl NativeComponent for SystemContextMenu {
     fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
         let ivars = self.view.ivars();
         match name {
-            // A menu shown keeps the items it opened with; new ones are the
-            // next opening's.
             "items" => {
-                ivars.entries.replace(parse_items(
-                    value.and_then(JsonValue::as_array).map_or(&[], |v| v),
-                ));
+                let entries = parse_items(value.and_then(JsonValue::as_array).map_or(&[], |v| v));
+                if entries != *ivars.entries.borrow() {
+                    ivars.entries.replace(entries);
+                    self.view.update_shown();
+                }
             }
             "title" => {
                 ivars.title.replace(
@@ -583,11 +1207,14 @@ impl NativeComponent for SystemContextMenu {
                         .unwrap_or_default()
                         .to_owned(),
                 );
+                self.view.update_shown();
             }
             "preview" => {
-                ivars
-                    .previews
-                    .set(value.and_then(JsonValue::as_bool).unwrap_or(false));
+                let enabled = value.and_then(JsonValue::as_bool).unwrap_or(false);
+                ivars.previews.set(enabled);
+                if !enabled {
+                    self.view.clear_active_preview();
+                }
             }
             "disabled" => {
                 ivars
@@ -595,11 +1222,9 @@ impl NativeComponent for SystemContextMenu {
                     .set(value.and_then(JsonValue::as_bool).unwrap_or(false));
             }
             // The app closing it; the system has no way to open one.
-            "open" => {
-                if value.and_then(JsonValue::as_bool) == Some(false)
-                    && ivars.shown.get()
-                    && let Some((interaction, _)) = &*ivars.interaction.borrow()
-                {
+            "open" if value.and_then(JsonValue::as_bool) == Some(false) && ivars.shown.get() => {
+                if let Some((interaction, _)) = &*ivars.interaction.borrow() {
+                    self.view.clear_active_preview();
                     interaction.dismissMenu();
                 }
             }
@@ -621,10 +1246,75 @@ pub(crate) fn factory() -> ComponentFactory {
 }
 
 #[cfg(test)]
+pub(crate) fn test_build_preview(
+    container: &UIView,
+    mtm: MainThreadMarker,
+) -> Option<Retained<UIViewController>> {
+    let menu = container
+        .subviews()
+        .firstObject()?
+        .downcast::<NshContextMenu>()
+        .ok()?;
+    menu.build_preview(mtm)
+}
+
+#[cfg(test)]
+pub(crate) fn test_refresh_state(container: &UIView) -> Option<(bool, bool, u64)> {
+    let menu = container
+        .subviews()
+        .firstObject()?
+        .downcast::<NshContextMenu>()
+        .ok()?;
+    let refresh = &menu.ivars().refresh;
+    Some((
+        refresh.is_dirty(),
+        refresh.is_queued(),
+        refresh.generation.get(),
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn test_refresh_now(container: &UIView, generation: u64) {
+    if let Some(menu) = container
+        .subviews()
+        .firstObject()
+        .and_then(|v| v.downcast::<NshContextMenu>().ok())
+    {
+        let token = menu.ivars().refresh.token.get();
+        menu.refresh_now(generation, token);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_has_pending_settle(container: &UIView) -> bool {
+    container
+        .subviews()
+        .firstObject()
+        .and_then(|v| v.downcast::<NshContextMenu>().ok())
+        .is_some_and(|menu| menu.ivars().refresh.settle_at.get().is_some())
+}
+
+#[cfg(test)]
+pub(crate) fn test_clear_active_preview(container: &UIView) {
+    if let Some(menu) = container
+        .subviews()
+        .firstObject()
+        .and_then(|v| v.downcast::<NshContextMenu>().ok())
+    {
+        menu.clear_active_preview();
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
-    use super::{Ending, contains};
+    use super::{
+        Ending, PreviewRefresh, REFRESH_MIN_INTERVAL, SETTLE_SLACK, animation_settle_delay,
+        contains,
+    };
 
     #[test]
     fn no_menu_opens_until_every_dismissal_finished() {
@@ -651,5 +1341,287 @@ mod tests {
         assert!(contains(frame, CGPoint::new(109.0, 59.0)));
         assert!(!contains(frame, CGPoint::new(110.0, 30.0)));
         assert!(!contains(frame, CGPoint::new(50.0, 19.0)));
+    }
+
+    #[test]
+    fn preview_refresh_coalesces_changes_into_one_pass() {
+        let t0 = Instant::now();
+        let refresh = PreviewRefresh::default();
+        assert!(!refresh.mark_dirty());
+        assert_eq!(refresh.take_schedule(t0), None);
+
+        let g1 = refresh.activate();
+        assert!(refresh.mark_dirty());
+        assert!(refresh.mark_dirty());
+        let first = refresh.take_schedule(t0).expect("first refresh scheduled");
+        assert_eq!(first.generation, g1);
+        assert_eq!(first.delay, Duration::ZERO);
+        // Further changes while already queued coalesce into the pending pass.
+        assert!(refresh.mark_dirty());
+        assert_eq!(refresh.take_schedule(t0), None);
+
+        assert!(refresh.begin(first.generation, first.token, t0));
+        assert!(!refresh.is_dirty());
+        assert!(!refresh.is_queued());
+        // A duplicate callback for the same pass is a no-op.
+        assert!(!refresh.begin(first.generation, first.token, t0));
+        refresh.note_drawn(g1, t0);
+
+        // Later changes schedule another pass (throttled until the interval expires).
+        assert!(refresh.mark_dirty());
+        let next = refresh
+            .take_schedule(t0 + Duration::from_millis(50))
+            .expect("trailing refresh scheduled");
+        assert_eq!(next.generation, g1);
+        assert_ne!(next.token, first.token);
+        assert_eq!(next.delay, REFRESH_MIN_INTERVAL - Duration::from_millis(50));
+    }
+
+    #[test]
+    fn preview_refresh_throttles_first_now_last_not_lost_none_after_dismiss() {
+        let t0 = Instant::now();
+        let refresh = PreviewRefresh::default();
+        let g1 = refresh.activate();
+
+        // First change draws at once.
+        assert!(refresh.mark_dirty());
+        let first = refresh.take_schedule(t0).expect("first change immediate");
+        assert_eq!(first.delay, Duration::ZERO);
+        assert!(refresh.begin(first.generation, first.token, t0));
+        refresh.note_drawn(g1, t0 + Duration::from_millis(15));
+
+        // Repeated updates within the throttle window coalesce into one trailing draw.
+        let t_second = t0 + Duration::from_millis(45);
+        assert!(refresh.mark_dirty());
+        let trailing = refresh
+            .take_schedule(t_second)
+            .expect("trailing redraw scheduled");
+        assert_eq!(
+            trailing.delay,
+            REFRESH_MIN_INTERVAL - Duration::from_millis(30)
+        );
+        // More rapid updates before the timer fires keep the single pending pass.
+        assert!(refresh.mark_dirty());
+        assert_eq!(refresh.take_schedule(t0 + Duration::from_millis(120)), None);
+        assert!(refresh.mark_dirty());
+        assert_eq!(refresh.take_schedule(t0 + Duration::from_millis(240)), None);
+
+        // When the interval is up, the trailing pass draws the latest state.
+        let t_draw2 = t0 + Duration::from_millis(265);
+        assert!(refresh.begin(trailing.generation, trailing.token, t_draw2));
+        refresh.note_drawn(g1, t_draw2 + Duration::from_millis(15));
+        assert_eq!(
+            refresh.take_schedule(t_draw2 + Duration::from_millis(15)),
+            None
+        );
+
+        // After a quiet gap longer than the interval, the next change draws at once again.
+        let t_quiet = t_draw2 + Duration::from_millis(15) + REFRESH_MIN_INTERVAL;
+        assert!(refresh.mark_dirty());
+        let after_quiet = refresh
+            .take_schedule(t_quiet)
+            .expect("change after quiet gap immediate");
+        assert_eq!(after_quiet.delay, Duration::ZERO);
+        assert!(refresh.begin(after_quiet.generation, after_quiet.token, t_quiet));
+        refresh.note_drawn(g1, t_quiet);
+
+        // A delayed trailing pass cancelled by dismissal draws nothing, and no
+        // further change schedules anything afterwards.
+        assert!(refresh.mark_dirty());
+        let pending = refresh
+            .take_schedule(t_quiet + Duration::from_millis(20))
+            .expect("pending trailing pass");
+        assert!(pending.delay > Duration::ZERO);
+        refresh.clear();
+        assert!(!refresh.begin(
+            pending.generation,
+            pending.token,
+            t_quiet + REFRESH_MIN_INTERVAL
+        ));
+        assert!(!refresh.mark_dirty());
+        assert_eq!(refresh.take_schedule(t_quiet + REFRESH_MIN_INTERVAL), None);
+    }
+
+    #[test]
+    fn preview_refresh_schedules_one_settle_redraw_after_uikit_animation_and_stops_on_dismiss() {
+        assert_eq!(animation_settle_delay(0.0, 0.0), None);
+        assert_eq!(animation_settle_delay(100.0, -5.0), None);
+        assert_eq!(animation_settle_delay(f32::NAN, 600.0), None);
+        assert_eq!(animation_settle_delay(0.0, f32::INFINITY), None);
+        assert_eq!(
+            animation_settle_delay(100.0, 600.0),
+            Some(Duration::from_millis(700) + SETTLE_SLACK)
+        );
+
+        let t0 = Instant::now();
+        let refresh = PreviewRefresh::default();
+        let g1 = refresh.activate();
+
+        // A batch starts a 600 ms UIKit layout animation (settle at +650 ms).
+        let settle = t0 + Duration::from_millis(650);
+        assert!(refresh.mark_dirty());
+        assert!(refresh.note_settle_at(settle));
+        // First pass draws immediately, catching the animation in flight.
+        let first = refresh.take_schedule(t0).expect("first draw immediate");
+        assert_eq!(first.delay, Duration::ZERO);
+        let t_draw1_start = t0 + Duration::from_millis(10);
+        let t_draw1_end = t0 + Duration::from_millis(25);
+        assert!(refresh.begin(first.generation, first.token, t_draw1_start));
+        refresh.note_drawn(g1, t_draw1_end);
+
+        // Because the draw finished before `settle`, one follow-up draw is scheduled for `settle`.
+        let settle_pass = refresh
+            .take_schedule(t_draw1_end)
+            .expect("settle redraw scheduled");
+        assert_eq!(settle_pass.delay, Duration::from_millis(625));
+
+        // A new content change arriving before `settle` preempts the long timer to draw
+        // at the 250 ms throttle boundary instead of waiting the full 650 ms.
+        let t_update = t0 + Duration::from_millis(100);
+        assert!(refresh.mark_dirty());
+        let urgent = refresh
+            .take_schedule(t_update)
+            .expect("new content change preempts distant settle timer");
+        assert_ne!(urgent.token, settle_pass.token);
+        assert_eq!(urgent.delay, Duration::from_millis(175));
+        // The superseded settle timer becomes a no-op.
+        assert!(!refresh.begin(settle_pass.generation, settle_pass.token, settle));
+
+        // After the urgent draw completes, the settle redraw is scheduled again for `settle`.
+        let t_draw2_end = t0 + Duration::from_millis(290);
+        assert!(refresh.begin(
+            urgent.generation,
+            urgent.token,
+            t0 + Duration::from_millis(275)
+        ));
+        refresh.note_drawn(g1, t_draw2_end);
+        let settle_pass2 = refresh
+            .take_schedule(t_draw2_end)
+            .expect("settle redraw rescheduled after urgent draw");
+        assert_eq!(settle_pass2.delay, Duration::from_millis(360));
+
+        // Once `settle` arrives, the redraw clears `settle_at` and nothing further is queued.
+        assert!(refresh.begin(settle_pass2.generation, settle_pass2.token, settle));
+        refresh.note_drawn(g1, settle + Duration::from_millis(15));
+        assert_eq!(
+            refresh.take_schedule(settle + Duration::from_millis(15)),
+            None
+        );
+
+        // A short animation (< 250 ms) still obeys the 250 ms throttle window.
+        let t_short = settle + Duration::from_millis(40);
+        assert!(refresh.note_settle_at(t_short + Duration::from_millis(80)));
+        let throttled = refresh
+            .take_schedule(t_short)
+            .expect("short settle scheduled");
+        assert_eq!(throttled.delay, Duration::from_millis(225));
+
+        // Dismissal cancels a pending settle timer and blocks new ones.
+        refresh.clear();
+        assert!(!refresh.begin(
+            throttled.generation,
+            throttled.token,
+            t_short + Duration::from_secs(1)
+        ));
+        assert!(!refresh.note_settle_at(t_short + Duration::from_secs(2)));
+        assert_eq!(
+            refresh.take_schedule(t_short + Duration::from_secs(2)),
+            None
+        );
+    }
+
+    #[test]
+    fn preview_refresh_keeps_settle_when_urgent_draw_spans_deadline() {
+        let t0 = Instant::now();
+        let refresh = PreviewRefresh::default();
+        let g1 = refresh.activate();
+
+        // A 600 ms animation sets settle at +650 ms; initial draw completes at +20 ms.
+        let settle = t0 + Duration::from_millis(650);
+        assert!(refresh.mark_dirty());
+        assert!(refresh.note_settle_at(settle));
+        let first = refresh.take_schedule(t0).expect("first draw scheduled");
+        assert!(refresh.begin(first.generation, first.token, t0 + Duration::from_millis(5)));
+        refresh.note_drawn(g1, t0 + Duration::from_millis(20));
+        let _settle_timer = refresh
+            .take_schedule(t0 + Duration::from_millis(20))
+            .expect("settle timer scheduled");
+
+        // An urgent update starts drawing 5 ms BEFORE `settle`, capturing the mid-animation frame,
+        // and its synchronous snapshot finishes 25 ms AFTER `settle`.
+        let t_urgent_start = settle - Duration::from_millis(5);
+        let t_urgent_end = settle + Duration::from_millis(25);
+        assert!(refresh.mark_dirty());
+        let urgent = refresh
+            .take_schedule(t_urgent_start)
+            .expect("urgent update preempts settle timer");
+        assert_eq!(urgent.delay, Duration::ZERO);
+        assert!(refresh.begin(urgent.generation, urgent.token, t_urgent_start));
+        refresh.note_drawn(g1, t_urgent_end);
+
+        // `note_drawn` must NOT have cleared `settle_at`: one final settled pass is rescheduled
+        // after the 250 ms throttle window, and clears `settle_at` once it begins.
+        let final_pass = refresh
+            .take_schedule(t_urgent_end)
+            .expect("final settle redraw must still be scheduled");
+        assert_eq!(final_pass.delay, REFRESH_MIN_INTERVAL);
+        let t_final_start = t_urgent_end + REFRESH_MIN_INTERVAL;
+        assert!(refresh.begin(final_pass.generation, final_pass.token, t_final_start));
+        refresh.note_drawn(g1, t_final_start + Duration::from_millis(15));
+        assert_eq!(
+            refresh.take_schedule(t_final_start + Duration::from_millis(15)),
+            None
+        );
+    }
+
+    #[test]
+    fn preview_refresh_stops_on_dismissal_and_ignores_stale_turn() {
+        let t0 = Instant::now();
+        let refresh = PreviewRefresh::default();
+        let g1 = refresh.activate();
+        assert!(refresh.mark_dirty());
+        let s1 = refresh.take_schedule(t0).expect("s1 scheduled");
+        assert_eq!(s1.generation, g1);
+
+        // Menu dismissal starts while the refresh is still queued.
+        refresh.clear();
+        assert!(!refresh.begin(s1.generation, s1.token, t0));
+        // Content changes during dismissal never schedule a redraw.
+        assert!(!refresh.mark_dirty());
+        assert_eq!(refresh.take_schedule(t0), None);
+
+        // Re-opening gets a fresh generation and resets throttle; stale callbacks cannot disturb it.
+        let g2 = refresh.activate();
+        assert_ne!(g1, g2);
+        assert!(refresh.mark_dirty());
+        let s2 = refresh.take_schedule(t0).expect("s2 scheduled");
+        assert_eq!(s2.generation, g2);
+        assert_eq!(s2.delay, Duration::ZERO);
+        assert!(!refresh.begin(s1.generation, s1.token, t0));
+        assert!(!refresh.begin(s2.generation, s1.token, t0));
+        assert!(refresh.is_queued());
+        assert!(refresh.begin(s2.generation, s2.token, t0));
+    }
+
+    #[test]
+    fn preview_refresh_reschedules_change_arriving_mid_refresh_unless_dismissed() {
+        let t0 = Instant::now();
+        let refresh = PreviewRefresh::default();
+        let g1 = refresh.activate();
+        assert!(refresh.mark_dirty());
+        let s1 = refresh.take_schedule(t0).expect("s1 scheduled");
+
+        assert!(refresh.begin(s1.generation, s1.token, t0));
+        assert!(refresh.mark_dirty());
+        refresh.note_drawn(g1, t0);
+        let s2 = refresh.take_schedule(t0).expect("s2 scheduled");
+        assert_eq!(s2.generation, g1);
+        assert_eq!(s2.delay, REFRESH_MIN_INTERVAL);
+
+        // If dismissal happens mid-refresh, no follow-up pass is scheduled.
+        assert!(refresh.begin(s2.generation, s2.token, t0 + REFRESH_MIN_INTERVAL));
+        assert!(refresh.mark_dirty());
+        refresh.clear();
+        assert_eq!(refresh.take_schedule(t0 + REFRESH_MIN_INTERVAL), None);
     }
 }

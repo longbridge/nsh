@@ -264,6 +264,10 @@ fn animation(
     }))
 }
 
+/// The most a still image takes decoded: over a photo of 200 megapixels. A
+/// file tells its size in a few bytes, and the decoder makes all of it.
+const MAX_STILL_BYTES: u64 = 1 << 30;
+
 /// Decodes a still image (any format the `image` crate reads), turned
 /// upright as its EXIF orientation says, its longest side at most
 /// `longest` pixels (0: its own).
@@ -274,6 +278,10 @@ fn decode_still(bytes: &[u8], longest: u32) -> Result<Pixels, String> {
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
     let mut decoder = reader.into_decoder().map_err(error)?;
+    if decoder.total_bytes() > MAX_STILL_BYTES {
+        let (w, h) = decoder.dimensions();
+        return Err(format!("an image of {w} × {h} pixels is too large"));
+    }
     let orientation = decoder.orientation().ok();
     let mut image = image::DynamicImage::from_decoder(decoder).map_err(error)?;
     if let Some(orientation) = orientation {
@@ -294,36 +302,6 @@ fn decode_still(bytes: &[u8], longest: u32) -> Result<Pixels, String> {
         0,
         Natural::Pixels(size.0, size.1),
     ))
-}
-
-/// The natural size the header of `bytes` tells, turned as its EXIF
-/// orientation says (a photo taken sideways reports its upright size, as
-/// it is shown).
-fn upright(bytes: &[u8]) -> Option<Natural> {
-    use image::{ImageDecoder, metadata::Orientation};
-    let natural = Natural::of(bytes)?;
-    let Natural::Pixels(w, h) = natural else {
-        return Some(natural);
-    };
-    let orientation = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()
-        .and_then(|reader| reader.into_decoder().ok())
-        .and_then(|mut decoder| decoder.orientation().ok());
-    let turned = matches!(
-        orientation,
-        Some(
-            Orientation::Rotate90
-                | Orientation::Rotate270
-                | Orientation::Rotate90FlipH
-                | Orientation::Rotate270FlipH
-        )
-    );
-    Some(if turned {
-        Natural::Pixels(h, w)
-    } else {
-        natural
-    })
 }
 
 /// Draws an SVG, its longest side `longest` pixels (premultiplied RGBA),
@@ -1006,6 +984,14 @@ impl Drop for Load {
     }
 }
 
+fn unbundled_check(request: Request, key: &Key) -> Option<(Request, String)> {
+    (matches!(
+        &request.location,
+        nsh_core::image::loader::Location::File(_)
+    ) && key.source != request.location.key())
+    .then(|| (request, key.source.clone()))
+}
+
 /// Loads `source` at `want` for `surface`; `done` runs on the main thread.
 /// Returns the load while it runs, `None` when `done` already ran (in
 /// memory, or a source that cannot load).
@@ -1021,10 +1007,28 @@ fn fetch(
     progress: Option<Progress>,
     done: Done,
 ) -> Option<Load> {
+    let (load, check) = fetch_inner(surface, source, want, frames, priority, progress, done);
+    if let Some((request, current_source)) = check
+        && let Some(ticket) = images().revalidate(&request, &current_source, None)
+    {
+        ticket.detach();
+    }
+    load
+}
+
+fn fetch_inner(
+    surface: &Surface,
+    source: &ImageSource,
+    want: Want,
+    frames: Frames,
+    priority: Priority,
+    progress: Option<Progress>,
+    done: Done,
+) -> (Option<Load>, Option<(Request, String)>) {
     let context = context(surface, &source.uri);
     let Some(location) = context.locate(source) else {
         done(Err(format!("unsupported image source `{}`", source.uri)));
-        return None;
+        return (None, None);
     };
     let listener = next_id();
     let progress = progress.map(|p| {
@@ -1047,30 +1051,29 @@ fn fetch(
         progress,
     };
     // In memory: here and now, as the callers expect.
-    if let Some((decoded, lease)) = images().cached(&request) {
+    if let Some((decoded, key, lease)) = images().cached_keyed(&request) {
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
-        let key = images().key_of(&request, decoded.natural);
+        let check = unbundled_check(request, &key);
         done(Ok((picture(&decoded.value, key), lease)));
-        return None;
+        return (None, check);
     }
-    let keyed = request.clone();
     let (id, done) = on_main(move |result: Result<(Pixels, Key, Lease), String>| {
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
         done(result.map(|(pixels, key, lease)| (picture(&pixels, key), lease)));
     });
-    let ticket = images().load(
+    let ticket = images().load_keyed(
         request,
         Box::new(move |result| {
-            done(result.map(|(decoded, lease)| {
-                let key = images().key_of(&keyed, decoded.natural);
-                (decoded.value, key, lease)
-            }))
+            done(result.map(|(decoded, key, lease)| (decoded.value, key, lease)))
         }),
     );
-    Some(Load {
-        ticket: Some(ticket),
-        ids: (id, listener),
-    })
+    (
+        Some(Load {
+            ticket: Some(ticket),
+            ids: (id, listener),
+        }),
+        None,
+    )
 }
 
 /// Loads the bitmap `uri` (`https://…`, `asset:/…`, a file path, `data:`)
@@ -1176,7 +1179,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             &context,
             Priority::Prefetch,
             None,
-            Box::new(move |bytes| match bytes.map(|b| upright(&b)) {
+            Box::new(move |bytes| match bytes.map(|b| Natural::of(&b)) {
                 Ok(Some(natural)) => report(Ok(natural)),
                 Ok(None) => images()
                     .load(decode, Box::new(move |r| report(r.map(|(d, _)| d.natural))))
@@ -1358,6 +1361,8 @@ pub(crate) struct ImageState {
     lease: Lease,
     /// The source's load running (a first one, or a larger size).
     load: Option<Load>,
+    /// Background stat check refreshing a cached unbundled file.
+    refresh: Option<Ticket>,
     /// The placeholder's picture, until the image shows.
     placeholder: Option<Picture>,
     placeholder_lease: Lease,
@@ -1591,6 +1596,7 @@ pub(crate) fn set(
             image.image = None;
             image.lease = Lease::none();
             image.load = None;
+            image.refresh = None;
             image.fade = None;
             image.playback = None;
         }
@@ -1694,7 +1700,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
                 }
             }
         };
-        let load = fetch(
+        let (load, check) = fetch_inner(
             surface,
             &source,
             want,
@@ -1713,6 +1719,8 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             if events.contains(EventKind::LoadStart) {
                 surface.event(id, EventKind::LoadStart, EventPayload::None);
             }
+        } else if let Some((request, current_source)) = check {
+            start_refresh(view, generation, owner, request, current_source);
         }
     }
     let placeholder = view.state().image.as_ref().and_then(|i| {
@@ -1805,7 +1813,12 @@ pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
         drop(s);
         view.changed();
     };
-    let load = fetch(
+    if let Some(i) = view.state_mut().image.as_mut()
+        && i.generation == generation
+    {
+        i.refresh = None;
+    }
+    let (load, check) = fetch_inner(
         surface,
         &source,
         want,
@@ -1814,12 +1827,74 @@ pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
         None,
         Box::new(done),
     );
-    if let Some(load) = load
-        && let Some(i) = view.state_mut().image.as_mut()
+    if let Some(load) = load {
+        if let Some(i) = view.state_mut().image.as_mut()
+            && i.generation == generation
+        {
+            i.load = Some(load);
+        }
+    } else if let Some((request, current_source)) = check {
+        start_refresh(view, generation, owner, request, current_source);
+    }
+}
+
+fn start_refresh(
+    view: &NshView,
+    generation: u64,
+    owner: (u64, NodeId),
+    request: Request,
+    current_source: String,
+) {
+    if !view
+        .state()
+        .image
+        .as_ref()
+        .is_some_and(|i| i.generation == generation)
+    {
+        return;
+    }
+    let refresh = images().revalidate(
+        &request,
+        &current_source,
+        Some(Box::new(move |result| {
+            let Ok((decoded, key, lease)) = result else {
+                return;
+            };
+            let pixels = decoded.value;
+            rt::invoke(move || {
+                let (Some(_surface), Some(view)) = (Surface::by_key(owner.0), owner_view(owner))
+                else {
+                    return;
+                };
+                refreshed(&view, generation, picture(&pixels, key), lease);
+            });
+        })),
+    );
+    if let Some(i) = view.state_mut().image.as_mut()
         && i.generation == generation
     {
-        i.load = Some(load);
+        i.refresh = refresh;
     }
+}
+
+/// Swaps a background-revalidated unbundled file into `view` without
+/// replaying fade-in or emitting duplicate load events.
+fn refreshed(view: &NshView, generation: u64, picture: Picture, lease: Lease) {
+    {
+        let mut s = view.state_mut();
+        let Some(image) = s.image.as_mut().filter(|i| i.generation == generation) else {
+            return;
+        };
+        image.refresh = None;
+        image.image = Some(picture.clone());
+        image.lease = lease;
+        image.playback = picture.animated().then(|| Playback::new(&picture));
+        let owner = image.owner;
+        if let Some(p) = image.playback.as_mut() {
+            p.advance(owner);
+        }
+    }
+    view.changed();
 }
 
 /// The source of `view` loaded (or failed); `waited`: it was not cached,
@@ -2157,6 +2232,16 @@ mod tests {
     }
 
     #[test]
+    fn a_canvas_too_large_is_refused_before_it_is_made() {
+        // A GIF of one 1 × 1 frame that says it is 65535 a side: 16 GiB.
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend([255, 255, 255, 255, 0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
+        gif.extend([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3b]);
+        let error = decoded(&gif, 64).err().unwrap();
+        assert!(error.contains("is too large"), "{error}");
+    }
+
+    #[test]
     fn decodes_pngs_as_bgra() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../examples/gallery/logo@2x.png");
@@ -2209,9 +2294,8 @@ mod tests {
         // 5–8 turn the picture a quarter: its sides swap, as the decode's do.
         for orientation in 5..=8 {
             let bytes = jpeg_turned(orientation);
-            assert_eq!(Natural::of(&bytes), Some(Natural::Pixels(4, 2)));
             assert_eq!(
-                upright(&bytes),
+                Natural::of(&bytes),
                 Some(Natural::Pixels(2, 4)),
                 "{orientation}"
             );
@@ -2220,7 +2304,7 @@ mod tests {
         for orientation in 1..=4 {
             let bytes = jpeg_turned(orientation);
             assert_eq!(
-                upright(&bytes),
+                Natural::of(&bytes),
                 Some(Natural::Pixels(4, 2)),
                 "{orientation}"
             );

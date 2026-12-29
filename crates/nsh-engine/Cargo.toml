@@ -37,6 +37,10 @@ net = ["dep:ureq"]
 # runtime (`gpu`), on wgpu. Without it both have the same API and find no
 # GPU, so shader views and GPU views draw nothing.
 shader = ["dep:wgpu", "dep:nsh-gpu", "dep:pollster", "nsh-core/shader", "dep:objc2-metal", "dep:objc2-core-foundation", "dep:block2", "dep:windows"]
+# Route native `shader` and `gpu` through Link Kit gates (`shader_gates`) so
+# Link Kits can dead-strip wgpu and naga when `nsh_feature_shader` is aliased
+# to a no-op.
+link-gates = ["nsh-core/shader-gate"]
 
 # The native WebSocket client (tokio-tungstenite, rustls). Without it
 # `connect` of `websocket` rejects with ERR_FEATURE_UNAVAILABLE_ON_PLATFORM.
@@ -54,7 +58,7 @@ serde_json.workspace = true
 nsh-js = { workspace = true, optional = true }
 nsh-tsl = { path = "../nsh-tsl", optional = true }
 crossbeam-channel.workspace = true
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 ureq = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 nsh-gpu = { workspace = true, optional = true }

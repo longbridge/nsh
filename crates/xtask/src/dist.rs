@@ -12,6 +12,7 @@
 //! dist/nsh/runtime/linux/nsh-linux-app.link/                   the runner's link kit (x86_64), linker/ its linker
 //! dist/nsh/runtime/windows/{nsh-windows-host,nsh-windows-app}.exe  development host, packaged app runner
 //! dist/nsh/runtime/windows/dxcompiler.dll                     the DirectX Shader Compiler (shader views)
+//! dist/nsh/runtime/windows/WebView2Loader.dll                 starts WebView2 (web views of the x86_64 runner)
 //! dist/nsh/runtime/windows/nsh-windows-app.link/               the runner's link kit (x86_64), bin/ld.lld.exe its linker
 //! dist/nsh/runtime/gpui/nsh-gpui-host[.exe]                   development host (GPUI; apps embed it, never package it)
 //! dist/nsh/runtime/tui/nsh-tui-host[.exe]                     development host (the terminal, `nsh run --target tui`)
@@ -99,7 +100,7 @@ pub(crate) fn dist() -> anyhow::Result<()> {
     )?;
 
     if WITH_IOS {
-        ios_runtimes(&release, &out)?;
+        ios_runtimes(&root, &release, &out)?;
     }
     if cfg!(target_os = "macos") {
         let package = "nsh-macos-host";
@@ -150,6 +151,10 @@ pub(crate) fn dist() -> anyhow::Result<()> {
         )?;
         windows_runner(&root, &release, &out.join("runtime/windows"))?;
         dxc(&release, &out.join("runtime/windows"))?;
+        webview2_loader(
+            &package_dir(&root, WEBVIEW2_SYS)?,
+            &out.join("runtime/windows"),
+        )?;
     }
 
     // GPUI is the backend for embedding in GPUI apps: its development
@@ -442,29 +447,67 @@ fn web_runtimes(root: &Path, out: &Path, release: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The iOS runtimes: release runners, development hosts.
-fn ios_runtimes(release: &Path, out: &Path) -> anyhow::Result<()> {
+/// The iOS runtimes: release runners (with link kits on Apple silicon,
+/// reusing `macos-linker`), and development hosts.
+fn ios_runtimes(root: &Path, release: &Path, out: &Path) -> anyhow::Result<()> {
     let release_runners: &[(&str, &str)] = if WITH_IOS_DEVICES {
         &[(IOS, "iphoneos"), (IOS_SIM, "iphonesimulator")]
     } else {
         &[(IOS_SIM, "iphonesimulator")]
     };
     for &(triple, dir) in release_runners {
+        let package = "nsh-ios-app";
+        let what = format!("the release runner for {triple}");
+        let built = release.join(triple).join("release");
+        let runner = built.join(package);
+        let runtime = out.join("runtime/ios").join(dir);
+        if !cfg!(target_arch = "aarch64") {
+            cargo(
+                &["build", "--release", "-p", package, "--target", triple],
+                &what,
+            )?;
+            copy_executable(&runner, &runtime.join(package))?;
+            continue;
+        }
+        let link_args = built.join("nsh-ios-app.link-args.txt");
+        remove(&runner)?;
+        remove(&link_args)?;
+        let print = format!("link-args={}", link_args.display());
         cargo(
             &[
-                "build",
+                "rustc",
                 "--release",
                 "-p",
-                "nsh-ios-app",
+                package,
+                "--bin",
+                package,
                 "--target",
                 triple,
+                "--features",
+                "link-gates",
+                "--config",
+                "profile.release.lto=\"fat\"",
+                "--config",
+                "profile.release.codegen-units=1",
+                "--",
+                "-C",
+                "save-temps",
+                "--print",
+                &print,
             ],
-            &format!("the release runner for {triple}"),
+            &what,
         )?;
-        copy_executable(
-            &release.join(triple).join("release/nsh-ios-app"),
-            &out.join("runtime/ios").join(dir).join("nsh-ios-app"),
+        copy_executable(&runner, &runtime.join(package))?;
+        let kit = runtime.join("nsh-ios-app.link");
+        let step = term::Step::start(format!("making the {dir} runner's link kit"));
+        term::run(
+            Command::new("node")
+                .arg(root.join("crates/nsh-macos-app/script/link-kit.js"))
+                .arg(&link_args)
+                .arg(&runner)
+                .arg(&kit),
         )?;
+        step.done(format!("made the {dir} runner's link kit"));
     }
     let hosts: &[(&str, &str)] = if WITH_IOS_DEVICES {
         // The device's: `nsh run`/`nsh test --target ios --device <paired>`.
@@ -560,6 +603,8 @@ fn windows_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result
             package,
             "--target",
             WINDOWS_GNULLVM,
+            "--features",
+            "link-gates",
             "--config",
             "profile.release.lto=\"fat\"",
             "--config",
@@ -622,6 +667,8 @@ fn macos_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result<(
             package,
             "--bin",
             package,
+            "--features",
+            "link-gates",
             "--config",
             "profile.release.lto=\"fat\"",
             "--config",
@@ -703,6 +750,8 @@ fn linux_runner(root: &Path, release: &Path, runtime: &Path, webkit: bool) -> an
     let mut args = vec!["rustc", "--release", "-p", package, "--bin", package];
     args.extend(&features);
     args.extend([
+        "--features",
+        "link-gates",
         "--config",
         "profile.release.lto=\"fat\"",
         "--config",
@@ -921,6 +970,32 @@ fn dxc(release: &Path, runtime: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The crate whose bindings the Windows backend uses, with WebView2's
+/// loader libraries in it.
+const WEBVIEW2_SYS: &str = "webview2-com-sys";
+/// The licence of the WebView2 SDK, which that crate leaves out and a copy
+/// of the loader must come with.
+const WEBVIEW2_LICENSE: &str = include_str!("WebView2Loader.LICENSE.txt");
+
+/// `WebView2Loader.dll` and its licence, into the Windows runtime, from
+/// `package`, the directory of [`WEBVIEW2_SYS`]. The x86_64 release runner
+/// is built for gnullvm, which cannot link the loader's MSVC library: it
+/// loads the DLL from next to the executable, where `nsh package` copies it
+/// for an app that may show a web view.
+fn webview2_loader(package: &Path, runtime: &Path) -> anyhow::Result<()> {
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    };
+    copy(
+        &package.join(arch).join("WebView2Loader.dll"),
+        &runtime.join("WebView2Loader.dll"),
+    )?;
+    fs::write(runtime.join("WebView2Loader.LICENSE.txt"), WEBVIEW2_LICENSE)?;
+    Ok(())
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -991,6 +1066,21 @@ mod tests {
         // runtime/web.
         let error = plan(true, false).unwrap_err().to_string();
         assert!(error.contains("/opt/llvm/bin/clang"), "{error}");
+    }
+
+    /// The Windows runtime gets WebView2's loader from the crate the
+    /// workspace resolves, whatever its layout becomes.
+    #[test]
+    fn the_windows_runtime_has_the_webview2_loader() {
+        let dir = std::env::temp_dir().join(format!("nsh-webview2-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let package = super::package_dir(&crate::android::root(), super::WEBVIEW2_SYS).unwrap();
+        super::webview2_loader(&package, &dir).unwrap();
+        let dll = std::fs::read(dir.join("WebView2Loader.dll")).unwrap();
+        assert!(dll.starts_with(b"MZ"));
+        let license = std::fs::read_to_string(dir.join("WebView2Loader.LICENSE.txt")).unwrap();
+        assert!(license.contains("Copyright (C) Microsoft Corporation"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

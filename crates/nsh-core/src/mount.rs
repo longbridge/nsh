@@ -4,13 +4,14 @@ use nsh_macros::PropEnum;
 
 use crate::{
     animation::{AnimationOp, AnimationProp},
-    geometry::{Bounds, Point, Points, Size},
+    geometry::{Axis, Bounds, Point, Points, Size},
     ops::{
         AutoCapitalize, Command, EventMask, HeaderTitleAlign, ImageSource, KeyboardAppearance,
         KeyboardDismissMode, KeyboardTaps, KeyboardType, ModalAnimation, ModalPresentation, NodeId,
         PasteBehavior, ResizeMode, ReturnKeyType, ScreenAnimation, SnapAlignment, SubmitBehavior,
         WebSource,
     },
+    platform::Os,
     props::{EdgeInsets, GestureValues, LayoutAnimation, ViewProps},
     style::{Color, TextAlign, ViewStyle},
     text::{AttributedText, ResolvedTextStyle, TextLayout},
@@ -89,9 +90,11 @@ pub struct WebProps {
     /// Swipes go back and forward (iOS).
     pub back_forward_gestures: bool,
     /// Website data (cookies, storage, the cache) lives only as long as
-    /// the web view, apart from the app's other web views (Android: no
-    /// HTTP cache and no saved form data). Read when the platform makes the
-    /// web view: the core keeps it from changing afterwards.
+    /// the web view, apart from the app's other web views (Windows:
+    /// shared by the incognito ones open at the same time; Android: cookies
+    /// and storage stay the app's, only no HTTP cache and no saved form
+    /// data). Read when the platform makes the web view: the core keeps it
+    /// from changing afterwards.
     pub incognito: bool,
     /// The person can pinch to zoom the page, past its viewport's scale
     /// limits. Read when the platform makes the web view, as `incognito`.
@@ -212,7 +215,8 @@ pub struct ScrollBehavior {
     pub paging: bool,
     /// Stops at multiples of this length (0: off).
     pub snap_interval: Points,
-    /// Stops at these offsets.
+    /// Stops at these offsets. A fling past the last or first one goes on to
+    /// that end of the content, except on the web.
     pub snap_offsets: Vec<Points>,
     /// Which point of a snap page aligns with the viewport.
     pub snap_alignment: SnapAlignment,
@@ -227,6 +231,8 @@ pub struct ScrollBehavior {
     pub scrolls_to_top: bool,
     /// A mouse wheel's notches glide (`smoothWheel`).
     pub smooth_wheel: bool,
+    /// They scroll with momentum instead (`wheelMomentum`).
+    pub wheel_momentum: bool,
     /// Points a mouse wheel's line scrolls; 0 for the platform's own
     /// (`wheelLineHeight`).
     pub wheel_line_height: Points,
@@ -282,6 +288,7 @@ impl Default for ScrollBehavior {
             bounces: true,
             scrolls_to_top: true,
             smooth_wheel: false,
+            wheel_momentum: false,
             wheel_line_height: Points::ZERO,
             content_inset: EdgeInsets::default(),
             scrollbar_inset: EdgeInsets::default(),
@@ -326,6 +333,20 @@ impl ScrollBehavior {
     /// Whether flings end at snap points.
     pub fn snaps(&self) -> bool {
         self.snap_interval.0 > 0.0 || !self.snap_offsets.is_empty()
+    }
+
+    /// What the view takes of a touchpad scroll
+    /// ([`crate::input::touchpad_target`]).
+    #[doc(hidden)]
+    pub fn scroll_share(&self) -> crate::input::ScrollShare {
+        use crate::input::ScrollShare;
+        if self.zooms() {
+            ScrollShare::Both
+        } else if self.snaps() || self.paging {
+            ScrollShare::Alone
+        } else {
+            ScrollShare::Axis
+        }
     }
 
     /// The snap point a fling ends at, as in React Native: `offset` is
@@ -752,9 +773,13 @@ pub struct InputConfig {
     pub return_key: ReturnKeyType,
     /// Automatic capitalization.
     pub auto_capitalize: AutoCapitalize,
-    /// The system's corrections: spelling, smart quotes and dashes, text
-    /// replacement.
+    /// The system's automatic replacements and, on iOS and macOS, smart
+    /// quotes, dashes and text replacement.
     pub auto_correct: bool,
+    /// Whether misspelled words are underlined, with the system's
+    /// suggestions: `None` when the app left `spellCheck` unset
+    /// ([`InputConfig::checks_spelling`]).
+    pub spell_check: Option<bool>,
     /// Several lines (return inserts a line break).
     pub multiline: bool,
     /// The most characters the user's edits leave (`maxLength`), counted
@@ -824,13 +849,32 @@ impl InputConfig {
     /// ([`InputConfig::auto_fill`] `current-password` or `new-password`)
     /// but is not `secure`, as after a "show password" toggle. Platforms
     /// type it as it is: Android's visible password keyboard, iOS's ASCII
-    /// keyboard, never capitalized, suggested or corrected.
+    /// keyboard, never capitalized, suggested, corrected or spelling-checked.
     pub fn visible_password(&self) -> bool {
         !self.secure
             && matches!(
                 self.auto_fill,
                 crate::ops::AutoFill::Password | crate::ops::AutoFill::NewPassword
             )
+    }
+
+    /// Whether the config checks spelling for this field on `os`, for the
+    /// platform crates that consume it (macOS, iOS, web, Android and Windows):
+    /// `spellCheck` when set, else `autoCorrect`, except iOS, where unset is
+    /// true and the backend leaves the choice to UIKit. Linux has no caller:
+    /// GTK ignores `spellCheck` and draws no underline. Passwords and Windows
+    /// fields that cannot be edited never check. macOS single-line fields use
+    /// this result only when `spellCheck` is set or the field is a password;
+    /// otherwise they keep AppKit's own field-editor state.
+    #[doc(hidden)]
+    pub fn checks_spelling(&self, os: Os) -> bool {
+        if self.secure || self.visible_password() || (os == Os::Windows && !self.editable) {
+            return false;
+        }
+        match os {
+            Os::Ios => self.spell_check.unwrap_or(true),
+            _ => self.spell_check.unwrap_or(self.auto_correct),
+        }
     }
 }
 
@@ -847,6 +891,7 @@ impl Default for InputConfig {
             return_key: ReturnKeyType::Default,
             auto_capitalize: AutoCapitalize::Sentences,
             auto_correct: true,
+            spell_check: None,
             multiline: false,
             max_length: None,
             editable: true,
@@ -893,6 +938,35 @@ pub struct ImageOptions {
     pub current_color: Option<crate::style::Color>,
 }
 
+/// How far the frame of a view that goes on with another's move
+/// ([`MountItem::FrameFrom`]) is from its own place, by how far that one is
+/// from where its move goes. The same holds for their speeds.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameCarry {
+    /// `None`: each number by the same number of the other's. A side: all
+    /// four by that side alone (a view in the other's content, which its
+    /// size lays out).
+    pub side: Option<Axis>,
+    /// Of `x`, `y`, width and height.
+    pub rates: [f32; 4],
+}
+
+impl FrameCarry {
+    /// `[x, y, width, height]` (distances, or speeds) of the other's frame,
+    /// carried over.
+    pub fn carry(&self, by: [f32; 4]) -> [f32; 4] {
+        std::array::from_fn(|i| {
+            self.rates[i]
+                * match self.side {
+                    None => by[i],
+                    Some(Axis::Horizontal) => by[2],
+                    Some(Axis::Vertical) => by[3],
+                }
+        })
+    }
+}
+
 /// One instruction for the platform backend.
 ///
 /// Items must be applied in order: [`MountItem::Insert`] refers to views
@@ -917,7 +991,10 @@ pub enum MountItem {
     /// `EngineControl::set_states`; 0 stops reporting. The states no
     /// longer tracked are forgotten on both sides (the core and the
     /// platform keep `states & tracked`), so the two never disagree about
-    /// a state the platform stopped reporting.
+    /// a state the platform stopped reporting. The core takes no state a
+    /// view does not track, as a report sent before the platform applied
+    /// this may name one: a platform that keeps it reports it again if the
+    /// view tracks it again.
     TrackStates {
         /// View id.
         id: NodeId,
@@ -962,6 +1039,24 @@ pub enum MountItem {
         id: NodeId,
         /// New frame.
         frame: Bounds<Points>,
+    },
+    /// `id` goes on with the frame move of `from`, whose place it takes (a
+    /// shared element sent back on its way): its next [`MountItem::Frame`]
+    /// in this batch, which does not animate, says where it would start had
+    /// that move ended. It starts as far from there as `from` shows from
+    /// where its move goes, and the frame after that, which animates, goes
+    /// on at the speeds `from` moves at. Before anything the batch changes,
+    /// so that `from` still shows and moves; nothing when it does not move.
+    /// Several for one view add up to where it starts (a view carried by
+    /// another on its way), with the speeds of the first that moves.
+    FrameFrom {
+        /// View.
+        id: NodeId,
+        /// The view whose move it goes on with (itself, when it is put in
+        /// another view on its way).
+        from: NodeId,
+        /// What that move's numbers are to its own.
+        by: FrameCarry,
     },
     /// How the content of a view follows its next [`MountItem::Frame`] in
     /// this batch, which moves it as a shared element
@@ -1435,5 +1530,61 @@ mod tests {
             ScrollBehavior::default().snap_target(px(10.0), px(10.0), 1.0, px(300.0), px(2000.0)),
             None
         );
+    }
+
+    #[test]
+    fn checks_spelling_resolves_unset_explicit_and_passwords() {
+        use crate::ops::AutoFill;
+        let cases = [
+            ("plain", false, AutoFill::Default),
+            ("masked", true, AutoFill::Default),
+            ("shown password", false, AutoFill::Password),
+            ("shown new password", false, AutoFill::NewPassword),
+        ];
+        for (name, secure, auto_fill) in cases {
+            let password =
+                secure || matches!(auto_fill, AutoFill::Password | AutoFill::NewPassword);
+            for auto_correct in [false, true] {
+                for spell_check in [None, Some(false), Some(true)] {
+                    let config = InputConfig {
+                        auto_correct,
+                        secure,
+                        auto_fill,
+                        spell_check,
+                        ..InputConfig::default()
+                    };
+                    let expected = if password {
+                        false
+                    } else {
+                        spell_check.unwrap_or(auto_correct)
+                    };
+                    for os in [Os::MacOs, Os::Windows, Os::Android, Os::Web] {
+                        assert_eq!(
+                            config.checks_spelling(os),
+                            expected,
+                            "{name}: {os:?}, autoCorrect={auto_correct}, spellCheck={spell_check:?}"
+                        );
+                    }
+                    let ios = if password {
+                        false
+                    } else {
+                        spell_check.unwrap_or(true)
+                    };
+                    assert_eq!(
+                        config.checks_spelling(Os::Ios),
+                        ios,
+                        "{name}: iOS, autoCorrect={auto_correct}, spellCheck={spell_check:?}"
+                    );
+                }
+            }
+        }
+        for spell_check in [None, Some(true)] {
+            let readonly = InputConfig {
+                editable: false,
+                spell_check,
+                ..InputConfig::default()
+            };
+            assert!(!readonly.checks_spelling(Os::Windows));
+        }
     }
 }

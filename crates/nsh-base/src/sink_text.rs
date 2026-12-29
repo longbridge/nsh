@@ -5,8 +5,101 @@
 //! (an input method that types a pair of brackets and puts its caret
 //! between them).
 
+use std::{cell::RefCell, rc::Rc, time::Duration};
+
 use nsh_core::{EventPayload, PayloadValue};
 use unicode_segmentation::UnicodeSegmentation;
+
+/// How long a press waits for the platform to report the end of the
+/// composition it was told to end ([`HeldPress`]). One that does not (a
+/// backend that cannot end it) leaves the press to go on without it.
+pub(crate) const COMPOSITION_END_WAIT: Duration = Duration::from_millis(100);
+
+/// A press on an editor while an input method composes in its sink. As in a
+/// native text field, the composition ends first, where it was typed, and
+/// the press is then made in the text that leaves. The input method ends it
+/// on the platform's side and may commit another text than it showed
+/// (Microsoft Pinyin commits "nihao" for "ni'hao"), so the press is held
+/// until the commit is reported.
+pub(crate) struct HeldPress<T>(Rc<RefCell<Option<Held<T>>>>);
+
+struct Held<T> {
+    /// Makes the press on the editor `T`, which it does not hold.
+    press: Box<dyn FnOnce(&T)>,
+    /// What the pointer let go meanwhile does after it.
+    up: Option<fn(&T)>,
+    turn: Turn,
+}
+
+/// Which press is held: a wait that began for one does not make a later one.
+#[derive(Clone)]
+pub(crate) struct Turn(Rc<()>);
+
+impl<T> Clone for HeldPress<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> Default for HeldPress<T> {
+    fn default() -> Self {
+        Self(Rc::default())
+    }
+}
+
+impl<T> HeldPress<T> {
+    /// Holds `press`, in place of one held already, whose turn it takes: the
+    /// same composition ends for both.
+    pub(crate) fn hold(&self, press: impl FnOnce(&T) + 'static) -> Turn {
+        let turn = self.turn().unwrap_or_else(|| Turn(Rc::new(())));
+        *self.0.borrow_mut() = Some(Held {
+            press: Box::new(press),
+            up: None,
+            turn: turn.clone(),
+        });
+        turn
+    }
+
+    /// The press held, if any.
+    pub(crate) fn turn(&self) -> Option<Turn> {
+        self.0.borrow().as_ref().map(|held| held.turn.clone())
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        self.0.borrow().is_some()
+    }
+
+    /// The pointer was let go: `up` runs after the press held. False when
+    /// none is.
+    pub(crate) fn let_go(&self, up: fn(&T)) -> bool {
+        self.0
+            .borrow_mut()
+            .as_mut()
+            .map(|held| held.up = Some(up))
+            .is_some()
+    }
+
+    /// Drops the press held: it is not made.
+    pub(crate) fn forget(&self) {
+        self.0.take();
+    }
+
+    /// Makes the press held, if it is still that of `turn`.
+    pub(crate) fn make(&self, editor: &T, turn: &Turn) {
+        // Not borrowed while it is made.
+        let held = self
+            .0
+            .borrow_mut()
+            .take_if(|held| Rc::ptr_eq(&held.turn.0, &turn.0));
+        let Some(held) = held else {
+            return;
+        };
+        (held.press)(editor);
+        if let Some(up) = held.up {
+            up(editor);
+        }
+    }
+}
 
 /// Reads a sink's `CompositionChange` payload: `(composing, text, start)`,
 /// where `start` is the marked range's UTF-16 offset in the native field

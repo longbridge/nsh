@@ -132,6 +132,11 @@ use crate::{
 /// this big, and one this size already takes 256 MB).
 const MAX_DIMENSION: u32 = 8192;
 
+/// The most a still image WIC does not read takes decoded by the `image`
+/// crate: over a photo of 200 megapixels. A file tells its size in a few
+/// bytes, and the decoder makes all of it.
+pub(crate) const MAX_STILL_BYTES: u64 = 1 << 30;
+
 /// Reads `asset:/…` files for the engine (fonts), on the engine thread.
 pub(crate) struct AssetReader(pub(crate) Option<AssetBase>);
 
@@ -767,6 +772,9 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
         .map_err(|e| format!("{wic_error}; {e}"))?
         .into_decoder()
         .map_err(|e| format!("{wic_error}; {e}"))?;
+    if image::ImageDecoder::total_bytes(&decoder) > MAX_STILL_BYTES {
+        return Err(format!("{wic_error}; the image is too large"));
+    }
     let orientation = image::ImageDecoder::orientation(&mut decoder)
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut image =
@@ -844,7 +852,9 @@ fn next_id() -> u64 {
 /// returned runs it there from any thread (posted, also from that thread),
 /// unless it was forgotten ([`Load`]'s drop). Call it on the UI thread
 /// that owns `f`, never from a worker.
-fn on_main<T: Send + 'static>(f: impl FnOnce(T) + 'static) -> (u64, impl FnOnce(T) + Send) {
+pub(crate) fn on_main<T: Send + 'static>(
+    f: impl FnOnce(T) + 'static,
+) -> (u64, impl FnOnce(T) + Send) {
     let id = next_id();
     let ui = UiThread::current();
     let f: Box<dyn FnOnce(T)> = Box::new(f);
@@ -870,7 +880,7 @@ pub(crate) struct Load {
 
 impl Load {
     /// Lets it run to its end, callback included.
-    fn detach(mut self) {
+    pub(crate) fn detach(mut self) {
         if let Some(ticket) = self.ticket.take() {
             ticket.detach();
         }
@@ -884,6 +894,14 @@ impl Drop for Load {
             PROGRESS.with_borrow_mut(|p| p.remove(&self.ids.1));
         }
     }
+}
+
+fn unbundled_check(request: Request, key: &Key) -> Option<(Request, String)> {
+    (matches!(
+        &request.location,
+        nsh_core::image::loader::Location::File(_)
+    ) && key.source != request.location.key())
+    .then(|| (request, key.source.clone()))
 }
 
 /// Loads `source` at `want` for `surface`; `done` runs on the calling UI
@@ -902,10 +920,28 @@ fn fetch(
     progress: Option<Progress>,
     done: Done,
 ) -> Option<Load> {
+    let (load, check) = fetch_inner(surface, source, want, frames, priority, progress, done);
+    if let Some((request, current_source)) = check
+        && let Some(ticket) = images().revalidate(&request, &current_source, None)
+    {
+        ticket.detach();
+    }
+    load
+}
+
+fn fetch_inner(
+    surface: &Surface,
+    source: &ImageSource,
+    want: Want,
+    frames: Frames,
+    priority: Priority,
+    progress: Option<Progress>,
+    done: Done,
+) -> (Option<Load>, Option<(Request, String)>) {
     let context = context(surface, &source.uri);
     let Some(location) = context.locate(source) else {
         done(Err(format!("unsupported image source `{}`", source.uri)));
-        return None;
+        return (None, None);
     };
     let listener = next_id();
     let ui = surface.ui_thread();
@@ -929,35 +965,34 @@ fn fetch(
         progress,
     };
     // In memory: here and now, as the callers expect.
-    if let Some((decoded, lease)) = images().cached(&request) {
+    if let Some((decoded, key, lease)) = images().cached_keyed(&request) {
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
         // Decoded for `getSize`, it may not know its key yet.
-        decoded
-            .value
-            .adopt(&images().key_of(&request, decoded.natural));
+        decoded.value.adopt(&key);
+        let check = unbundled_check(request, &key);
         done(Ok((decoded.value, lease)));
-        return None;
+        return (None, check);
     }
     let (id, done) = on_main(move |result| {
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
         done(result);
     });
-    let keyed = request.clone();
-    let ticket = images().load(
+    let ticket = images().load_keyed(
         request,
         Box::new(move |result| {
-            done(result.map(|(decoded, lease)| {
-                decoded
-                    .value
-                    .adopt(&images().key_of(&keyed, decoded.natural));
+            done(result.map(|(decoded, key, lease)| {
+                decoded.value.adopt(&key);
                 (decoded.value, lease)
             }))
         }),
     );
-    Some(Load {
-        ticket: Some(ticket),
-        ids: (id, listener),
-    })
+    (
+        Some(Load {
+            ticket: Some(ticket),
+            ids: (id, listener),
+        }),
+        None,
+    )
 }
 
 /// A menu item's icon, as decoded (at least as large as it shows).
@@ -1143,6 +1178,10 @@ pub(crate) struct ImageState {
     lease: Lease,
     /// The source's load running (a first one, or a larger size).
     load: Option<Load>,
+    /// Background stat check refreshing a cached unbundled file.
+    refresh: Option<Ticket>,
+    /// The source dimensions last reported via `onLoad` for this `generation`.
+    reported_size: Option<Size<DevicePixels>>,
     /// The placeholder's picture, until the image shows.
     placeholder: Option<Picture>,
     placeholder_lease: Lease,
@@ -1471,6 +1510,8 @@ pub(crate) fn set(
             image.image = None;
             image.lease = Lease::none();
             image.load = None;
+            image.refresh = None;
+            image.reported_size = None;
             image.alpha = 1.0;
             image.fade = None;
             image.playback = None;
@@ -1585,7 +1626,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
                 }
             }
         };
-        let load = fetch(
+        let (load, check) = fetch_inner(
             surface,
             &source,
             want,
@@ -1604,6 +1645,8 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             if events.contains(EventKind::LoadStart) {
                 surface.event(id, EventKind::LoadStart, EventPayload::None);
             }
+        } else if let Some((request, current_source)) = check {
+            start_refresh(surface, view, generation, owner, request, current_source);
         }
     }
     let placeholder = view.state().image.as_ref().and_then(|i| {
@@ -1721,6 +1764,7 @@ fn reload_for_scale(surface: &Rc<Surface>, view: &NshView, scale: f32, scale_cha
                     let current = decoded_longest(picture);
                     if should_reload(picture.natural, current, longest, scale_changed) {
                         image.loaded_scale.set(scale);
+                        image.refresh = None;
                         Some((image.generation, image.owner, source.clone(), want))
                     } else {
                         None
@@ -1780,7 +1824,7 @@ fn reload_for_scale(surface: &Rc<Surface>, view: &NshView, scale: f32, scale_cha
             drop(s);
             view.changed();
         };
-        let load = fetch(
+        let (load, check) = fetch_inner(
             surface,
             &source,
             want,
@@ -1789,11 +1833,14 @@ fn reload_for_scale(surface: &Rc<Surface>, view: &NshView, scale: f32, scale_cha
             None,
             Box::new(done),
         );
-        if let Some(load) = load
-            && let Some(i) = view.state_mut().image.as_mut()
-            && i.generation == generation
-        {
-            i.load = Some(load);
+        if let Some(load) = load {
+            if let Some(i) = view.state_mut().image.as_mut()
+                && i.generation == generation
+            {
+                i.load = Some(load);
+            }
+        } else if let Some((request, current_source)) = check {
+            start_refresh(surface, view, generation, owner, request, current_source);
         }
     }
     if let Some((placeholder_epoch, owner, source, want)) = placeholder_reload {
@@ -1836,6 +1883,87 @@ fn reload_for_scale(surface: &Rc<Surface>, view: &NshView, scale: f32, scale_cha
     }
 }
 
+fn start_refresh(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    generation: u64,
+    owner: (u64, NodeId),
+    request: Request,
+    current_source: String,
+) {
+    if !view
+        .state()
+        .image
+        .as_ref()
+        .is_some_and(|i| i.generation == generation)
+    {
+        return;
+    }
+    let ui = surface.ui_thread();
+    let refresh = images().revalidate(
+        &request,
+        &current_source,
+        Some(Box::new(move |result| {
+            let Ok((decoded, key, lease)) = result else {
+                return;
+            };
+            decoded.value.adopt(&key);
+            let picture = decoded.value;
+            ui.invoke(move || {
+                let (Some(surface), Some(view)) = (Surface::by_key(owner.0), owner_view(owner))
+                else {
+                    return;
+                };
+                refreshed(&surface, &view, generation, picture, lease);
+            });
+        })),
+    );
+    if let Some(i) = view.state_mut().image.as_mut()
+        && i.generation == generation
+    {
+        i.refresh = refresh;
+    }
+}
+
+/// Swaps a background-revalidated unbundled file into `view` without
+/// replaying fade-in. Reports `onLoad` only when the replacement's reported
+/// dimensions differ from the ones previously reported for this generation.
+fn refreshed(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    generation: u64,
+    picture: Picture,
+    lease: Lease,
+) {
+    let (events, id, changed_size) = {
+        let mut s = view.state_mut();
+        let (events, id) = (s.events, s.id);
+        let Some(image) = s.image.as_mut().filter(|i| i.generation == generation) else {
+            return;
+        };
+        image.refresh = None;
+        let new_size = reported_size(picture.natural);
+        let changed_size = (image.reported_size != Some(new_size)).then_some(new_size);
+        image.reported_size = Some(new_size);
+        image.image = Some(picture.clone());
+        image.lease = lease;
+        image.playback = picture.animation.clone().map(Playback::new);
+        let owner = image.owner;
+        if let Some(p) = image.playback.as_mut() {
+            p.advance(owner);
+        }
+        (events, id, changed_size)
+    };
+    view.changed();
+    if let Some(size) = changed_size
+        && events.contains(EventKind::Load)
+    {
+        surface.event(id, EventKind::Load, EventPayload::Image(size));
+    }
+    let scale = crate::app_window::window_showing(surface, view).1;
+    reload_for_scale(surface, view, scale, false);
+}
+
 /// The source of `view` loaded (or failed); `waited`: it was not cached,
 /// so it fades in (when the app asked for a fade).
 fn loaded(
@@ -1845,15 +1973,18 @@ fn loaded(
     result: Result<(Picture, Lease), String>,
     waited: bool,
 ) {
-    let (events, id, fades) = {
+    let (events, id, fades, reported) = {
         let mut s = view.state_mut();
         let (events, id) = (s.events, s.id);
         let Some(image) = s.image.as_mut().filter(|i| i.generation == generation) else {
             return;
         };
         image.load = None;
-        match &result {
+        image.refresh = None;
+        let reported = match &result {
             Ok((picture, lease)) => {
+                let size = reported_size(picture.natural);
+                image.reported_size = Some(size);
                 image.image = Some(picture.clone());
                 image.lease = lease.clone();
                 image.playback = picture.animation.clone().map(Playback::new);
@@ -1875,22 +2006,24 @@ fn loaded(
                 if image.fade.is_none() {
                     image.placeholder_load = None;
                 }
+                Some(size)
             }
-            Err(message) => log::warn!("image failed: {message}"),
-        }
-        (events, id, image.fade.is_some())
+            Err(message) => {
+                log::warn!("image failed: {message}");
+                None
+            }
+        };
+        (events, id, image.fade.is_some(), reported)
     };
     if fades {
         surface.on_draw_frame(move |surface, now| fade_tick(surface, id, generation, now));
     }
     view.changed();
-    match &result {
-        Ok((picture, _)) if events.contains(EventKind::Load) => surface.event(
-            id,
-            EventKind::Load,
-            EventPayload::Image(reported_size(picture.natural)),
-        ),
-        Err(message) if events.contains(EventKind::Error) => surface.event(
+    match (&result, reported) {
+        (Ok(_), Some(size)) if events.contains(EventKind::Load) => {
+            surface.event(id, EventKind::Load, EventPayload::Image(size));
+        }
+        (Err(message), _) if events.contains(EventKind::Error) => surface.event(
             id,
             EventKind::Error,
             EventPayload::Error {
@@ -4240,5 +4373,478 @@ mod tests {
 
         visible.state_mut().image.as_mut().unwrap().fade = None;
         assert!(loading(&root).is_empty());
+    }
+
+    #[test]
+    fn overwritten_local_png_gif_and_scaled_image_swap_without_flash() {
+        use std::{io::Write, time::UNIX_EPOCH};
+
+        use nsh_core::{Bounds, MountItem, ViewKind, geometry::point};
+
+        struct TempDir(std::path::PathBuf);
+        impl TempDir {
+            fn new(name: &str) -> Self {
+                let dir = std::env::temp_dir()
+                    .join(format!("nsh-win-image-{name}-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                Self(dir)
+            }
+        }
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn write_at(path: &std::path::Path, bytes: &[u8], modified: std::time::SystemTime) {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            file.write_all(bytes).unwrap();
+            file.flush().unwrap();
+            file.set_modified(modified).unwrap();
+        }
+
+        fn two_frame_gif(first: [u8; 4], second: [u8; 4]) -> Vec<u8> {
+            use image::{Delay, Frame, RgbaImage, codecs::gif::GifEncoder};
+            let mut out = Vec::new();
+            let mut encoder = GifEncoder::new(&mut out);
+            let delay = Delay::from_numer_denom_ms(100, 1);
+            let f1 =
+                Frame::from_parts(RgbaImage::from_pixel(2, 2, image::Rgba(first)), 0, 0, delay);
+            let f2 = Frame::from_parts(
+                RgbaImage::from_pixel(2, 2, image::Rgba(second)),
+                0,
+                0,
+                delay,
+            );
+            encoder.encode_frames([f1, f2]).unwrap();
+            drop(encoder);
+            out
+        }
+
+        fn first_pixel(view: &NshView) -> [u8; 4] {
+            let s = view.state();
+            let pic = s.image.as_ref().unwrap().image.as_ref().unwrap();
+            let (w, h) = pic.frame.size();
+            let idx = ((h / 2) * w + (w / 2)) as usize * 4;
+            pic.frame.data()[idx..idx + 4].try_into().unwrap()
+        }
+
+        fn wait_until(mut predicate: impl FnMut() -> bool, what: &str) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !predicate() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                pump_ui_messages();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let handle = std::thread::spawn(|| {
+            let dir = TempDir::new("overwrite-swap");
+            let t1 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            let t2 = t1 + Duration::from_secs(2);
+            let options = ImageOptions {
+                fade_ms: Some(250.0),
+                ..Default::default()
+            };
+            let surface = Surface::new(Default::default());
+            surface.resized((800, 600), 1.0);
+            let make_image = |id: nsh_core::NodeId| {
+                let mut m = surface.mounter.borrow_mut();
+                m.apply(
+                    &surface,
+                    &MountItem::Create {
+                        id,
+                        kind: ViewKind::Image,
+                    },
+                );
+                m.apply(
+                    &surface,
+                    &MountItem::Insert {
+                        parent: nsh_core::ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                );
+                m.apply(
+                    &surface,
+                    &MountItem::Frame {
+                        id,
+                        frame: Bounds::new(
+                            point(Points(0.0), Points(0.0)),
+                            size(Points(16.0), Points(16.0)),
+                        ),
+                    },
+                );
+                drop(m);
+                surface.view(id).unwrap()
+            };
+
+            // 1. Overwritten local PNG: remounting hits cache synchronously
+            //    with no fade and swaps to the new pixels once stat completes.
+            let png_path = dir.0.join("swatch.png");
+            write_at(
+                &png_path,
+                &nsh_core::image::rgba_png(4, 4, &[255, 0, 0, 255].repeat(16)),
+                t1,
+            );
+            let png_src = ImageSource {
+                uri: png_path.to_string_lossy().into_owned().into(),
+                ..Default::default()
+            };
+            let png_v1 = make_image(2);
+            set(
+                &surface,
+                &png_v1,
+                Some(&png_src),
+                ResizeMode::Contain,
+                &options,
+            );
+            wait_until(
+                || png_v1.state().image.as_ref().unwrap().image.is_some(),
+                "initial png",
+            );
+            assert_eq!(first_pixel(&png_v1), [0, 0, 255, 255]);
+
+            write_at(
+                &png_path,
+                &nsh_core::image::rgba_png(4, 4, &[0, 0, 255, 255].repeat(16)),
+                t2,
+            );
+            let png_v2 = make_image(3);
+            set(
+                &surface,
+                &png_v2,
+                Some(&png_src),
+                ResizeMode::Contain,
+                &options,
+            );
+            {
+                let s = png_v2.state();
+                let img = s.image.as_ref().unwrap();
+                assert!(
+                    img.image.is_some(),
+                    "remount must show cached PNG immediately"
+                );
+                assert!(
+                    img.fade.is_none(),
+                    "cached hit must not replay fadeDuration"
+                );
+                assert!(
+                    img.refresh.is_some(),
+                    "remount must revalidate overwritten PNG"
+                );
+            }
+            assert_eq!(first_pixel(&png_v2), [0, 0, 255, 255]);
+            wait_until(
+                || first_pixel(&png_v2) == [255, 0, 0, 255],
+                "revalidated png pixels",
+            );
+            assert!(png_v2.state().image.as_ref().unwrap().fade.is_none());
+            assert!(png_v2.state().image.as_ref().unwrap().refresh.is_none());
+
+            // 2. Overwritten animated GIF: swaps in the replacement animation
+            //    and restarts playback cleanly without flashing.
+            let gif_path = dir.0.join("anim.gif");
+            write_at(
+                &gif_path,
+                &two_frame_gif([255, 0, 0, 255], [0, 255, 0, 255]),
+                t1,
+            );
+            let gif_src = ImageSource {
+                uri: gif_path.to_string_lossy().into_owned().into(),
+                ..Default::default()
+            };
+            let gif_v1 = make_image(4);
+            set(
+                &surface,
+                &gif_v1,
+                Some(&gif_src),
+                ResizeMode::Contain,
+                &options,
+            );
+            wait_until(
+                || gif_v1.state().image.as_ref().unwrap().image.is_some(),
+                "initial gif",
+            );
+            assert!(gif_v1.state().image.as_ref().unwrap().playback.is_some());
+            assert_eq!(first_pixel(&gif_v1), [0, 0, 255, 255]);
+
+            write_at(
+                &gif_path,
+                &two_frame_gif([0, 0, 255, 255], [255, 255, 0, 255]),
+                t2,
+            );
+            let gif_v2 = make_image(5);
+            set(
+                &surface,
+                &gif_v2,
+                Some(&gif_src),
+                ResizeMode::Contain,
+                &options,
+            );
+            assert!(gif_v2.state().image.as_ref().unwrap().image.is_some());
+            assert!(gif_v2.state().image.as_ref().unwrap().fade.is_none());
+            wait_until(
+                || first_pixel(&gif_v2) == [255, 0, 0, 255],
+                "revalidated gif pixels",
+            );
+            assert!(gif_v2.state().image.as_ref().unwrap().playback.is_some());
+            assert!(gif_v2.state().image.as_ref().unwrap().fade.is_none());
+            assert!(gif_v2.state().image.as_ref().unwrap().refresh.is_none());
+
+            // 3. Cached local SVG overwritten before a DPI scale change:
+            //    `scale_changed_to` serves the cached 2x picture immediately
+            //    and swaps in the overwritten SVG via background refresh.
+            let svg_path = dir.0.join("badge.svg");
+            let svg_red = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#ff0000"/></svg>"##;
+            let svg_blue = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#0000ff"/></svg>"##;
+            write_at(&svg_path, svg_red, t1);
+            let svg_src = ImageSource {
+                uri: svg_path.to_string_lossy().into_owned().into(),
+                ..Default::default()
+            };
+            let svg_v = make_image(6);
+            set(
+                &surface,
+                &svg_v,
+                Some(&svg_src),
+                ResizeMode::Contain,
+                &options,
+            );
+            wait_until(
+                || svg_v.state().image.as_ref().unwrap().image.is_some(),
+                "initial svg 1x",
+            );
+            assert_eq!(first_pixel(&svg_v), [0, 0, 255, 255]);
+
+            let ctx = context(&surface, &svg_src.uri);
+            let req_2x = Request {
+                location: ctx.locate(&svg_src).unwrap(),
+                context: ctx,
+                declared: None,
+                want: want_at(2.0, size(Points(16.0), Points(16.0)), ResizeMode::Contain),
+                frames: Frames::All,
+                priority: Priority::Visible,
+                progress: None,
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            images()
+                .load_keyed(
+                    req_2x,
+                    Box::new(move |r| {
+                        let _ = tx.send(r);
+                    }),
+                )
+                .detach();
+            let (_decoded_2x, key_2x, _lease_2x) =
+                rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert_eq!(key_2x.longest, 32);
+
+            write_at(&svg_path, svg_blue, t2);
+            scale_changed_to(&surface, &svg_v, 2.0);
+            assert!(svg_v.state().image.as_ref().unwrap().refresh.is_some());
+            wait_until(
+                || first_pixel(&svg_v) == [255, 0, 0, 255],
+                "revalidated svg 2x pixels",
+            );
+            assert!(svg_v.state().image.as_ref().unwrap().refresh.is_none());
+        });
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn replaced_local_png_reports_new_dimensions_without_duplicate_same_size_loads() {
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        use nsh_core::{
+            EventMask, MountItem, ViewKind,
+            geometry::{Bounds, Points, point, size},
+        };
+
+        struct TempDir(std::path::PathBuf);
+        impl TempDir {
+            fn new(name: &str) -> Self {
+                static N: AtomicU64 = AtomicU64::new(0);
+                let dir = std::env::temp_dir().join(format!(
+                    "nsh-win-img-{name}-{}-{}",
+                    std::process::id(),
+                    N.fetch_add(1, Ordering::Relaxed)
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                Self(dir)
+            }
+        }
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn write_at(path: &std::path::Path, bytes: &[u8], modified: SystemTime) {
+            use std::io::Write as _;
+            let mut file = std::fs::File::create(path).unwrap();
+            file.write_all(bytes).unwrap();
+            file.flush().unwrap();
+            file.set_modified(modified).unwrap();
+        }
+
+        fn center_pixel(view: &NshView) -> [u8; 4] {
+            let s = view.state();
+            let pic = s.image.as_ref().unwrap().image.as_ref().unwrap();
+            let (w, h) = pic.frame.size();
+            let idx = ((h / 2) * w + (w / 2)) as usize * 4;
+            pic.frame.data()[idx..idx + 4].try_into().unwrap()
+        }
+
+        fn wait_until(mut predicate: impl FnMut() -> bool, what: &str) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !predicate() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                pump_ui_messages();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn load_sizes(surface: &Surface, id: NodeId) -> Vec<(i32, i32)> {
+            surface
+                .take_events()
+                .into_iter()
+                .filter_map(|(node, kind, payload)| match (node == id, kind, payload) {
+                    (true, EventKind::Load, EventPayload::Image(s)) => {
+                        Some((s.width.0, s.height.0))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        let handle = std::thread::spawn(|| {
+            let dir = TempDir::new("replaced-dims");
+            let t1 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            let t2 = t1 + Duration::from_secs(86_400);
+            let t3 = t2 + Duration::from_secs(86_400);
+            let options = ImageOptions {
+                fade_ms: Some(250.0),
+                ..Default::default()
+            };
+            let surface = Surface::new(Default::default());
+            surface.record_events();
+            surface.resized((800, 600), 1.0);
+            let make_image = |id: NodeId| {
+                let mut mask = EventMask::default();
+                mask.set(EventKind::Load, true);
+                mask.set(EventKind::LoadEnd, true);
+                let mut m = surface.mounter.borrow_mut();
+                m.apply(
+                    &surface,
+                    &MountItem::Create {
+                        id,
+                        kind: ViewKind::Image,
+                    },
+                );
+                m.apply(&surface, &MountItem::Events { id, events: mask });
+                m.apply(
+                    &surface,
+                    &MountItem::Insert {
+                        parent: nsh_core::ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                );
+                m.apply(
+                    &surface,
+                    &MountItem::Frame {
+                        id,
+                        frame: Bounds::new(
+                            point(Points(0.0), Points(0.0)),
+                            size(Points(64.0), Points(64.0)),
+                        ),
+                    },
+                );
+                drop(m);
+                surface.view(id).unwrap()
+            };
+
+            let png_path = dir.0.join("current.png");
+            write_at(
+                &png_path,
+                &nsh_core::image::rgba_png(32, 32, &[255, 0, 0, 255].repeat(32 * 32)),
+                t1,
+            );
+            let src = ImageSource {
+                uri: png_path.to_string_lossy().into_owned().into(),
+                ..Default::default()
+            };
+
+            // 1. Initial mount loads the 32x32 red PNG and reports 32x32.
+            let v1 = make_image(2);
+            set(&surface, &v1, Some(&src), ResizeMode::Contain, &options);
+            wait_until(
+                || v1.state().image.as_ref().unwrap().image.is_some(),
+                "initial 32x32 png",
+            );
+            assert_eq!(center_pixel(&v1), [0, 0, 255, 255]);
+            assert_eq!(load_sizes(&surface, 2), vec![(32, 32)]);
+
+            // 2. Replace with a 160x32 blue PNG and remount: hits the 32x32
+            //    cache synchronously without fading, then swaps to blue and
+            //    reports the new 160x32 dimensions on the same mount.
+            write_at(
+                &png_path,
+                &nsh_core::image::rgba_png(160, 32, &[0, 0, 255, 255].repeat(160 * 32)),
+                t2,
+            );
+            let v2 = make_image(3);
+            set(&surface, &v2, Some(&src), ResizeMode::Contain, &options);
+            {
+                let s = v2.state();
+                let img = s.image.as_ref().unwrap();
+                assert!(img.image.is_some(), "cached hit shows immediately");
+                assert!(img.fade.is_none(), "cached hit must not fade");
+                assert!(img.refresh.is_some(), "unbundled file must revalidate");
+            }
+            assert_eq!(load_sizes(&surface, 3), vec![(32, 32)]);
+            wait_until(
+                || center_pixel(&v2) == [255, 0, 0, 255],
+                "revalidated 160x32 blue png",
+            );
+            assert!(v2.state().image.as_ref().unwrap().fade.is_none());
+            assert!(v2.state().image.as_ref().unwrap().refresh.is_none());
+            assert_eq!(load_sizes(&surface, 3), vec![(160, 32)]);
+
+            // 3. Subsequent remount with unchanged file reports 160x32 once.
+            let v3 = make_image(4);
+            set(&surface, &v3, Some(&src), ResizeMode::Contain, &options);
+            assert!(v3.state().image.as_ref().unwrap().fade.is_none());
+            assert_eq!(load_sizes(&surface, 4), vec![(160, 32)]);
+            std::thread::sleep(Duration::from_millis(80));
+            pump_ui_messages();
+            assert!(load_sizes(&surface, 4).is_empty());
+
+            // 4. Same-dimension replacement (160x32 blue -> 160x32 green)
+            //    swaps pixels silently without emitting a duplicate onLoad.
+            write_at(
+                &png_path,
+                &nsh_core::image::rgba_png(160, 32, &[0, 255, 0, 255].repeat(160 * 32)),
+                t3,
+            );
+            let v4 = make_image(5);
+            set(&surface, &v4, Some(&src), ResizeMode::Contain, &options);
+            assert_eq!(load_sizes(&surface, 5), vec![(160, 32)]);
+            wait_until(
+                || center_pixel(&v4) == [0, 255, 0, 255],
+                "revalidated same-size green png",
+            );
+            assert!(v4.state().image.as_ref().unwrap().fade.is_none());
+            assert!(load_sizes(&surface, 5).is_empty());
+        });
+        handle.join().unwrap();
     }
 }

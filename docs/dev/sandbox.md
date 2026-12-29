@@ -103,7 +103,7 @@ trusted: every limit and check is enforced in Rust, never in JS.
   without it the root reaches what an app without a declaration does.
 - Enforced in Rust: `fetch` in the engine (`access.rs`; refused requests never reach the network, and redirects are
   followed by the engine with `follow_redirects` off for the platform, so every hop is checked — hops are issued on the
-  engine thread when a hop's head arrives; a streamed request body is not sent again, so a 307 / 308 then fails; a hop to another origin, `nsh_core::access::is_same_origin`, drops `Authorization`, `Cookie` and `Proxy-Authorization` from it and every later hop, as Fetch drops `Authorization`); remote images, placeholders, canvas images, `Image.getSize` / `prefetch`, video sources, web view
+  engine thread when a hop's head arrives; a streamed request body is not sent again, so a 307 / 308 then fails; a hop to another origin, `nsh_core::access::is_same_origin`, drops `Authorization`, `Cookie` and `Proxy-Authorization` from it and every later hop, as Fetch drops `Authorization`; the engine follows the redirects of an app without capabilities too, so that every platform has the same rules, except on the web, where the browser follows them); remote images, placeholders, canvas images, `Image.getSize` / `prefetch`, video sources, web view
   sources and inline HTML's base URLs, trusted web view input (`Command::SendInput`), the status bar, the clipboard, the picker, the application menu and window opening (`Command::Desktop` but `PopupMenu`, `OpenWindow` and
   the app's own windows' commands), sounds and players (`AudioAction::Open`) and host calls in the core (`Core::check_prop`, the commit's commands and actions;
   each refusal is logged once, target `js`, saying which key to add); top-level web view navigations on the platforms
@@ -128,7 +128,9 @@ trusted: every limit and check is enforced in Rust, never in JS.
   carries `code`, `permission` `"network"` and `resource` the request's or the redirect's URL (`access::Refused`,
   `Host::fetch_refused`). A refused source (image, placeholder, video, web view `src` or `html`) shows nothing (a refused `baseUrl` is dropped and
   the HTML loads without it) and
-  reports `onError` with `code` `ERR_ACCESS_DENIED`, as the platforms report a refused navigation. What has no caller
+  reports `onError` with `code` `ERR_ACCESS_DENIED`, as the platforms report a refused navigation. A `javascript:` address
+  is refused as a web view's source and by `load()` for every app, with or without capabilities
+  (`access::is_script_address`): it is a script, no page. What has no caller
   to answer (the status bar, a canvas image) only logs. Rust components' calls keep their Rust types: the core's
   checks answer them as the system would with nothing there (an empty clipboard, no picked files, `open_url` `false`)
   and an `Err` with the message for `fetch`.
@@ -217,7 +219,9 @@ Opening URLs (`openUrl` of `nsh`, `TextView`'s `links="open"`; `nsh_core::open_u
 twice before anything leaves the app: the URL (`check_url`: absolute, at most 16 KiB, no whitespace or control
 characters, never `javascript:`, `vbscript:`, `data:`, `blob:`, `file:`, `about:` or `asset:`, which run code or
 reach the app's own data rather than another app, and no scheme of one letter, which is a Windows path (`C:/…`)
-that `ShellExecuteW` would run as the program or script it names; a web address needs a host) and the `openUrl` capability
+that `ShellExecuteW` would run as the program or script it names; on Windows also none of the system's own schemes for
+folders, searches and help, `REFUSED_ON_WINDOWS`, and its backend opens only a scheme whose class has the `URL Protocol`
+value, since `ShellExecuteW` reads any other as a name of the shell's; a web address needs a host) and the `openUrl` capability
 (`Capabilities::open_url`: `true`, every scheme, or `{ "schemes": [...] }`; `Access::allows_open_url`), in the
 module's call (its promise rejects: a `TypeError` for the URL, `ERR_ACCESS_DENIED` for the capability) and again in
 the core for Rust callers (`false`, logged once). The embedding app's URL

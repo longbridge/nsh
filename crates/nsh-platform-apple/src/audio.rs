@@ -24,9 +24,11 @@
 //! with the first sound's decode, starts at the first play and stops
 //! after two seconds without a playing voice. It starts again when needed
 //! (also after a device change). An output that goes away is silence, never an
-//! error the app sees. On iOS the first sound changes the default `soloAmbient`
-//! session to `ambient` (mixes with other apps' audio, follows the silent
-//! switch) and leaves non-default categories alone.
+//! error the app sees: the calls that raise an exception then are made in
+//! `sound_calls.m`, which catches it, and the next play starts over. On iOS
+//! the first sound changes the default `soloAmbient` session to `ambient`
+//! (mixes with other apps' audio, follows the silent switch) and leaves
+//! non-default categories alone.
 
 use std::{
     cell::{Cell, RefCell},
@@ -39,14 +41,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use block2::RcBlock;
+use block2::{Block, RcBlock};
 use dispatch2::{
     DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained, GlobalQueueIdentifier,
     MainThreadBound,
 };
 use nsh_core::{
     EventKind, EventPayload, ROOT_ID,
-    audio::{AudioCommand, AudioError, AudioEvent, MAX_VOICES, PROGRESS_INTERVAL, PlayerSettings},
+    audio::{
+        AudioCommand, AudioError, AudioEvent, MAX_DECODED_BYTES, MAX_VOICES, PROGRESS_INTERVAL,
+        PlayerSettings,
+    },
     image::loader::AssetBase,
 };
 use nsh_engine::EngineControl;
@@ -57,12 +62,43 @@ use objc2::{
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue, NSString, NSURL};
 
-/// `AVAudioPlayerNodeBufferInterrupts`: a buffer scheduled replaces what
-/// the node was playing.
-const BUFFER_INTERRUPTS: usize = 2;
-/// `AVAudioPlayerNodeCompletionDataPlayedBack` includes output latency.
-const DATA_PLAYED_BACK: isize = 2;
 const IDLE_DELAY: Duration = Duration::from_secs(2);
+
+// `sound_calls.m`: AVAudioEngine's calls that raise, caught. Each returns null,
+// or why it failed (autoreleased).
+unsafe extern "C" {
+    fn platform_apple_sound_mixer(engine: &AnyObject) -> *const NSString;
+    fn platform_apple_sound_start(engine: &AnyObject) -> *const NSString;
+    fn platform_apple_sound_attach(
+        engine: &AnyObject,
+        player: &AnyObject,
+        varispeed: &AnyObject,
+    ) -> *const NSString;
+    fn platform_apple_sound_connect(
+        engine: &AnyObject,
+        player: &AnyObject,
+        varispeed: &AnyObject,
+        format: &AnyObject,
+    ) -> *const NSString;
+    fn platform_apple_sound_play(
+        player: &AnyObject,
+        buffer: &AnyObject,
+        completion: &Block<dyn Fn(isize)>,
+    ) -> *const NSString;
+}
+
+/// The result of a call in `sound_calls.m`.
+///
+/// # Safety
+///
+/// `reason` must be what the call just returned.
+unsafe fn caught(reason: *const NSString) -> Result<(), String> {
+    // SAFETY: null, or a string the current autorelease pool keeps.
+    match unsafe { reason.as_ref() } {
+        None => Ok(()),
+        Some(reason) => Err(reason.to_string()),
+    }
+}
 
 /// One engine's sounds and players.
 pub struct Speaker {
@@ -78,6 +114,7 @@ impl Default for Speaker {
             sounds: Arc::new(Sounds {
                 queue: DispatchQueue::new("nsh.audio.sounds", DispatchQueueAttr::SERIAL),
                 state: Mutex::default(),
+                loads: Mutex::default(),
             }),
             players: RefCell::default(),
         }
@@ -86,10 +123,22 @@ impl Default for Speaker {
 
 /// The sounds of a [`Speaker`]: their plays, stops and unloads run on
 /// `queue` in the order the main thread sent them, decodes on a global
-/// queue; both take `state`.
+/// queue; both take `state`, for seconds when the output does not answer, so
+/// the main thread never does: a load takes `loads` only.
 struct Sounds {
     queue: DispatchRetained<DispatchQueue>,
     state: Mutex<SoundState>,
+    /// Locked after `state` where both are.
+    loads: Mutex<Loads>,
+}
+
+#[derive(Default)]
+struct Loads {
+    /// The first load asked for the engine with its decode.
+    engine_asked: bool,
+    /// The sounds decoding; an unload before the decode finished takes
+    /// the id out, and the decoded sound is dropped.
+    decoding: HashSet<u32>,
 }
 
 #[derive(Default)]
@@ -97,12 +146,7 @@ struct SoundState {
     /// Made with the first decode ([`Speaker::load`]), or at the first play
     /// if that comes first.
     engine: Option<Retained<AnyObject>>,
-    /// The first load asked for the engine with its decode.
-    engine_asked: bool,
     sounds: HashMap<u32, Decoded>,
-    /// The sounds decoding; an unload before the decode finished takes
-    /// the id out, and the decoded sound is dropped.
-    loading: HashSet<u32>,
     voices: Vec<Voice>,
     next_play: u64,
     idle_since: Option<Instant>,
@@ -118,6 +162,10 @@ unsafe impl Send for SoundState {}
 impl Sounds {
     fn state(&self) -> std::sync::MutexGuard<'_, SoundState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn loads(&self) -> std::sync::MutexGuard<'_, Loads> {
+        self.loads.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Runs `f` on the sounds' queue, after the commands sent before.
@@ -210,7 +258,7 @@ pub fn command(
             sounds.stop(id);
             let mut state = sounds.state();
             state.sounds.remove(&id);
-            state.loading.remove(&id);
+            sounds.loads().decoding.remove(&id);
         }),
         AudioCommand::Open { src, settings, .. } => {
             let player = Player::new(id, src, *settings, base, control.clone());
@@ -302,11 +350,19 @@ fn read(path: &std::path::Path, max: Duration) -> Result<(Decoded, AudioEvent), 
         let rate: f64 = msg_send![&format, sampleRate];
         let channels: u32 = msg_send![&format, channelCount];
         let length: i64 = msg_send![&file, length];
-        if rate <= 0.0 || length <= 0 {
+        // The file's own numbers, a CAF's rate any `f64`.
+        if !(rate.is_finite() && rate >= 1.0) {
+            return Err(format!("a sound at {rate:?} Hz cannot be played"));
+        }
+        if length <= 0 {
             return Err("the sound is empty".into());
         }
         let allowed = (max.as_secs_f64() * rate).ceil() as i64;
-        let frames = length.min(allowed).min(i64::from(u32::MAX)) as u32;
+        // The processing format is deinterleaved 32-bit floats. One frame over
+        // the core's limit has the core refuse it.
+        let frame_bytes = u64::from(channels.max(1)) * 4;
+        let most = (MAX_DECODED_BYTES / frame_bytes + 1) as i64;
+        let frames = length.min(allowed).min(most) as u32;
         let alloc: Allocated<AnyObject> = msg_send![buffer_cls, alloc];
         let buffer: Option<Retained<AnyObject>> =
             msg_send![alloc, initWithPCMFormat: &*format, frameCapacity: frames];
@@ -320,12 +376,11 @@ fn read(path: &std::path::Path, max: Duration) -> Result<(Decoded, AudioEvent), 
         }
         let decoded: u32 = msg_send![&buffer, frameLength];
         let duration = Duration::from_secs_f64(f64::from(decoded) / rate);
-        // The processing format is deinterleaved 32-bit floats.
-        let bytes = u64::from(decoded) * u64::from(channels) * 4;
+        let bytes = u64::from(decoded) * frame_bytes;
         let event = AudioEvent::Loaded {
             duration,
             bytes,
-            truncated: length > i64::from(frames),
+            truncated: length > allowed,
         };
         Ok((Decoded { buffer, format }, event))
     }
@@ -358,8 +413,11 @@ fn make_engine() -> Option<Retained<AnyObject>> {
         msg_send![alloc, init]
     };
     // The mixer exists, and is connected to the output, once asked for.
-    // SAFETY: as above.
-    let _: Retained<AnyObject> = unsafe { msg_send![&engine, mainMixerNode] };
+    // SAFETY: an AVAudioEngine.
+    if let Err(reason) = unsafe { caught(platform_apple_sound_mixer(&engine)) } {
+        log::warn!("the audio engine has no output: {reason}");
+        return None;
+    }
     Some(engine)
 }
 
@@ -375,11 +433,9 @@ impl Speaker {
         control: &EngineControl,
     ) {
         let make = {
-            let mut state = self.sounds.state();
-            state.loading.insert(id);
-            let make = state.engine.is_none() && !state.engine_asked;
-            state.engine_asked |= make;
-            make
+            let mut loads = self.sounds.loads();
+            loads.decoding.insert(id);
+            !std::mem::replace(&mut loads.engine_asked, true)
         };
         let sounds = self.sounds.clone();
         let (bytes, hint, control) = (bytes.clone(), hint.to_owned(), control.clone());
@@ -404,7 +460,7 @@ impl Speaker {
             {
                 state.engine = Some(engine);
             }
-            if !state.loading.remove(&id) {
+            if !sounds.loads().decoding.remove(&id) {
                 return;
             }
             match decoded {
@@ -433,24 +489,36 @@ impl SoundState {
             self.engine = Some(make_engine()?);
         }
         let engine = self.engine.clone()?;
-        // SAFETY: AVAudioEngine's documented API; `error` is an out
-        // parameter.
-        unsafe {
-            let running: Bool = msg_send![&engine, isRunning];
-            if !running.as_bool() {
-                // A system interruption can leave scheduled buffers behind.
-                for voice in &mut self.voices {
-                    voice.stop();
-                }
-                let mut error: *mut AnyObject = ptr::null_mut();
-                let started: Bool = msg_send![&engine, startAndReturnError: &mut error];
-                if !started.as_bool() {
-                    log::warn!("{}", describe(error, "the audio engine did not start"));
-                    return None;
-                }
+        // SAFETY: AVAudioEngine's documented API.
+        let running: Bool = unsafe { msg_send![&engine, isRunning] };
+        if !running.as_bool() {
+            // A system interruption can leave scheduled buffers behind.
+            for voice in &mut self.voices {
+                voice.stop();
+            }
+            // SAFETY: an AVAudioEngine.
+            if let Err(reason) = unsafe { caught(platform_apple_sound_start(&engine)) } {
+                log::warn!("the audio engine did not start: {reason}");
+                self.reset();
+                return None;
             }
         }
         Some(engine)
+    }
+
+    /// After a call that failed: the engine can say it runs while its output
+    /// does not, so it stops, with every voice, and the next play starts it
+    /// and connects its voice again.
+    fn reset(&mut self) {
+        for voice in &mut self.voices {
+            voice.stop();
+            voice.format = None;
+        }
+        if let Some(engine) = &self.engine {
+            // SAFETY: AVAudioEngine's documented API.
+            let _: () = unsafe { msg_send![engine, stop] };
+        }
+        self.idle_since = None;
     }
 }
 
@@ -471,14 +539,17 @@ impl Sounds {
         };
         let index = match inner.voices.iter().position(|v| v.sound.is_none()) {
             Some(free) => free,
-            None if inner.voices.len() < MAX_VOICES => {
-                let Some(voice) = Voice::new(&engine) else {
-                    self.schedule_idle(inner);
+            None if inner.voices.len() < MAX_VOICES => match Voice::new(&engine) {
+                Ok(voice) => {
+                    inner.voices.push(voice);
+                    inner.voices.len() - 1
+                }
+                Err(reason) => {
+                    log::warn!("a sound did not play: {reason}");
+                    inner.reset();
                     return;
-                };
-                inner.voices.push(voice);
-                inner.voices.len() - 1
-            }
+                }
+            },
             None => {
                 // The oldest stops.
                 let oldest = (0..inner.voices.len())
@@ -491,10 +562,6 @@ impl Sounds {
         inner.idle_since = None;
         inner.next_play += 1;
         let serial = inner.next_play;
-        let voice = &mut inner.voices[index];
-        voice.connect(&engine, format);
-        voice.sound = Some(id);
-        voice.serial = serial;
         let weak = Arc::downgrade(self);
         let queue = self.queue.clone();
         let completion = RcBlock::new(move |_: isize| {
@@ -506,20 +573,25 @@ impl Sounds {
                 }
             });
         });
-        // SAFETY: AVAudioPlayerNode's and AVAudioUnitVarispeed's documented
-        // API.
-        unsafe {
-            let _: () = msg_send![&voice.varispeed, setRate: rate];
-            let _: () = msg_send![&voice.player, setVolume: volume];
-            let _: () = msg_send![
-                &voice.player,
-                scheduleBuffer: &*buffer,
-                atTime: ptr::null::<AnyObject>(),
-                options: BUFFER_INTERRUPTS,
-                completionCallbackType: DATA_PLAYED_BACK,
-                completionHandler: &*completion
-            ];
-            let _: () = msg_send![&voice.player, play];
+        let voice = &mut inner.voices[index];
+        let played = voice.connect(&engine, format).and_then(|()| {
+            voice.sound = Some(id);
+            voice.serial = serial;
+            // SAFETY: AVAudioPlayerNode's and AVAudioUnitVarispeed's
+            // documented API.
+            unsafe {
+                let _: () = msg_send![&voice.varispeed, setRate: rate];
+                let _: () = msg_send![&voice.player, setVolume: volume];
+                caught(platform_apple_sound_play(
+                    &voice.player,
+                    &buffer,
+                    &completion,
+                ))
+            }
+        });
+        if let Err(reason) = played {
+            log::warn!("a sound did not play: {reason}");
+            inner.reset();
         }
     }
 
@@ -588,20 +660,20 @@ impl Sounds {
 }
 
 impl Voice {
-    fn new(engine: &AnyObject) -> Option<Voice> {
-        let (player_cls, varispeed_cls) = (
-            class(c"AVAudioPlayerNode")?,
-            class(c"AVAudioUnitVarispeed")?,
-        );
+    fn new(engine: &AnyObject) -> Result<Voice, String> {
+        let (Some(player_cls), Some(varispeed_cls)) =
+            (class(c"AVAudioPlayerNode"), class(c"AVAudioUnitVarispeed"))
+        else {
+            return Err("AVAudioPlayerNode is not available".into());
+        };
         // SAFETY: AVAudioEngine's documented API.
         unsafe {
             let alloc: Allocated<AnyObject> = msg_send![player_cls, alloc];
             let player: Retained<AnyObject> = msg_send![alloc, init];
             let alloc: Allocated<AnyObject> = msg_send![varispeed_cls, alloc];
             let varispeed: Retained<AnyObject> = msg_send![alloc, init];
-            let _: () = msg_send![engine, attachNode: &*player];
-            let _: () = msg_send![engine, attachNode: &*varispeed];
-            Some(Voice {
+            caught(platform_apple_sound_attach(engine, &player, &varispeed))?;
+            Ok(Voice {
                 player,
                 varispeed,
                 format: None,
@@ -621,30 +693,28 @@ impl Voice {
     /// Connects the voice for buffers in `format` (the player to the
     /// varispeed, the varispeed to the engine's mixer, which converts), unless
     /// it already is.
-    fn connect(&mut self, engine: &AnyObject, format: Retained<AnyObject>) {
-        // SAFETY: AVAudioEngine's and AVAudioFormat's documented API.
+    fn connect(&mut self, engine: &AnyObject, format: Retained<AnyObject>) -> Result<(), String> {
+        // SAFETY: AVAudioFormat's documented API.
+        let same = self
+            .format
+            .as_ref()
+            .is_some_and(|f| unsafe { msg_send![f, isEqual: &*format] });
+        if same {
+            return Ok(());
+        }
+        // Until both connections are made.
+        self.format = None;
+        // SAFETY: the engine, its nodes and an AVAudioFormat.
         unsafe {
-            let same: bool = self
-                .format
-                .as_ref()
-                .is_some_and(|f| msg_send![f, isEqual: &*format]);
-            if same {
-                return;
-            }
-            if self.format.is_some() {
-                // The varispeed's input and output must have the same
-                // channel count: while its output is still connected with
-                // the previous format, connecting its input with another
-                // one raises kAudioUnitErr_FormatNotSupported (-10868) as an
-                // exception, which aborts the app.
-                let _: () = msg_send![engine, disconnectNodeOutput: &*self.varispeed];
-            }
-            let mixer: Retained<AnyObject> = msg_send![engine, mainMixerNode];
-            let _: () =
-                msg_send![engine, connect: &*self.player, to: &*self.varispeed, format: &*format];
-            let _: () = msg_send![engine, connect: &*self.varispeed, to: &*mixer, format: &*format];
+            caught(platform_apple_sound_connect(
+                engine,
+                &self.player,
+                &self.varispeed,
+                &format,
+            ))?;
         }
         self.format = Some(format);
+        Ok(())
     }
 }
 
@@ -684,7 +754,7 @@ fn should_set_ambient(category: &NSString) -> bool {
 /// CoreMedia's `CMTime`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-struct CMTime {
+pub(crate) struct CMTime {
     value: i64,
     timescale: i32,
     flags: u32,
@@ -710,7 +780,7 @@ impl CMTime {
     }
 
     /// The time, or `None` when invalid or indefinite (a live stream).
-    fn duration(&self) -> Option<Duration> {
+    pub(crate) fn duration(&self) -> Option<Duration> {
         if self.flags & 1 == 0 || self.flags & 0x10 != 0 || self.timescale <= 0 || self.value < 0 {
             None
         } else {
@@ -1143,7 +1213,7 @@ fn load(framework: &CStr) -> bool {
     loaded
 }
 
-fn av_foundation() -> bool {
+pub(crate) fn av_foundation() -> bool {
     static LOADED: OnceLock<bool> = OnceLock::new();
     *LOADED.get_or_init(|| load(c"/System/Library/Frameworks/AVFoundation.framework/AVFoundation"))
 }
@@ -1218,7 +1288,11 @@ mod tests {
     }
 
     fn silent_sound(frames: u32) -> Decoded {
-        let format = standard_format(48_000.0, 1);
+        silent_sound_with(frames, 1)
+    }
+
+    fn silent_sound_with(frames: u32, channels: u32) -> Decoded {
+        let format = standard_format(48_000.0, channels);
         let cls = class(c"AVAudioPCMBuffer").unwrap();
         // SAFETY: AVAudioPCMBuffer's API; standard_format is non-interleaved float PCM.
         unsafe {
@@ -1227,7 +1301,9 @@ mod tests {
                 msg_send![alloc, initWithPCMFormat: &*format, frameCapacity: frames];
             let _: () = msg_send![&buffer, setFrameLength: frames];
             let data: *const *mut f32 = msg_send![&buffer, floatChannelData];
-            ptr::write_bytes(*data, 0, frames as usize);
+            for channel in 0..channels as usize {
+                ptr::write_bytes(*data.add(channel), 0, frames as usize);
+            }
             Decoded { buffer, format }
         }
     }
@@ -1301,10 +1377,7 @@ mod tests {
         assert!(state.idle_since.is_none());
     }
 
-    /// The system pauses a player by itself (headphones unplugged, a call):
-    /// its state follows, and follows again when the system plays it on.
-    #[test]
-    fn a_pause_by_the_system_is_reported() {
+    fn empty_engine() -> nsh_engine::Engine {
         struct NoSink;
         impl nsh_engine::MountSink for NoSink {
             fn submit(&self, _batch: nsh_core::MountBatch) {}
@@ -1315,13 +1388,303 @@ mod tests {
             nsh_core::prelude::view()
         }
 
-        assert!(av_foundation());
-        let engine = nsh_engine::Engine::start(
+        nsh_engine::Engine::start(
             nsh_engine::EngineConfig::new(nsh_engine::App::Rust(nsh_engine::Root::of::<Empty>())),
             || nsh_core::ApproxTextEngine,
             NoSink,
         )
-        .expect("engine starts");
+        .expect("engine starts")
+    }
+
+    /// A mono CAF of 100 silent 16-bit samples that says it is at `rate` Hz.
+    fn caf(rate: f64) -> Vec<u8> {
+        let samples = [0u8; 200];
+        let mut caf = b"caff\0\x01\0\0desc".to_vec();
+        caf.extend(32i64.to_be_bytes());
+        caf.extend(rate.to_be_bytes());
+        caf.extend(b"lpcm");
+        // Flags, bytes and frames in a packet, channels, bits in a sample.
+        for field in [0u32, 2, 1, 1, 16] {
+            caf.extend(field.to_be_bytes());
+        }
+        caf.extend(b"data");
+        // The edit count comes before the samples.
+        caf.extend((4 + samples.len() as i64).to_be_bytes());
+        caf.extend([0; 4]);
+        caf.extend(samples);
+        caf
+    }
+
+    /// A WAV of `frames` silent frames of 8-bit samples.
+    fn wav(rate: u32, channels: u16, frames: u32) -> Vec<u8> {
+        let size = frames * u32::from(channels);
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + size).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0");
+        wav.extend(channels.to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * u32::from(channels)).to_le_bytes());
+        wav.extend(channels.to_le_bytes());
+        wav.extend(8u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(size.to_le_bytes());
+        wav.resize(wav.len() + size as usize, 0x80);
+        wav
+    }
+
+    /// Eight channels at 96 kHz for 5 s: under the core's limits as a file,
+    /// 3.84 MB, and as a length, but 15.36 MB decoded; at 192 kHz, 7.68 MB
+    /// and 30.72 MB.
+    fn surround(rate: u32) -> Vec<u8> {
+        wav(rate, 8, rate * 5)
+    }
+
+    fn decoded(bytes: &[u8], hint: &str) -> Result<(Decoded, AudioEvent), String> {
+        assert!(av_foundation());
+        autoreleasepool(|_| decode(bytes, hint, nsh_core::audio::MAX_SOUND_DURATION))
+    }
+
+    #[test]
+    fn a_caf_with_no_real_sample_rate_is_an_error() {
+        for rate in [
+            1e-25,
+            f64::MIN_POSITIVE,
+            0.5,
+            0.0,
+            -44_100.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let result = decoded(&caf(rate), "a.caf");
+            let error = result.err().unwrap_or_else(|| panic!("{rate:?} Hz loaded"));
+            eprintln!("{rate:?} Hz: {error}");
+        }
+        // The same file at a rate that is one loads.
+        let (_, event) = decoded(&caf(8000.0), "a.caf").unwrap();
+        assert_eq!(
+            event,
+            AudioEvent::Loaded {
+                duration: Duration::from_micros(12_500),
+                bytes: 400,
+                truncated: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_sound_is_decoded_to_one_frame_over_the_limit() {
+        let capacity = |decoded: &Decoded| -> u32 {
+            // SAFETY: AVAudioPCMBuffer's documented API.
+            unsafe { msg_send![&decoded.buffer, frameCapacity] }
+        };
+        const FRAME: u64 = 8 * 4;
+        let (sound, event) = decoded(&surround(192_000), "a.wav").unwrap();
+        let AudioEvent::Loaded {
+            bytes, truncated, ..
+        } = event
+        else {
+            panic!("{event:?}");
+        };
+        assert_eq!(bytes, MAX_DECODED_BYTES + FRAME);
+        assert!(!truncated, "it is no longer than the limit");
+        assert_eq!(u64::from(capacity(&sound)) * FRAME, bytes);
+
+        // Under it, all of it.
+        let (sound, event) = decoded(&surround(96_000), "a.wav").unwrap();
+        assert_eq!(capacity(&sound), 480_000);
+        assert_eq!(
+            event,
+            AudioEvent::Loaded {
+                duration: Duration::from_secs(5),
+                bytes: 480_000 * FRAME,
+                truncated: false,
+            }
+        );
+    }
+
+    /// Through the engine and the backend, as an app loads them.
+    #[test]
+    fn an_app_hears_why_a_sound_did_not_load() {
+        use std::sync::mpsc;
+
+        use nsh_core::{Command, MountBatch, MountItem, prelude::*};
+
+        static HEARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        #[component]
+        fn Loads() -> impl IntoElement {
+            spawn(async {
+                for bytes in [
+                    surround(192_000),
+                    caf(1e-25),
+                    caf(f64::NAN),
+                    wav(8000, 1, 8000),
+                ] {
+                    let heard = match load_sound(bytes).await {
+                        Ok(sound) => format!("{:?}", sound.duration()),
+                        Err(failure) => failure.error.as_str().to_owned(),
+                    };
+                    HEARD.lock().unwrap().push(heard);
+                }
+            });
+            view()
+        }
+
+        struct Forward(mpsc::Sender<AudioCommand>);
+        impl nsh_engine::MountSink for Forward {
+            fn submit(&self, batch: MountBatch) {
+                for item in batch.items {
+                    if let MountItem::Command {
+                        command: Command::Audio(command),
+                        ..
+                    } = item
+                    {
+                        let _ = self.0.send(command);
+                    }
+                }
+            }
+        }
+
+        assert!(av_foundation());
+        let (sender, commands) = mpsc::channel();
+        let mut config =
+            nsh_engine::EngineConfig::new(nsh_engine::App::Rust(nsh_engine::Root::of::<Loads>()));
+        config.environment.audio = true;
+        let engine =
+            nsh_engine::Engine::start(config, || nsh_core::ApproxTextEngine, Forward(sender))
+                .expect("engine starts");
+        let speaker = Speaker::default();
+        // No output device here.
+        speaker.sounds.loads().engine_asked = true;
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while HEARD.lock().unwrap().len() < 4 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a load never answered"
+            );
+            match commands.recv_timeout(Duration::from_millis(20)) {
+                Ok(next) => command(&speaker, &engine.control(), &next, None),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(error) => panic!("{error}"),
+            }
+        }
+        assert_eq!(
+            *HEARD.lock().unwrap(),
+            [
+                AudioError::QuotaExceeded.as_str(),
+                AudioError::Decode.as_str(),
+                AudioError::Decode.as_str(),
+                "1s",
+            ]
+        );
+    }
+
+    /// `afconvert` makes the sample: macOS only.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_aac_sound_loads() {
+        let dir = std::env::temp_dir().join(format!("nsh-aac-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("a.wav"), dir.join("a.m4a"));
+        std::fs::write(&from, wav(44_100, 2, 44_100)).unwrap();
+        let made = std::process::Command::new("/usr/bin/afconvert")
+            .args(["-f", "m4af", "-d", "aac"])
+            .args([&from, &to])
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let bytes = std::fs::read(&to).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let (_, event) = decoded(&bytes, "a.m4a").unwrap();
+        assert_eq!(
+            event,
+            AudioEvent::Loaded {
+                duration: Duration::from_secs(1),
+                bytes: 44_100 * 2 * 4,
+                truncated: false,
+            }
+        );
+    }
+
+    /// A play waits seconds, with `state`, for an output that does not
+    /// answer; the main thread's load must not wait with it.
+    #[test]
+    fn a_load_does_not_wait_for_a_play() {
+        assert!(av_foundation());
+        let engine = empty_engine();
+        let speaker = Speaker::default();
+        // No output device here.
+        speaker.sounds.loads().engine_asked = true;
+        let playing = speaker.sounds.state();
+        let bytes = nsh_core::image::ImageData::from(vec![0u8; 4]);
+        // Would never return.
+        speaker.load(
+            1,
+            &bytes,
+            "a.wav",
+            Duration::from_secs(1),
+            &engine.control(),
+        );
+        assert!(speaker.sounds.loads().decoding.contains(&1));
+        drop(playing);
+    }
+
+    /// AVFoundation raises an exception, which nothing else catches, when the
+    /// output went away under a voice: that play is silence, and the next one
+    /// starts over.
+    #[test]
+    fn a_play_that_raises_is_silent_and_the_next_one_plays() {
+        // On a disconnected node, a mono buffer raises when it is scheduled
+        // (the node's own format is stereo) and a stereo one at its play.
+        for channels in [1, 2] {
+            let speaker = Speaker::default();
+            let sounds = &speaker.sounds;
+            {
+                let mut state = sounds.state();
+                state.engine = Some(offline_engine());
+                state.sounds.insert(1, silent_sound_with(4800, channels));
+            }
+            sounds.play(1, 0.0, 1.0);
+            sounds.play(1, 0.0, 1.0);
+            let retired = {
+                let mut state = sounds.state();
+                assert_eq!(state.voices.len(), 2);
+                state.voices[0].stop();
+                let engine = state.engine.as_ref().unwrap();
+                // SAFETY: AVAudioEngine's documented API.
+                let _: () =
+                    unsafe { msg_send![engine, disconnectNodeOutput: &*state.voices[0].player] };
+                state.voices[1].serial
+            };
+
+            sounds.play(1, 0.0, 1.0);
+            {
+                let state = sounds.state();
+                assert!(state.voices.iter().all(|v| v.sound.is_none()));
+                assert!(!running(&state), "the next play starts the engine again");
+            }
+            // The completion of the voice stopped with it comes later.
+            sounds.completed(1, retired);
+
+            for index in 0..2 {
+                sounds.play(1, 0.0, 1.0);
+                let state = sounds.state();
+                assert!(running(&state));
+                assert_eq!(state.voices[index].sound, Some(1));
+                // SAFETY: AVAudioPlayerNode's documented API.
+                let playing: Bool = unsafe { msg_send![&state.voices[index].player, isPlaying] };
+                assert!(playing.as_bool());
+            }
+        }
+    }
+
+    /// The system pauses a player by itself (headphones unplugged, a call):
+    /// its state follows, and follows again when the system plays it on.
+    #[test]
+    fn a_pause_by_the_system_is_reported() {
+        assert!(av_foundation());
+        let engine = empty_engine();
         let mut settings = PlayerSettings::default();
         settings.volume = 0.0;
         let player = Player::new(1, "file:///none.wav", settings, None, engine.control());
@@ -1428,16 +1791,75 @@ mod tests {
         }
     }
 
+    /// The output of a Mac waking up briefly: the engine says it runs, but
+    /// its IO cycle does not come. Here a source node holds it for longer than
+    /// the 5 seconds a play waits.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a live audio output device"]
+    fn a_play_without_an_io_cycle_is_silent_and_the_next_one_plays() {
+        assert!(av_foundation());
+        let speaker = Speaker::default();
+        let sounds = &speaker.sounds;
+        {
+            let engine = make_engine().unwrap();
+            let held = Instant::now() + Duration::from_secs(7);
+            let format = standard_format(48_000.0, 1);
+            let render = RcBlock::new(
+                move |silence: NonNull<Bool>,
+                      _: *const std::ffi::c_void,
+                      _: u32,
+                      _: *mut std::ffi::c_void|
+                      -> i32 {
+                    std::thread::sleep(held.saturating_duration_since(Instant::now()));
+                    // SAFETY: the render block's out parameter.
+                    unsafe { silence.write(Bool::YES) };
+                    0
+                },
+            );
+            // SAFETY: AVAudioSourceNode's and AVAudioEngine's documented API.
+            unsafe {
+                let alloc: Allocated<AnyObject> =
+                    msg_send![class(c"AVAudioSourceNode").unwrap(), alloc];
+                let source: Retained<AnyObject> =
+                    msg_send![alloc, initWithFormat: &*format, renderBlock: &*render];
+                let mixer: Retained<AnyObject> = msg_send![&engine, mainMixerNode];
+                let _: () = msg_send![&engine, attachNode: &*source];
+                let _: () = msg_send![&engine, connect: &*source, to: &*mixer, format: &*format];
+            }
+            let mut state = sounds.state();
+            state.engine = Some(engine);
+            state.sounds.insert(1, silent_sound(9600));
+        }
+        let start = Instant::now();
+        sounds.queue.exec_sync(|| sounds.play(1, 0.0, 1.0));
+        eprintln!("without an IO cycle: {:?}", start.elapsed());
+        {
+            let state = sounds.state();
+            assert_eq!(state.voices[0].sound, None);
+            assert!(!running(&state));
+        }
+
+        let start = Instant::now();
+        sounds.queue.exec_sync(|| sounds.play(1, 0.0, 1.0));
+        assert_eq!(sounds.state().voices[0].sound, Some(1));
+        // Its completion comes once the output played it.
+        while sounds.state().voices[0].sound.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(5), "audio timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        eprintln!("the next play finished after {:?}", start.elapsed());
+    }
+
     #[test]
     fn a_voice_plays_sounds_with_another_channel_count_in_turn() {
         let engine = offline_engine();
         let mut voice = Voice::new(&engine).expect("a voice");
         let stereo = standard_format(44_100.0, 2);
         let mono = standard_format(24_000.0, 1);
-        voice.connect(&engine, stereo.clone());
-        // A failed reconnection raises an exception and aborts the process.
-        voice.connect(&engine, mono.clone());
-        voice.connect(&engine, stereo.clone());
+        voice.connect(&engine, stereo.clone()).expect("connects");
+        voice.connect(&engine, mono.clone()).expect("reconnects");
+        voice.connect(&engine, stereo.clone()).expect("and back");
         let format = voice.format.as_deref().expect("connected");
         // SAFETY: AVAudioFormat's documented API.
         let back: bool = unsafe { msg_send![format, isEqual: &*stereo] };

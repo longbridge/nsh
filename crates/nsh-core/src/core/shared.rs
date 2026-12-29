@@ -55,6 +55,13 @@
 //! over a view another move goes into. Views that clip it (a scroll view it is in, a
 //! parent with `overflow: hidden`) still do.
 //!
+//! A move interrupted (the pair changes places again on its way) goes on
+//! from where it shows. The core only knows where the old view was going, so
+//! the new one's move starts there, and a [`MountItem::FrameFrom`] tells the
+//! platform to start it as far off as the old one shows, at its speeds. The
+//! views in its content start as its old content showed: between their
+//! layouts at the sizes the old move goes from and to.
+//!
 //! A key is unique within its scope (`sharedScope`, `View::shared_scope`):
 //! the nearest scope set around a view, the view included, or none. Views
 //! pair, a hero finds its source and a zooming page its own, only with the
@@ -81,10 +88,10 @@ use rustc_hash::FxHashMap;
 
 use super::{Core, Key, Kind, NO_KEY, shared_layout::Content};
 use crate::{
-    HeroLink, LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, MountItem, NodeId,
-    SharedResize, Transition, TransitionProps,
+    FrameCarry, HeroLink, LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition,
+    MountItem, NodeId, SharedResize, Transition, TransitionProps,
     element::task::{Action, Task, act_after},
-    geometry::{Bounds, Point, Points, point, px, size},
+    geometry::{Axis, Bounds, Point, Points, Size, point, px, size},
     style::ViewStyle,
     text::TextEngine,
 };
@@ -129,8 +136,15 @@ impl Shared {
 #[derive(Debug)]
 struct Leaving {
     name: Arc<str>,
-    /// Where it showed in the window.
+    /// Where it showed in the window (once the move it makes ends).
     frame: Bounds<Points>,
+    /// The zoom it showed at there: that of the scroll views around it.
+    zoom: f32,
+    /// It leaves on its way: the size its content moves from, in its parent.
+    moved_from: Option<Size<Points>>,
+    /// What moves it: itself and the views around it on their way, each with
+    /// the zoom around that one.
+    movers: Movers,
     /// The views it was in (key and id), its parent first: for
     /// `sharedBounds`, the first still in the window after the commit
     /// holds it while it fades.
@@ -313,12 +327,17 @@ struct Moving {
     starts: FxHashMap<Key, (Point<Points>, bool)>,
     /// Where the views of their content start (their frames).
     content: FxHashMap<Key, Bounds<Points>>,
+    /// What moved the old view of each that starts on its way.
+    movers: FxHashMap<Key, Movers>,
     /// The `zIndex` each lifts its views to, by key (sorted), when there
     /// are several: the larger a view ends, the higher, and one starting
     /// inside another's pair and moving on its own higher than that one.
     lifts: Vec<(Key, i32)>,
     /// The `sharedBounds` pairs, crossfading once all have moved.
     fades: Vec<Fade>,
+    /// The moves going on with one interrupted ([`MountItem::FrameFrom`]):
+    /// what starts the batch.
+    carried: Vec<MountItem>,
 }
 
 impl Moving {
@@ -352,9 +371,15 @@ struct Holder {
     before: Option<NodeId>,
 }
 
+/// The views on their way that move a view, itself first when it is one,
+/// each with the zoom around it.
+type Movers = Vec<(NodeId, f32)>;
+
 /// A shared element moving: what it lifts until its timer fires.
 #[derive(Debug)]
 struct Move {
+    /// The size its content moves from.
+    from: Size<Points>,
     lifts: Vec<NodeId>,
     /// The released views of its `sharedBounds` pair, fading out: deleted
     /// when it settles.
@@ -572,8 +597,9 @@ impl<M: TextEngine> Core<M> {
             if !self.shared.heroes.is_empty() {
                 self.hero_keys_changed(NO_KEY, &name);
             }
-            if let Some(frame) = self.window_frame(k) {
+            if let Some((frame, zoom)) = self.window_frame_with_zoom(k, true) {
                 let id = self.nodes[k as usize].id;
+                let moved_from = self.shared.moving.get(&id).map(|m| m.from);
                 let mut ancestors = Vec::new();
                 let mut apart = Vec::new();
                 let mut a = self.nodes[k as usize].parent;
@@ -633,6 +659,9 @@ impl<M: TextEngine> Core<M> {
                 self.shared.leaving.push(Leaving {
                     name,
                     frame,
+                    zoom,
+                    moved_from,
+                    movers: self.movers(k),
                     ancestors,
                     key: k,
                     id,
@@ -866,7 +895,50 @@ impl<M: TextEngine> Core<M> {
                     .then_with(|| self.tree_order(a.key, b.key))
             });
         }
-        self.crossfades(fades, &moving);
+        self.crossfades(fades, &mut moving);
+        if !moving.carried.is_empty() {
+            // Before the changes they are about: the platform reads what
+            // moves before them.
+            self.mount.splice(0..0, moving.carried);
+        }
+    }
+
+    /// What moves `key`: itself and the views around it, those that are
+    /// shared elements on their way.
+    fn movers(&self, key: Key) -> Movers {
+        let mut movers = Vec::new();
+        if self.shared.moving.is_empty() {
+            return movers;
+        }
+        let mut k = key;
+        while k != NO_KEY && k != self.root {
+            let id = self.nodes[k as usize].id;
+            if self.shared.moving.contains_key(&id)
+                && let Some((_, zoom)) = self.window_frame_with_zoom(k, false)
+            {
+                movers.push((id, zoom));
+            }
+            k = self.nodes[k as usize].parent;
+        }
+        movers
+    }
+
+    /// [`Core::movers`] that still move `key` once the batch is applied: a
+    /// frame it gives one without an animation ends that one's move.
+    fn movers_after(&self, key: Key) -> Movers {
+        let mut movers = self.movers(key);
+        if movers.is_empty() {
+            return movers;
+        }
+        let mut animated = false;
+        for m in &self.mount {
+            match m {
+                MountItem::LayoutAnimation(a) => animated = a.update.is_some(),
+                MountItem::Frame { id, .. } if !animated => movers.retain(|(v, _)| v != id),
+                _ => {}
+            }
+        }
+        movers
     }
 
     /// How deep `key` is in the tree.
@@ -941,15 +1013,29 @@ impl<M: TextEngine> Core<M> {
         // within that one, which goes above its own siblings, and keeps
         // its place among the views next to it (as the text over a photo
         // stays over it).
-        let (start, carried) = match self.start_in_moving(parent, from, moving) {
-            Some(Some(start)) => (start, true),
+        let (start, carrier) = match self.start_in_moving(parent, from, moving) {
+            Some(Some((start, carrier))) => (start, Some(carrier)),
             // Scaled with the view it is in: it goes where that one's
             // content goes.
             Some(None) => return self.forget_leaving(old),
-            None => (window_to_parent(transform, from), false),
+            None => (window_to_parent(transform, from), None),
         };
-        if !finite(&start) || same_frame(&start, &target) {
+        // One on its way goes on even to where it was going. The view
+        // carrying it starts off by what moved that one's old view.
+        let around = match carrier {
+            Some(carrier) => moving.movers.get(&carrier).cloned().unwrap_or_default(),
+            None => self.movers_after(parent),
+        };
+        let into = transform.outer_zoom * transform.zoom;
+        let before = moving.carried.len();
+        carry_on(&mut moving.carried, id, &old, &old.movers, &around, into);
+        if !finite(&start) || (same_frame(&start, &target) && moving.carried.len() == before) {
+            moving.carried.truncate(before);
             return self.forget_leaving(old);
+        }
+        let zoom = old.zoom / into;
+        if !old.movers.is_empty() {
+            moving.movers.insert(key, old.movers.clone());
         }
         moving
             .starts
@@ -960,15 +1046,51 @@ impl<M: TextEngine> Core<M> {
         if resize == SharedResize::Layout
             && let Some(content) = self.shared_content(key, &moving.paired)
         {
+            // Interrupted, the old content shows between its layouts at the
+            // sizes its move goes from and to: so does this one's as it
+            // starts, by how far its bounds are.
+            let interrupted = old.moved_from.and_then(|from| {
+                let width = from.width.0 - old.frame.size.width.0 / old.zoom;
+                let height = from.height.0 - old.frame.size.height.0 / old.zoom;
+                let (side, way) = if width.abs() >= height.abs() {
+                    (Axis::Horizontal, width)
+                } else {
+                    (Axis::Vertical, height)
+                };
+                if way.abs() < 0.01 {
+                    return None;
+                }
+                let at = size(px(from.width.0 * zoom), px(from.height.0 * zoom));
+                Some((side, way, self.content_frames(&content, at)?))
+            });
             if let Some(frames) = self.content_frames(&content, start.size) {
                 // Only a shared element moving inside this one starts from
                 // these (`start_in_moving`).
                 let several = !moving.paired.is_empty();
-                for (v, at) in content.views.iter().zip(frames) {
+                for (i, (v, at)) in content.views.iter().zip(frames).enumerate() {
                     if several {
                         moving.content.insert(v.key, at);
                     }
-                    if !same_frame(&at, &v.frame) {
+                    let shown = interrupted
+                        .as_ref()
+                        .map(|(side, way, frames)| (*side, *way, frames[i]))
+                        .filter(|(.., from)| !same_frame(from, &at));
+                    if let Some((side, way, from)) = shown {
+                        moving.carried.push(MountItem::FrameFrom {
+                            id: v.id,
+                            from: old.id,
+                            by: FrameCarry {
+                                side: Some(side),
+                                rates: [
+                                    (from.origin.x.0 - at.origin.x.0) / way,
+                                    (from.origin.y.0 - at.origin.y.0) / way,
+                                    (from.size.width.0 - at.size.width.0) / way,
+                                    (from.size.height.0 - at.size.height.0) / way,
+                                ],
+                            },
+                        });
+                    }
+                    if shown.is_some() || !same_frame(&at, &v.frame) {
                         morph.push((v.id, at, v.frame));
                     }
                 }
@@ -979,6 +1101,13 @@ impl<M: TextEngine> Core<M> {
         // pair's at once, then moves to its own, and the batch's layout
         // animation resumes after it.
         let before = self.current_layout_animation();
+        // A view with nothing of its own to show gets one of the platform's
+        // all the same (`flatten.rs`): the move is that view's, for the next
+        // to go on with.
+        let style = self.mounted_view_style(key);
+        if *style == ViewStyle::default() {
+            self.mount.push(MountItem::ViewStyle { id, style });
+        }
         if morph.is_empty() {
             self.mount
                 .retain(|m| !matches!(m, MountItem::Frame { id: f, .. } if *f == id));
@@ -1023,9 +1152,27 @@ impl<M: TextEngine> Core<M> {
         let to = self
             .window_frame_unclipped(key)
             .unwrap_or_else(|| parent_to_window(transform, target));
-        let path = (!carried).then(|| union(&from, &to));
+        let path = carrier.is_none().then(|| union(&from, &to));
         let z = moving.z(key);
-        self.lift_shared(key, id, path, z, &transition);
+        // Its content moves from its layout at the start; along a side the
+        // bounds were going to anyway, from where they came.
+        let came = |start: Points, target: Points, from: Option<Points>| match from {
+            Some(from) if (start.0 - target.0).abs() < 0.01 => px(from.0 * zoom),
+            _ => start,
+        };
+        let from = size(
+            came(
+                start.size.width,
+                target.size.width,
+                old.moved_from.map(|s| s.width),
+            ),
+            came(
+                start.size.height,
+                target.size.height,
+                old.moved_from.map(|s| s.height),
+            ),
+        );
+        self.lift_shared(key, id, from, path, z, &transition);
         // Its pair's old view moves onto its bounds while it fades, once
         // every move of the commit has lifted its views (`crossfades`); a
         // shared element's corners go from its pair's to its own.
@@ -1045,7 +1192,7 @@ impl<M: TextEngine> Core<M> {
 
     /// The `sharedBounds` pairs of the commit crossfade, after every move
     /// lifted its views: no lift puts a view back over an old one.
-    fn crossfades(&mut self, fades: Vec<Fade>, moving: &Moving) {
+    fn crossfades(&mut self, fades: Vec<Fade>, moving: &mut Moving) {
         for f in fades {
             let fading = self.crossfade(f.key, f.id, &f.old, f.bounds, f.transition, moving);
             self.forget_leaving(f.old);
@@ -1067,13 +1214,13 @@ impl<M: TextEngine> Core<M> {
     /// its content starts at. `None` when none around it moves (or a scroll
     /// view between them is zoomed): its parent stays where it is.
     /// `Some(None)` when that view scales its content: this one is scaled
-    /// with it and does not move on its own.
+    /// with it and does not move on its own. Else where, and that view.
     fn start_in_moving(
         &self,
         parent: Key,
         from: Bounds<Points>,
         moving: &Moving,
-    ) -> Option<Option<Bounds<Points>>> {
+    ) -> Option<Option<(Bounds<Points>, Key)>> {
         if moving.starts.is_empty() {
             return None;
         }
@@ -1110,10 +1257,11 @@ impl<M: TextEngine> Core<M> {
             }
             k = up;
         }
-        Some(Some(Bounds {
+        let start = Bounds {
             origin: point(px(from.origin.x.0 - x), px(from.origin.y.0 - y)),
             size: from.size,
-        }))
+        };
+        Some(Some((start, k)))
     }
 
     /// Shared element `id`'s corners go from its pair's (`old`) to its own
@@ -1231,12 +1379,15 @@ impl<M: TextEngine> Core<M> {
             };
             let Ok(sk) = self.key(source) else { continue };
             // Showing: one scrolled away pairs with nothing.
-            let Some(frame) = self.window_frame(sk) else {
+            let Some((frame, zoom)) = self.window_frame_with_zoom(sk, true) else {
                 continue;
             };
             virtual_leaving.push(Leaving {
                 name,
                 frame,
+                zoom,
+                moved_from: self.shared.moving.get(&source).map(|m| m.from),
+                movers: self.movers(sk),
                 ancestors: Vec::new(),
                 key: sk,
                 id: source,
@@ -1284,7 +1435,7 @@ impl<M: TextEngine> Core<M> {
         self.shared.heroes.contains(&page).then_some(page)
     }
 
-    /// Shared element `key` (`id`) starts moving with `transition` across
+    /// Shared element `key` (`id`) starts moving from the size `from` with `transition` across
     /// `path` (in the window): it and the views it is in that `path` goes
     /// out of go above their siblings until it settles; with no `path`,
     /// none does (it moves inside another shared element that goes above). A view holding the
@@ -1298,6 +1449,7 @@ impl<M: TextEngine> Core<M> {
         &mut self,
         key: Key,
         id: NodeId,
+        from: Size<Points>,
         path: Option<Bounds<Points>>,
         z: i32,
         transition: &LayoutTransition,
@@ -1337,6 +1489,7 @@ impl<M: TextEngine> Core<M> {
         self.shared.moving.insert(
             id,
             Move {
+                from,
                 lifts,
                 fading: Vec::new(),
                 _settled: settled,
@@ -1405,7 +1558,7 @@ impl<M: TextEngine> Core<M> {
         old: &Leaving,
         bounds: Bounds<Points>,
         transition: LayoutTransition,
-        moving: &Moving,
+        moving: &mut Moving,
     ) -> Vec<NodeId> {
         let to = self.mounted_view_style(key);
         let over = (old.opaque && self.covers_its_bounds(key, &to))
@@ -1633,7 +1786,7 @@ impl<M: TextEngine> Core<M> {
         old: &Leaving,
         over: Option<Holder>,
         key: Key,
-        moving: &Moving,
+        moving: &mut Moving,
         bounds: Bounds<Points>,
         transition: LayoutTransition,
     ) -> Option<(Vec<NodeId>, bool)> {
@@ -1672,6 +1825,11 @@ impl<M: TextEngine> Core<M> {
         if !finite(&start) || !finite(&end) {
             return None;
         }
+        // On its way, it goes on from where it shows in there: with what
+        // moves it that does not move the view holding it.
+        let around = self.movers_after(host.key);
+        let into = transform.outer_zoom * transform.zoom;
+        carry_on(&mut moving.carried, old.id, old, &old.movers, &around, into);
         // Its content, laid out at the size it moves to, moves there from
         // its own layout as it fades.
         let mut morph = Vec::new();
@@ -1827,8 +1985,9 @@ impl<M: TextEngine> Core<M> {
         keyed
             .filter(|&k| self.shared_scope(k).map(|s| &**s) == scope)
             .filter_map(|k| {
-                // Laid out (a view scrolled away still counts: the page
-                // zooms back into it once the system scrolls it in).
+                // Laid out; visibility and clipping are checked at transition
+                // time by the backend so a view scrolled back in before pop
+                // still zooms, while one out of sight falls back to center.
                 self.window_frame_unclipped(k)?;
                 Some((below(k)?, std::cmp::Reverse(k), k))
             })
@@ -2225,12 +2384,6 @@ impl<M: TextEngine> Core<M> {
         self.nodes[self.root as usize].id
     }
 
-    /// Where `key` shows in the window: `None` when it does not (not laid
-    /// out, a spare list cell, scrolled out of its viewport).
-    fn window_frame(&self, key: Key) -> Option<Bounds<Points>> {
-        self.window_frame_in(key, true)
-    }
-
     /// `frame`, in the window, in the coordinates of `parent`'s children
     /// (through its scroll offset and zoom when it scrolls): `None` once
     /// it is not laid out. Tests cover the inverse directly; production
@@ -2242,7 +2395,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// How `parent` projects its children's frames into the window,
-    /// exactly as [`Core::window_frame_in`] applies them.
+    /// exactly as [`Core::window_frame_with_zoom`] applies them.
     fn parent_transform(&self, parent: Key) -> Option<ParentTransform> {
         if parent == NO_KEY || parent == self.root {
             return Some(ParentTransform {
@@ -2278,17 +2431,15 @@ impl<M: TextEngine> Core<M> {
     /// Where `key`'s frame lies in the window, its viewports not cutting
     /// it (the coordinates its children are placed in).
     pub(super) fn window_frame_unclipped(&self, key: Key) -> Option<Bounds<Points>> {
-        self.window_frame_in(key, false)
-    }
-
-    fn window_frame_in(&self, key: Key, clip: bool) -> Option<Bounds<Points>> {
-        self.window_frame_with_zoom(key, clip)
+        self.window_frame_with_zoom(key, false)
             .map(|(frame, _)| frame)
     }
 
-    /// [`Core::window_frame_in`], with the product of the zoom scales it
-    /// applied (those of the scroll views around `key`, `key` itself not
-    /// included: its children's coordinates are inside it).
+    /// Where `key` lies in the window, with the product of the zoom scales
+    /// that applied (those of the scroll views around `key`, `key` itself not
+    /// included: its children's coordinates are inside it). `None` when it
+    /// does not show: not laid out, a spare list cell, or, with `clip`,
+    /// scrolled out of its viewport.
     fn window_frame_with_zoom(&self, key: Key, clip: bool) -> Option<(Bounds<Points>, f32)> {
         let node = &self.nodes[key as usize];
         if !node.created || node.spare || !valid(&node.frame) {
@@ -2326,6 +2477,40 @@ impl<M: TextEngine> Core<M> {
             k = n.parent;
         }
         Some((frame, zoom))
+    }
+}
+
+/// View `id`, placed where `old` is laid out in a view at zoom `into`,
+/// starts where `old` shows: off by what moves it (`movers`), less what moves
+/// the view `id` is in just as much (`around`).
+fn carry_on(
+    out: &mut Vec<MountItem>,
+    id: NodeId,
+    old: &Leaving,
+    movers: &[(NodeId, f32)],
+    around: &[(NodeId, f32)],
+    into: f32,
+) {
+    let mut carry = |&(from, zoom): &(NodeId, f32), sign: f32| {
+        let rate = sign * zoom / into;
+        // Another view's move only takes it along.
+        let sized = if from == old.id { rate } else { 0.0 };
+        out.push(MountItem::FrameFrom {
+            id,
+            from,
+            by: FrameCarry {
+                side: None,
+                rates: [rate, rate, sized, sized],
+            },
+        });
+    };
+    let only_in = |a: &(NodeId, f32), b: &[(NodeId, f32)]| !b.iter().any(|(id, _)| *id == a.0);
+    // Its own move first: its speed is the one kept when several differ.
+    for m in movers.iter().filter(|m| only_in(m, around)) {
+        carry(m, 1.0);
+    }
+    for m in around.iter().filter(|m| only_in(m, movers)) {
+        carry(m, -1.0);
     }
 }
 

@@ -556,7 +556,15 @@ mod tests {
     use super::*;
 
     fn engine() -> DWriteTextEngine {
-        DWriteTextEngine::new(ui_family())
+        engine_in(ui_family())
+    }
+
+    /// An engine whose clock stands still, so that no text it keeps expires
+    /// in a test that a slow runner holds up.
+    fn engine_in(family: Arc<str>) -> DWriteTextEngine {
+        let engine = DWriteTextEngine::new(family);
+        engine.set_hot_reflow_clock(Instant::now());
+        engine
     }
 
     fn style(size: f32) -> ResolvedTextStyle {
@@ -1093,6 +1101,8 @@ mod tests {
         ));
         for (n, (name, t, alignments)) in corpus.iter().enumerate() {
             for j in 0..4 {
+                // For one stream, not the whole test, which others would wait for.
+                let _fonts = hold_fonts();
                 let k = n * 4 + j;
                 let (align, mut width, (writing_direction, rtl), indent) = setting(k);
                 let mut t = AttributedText {
@@ -1174,12 +1184,10 @@ mod tests {
     /// spans alters OpenType `kern` for subsequent paragraphs in `Segoe UI`).
     #[test]
     fn a_grown_text_with_baseline_shift_sets_unshifted_tails_as_whole() {
+        let _fonts = hold_fonts();
         // Pin Segoe UI so the `Wa` kerning pair is exercised on non-en-US
         // Windows hosts whose system UI font differs from CI's.
-        let (cached, whole) = (
-            DWriteTextEngine::new("Segoe UI".into()),
-            DWriteTextEngine::new("Segoe UI".into()),
-        );
+        let (cached, whole) = (engine_in("Segoe UI".into()), engine_in("Segoe UI".into()));
         let (_, t, alignments) = corpus(2200)
             .into_iter()
             .find(|(name, _, _)| *name == "shifts and padding")
@@ -1228,6 +1236,7 @@ mod tests {
     /// which the same text prepared again keeps.
     #[test]
     fn a_text_seen_first_is_typeset_whole() {
+        let _fonts = hold_fonts();
         let (cached, whole) = (engine(), engine());
         let none = AttachmentAlignments::default();
         let line = "Some words on a line.\n";
@@ -1262,6 +1271,7 @@ mod tests {
     /// nothing: it is typeset whole.
     #[test]
     fn a_text_that_did_not_grow_is_typeset_whole() {
+        let _fonts = hold_fonts();
         let whole = engine();
         let none = AttachmentAlignments::default();
         let line = "Some words on a line.\n";
@@ -1305,6 +1315,7 @@ mod tests {
     /// offset on the line it ends upstream and on the next downstream.
     #[test]
     fn a_caret_at_a_seam_is_on_the_line_the_paragraph_starts() {
+        let _fonts = hold_fonts();
         let (cached, whole) = (engine(), engine());
         let line = "A sentence long enough to wrap a few times at this width.\n";
         let t = plain_text(line.repeat(40));
@@ -1381,23 +1392,12 @@ mod tests {
         let shares = |a: &[Rc<Paragraphs>], b: &[Rc<Paragraphs>]| {
             a.iter().any(|a| b.iter().any(|b| Rc::ptr_eq(a, b)))
         };
-        // A parallel test's register_font may move the generation: take a pair it did not split.
-        let second = loop {
-            let generation = font_generation();
-            let (_, first, second) = (pieces(1100), pieces(1200), pieces(1300));
-            if font_generation() == generation {
-                assert!(shares(&first, &second));
-                break second;
-            }
-        };
+        // Registers alone: a parallel test's font would drop them too.
+        let _fonts = hold_fonts_exclusive();
+        let (_, first, second) = (pieces(1100), pieces(1200), pieces(1300));
+        assert!(shares(&first, &second));
         FONT_GENERATION.fetch_add(1, Ordering::Release);
-        let third = loop {
-            let generation = font_generation();
-            let (_, third) = (pieces(1400), pieces(1500));
-            if font_generation() == generation {
-                break third;
-            }
-        };
+        let (_, third) = (pieces(1400), pieces(1500));
         assert!(!third.is_empty() && !shares(&second, &third));
     }
 
@@ -1405,6 +1405,7 @@ mod tests {
     /// paragraphs or 16 Ki units, laid out as the text typeset whole.
     #[test]
     fn a_new_width_merges_the_kept_paragraphs_into_chunks() {
+        let _fonts = hold_fonts();
         let (cached, whole) = (engine(), engine());
         let none = AttachmentAlignments::default();
         for (line, count, chunks) in [(40, 300, [256, 43, 0]), (100, 400, [163, 163, 73])] {
@@ -1439,6 +1440,7 @@ mod tests {
 
     #[test]
     fn english_text_grows_with_arabic_paragraph() {
+        let _fonts = hold_fonts();
         let (cached, whole) = (engine(), engine());
         let none = AttachmentAlignments::default();
         let base = "Some English words on a line.\n".repeat(40);

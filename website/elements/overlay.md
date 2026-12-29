@@ -122,12 +122,27 @@ limit its height:
 An overlay limited this way still chooses its side at its full size: when its content grows past the room below, or it
 opens again with that room still set, it goes above as soon as it fits there whole, and `available` tells the new room.
 
+An overlay is placed by its anchor's layout and the scrolling of the scroll views around it. Two things that move a view
+on screen do not count: a transform such as `translate`, on the anchor or on a view around it, and the shift of a stuck
+`sticky` view or sticky list row. The overlay opens where the anchor would be without them.
+
+To move an anchor, change its layout, for example `top` on an absolutely positioned view. If it has to move by a
+transform, pass `anchor` the `Bounds` where it is drawn instead of the view:
+
+- `measure()` leaves the transform out as well, so add the offset to its result yourself.
+  In a zoomed scroll view its size is the one before the zoom: multiply it by the `zoomScale` that `onScroll` reports,
+  and the offset too when the transform is inside that scroll view.
+- The overlay stays at those `Bounds`. Pass new ones when the view scrolls or moves.
+- A press on the view is then a press outside. A trigger that toggles the overlay closes it in `onPressOutside` and opens
+  it again in its own `onPress`.
+
 ## Dismissing
 
 An overlay reports what usually closes a popup and leaves the decision to you:
 
 - `onPressOutside` fires when a finger or a mouse button goes down outside the overlay, its anchor and the overlays
-  inside it. The press goes on to what is under it.
+  inside it. The press goes on to what is under it. A right click does not: see
+  [Keep the context menus around a panel](#keep-the-context-menus-around-a-panel).
 - `onCancel` fires on Escape, the Android back button and VoiceOver's escape gesture on iOS, for the top overlay that
   listens to it only, in the window where the key is pressed: each window of the app's own closes its own overlays. It
   takes them before the pages and `BackHandler`. A [Dialog](./dialog.md) opened above the overlay takes them first;
@@ -145,6 +160,97 @@ the back button go to what is under it, as if it were already gone.
   …
 </Overlay>
 ```
+
+### Keep the context menus around a panel
+
+While an open overlay listens to `onPressOutside`, a right click outside it does not reach the view under the pointer.
+That view hears no `onContextMenu`. A menu needs this: the first click closes the menu and opens nothing else.
+
+A panel beside a list does not. To close the panel and open a row's menu in one click, leave `onPressOutside` out.
+Listen on the content around the panel instead:
+
+```tsx tabs
+import { Overlay, signal, Text, View } from "nsh";
+import { Menu } from "nsh/desktop";
+
+function Files(props: { names: string[] }) {
+  const open = signal(true);
+  const close = () => open.set(false);
+  return (
+    <View class="flex-1 flex-row">
+      <View class="flex-1" onTouchStartCapture={close} onContextMenu={close}>
+        <Each of={props.names}>
+          {(name) => (
+            <View
+              onContextMenu={(e) => {
+                close();
+                Menu.popup([{ label: `Rename ${name()}` }], e.pagePosition);
+              }}
+            >
+              <Text>{name()}</Text>
+            </View>
+          )}
+        </Each>
+      </View>
+      <If when={open()}>
+        <View class="w-64">
+          <Text>Details</Text>
+          <Overlay onCancel={close} />
+        </View>
+      </If>
+    </View>
+  );
+}
+```
+
+```rust tabs
+use nsh_core::{
+    TouchPhase,
+    element::{
+        TouchEvent,
+        desktop::{MenuItem, popup_menu_at},
+    },
+    prelude::*,
+};
+
+fn files(names: Vec<String>) -> impl IntoElement {
+    let open = signal(true);
+    view()
+        .flex_1()
+        .flex_row()
+        .child(
+            view()
+                .flex_1()
+                .on_touch(move |e: &TouchEvent| {
+                    if e.phase == TouchPhase::Start {
+                        open.set(false);
+                    }
+                })
+                .on_context_menu(move |_: &ContextMenuEvent| open.set(false))
+                .children(names.into_iter().map(move |name| {
+                    let rename = format!("Rename {name}");
+                    view()
+                        .on_context_menu(move |e: &ContextMenuEvent| {
+                            open.set(false);
+                            let _ = popup_menu_at(vec![MenuItem::new(rename.clone())], e.page_position);
+                        })
+                        .child(text(name))
+                })),
+        )
+        .child(when(move || open.get(), move || {
+            view()
+                .w(px(256.0))
+                .child(text("Details"))
+                .child(overlay().on_cancel(move || open.set(false)))
+        }))
+}
+```
+
+- `onTouchStartCapture` (Rust: `.on_touch(..)`) hears a finger or the primary mouse button, and the press still reaches
+  the row. The event's `pageX` and `pageY` tell where it went down.
+- A right click sends no touch, and only the nearest view with `onContextMenu` hears it. Each row therefore closes the
+  panel itself, and the content's own handler hears right clicks beside the rows.
+- The empty overlay hears Escape and back. Without `onPressOutside`, it does not hold back right clicks.
 
 ## Props
 
@@ -178,8 +284,8 @@ It also takes the [common props](./index.md#common-props) of a view.
   shows in a popup window of its own over the window, so it reaches past the window's edges to the edges of the
   screen, as the system's menus do. It keeps everything else of the window's: the window keeps the keyboard focus,
   and presses, the wheel and the pointer's position are the window's at the same place. A press on the window's
-  title bar or in another app is outside it (`onPressOutside`). Its shadow and rounded corners show over what is
-  behind it, and presses on its shadow reach what is below.
+  title bar or in another app is outside it (`onPressOutside`), and switching to another window or app counts as
+  one. Its shadow and rounded corners show over what is behind it, and presses on its shadow reach what is below.
 - On Linux the compositor places the popup, as it places the system's menus: NSH asks for the side and alignment
   you gave, and the compositor flips or slides the popup to keep it on screen; `onPosition` reports where it went.
   On an X11 desktop without a compositing manager, which cannot show a popup's see-through shadow, overlays stay

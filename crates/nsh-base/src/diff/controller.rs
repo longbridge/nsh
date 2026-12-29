@@ -12,6 +12,7 @@ use std::{
 
 use nsh_core::{
     element::Style,
+    platform::FontScaling,
     prelude::*,
     selection::{DocumentLine, SelectionDocument},
 };
@@ -562,10 +563,12 @@ impl State {
         self.split = options.layout == Layout::Split;
         self.documents = Default::default();
         self.rows = if self.files.any() {
-            let headers =
-                self.files.count() > 1 || props.render_file_header.get_untracked().is_some();
-            self.files
-                .rows(&self.old.text, &self.new.text, options.layout, headers)
+            self.files.rows(
+                &self.old.text,
+                &self.new.text,
+                options.layout,
+                props.render_file_header.get_untracked().is_some(),
+            )
         } else {
             layout::rows(
                 &self.model,
@@ -604,7 +607,7 @@ impl State {
                         Some(_) => count(&self.new, *new) as u32,
                         None => count(&self.old, *old) as u32,
                     },
-                    Row::Separator { .. } | Row::File { .. } => 1,
+                    Row::Separator { .. } | Row::File { .. } | Row::Summary { .. } => 1,
                 })
                 .collect()
         };
@@ -1193,15 +1196,15 @@ impl State {
 /// (`fontScale`; a terminal's Cells stay as they are). Columns, rows and the
 /// sides' widths are measured in it, so a line fits the box it is drawn in.
 fn drawn_font(family: SharedString, size: Points, line_height: Points) -> Font {
-    let scale = match crate::terminal::is_terminal() {
-        true => 1.0,
-        false => nsh_core::element::font_scale(),
+    let scaling = match crate::terminal::is_terminal() {
+        true => FontScaling::NONE,
+        false => nsh_core::element::font_scaling(),
     };
     Font {
         family,
-        size: size * scale,
+        size: scaling.drawn(size),
         weight: FontWeight::NORMAL,
-        line_height: crate::terminal::row_height(line_height * scale),
+        line_height: crate::terminal::row_height(line_height * scaling.multiplier(size)),
     }
 }
 

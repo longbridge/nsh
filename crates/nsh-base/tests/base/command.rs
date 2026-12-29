@@ -820,3 +820,171 @@ fn render_item_content_is_held_to_its_row() {
         );
     }
 }
+
+#[derive(Clone, PartialEq, Props)]
+struct ToggleSearchableProps {
+    auto_focus: bool,
+}
+
+#[component]
+fn ToggleSearchable(props: ToggleSearchableProps) -> impl IntoElement {
+    let searchable = signal(false);
+    let highlighted = signal(SharedString::from("none"));
+    let log = signal(Vec::<String>::new());
+    let r = component_ref::<nsh_base::Command>();
+    on_key("f10", move |_| {
+        if let Some(api) = r.api::<CommandApi>() {
+            api.focus();
+        }
+    });
+    on_key("f12", move |_| searchable.update(|s| *s = !*s));
+    view()
+        .child(
+            command()
+                .test_id("palette")
+                .app_class("bg-[#111111] focus:bg-[#ff0000]")
+                .items(commands())
+                .searchable(move || searchable.get())
+                .auto_focus(props.auto_focus)
+                .placeholder("Type a command")
+                .on_highlight_change(move |id: &Option<SharedString>| {
+                    highlighted.set(id.clone().unwrap_or_else(|| "none".into()));
+                })
+                .on_select(move |id: &SharedString| log.update(|l| l.push(format!("select={id}"))))
+                .on_cancel(move || log.update(|l| l.push("cancel".into())))
+                .component_ref(&r)
+                .w(px(300.0))
+                .h(px(300.0)),
+        )
+        .child(text(move || format!("searchable:{}", searchable.get())))
+        .child(text(move || format!("highlighted:{}", highlighted.get())))
+        .child(text(move || format!("log:{}", log.get().join(" "))))
+}
+
+#[test]
+fn switching_to_searchable_clears_root_focus() {
+    const FOCUSED_BG: Color = Color(0xff0000ff);
+    let last_bg = Arc::new(Mutex::new(Color::TRANSPARENT));
+    let into = last_bg.clone();
+    let mut app = launch(nsh_testing::windowed_root_with::<ToggleSearchable>(|| {
+        ToggleSearchableProps { auto_focus: false }
+    }));
+    see(&mut app, "searchable:false");
+    let root_id = app.screen().id("id:palette").unwrap();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::ViewStyle { id, style } = item
+                && *id == root_id
+            {
+                *into.lock().unwrap() = style.background_color;
+            }
+        }
+    });
+
+    // Focus the non-searchable command root and move the highlight.
+    key(&mut app, "f10");
+    key(&mut app, "down");
+    see(&mut app, "highlighted:open");
+    assert_eq!(*last_bg.lock().unwrap(), FOCUSED_BG);
+
+    // Turn `searchable` on (without `autoFocus`): the root is no longer a
+    // focus stop, so it drops its focus style and releases key focus.
+    key(&mut app, "f12");
+    see(&mut app, "searchable:true");
+    see(&mut app, "Type a command");
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert_ne!(
+        *last_bg.lock().unwrap(),
+        FOCUSED_BG,
+        "unfocusable root must not keep its focus: style"
+    );
+
+    // Turning `searchable` back off must not resurrect stale root key bindings
+    // until the command is focused again.
+    key(&mut app, "f12");
+    see(&mut app, "searchable:false");
+    key(&mut app, "down");
+    key(&mut app, "p");
+    key(&mut app, "enter");
+    key(&mut app, "escape");
+    app.idle(Duration::from_millis(50)).unwrap();
+    see(&mut app, "highlighted:open");
+    assert_eq!(log(&app), "");
+
+    // Focusing it again restores normal keyboard navigation.
+    key(&mut app, "f10");
+    key(&mut app, "down");
+    see(&mut app, "highlighted:calendar");
+
+    // With `autoFocus`, switching to `searchable` still lets the newly mounted
+    // search field take focus cleanly.
+    let mut auto_app = launch(nsh_testing::windowed_root_with::<ToggleSearchable>(|| {
+        ToggleSearchableProps { auto_focus: true }
+    }));
+    see(&mut auto_app, "searchable:false");
+    key(&mut auto_app, "f10");
+    key(&mut auto_app, "down");
+    see(&mut auto_app, "highlighted:open");
+    key(&mut auto_app, "f12");
+    see(&mut auto_app, "searchable:true");
+    key(&mut auto_app, "down");
+    see(&mut auto_app, "highlighted:calendar");
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct PaddedProps {}
+
+/// 40 commands in a 200 pt box whose list has a padding of 8 pt.
+#[component]
+fn Padded(_props: PaddedProps) -> impl IntoElement {
+    view().child(
+        command()
+            .items(
+                (0..40)
+                    .map(|i| CommandItem::new(format!("{i}"), format!("Item {i}")))
+                    .collect::<Vec<_>>(),
+            )
+            .searchable(false)
+            .accessibility_label("Commands")
+            .list_class("py-2")
+            .w(px(300.0))
+            .h(px(200.0)),
+    )
+}
+
+/// The keys reach the first and the last row with the list's padding, as a
+/// wheel to the end does.
+#[test]
+fn the_first_and_last_rows_come_into_view_with_the_lists_padding() {
+    let mut app = launch(nsh_testing::windowed_root_with::<Padded>(|| PaddedProps {}));
+    app.wait_for("role:option[Item 0]").unwrap();
+    let bounds = |s: &nsh_testing::Screen, selector: &str| {
+        s.layout(selector).unwrap().map(|layout| layout.bounds)
+    };
+    key(&mut app, "tab");
+    // Up wraps around to the last row, Down back to the first.
+    key(&mut app, "up");
+    app.wait_until(
+        "the padding under the last row",
+        Duration::from_secs(5),
+        |s| {
+            let list = bounds(s, "role:listbox").unwrap();
+            bounds(s, "role:option[Item 39]").is_some_and(|row| {
+                let gap = list.origin.y + list.size.height - row.origin.y - row.size.height;
+                (gap.0 - 8.0).abs() < 0.5
+            })
+        },
+    )
+    .unwrap();
+    key(&mut app, "down");
+    app.wait_until(
+        "the padding over the first row",
+        Duration::from_secs(5),
+        |s| {
+            let list = bounds(s, "role:listbox").unwrap();
+            bounds(s, "role:option[Item 0]")
+                .is_some_and(|row| (row.origin.y.0 - list.origin.y.0 - 8.0).abs() < 0.5)
+        },
+    )
+    .unwrap();
+}

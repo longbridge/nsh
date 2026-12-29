@@ -33,6 +33,9 @@ impl<M: TextEngine> Core<M> {
     /// [`Core::commit`] without counting it.
     pub(super) fn commit_items(&mut self) -> Option<MountBatch> {
         self.start_laps();
+        if !self.components.parted.is_empty() {
+            self.release_parted();
+        }
         self.measure_cache.commit_seq += 1;
         self.attachments_fitted.clear();
         self.flush_detached_all();
@@ -95,6 +98,10 @@ impl<M: TextEngine> Core<M> {
         if !self.outer_asked.is_empty() {
             self.send_outer_scrolls();
         }
+        // Once the rounds made the views of a hot update.
+        if self.hot_focus.is_some() && self.keep_hot_focus() {
+            self.commit_round(&mut commit_anchors);
+        }
         // What mounted in the rounds listens already.
         let quit = self.sync_quit_requests();
         self.lap(Phase::Lists);
@@ -111,6 +118,9 @@ impl<M: TextEngine> Core<M> {
                 self.flush_dirty();
             }
         }
+        // Before the shared elements pair: an old view that fades out on its
+        // way from such a cell does so with an animation of its own.
+        self.drop_left_rows();
         // The shared elements pair once the commit is laid out: the copies
         // of their content laid out at their other ends take the states
         // equal texts shared in its rounds.
@@ -127,6 +137,9 @@ impl<M: TextEngine> Core<M> {
             self.send_zoom_sources();
         }
         self.ready_focused();
+        if std::mem::take(&mut self.disabled_focus) {
+            self.blur_disabled_input();
+        }
         self.split_scoped_frames();
         self.mark_shader_inputs();
         if !self.transition_starts.is_empty() {
@@ -209,6 +222,22 @@ impl<M: TextEngine> Core<M> {
         self.tree_order_on_restack = enabled;
     }
 
+    /// Leave the release of a large page a view replaces to the next commit,
+    /// so that the page in its place is not kept waiting for it. Whoever sets
+    /// it commits again once it sent a batch while
+    /// [`Self::has_parted_pages`].
+    #[doc(hidden)]
+    pub fn set_page_parting(&mut self, enabled: bool) {
+        self.components.parts_pages = enabled;
+    }
+
+    /// Whether the last commit left pages to release
+    /// ([`Self::set_page_parting`]).
+    #[doc(hidden)]
+    pub fn has_parted_pages(&self) -> bool {
+        !self.components.parted.is_empty()
+    }
+
     /// Mount the states views show as parts of a control
     /// ([`MountItem::ProjectStates`]: a list's highlighted option, the
     /// code input's next cell) for a platform that marks them itself, as
@@ -285,15 +314,30 @@ impl<M: TextEngine> Core<M> {
         // Platforms animate the frames, insertions and removals that follow
         // in the batch; ops may already have queued some.
         self.sync_env();
+        if !self.font_sized_pending.is_empty() {
+            self.sync_font_sized_canvases();
+        }
         if let Some(animation) = self.layout_animation.take() {
             self.note_list_motion(animation);
             self.mount.insert(0, MountItem::LayoutAnimation(animation));
+            // Asked for while this round rendered, after a page was parted
+            // with ([`Self::can_part`]): platforms animate a removal only
+            // while the deletion is in the animation's batch.
+            self.release_parted();
         }
         self.flush_pointer_events();
         if !self.relators.is_empty() {
             self.sync_relations();
         }
+        if std::mem::take(&mut self.smooth_stale) {
+            self.sync_smooth_wheel();
+        }
         self.flush_dirty();
+        // The views of a text's attachments are put back as it is flushed.
+        if std::mem::take(&mut self.smooth_stale) {
+            self.sync_smooth_wheel();
+            self.flush_dirty();
+        }
         self.lap(Phase::Flush);
         let relayout = self.needs_layout;
         if relayout {
@@ -326,6 +370,14 @@ impl<M: TextEngine> Core<M> {
             self.layout_cells();
             for key in relaid {
                 self.emit_frames(key);
+                // The walk stops at the boundary, whose parent may not have
+                // been laid out again. The boundary's own area, if it
+                // changed, is the last item the walk mounts.
+                if let Some(MountItem::Overflow { id, .. }) = self.mount.last()
+                    && *id == self.nodes[key as usize].id
+                {
+                    self.queue_parent_overflow(key);
+                }
             }
             if !commit_anchors.is_empty() {
                 self.keep_resize_anchors(commit_anchors);
@@ -452,8 +504,11 @@ impl<M: TextEngine> Core<M> {
         // A focus given back yields to one moved out of the popup anywhere
         // in this commit (in this round, or an earlier one's items),
         // whichever came first: the app's choice outranks a popup's
-        // closing. A move inside the popup (its items' keys typed ahead of
-        // the choice) or to a view that is gone does not.
+        // closing. An input made with `autoFocus` moves it too, though it
+        // takes the focus as it appears, with no command (#7994); one in
+        // another window takes that window's. A move inside the popup (its
+        // items' keys typed ahead of the choice) or to a view that is gone
+        // does not.
         if let Some((id, from, past)) = self.focus_back.take() {
             let origin = self
                 .focus_origins
@@ -461,20 +516,23 @@ impl<M: TextEngine> Core<M> {
                 .position(|&(to, _)| to == id)
                 .map(|i| self.focus_origins.swap_remove(i).1);
             let from = from.and_then(|from| self.key(from).ok());
-            let moved_out = |to: NodeId| {
-                self.key(to)
-                    .is_ok_and(|key| from.is_none_or(|from| !self.is_ancestor(from, key)))
+            let takes = |key: Key| {
+                from.is_none_or(|from| !self.is_ancestor(from, key)) && !self.refuses_focus(key)
             };
+            let moved_out = |to: NodeId| self.key(to).is_ok_and(takes);
+            let window = self.key(id).ok().map(|key| self.window_of(key));
+            let appears =
+                |key: Key| takes(key) && self.shows_now(key) && window == Some(self.window_of(key));
             let moved = self.commands.iter().any(|(to, c)| {
                 matches!(c, Command::Focus | Command::FocusInPlace) && moved_out(*to)
-            }) || self.mount.iter().any(|m| {
-                matches!(
-                    m,
-                    MountItem::Command {
-                        id: to,
-                        command: Command::Focus | Command::FocusInPlace,
-                    } if moved_out(*to)
-                )
+            }) || self.mount.iter().enumerate().any(|(at, m)| match m {
+                MountItem::Command {
+                    id: to,
+                    command: Command::Focus | Command::FocusInPlace,
+                } => moved_out(*to),
+                m => self
+                    .auto_focused_by(m, &self.mount[..at])
+                    .is_some_and(appears),
             });
             // A Tab that closed the popup (or left a view unhandled) moves on
             // from `id`, however it opened: the key says where the focus goes.
@@ -583,6 +641,13 @@ impl<M: TextEngine> Core<M> {
                     self.remember_app_menu(desktop);
                 }
             }
+            if let Command::Notification(crate::notifications::NotificationCommand::Show {
+                notification,
+                ..
+            }) = &mut command
+            {
+                self.resolve_notification_icon(notification);
+            }
             // Lists resolved theirs in `update_lists`; a scroll view can
             // still scroll to its end.
             match &command {
@@ -629,7 +694,11 @@ impl<M: TextEngine> Core<M> {
                             clipboard.set_item(Some(item.clone()));
                             self.answer_clipboard_write(crate::element::ClipboardWrite::Written);
                         }
-                        Command::SetClipboardImage(_) => clipboard.set_item(None),
+                        Command::SetClipboardImage(uri) => {
+                            if let Some(image) = crate::platform::clipboard::kept_image(uri) {
+                                clipboard.set_image(image);
+                            }
+                        }
                         Command::ReadClipboard {
                             id: request,
                             has_only,
@@ -642,8 +711,20 @@ impl<M: TextEngine> Core<M> {
                             };
                             self.answer_clipboard(*request, answer);
                         }
-                        Command::ReadClipboardImage { id: request, .. }
-                        | Command::ReadClipboardFiles { id: request } => {
+                        Command::ReadClipboardImage {
+                            id: request,
+                            has_only,
+                        } => {
+                            let image = clipboard.image();
+                            let answer = crate::platform::clipboard::kept_image_answer(
+                                *request,
+                                image.as_ref(),
+                                *has_only,
+                            );
+                            let answer = components::ClipboardAnswer::from_payload(&answer);
+                            self.answer_clipboard(*request, answer);
+                        }
+                        Command::ReadClipboardFiles { id: request } => {
                             self.answer_clipboard(*request, components::ClipboardAnswer::default());
                         }
                         _ => {}
@@ -670,6 +751,10 @@ impl<M: TextEngine> Core<M> {
                 }
                 Command::SendInput(_) if !self.access.allows_web_input() => {
                     self.deny("trusted web view input is not granted: add `\"input\": true` to capabilities.webview in nsh.json".into());
+                    continue;
+                }
+                Command::Load(load) if crate::access::is_script_address(&load.src) => {
+                    self.deny(SCRIPT_ADDRESS.into());
                     continue;
                 }
                 // As a `src` the capability does not allow: the page is
@@ -785,8 +870,12 @@ impl<M: TextEngine> Core<M> {
                         animated,
                     },
                 );
-                if let Some(scroll) = self.nodes[key as usize].scroll.as_mut() {
+                let node = &mut self.nodes[key as usize];
+                let ends = node.events.contains(EventKind::ScrollEnd);
+                if let Some(scroll) = node.scroll.as_mut() {
                     scroll.target = Some((scroll.issued, (x.0, y.0)));
+                    scroll.landing =
+                        ends.then(|| Box::new(parent_viewport::Landing::new(scroll.issued, to)));
                 }
             }
             self.mount.push(MountItem::Command { id, command });

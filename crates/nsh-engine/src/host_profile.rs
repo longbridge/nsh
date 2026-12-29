@@ -75,11 +75,11 @@ pub fn host_profile(sets: &[Registry]) -> HostProfile {
     }
     // (ts-lite's modules are part of every app that imports them.)
     #[cfg(feature = "js-core")]
-    let standard = nsh_js::STANDARD_PARTS;
+    let standard = nsh_js::standard_parts();
     #[cfg(not(feature = "js-core"))]
     let standard = ["zlib", "crypto"];
     for part in standard {
-        profile.parts.insert((*part).to_owned());
+        profile.parts.insert(part.to_owned());
     }
     profile
 }

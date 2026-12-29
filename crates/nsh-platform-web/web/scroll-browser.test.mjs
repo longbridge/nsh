@@ -47,9 +47,72 @@ test('entering a sticky track cancels the content-coordinate layout animation', 
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('a cell keeps the focus, its place in the reading order and the offset as it sticks and as it no longer does', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-sticky-focus-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; }</style>
+    <script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      try {
+        const style=document.createElement('style'); style.textContent=KEYFRAMES; document.head.append(style);
+        const make=(id,kind,parent)=>{ const el=document.createElement('div'); el.className='nsh-v'; el._id=id; el._kind=kind; parent.append(el); return el; };
+        // As a browser with moveBefore moves a view, and as one without it does.
+        for (const atomic of [true,false]) {
+          if (!atomic) delete Element.prototype.moveBefore;
+          const list=make(1,'scroll',document.body); list.classList.add('nsh-scroll');
+          list.style.cssText='left:0;top:0;width:300px;height:200px;'; list._content=[300,2000];
+          const cells=[2,3,4].map((id)=>make(id,'view',list)), field=document.createElement('input');
+          cells[0].tabIndex=0; cells[1].append(field);
+          const player=Object.create(Player.prototype); player.views=new Map([list,...cells].map((el)=>[el._id,el]));
+          cells.forEach((cell,i)=>player.op_f(['f',cell._id,0,40*i,300,40]));
+          for (const [cell,stop] of [[cells[0],cells[0]],[cells[1],field]]) {
+            stop.focus();
+            const heard=[]; for (const type of ['focus','blur']) stop.addEventListener(type,()=>heard.push(type));
+            const check=(what,sticks)=>{
+              const where=(atomic?'':'without moveBefore, ')+what+' '+stop.localName;
+              if (document.activeElement!==stop) throw Error(where+' lost the focus');
+              if (cell.parentNode.classList.contains('nsh-track')!==sticks) throw Error(where+' is in the wrong place');
+              if (heard.length) throw Error(where+' heard '+heard);
+              if ([...list.querySelectorAll('.nsh-v')].map((el)=>el._id).join()!=='2,3,4') throw Error(where+' moved among the cells');
+            };
+            for (const range of [[0,1000],[0,-40]]) {
+              player.op_sticky(['sticky',1,[[cell._id,...range]]]); check('a stuck',true);
+              player.op_sticky(['sticky',1,[]]); check('an unstuck',false);
+            }
+          }
+          // Scrolled past the focused cell, the list stays there as the cell
+          // goes to its place out of view.
+          list.classList.add('nsh-oy');
+          const end=document.createElement('div'); end.style.cssText='position:absolute;top:1999px;width:1px;height:1px;'; list.append(end);
+          const first=cells[0], where=atomic?'':'without moveBefore, ';
+          first.focus({preventScroll:true}); list.scrollTop=500;
+          const still=(what)=>{
+            if (list.scrollTop!==500) throw Error(where+what+' scrolled the list to '+list.scrollTop);
+            if (document.activeElement!==first) throw Error(where+what+' lost the focus');
+          };
+          still('nothing');
+          for (const range of [[0,1000],[0,-40]]) {
+            player.op_sticky(['sticky',1,[[2,...range]]]); still('a cell that sticks');
+            player.op_sticky(['sticky',1,[]]); still('a cell that no longer sticks');
+          }
+          list.remove();
+        }
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('a scroll view\'s content takes the reading order it has on screen', { skip: !chromium }, async (t) => {
@@ -65,7 +128,9 @@ test('a scroll view\'s content takes the reading order it has on screen', { skip
         const style=document.createElement('style'); style.textContent=KEYFRAMES; document.head.append(style);
         // A list of its own each way, and a list in its parent's viewport:
         // a plain view whose props say its cells are read in screen order.
-        for (const mode of ['vertical','horizontal','page']) {
+        // And one whose cell sticks to the bottom: its track starts with
+        // the room it travels, not with the cell.
+        for (const mode of ['vertical','horizontal','page','bottom']) {
           const horizontal=mode==='horizontal', page=mode==='page';
           const list=document.createElement('div');
           list.className=page?'nsh-v':'nsh-v nsh-scroll';
@@ -86,24 +151,24 @@ test('a scroll view\'s content takes the reading order it has on screen', { skip
           }
           if (page) player.apply([['vp',1,{pointerEvents:'auto',hitSlop:[0,0,0,0],role:'none',screenOrder:'vertical'}]]);
           player.apply(rows.flatMap(([id,row])=>[['i',1,id,null],['f',id,...frame(row)]]));
-          if (list.style.readingFlow!=='source-order') throw Error('reading flow: '+list.style.readingFlow);
-          if (!page) player.apply([['sticky',1,[[8,120,400]]]]);
+          if (getComputedStyle(list).readingFlow!=='source-order') throw Error('reading flow: '+getComputedStyle(list).readingFlow);
+          if (!page) player.apply([['sticky',1,[[8,120,mode==='bottom'?40:400]]]]);
           player.apply([['f',4,...frame(5)]]);
           const order=[...list.children].filter(c=>c._id!==undefined||c._list)
             .sort((a,b)=>Number(a.style.readingOrder)-Number(b.style.readingOrder))
-            .map(c=>(c._list?c.firstElementChild:c)._id);
-          if (order.join()!=='6,8,2,4' || (!page && !list.querySelector('.nsh-track'))) throw Error('reading order: '+order.join());
+            .map(c=>(c._list?c.querySelector('[tabindex]'):c)._id);
+          if (order.join()!=='6,8,2,4' || (!page && !list.querySelector('.nsh-track'))) throw Error(mode+' reading order: '+order.join());
           // The DOM, which is the paint order, is left alone.
           const dom=[...list.querySelectorAll('[tabindex]')].map(c=>c._id);
           if (dom.join()!=='2,4,6,8') throw Error('dom order: '+dom.join());
           // Scrolling on binds the cell of row 4 to row 6: the cells that
           // stay keep the order they had, only the rebound one is written.
-          const holder=id=>[...list.children].find(c=>(c._list?c.firstElementChild:c)._id===id);
+          const holder=id=>[...list.children].find(c=>(c._list?c.querySelector('[tabindex]'):c)._id===id);
           const kept=[6,8,4].map(id=>holder(id).style.readingOrder);
           player.apply([['f',2,...frame(6)]]);
           const after=[...list.children].filter(c=>c._id!==undefined||c._list)
             .sort((a,b)=>Number(a.style.readingOrder)-Number(b.style.readingOrder))
-            .map(c=>(c._list?c.firstElementChild:c)._id);
+            .map(c=>(c._list?c.querySelector('[tabindex]'):c)._id);
           if (after.join()!=='6,8,4,2') throw Error('reading order after rebinding: '+after.join());
           if ([6,8,4].some((id,i)=>holder(id).style.readingOrder!==kept[i])) throw Error('kept cells were reordered');
           list.remove();
@@ -114,12 +179,66 @@ test('a scroll view\'s content takes the reading order it has on screen', { skip
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     const result = html.match(/data-result="([^"]*)"/)?.[1];
     // A browser without `reading-flow` keeps the DOM's order.
     if (result === 'failed: unsupported') t.skip('no reading-flow in this browser');
     else assert.equal(result, 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('the reading order of a right-to-left horizontal scroll view starts at its right', { skip: !chromium }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-rtl-reading-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; }</style>
+    <script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      try {
+        if (!CSS.supports('reading-flow', 'source-order')) throw Error('unsupported');
+        const style=document.createElement('style'); style.textContent=KEYFRAMES; document.head.append(style);
+        const root=document.createElement('div'); root.className='nsh-root'; root._id=1; document.body.append(root);
+        const list=document.createElement('div'); list.className='nsh-v nsh-scroll nsh-ox'; list._id=2; list._kind='scroll';
+        list._horizontal=true; list._events=new Set(); list._content=[1000,40]; list.style.cssText='left:0;top:0;width:300px;height:80px;';
+        root.append(list);
+        const player=Object.create(Player.prototype); player.root=root; player.views=new Map([[1,root],[2,list]]);
+        player.changedStacks=new Set(); player.removals=[]; player.appearing=[]; player.disappearing=[];
+        const cells=[3,4,5,6].map((id)=>{ const el=document.createElement('div'); el.className='nsh-v'; el._id=id; el._kind='view'; el.tabIndex=0; player.views.set(id,el); return el; });
+        const props=(rightToLeft)=>['vp',2,{ pointerEvents:'auto', hitSlop:[0,0,0,0], role:'none', ...(rightToLeft && { rightToLeft }) }];
+        // What Tab goes to: the browser's order (tabStops reads it so).
+        const order=()=>player.tabStops(root,false).map((el)=>el._id).join();
+        const expect=(what,want)=>{ if (order()!==want) throw Error(what+': '+order()+' for '+want); };
+        // The first at the right end, the last two one above the other and of other widths than it.
+        player.apply([props(true),...cells.map((el)=>['i',2,el._id,null]),
+          ['f',3,900,0,100,40],['f',4,860,0,40,40],['f',5,700,0,160,40],['f',6,800,40,60,40]]);
+        expect('from the right','3,4,5,6');
+        player.apply([['sticky',2,[[4,0,400]]]]);
+        expect('one sticks','3,4,5,6');
+        // A selection copies them in that order too.
+        list.append(cells[0]);
+        player.orderSelecting(root);
+        const dom=()=>[...list.querySelectorAll('[tabindex]')].map((el)=>el._id).join();
+        if (dom()!=='3,4,5,6') throw Error('selected: '+dom());
+        player.apply([props(false)]);
+        expect('left to right','5,6,4,3');
+        player.apply([props(true)]);
+        expect('from the right again','3,4,5,6');
+        // One above the other at a pixel ratio of 1.5: rounded, their right edges are 0.001 apart.
+        player.apply([['sticky',2,[]],['f',5,772,0,37.333,40],['f',6,712.667,40,96.667,40]]);
+        expect('from the right, in a column','3,4,5,6');
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+    const result = html.match(/data-result="([^"]*)"/)?.[1];
+    // A browser without `reading-flow` keeps the DOM's order.
+    if (result === 'failed: unsupported') t.skip('no reading-flow in this browser');
+    else assert.equal(result, 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('the drawn scroll bar\'s thumb has no fade transition under reduced motion', { skip: !chromium }, async () => {
@@ -152,9 +271,9 @@ test('the drawn scroll bar\'s thumb has no fade transition under reduced motion'
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('a drawn scroll bar\'s thumb leaves no overflow once its view shrinks', { skip: !chromium }, async () => {
@@ -215,9 +334,9 @@ test('a drawn scroll bar\'s thumb leaves no overflow once its view shrinks', { s
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=10000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('a scroll view\'s border stays on its edges as its content scrolls', { skip: !chromium }, async () => {
@@ -277,9 +396,9 @@ test('a scroll view\'s border stays on its edges as its content scrolls', { skip
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('fading edges mask the content, not the scroll bar, without growing the scrolled area', { skip: !chromium }, async () => {
@@ -331,9 +450,9 @@ test('fading edges mask the content, not the scroll bar, without growing the scr
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('a right-to-left app scrolls and pins what the core placed from the left', { skip: !chromium }, async () => {
@@ -384,7 +503,145 @@ test('a right-to-left app scrolls and pins what the core placed from the left', 
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('a cell held at the end of the viewport stays there until its place is in it, across as down', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-sticky-end-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; }</style>
+    <script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      try {
+        const style=document.createElement('style'); style.textContent=KEYFRAMES; document.head.append(style);
+        for (const dir of ['ltr','rtl']) for (const horizontal of [false,true]) for (const inner of [false,true]) {
+          const root=document.createElement('div'); root.className='nsh-root'; root.dir=dir; document.body.append(root);
+          const make=(id,kind,parent)=>{ const el=document.createElement('div'); el.className='nsh-v'; el._id=id; el._kind=kind; el._events=new Set(); parent.append(el); return el; };
+          const list=make(1,'scroll',root); list.classList.add('nsh-scroll'); list.style.scrollbarWidth='none'; list._horizontal=horizontal;
+          list._content=horizontal?[1000,300]:[300,1000];
+          const spacer=document.createElement('div'); spacer.className='nsh-spacer';
+          spacer.style.cssText='width:'+list._content[0]+'px;height:'+list._content[1]+'px;'; list.append(spacer);
+          // The cell in the content, or in a block of it from 500 on.
+          const block=make(3,'view',list), cell=make(2,'view',inner?block:list);
+          const player=Object.create(Player.prototype); player.root=root; player.views=new Map([list,cell,block].map((el)=>[el._id,el]));
+          const frame=(id,at,size)=>player.op_f(['f',id,...(horizontal?[at,0,size,300]:[0,at,300,size])]);
+          const check=(what,want)=>{ for (const [offset,at] of want) {
+            list[horizontal?'scrollLeft':'scrollTop']=offset;
+            const r=cell.getBoundingClientRect(), got=[horizontal?r.left:r.top,horizontal?r.top:r.left,r.width,r.height], all=[at,0,...(horizontal?[40,300]:[300,40])];
+            if (got.join()!==all.join()) throw Error([dir,horizontal?'across':'down',inner?'in a block':'in the content',what,'at',offset].join(' ')+': '+got+' for '+all);
+          } };
+          frame(1,0,200); frame(3,500,400); frame(2,inner?160:660,40);
+          // 10 from the end of the 200 long viewport: its place, 660, is there from 510 on; its block's start is from 350 on.
+          player.op_sticky(['sticky',1,[[2,510,inner?350:-150]]]);
+          const held=inner?[[0,500],[340,160],[360,150],[500,150],[520,140],[700,-40]]:[[0,150],[340,150],[500,150],[520,140],[700,-40]];
+          check('held',held);
+          frame(1,0,300); player.op_sticky(['sticky',1,[[2,410,inner?250:-250]]]);
+          check('in a longer viewport',inner?[[0,500],[240,260],[300,250],[420,240]]:[[0,250],[300,250],[420,240]]);
+          // Held at the start instead, then at the end again, then not at all.
+          frame(1,0,200); player.op_sticky(['sticky',1,[[2,660,860]]]);
+          check('at the start',[[0,660],[600,60],[700,0],[800,0]]);
+          player.op_sticky(['sticky',1,[[2,510,inner?350:-150]]]); check('held again',held);
+          player.op_sticky(['sticky',1,[]]); check('no longer sticky',[[0,660],[600,60],[700,-40]]);
+          root.remove();
+        }
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('a horizontal right-to-left list starts at its right and scrolls to the left', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-mirrored-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; }</style>
+    <script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      try {
+        const style=document.createElement('style'); style.textContent=KEYFRAMES; document.head.append(style);
+        const root=document.createElement('div'); root.className='nsh-root'; root.dir='rtl';
+        const make=(id,kind)=>{ const el=document.createElement('div'); el.className='nsh-v'; el._id=id; el._kind=kind; el._events=new Set(); return el; };
+        const list=make(1,'scroll'); list.classList.add('nsh-scroll'); root.append(list);
+        list._spacer=document.createElement('div'); list._spacer.className='nsh-spacer'; list.append(list._spacer); list._applied=0;
+        const cells=[2,3,4,5].map((id)=>make(id,'view'));
+        const player=Object.create(Player.prototype); player.root=root; player.removals=[]; player.changedStacks=new Set();
+        player.views=new Map([list,...cells].map((el)=>[el._id,el]));
+        const reports=[]; player.call=(f)=>f({ nsh_scroll:()=>{}, nsh_scroll_ended:()=>{}, nsh_key_scroll:(id,kind,by)=>reports.push([kind,by]) });
+        const run=(...ops)=>{ for (const op of ops) player['op_'+op[0]](op); player.settleMirrors(); };
+        const at=(i)=>Math.round(cells[i].getBoundingClientRect().left);
+        const expect=(what,got,want)=>{ if (JSON.stringify(got)!==JSON.stringify(want)) throw Error(what+': '+JSON.stringify(got)+' for '+JSON.stringify(want)); };
+        // Four cells of 100 points, the first of them sticky, and room for six more; mounted before the list is in the page.
+        run(['f',1,0,0,300,50],['sc',1,true,false,true,false],...cells.map((c,i)=>['f',c._id,100*i,0,100,50]),
+          ...cells.map((c)=>['i',1,c._id]));
+        document.body.append(root);
+        run(['scs',1,1000,50]);
+        expect('at its start',[at(0),at(1),at(3)],[200,100,-100]);
+        run(['cmd',1,'scrollTo',150,0,false]);
+        expect('scrolled 150',[at(0),at(1),at(3)],[350,250,50]);
+        // Longer content and another width leave it as far from its start.
+        run(['scs',1,1200,50]);
+        expect('with longer content',[at(0),at(1),at(3)],[350,250,50]);
+        run(['f',1,0,0,400,50]);
+        expect('in a wider list',[at(0),at(1),at(3)],[450,350,150]);
+        run(['sb',1,50,0]);
+        expect('moved by 50',[at(0),at(1),at(3)],[500,400,200]);
+        expect('its offset',player.offsetX(list),200);
+        run(['sticky',1,[[2,0,1000]]]);
+        expect('its sticky cell',[at(0),at(1)],[300,400]);
+        run(['cmd',1,'scrollToEnd',false]);
+        expect('at its end',[list.scrollLeft,player.offsetX(list)],[0,800]);
+        expect('its sticky cell at the end',at(0),300);
+        run(['sticky',1,[]],['cmd',1,'scrollTo',0,0,false]);
+        expect('back at its start',[at(0),at(1)],[300,200]);
+        // Left and Right go where they point; the other keys, and a vertical wheel, onward to the left.
+        const moves=[]; reports.length=0; player.scrollChain=()=>[list]; player.scrollSmoothly=(_,dx)=>moves.push(dx); player.wheelEvent=()=>null;
+        for (const key of ['ArrowLeft','PageDown','Home','End']) player.scrollKey({ key },list);
+        player.wheel({ deltaMode:0, deltaX:0, deltaY:30, target:list, preventDefault() {} });
+        expect('keys and a wheel',moves,[-40,-350,0,-800,-30]);
+        expect('the keys the core hears of',reports,[[0,40],[1,1],[2,0],[3,0]]);
+        // The core hears where it is once that is elsewhere from its start,
+        // whatever the browser's offset did: 800 to 0 as items at its end go,
+        // the same as they come.
+        const told=[]; player.call=(f)=>f({ nsh_scroll:(id,x)=>void told.push(x), nsh_scroll_ended:()=>{} });
+        const frames=new Map(); window.requestAnimationFrame=(f)=>{ frames.set(frames.size+1,f); return frames.size; }; window.cancelAnimationFrame=(id)=>frames.delete(id);
+        const hears=(what,want,...ops)=>{
+          const left=list.scrollLeft; told.length=0; run(...ops);
+          if (list.scrollLeft!==left) player.scrolled(list); // As the browser's scroll event, before the frame.
+          for (const [id,f] of [...frames]) { frames.delete(id); f(); }
+          expect(what,told,want);
+        };
+        hears('longer content at its start',[],['scs',1,1400,50]);
+        hears('a wider list at its start',[],['f',1,0,0,300,50]);
+        hears('at its end',[1100],['cmd',1,'scrollToEnd',false]);
+        hears('items at its end go',[100],['scs',1,400,50]);
+        hears('items at its start come',[300],['scs',1,600,50],['sb',1,200,0]);
+        hears('items at its end come',[],['scs',1,1200,50]);
+        // Cells the core does not show are parked out of reach.
+        run(['f',5,-1e6,0,100,50],['cmd',1,'scrollTo',0,0,false]);
+        expect('its range',[list.scrollLeft,list.scrollWidth],[900,1200]);
+        run(['f',1,0,0,400,50]);
+        // Shorter content than the list lies at its right.
+        run(['scs',1,250,50]);
+        expect('short',[at(0),at(1)],[300,200]);
+        run(['sc',1,true,false,false,false]);
+        expect('left to right',[at(0),at(1)],[0,100]);
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message.replaceAll('"',''); }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });

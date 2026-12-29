@@ -102,13 +102,21 @@ fn more_button() -> impl IntoElement {
 
 这样限制了尺寸的浮层仍按完整尺寸选择所在的一侧：内容长到超出下方空间，或者再次打开时仍沿用下方的空间，只要上方放得下完整的它，它就会去上方，`available` 会告诉新的可用空间。
 
+浮层按锚点的布局位置摆放，外层滚动视图的滚动计算在内。有两种屏幕上的移动不算：锚点自身或外层视图的 `translate` 等变换，以及 `sticky` 视图或列表吸顶行吸住时的位移。浮层会出现在锚点没有这些移动时的位置。
+
+要移动锚点，请改它的布局属性，例如绝对定位视图的 `top`。如果只能用变换移动它，就给 `anchor` 传它实际显示位置的 `Bounds`，而不是传视图：
+
+- `measure()` 的结果同样不含变换，要自己加上位移。在缩放的滚动视图里，它给出的大小是缩放前的，要乘上 `onScroll` 报告的 `zoomScale`；变换在该滚动视图里面时，位移也要乘。
+- 浮层会停在这个 `Bounds` 处。视图滚动或移动后，要传入新的值。
+- 这时按下该视图算作外部按压。如果它是开关浮层的触发器，浮层会先在 `onPressOutside` 中关闭，又在它自己的 `onPress` 中重新打开。
+
 <a id="dismissing"></a>
 
 ## 关闭
 
 浮层报告通常会关闭弹出层的操作，由你来决定是否关闭：
 
-- 手指或鼠标按键在浮层、它的锚点以及它内部的浮层之外按下时，触发 `onPressOutside`。这次按压会继续传给下面的内容。
+- 手指或鼠标按键在浮层、它的锚点以及它内部的浮层之外按下时，触发 `onPressOutside`。这次按压会继续传给下面的内容。右键单击不会：见[保留面板周围的右键菜单](#keep-the-context-menus-around-a-panel)。
 - 按下 Escape、Android 返回键或在 iOS 上使用 VoiceOver 的退出手势时触发 `onCancel`，只发给按键所在窗口中监听它的最上层浮层：应用自己的每个窗口各自关闭自己的浮层。它先于页面和 `BackHandler` 收到这些按键。在浮层之上打开的 [Dialog](./dialog.md) 会先收到这些按键；上面不再有打开的对话框时，浮层才会再次收到。
 
 要挡住弹出层后面的屏幕，在它下面再放一个 `class="inset-0"`、带有关闭两者的 `onPress` 的浮层：[Sheet](./sheet.md) 和 [Popover](./popover.md) 在手机上的呈现方式就是这样实现的。
@@ -120,6 +128,95 @@ fn more_button() -> impl IntoElement {
   …
 </Overlay>
 ```
+
+<a id="keep-the-context-menus-around-a-panel"></a>
+
+### 保留面板周围的右键菜单
+
+打开的浮层监听 `onPressOutside` 时，在它外面单击右键，指针下方的视图收不到 `onContextMenu`。菜单需要这样：第一次单击只关闭菜单，不会打开别的东西。
+
+列表旁边的面板则不需要。如果希望单击一次右键就收起面板并打开该行的菜单，就不要用 `onPressOutside`，改为在面板周围的内容上监听：
+
+```tsx tabs
+import { Overlay, signal, Text, View } from "nsh";
+import { Menu } from "nsh/desktop";
+
+function Files(props: { names: string[] }) {
+  const open = signal(true);
+  const close = () => open.set(false);
+  return (
+    <View class="flex-1 flex-row">
+      <View class="flex-1" onTouchStartCapture={close} onContextMenu={close}>
+        <Each of={props.names}>
+          {(name) => (
+            <View
+              onContextMenu={(e) => {
+                close();
+                Menu.popup([{ label: `Rename ${name()}` }], e.pagePosition);
+              }}
+            >
+              <Text>{name()}</Text>
+            </View>
+          )}
+        </Each>
+      </View>
+      <If when={open()}>
+        <View class="w-64">
+          <Text>Details</Text>
+          <Overlay onCancel={close} />
+        </View>
+      </If>
+    </View>
+  );
+}
+```
+
+```rust tabs
+use nsh_core::{
+    TouchPhase,
+    element::{
+        TouchEvent,
+        desktop::{MenuItem, popup_menu_at},
+    },
+    prelude::*,
+};
+
+fn files(names: Vec<String>) -> impl IntoElement {
+    let open = signal(true);
+    view()
+        .flex_1()
+        .flex_row()
+        .child(
+            view()
+                .flex_1()
+                .on_touch(move |e: &TouchEvent| {
+                    if e.phase == TouchPhase::Start {
+                        open.set(false);
+                    }
+                })
+                .on_context_menu(move |_: &ContextMenuEvent| open.set(false))
+                .children(names.into_iter().map(move |name| {
+                    let rename = format!("Rename {name}");
+                    view()
+                        .on_context_menu(move |e: &ContextMenuEvent| {
+                            open.set(false);
+                            let _ = popup_menu_at(vec![MenuItem::new(rename.clone())], e.page_position);
+                        })
+                        .child(text(name))
+                })),
+        )
+        .child(when(move || open.get(), move || {
+            view()
+                .w(px(256.0))
+                .child(text("Details"))
+                .child(overlay().on_cancel(move || open.set(false)))
+        }))
+}
+```
+
+- `onTouchStartCapture`（Rust 中为 `.on_touch(..)`）会在手指或鼠标主键按下时触发，这次按压仍会传给该行。按下的位置在事件的 `pageX` 和 `pageY` 中。
+- 单击右键不产生触摸事件，只有最近的、监听 `onContextMenu` 的视图会收到它。因此每一行都要自己收起面板，内容视图上的处理函数则负责行以外的右键单击。
+- 空的浮层用来接收 Escape 和返回键。它没有监听 `onPressOutside`，所以不会拦下右键单击。
 
 <a id="props"></a>
 
@@ -154,7 +251,7 @@ fn more_button() -> impl IntoElement {
 
 - 每个平台都把浮层显示为窗口（或对话框）根视图中的原生视图，与周围的视图一样绘制和进行命中测试：UIKit、Android 视图、AppKit、GTK、Win32、GPUI 和 DOM。
 - [Dialog](./dialog.md) 中的浮层显示在该对话框里，位于其内容之上。
-- 在 Windows、macOS 和 Linux 上，窗口中带锚点的浮层（菜单、弹出框、选择框的列表、工具提示）显示在窗口上方一个独立的弹出窗口里，因此可以伸出窗口边缘，直到屏幕边缘，和系统菜单一样。其余一切仍属于原窗口：键盘焦点留在原窗口，点击、滚轮和指针位置都按原窗口中的同一位置处理。点击窗口标题栏或其他应用，算作点在浮层之外（`onPressOutside`）。它的阴影和圆角会叠在后面的内容之上，点在阴影上的操作会落到下面的内容上。
+- 在 Windows、macOS 和 Linux 上，窗口中带锚点的浮层（菜单、弹出框、选择框的列表、工具提示）显示在窗口上方一个独立的弹出窗口里，因此可以伸出窗口边缘，直到屏幕边缘，和系统菜单一样。其余一切仍属于原窗口：键盘焦点留在原窗口，点击、滚轮和指针位置都按原窗口中的同一位置处理。点击窗口标题栏或其他应用，算作点在浮层之外（`onPressOutside`），切换到另一个窗口或应用也算。它的阴影和圆角会叠在后面的内容之上，点在阴影上的操作会落到下面的内容上。
 - 在 Linux 上，弹出窗口由合成器放置，和系统菜单一样：NSH 按你给的一侧和对齐方式请求位置，合成器为了让它留在屏幕内可能把它翻到另一侧或沿边滑动；`onPosition` 会报告它最终的位置。在没有合成管理器的 X11 桌面上无法显示透明的阴影，浮层会留在窗口内。
 - 嵌入在其他应用窗口中的应用，浮层同样可以伸出那个窗口（[Windows](../docs/windows.md#嵌入-win32-应用)、[macOS](../docs/macos.md#嵌入-mac-应用)、[Linux](../docs/linux.md#嵌入-gtk-应用)）。
 - 在其他平台上，浮层始终在自己的窗口内：超出窗口边缘的菜单会滑回窗口之内。

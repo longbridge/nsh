@@ -115,7 +115,15 @@ fn decode(bytes: &ImageData, target: &Target) -> Result<(Picture, Natural), Stri
             Natural::Vector(raster.size),
         ));
     }
-    let image = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let mut image = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    // The header said the sides are swapped: stored sideways. Others are not
+    // asked, which takes a second decoder.
+    if image.width() != image.height()
+        && target.natural == Some(Natural::Pixels(image.height(), image.width()))
+        && let Some(turn) = orientation(bytes)
+    {
+        image.apply_orientation(turn);
+    }
     let (width, height) = (image.width(), image.height());
     let longest = target.longest;
     let image = if longest > 0 && longest < width.max(height) {
@@ -131,6 +139,14 @@ fn decode(bytes: &ImageData, target: &Target) -> Result<(Picture, Natural), Stri
         Picture::new(w, h, image.into_raw()),
         Natural::Pixels(width, height),
     ))
+}
+
+/// How the EXIF of `bytes` turns the picture.
+fn orientation(bytes: &[u8]) -> Option<image::metadata::Orientation> {
+    use image::ImageDecoder;
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes));
+    let mut decoder = reader.with_guessed_format().ok()?.into_decoder().ok()?;
+    decoder.orientation().ok()
 }
 
 /// Straight RGBA to premultiplied.
@@ -165,6 +181,14 @@ pub(crate) enum Loaded {
         id: NodeId,
         generation: u64,
         result: Result<(Picture, Natural, Lease), String>,
+    },
+    /// A refreshed unbundled file for an image view already showing one.
+    Refresh {
+        id: NodeId,
+        generation: u64,
+        picture: Picture,
+        natural: Natural,
+        lease: Lease,
     },
     /// A picture fitted and encoded for its kitty placement.
     Encoded {
@@ -396,6 +420,7 @@ pub(crate) struct ImageView {
     /// Counts source changes: a load of an earlier source is dropped.
     generation: u64,
     load: Option<Ticket>,
+    refresh: Option<Ticket>,
     /// The content box, in Cells, of the load running or the last one.
     asked: (i32, i32),
     shown: Option<Shown>,
@@ -458,6 +483,7 @@ impl ImageView {
             self.source = source;
             self.generation += 1;
             self.load = None;
+            self.refresh = None;
             self.asked = (0, 0);
             self.shown = None;
             self.failed = false;
@@ -484,6 +510,30 @@ impl ImageView {
             Ok((picture, natural, lease)) => self.show(id, picture, natural, lease, events),
             Err(message) => self.fail(id, message, events),
         }
+    }
+
+    fn refreshed(&mut self, generation: u64, picture: Picture, natural: Natural, lease: Lease) {
+        if generation != self.generation {
+            return;
+        }
+        self.refresh = None;
+        let density = self
+            .source
+            .as_ref()
+            .map_or(1.0, |s| nsh_core::image::density(&s.uri));
+        let declared = self
+            .source
+            .as_ref()
+            .and_then(|s| s.size)
+            .filter(|s| s.width.0 > 0.0 && s.height.0 > 0.0);
+        self.shown = Some(Shown {
+            picture,
+            natural: declared.unwrap_or_else(|| natural.points(density)),
+            _lease: lease,
+        });
+        self.blocks = None;
+        self.placed = None;
+        self.encoding = None;
     }
 
     fn show(
@@ -585,7 +635,8 @@ impl ImageView {
                 .events
                 .push((id, EventKind::LoadStart, EventPayload::None));
         }
-        if let Some((decoded, lease)) = images().cached(&request) {
+        self.refresh = None;
+        if let Some((decoded, key, lease)) = images().cached_keyed(&request) {
             self.show(
                 id,
                 decoded.value,
@@ -593,13 +644,34 @@ impl ImageView {
                 lease,
                 &mut loader.events,
             );
+            let generation = self.generation;
+            self.refresh = images().revalidate(
+                &request,
+                &key.source,
+                Some(Box::new(move |result| {
+                    let Ok((decoded, _, lease)) = result else {
+                        return;
+                    };
+                    let loaded = Loaded::Refresh {
+                        id,
+                        generation,
+                        picture: decoded.value,
+                        natural: decoded.natural,
+                        lease,
+                    };
+                    if tx.send(Message::Image(loaded)).is_ok() {
+                        wake.notify();
+                    }
+                })),
+            );
             return;
         }
         let generation = self.generation;
-        self.load = Some(images().load(
+        self.load = Some(images().load_keyed(
             request,
             Box::new(move |result| {
-                let result = result.map(|(decoded, lease)| (decoded.value, decoded.natural, lease));
+                let result =
+                    result.map(|(decoded, _, lease)| (decoded.value, decoded.natural, lease));
                 let loaded = Loaded::View {
                     id,
                     generation,
@@ -663,6 +735,17 @@ pub(crate) fn deliver(views: &mut crate::mount::Views, loaded: Loaded, loader: &
         } => {
             if let Some(image) = image(views, id) {
                 image.loaded(id, generation, result, events);
+            }
+        }
+        Loaded::Refresh {
+            id,
+            generation,
+            picture,
+            natural,
+            lease,
+        } => {
+            if let Some(image) = image(views, id) {
+                image.refreshed(generation, picture, natural, lease);
             }
         }
         Loaded::Info { request, result } => {
@@ -1086,6 +1169,35 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_photo_stored_sideways_is_turned() {
+        use image::ImageEncoder;
+        // Red over blue once turned a quarter clockwise (orientation 6).
+        let stored = image::RgbImage::from_fn(32, 16, |x, _| match x {
+            0..16 => image::Rgb([255, 0, 0]),
+            _ => image::Rgb([0, 0, 255]),
+        });
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut bytes);
+        let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0".to_vec();
+        exif.extend([0; 6]);
+        encoder.set_exif_metadata(exif).unwrap();
+        encoder
+            .write_image(&stored, 32, 16, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let target = Target {
+            natural: Natural::of(&bytes),
+            longest: 0,
+            frames: Frames::All,
+        };
+        let (picture, natural) = decode(&ImageData::new(bytes), &target).unwrap();
+        assert_eq!(natural, Natural::Pixels(16, 32));
+        let rgba = &picture.0.rgba;
+        assert!(rgba[0] > 200 && rgba[2] < 60);
+        let last = rgba.len() - 4;
+        assert!(rgba[last] < 60 && rgba[last + 2] > 200);
     }
 
     #[test]

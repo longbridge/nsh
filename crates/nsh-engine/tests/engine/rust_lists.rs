@@ -49,7 +49,7 @@ fn start(root: Root) -> (Engine, Receiver<MountBatch>) {
         data_dir: None,
     };
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
-    crate::vm::started(&rx);
+    crate::wait_until(|| !rx.is_empty());
     (engine, rx)
 }
 
@@ -419,7 +419,7 @@ fn start_js(app: &str) -> (Engine, Receiver<MountBatch>) {
         data_dir: None,
     };
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
-    crate::vm::started(&rx);
+    crate::wait_until(|| !rx.is_empty());
     (engine, rx)
 }
 

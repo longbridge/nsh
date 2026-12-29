@@ -205,15 +205,32 @@ Web 上它沿用页面的协议，按补全后的 URL 检查；原生应用没�
 | `runtimeOrigin` | `boolean` | web view 的 `allowOrigin` 可以在应用运行时为这个 web view 增加一个可显示的源（[`allowOrigin`](../elements/web-view.md)）。只有声明了才会授予，没有 `"capabilities"` 的应用也不例外。 |
 
 web view 内的顶层导航也会在加载前由平台的导航代理检查。页面自身的子资源（脚本、图片、XHR）属于网页内容自己的事，
-不做检查。`about:blank` 和内联 HTML（`html`）只要求 web view 被授予即可：`"webview": { "hosts": [] }`
+不做检查。在 Windows 上，被拒绝的页面不会显示，`onError` 也会报告，但对方服务器仍可能收到它的请求：
+WebView2 一边询问应用，一边就发出了导航的 `GET`。表单的 `POST` 不会发出。
+所以 `hosts` 限制的是 web view 显示什么，并不能阻止页面向外发送数据。
+`about:blank` 和内联 HTML（`html`）只要求 web view 被授予即可：`"webview": { "hosts": [] }`
 允许它们，但不允许任何远程页面。在原生 web view 中，`baseUrl` 让内联 HTML 获得该 URL 的源，
 所以基准 URL 需要与该地址的页面相同的授权：它的主机在 `hosts` 中。
+`javascript:` 地址从不加载，没有 `"capabilities"` 的应用也一样。
 应用自己提供的 URL scheme 的页面同样不需要主机：web view 可以显示
 [应用在其中打开的](./web-view-and-video.md#应用自带的页面)那个 scheme 的页面。
 
+[在 Web 上](./web.md)，web view 是一个 `<iframe>`，由浏览器执行这项检查：`nsh package` 生成的页面把 `hosts` 写进
+Content-Security-Policy（`frame-src`），web view 里的链接、重定向和脚本都打不开其他主机的页面。它与原生 web view 有这些不同：
+
+- 被拒绝的页面处显示浏览器自己的提示，`onError` 不会触发。
+- 内联 HTML（`html`）里的 frame 也会检查：在其中嵌入视频或地图时，请把它们的主机写进 `hosts`。已列出主机的页面里的
+  frame 不检查。
+- 声明了 `"runtimeOrigin": true` 时，只检查应用给出的 URL，不检查页面之后跳到哪里：发布的页面无法写出应用运行时才知道的源。
+  `nsh run`、`nsh test` 以及其他页面用 [`createPlayer`](./web.md#嵌入到页面) 运行的应用也是如此。
+- 邮件、电话和短信链接（`mailto:`、`tel:`、`sms:`）会打开对应的应用；指向其他应用 scheme 的链接和未列出的页面一样被拒绝。
+- 浏览器在新标签页打开的页面（`target="_blank"`、`window.open`）不检查。
+- `allowNavigation` 不起作用。
+- IPv6 地址（`[::1]`）的页面不会显示，因为浏览器的策略无法写出这种地址。
+
 页面可以显示和下载它自己创建的 `blob:` URL（`URL.createObjectURL`、`<a download>` 链接）：blob URL
 内嵌创建它的文档的源，因此只有当该源是 `hosts` 中的主机时才允许；页面不能显示的主机的 blob，以及不透明
-blob（`blob:null/…`），都不允许。所有平台的检查方式相同。
+blob（`blob:null/…`），都不允许。各原生平台的检查方式相同；在 Web 上，页面可以显示它自己创建的任何 `blob:` URL。
 
 来自主机的下载遵循同一规则：响应来自不在 `hosts` 中的主机的下载不会被保存，`onDownload` 报告 `failed`，`code` 为
 `"ERR_ACCESS_DENIED"`。在 iOS、macOS 和 Linux 上，无论经过怎样的重定向都是如此；在 iOS 和 macOS 上，指向这类主机的
@@ -227,7 +244,10 @@ blob（`blob:null/…`），都不允许。所有平台的检查方式相同。
 系统第一次仍会询问用户，所以安装包要声明系统需要的内容：`nsh package` 会写入 `NSMicrophoneUsageDescription` /
 `NSCameraUsageDescription`（可以用 `ios.infoPlist` / `macos.infoPlist` 改成自己的措辞）、macOS 的
 `com.apple.security.device.audio-input` / `com.apple.security.device.camera` 权利（entitlements），以及 Android 的
-`RECORD_AUDIO` / `CAMERA` 权限，应用会在页面第一次需要时请求它们。开发宿主（`nsh run`）为任何应用都带有这些用途说明。页面需要处于安全上下文（`https:` 或 `localhost`）才能使用 `getUserMedia`。
+`RECORD_AUDIO` / `CAMERA` 权限，应用会在页面第一次需要时请求它们。在 Android 上，麦克风还需要 `MODIFY_AUDIO_SETTINGS`，系统会直接授予、不询问用户；`nsh package` 同样会写入它，嵌入 NSH 的应用则要在自己的 manifest 里把它和 `RECORD_AUDIO` 一起声明。开发宿主（`nsh run`）为任何应用都带有这些用途说明。页面需要处于安全上下文（`https:` 或 `localhost`）才能使用 `getUserMedia`。
+
+页面里的 frame（带 `allow="camera; microphone"` 的 `iframe`）只有与页面同源，或来自 web view 可以显示的来源时才能采集：要嵌入会议服务的通话，
+请把它的主机写进 `hosts`。`allowOrigin` 和 `allowNavigation` 在这里与对页面一样有效。
 
 ```json
 { "capabilities": { "webview": { "hosts": ["phone.example.com"], "media": ["microphone"] } } }
@@ -245,7 +265,7 @@ blob（`blob:null/…`），都不允许。所有平台的检查方式相同。
 
 `"picker": true` 允许应用显示系统的照片选择器（[`Picker`](../modules/nsh.md#picker)）：由用户决定哪些内容交给应用。
 
-开启了 `nsh-extra` 的 [`Photos`](./nshm.md#photos) 的应用，也由它授予相册：读取最近的照片、它们的缩略图和照片本身。用户允许的范围对整个应用有效，所以由这项能力决定哪些代码能拿到照片。
+开启了 `nsh-extra` 的 [`Photos`](./nshm.md#photos) 的应用，也由它授予相册：读取最近的照片、它们的缩略图和照片本身，以及选择视频。用户允许的范围对整个应用有效，所以由这项能力决定哪些代码能拿到照片。
 
 ### `share`
 
@@ -283,7 +303,7 @@ blob（`blob:null/…`），都不允许。所有平台的检查方式相同。
 
 ### `openUrl`
 
-允许应用在应用之外打开 URL（[`openUrl`](../modules/nsh.md#openurl)，以及 `links="open"` 的 `TextView` 中的链接）：`"openUrl": true` 允许所有 scheme，`"openUrl": { "schemes": ["https", "mailto"] }` 只允许列出的 scheme。scheme 未被授予的 URL 以 `ERR_ACCESS_DENIED` reject（`permission` 为 `"openUrl"`，`resource` 为该 URL）。会执行代码或访问应用自身数据的 URL（`javascript:`、`data:`、`file:` 等）无论能力如何都不会打开。
+允许应用在应用之外打开 URL（[`openUrl`](../modules/nsh.md#openurl)，以及 `links="open"` 的 `TextView` 中的链接）：`"openUrl": true` 允许所有 scheme，`"openUrl": { "schemes": ["https", "mailto"] }` 只允许列出的 scheme。scheme 未被授予的 URL 以 `ERR_ACCESS_DENIED` reject（`permission` 为 `"openUrl"`，`resource` 为该 URL）。会执行代码或访问应用自身数据的 URL（`javascript:`、`data:`、`file:` 等）无论能力如何都不会打开。在 Windows 上，系统自己用于文件夹、搜索和帮助的 scheme（`shell:`、`search-ms:` 等）同样不会打开。
 
 ### `windows`
 
@@ -334,6 +354,7 @@ if (host.available()) {
 | `Image.getSize`、`Image.prefetch` | Promise 以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"network"`，`resource` 为该 URL；图片不会被请求。 |
 | 远程图片、视频源、web view 源或 `html` | 不显示任何内容，元素的 `onError` 以 `code` `"ERR_ACCESS_DENIED"` 报告。web view 跳到未授权主机的导航会被取消，并以同样方式报告。 |
 | 状态栏修改、画布图片 | 不修改也不绘制任何东西；拒绝会记录在日志中。 |
+| 通知的 `icon` | 通知照常显示，只是没有图片；拒绝会记录在日志中。 |
 | 剪贴板 | `Clipboard` 的每个函数都以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"clipboard"`，`resource` 为 `""`；不会访问系统剪贴板。 |
 | 选择器与文件对话框 | `Picker.pickImages`、`Picker.pickFiles` 以及 `nsh/desktop` 的 `FileDialog` 方法不显示任何内容，以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"picker"`，`resource` 为 `""`。 |
 | 分享 | `Share.available()` resolve 为 `false`，`Share.show` 不显示任何内容，以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"share"`，`resource` 为 `""`。 |

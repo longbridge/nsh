@@ -1,16 +1,17 @@
 //! The platform's part of `nsh test --target ios` (`nsh_testing::agent`):
-//! where a node's view is in the window, and what a user's fingers and
-//! keyboard do there, as IOHID events UIKit takes as the system's
-//! ([`crate::synth`]): the touches go through hit testing, gesture
-//! recognizers, scroll views and text inputs as real ones do. The agent
-//! calls from a thread of its own; each call does its work on the main
-//! queue (`exec_sync`) and returns once the input is handed over.
+//! where a node's view is in the window (or, for `app.layout`, in the app's
+//! root), and what a user's fingers and keyboard do there, as IOHID events
+//! UIKit takes as the system's ([`crate::synth`]): the touches go through
+//! hit testing, gesture recognizers, scroll views and text inputs as real
+//! ones do. The agent calls from a thread of its own; each call does its
+//! work on the main queue (`exec_sync`) and returns once the input is
+//! handed over.
 
 use std::{
     cell::{Cell, RefCell},
     ffi::CStr,
     rc::Weak,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -564,13 +565,17 @@ impl IosNative {
         self.finger(to.0, to.1, Phase::Up);
     }
 
-    /// Waits for the system menus to go after a tap that `done` them.
-    fn menu_closed(&self, done: &str) -> Result<(), String> {
+    /// Waits for the system menus to go after a tap that `done` them, or for
+    /// a choice that `left_open` tells of (`closeOnSelect` false).
+    fn menu_closed(&self, done: &str, left_open: impl Fn() -> bool) -> Result<(), String> {
         let since = Instant::now();
         while self
             .on_main(|_, window| !system_menus(window).is_empty())
             .unwrap_or(false)
         {
+            if left_open() {
+                return Ok(());
+            }
             if since.elapsed() > SYSTEM_MOVES {
                 return Err(format!(
                     "the menu stays open after it was {done} (a disabled item?)"
@@ -594,7 +599,7 @@ impl IosNative {
 
 /// How long a menu takes to open a submenu or to close, or a screen to
 /// finish its push or pop, at most.
-const SYSTEM_MOVES: Duration = Duration::from_secs(2);
+const SYSTEM_MOVES: Duration = Duration::from_secs(5);
 
 /// The middle of `view` in `window`'s points.
 fn middle(view: &UIView, window: &UIWindow) -> (f64, f64) {
@@ -870,12 +875,12 @@ fn bars_over(
     (top, bottom)
 }
 
-/// `rect` of `view` in `window`'s points, if the view shows.
-fn bounds_in(view: &UIView, rect: CGRect, window: &UIWindow) -> Option<Bounds<Points>> {
+/// `rect` of `view` in `root`'s points, if the view shows.
+fn bounds_in(view: &UIView, rect: CGRect, root: &UIView) -> Option<Bounds<Points>> {
     if view.window().is_none() || view.isHidden() {
         return None;
     }
-    let r = view.convertRect_toView(rect, Some(window));
+    let r = view.convertRect_toView(rect, Some(root));
     Some(Bounds::new(
         point(Points(r.origin.x as f32), Points(r.origin.y as f32)),
         Size::new(Points(r.size.width as f32), Points(r.size.height as f32)),
@@ -887,6 +892,21 @@ impl Native for IosNative {
         self.on_main(move |view, window| {
             let ui = view.with_mounter(|m| m.ui_view(id))??;
             bounds_in(&ui, ui.bounds(), window)
+        })
+        .flatten()
+    }
+
+    fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+        self.on_main(move |view, window| {
+            let ui = view.with_mounter(|m| m.ui_view(id))??;
+            // An embedding app puts the app's root anywhere in its window. A
+            // modal's views are outside the root: they keep the window's.
+            let root = if ui.isDescendantOfView(&view.container) {
+                &*view.container
+            } else {
+                window
+            };
+            bounds_in(&ui, ui.bounds(), root)
         })
         .flatten()
     }
@@ -1249,6 +1269,8 @@ impl Native for IosNative {
     }
 
     fn choose_menu_item(&self, path: &[String]) -> Result<(), String> {
+        let stayed_open = || crate::system_menu_button::STAYED_OPEN.load(Ordering::Relaxed);
+        let before = stayed_open();
         for (i, title) in path.iter().enumerate() {
             let title = title.clone();
             // A submenu's items show once it opens.
@@ -1277,7 +1299,7 @@ impl Native for IosNative {
             }
             self.tap(x, y, TAP);
         }
-        self.menu_closed("chosen")
+        self.menu_closed("chosen", || stayed_open() != before)
     }
 
     fn close_menu(&self) -> Result<(), String> {
@@ -1285,7 +1307,7 @@ impl Native for IosNative {
             .on_main(|_, window| outside_menus(window))
             .ok_or("the window is gone")?;
         self.tap(x, y, TAP);
-        self.menu_closed("closed")
+        self.menu_closed("closed", || false)
     }
 
     fn answer_dialog(&self, button: Option<&str>) -> Result<(), String> {

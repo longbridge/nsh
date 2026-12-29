@@ -201,12 +201,13 @@ pub(crate) fn hit(st: &State, point: Point<Points>) -> Hit {
             over: false,
         };
     }
-    let row = st.display.row(st.display.row_at_y(point.y));
+    let row = st.display.row_at_y(point.y);
+    let row = st.display.drawn(&st.buffer, row);
     let x = st.caret_point(near).x;
     if x > point.x {
         // The nearest boundary is right of the point: the character before
         // it is under the point, unless the row starts there.
-        if near > row.range.start {
+        if near > row.start {
             return Hit {
                 offset: movement::prev_grapheme(&st.buffer, near),
                 over: true,
@@ -221,7 +222,7 @@ pub(crate) fn hit(st: &State, point: Point<Points>) -> Hit {
     // before its last character, a line's end after it.
     Hit {
         offset: near,
-        over: near < row.range.end,
+        over: near < row.end,
     }
 }
 
@@ -362,8 +363,7 @@ pub(crate) fn rows_in_view(
 
 impl Ed {
     /// Follows what ends a hover: an edit or a new layout of the text, and
-    /// scrolling (the text moves from under the pointer); and keeps where
-    /// the rows are in the editor as the gutter changes width.
+    /// scrolling (the text moves from under the pointer).
     pub(crate) fn follow_hooks(&self) {
         let ed = self.clone();
         effect(move || {
@@ -381,23 +381,6 @@ impl Ed {
             if !first.replace(false) {
                 untracked(|| ed.scroll_x.set(px(0.0)));
             }
-        });
-        let ed = self.clone();
-        let gutter = computed(move || {
-            ed.text_rev.get();
-            let st = ed.st.borrow();
-            let digits = st.buffer.line_count().max(1).ilog10();
-            (
-                ed.props.line_numbers.get(),
-                ed.props.folding.get(),
-                st.has_gutter_marks(),
-                digits,
-            )
-        });
-        let ed = self.clone();
-        effect(move || {
-            gutter.get();
-            ed.measure_place();
         });
         // The editor can move in its root view without a layout of its own
         // (an ancestor scroll view or an animated view around it), and its

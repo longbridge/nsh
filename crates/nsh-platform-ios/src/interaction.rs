@@ -98,6 +98,26 @@ pub(crate) fn value(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObjec
     unsafe { msg_send![layer, valueForKey: key] }
 }
 
+/// A press and its release can arrive before the first frame. Even if
+/// the layer already shows the new value, an earlier transition may still
+/// be headed elsewhere. Additive animations have relative destinations.
+fn needs_change(layer: &CALayer, key: &NSString, from: &AnyObject, to: &AnyObject) -> bool {
+    // SAFETY: NSObject's equality test on values of the same property.
+    let at_target = |value: &AnyObject| -> bool { unsafe { msg_send![value, isEqual: to] } };
+    if !at_target(from) {
+        return true;
+    }
+    // SAFETY: only reads the animation installed for this property.
+    let pending = unsafe { layer.animationForKey(key) }
+        .and_then(|a| a.downcast::<CABasicAnimation>().ok())
+        .filter(|a| !a.isAdditive())
+        .and_then(|a| a.toValue());
+    if pending.is_some_and(|end| !at_target(&end)) {
+        layer.removeAnimationForKey(key);
+    }
+    false
+}
+
 /// One property's change as an animation from `from` to `to`.
 fn change(
     key: &NSString,
@@ -117,13 +137,15 @@ fn change(
     a
 }
 
-/// One property's change on `spring`'s physics, from rest, lasting until it
-/// settles as the core's transitions do.
+/// One property's change on `spring`'s physics, starting at `velocity`
+/// ([`crate::spring::carried`]), lasting until it settles from rest as the
+/// core's transitions do.
 fn spring_change(
     key: &NSString,
     from: &AnyObject,
     to: &AnyObject,
     spring: Spring,
+    velocity: f64,
 ) -> Retained<CABasicAnimation> {
     let a = CASpringAnimation::animationWithKeyPath(Some(key));
     // SAFETY: values read from the property this animation drives.
@@ -134,7 +156,7 @@ fn spring_change(
     a.setMass(spring.mass as CGFloat);
     a.setStiffness(spring.stiffness as CGFloat);
     a.setDamping(spring.damping as CGFloat);
-    a.setInitialVelocity(0.0);
+    a.setInitialVelocity(velocity);
     a.setDuration(spring.settle_ms() as f64 / 1000.0);
     Retained::into_super(a)
 }
@@ -157,13 +179,14 @@ pub(crate) fn animate_geometry(layer: &CALayer, key: &NSString, apply: impl FnOn
     let (Some(from), Some(to)) = (from, value(layer, key)) else {
         return;
     };
-    // SAFETY: `isEqual:` of NSObject.
-    let same: bool = unsafe { msg_send![&*from, isEqual: &*to] };
-    if same {
+    if !needs_change(layer, key, &from, &to) {
         return;
     }
     let animation = match SPRING.get() {
-        Some(spring) => spring_change(key, &from, &to, spring),
+        Some(spring) => {
+            let velocity = crate::spring::carried(layer, key, &from, &to);
+            spring_change(key, &from, &to, spring, velocity)
+        }
         None => change(
             key,
             &from,
@@ -209,13 +232,19 @@ pub(crate) fn transition(view: &UIView, t: &Transition, apply: impl FnOnce()) {
         let (Some(from), Some(to)) = (from, value(&layer, key)) else {
             continue;
         };
-        // SAFETY: `isEqual:` of NSObject.
-        let same: bool = unsafe { msg_send![&*from, isEqual: &*to] };
-        if same {
+        if !needs_change(&layer, key, &from, &to) {
             continue;
         }
         let a = match spring {
-            Some(spring) => spring_change(key, &from, &to, spring),
+            Some(spring) => {
+                // After a delay the value has stood still.
+                let velocity = if t.delay > 0.0 {
+                    0.0
+                } else {
+                    crate::spring::carried(&layer, key, &from, &to)
+                };
+                spring_change(key, &from, &to, spring, velocity)
+            }
             None => change(key, &from, &to, duration, Some(&curve)),
         };
         if t.delay > 0.0 {
@@ -296,8 +325,12 @@ impl TextColors {
         old: &AttributedText,
         text: &AttributedText,
         style: &ViewStyle,
+        previews: Option<&crate::system_context_menu::ActivePreviews>,
     ) {
-        let recolor = if style.transition.is_some() && view.window().is_some() {
+        let recolor = if style.transition.is_some()
+            && view.window().is_some()
+            && !previews.is_some_and(|previews| previews.contains_view(view))
+        {
             let reduce_motion = objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled();
             transition::recolor(old, text, style, reduce_motion)
         } else {
@@ -313,7 +346,17 @@ impl TextColors {
     /// transitions; the link pauses once none does.
     pub(crate) fn frame(&mut self) {
         let now = self.link.targetTimestamp() * 1000.0;
-        self.texts.retain(|t| t.step_color(now));
+        let previews = crate::system_context_menu::active_previews();
+        self.texts.retain(|t| {
+            let running = t.step_color(now);
+            if !running && let Some(previews) = previews.as_ref() {
+                previews.mark_view_dirty(t);
+            }
+            running
+        });
+        if let Some(previews) = previews.as_ref() {
+            previews.flush();
+        }
         if self.texts.is_empty() {
             self.link.setPaused(true);
         }
@@ -457,10 +500,16 @@ pub(crate) fn pointer_style(
     Some(match cursor {
         Cursor::Auto | Cursor::Default => return None,
         Cursor::None => UIPointerStyle::hiddenPointerStyle(mtm),
-        Cursor::Text => {
+        Cursor::Text | Cursor::VerticalText => {
+            let size = view.bounds().size;
+            let (length, axis) = if cursor == Cursor::Text {
+                (size.height, UIAxis::Vertical)
+            } else {
+                (size.width, UIAxis::Horizontal)
+            };
             let beam = UIPointerShape::beamWithPreferredLength_axis(
-                (view.bounds().size.height as CGFloat).min(24.0),
-                UIAxis::Vertical,
+                (length as CGFloat).min(24.0),
+                axis,
                 mtm,
             );
             UIPointerStyle::styleWithShape_constrainedAxes(&beam, UIAxis::empty())
@@ -473,4 +522,95 @@ pub(crate) fn pointer_style(
             unsafe { UIPointerStyle::styleWithEffect_shape(&effect, None) }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2_quartz_core::CATransform3D;
+
+    use super::*;
+    use crate::test_tree::TestTree;
+
+    /// A quick tap can end before the pressed state has ever appeared.
+    #[test]
+    fn release_before_the_first_frame_cancels_the_press() {
+        // SAFETY: the view lives on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let tree = TestTree::new();
+        let mut t = Transition::default();
+        t.properties = TransitionProps(TransitionProps::TRANSFORM);
+        t.duration = 48.0;
+        let key = ns_string!("transform");
+        for spring in [None, Some(Spring::default())] {
+            let view = UIView::new(mtm);
+            let layer = view.layer();
+            tree.hold(&layer);
+            let rest = layer.transform();
+            let pressed = CATransform3D::new_scale(0.8, 0.8, 1.0);
+            // SAFETY: only reads the animation installed by the transition.
+            let moving = || unsafe { layer.animationForKey(key) }.is_some();
+            CATransaction::begin();
+            t.spring = spring;
+            transition(&view, &t, || layer.setTransform(pressed));
+            assert!(moving());
+            t.spring = Some(Spring::default());
+            transition(&view, &t, || layer.setTransform(rest));
+            let stale = moving();
+            CATransaction::commit();
+            assert!(!stale, "the view would shrink after release");
+        }
+    }
+
+    #[test]
+    fn reverting_geometry_leaves_other_transitions_alone() {
+        let tree = TestTree::new();
+        let layer = CALayer::new();
+        tree.hold(&layer);
+        let radius = ns_string!("cornerRadius");
+        let opacity = ns_string!("opacity");
+        let set_radius = |r| {
+            animate_geometry(&layer, radius, || {
+                crate::decor::quiet(|| layer.setCornerRadius(r));
+            });
+        };
+        // SAFETY: only reads animations for the two properties under test.
+        let moving = |key| unsafe { layer.animationForKey(key) }.is_some();
+        CATransaction::begin();
+        set_radius(6.0);
+        animate_geometry(&layer, opacity, || {
+            crate::decor::quiet(|| layer.setOpacity(0.5));
+        });
+        assert!(moving(radius) && moving(opacity));
+        set_radius(0.0);
+        let stale = moving(radius);
+        let untouched = moving(opacity);
+        CATransaction::commit();
+        assert!(!stale, "the radius would grow after reverting");
+        assert!(untouched, "the opacity should still animate");
+    }
+
+    #[test]
+    fn matching_and_additive_animations_survive_a_restyle() {
+        let tree = TestTree::new();
+        let layer = CALayer::new();
+        tree.hold(&layer);
+        let key = ns_string!("opacity");
+        for (end, additive) in [(1.0, false), (0.25, true)] {
+            let animation = change(
+                key,
+                &NSNumber::new_f64(0.5),
+                &NSNumber::new_f64(end),
+                10.0,
+                None,
+            );
+            animation.setAdditive(additive);
+            CATransaction::begin();
+            layer.addAnimation_forKey(&animation, Some(key));
+            animate_geometry(&layer, key, || {});
+            // SAFETY: only reads the animation just installed.
+            let kept = unsafe { layer.animationForKey(key) }.is_some();
+            CATransaction::commit();
+            assert!(kept, "end={end}, additive={additive}");
+        }
+    }
 }

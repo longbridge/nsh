@@ -10,17 +10,24 @@
 //! with the source and `{ signal, refetching }`, and the promise it returns
 //! is followed natively. The effect's cleanup (it runs again, or its owner
 //! goes away) aborts the signal and marks the load as no longer counting,
-//! so a load superseded or orphaned changes nothing when it ends.
+//! so a load superseded or orphaned changes nothing when it ends. In a
+//! development bundle, a memo makes the effect of a resource of a module's
+//! top level, so that a hot update can stop it ([`add_loader`]).
 
 use std::{
+    cell::Cell,
     ffi::{c_int, c_void},
     ptr,
+    rc::Rc,
 };
 
 use nsh_core::resource::{ResourceState, Run, Runs};
 use rquickjs::qjs;
 
-use crate::reactive;
+use crate::{
+    reactive,
+    web::js::{self, V},
+};
 
 type JsValue = qjs::JSValue;
 type JsContext = qjs::JSContext;
@@ -50,6 +57,9 @@ struct Data {
     /// The count signal of the `<Loading>` boundary this resource's first
     /// load holds (`undefined`: none, or the first load ended).
     boundary: JsValue,
+    /// The memo that starts the loads of a resource made at a module's top
+    /// level in a development bundle ([`add_loader`]; `undefined`: another).
+    loader: JsValue,
 }
 
 impl Data {
@@ -62,6 +72,7 @@ impl Data {
             self.fetcher,
             self.abort,
             self.boundary,
+            self.loader,
         ]
         .into_iter()
         .chain(self.source)
@@ -143,9 +154,32 @@ fn read_of(cx: *mut JsContext, obj: JsValue, pick: fn(&Data) -> JsValue) -> JsVa
     let Some(signal) = signal_of(cx, obj, pick) else {
         return not_a_resource(cx);
     };
+    let followed = follow_loader(cx, obj);
+    // SAFETY: an inline check; the signal is ours.
+    if unsafe { qjs::JS_IsException(followed) } {
+        unsafe { qjs::JS_FreeValue(cx, signal) };
+        return followed;
+    }
     let v = read(cx, signal);
     unsafe { qjs::JS_FreeValue(cx, signal) };
     v
+}
+
+/// Reads the loader of resource `obj`, if it has one, tracked: `undefined`,
+/// or what starting the loads again threw.
+fn follow_loader(cx: *mut JsContext, obj: JsValue) -> JsValue {
+    let Some(loader) = signal_of(cx, obj, |d| d.loader) else {
+        return UNDEFINED;
+    };
+    // SAFETY: an inline check; the dup `signal_of` made is freed.
+    unsafe {
+        if qjs::JS_IsUndefined(loader) {
+            return UNDEFINED;
+        }
+        let r = read(cx, loader);
+        qjs::JS_FreeValue(cx, loader);
+        r
+    }
 }
 
 fn not_a_resource(cx: *mut JsContext) -> JsValue {
@@ -303,8 +337,35 @@ fn make(
         if !qjs::JS_IsFunction(cx, fetcher) {
             return qjs::JS_ThrowTypeError(cx, c"resource: the fetcher is not a function".as_ptr());
         }
+        let initial = if qjs::JS_IsObject(options) {
+            let atom = qjs::JS_NewAtom(cx, c"initialValue".as_ptr());
+            if atom == qjs::JS_ATOM_NULL {
+                return qjs::JS_EXCEPTION;
+            }
+            let has = qjs::JS_HasProperty(cx, options, atom);
+            if has < 0 {
+                qjs::JS_FreeAtom(cx, atom);
+                return qjs::JS_EXCEPTION;
+            }
+            let value = if has > 0 {
+                let v = qjs::JS_GetProperty(cx, options, atom);
+                if qjs::JS_IsException(v) {
+                    qjs::JS_FreeAtom(cx, atom);
+                    return qjs::JS_EXCEPTION;
+                }
+                Some(v)
+            } else {
+                None
+            };
+            qjs::JS_FreeAtom(cx, atom);
+            value
+        } else {
+            None
+        };
         // Memoize plain function sources so upstream writes returning an
-        // `Object.is`-equal value do not abort or restart the load.
+        // `Object.is`-equal value do not abort or restart the load. Read
+        // `options` first so a throwing getter never leaves a live memo
+        // subscribed on the current owner.
         let source = match raw_source {
             Some(s) if qjs::JS_IsFunction(cx, s) => {
                 let (is_signal, is_memo) = reactive::signal_kind(cx, s);
@@ -312,9 +373,13 @@ fn make(
                     Some(qjs::JS_DupValue(cx, s))
                 } else {
                     let memo = reactive::memo(cx, qjs::JS_DupValue(cx, s), false);
+                    reactive::park_on_rerun(cx, memo, None);
                     let r = reactive::finish_value(cx, UNDEFINED);
                     if qjs::JS_IsException(r) {
                         qjs::JS_FreeValue(cx, memo);
+                        if let Some(v) = initial {
+                            qjs::JS_FreeValue(cx, v);
+                        }
                         return r;
                     }
                     Some(memo)
@@ -323,14 +388,6 @@ fn make(
             Some(s) => Some(qjs::JS_DupValue(cx, s)),
             None => None,
         };
-        let initial = qjs::JS_IsObject(options).then(|| {
-            let atom = qjs::JS_NewAtom(cx, c"initialValue".as_ptr());
-            let has = qjs::JS_HasProperty(cx, options, atom) > 0;
-            let value = has.then(|| qjs::JS_GetProperty(cx, options, atom));
-            qjs::JS_FreeAtom(cx, atom);
-            value
-        });
-        let initial = initial.flatten();
         let first_load = initial.is_none();
         let runs = if initial.is_some() {
             Runs::with_value()
@@ -351,6 +408,7 @@ fn make(
             refetching: false,
             tracked,
             boundary: UNDEFINED,
+            loader: UNDEFINED,
         });
         qjs::JS_FreeValue(cx, name);
         if let Some(v) = initial {
@@ -382,8 +440,15 @@ fn make(
             hold_boundary(cx, obj);
         }
         let run = bound(cx, load, 0, &mut [obj]);
-        let r = reactive::render_effect(cx, run);
-        qjs::JS_FreeValue(cx, r);
+        if reactive::at_top_level(cx) {
+            if add_loader(cx, obj, run).is_err() {
+                qjs::JS_FreeValue(cx, obj);
+                return qjs::JS_EXCEPTION;
+            }
+        } else {
+            let r = reactive::render_effect(cx, run);
+            qjs::JS_FreeValue(cx, r);
+        }
         // A throw of the source is the round's error.
         let r = reactive::finish_value(cx, UNDEFINED);
         if qjs::JS_IsException(r) {
@@ -392,6 +457,29 @@ fn make(
         }
         obj
     }
+}
+
+/// Starts the loads of resource `obj`, made at a module's top level in a
+/// development bundle, from a memo: it runs their effect, `run` (owned), in a
+/// root of its own. Each read of the resource follows the memo, so the loads
+/// end as a `computed` does once the module ran again and nothing follows it
+/// ([`crate::hot::park_on_rerun`]), and start again with the next read.
+fn add_loader(cx: *mut JsContext, obj: JsValue, run: JsValue) -> js::R<()> {
+    let root = Rc::new(Cell::new(nsh_core::reactive::NONE));
+    let loads = root.clone();
+    let start = js::closure(cx, vec![V::own(cx, run)], move |cx, captures, _| {
+        let run = captures[0].clone_ref().take();
+        let (id, r) = reactive::with_root(cx, || reactive::render_effect(cx, run));
+        root.set(id);
+        drop(V::own(cx, r));
+        Ok(V::undefined())
+    })?;
+    let memo = reactive::memo(cx, start.take(), false);
+    reactive::park_on_rerun(cx, memo, Some(loads));
+    if let Some(d) = data(cx, obj) {
+        d.loader = memo;
+    }
+    Ok(())
 }
 
 type Bound = unsafe extern "C" fn(
@@ -549,8 +637,7 @@ fn start(cx: *mut JsContext, obj: JsValue, source: Option<JsValue>) -> JsValue {
         }
         r
     };
-    reactive::untracked_with(cx, || follow(cx, obj, run, result));
-    UNDEFINED
+    reactive::untracked_with(cx, || follow(cx, obj, run, result))
 }
 
 /// The load of `start` up to the fetcher's call: its run, the fetcher and
@@ -618,24 +705,28 @@ fn begin(
 /// Follows what the fetcher gave for `run` (owned): a promise or another
 /// thenable settles the load when it settles, a throw fails it, any other
 /// value ends it.
-fn follow(cx: *mut JsContext, obj: JsValue, run: Run, result: JsValue) {
+fn follow(cx: *mut JsContext, obj: JsValue, run: Run, result: JsValue) -> JsValue {
     // SAFETY: inline checks and calls of live values; what is made is
     // freed or handed on.
     unsafe {
         if qjs::JS_IsException(result) {
             let e = qjs::JS_GetException(cx);
-            settle(cx, obj, run, Err(e));
-            return;
+            return fail(cx, obj, run, e);
         }
         let then = if qjs::JS_IsObject(result) {
             qjs::JS_GetPropertyStr(cx, result, c"then".as_ptr())
         } else {
             UNDEFINED
         };
+        if qjs::JS_IsException(then) {
+            qjs::JS_FreeValue(cx, result);
+            let e = qjs::JS_GetException(cx);
+            return fail(cx, obj, run, e);
+        }
         if !qjs::JS_IsFunction(cx, then) {
             qjs::JS_FreeValue(cx, then);
             settle(cx, obj, run, Ok(result));
-            return;
+            return UNDEFINED;
         }
         let bits = qjs::JS_NewFloat64(run.to_bits() as f64);
         let mut data = [obj, bits];
@@ -649,8 +740,24 @@ fn follow(cx: *mut JsContext, obj: JsValue, run: Run, result: JsValue) {
         }
         if qjs::JS_IsException(r) {
             let e = qjs::JS_GetException(cx);
-            settle(cx, obj, run, Err(e));
+            return fail(cx, obj, run, e);
         }
+        UNDEFINED
+    }
+}
+
+/// Fails `run` with what was thrown (owned). A script stopped by its budget
+/// is stopped all the same, after the load ended: nothing else would end it.
+fn fail(cx: *mut JsContext, obj: JsValue, run: Run, thrown: JsValue) -> JsValue {
+    // SAFETY: a live value; the dup goes to the resource, the value itself
+    // back to the engine.
+    unsafe {
+        if !qjs::JS_IsUncatchableError(thrown) {
+            settle(cx, obj, run, Err(thrown));
+            return UNDEFINED;
+        }
+        settle(cx, obj, run, Err(qjs::JS_DupValue(cx, thrown)));
+        qjs::JS_Throw(cx, thrown)
     }
 }
 
@@ -784,7 +891,9 @@ unsafe extern "C" fn refetch(
     reactive::set_signal(cx, trigger, qjs::JS_NewFloat64(n + 1.0));
     // SAFETY: the dup `signal_of` made.
     unsafe { qjs::JS_FreeValue(cx, trigger) };
-    reactive::finish_value(cx, UNDEFINED)
+    // Loads that ended did not hear it: they start again.
+    let r = reactive::untracked_with(cx, || follow_loader(cx, obj));
+    reactive::finish_value(cx, r)
 }
 
 /// `user.mutate(value)`: sets the value here, clearing the error.
@@ -809,4 +918,271 @@ unsafe extern "C" fn mutate(
         release(cx, obj);
     });
     reactive::finish_value(cx, unsafe { qjs::JS_DupValue(cx, value) })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Host;
+
+    #[test]
+    fn throwing_getters_propagate_without_leaking_uninitialized_or_dangling_exceptions() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { Animated, computed, mount, nativeComponent, resource, signal } from "nsh";
+            import { currentWindow } from "nsh/desktop";
+            import { element } from "nsh:rt";
+
+            const catchMsg = (fn) => {
+                try {
+                    fn();
+                    return "no-throw";
+                } catch (e) {
+                    if (e === undefined || e === null) return "invalid-caught";
+                    return e.message;
+                }
+            };
+
+            const out = {};
+
+            // 1. resource::make throwing initialValue getter and Proxy has trap
+            out.resourceInitial = catchMsg(() => {
+                resource(() => new Promise(() => {}), {
+                    get initialValue() { throw new Error("init-boom"); },
+                });
+            });
+            out.resourceHasTrap = catchMsg(() => {
+                const opts = new Proxy({}, {
+                    has() { throw new Error("has-boom"); },
+                });
+                resource(() => new Promise(() => {}), opts);
+            });
+
+            // 1b. Failed resource creation with a throwing `initialValue` getter
+            // must not leave a plain function source memo subscribed.
+            const srcSig = signal(1);
+            let sourceRuns = 0;
+            const disposeLeakCheck = mount(() => {
+                out.resourceInitWithSource = catchMsg(() => {
+                    resource(
+                        () => { sourceRuns += 1; return srcSig(); },
+                        () => 42,
+                        { get initialValue() { throw new Error("init-src-boom"); } },
+                    );
+                });
+                return element("view");
+            });
+            srcSig.set(2);
+            disposeLeakCheck();
+            out.sourceRunsAfterFailure = sourceRuns;
+
+            // 2. resource::follow throwing `then` getter settles resource as errored
+            const badThen = resource(() => ({
+                get then() { throw new Error("then-boom"); },
+            }));
+            out.resourceThenState = badThen.state();
+            out.resourceThenError = badThen.error() && badThen.error().message;
+
+            // 3. reactive::equals_option throwing getter on signal & computed
+            out.signalEquals = catchMsg(() => {
+                signal(0, { get equals() { throw new Error("sig-eq"); } });
+            });
+            out.computedEquals = catchMsg(() => {
+                computed(() => 1, { get equals() { throw new Error("memo-eq"); } });
+            });
+
+            // 4. animated::animated_parallel & animated_stagger throwing getters
+            out.animParallel = catchMsg(() => {
+                Animated.parallel([], { get stopTogether() { throw new Error("par-boom"); } });
+            });
+            out.animStaggerMs = catchMsg(() => {
+                Animated.stagger({ valueOf() { throw new Error("ms-boom"); } }, []);
+            });
+            out.animStaggerFrom = catchMsg(() => {
+                Animated.stagger(10, [], { get from() { throw new Error("from-boom"); } });
+            });
+            out.animStaggerElem = catchMsg(() => {
+                const arr = [null];
+                Object.defineProperty(arr, 0, { get() { throw new Error("elem-boom"); } });
+                Animated.stagger(10, arr);
+            });
+
+            // 5. platform_modules::names throwing getter on props spec and element
+            out.nativeSpec = catchMsg(() => {
+                const Comp = nativeComponent("x", {
+                    get props() { throw new Error("spec-boom"); },
+                });
+                Comp({});
+            });
+            out.nativeElem = catchMsg(() => {
+                const props = [null];
+                Object.defineProperty(props, 0, { get() { throw new Error("prop-elem-boom"); } });
+                const Comp = nativeComponent("x", { props });
+                Comp({});
+            });
+
+            // 6. window.rs setBounds / center / requestAttention throwing getters
+            let win;
+            const dispose = mount(() => {
+                win = currentWindow();
+                return element("view");
+            });
+            out.winBounds = catchMsg(() => {
+                win.setBounds({ get origin() { throw new Error("origin-boom"); } });
+            });
+            out.winBoundsField = catchMsg(() => {
+                win.setBounds({ origin: { get x() { throw new Error("x-boom"); } } });
+            });
+            out.winCenter = catchMsg(() => {
+                win.center({ get display() { throw new Error("display-boom"); } });
+            });
+            out.winAttention = catchMsg(() => {
+                win.requestAttention({ get critical() { throw new Error("crit-boom"); } });
+            });
+            dispose();
+
+            globalThis.check =
+                out.resourceInitial === "init-boom" &&
+                out.resourceHasTrap === "has-boom" &&
+                out.resourceInitWithSource === "init-src-boom" &&
+                out.sourceRunsAfterFailure === 0 &&
+                out.resourceThenState === "errored" &&
+                out.resourceThenError === "then-boom" &&
+                out.signalEquals === "sig-eq" &&
+                out.computedEquals === "memo-eq" &&
+                out.animParallel === "par-boom" &&
+                out.animStaggerMs === "ms-boom" &&
+                out.animStaggerFrom === "from-boom" &&
+                out.animStaggerElem === "elem-boom" &&
+                out.nativeSpec === "spec-boom" &&
+                out.nativeElem === "prop-elem-boom" &&
+                out.winBounds === "origin-boom" &&
+                out.winBoundsField === "x-boom" &&
+                out.winCenter === "display-boom" &&
+                out.winAttention === "crit-boom";
+            if (!globalThis.check) throw new Error(JSON.stringify(out));
+            "#,
+        )
+        .unwrap();
+        assert!(
+            host.eval_script("check", "globalThis.check === true")
+                .unwrap()
+        );
+        assert!(!host.has_exception());
+
+        // 7. web/event.rs now() clears the pending exception when
+        // performance.now() throws (verified directly via `has_exception()`).
+        let ev_ok = host
+            .eval_script(
+                "event-now-throw",
+                r#"
+                const origPerf = globalThis.performance;
+                globalThis.performance = { now() { throw new Error("perf-boom"); } };
+                let ok = false;
+                try {
+                    const ev = new Event("ping");
+                    ok = ev.type === "ping" && ev.timeStamp === 0;
+                } finally {
+                    globalThis.performance = origPerf;
+                }
+                ok
+                "#,
+            )
+            .unwrap();
+        assert!(ev_ok);
+        assert!(
+            !host.has_exception(),
+            "new Event() must not leave a pending QuickJS exception"
+        );
+
+        // 8. Uncatchable runtime interrupts must propagate out of
+        // resource::follow and web/event.rs::now instead of being swallowed.
+        let limits = crate::Limits {
+            load_budget: std::time::Duration::from_millis(50),
+            ..Default::default()
+        };
+        let then_interrupt = crate::Host::with_options(crate::HostOptions {
+            limits,
+            ..Default::default()
+        })
+        .unwrap();
+        let err = then_interrupt
+            .eval_source(
+                r#"
+                import { resource } from "nsh";
+                globalThis.continued = false;
+                resource(() => ({
+                    get then() { while (true) {} },
+                }));
+                globalThis.continued = true;
+                "#,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("budget of 50 ms"), "{err}");
+        assert!(
+            !then_interrupt
+                .eval_script("check-then-continued", "globalThis.continued === true")
+                .unwrap()
+        );
+
+        // The stopped load ended: a resource is not left loading.
+        let stopped = crate::Host::with_options(crate::HostOptions {
+            limits,
+            ..Default::default()
+        })
+        .unwrap();
+        for (name, fetcher) in [
+            ("fetcher", "() => { while (true) {} }"),
+            ("async", "async () => { while (true) {} }"),
+            ("then getter", "() => ({ get then() { while (true) {} } })"),
+            ("then", "() => ({ then() { while (true) {} } })"),
+        ] {
+            stopped
+                .eval_source(&format!(
+                    r#"
+                    import {{ resource }} from "nsh";
+                    globalThis.load = () => 1;
+                    const value = resource(() => globalThis.load());
+                    globalThis.value = value;
+                    globalThis.loop = {fetcher};
+                    "#
+                ))
+                .unwrap();
+            let err = stopped
+                .eval_source("globalThis.load = globalThis.loop; globalThis.value.refetch();")
+                .unwrap_err();
+            assert!(err.to_string().contains("budget of 50 ms"), "{name}: {err}");
+            assert!(
+                stopped
+                    .eval_script(
+                        "check-stopped",
+                        "value.state() === 'errored' && !value.loading()",
+                    )
+                    .unwrap(),
+                "{name}"
+            );
+        }
+
+        let event_interrupt = crate::Host::with_options(crate::HostOptions {
+            limits,
+            ..Default::default()
+        })
+        .unwrap();
+        let err = event_interrupt
+            .eval_source(
+                r#"
+                globalThis.continued = false;
+                globalThis.performance = { now() { while (true) {} } };
+                new Event("ping");
+                globalThis.continued = true;
+                "#,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("budget of 50 ms"), "{err}");
+        assert!(
+            !event_interrupt
+                .eval_script("check-event-continued", "globalThis.continued === true")
+                .unwrap()
+        );
+    }
 }

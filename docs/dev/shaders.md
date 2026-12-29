@@ -135,7 +135,7 @@ downlevel limits backend by backend (Linux: GL, then the primary ones; Windows: 
 once; Android: the primary ones and GL at once, then GL alone; elsewhere the primary ones and GL at once; no setting chooses one) and keeps the first whose device opens, so
 an adapter that refuses its device gives the next backend its turn; on Windows a software adapter (Direct3D 12's
 WARP, its only one on Haswell's integrated GPUs and in many virtual machines) is tried only from the last entry, where
-a hardware Vulkan or GL adapter sorts ahead of it (`takes`); on Android a Vulkan adapter whose driver is known to crash the app (`broken_vulkan`) or crashed inside Vulkan on a previous launch (`VulkanGuard`, persisted in `files/nsh/vulkan-guard.json`) is passed over for OpenGL ES (`takes`); where none opens it is `None` and shader views show their background and children. Uncaptured device errors are warnings, never panics.
+a hardware Vulkan or GL adapter sorts ahead of it (`takes`); on Linux an OpenGL context in which wgpu loses the bindings (`loses_bindings`: NVIDIA's driver) is passed over for Vulkan; on Android a Vulkan adapter whose driver is known to crash the app (`broken_vulkan`) or crashed inside Vulkan on a previous launch (`VulkanGuard`, persisted in `files/nsh/vulkan-guard.json`) is passed over for OpenGL ES (`takes`); where none opens it is `None` and shader views show their background and children. Uncaptured device errors are warnings, never panics.
 
 On Android, `VulkanGuard` records the GPU + driver + `Build.FINGERPRINT` in `files/nsh/vulkan-guard.json` before opening a Vulkan device and removes that trial marker once the first 3 Vulkan frames complete cleanly (removing the file as well when no drivers are blocked). Normal launches therefore perform no `ActivityManager` IPC and never wait before opening a renderer. Only when a previous launch died before completing those 3 frames does the next launch inspect `ActivityManager.getHistoricalProcessExitReasons` off the UI thread on Android 11+: on Android 12+ (API 31+), the driver is added to the local blocklist when the previous process exited with `REASON_CRASH_NATIVE` and its protobuf tombstone's crashing thread includes `libvulkan.so`, `vulkan.*.so` or `libvulkan_*.so` (or the trace was omitted/truncated; confirmed non-Vulkan native crashes, LMK kills, user swipes, Java crashes and ANRs do not block Vulkan); on Android 11 (API 30, no native tombstone), any `REASON_CRASH_NATIVE` blocks it; on Android 10 and below (no `ApplicationExitInfo`), dying before the first 3 completed frames blocks it. When `Build.FINGERPRINT` changes after an OS update, older blocklist entries are pruned so Vulkan is tried again.
 
@@ -258,9 +258,14 @@ clipped by its ancestors that clip, with its shadow, meets the box and `overflow
 and after it), or a shader's frame showed there; one with the pixels of the last is not given to the shader again
 (`picture_hash`). A view that comes back into sight takes the pictures that fell due while it was out of it (`shown`).
 What pictures cost on the main thread is in [macos.md](macos.md) "Shader pictures". `renderInContext:` draws no video or
-web page, nor backdrop blur or glass. The pictures of views AppKit has just shown again (navigation hides the screens
+web page, nor backdrop blur or glass. Every picture is drawn through
+`nsh_platform_apple::layer_picture`, which leaves out the layers that would erase the rest of it (tinted glass has
+one) and shadows cast by a `shadowPath` alone, which it would blur but not draw (iOS's `boxShadow`; macOS's have a
+path of their own and are drawn). The pictures of views AppKit has just shown again (navigation hides the screens
 under the top one) wait for the next display frame: until AppKit displays the window their layers are out of the tree,
 where they draw y up.
+What changes in an input (its text, selection, composition, scroll or focus) has the pictures around it taken
+again too.
 
 Where there is no GPU device (`Renderer::new` is `None`), and while it opens, macOS masks no children: an effect or a
 screen effect shows them as they are, a transition starts no run, and a page's or a dialog's `transitionShader`
@@ -272,7 +277,9 @@ its program reads (`reads_children`: a screen effect that never calls `sample_co
 when a view in it changes; one already due takes no `isDescendantOfView` look at the view that changed); a transition
 pictures its children (or its running frame) as its `from` when it starts and takes `to` again as its children change.
 Each picture draws into a bitmap context it keeps (`Canvas`), made again only when its size changes.
-`renderInContext:` draws no video or web page, nor backdrop blur or glass. A shader view
+`renderInContext:` draws no video or web page, nor backdrop blur or glass; as on macOS, `layer_picture` leaves out the
+layers that would erase the rest of the picture and the `boxShadow` layers, which it takes time to blur but does not
+draw. A shader view
 outside any window keeps its pictures due and takes them once a page shows again or the surface moves to a window
 (`Shaders::revisit`). The app usually releases a page or a dialog it removes in the same batch: the mounter keeps the
 page's shader and animation and the picture of what showed from the removal on (`Mounter::remove_hosted`), and a
@@ -298,19 +305,28 @@ are `Restrict`, so out-of-range indices read in range as they do under wgpu. `ns
 encodes the layer for `nsh.js`'s `op_sh` as JSON: the program's key (its hash), both shaders, the block names, the
 words, the slots as `[word, kind]`, `animated`, `paused` and the optional `frameRate` of a fill.
 
-`nsh.js` draws every shader view with one shared WebGL 2 context (`shaderGl`, on an `OffscreenCanvas` where there is
-one), since a page gets few contexts: programs are cached by key (`shaderProgram`), each view renders into the top-left
+`nsh.js` draws every shader view with one shared WebGL 2 context (`shaderGl`, on a `<canvas>` outside the
+document: Firefox copies an `OffscreenCanvas` through main memory), since a page gets few contexts: programs are cached by key (`shaderProgram`), each view renders into the top-left
 corner of the shared canvas at its size times the device pixel ratio and zoom (at most 4096 a side), and the picture
 is copied on the GPU into the view's own `<canvas class="nsh-shader">` (`drawImage` of that corner), which is inserted
 first among the view's children and inherits its `border-radius`. The shared canvas fits the largest view that draws
 (`sharedCanvas`): setting a canvas's size reallocates its drawing buffer, and a canvas resized to each view in turn
 (a screen effect drawn among small shaders: twice a frame) costs more than the frames. It shrinks to the views that
-drew once they have needed less for a second (`fitSharedCanvas`). `shaderFrame` runs on `requestAnimationFrame` for
-views that are connected, in sight (an `IntersectionObserver`) and dirty or running, one callback at a time
-(`shaderFrameQueued`); animated values arrive as `op_a`'s `canvas:N` props and are written by `shaderSlot`.
+drew once they have needed less for a second (`fitSharedCanvas`). A picture a shader samples is painted into a canvas
+and uploaded to a texture; once it has not changed for a second only the texture stays (`dropStillPictures`). `shaderFrame` draws the
+views that are connected, in sight (an `IntersectionObserver`) and dirty or running, once per animation frame. It
+shares one `requestAnimationFrame` callback with the engine (`runFrame`): the player's own motions step first (an
+animated scroll, a zoom, a pull, a pan's momentum: `askStep`, never a callback of their own), then the engine's
+animations, then the shaders draw, so a shader and a view that move together show the same moment. A change that comes
+outside that frame waits for the next one. Animated values arrive as `op_a`'s `canvas:N` props and are written by
+`shaderSlot`.
 
 When only constant uniforms change, `encode::ShaderLayers` sends the changed word offsets and bits in one
 `sh` item. The DOM view updates its live buffer in place and keeps its clock, animated slots and pictures.
+
+A view's pictures are taken again after a mutation, a scroll or a load in what they show, and what is behind it also at
+the end of a CSS transition, as an image's fade in (`watchInputs`, `watchBackdrops`). A transition in progress is not
+followed frame by frame; an effect's own children are painted without theirs.
 
 ## Effects, transitions and pictures
 
@@ -337,8 +353,9 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   - Web (`shareBackdrops`, before the first view of `shaderFrame` paints): readers grouped the same way
     (`backdropSets`) are painted by one `paintTree` over their union with a map of stops: where painting would stop
     at a reader, its picture is copied out of the union, and painting stops once the set is empty. Readers in one set
-    are in the same effects. A reader under a transform paints its own, and so does one whose box meets another
-    shader's that draws this frame, such as one inside it, in its turn, so it has what that one drew.
+    are in the same effects. A reader under a transform, or under a CSS `filter` where the 2D canvas context has
+    `filter`, paints its own, and so does one whose box meets another shader's that draws this frame, such as one
+    inside it, in its turn, so it has what that one drew.
   - Windows reads backdrops back from the window's own target and Linux and Android picture them as their views draw:
     they share no picture.
 - **Built-ins.** `struct Nsh` is 32 bytes: `size`, `time`, `scale`, `progress`, `overflow`, which `@size(12)` pads
@@ -398,7 +415,7 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   read back (`render::Readback`) only once a view in them changed since the last picture (`NshView::changed` stamps
   the view and every view it is in, `NshView::changes`, and a `ShaderInput` item stamps the shader's view; a shader's
   own frame only `redraw`s, which stamps the views it is in) or the whole window was asked to draw again
-  (`Surface::whole_change`: a video's frame, a native component, the theme), and given to the shader when their pixels
+  (`Surface::whole_change`: the theme, say), and given to the shader when their pixels
   changed. A shader reading `nsh.time` over still children reads them once
   (`shader.rs`'s `an_effect_reads_its_children_back_only_after_a_change`). The target and the CPU-readable bitmap
   they are read through, and the pixels, are kept while the size, the scale and the device stay; Direct2D maps the
@@ -475,7 +492,7 @@ dialog's `transitionShader`) take their pictures from the DOM. `shader.rs` also 
 
 - **Pictures.** `paintTree` paints a view's children into a 2D canvas in points (backgrounds, rounded corners,
   uniform borders, images fitted by `object-fit`, canvases, other shaders' pictures among them, text runs, clipping,
-  opacity and the views' own transforms, perspective approximated; no gradients or shadows; cross-origin images
+  opacity, filters where the 2D context has `filter` (left out elsewhere, as in Safari), and the views' own transforms, perspective approximated; no gradients or shadows; cross-origin images
   without CORS are left out so the canvas stays readable, and so are the app's canvases that drew one, which `draw`
   marks `_tainted` for good, as the browser never clears its own flag). Pictures cover the box plus `overflow` on
   each side and are uploaded premultiplied (`UNPACK_PREMULTIPLY_ALPHA_WEBGL`), linear and clamped, to the program's
@@ -487,7 +504,8 @@ dialog's `transitionShader`) take their pictures from the DOM. `shader.rs` also 
   (painting writes nothing). A picture is in its view's own coordinates: under a rotated or scaled ancestor (by a CSS `zoom` too) the boxes
   come from the layout and the transforms instead. A picture's canvas is resized only when its size changes (setting a
   canvas's size reallocates it), else cleared and drawn again; the built-ins and the slots' float view are one buffer
-  per view.
+  per view. Pictures are painted on the GPU; a content or a backdrop with letters once more in main memory when it
+  has come to rest (`letterCanvas`, `settleLetters`).
 - **Effects.** The output canvas (`nsh-fx-out`) is appended over the children and grows by the overflow; the view
   has `nsh-fx`, which puts its children at opacity 0 (they keep their pointer events and hit testing under the
   canvas) and isolates its stacking. While `paintHost` paints them it lifts `nsh-fx` (`nsh-painting` turns CSS

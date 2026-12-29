@@ -656,7 +656,10 @@ pub(crate) fn reading(view: &NshView) -> String {
 
 /// Has assistive technologies read `text` (`announce`).
 pub(crate) fn announce(widget: &impl IsA<gtk::Accessible>, text: &str) {
-    widget.announce(text, gtk::AccessibleAnnouncementPriority::Medium);
+    widget.announce(
+        &crate::text::sanitize_nul(text),
+        gtk::AccessibleAnnouncementPriority::Medium,
+    );
 }
 
 /// Brings what GTK knows of the view up to date; true if its label
@@ -958,13 +961,22 @@ fn spec_for(
     invisible: bool,
 ) -> Spec {
     let role = role_for(a, kind, pressable);
-    let label = a.label.as_deref().or(text).map(str::to_owned);
+    let label = a
+        .label
+        .as_deref()
+        .or(text)
+        .map(|s| crate::text::sanitize_nul(s).into_owned());
     let ranged = is_range(role);
     let value = a.value.as_ref();
     // Outside range roles, a value is only read as part of the
     // description.
     let value_text = value.and_then(|v| v.text.as_deref()).filter(|_| !ranged);
-    let description = a.help_text(value_text);
+    let description = a
+        .help_text(value_text)
+        .map(|s| match crate::text::sanitize_nul(&s) {
+            std::borrow::Cow::Borrowed(_) => s,
+            std::borrow::Cow::Owned(clean) => clean,
+        });
     Spec {
         role,
         label,
@@ -973,7 +985,10 @@ fn spec_for(
             min: v.min,
             max: v.max,
             now: v.now,
-            text: v.text.clone(),
+            text: v.text.as_ref().map(|s| match crate::text::sanitize_nul(s) {
+                std::borrow::Cow::Borrowed(_) => s.clone(),
+                std::borrow::Cow::Owned(clean) => clean.into(),
+            }),
         }),
         disabled: a.state.disabled,
         selected: a.state.selected,
@@ -1076,7 +1091,10 @@ fn announce_live(view: &NshView) {
         let live = v.state().props.accessibility.live_region;
         if live != LiveRegion::None {
             if let Some(t) = &view.state().text {
-                view.announce(&t.text.visible_text(), priority(live));
+                view.announce(
+                    &crate::text::sanitize_nul(&t.text.visible_text()),
+                    priority(live),
+                );
             }
             return;
         }
@@ -1103,6 +1121,7 @@ mod tests {
     use nsh_core::{AccessibilityState, AccessibilityValue, EventPayload};
 
     use super::*;
+    use crate::gtk_test::flush;
 
     #[test]
     fn gtk_controls_names_the_direct_rows() {
@@ -1459,30 +1478,6 @@ mod tests {
                     .unwrap()
                     .push((EventKind::Press, payload.clone()));
             })
-    }
-
-    /// Flushes the engine again until it reports idle: a flush that ends
-    /// while something is still due (a timer coming due as it ran) answers
-    /// false once and nothing more.
-    fn flush(surface: &crate::surface::Surface) {
-        let (sent, received) = std::sync::mpsc::channel();
-        let send = || {
-            let sent = sent.clone();
-            surface.control(|control| {
-                control.flush(move |done| {
-                    let _ = sent.send(done);
-                });
-            });
-        };
-        send();
-        assert!(crate::gtk_test::wait_until(|| match received.try_recv() {
-            Ok(true) => true,
-            Ok(false) => {
-                send();
-                false
-            }
-            Err(_) => false,
-        }));
     }
 
     fn with_activation(
@@ -3124,5 +3119,46 @@ mod tests {
             assert!(hidden.hidden, "{kind:?}");
             assert_eq!(hidden.role, shown.role, "only hidden changes");
         }
+    }
+
+    #[test]
+    fn interior_nul_in_accessibility_text_does_not_panic() {
+        use crate::gtk_test::{apply, run, surface, view};
+        run(|| {
+            let s = surface();
+            let mut props = nsh_core::ViewProps::default();
+            props.accessibility.role = Role::Adjustable;
+            props.accessibility.label = Some("vol\0ume".into());
+            props.accessibility.description = Some("desc\0ription".into());
+            props.accessibility.value = Some(AccessibilityValue {
+                min: Some(0.0),
+                max: Some(100.0),
+                now: Some(50.0),
+                text: Some("50\0%".into()),
+                ..Default::default()
+            });
+            props.accessibility.live_region = LiveRegion::Polite;
+            apply(
+                &s,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: nsh_core::ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 2,
+                        props: Box::new(props),
+                    },
+                ],
+            );
+            let v = view(&s, 2);
+            announce(v.upcast_ref::<gtk::Accessible>(), "hello\0world");
+            assert_eq!(reading(&v), "vol\u{fffd}ume");
+        });
     }
 }

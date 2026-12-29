@@ -38,6 +38,7 @@ use nsh_engine::{
 
 use crate::{
     MemoryStorage,
+    data_dir::DataDir,
     driver::{Driver, Host, Remote},
     headless::{
         DirectoryAssets, Headless, RecordingNetwork, StubNetwork, UreqNetwork, WAIT, print_batch,
@@ -1141,6 +1142,12 @@ impl Session {
             ),
             None => None,
         };
+        // The app's files, as on a platform's host. Its `Storage` stays the
+        // test's, in memory. A page has no such directory.
+        let data_dir = match platform {
+            Platform::Web => None,
+            _ => Some(DataDir::new().map_err(|e| format!("open({entry:?}): {e}"))?),
+        };
         let default = EngineConfig::new(app);
         let mut config = EngineConfig {
             viewport: nsh_core::Size::new(
@@ -1152,6 +1159,7 @@ impl Session {
             refuse_connections: (!live).then(crate::failure::refuse_connections),
             assets: Some(Arc::new(DirectoryAssets::new(dir, files))),
             storage: Some(storage.clone()),
+            data_dir: data_dir.as_ref().map(|dir| dir.path().to_path_buf()),
             environment: Environment {
                 safe_area: Edges {
                     top: safe_area.top,
@@ -1205,6 +1213,9 @@ impl Session {
         };
         let mut app =
             started.map_err(|e| format!("open({entry:?}): the engine did not start: {e}"))?;
+        if let Some(dir) = data_dir {
+            app.keep_data_dir(dir);
+        }
         if let Some(stub) = &stub {
             app.watch_stub(stub);
         }
@@ -1493,7 +1504,7 @@ fn check_launch(entry: &str, launch: &Launch, target: Option<&HostTarget>) -> Re
     }
     if launch.url_scheme.is_some() {
         return unsupported(
-            "url",
+            "urlScheme",
             "the system hands links to packaged apps: run the test without --target",
         );
     }
@@ -1945,7 +1956,7 @@ async fn run(
                 .or_else(|| crate::failure::code_of(&thrown.message).map(str::to_owned));
             let assertion = take_assertion().filter(|a| a.message == thrown.message);
             let mut failure = Failure::new(thrown.message);
-            failure.stack = thrown.stack;
+            failure.stack = thrown.stack.filter(|s| !s.is_empty());
             failure.code = code;
             if let Some(detail) = assertion {
                 failure.matcher = Some(detail.matcher);
@@ -2084,7 +2095,7 @@ mod tests {
         linked.url_scheme = Some("myapp://item/42".into());
         let error = check(&linked, &macos).unwrap_err();
         assert!(
-            error.contains("`url` is unsupported on --target macos"),
+            error.contains("`urlScheme` is unsupported on --target macos"),
             "{error}"
         );
         assert_eq!(code_of(&error), Some(UNSUPPORTED));

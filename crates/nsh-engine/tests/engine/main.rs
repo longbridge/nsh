@@ -7,6 +7,8 @@
 //! --test engine bench_components -- --ignored --nocapture
 //! --test-threads=1` (or `bench_gallery_scroll`, `bench_local_pump`).
 
+use std::time::{Duration, Instant};
+
 use crossbeam_channel::Sender;
 use nsh_core::MountBatch;
 use nsh_engine::MountSink;
@@ -58,6 +60,8 @@ mod platform;
 mod plot;
 mod process;
 mod pump_bench;
+#[cfg(feature = "updater")]
+mod relaunch;
 mod resizable;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod rich_editor_paste;
@@ -79,6 +83,7 @@ mod rust_touch;
 mod shader;
 mod share_text;
 mod shutdown;
+mod sounds;
 mod split;
 mod split_view;
 mod storage;
@@ -86,6 +91,7 @@ mod storage;
 mod system;
 mod test_ui;
 mod theme;
+mod tooltips;
 mod ui_scale;
 mod url_scheme;
 mod vm;
@@ -98,6 +104,19 @@ struct ChannelSink(Sender<MountBatch>);
 impl MountSink for ChannelSink {
     fn submit(&self, batch: MountBatch) {
         let _ = self.0.send(batch);
+    }
+}
+
+/// Waits until `ready`, 30 seconds at most: some apps take a second of CPU
+/// time to start, several times that on a busy machine. An app's first batch
+/// can take longer there than a test waits for the batches after it: a test
+/// that takes what comes within a moment waits for that one first.
+#[track_caller]
+fn wait_until(ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready() {
+        assert!(Instant::now() < deadline, "the app sent nothing in 30 s");
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 

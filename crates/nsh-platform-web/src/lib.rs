@@ -41,6 +41,8 @@ mod ffi;
 mod filesystem;
 mod gpu;
 mod net;
+#[cfg(target_os = "unknown")]
+mod random;
 mod shader;
 mod storage;
 #[cfg(test)]
@@ -54,10 +56,11 @@ use std::{
 };
 
 use nsh_core::{
-    EventKind, EventPayload, MountBatch, MountItem, PayloadValue, Points, ROOT_ID, Size,
+    Command, EventKind, EventPayload, MountBatch, MountItem, PayloadValue, Points, ROOT_ID, Size,
     canvas::render::RenderFailure,
     geometry::{DevicePixels, point, px, size},
-    keymap::{Key, KeyMatch, Keymap, Keystroke, Modifiers},
+    keymap::{Key, KeyMatch, Keymap, Keystroke, Modifiers, OVERLAY_ESCAPE},
+    notifications::NotificationCommand,
 };
 use nsh_engine::{
     App, Assets, ColorScheme, EngineConfig, EngineControl, Environment, Idiom, Lifecycle, Limits,
@@ -1079,6 +1082,7 @@ fn page() -> Environment {
 
 /// What the page knows about the user and the device, as JSON: `idiom`
 /// (`"phone"`, `"pad"`, `"desktop"`), `locale` (a BCP 47 tag), `rtl`,
+/// `explicitDirection` (`rtl` is the page's own, not the locale's),
 /// `reduceMotion`, `accentColor` (`{ light, dark }` hex colors, `null`
 /// without one), `fontScale`, `uiScale` (the page's interface zoom over
 /// the app: `Core::set_ui_scale`), `pixelRatio`, `safeArea` (`[top, right,
@@ -1165,6 +1169,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         env.locale_settings.time_zone = zone;
     }
     env.rtl = flag("rtl").unwrap_or(env.rtl);
+    env.explicit_direction = flag("explicitDirection").unwrap_or(env.explicit_direction);
     env.apple_keyboard = flag("appleKeyboard").unwrap_or(env.apple_keyboard);
     env.reduce_motion = flag("reduceMotion").unwrap_or(env.reduce_motion);
     if let Some(accent) = value.get("accentColor") {
@@ -1224,6 +1229,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.locale = env.locale;
         e.locale_settings = env.locale_settings;
         e.rtl = env.rtl;
+        e.explicit_direction = env.explicit_direction;
         e.apple_keyboard = env.apple_keyboard;
         e.reduce_motion = env.reduce_motion;
         e.accent_color = env.accent_color;
@@ -1752,30 +1758,32 @@ fn flush() {
                     // is matched too.
                     let used = !keymap.is_empty() || keymap.takes_typed();
                     let keymap = used.then(|| keymap.clone());
+                    let was = nsh_overlay_escape();
                     KEYMAP.with(|k| *k.borrow_mut() = keymap);
+                    let now = nsh_overlay_escape();
+                    if was != now {
+                        out.overlay_escape(now >= 0.0);
+                    }
                     continue;
                 }
-                if let MountItem::Image {
-                    source, options, ..
-                } = item
-                {
-                    for source in source.iter().chain(&options.placeholder) {
-                        if let Some(data) = &source.data
-                            && app.inline_images.register(source)
-                        {
-                            match data.rgba() {
-                                // An `<img>` shows files only: a pixel
-                                // buffer goes as a PNG made for the hand-over
-                                // and dropped after it, not kept with the
-                                // pixels.
-                                Some((width, height, pixels)) => ffi::image_bytes(
-                                    &source.uri,
-                                    &nsh_core::image::rgba_png(width, height, pixels),
-                                ),
-                                None => ffi::image_bytes(&source.uri, data),
-                            }
+                match item {
+                    MountItem::Image {
+                        source, options, ..
+                    } => {
+                        for source in source.iter().chain(&options.placeholder) {
+                            register_image(&mut app.inline_images, source);
                         }
                     }
+                    MountItem::Command {
+                        command:
+                            Command::Notification(NotificationCommand::Show { notification, .. }),
+                        ..
+                    } => {
+                        if let Some(icon) = &notification.icon {
+                            register_image(&mut app.inline_images, icon);
+                        }
+                    }
+                    _ => {}
                 }
                 if !matches!(
                     item,
@@ -1797,6 +1805,24 @@ fn flush() {
         finish_animations(app);
     });
     request_frames();
+}
+
+/// Hands the page the bytes of `source` when they are in memory and it does
+/// not have them.
+fn register_image(images: &mut nsh_core::image::InlineImages, source: &nsh_core::ImageSource) {
+    let Some(data) = &source.data else { return };
+    if !images.register(source) {
+        return;
+    }
+    match data.rgba() {
+        // An `<img>` shows files only: a pixel buffer goes as a PNG made for
+        // the hand-over and dropped after it, not kept with the pixels.
+        Some((width, height, pixels)) => ffi::image_bytes(
+            &source.uri,
+            &nsh_core::image::rgba_png(width, height, pixels),
+        ),
+        None => ffi::image_bytes(&source.uri, data),
+    }
 }
 
 fn finish_animations(app: &mut Running) {
@@ -2016,7 +2042,7 @@ pub unsafe extern "C" fn nsh_paste(
 }
 
 /// A file or web-link drag over view `id` (`kind` 0: `onFileDragEnter`, 1:
-/// `onFileDrop`): JSON `{ mimeTypes, x, y, files: [{ name, type, size,
+/// `onFileDrop`): JSON `{ mimeTypes, x, y, modifiers, files: [{ name, type, size,
 /// read, lastModified }], links?, entered? }`, and the read files' bytes, in
 /// order, each in memory of its own taken over ([`owned_files`]).
 /// The Web hands over contents and web links, never local paths: `uris` stays
@@ -2350,7 +2376,7 @@ fn key_of(code: u32) -> Option<Key> {
 /// key goes on). JS reports a firing binding with [`nsh_key_command`].
 ///
 /// `f64` keeps every `u32` binding ID positive in JS, including Rust
-/// shortcuts (`1 << 31` and up) and overlay Escape (`u32::MAX`), while
+/// shortcuts (`1 << 31` and up) and the core's Escape (up to `u32::MAX`), while
 /// leaving the negative sentinels distinct.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_key(key: u32, modifiers: u32, focus: u32, repeat: u32) -> f64 {
@@ -2782,6 +2808,36 @@ pub extern "C" fn nsh_press_outside(x: f32, y: f32) -> f64 {
         app.control
             .press_beyond_root(nsh_core::geometry::point(Points(x), Points(y)))
     })
+}
+
+/// A press at `x`, `y` in the root view's coordinates that the page of web
+/// view `id` took: no event of the player's page tells the overlays.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_press_on_native(id: u32, x: f32, y: f32) -> f64 {
+    send(|app| {
+        app.control
+            .press_on_native(id, nsh_core::geometry::point(Points(x), Points(y)))
+    })
+}
+
+/// The binding a plain Escape fires when it cancels an open overlay or a
+/// drag and drop, else -1. An app's own `escape` binding does not count: a web view's page keeps
+/// the key unless something open closes on it.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_overlay_escape() -> f64 {
+    let escape = Keystroke {
+        modifiers: Modifiers::default(),
+        key: Key::Escape,
+    };
+    let found = KEYMAP.with(|k| {
+        k.borrow().as_ref().map_or(KeyMatch::None, |k| {
+            k.find_at(nsh_core::ROOT_ID, escape, true, false, false)
+        })
+    });
+    match found {
+        KeyMatch::Fire(id @ OVERLAY_ESCAPE..) => id as f64,
+        _ => -1.0,
+    }
 }
 
 /// The platform presents root `id` (a screen or modal) at `width` ×

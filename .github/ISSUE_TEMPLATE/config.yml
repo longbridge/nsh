@@ -1,0 +1,4 @@
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/longbridge/nsh/security/advisories/new
+    about: Report it privately, so that it can be fixed before the details are public.

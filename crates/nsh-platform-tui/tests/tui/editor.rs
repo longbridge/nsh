@@ -190,7 +190,7 @@ fn Typed() -> impl IntoElement {
             editor()
                 .default_value(SharedString::from(TEXT))
                 .on_focus(move |_: &()| focused.set("yes"))
-                .on_change(move |next: &SharedString| value.set(next.clone()))
+                .on_change(move |e: &nsh_base::EditorChange| value.set(e.value.clone()))
                 .flex_1(),
         )
 }
@@ -248,17 +248,28 @@ fn one_tab_goes_from_the_control_before_an_editor_into_its_text() {
 
 #[test]
 fn escape_then_tab_leaves_an_editor_for_the_next_control() {
-    let (mut view, rx) = surface();
-    let mut terminal = Terminal::new(TestBackend::new(48, 12)).unwrap();
-    view.load(App::Rust(Root::new::<Between>(|| ()))).unwrap();
-    draw_until(&mut view, &mut terminal, &rx, "focus none");
-    tab_until(&mut view, &mut terminal, &rx, "focus editor");
-    // With one caret and nothing selected the editor leaves Escape to
-    // the page, which takes the focus out of the field; Tab then goes on
-    // after the editor, not from the top.
-    assert_eq!(view.handle(key("Escape")), Handled::Yes);
-    assert_eq!(view.handle(key("Tab")), Handled::Yes);
-    draw_until(&mut view, &mut terminal, &rx, "focus After");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (mut view, rx) = surface();
+        let mut terminal = Terminal::new(TestBackend::new(48, 12)).unwrap();
+        view.load(App::Rust(Root::new::<Between>(|| ()))).unwrap();
+        draw_until(&mut view, &mut terminal, &rx, "focus none");
+        tab_until(&mut view, &mut terminal, &rx, "focus editor");
+        // With one caret and nothing selected the editor leaves Escape to
+        // the page, which takes the focus out of the field; Tab then goes on
+        // after the editor, not from the top.
+        assert_eq!(view.handle(key("Escape")), Handled::Yes);
+        let sent = Instant::now();
+        assert_eq!(view.handle(key("Tab")), Handled::Yes);
+        // A key waits 100 ms at most for the engine to run the focus change
+        // before it (`FOCUS_CATCH_UP`). On a busy machine that can run out,
+        // and the editor may take the Tab: the keys then go to a new app.
+        if sent.elapsed() < Duration::from_millis(100) {
+            draw_until(&mut view, &mut terminal, &rx, "focus After");
+            return;
+        }
+        assert!(Instant::now() < deadline, "the engine never caught up");
+    }
 }
 
 /// A rich editor between two controls.

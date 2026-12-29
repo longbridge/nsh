@@ -349,9 +349,26 @@ final class Decor extends Drawable {
         return false;
     }
 
+    /** True if a CSS outline strokes outside the box's border edge. */
+    boolean hasVisibleOutline() {
+        return outlineWidth > 0 && Color.alpha(outlineColor) > 0;
+    }
+
     /** Whether this decoration draws only inside its view's bounds: no outer box shadow, no outline. */
     boolean drawsInside() {
-        return !hasOuterShadows() && !(outlineWidth > 0 && Color.alpha(outlineColor) > 0);
+        return !hasOuterShadows() && !hasVisibleOutline();
+    }
+
+    /** How far past its view's bounds this decoration may draw, its outer shadows and its outline (px). */
+    int reach() {
+        float reach = hasVisibleOutline() ? Math.max(0, outlineOffset) + outlineWidth : 0;
+        for (int n = 0; n < boxShadowColors.length; n++) {
+            int i = n * 5;
+            if (boxShadows[i + 4] != 0 || Color.alpha(boxShadowColors[n]) == 0) continue;
+            reach = Math.max(reach, Math.max(Math.abs(boxShadows[i]), Math.abs(boxShadows[i + 1]))
+                    + Math.max(0, boxShadows[i + 3]) + boxShadows[i + 2] * 2);
+        }
+        return reach == 0 ? 0 : (int) Math.ceil(reach) + 2;
     }
 
     /** Whether this decoration draws anything of its own. */
@@ -383,7 +400,7 @@ final class Decor extends Drawable {
 
     /** One circular radius: the outline is a plain round rect. */
     boolean uniformRadius() {
-        return !continuous && radii[0] == radii[1] && radii[1] == radii[2] && radii[2] == radii[3];
+        return !continuous && equalRadii();
     }
 
     boolean rounded() {
@@ -392,6 +409,10 @@ final class Decor extends Drawable {
 
     /** The rounded outline of `bounds`, inset by `inset`. */
     Path shape(Rect bounds, float inset, Path out) {
+        return shape(bounds, inset, out, continuous);
+    }
+
+    private Path shape(Rect bounds, float inset, Path out, boolean continuous) {
         RectF r = rect();
         r.set(bounds.left + inset, bounds.top + inset, bounds.right - inset, bounds.bottom - inset);
         float[] c = corners();
@@ -531,8 +552,11 @@ final class Decor extends Drawable {
         int kind;
         float angle;
         boolean right, bottom, circle;
-        /** Radial: 0 closest side, 1 closest corner, 2 farthest side, 3 farthest corner. */
+        /** Radial: 0 closest side, 1 closest corner, 2 farthest side, 3 farthest corner, 4 explicit radii. */
+        static final int RADII = 4;
         int size;
+        private float radiusX, radiusY;
+        private boolean fractionX, fractionY;
         float x = 0.5f, y = 0.5f;
         int[] colors;
         /** Fractions of the gradient line, placed by {@link #resolve} when {@link #units} is set. */
@@ -547,6 +571,23 @@ final class Decor extends Drawable {
         float[] drawnPositions;
         /** What {@link #drawnColors} and {@link #drawnPositions} were placed for. */
         private float placedLine = Float.NaN, placedReach = Float.NaN;
+
+        /** The radial geometry in `encode.rs`'s `gradients`. Only explicit sizes carry two lengths. */
+        void readRadial(java.nio.ByteBuffer b, float density) {
+            circle = b.getInt() != 0;
+            size = b.getInt();
+            x = b.getFloat();
+            y = b.getFloat();
+            if (size != RADII) return;
+            fractionX = b.getInt() == 1;
+            radiusX = b.getFloat() * (fractionX ? 1 : density);
+            fractionY = b.getInt() == 1;
+            radiusY = b.getFloat() * (fractionY ? 1 : density);
+        }
+
+        // Keep both axes at least half a pixel for the shader and its scale, even for a zero radius.
+        float radiusX(float width) { return Math.max(0.5f, fractionX ? radiusX * width : radiusX); }
+        float radiusY(float height) { return Math.max(0.5f, fractionY ? radiusY * height : radiusY); }
 
         /** Most stops {@link #place} repeats a gradient's into, as the core's `MAX_UNROLLED_STOPS`. */
         private static final int MAX_UNROLLED_STOPS = 16384;
@@ -607,33 +648,32 @@ final class Decor extends Drawable {
                     tiledColors[c * n + k] = colors[k];
                 }
             }
-            int inside = 0;
-            for (float p : tiled) if (p > 0 && p < reach) inside++;
+            // Repeated stops round to a hair beside where they are: the next period that starts at
+            // the end is not to show there.
+            float hair = reach * 1e-6f;
+            int from = 0, to = 0;
+            while (from < m && tiled[from] <= hair) from++;
+            while (to < m && tiled[to] < reach - hair) to++;
+            int inside = to - from;
             drawnColors = new int[inside + 2];
             drawnPositions = new float[inside + 2];
-            drawnColors[0] = colorAt(tiledColors, tiled, 0);
-            int j = 1;
-            for (int i = 0; i < m; i++) {
-                if (tiled[i] <= 0 || tiled[i] >= reach) continue;
-                drawnColors[j] = tiledColors[i];
-                drawnPositions[j++] = tiled[i] / reach;
-            }
-            drawnColors[j] = colorAt(tiledColors, tiled, reach);
-            drawnPositions[j] = 1;
+            drawnColors[0] = colorAt(tiledColors, tiled, 0, from);
+            System.arraycopy(tiledColors, from, drawnColors, 1, inside);
+            for (int i = 0; i < inside; i++) drawnPositions[i + 1] = tiled[from + i] / reach;
+            drawnColors[inside + 1] = colorAt(tiledColors, tiled, reach, to);
+            drawnPositions[inside + 1] = 1;
         }
 
         /**
-         * The color at {@code t} of ascending stops: between the stops around it (at a hard edge,
-         * two stops at one position, the later one's).
+         * The color at {@code t} of ascending stops, between the last one before {@code next} and that
+         * one. At a hard edge (two stops at one position) that is the color on the inside: the later
+         * one's at the start of the line, the earlier one's at its end.
          */
-        private static int colorAt(int[] colors, float[] positions, float t) {
-            int i = positions.length - 1;
-            while (i >= 0 && positions[i] > t) i--;
-            if (i < 0) return colors[0];
-            if (i + 1 < positions.length && positions[i + 1] > positions[i]) {
-                return mix(colors[i], colors[i + 1], (t - positions[i]) / (positions[i + 1] - positions[i]));
-            }
-            return colors[i];
+        private static int colorAt(int[] colors, float[] positions, float t, int next) {
+            if (next == 0) return colors[0];
+            if (next == positions.length) return colors[next - 1];
+            float before = positions[next - 1], part = (t - before) / (positions[next] - before);
+            return mix(colors[next - 1], colors[next], Math.max(0, Math.min(1, part)));
         }
 
         /** {@code a} mixed with {@code b} by {@code t} (0: a) with premultiplied alpha, as CSS mixes. */
@@ -698,12 +738,14 @@ final class Decor extends Drawable {
      * What `view` draws behind it from `fx`: on API 33 and later the glass
      * material, which blurs by its own deviation in place of
      * `backdropFilter`'s blur (as on iOS); else `backdropFilter`'s blur.
+     * {@code night}: the appearance shown is dark, which regular glass follows.
      */
-    void setBackdrop(android.view.View view, Effects fx, float density) {
+    void setBackdrop(android.view.View view, Effects fx, float density, boolean night) {
         if (android.os.Build.VERSION.SDK_INT < 31) return;
         boolean glassy = fx.glass != 0 && android.os.Build.VERSION.SDK_INT >= 33;
         if (glassy) {
-            if (glass == null) glass = new Glass(view);
+            if (glass == null) glass = new Glass(view, night);
+            else glass.setNight(night);
             glass.set(fx.glass, fx.hasGlassTint ? fx.glassTint : 0, fx.glassInteractive, density);
         } else if (glass != null) {
             glass.release();
@@ -821,10 +863,12 @@ final class Decor extends Drawable {
      * (Skia caches it by subpixel position), and clip it by the box's path:
      * while boxes as large as the screen slid, their shadows, a 1 px inset
      * rim included, took most of each frame. Each layer is drawn once into
-     * small bitmaps instead ({@link #drawCachedShadow}).
+     * small bitmaps instead ({@link #drawCachedShadow}). So it is into a
+     * backdrop's picture, which the RenderThread draws: 30 cards scrolling
+     * under blurs took it 21 ms a frame on a Pixel 10 Pro, 10 ms from bitmaps.
      */
     private static boolean cachedShadows(Canvas canvas) {
-        return canvas.isHardwareAccelerated();
+        return canvas.isHardwareAccelerated() || Build.VERSION.SDK_INT >= 31 && Backdrop.recording;
     }
 
     /** Shadow bitmaps, shared by boxes that look the same. */
@@ -1239,12 +1283,16 @@ final class Decor extends Drawable {
                 float ax = g.x * w, ay = g.y * h;
                 float dx, dy;
                 switch (g.size) {
+                    case Gradient.RADII:
+                        dx = g.radiusX(w);
+                        dy = g.radiusY(h);
+                        break;
                     case 0: dx = Math.min(ax, w - ax); dy = Math.min(ay, h - ay); break;
                     case 2: dx = Math.max(ax, w - ax); dy = Math.max(ay, h - ay); break;
                     case 1: dx = Math.min(ax, w - ax) * 1.4142135f; dy = Math.min(ay, h - ay) * 1.4142135f; break;
                     default: dx = Math.max(ax, w - ax) * 1.4142135f; dy = Math.max(ay, h - ay) * 1.4142135f;
                 }
-                if (g.circle) {
+                if (g.circle && g.size != Gradient.RADII) {
                     float r = g.size == 0 ? Math.min(dx, dy) : g.size == 2 ? Math.max(dx, dy)
                             : (float) Math.hypot(dx / 1.4142135f, dy / 1.4142135f);
                     dx = dy = r;
@@ -1730,7 +1778,9 @@ final class Decor extends Drawable {
             away = Math.cos(rx) * Math.cos(ry) < 0;
         }
         int visibility = away ? View.INVISIBLE : View.VISIBLE;
-        if (view.getVisibility() != visibility) view.setVisibility(visibility);
+        if (view.getVisibility() == visibility) return;
+        view.setVisibility(visibility);
+        if (view.getParent() instanceof View) Box.changedEmpty((View) view.getParent());
     }
 
     private Path outlineProviderPath;
@@ -1738,6 +1788,29 @@ final class Decor extends Drawable {
     private Path outlineProviderPath() {
         if (outlineProviderPath == null) outlineProviderPath = new Path();
         return outlineProviderPath;
+    }
+
+    /** Whether {@link #clip} clips its view. */
+    private boolean clips;
+    /** A transition is moving the corners now ({@link #cornersChanged}). */
+    private boolean cornersMove;
+
+    /**
+     * Whether what clips to the shape follows its continuous corners. While they move it takes plain round ones, which
+     * the GPU clips to without a mask or a layer: those would be made again for every frame (12 such boxes took 15 ms a
+     * frame on a Pixel 10 Pro). The two are at most 1.3 % of the radius apart, half a pixel at 18 dp.
+     */
+    boolean clipsContinuous() {
+        return continuous && !cornersMove;
+    }
+
+    private boolean equalRadii() {
+        return radii[0] == radii[1] && radii[1] == radii[2] && radii[2] == radii[3];
+    }
+
+    /** {@link #shape} as content is clipped to it ({@link #clipsContinuous}). */
+    Path contentShape(Rect bounds, float inset, Path out) {
+        return shape(bounds, inset, out, clipsContinuous());
     }
 
     /**
@@ -1748,17 +1821,16 @@ final class Decor extends Drawable {
      * (`Box.drawChildren` clips its children instead).
      */
     void clip(View view, boolean clip) {
-        boolean byLayer = continuous && view instanceof Box;
-        view.setClipToOutline(clip && !byLayer && (uniformRadius() || Build.VERSION.SDK_INT >= 33));
+        clips = clip;
         view.setOutlineProvider(new ViewOutlineProvider() {
             @Override
             public void getOutline(View v, Outline outline) {
                 Rect r = new Rect(0, 0, v.getWidth(), v.getHeight());
-                if (uniformRadius()) {
+                if (!clipsContinuous() && equalRadii()) {
                     outline.setRoundRect(r, rounded() ? fit(r)[0] : 0);
                 } else if (Build.VERSION.SDK_INT >= 30) {
-                    outline.setPath(shape(r, 0, outlineProviderPath()));
-                } else if (continuous) {
+                    outline.setPath(contentShape(r, 0, outlineProviderPath()));
+                } else if (clipsContinuous()) {
                     // Smoothed corners are not always convex, and Android 8 and 9
                     // takes only convex outlines. Clipping is by path here
                     // (`needsPathClip`), so the outline only casts the shadow:
@@ -1768,10 +1840,28 @@ final class Decor extends Drawable {
                     outline.setRoundRect(r, smallest);
                 } else {
                     // Rounded rectangles are convex.
-                    outline.setConvexPath(shape(r, 0, outlineProviderPath()));
+                    outline.setConvexPath(contentShape(r, 0, outlineProviderPath()));
                 }
             }
         });
+        cornersChanged(view, cornersMove);
+    }
+
+    /** Whether a transition moves the corners now. */
+    boolean cornersMove() {
+        return cornersMove;
+    }
+
+    /**
+     * The corners are others than when `view`, which it decorates, last built its outline: what clips to
+     * it and the Material shadow follow. The system asks for the outline again only when the size changes.
+     * {@code moving}: a transition is on its way to others still ({@link #clipsContinuous}).
+     */
+    void cornersChanged(View view, boolean moving) {
+        cornersMove = moving;
+        boolean byLayer = clipsContinuous() && view instanceof Box;
+        boolean plain = !clipsContinuous() && equalRadii();
+        view.setClipToOutline(clips && !byLayer && (plain || Build.VERSION.SDK_INT >= 33));
         view.invalidateOutline();
     }
 
@@ -1780,7 +1870,7 @@ final class Decor extends Drawable {
      * continuous ones do not ({@link #clip}): it clips in dispatchDraw.
      */
     boolean needsPathClip(boolean clip) {
-        return clip && (continuous || (!uniformRadius() && Build.VERSION.SDK_INT < 33));
+        return clip && (clipsContinuous() || (!equalRadii() && Build.VERSION.SDK_INT < 33));
     }
 
     @Override

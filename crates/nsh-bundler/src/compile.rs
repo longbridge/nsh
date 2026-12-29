@@ -107,6 +107,9 @@ pub(crate) struct Compiled {
     pub(crate) map: SourceMap<'static>,
     /// Components taking their props apart ([`crate::props`]), to warn of.
     pub(crate) destructured: Vec<crate::props::DestructuredProps>,
+    /// Web workers it starts that the build does not ship
+    /// ([`crate::workers`]), to warn of.
+    pub(crate) workers: Vec<crate::workers::UnshippedWorker>,
     /// The unknown classes of its JSX ([`crate::classes`]), when compiled with
     /// a theme to check them against.
     #[cfg(feature = "bundle")]
@@ -183,6 +186,7 @@ pub(crate) fn compile_native(
         .build(&program)
         .semantic
         .into_scoping();
+    let workers = crate::workers::check(&program, source, &scoping);
     let options = TransformOptions {
         jsx: JsxOptions::disable(),
         // Imports are elided once the JSX is compiled
@@ -249,6 +253,7 @@ pub(crate) fn compile_native(
         code: out.code,
         map: out.map.expect("source map requested").into_owned(),
         destructured,
+        workers,
         #[cfg(feature = "bundle")]
         unknown_classes,
     })
@@ -468,6 +473,32 @@ pub(crate) fn strip_ansi(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The check reads the module as written: compiling it replaces
+    /// `import.meta.url`.
+    #[test]
+    fn a_compiled_module_reports_the_workers_it_starts() {
+        let source = "declare const Worker: any;\n\
+             export const worker = new Worker(new URL(\"./worker.ts\", import.meta.url));\n\
+             export const data = new URL(\"./data.json\", import.meta.url);\n";
+        let compiled = super::compile_native(
+            std::path::Path::new("App.ts"),
+            super::SourceType::ts(),
+            source,
+            None,
+            super::Instrumentation::Build { hot_key: None },
+            Some("App.ts"),
+            &super::NativeModules::new(&[]),
+            None,
+        )
+        .unwrap();
+        let workers: Vec<_> = compiled
+            .workers
+            .iter()
+            .map(|w| (w.line, w.column, w.file.as_str()))
+            .collect();
+        assert_eq!(workers, [(2, 23, "./worker.ts")]);
+    }
+
     #[test]
     fn closest_names_are_only_suggested_when_near() {
         let names = ["AnimatedValue".to_owned(), "interpolate".to_owned()];

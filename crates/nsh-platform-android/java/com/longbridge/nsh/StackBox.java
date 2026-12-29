@@ -41,6 +41,7 @@ final class StackBox extends FrameLayout implements Node {
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        if (retired) return false;
         // Under a sibling that takes touches there, the touch is that one's (Box.covered).
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) {
@@ -58,6 +59,8 @@ final class StackBox extends FrameLayout implements Node {
         return !decor.hasOuterShadows();
     }
 
+    /** Deleted, and only its removal animation still shows it: touches go to the views below. */
+    boolean retired;
     /** The app's screens, bottom to top. */
     final List<Integer> screens = new ArrayList<>();
     /** Screens the user popped natively, until the app removes them. */
@@ -1224,40 +1227,69 @@ final class StackBox extends FrameLayout implements Node {
                     toolbar.getContentInsetEnd());
             // Header items: the core sized them; the toolbar places them. A `header`
             // slot (the whole bar where NSH draws it) is never placed: the toolbar is the bar.
-            for (int i = toolbar.getChildCount() - 1; i >= 0; i--) {
-                View child = toolbar.getChildAt(i);
-                if (child instanceof Box || child == leadRow || child == centerTitle) toolbar.removeViewAt(i);
-            }
-            leadRow.removeAllViews();
+            List<View> row = new ArrayList<>(), held = new ArrayList<>();
             if (leadTitled) {
                 // The toolbar measures the views it holds in order: the trailing item
                 // first, so a long title is cut short rather than pushing it off.
-                add(m, right, android.view.Gravity.END);
+                place(m, right, android.view.Gravity.END, held);
                 View item = m.views.get(left);
-                if (item.getParent() instanceof ViewGroup) ((ViewGroup) item.getParent()).removeView(item);
                 int[] size = m.headerSizes.get(left);
-                leadRow.addView(item, new android.widget.LinearLayout.LayoutParams(
+                item.setLayoutParams(new android.widget.LinearLayout.LayoutParams(
                         Math.max(1, size != null ? size[0] : 1), Math.max(1, size != null ? size[1] : 1)));
+                row.add(item);
                 leadTitle.setText(title);
-                leadRow.addView(leadTitle, new android.widget.LinearLayout.LayoutParams(
+                leadTitle.setLayoutParams(new android.widget.LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-                toolbar.addView(leadRow, new Toolbar.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                row.add(leadTitle);
+                leadRow.setLayoutParams(new Toolbar.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT, android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL));
+                held.add(leadRow);
             } else {
-                add(m, left, android.view.Gravity.START);
-                if (!centered) add(m, titleView, android.view.Gravity.START);
-                add(m, right, android.view.Gravity.END);
+                place(m, left, android.view.Gravity.START, held);
+                if (!centered) place(m, titleView, android.view.Gravity.START, held);
+                place(m, right, android.view.Gravity.END, held);
                 // Centered, the title comes last: the toolbar measures the views it holds
                 // in order, so a long plain title gets what the items on either side leave
                 // and is cut short between them. A `headerTitle` view keeps the size the
                 // core laid it out at.
-                if (centered) add(m, titleView, android.view.Gravity.CENTER_HORIZONTAL);
+                if (centered) place(m, titleView, android.view.Gravity.CENTER_HORIZONTAL, held);
                 if (centerTitled) {
                     centerTitle.setText(title);
-                    toolbar.addView(centerTitle, new Toolbar.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    centerTitle.setLayoutParams(new Toolbar.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT,
                             android.view.Gravity.CENTER_HORIZONTAL | android.view.Gravity.CENTER_VERTICAL));
+                    held.add(centerTitle);
                 }
+            }
+            arrange(leadRow, row);
+            arrange(toolbar, held);
+        }
+
+        /**
+         * Has {@code group} hold {@code items} in their order, beside the toolbar's own views. The ones it holds
+         * already stay in it wherever that order allows: taken out and put back, a search field would lose the focus
+         * and its keyboard, and a button the finger on it.
+         */
+        private void arrange(ViewGroup group, List<View> items) {
+            for (int i = group.getChildCount() - 1; i >= 0; i--) {
+                View child = group.getChildAt(i);
+                boolean ours = child instanceof Box || child == leadRow || child == leadTitle || child == centerTitle;
+                if (ours && !items.contains(child)) group.removeViewAt(i);
+            }
+            // The items held in order, the longest such run from the end: the field or button in use is
+            // more often the title or at the end than at the start.
+            int next = group.getChildCount();
+            for (int i = items.size() - 1; i >= 0; i--) {
+                View item = items.get(i);
+                int at = item.getParent() == group ? group.indexOfChild(item) : -1;
+                if (at >= 0 && at < next) {
+                    next = at;
+                    continue;
+                }
+                if (item.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) item.getParent()).removeView(item);
+                }
+                group.addView(item, next);
             }
         }
 
@@ -1273,17 +1305,18 @@ final class StackBox extends FrameLayout implements Node {
             return up != 0 ? system.getString(up) : null;
         }
 
-        private void add(Mounter m, int itemId, int gravity) {
+        /** Adds item {@code itemId}, if there is one, to {@code held} with its size and place in the toolbar. */
+        private void place(Mounter m, int itemId, int gravity, List<View> held) {
             if (itemId < 0) return;
             View item = m.views.get(itemId);
             if (item == null) return;
-            if (item.getParent() instanceof ViewGroup) ((ViewGroup) item.getParent()).removeView(item);
             int[] size = m.headerSizes.get(itemId);
             int w = size != null ? size[0] : 1, h = size != null ? size[1] : 1;
             Toolbar.LayoutParams p = new Toolbar.LayoutParams(Math.max(1, w), Math.max(1, h), gravity | android.view.Gravity.CENTER_VERTICAL);
             // An end margin: in RTL the Toolbar lays END items out from the left edge.
             if (gravity == android.view.Gravity.END) p.setMarginEnd(Math.round(12 * m.density));
-            toolbar.addView(item, p);
+            item.setLayoutParams(p);
+            held.add(item);
         }
 
         /**

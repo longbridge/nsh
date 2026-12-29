@@ -3,7 +3,8 @@
 //! finger and keyboard do there, as `MotionEvent`s and `KeyEvent`s the
 //! window's views get (`TestAgent.java`, which does each call's work on
 //! the main thread and returns when it is done). Java speaks pixels; the
-//! agent points (the display's density apart).
+//! agent points (the display's density apart). The agent shares the host's
+//! live density and uses one snapshot for each coordinate conversion or gesture.
 
 use std::{
     sync::Weak,
@@ -20,7 +21,7 @@ use nsh_core::{
 };
 use nsh_testing::agent::{Key, Native, SystemName};
 
-use crate::{host::Host, java::with_env};
+use crate::{host::Host, java::with_env, text::Density};
 
 /// A tap's hold, as a quick tap's.
 const TAP: Duration = Duration::from_millis(60);
@@ -50,11 +51,11 @@ const META_CTRL_ON: i32 = 0x1000;
 /// The view the agent acts on.
 pub(crate) struct AndroidNative {
     host: Weak<Host>,
-    density: f32,
+    density: Density,
 }
 
 impl AndroidNative {
-    pub(crate) fn new(host: Weak<Host>, density: f32) -> Self {
+    pub(crate) fn new(host: Weak<Host>, density: Density) -> Self {
         AndroidNative { host, density }
     }
 
@@ -70,12 +71,12 @@ impl AndroidNative {
         with_env(|env| f(env, java.test_agent.as_obj().into(), host.view.as_obj()))
     }
 
-    fn px(&self, p: f32) -> f32 {
-        p * self.density
+    fn point_in_pixels(&self, at: Point<Points>) -> (f32, f32) {
+        let d = self.density.get();
+        (at.x.0 * d, at.y.0 * d)
     }
 
-    fn finger(&self, action: i32, x: f32, y: f32) {
-        let (x, y) = (self.px(x), self.px(y));
+    fn finger_pixels(&self, action: i32, x: f32, y: f32) {
         self.call(|env, class, view| {
             env.call_static_method(
                 class,
@@ -92,10 +93,10 @@ impl AndroidNative {
         });
     }
 
-    fn tap(&self, x: f32, y: f32, hold: Duration) {
-        self.finger(DOWN, x, y);
+    fn tap_pixels(&self, x: f32, y: f32, hold: Duration) {
+        self.finger_pixels(DOWN, x, y);
         std::thread::sleep(hold);
-        self.finger(UP, x, y);
+        self.finger_pixels(UP, x, y);
     }
 
     /// A finger down at `from`, moving to `to` easing in and out (a finger
@@ -109,18 +110,20 @@ impl AndroidNative {
         let (dx, dy) = (to.0 - from.0, to.1 - from.1);
         let frames = ((dx.abs().max(dy.abs()) / MOVE_STEP).ceil() as u32).max(1);
         let n = frames * SAMPLES;
-        let mut xs = vec![self.px(from.0)];
-        let mut ys = vec![self.px(from.1)];
+        let d = self.density.get();
+        let px = |p| p * d;
+        let mut xs = vec![px(from.0)];
+        let mut ys = vec![px(from.1)];
         for i in 1..=n {
             let s = i as f32 / n as f32;
             let t = s * s * (3.0 - 2.0 * s);
-            xs.push(self.px(from.0 + dx * t));
-            ys.push(self.px(from.1 + dy * t));
+            xs.push(px(from.0 + dx * t));
+            ys.push(px(from.1 + dy * t));
         }
         let every = FRAME.as_millis() as u32 / SAMPLES;
         for _ in 0..(rest.as_millis() as u32).div_ceil(every) + 1 {
-            xs.push(self.px(to.0));
-            ys.push(self.px(to.1));
+            xs.push(px(to.0));
+            ys.push(px(to.1));
         }
         self.path(&xs, &ys, every);
     }
@@ -195,6 +198,21 @@ impl AndroidNative {
             let mut at = [0.0f32; 2];
             env.get_float_array_region(JFloatArray::from(array), 0, &mut at)?;
             Ok(Some((at[0], at[1])))
+        })
+    }
+
+    /// Whether choosing the open system menu's row labelled `label` leaves
+    /// the menu open.
+    fn menu_keeps_open(&self, label: &str) -> bool {
+        self.call(|env, class, _| {
+            let label = env.new_string(label)?;
+            env.call_static_method(
+                class,
+                "menuKeepsOpen",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&label)],
+            )?
+            .z()
         })
     }
 
@@ -281,8 +299,48 @@ impl Native for AndroidNative {
                 .resolve(id),
             None => (id, None, None),
         };
-        let b = self.floats("bounds", "(Lcom/longbridge/nsh/NshView;I)[F", Some(view))?;
-        let d = self.density;
+        let d = self.density.get();
+        // Java places the box: the host's transforms move and scale it too.
+        // A negative width is the whole view.
+        let part = match (at, size) {
+            (Some(at), Some(size)) => [at.x.0, at.y.0, size.width.0, size.height.0].map(|v| v * d),
+            _ => [0.0, 0.0, -1.0, -1.0],
+        };
+        let b = self.call(|env, class, host| {
+            let mut args = vec![JValue::Object(host), JValue::Int(view as i32)];
+            args.extend(part.map(JValue::Float));
+            let sig = "(Lcom/longbridge/nsh/NshView;IFFFF)[F";
+            let array = env.call_static_method(class, "bounds", sig, &args)?.l()?;
+            if array.is_null() {
+                return Ok(None);
+            }
+            let mut out = [0.0; 4];
+            env.get_float_array_region(JFloatArray::from(array), 0, &mut out)?;
+            Ok(Some(out))
+        })?;
+        Some(Bounds::new(
+            point(Points(b[0] / d), Points(b[1] / d)),
+            Size::new(Points(b[2] / d), Points(b[3] / d)),
+        ))
+    }
+
+    fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+        // A layout-only node has no view (`nsh_core::flatten`): its frame is
+        // at an offset in its host's.
+        let (view, at, size) = match self.host.upgrade() {
+            Some(host) => host
+                .flattener
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resolve(id),
+            None => (id, None, None),
+        };
+        let b = self.floats(
+            "layoutBounds",
+            "(Lcom/longbridge/nsh/NshView;I)[F",
+            Some(view),
+        )?;
+        let d = self.density.get();
         let (x, y) = (Points(b[0] / d), Points(b[1] / d));
         Some(match (at, size) {
             (Some(at), Some(size)) => Bounds::new(point(x + at.x, y + at.y), size),
@@ -293,10 +351,8 @@ impl Native for AndroidNative {
     fn scroll_room(&self, id: NodeId, horizontal: bool) -> Option<(Points, Points)> {
         let room = self.floats("scrollRoom", "(Lcom/longbridge/nsh/NshView;I)[F", Some(id))?;
         let at = if horizontal { 0 } else { 2 };
-        Some((
-            Points(room[at] / self.density),
-            Points(room[at + 1] / self.density),
-        ))
+        let d = self.density.get();
+        Some((Points(room[at] / d), Points(room[at + 1] / d)))
     }
 
     fn text_bounds(&self, text: NodeId, start: u32, end: u32) -> Option<Bounds<Points>> {
@@ -322,7 +378,7 @@ impl Native for AndroidNative {
             env.get_float_array_region(&array, 0, &mut out)?;
             Ok(Some(out))
         })?;
-        let d = self.density;
+        let d = self.density.get();
         Some(Bounds::new(
             point(Points(b[0] / d), Points(b[1] / d)),
             Size::new(Points(b[2] / d), Points(b[3] / d)),
@@ -333,15 +389,18 @@ impl Native for AndroidNative {
         let v = self
             .floats("viewport", "(Lcom/longbridge/nsh/NshView;)[F", None)
             .unwrap_or_else(|| vec![0.0, 0.0]);
-        Size::new(Points(v[0] / self.density), Points(v[1] / self.density))
+        let d = self.density.get();
+        Size::new(Points(v[0] / d), Points(v[1] / d))
     }
 
     fn press(&self, at: Point<Points>) {
-        self.tap(at.x.0, at.y.0, TAP);
+        let (x, y) = self.point_in_pixels(at);
+        self.tap_pixels(x, y, TAP);
     }
 
     fn long_press(&self, at: Point<Points>, hold: Duration) {
-        self.tap(at.x.0, at.y.0, hold);
+        let (x, y) = self.point_in_pixels(at);
+        self.tap_pixels(x, y, hold);
     }
 
     fn plugs_mouse(&self) -> bool {
@@ -349,7 +408,7 @@ impl Native for AndroidNative {
     }
 
     fn right_click(&self, at: Point<Points>) -> Result<(), String> {
-        let (x, y) = (self.px(at.x.0), self.px(at.y.0));
+        let (x, y) = self.point_in_pixels(at);
         self.call(|env, class, view| {
             env.call_static_method(
                 class,
@@ -363,7 +422,7 @@ impl Native for AndroidNative {
     }
 
     fn hover(&self, at: Point<Points>) -> Result<(), String> {
-        let (x, y) = (self.px(at.x.0), self.px(at.y.0));
+        let (x, y) = self.point_in_pixels(at);
         self.call(|env, class, view| {
             env.call_static_method(
                 class,
@@ -377,8 +436,9 @@ impl Native for AndroidNative {
     }
 
     fn wheel(&self, at: Point<Points>, delta: Point<Points>) -> Result<(), String> {
-        let (x, y) = (self.px(at.x.0), self.px(at.y.0));
-        let (dx, dy) = (self.px(delta.x.0), self.px(delta.y.0));
+        let d = self.density.get();
+        let (x, y) = (at.x.0 * d, at.y.0 * d);
+        let (dx, dy) = (delta.x.0 * d, delta.y.0 * d);
         self.call(|env, class, view| {
             env.call_static_method(
                 class,
@@ -414,26 +474,28 @@ impl Native for AndroidNative {
         // moves stay within the touch slop, so the views under it decide
         // who takes the drag as they do for a real one.
         let frame = FRAME.as_millis() as u32;
-        let (mut xs, mut ys) = (vec![self.px(from.x.0)], vec![self.px(from.y.0)]);
+        let d = self.density.get();
+        let px = |p| p * d;
+        let (mut xs, mut ys) = (vec![px(from.x.0)], vec![px(from.y.0)]);
         // Resting where it landed (for `options.hold`), still reported.
         let hold = options.hold.unwrap_or(nsh_testing::agent::LANDING);
         let landing = hold.as_millis() as u32 / (frame / SAMPLES);
         for _ in 0..landing {
-            xs.push(self.px(from.x.0));
-            ys.push(self.px(from.y.0));
+            xs.push(px(from.x.0));
+            ys.push(px(from.y.0));
         }
         let mut last = from;
         for at in nsh_testing::agent::drag_path(from, to) {
             for i in 1..=SAMPLES {
                 let t = i as f32 / SAMPLES as f32;
-                xs.push(self.px(last.x.0 + (at.x.0 - last.x.0) * t));
-                ys.push(self.px(last.y.0 + (at.y.0 - last.y.0) * t));
+                xs.push(px(last.x.0 + (at.x.0 - last.x.0) * t));
+                ys.push(px(last.y.0 + (at.y.0 - last.y.0) * t));
             }
             last = at;
         }
         // The last move reaches the end, and the finger lifts there.
-        xs.push(self.px(to.x.0));
-        ys.push(self.px(to.y.0));
+        xs.push(px(to.x.0));
+        ys.push(px(to.y.0));
         self.path(&xs, &ys, frame / SAMPLES);
         Ok(())
     }
@@ -580,7 +642,7 @@ impl Native for AndroidNative {
             Ok(Some(out))
         });
         let [x, y] = at.ok_or_else(|| format!("the dialog has no button {text:?}"))?;
-        self.tap(x / self.density, y / self.density, TAP);
+        self.tap_pixels(x, y, TAP);
         Ok(())
     }
 
@@ -618,7 +680,7 @@ impl Native for AndroidNative {
             env.get_float_array_region(JFloatArray::from(array), 0, &mut out)?;
             Ok(Some(out))
         })?;
-        let d = self.density;
+        let d = self.density.get();
         Some(Bounds::new(
             point(Points(b[0] / d), Points(b[1] / d)),
             Size::new(Points(b[2] / d), Points(b[3] / d)),
@@ -630,6 +692,7 @@ impl Native for AndroidNative {
     }
 
     fn choose_menu_item(&self, path: &[String]) -> Result<(), String> {
+        let mut keeps_open = false;
         for label in path {
             // A submenu's items show in place of its menu's once it opens;
             // a menu that opens slides in: tapped once its row stays put.
@@ -659,9 +722,14 @@ impl Native for AndroidNative {
                 }
                 std::thread::sleep(FRAME * 4);
             };
+            keeps_open = self.menu_keeps_open(label);
             self.menu_touch(DOWN, x, y)?;
             std::thread::sleep(TAP);
             self.menu_touch(UP, x, y)?;
+        }
+        // An item with `closeOnSelect` false: the menu is there for more.
+        if keeps_open {
+            return Ok(());
         }
         self.menu_closed("chosen")
     }
@@ -760,22 +828,23 @@ impl Native for AndroidNative {
             return Err("the app is gone".into());
         }
         // The finger stays down at `to` until `drop_at`.
-        self.finger(DOWN, from.x.0, from.y.0);
+        let d = self.density.get();
+        self.finger_pixels(DOWN, from.x.0 * d, from.y.0 * d);
         std::thread::sleep(options.hold.unwrap_or(nsh_testing::agent::LANDING));
         let mut last = from;
         for at in nsh_testing::agent::drag_path(from, to) {
             for i in 1..=SAMPLES {
                 let t = i as f32 / SAMPLES as f32;
-                self.finger(
+                self.finger_pixels(
                     MOVE,
-                    last.x.0 + (at.x.0 - last.x.0) * t,
-                    last.y.0 + (at.y.0 - last.y.0) * t,
+                    (last.x.0 + (at.x.0 - last.x.0) * t) * d,
+                    (last.y.0 + (at.y.0 - last.y.0) * t) * d,
                 );
                 std::thread::sleep(FRAME / SAMPLES);
             }
             last = at;
         }
-        self.finger(MOVE, to.x.0, to.y.0);
+        self.finger_pixels(MOVE, to.x.0 * d, to.y.0 * d);
         Ok(())
     }
 
@@ -783,9 +852,10 @@ impl Native for AndroidNative {
         if self.host.upgrade().is_none() {
             return Err("the app is gone".into());
         }
-        self.finger(MOVE, at.x.0, at.y.0);
+        let (x, y) = self.point_in_pixels(at);
+        self.finger_pixels(MOVE, x, y);
         std::thread::sleep(FRAME);
-        self.finger(UP, at.x.0, at.y.0);
+        self.finger_pixels(UP, x, y);
         Ok(())
     }
 
@@ -793,7 +863,7 @@ impl Native for AndroidNative {
         if self.host.upgrade().is_none() {
             return Err("the app is gone".into());
         }
-        let (x, y) = (self.px(at.x.0), self.px(at.y.0));
+        let (x, y) = self.point_in_pixels(at);
         let dropped = self.call(|env, class, view| {
             let list =
                 env.new_object_array(uris.len() as i32, "java/lang/String", JObject::null())?;
@@ -833,5 +903,21 @@ impl Native for AndroidNative {
 
     fn quit(&self) {
         // The test's side stops the app (`am force-stop`).
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attached_agent_uses_the_current_display_density() {
+        let density = Density::new(2.0);
+        let agent = AndroidNative::new(Weak::new(), density.clone());
+        let at = point(Points(12.0), Points(7.0));
+        assert_eq!(agent.point_in_pixels(at), (24.0, 14.0));
+
+        assert!(density.set(3.0));
+        assert_eq!(agent.point_in_pixels(at), (36.0, 21.0));
     }
 }

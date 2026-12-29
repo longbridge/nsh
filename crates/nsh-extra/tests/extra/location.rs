@@ -100,7 +100,7 @@ fn a_read_stops_on_the_backend_that_started_it() {
     let mut request = LocationRequest::default();
     request.timeout = Some(std::time::Duration::from_secs(3));
     request.distance_filter = Some(10.0);
-    let mut current = Box::pin(location::current(request));
+    let mut current = std::pin::pin!(location::current(request));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(current.as_mut().poll(&mut cx).is_pending());
     let (asked, sink, stopped) = starts.try_recv().unwrap();

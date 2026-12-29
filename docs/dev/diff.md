@@ -60,8 +60,24 @@ and one separator, so a big text with few changes lays out in time proportional 
 ## Patches
 
 `patch.rs` reads the files of a unified diff: `git diff` and `git format-patch` (renames, copies, modes, new,
-deleted and binary files; text before the first file, a commit message, is skipped) and `diff -u`. Errors name the
-patch's line. A `DiffView` shows every file of the patch: its hunks' lines only (`FilePatch::texts`), so nothing
+deleted and binary files) and `diff -u`. Errors name the patch's line.
+
+The rule is that every file `git apply` would change is listed, under the path it changes, so a patch someone reads
+before applying it hides nothing:
+
+- **Commit messages.** Git applies a whole diff written in a message (`---`, `+++` and hunks at the start of the
+  line) as any other, so it is a file too. Only what git does not apply is text: names without a hunk, a hunk
+  without names, a hunk that does not read. The last is an error when no `diff --git` file follows, as the mail's
+  own diff is then the broken one.
+- **Where a git header ends.** At the first line git does not know, or a binary file's. A plain diff after a
+  mode change or a binary file is a file of its own.
+- **Paths.** `git apply` takes the first directory off every path (`-p1`): `a/` and `b/`, or `i/`, `w/` and the
+  like of `diff.mnemonicPrefix`. Identical paths in a `diff --git` header mean Git omitted the prefixes
+  (`--no-prefix`). A patch in which no file has a prefix keeps its paths whole, an `a/` or `b/` naming a directory:
+  `git apply` needs `-p0` for it. With one that has, every path loses its first directory, as git does. For
+  renames and copies the extended headers give the repository paths directly.
+
+A `DiffView` shows every file of the patch: its hunks' lines only (`FilePatch::texts`), so nothing
 collapses, each hunk under a separator of its header (the text after the second `@@`, a function's name), and the
 lines numbered as in the files (each side's `numbers`). Each file's path decides its language when `language` is not
 set (`language` is every file's). A patch's texts are excerpts, so reverting and accepting hunks act only on
@@ -69,8 +85,9 @@ set (`language` is every file's). A patch's texts are excerpts, so reverting and
 
 Files (`files.rs`): each file's texts are diffed on their own, then joined into the view's two texts, so the rows,
 cells and ref work as for one file. A patch is compared block by block (`FilePatch::blocks`: a run of changed lines
-between context lines, ended also by lines the headers show the patch skips); `ignoreWhitespace` compares the whole
-texts, and applies to each file's diff the same way: a hunk that changes
+between context lines, ended also by lines the headers show the patch skips); `ignoreWhitespace` compares each
+contiguous run of hunks between header gaps (`FilePatch::runs`, context lines included), so lines that only changed
+indentation can match across context lines while skipped lines between hunks keep them apart, and a hunk that changes
 only whitespace shows its header and lines with no change counted. Indexes stay coherent this way:
 
 - **Lines.** File `i`'s lines start at its `old_at` / `new_at` in the joined texts; each file's text ends with a line
@@ -80,6 +97,12 @@ only whitespace shows its header and lines with no change counted. Indexes stay 
   count across files, a file's being `firstHunk..firstHunk + hunks` (`DiffFile`); `DiffHunk.file` is its file's index
   and its lines count in that file's texts. `stats()` and `onStatsChange` are the sum of the files'.
 - **Hunk headers.** Their separators' `gap` counts across files.
+
+When Git reports a file change without a hunk, `join` keeps its summary in `FileSection`. It checks the patch's
+hunks, not the model's: `ignoreWhitespace` can leave no changes but all the source lines. `Files::rows` places one
+`Row::Summary` under the built-in file header, or includes the path in the summary when there is no header.
+With `renderFileHeader` it emits no summary row. The summary spans both sides and collapses with the file,
+but is not a `fileHeader` part and contributes no lines to selection or statistics.
 
 A header row (`Row::File`, one row tall) is above each file when the patch has several files or the app sets
 `renderFileHeader` (told the `DiffFile`: `path`, `oldPath` for renames and copies, `status`, `binary`, `added`,
@@ -101,7 +124,7 @@ a viewport (at least 16 rows) on each side, with at least 40 rows' height before
 that stays put while it covers the rows in view (`RowWindow`, as the `Editor`'s); `each` keeps the rows that stay in
 it. A row's text is one `Text` of spans per wrapped line: runs of one syntax token and one inline state
 (`controller::spans`). Widths and rows are measured in the font as drawn: the app's `fontSize` and `lineHeight` grown by
-the user's text size (`fontScale`), as the core grows every text's (`controller::drawn_font`; the view's styles keep the
+the user's text size (`element::font_scaling`), as the core grows every text's (`controller::drawn_font`; the view's styles keep the
 app's values, which the core grows). An unwrapped line is one line, clipped where its side ends, so a text the platform
 draws a little wider than measured is cut rather than wrapped over the next row. Widths are columns of the font's `0` (tabs as 4 columns, wide characters, CJK, fullwidth forms and emoji, as 2: their East Asian Width, so a side's box is never narrower than its text, which would wrap over the rows below; a line number's column is rounded up to a whole point and a half more, as the platforms round a text's measured width up); the split sides are as wide as the
 wider side's widest line and scroll sideways together (each side's `onScroll` scrolls the other, a move of under half a

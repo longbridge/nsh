@@ -61,8 +61,9 @@ impl Blob {
         self.end - self.start
     }
 
-    /// The blob's bytes for an image source: shared with the blob, not
-    /// copied, so revoking its URL or collecting it leaves the image whole.
+    /// The blob's bytes for an image source or a request body: shared with
+    /// the blob, not copied, so revoking its URL or collecting it leaves them
+    /// whole.
     pub(crate) fn image_data(&self) -> nsh_core::ImageData {
         if self.start == 0 && self.end == self.bytes.len() {
             return self.bytes.clone();
@@ -419,6 +420,33 @@ pub(crate) fn resolve_image_source(cx: Ctx, prop: &mut nsh_core::Prop) {
         source.uri = uri;
         source.data = Some(data);
     }
+}
+
+/// A video's `blob:` URL becomes a source with its blob's bytes, shared,
+/// which the core writes to a file the player can open. The URI is the URL
+/// followed by the blob's media type, as the core reads it (`video_source`).
+/// Nothing changes on the web, which has no files.
+pub(crate) fn resolve_video_source(cx: Ctx, prop: &mut nsh_core::Prop) {
+    use nsh_core::{ImageSource, NativeProp, Prop, WebSource};
+    if cfg!(target_arch = "wasm32") {
+        return;
+    }
+    let Prop::Native(NativeProp::Src(Some(url)) | NativeProp::Source(WebSource::Uri(url))) = prop
+    else {
+        return;
+    };
+    if !url.starts_with("blob:") {
+        return;
+    }
+    let Some(blob) = resolve_blob_url(cx, url) else {
+        return;
+    };
+    let source = ImageSource {
+        uri: format!("{url}#nsh-type={}", blob.mime).into(),
+        data: Some(blob.image_data()),
+        ..Default::default()
+    };
+    *prop = Prop::Source(Some(source));
 }
 
 /// The key and bytes of the image `blob:` URL `url` names: a source of it

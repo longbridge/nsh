@@ -32,6 +32,9 @@ const CLEAR: u8 = 5;
 const SELECT_ALL: u8 = 6;
 const RESET: u8 = 7;
 const FORMAT: u8 = 8;
+const EMOJI: u8 = 9;
+const SPLIT_CARET: u8 = 10;
+const SPLIT_RANGE: u8 = 11;
 
 static NEXT_ACTION: AtomicU8 = AtomicU8::new(NO_ACTION);
 static REPORTED_VALUE: Mutex<String> = Mutex::new(String::new());
@@ -79,6 +82,10 @@ fn Line() -> impl IntoElement {
             SELECT_ALL => field.set_selection(0, 8),
             RESET => value.set("ab cd ef".into()),
             FORMAT => value.set("ab,cd.efg".into()),
+            EMOJI => value.set("a\u{1F600}b".into()),
+            // Between the emoji's two UTF-16 units, and from there on.
+            SPLIT_CARET => field.set_selection(2, 2),
+            SPLIT_RANGE => field.set_selection(2, 3),
             _ => {}
         }
     });
@@ -222,6 +229,19 @@ fn into_an_unfocused_line() {
         act(FORMAT);
         until("the value being formatted", || {
             field.stringValue().to_string() == "ab,cd.efg"
+        });
+        act(INSERT);
+        reported(expected);
+    }
+    // A selection that would cut a character in two does not.
+    for (select, expected) in [(SPLIT_CARET, "aX Y\u{1F600}b"), (SPLIT_RANGE, "aX Yb")] {
+        act(EMOJI);
+        until("the value with an emoji", || {
+            field.stringValue().to_string() == "a\u{1F600}b"
+        });
+        act(select);
+        until("the action being taken", || {
+            NEXT_ACTION.load(Ordering::SeqCst) == NO_ACTION
         });
         act(INSERT);
         reported(expected);

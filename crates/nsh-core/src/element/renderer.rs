@@ -24,8 +24,8 @@ use std::{
 use rustc_hash::FxHashMap;
 
 use super::{
-    AnyElement, CallbackHandle, ElNode, Element, Interactive, IntoElement, JsHost, JsIn, JsOwned,
-    JsValue, PropError, SharedString, TsTypes,
+    AnyElement, Attrs, CallbackHandle, ElNode, Element, Interactive, IntoElement, JsHost, JsIn,
+    JsOwned, JsValue, PropError, SharedString, TsTypes, builder::BoundAttrs,
 };
 use crate::{NodeId, Tag};
 
@@ -409,7 +409,7 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
         place: impl Fn() -> Option<(Self, SharedString, T, u64)> + 'static,
     ) -> E {
         let place = crate::element::computed(place);
-        el.node().bound_attrs.push(Rc::new(move |attrs| {
+        let set = Rc::new(move |attrs: &mut Attrs| {
             let at = place.with(|place| {
                 let (renderer, key, value, rev) = place.as_ref()?;
                 let (prop, host, func, call) = match &renderer.kind {
@@ -434,7 +434,8 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
             if at.is_some() || attrs.rare.is_some() {
                 attrs.rare_mut().render = at;
             }
-        }));
+        });
+        el.node().bound_attrs.push(BoundAttrs::Set(set));
         let content = super::dynamic(move || {
             place.with(|place| match place {
                 Some((

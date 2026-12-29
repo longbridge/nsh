@@ -193,6 +193,147 @@ fn dropping_a_local_engine_cancels_in_flight_fetches() {
     );
 }
 
+/// Redirects `/<status>/<url>` to `<url>`; answers everything else. Keeps
+/// what was sent.
+#[derive(Default)]
+struct StatusNetwork(Mutex<Vec<String>>);
+
+impl Network for StatusNetwork {
+    fn fetch(&self, request: HttpRequest, events: FetchEvents) -> Box<dyn FetchTask> {
+        let body = request.body.as_bytes().unwrap_or_default();
+        let credentials = (request.headers.iter())
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map_or("none", |(_, value)| value);
+        self.0.lock().unwrap().push(format!(
+            "{} {} {credentials} {}",
+            request.method,
+            request.url,
+            String::from_utf8_lossy(body)
+        ));
+        assert!(!request.follow_redirects, "followed by the platform");
+        let mut head = HttpHead {
+            status: 200,
+            url: request.url.clone(),
+            ..HttpHead::default()
+        };
+        if let Some((start, to)) = request.url.split_once("/to/") {
+            head.status = start.rsplit('/').next().unwrap().parse().unwrap();
+            head.headers = vec![("location".into(), to.into())];
+        }
+        answer(events, head, b"ok".to_vec());
+        Box::new(Task(None))
+    }
+}
+
+/// An app without capabilities follows redirects by the same rules as one
+/// with them, whatever the platform's stack would do.
+#[test]
+fn an_app_without_capabilities_follows_redirects_as_fetch_says() {
+    let network = Arc::new(StatusNetwork::default());
+    let app = r#"
+        const end = "https://a.example/end";
+        const send = (method, status, to) => fetch(`https://a.example/${status}/to/${to}`, {
+          method, headers: { Authorization: "T" },
+          body: method === "DELETE" ? undefined : method === "PATCH" ? new Blob(["blob"]) : "hi",
+        });
+        (async () => {
+          for (const [method, status, to] of [
+            ["POST", 302, end], ["POST", 307, end], ["PUT", 302, end], ["DELETE", 308, end],
+            ["PATCH", 307, end],
+            ["POST", 307, "https://b.example/end"],
+          ]) {
+            const r = await send(method, status, to);
+            if (!r.redirected || r.url !== to) throw Error(`${method} ${status}: ${r.url}`);
+          }
+          await fetch("https://a.example/done");
+        })();
+    "#;
+    let config = EngineConfig {
+        network: Some(network.clone()),
+        ..EngineConfig::new(Bundle::source(app.into()))
+    };
+    let (tx, _rx) = mpsc::channel();
+    let _engine = Engine::start(config, || ApproxTextEngine, Sink(tx)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let sent = loop {
+        let sent = network.0.lock().unwrap().clone();
+        if sent.last().is_some_and(|s| s.contains("/done")) || std::time::Instant::now() > deadline
+        {
+            break sent;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let ends: Vec<_> = sent
+        .iter()
+        .filter(|s| s.contains("/end ") && !s.contains("/to/"))
+        .collect();
+    assert_eq!(
+        ends,
+        [
+            "GET https://a.example/end T ",
+            "POST https://a.example/end T hi",
+            "PUT https://a.example/end T hi",
+            "DELETE https://a.example/end T ",
+            "PATCH https://a.example/end T blob",
+            "POST https://b.example/end none hi",
+        ],
+        "{sent:?}"
+    );
+}
+
+/// `credentials: "omit"` reaches the platform's stack with every hop, and
+/// only the requests made with it do.
+#[test]
+fn a_request_that_omits_credentials_goes_without_the_stacks_cookies() {
+    #[derive(Default)]
+    struct Jar {
+        inner: StatusNetwork,
+        without: Mutex<Vec<String>>,
+    }
+    impl Network for Jar {
+        fn fetch(&self, request: HttpRequest, events: FetchEvents) -> Box<dyn FetchTask> {
+            self.inner.fetch(request, events)
+        }
+        fn fetch_without_cookies(
+            &self,
+            request: HttpRequest,
+            events: FetchEvents,
+        ) -> Box<dyn FetchTask> {
+            self.without.lock().unwrap().push(request.url.clone());
+            self.inner.fetch(request, events)
+        }
+    }
+    let network = Arc::new(Jar::default());
+    let app = r#"
+        (async () => {
+          await fetch("https://a.example/302/to/https://a.example/kept");
+          const omit = new Request("https://a.example/302/to/https://a.example/end", { credentials: "omit" });
+          await fetch(omit);
+          await fetch("https://a.example/same", { credentials: "same-origin" });
+          await fetch("https://a.example/done", { credentials: "include" });
+        })();
+    "#;
+    let config = EngineConfig {
+        network: Some(network.clone()),
+        ..EngineConfig::new(Bundle::source(app.into()))
+    };
+    let (tx, _rx) = mpsc::channel();
+    let _engine = Engine::start(config, || ApproxTextEngine, Sink(tx)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let done = || (network.inner.0.lock().unwrap().iter()).any(|s| s.contains("/done"));
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "not all were sent");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        *network.without.lock().unwrap(),
+        [
+            "https://a.example/302/to/https://a.example/end",
+            "https://a.example/end"
+        ]
+    );
+}
+
 /// Redirects `/hop/<url>` to `<url>`; answers everything else.
 struct RedirectNetwork {
     seen: Arc<Mutex<Vec<String>>>,
@@ -502,7 +643,7 @@ fn rust_components_fetch_through_the_platform_network() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(*cancelled.lock().unwrap(), ["https://example.com/slow"]);
-    // A Rust app reaches what the platform allows: its requests go out as
-    // they are, and the platform follows their redirects.
-    assert_eq!(*follows.lock().unwrap(), [true, true]);
+    // A Rust app reaches what the platform allows, and the engine follows
+    // its redirects, as a TSX app's.
+    assert_eq!(*follows.lock().unwrap(), [false, false]);
 }

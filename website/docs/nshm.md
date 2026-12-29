@@ -118,7 +118,7 @@ nsh update nsh-omarchy     # only this one
 nsh remove nsh-omarchy     # out of nsh.json, nsh.lock and the app's crate
 ```
 
-Each version is installed once per machine, in `~/.nsh/nshms` (`NSH_HOME` moves `~/.nsh`), and every app that uses it shares that copy: `nsh-omarchy/0.3.2/` from crates.io, `github.com/acme/ui/1.4.0/` from a tag, `github.com/acme/ui/<commit>/` from a commit. A directory added with `--path` is read where it is.
+Each version is installed once per machine, in `~/.nsh/nshms` (`NSH_HOME` moves `~/.nsh`), and every app that uses it shares that copy: `nsh-omarchy/0.3.2/` from crates.io, `github.com/acme/ui/<commit>/` from Git. A Git nshm is installed by its commit, so every build takes the commit `nsh.lock` pins, also after a tag moved. A directory added with `--path` is read where it is.
 
 A target whose Rust comes entirely from installed nshm builds them once, optimized, in `~/.nsh/builds`. Apps with the same nshm share that build. After the first `nsh run`, the next start skips compiling until an nshm or nsh changes. Switching to this target keeps the local Cargo workspace for targets that link the app's own crates. Shared builds unused for 30 days are removed.
 
@@ -180,7 +180,7 @@ crate, imported from `nsh-extra` in TSX and called as `nsh_extra::<module>` in R
 |---|---|---|
 | `camera` | `Camera` | Takes a photo with the system's camera on iOS and Android |
 | `location` | `Location` | Reads the device's position once the user allows it, on macOS, iOS, Android, Windows and the web |
-| `photos` | `Photos` | Reads the user's recent photos on iOS, once the user allows it |
+| `photos` | `Photos` | Reads the user's recent photos on iOS, once the user allows it, and lets the user pick a video |
 | `push` | `Push` | Receives remote notifications from any push service on iOS, and on Android through the service's binding |
 | `share` | `Share` | Hands text, a link or local files to the system's share sheet on iOS, Android, macOS, Windows and the web |
 | `speech` | `Speech` | Turns what the user says into text as they speak, on macOS, iOS, Android, Windows and the web |
@@ -321,6 +321,46 @@ Photos.on("change", () => refreshStrip());
 The feature adds the library's usage description to the packaged iOS app (an app sets its own wording with
 `ios.infoPlist`'s `NSPhotoLibraryUsageDescription`). Rust code uses `nsh_extra::photos`, and a `PhotosBackend` set with
 `set_backend` answers in place of the system's library (an embedding app's own, or a test's).
+
+#### Picking a video
+
+`Photos.pickVideo()` shows the system's photo picker with the user's videos and resolves with the one the user chose,
+`null` when the user cancels. It needs no access to the library, so the app asks for none.
+
+```tsx
+import { signal, Text, Video, View } from "nsh";
+import { Photos } from "nsh-extra";
+
+function Clip() {
+  const src = signal("");
+  const pick = async () => {
+    const video = await Photos.pickVideo();
+    // video.size in pixels, upright; video.duration in seconds.
+    if (video) src.set(URL.createObjectURL(video.file));
+  };
+  return (
+    <View>
+      <View onPress={pick}><Text>Pick a video</Text></View>
+      <Video src={src()} class="h-80" />
+    </View>
+  );
+}
+```
+
+- `file` is a `File` with the video's name, type and size in bytes. Its bytes stay on disk, so a clip of hundreds of
+  megabytes does not fill the app's memory, and the file goes once the app holds the `File` no longer. Revoke its object
+  URL when it is not needed.
+- The video can hold the place it was filmed at, as its other metadata. Remove it before others get the video.
+- The promise resolves after the picker has closed, so show that the app is waiting. A video stored only in iCloud is
+  downloaded first. One in HEVC is converted to H.264, which takes a while for a long video.
+- It rejects when the video cannot be read, with the code `ENOSPC` when the device has no room for it. A cancel is always
+  `null`. One picker shows at a time.
+- It is available on iOS. Elsewhere it rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. Desktop apps choose a video
+  with `FileDialog.openFile`, web apps with `Picker.pickFiles`.
+- It needs the `picker` capability, as the rest of `Photos` does.
+
+Rust code calls `nsh_extra::photos::pick_video`, whose `PickedVideo` has the `file`, with its bytes and its size in
+pixels, and the `duration`; a `PhotosBackend` answers it with its `pick_video`.
 
 #### The embedded picker
 
@@ -815,6 +855,8 @@ Why `ext/` rather than a crate at the app's root (`"rust": "."`):
 - **Each crate on its own.** It has its own `Cargo.toml`, dependencies and tests (`cargo test` in its directory), and builds once, optimized, in `~/.nsh/builds` until it changes. The app's root stays a TSX project.
 - **Small interfaces.** TSX reaches the Rust only through what `#[native_module]` registers, with declarations generated from the Rust signatures (`.nsh/types/<crate>.d.ts`), so the boundary is typed and easy to see in review.
 
+Commit the crate's `Cargo.lock` with it: the first build in a checkout starts from the versions it pins. With several crates in `ext/`, make them members of one Cargo workspace so they share one lock; crates with a lock each start from none.
+
 Add another crate with `cargo new --lib ext/<name>`, give it a `#[native_module("<name>")]`, and run `nsh add --path ext/<name>`. Keep UI in TSX and put in Rust what needs native speed, the platform, or the crates.io ecosystem; a crate exports components too when a view must be native ([A Rust nshm](#a-rust-nshm)).
 
 ## Writing an nshm
@@ -961,6 +1003,7 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `macos.infoPlistStrings` | The text of those keys in other languages, as `ios.infoPlistStrings` |
 | `macos.entitlements` | The macOS app's entitlements |
 | `android.permissions` | `<uses-permission>` elements, named as in `nsh.json` (`CAMERA` is `android.permission.CAMERA`), either a string or `{ name, maxSdkVersion?, usesPermissionFlags? }` (for example `{ name = "BLUETOOTH_SCAN", usesPermissionFlags = "neverForLocation" }`) |
+| `android.features` | `<uses-feature>` elements, by their full names, either a string (required) or `{ name, required? }`. An nshm that declares `CAMERA` and works without a camera adds `{ name = "android.hardware.camera", required = false }` and the same for `android.hardware.camera.autofocus`, which `CAMERA` also stands for, so Google Play goes on offering the app to devices without one ([Hardware features](./packaging.md#hardware-features)) |
 | `android.queries` | `<intent>`, `<package>` and `<provider>` elements of the manifest's `<queries>` |
 | `android.application` | `<service>`, `<receiver>`, `<provider>`, `<activity>` and `<meta-data>` elements of `<application>`; `${applicationId}` is the app's package, other placeholders the app's `android.manifestPlaceholders` |
 | `android.libraries` | Java libraries, jar, Android library (`.aar`) and dex files relative to the crate's `Cargo.toml`, packaged as `nsh.json`'s `android.libraries` are ([Java code](./packaging.md#java-code)) |
@@ -978,7 +1021,7 @@ the app's, set in its `nsh.json`. The version of an Android library two crates c
 the app lists in its own `android.libraries`. When two libraries define a resource of one name, a library the app
 lists wins, then the crate whose name sorts first ([Java code](./packaging.md#java-code)).
 
-The app's own `nsh.json` wins: a key it sets keeps its value, arrays (such as `UIBackgroundModes`) are joined, and any permission it lists in `android.permissions` keeps its own attributes (overriding crates and AAR libraries, except permissions NSH declares unconditionally for its own built-in features). Across crates and AAR libraries, the wider `maxSdkVersion` wins (leaving it out covers all API levels). When two crates set one key to different values (two usage descriptions of the camera, or different `usesPermissionFlags` for the same Android permission across crates or AAR libraries, including setting `"neverForLocation"` vs leaving it out), the app chooses by setting the key in `ios.infoPlist`, `ios.entitlements`, `macos.infoPlist`, `macos.entitlements` or `android.permissions`; until it does, Android builds (both packaging and `nsh run --target android`) or packaging for the affected Apple platform stop with an error naming both sources. Keys NSH sets itself (the bundle's identifier, version and the like) are not the crates'.
+The app's own `nsh.json` wins: a key it sets keeps its value, arrays (such as `UIBackgroundModes`) are joined, and any permission it lists in `android.permissions` keeps its own attributes (overriding crates and AAR libraries, except permissions NSH declares unconditionally for its own built-in features). Across crates and AAR libraries, the wider `maxSdkVersion` wins (leaving it out covers all API levels), and a feature is required when one of them requires it, unless the app lists it in `android.features`. When two crates set one key to different values (two usage descriptions of the camera, or different `usesPermissionFlags` for the same Android permission across crates or AAR libraries, including setting `"neverForLocation"` vs leaving it out), the app chooses by setting the key in `ios.infoPlist`, `ios.entitlements`, `macos.infoPlist`, `macos.entitlements` or `android.permissions`; until it does, Android builds (both packaging and `nsh run --target android`) or packaging for the affected Apple platform stop with an error naming both sources. Keys NSH sets itself (the bundle's identifier, version and the like) are not the crates'.
 
 A crate translates the keys the crates set in `ios.infoPlist` (`macos.infoPlist` in `macos.infoPlistStrings`), as
 they word them; a translation of a key no crate sets with the app's features (one of a feature that is off) is left out
@@ -1097,9 +1140,26 @@ Leave `name` and `version` out of this `nsh.json`: they come from the crate. Pub
 
 A Rust nshm can export TSX as well, by the same `"exports"` in an `nsh.json` beside its `Cargo.toml`: TSX helpers written on top of its native module. Its name and version are then its crate's.
 
+A TSX nshm that ships translated UI text loads its strings with `addTranslations` and declares its keys on `Translations` in `nsh/i18n` so `nsh check` accepts them in apps with their own `locales/` ([Translations in packages](./i18n.md#translations-in-packages)).
+
 ### Dependencies
 
 An nshm lists the nshm it needs in its `nsh.json` `"dependencies"`, in the app's form: from crates.io or Git, with a version requirement as wide as it works with, so that apps and the other nshm they use can agree on one version. A published nshm cannot depend on a directory, nor name `"targets"`: the app chooses where what it links goes ([Using an nshm](#using-an-nshm)). The app's own entry for a package decides where it comes from: an app can take an nshm its nshm depend on from a fork or a local directory while their version requirements still apply.
+
+An nshm's Rust can use another nshm's crate: a barcode scanner built on a camera nshm, for example. The scanner depends on the camera in its `Cargo.toml` as usual. It also lists the camera in an `nsh.json` beside that `Cargo.toml`, from the same source and with the same version requirement:
+
+```json
+{
+  "exports": {},
+  "dependencies": { "acme-camera": "^1" }
+}
+```
+
+An app that installs only the scanner then links both, and the camera's `#[native_module]` and `#[native_components]` entries run too. In an app with no crate of its own, the Cargo dependency alone is not enough. It builds in the camera's code but does not register its native components, so they stay empty.
+
+- **Keep `"exports"`, even empty.** Beside a `Cargo.toml`, `nsh` reads `nsh.json` as the nshm's own only when it has `"exports"` or `"platform"`. Any other `nsh.json` there counts as an app's, such as a demo of the nshm, and its `"dependencies"` are ignored.
+- **The Rust nshm you list needs a `#[native_module]` at its crate's root.** Leave the function empty when it exports nothing to TSX.
+- **Publish the `nsh.json` with the crate.** If `Cargo.toml` has an `include` list, add the file to it.
 
 ### Build scripts
 

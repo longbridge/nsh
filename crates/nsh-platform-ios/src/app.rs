@@ -364,6 +364,7 @@ fn connect(mtm: MainThreadMarker, scene: &UIWindowScene) {
             limits: nsh_engine::Limits::standalone(),
             handoff: nsh_platform_apple::handoff::declared(),
             host: options.host,
+            own_app: true,
             ..SurfaceOptions::default()
         },
     );
@@ -412,6 +413,7 @@ fn hide_title(scene: &UIWindowScene) {
 /// ([`crate::on_application_event`]).
 pub fn run_app(source: AppSource, options: AppOptions) -> ! {
     let mtm = MainThreadMarker::new().expect("run_app must be called on the main thread");
+    nsh_platform_apple::http_store::guard_shared_cache();
     *LAUNCH.lock().expect("launch lock") = Some((source, options));
     let delegate = NSString::from_str(
         crate::application::delegate_class()
@@ -748,5 +750,39 @@ mod tests {
         assert_eq!(window.overrideUserInterfaceStyle(), Style::Light);
         assert_eq!(controller.overrideUserInterfaceStyle(), Style::Light);
         assert_eq!(presented.overrideUserInterfaceStyle(), Style::Unspecified);
+    }
+
+    /// The engine hears the scheme around the surface, not the one the app
+    /// forces on it, so an app that follows the system again shows it on its
+    /// next turn.
+    #[test]
+    #[ignore = "requires a UIKit main-thread harness"]
+    fn the_environment_keeps_the_systems_scheme_under_the_apps() {
+        use nsh_core::{platform::ColorScheme, prelude::*};
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        let mtm = MainThreadMarker::new().expect("UIKit needs the main thread");
+        let window = UIWindow::new(mtm);
+        let controller = UIViewController::new(mtm);
+        window.setRootViewController(Some(&controller));
+        window.setOverrideUserInterfaceStyle(Style::Dark);
+        window.setHidden(false);
+        let around = controller.view().unwrap();
+        let app = nsh_engine::Root::of::<EmptyApp>();
+        let surface = crate::Surface::new(mtm, app, CGRect::ZERO, Default::default()).unwrap();
+        around.addSubview(surface.view());
+        for appearance in [Appearance::System, Appearance::Light, Appearance::Dark] {
+            let view = surface.view();
+            let root = view.downcast_ref::<crate::surface::RootView>().unwrap();
+            root.with_app_appearance(|| set_appearance(appearance, view));
+            assert_eq!(surface.system_scheme(), ColorScheme::Dark, "{appearance:?}");
+        }
+        set_appearance(Appearance::Light, surface.view());
+        assert_eq!(surface.view().overrideUserInterfaceStyle(), Style::Light);
+        set_appearance(Appearance::System, surface.view());
+        window.setHidden(true);
     }
 }

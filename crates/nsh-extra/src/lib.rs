@@ -26,7 +26,7 @@
 //! |---|---|---|---|
 //! | `camera` | [`camera`] | `Camera` | Photos taken with the system's camera (iOS, Android) |
 //! | `location` | [`location`] | `Location` | The device's position, read once or watched, once the user allows it (macOS, iOS, Android, Windows, the web) |
-//! | `photos` | [`photos`] | `Photos`, `PhotosPicker` | The user's recent photos, read once the user allows it, and the system's photo picker embedded in the layout (iOS) |
+//! | `photos` | [`photos`] | `Photos`, `PhotosPicker` | The user's recent photos, read once the user allows it, the system's photo picker embedded in the layout, and a video the user picks (iOS) |
 //! | `push` | [`push`] | `Push` | Remote notifications with any push service (iOS; Android through the service's binding) |
 //! | `share` | [`share`] | `Share` | The system's share sheet: text, a link or local files the user sends to another app (iOS, Android, macOS, Windows, the web) |
 //! | `speech` | [`speech`] | `Speech` | Speech recognized as the user talks, with interim transcripts (macOS, iOS, Android, Windows, the web) |
@@ -44,6 +44,8 @@
 mod android;
 #[cfg(feature = "camera")]
 pub mod camera;
+#[cfg(all(target_os = "ios", any(feature = "camera", feature = "photos")))]
+mod ios_present;
 #[cfg(feature = "location")]
 pub mod location;
 #[cfg(feature = "photos")]
@@ -131,6 +133,13 @@ pub mod parts {
         registry
             .register::<super::photos::PhotosPicker>()
             .provides("extra-photos");
+    }
+
+    /// Registers `PhotosPicker`'s native UIKit view on iOS (called from
+    /// `nsh-ios-app`'s `nsh_have_extra_photos` Link Kit gate).
+    #[cfg(all(target_os = "ios", feature = "photos"))]
+    pub fn register_photos_components(components: &nsh_platform_ios::Components) {
+        super::photos::register_components(components);
     }
 
     #[cfg(feature = "push")]

@@ -358,6 +358,11 @@ impl Columns {
         self.fitted[def]
     }
 
+    /// A width set while the column was waiting for text takes precedence.
+    pub(crate) fn can_auto_fit(&self, def: usize) -> bool {
+        !self.fitted(def) && !self.settled[def]
+    }
+
     /// The widths shown again from the bases and the room; whether one
     /// changed.
     fn relayout(&mut self) -> bool {

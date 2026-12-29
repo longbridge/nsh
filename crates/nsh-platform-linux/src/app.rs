@@ -379,12 +379,7 @@ impl AppView {
 
     /// Runs `app`, replacing what ran.
     pub fn load(&self, app: App) {
-        let access = match &app {
-            App::Js(bundle) => bundle.policy.access(),
-            // Native code reaches what the platform allows.
-            App::Rust(_) => nsh_engine::Policy::default().access(),
-        };
-        self.surface.native.set_access(Arc::new(access));
+        self.surface.native.set_access(Arc::new(app.access()));
         let options = self.options.borrow();
         let config = EngineConfig {
             app,
@@ -573,7 +568,7 @@ fn initial_environment() -> Environment {
         webview_requests: cfg!(feature = "webview"),
         web_evaluate: cfg!(feature = "webview"),
         // wgpu, in builds with it, until it finds no GPU.
-        shaders: nsh_engine::shader::LINKED,
+        shaders: nsh_engine::shader::linked(),
         ..Environment::default()
     }
 }
@@ -703,6 +698,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
         release_prepared_renderer();
         crate::session::end();
     });
+    crate::links::remove_leftover(&options.app_id);
     if links {
         let mut mime_types: Vec<String> = Vec::new();
         for mime in options.file_types.iter().flat_map(|t| &t.mime_types) {
@@ -742,6 +738,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             return;
         }
         if let Some((_, view)) = &*shown_open.borrow() {
+            crate::window::drop_activation_token();
             for file in files {
                 view.open_url(&file.uri());
             }
@@ -780,6 +777,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             return gtk::glib::ExitCode::SUCCESS;
         }
         if let Some((_, view)) = &*shown_line.borrow() {
+            crate::window::drop_activation_token();
             let cwd = cwd
                 .map(|cwd| cwd.to_string_lossy().into_owned())
                 .unwrap_or_default();
@@ -799,6 +797,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
     app.connect_activate(move |app| {
         let Some(source) = source.borrow_mut().take() else {
             if let Some((_, view)) = &*shown.borrow() {
+                crate::window::drop_activation_token();
                 crate::window::reopen(&view.surface);
             }
             return;
@@ -1178,7 +1177,12 @@ mod tests {
         crate::gtk_test::run(|| {
             let view = AppView::new(AppOptions::default());
             let surface = view.surface.clone();
-            let scheme = || surface.environment.get().color_scheme;
+            let scheme = || {
+                let app = surface.appearance.get();
+                app.resolve(surface.environment.get().color_scheme)
+            };
+            // What the engine hears, which resolves the app's own itself.
+            let system = || surface.environment.get().color_scheme;
             view.set_appearance(Appearance::Dark);
             assert_eq!(scheme(), ColorScheme::Dark);
             view.set_appearance(Appearance::Light);
@@ -1186,8 +1190,12 @@ mod tests {
             // The app's own appearance wins over the host's.
             crate::system::set_appearance(&surface, Appearance::Dark);
             assert_eq!(scheme(), ColorScheme::Dark);
+            assert_eq!(system(), ColorScheme::Light);
+            view.set_appearance(Appearance::Dark);
+            assert_eq!(system(), ColorScheme::Dark);
             view.set_appearance(Appearance::Light);
             assert_eq!(scheme(), ColorScheme::Dark);
+            assert_eq!(system(), ColorScheme::Light);
             // Under "system" the host's again.
             crate::system::set_appearance(&surface, Appearance::System);
             assert_eq!(scheme(), ColorScheme::Light);

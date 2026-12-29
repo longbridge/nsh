@@ -733,6 +733,53 @@ fn ignoring_whitespace_leaves_a_patch_s_whitespace_only_change_unchanged() {
 }
 
 #[test]
+fn ignoring_whitespace_keeps_separated_patch_hunks_as_changes() {
+    let patch = "\
+--- a/m
++++ b/m
+@@ -2 +1,0 @@ head
+-move me
+@@ -5,0 +5 @@ anchor c
++move me
+";
+    let mut app = start(HarnessProps {
+        patch: Some(patch.into()),
+        ignore_whitespace: true,
+        ..texts("", "")
+    });
+    see(&mut app, "head");
+    see(&mut app, "anchor c");
+    see(&mut app, "move me");
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 1 1 2");
+}
+
+#[test]
+fn ignoring_whitespace_matches_reindented_lines_across_context() {
+    let patch = "\
+--- a/r.rs
++++ b/r.rs
+@@ -1,5 +1,6 @@
+ if ready {
+-    load();
+-    show();
++    prepare();
+ }
++load();
++show();
+ end();
+";
+    let mut app = start(HarnessProps {
+        patch: Some(patch.into()),
+        ignore_whitespace: true,
+        ..texts("", "")
+    });
+    see(&mut app, "prepare();");
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 2 1 2");
+}
+
+#[test]
 fn reverting_a_hunk_puts_its_old_lines_back_and_reports_the_texts() {
     let (old, new) = two_changes();
     let mut app = start(texts(&old, &new));
@@ -1007,6 +1054,87 @@ diff --git a/b.rs b/b.rs
     see(&mut app, "new a");
 }
 
+#[test]
+fn a_mode_only_patch_shows_the_path_and_both_modes() {
+    let patch = "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n";
+    let mut app = start(HarnessProps {
+        patch: Some(patch.into()),
+        ..texts("", "")
+    });
+    see(&mut app, "Mode 100644 → 100755  run.sh");
+    assert_eq!(count(&app, "run.sh"), 0);
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 0 0 0");
+
+    let mut custom = start(HarnessProps {
+        patch: Some(patch.into()),
+        custom_header: true,
+        ..texts("", "")
+    });
+    see(&mut custom, "run.sh");
+    assert!(!custom.shows("Mode 100644 → 100755"));
+}
+
+#[test]
+fn file_summaries_collapse_with_the_file_and_stay_out_of_the_code() {
+    let patch = "\
+diff --git a/a.rs b/a.rs
+new file mode 100644
+diff --git a/icon.png b/icon.png
+Binary files a/icon.png and b/icon.png differ
+diff --git a/b.rs b/b.rs
+--- a/b.rs
++++ b/b.rs
+@@ -1 +1 @@
+-before
++after
+";
+    let mut app = start(HarnessProps {
+        patch: Some(patch.into()),
+        layout: DiffLayout::Unified,
+        ..texts("", "")
+    });
+    see(&mut app, "Added · Mode 100644");
+    see(&mut app, "Binary file");
+    assert_eq!(count(&app, "a.rs"), 1);
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 1 1 1");
+    mouse(&mut app, "text:after");
+    app.press_key("mod+a").unwrap();
+    assert_eq!(copy(&mut app), "before\nafter");
+    app.press("id:toggle-a").unwrap();
+    see(&mut app, "Toggled 0 true");
+    assert!(!app.shows("Added · Mode 100644"));
+    assert!(app.shows("a.rs") && app.shows("Binary file"));
+}
+
+#[test]
+fn file_header_styles_do_not_reach_the_summary() {
+    use nsh_base::{DiffViewStyles, text_view::PartStyle};
+    use nsh_core::{Color, element::StyleRefinement};
+
+    #[component]
+    fn StyledHeader() -> impl IntoElement {
+        let mut styles = DiffViewStyles::default();
+        styles.file_header = Some(PartStyle(
+            StyleRefinement::default().text_color(rgb(0xff0000)).into(),
+        ));
+        diff_view()
+            .patch("diff --git a/a b/a\nnew file mode 100644\ndiff --git a/b b/b\ndeleted file mode 100755\n")
+            .styles(styles)
+            .size_full()
+    }
+
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<StyledHeader>(),
+    ))
+    .unwrap();
+    see(&mut app, "Added · Mode 100644");
+    let color = |selector: &str| app.screen().span_style(selector).unwrap().color;
+    assert_eq!(color("text:a"), Color(0xff00_00ff));
+    assert_ne!(color("text:Added · Mode 100644"), Color(0xff00_00ff));
+}
+
 /// Sixty lines, lines 10 and 50 changed: two hunks, 17 rows collapsed.
 fn two_far_changes() -> HarnessProps {
     let old = numbered(60);
@@ -1158,6 +1286,13 @@ fn rows_follow_the_user_s_text_size() {
     app.set_environment("fontScale", |env| env.font_scale = 1.0)
         .unwrap();
     see(&mut app, "Scrolled 0 0 800 340 400");
+    // A curve that grows text of this size less than the scale says.
+    app.set_environment("fontCurve", |env| {
+        env.font_scale = 2.0;
+        env.font_curve = Some([10.0, 12.5, 15.0, 17.5, 22.0, 24.0, 28.0, 34.0, 100.0].map(px));
+    })
+    .unwrap();
+    see(&mut app, "Scrolled 0 0 800 425 400");
 }
 
 /// In a terminal a row is one Cell, as the text engine measures a line,

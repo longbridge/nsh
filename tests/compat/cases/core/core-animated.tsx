@@ -16,6 +16,8 @@ function App() {
   const scale = new AnimatedValue(2);
   const sum = Animated.add(opacity, scale);
   const mapped = scale.interpolate({ inputRange: [0, 4], outputRange: [0, 100] });
+  // Halfway to `transparent`: still red, as in a transition.
+  const fading = opacity.interpolate({ inputRange: [0, 1], outputRange: ["#ff0000", "transparent"] });
   // A floating bar that settles shown or hidden when its scroll view rests.
   const bar = scale.diffClamp(0, 56, { snap: true });
   const fade = Animated.timing(opacity, { toValue: 1, duration: 200, easing: Easing.out(Easing.cubic) });
@@ -107,6 +109,7 @@ function App() {
       />
       <Text>Laid out: {laidOut()}</Text>
       <Text>Layout ends: {ends()}</Text>
+      <View testID="fading" style={{ width: 40, height: 20, backgroundColor: fading }} />
     </View>
   );
 }

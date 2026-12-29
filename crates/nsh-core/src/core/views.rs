@@ -23,12 +23,12 @@ use super::{
     components::{Classes, Expanded, Instance, NewChild, Part, Placement},
 };
 use crate::{
-    NodeId, Op, Tag, TextEngine,
+    NodeId, Op, Prop, Tag, TextEngine,
     element::{
-        Attrs, BoundListConfig, ElNode, ListConfig, Owner, SharedString, StyleRefinement,
+        Attrs, BoundListConfig, ElNode, JsEvent, ListConfig, Owner, SharedString, StyleRefinement,
         builder::BoundAttrs,
         flow::{PlaceholderReplacement, Region, RegionElement, ReplacePlaceholders},
-        reactive::render_effect,
+        reactive::{Node, computed, render_effect},
     },
 };
 
@@ -118,6 +118,8 @@ pub(super) struct BoundNode {
     pub(super) classes: Classes,
     /// Its text's content and raw text node.
     pub(super) text: Option<(SharedString, NodeId)>,
+    /// The computation of an input's bound text ([`BoundAttrs::Value`]).
+    pub(super) value: Option<Node>,
 }
 
 /// A region of a parent's children.
@@ -136,7 +138,7 @@ pub(super) struct RegionState {
     placeholder_index: Option<Box<FxHashMap<SharedString, usize>>>,
     /// The slot whose fill it is part of, in content of the nested
     /// component `parent`.
-    fill: Option<&'static str>,
+    pub(super) fill: Option<&'static str>,
     /// The branch of a `when` or a `catch_error` its elements are of, as
     /// applied.
     branch: Option<bool>,
@@ -254,9 +256,17 @@ impl<M: TextEngine> Core<M> {
     /// Binds the bound parts of node `id` (of `host`'s view) under the
     /// current owner and puts what they read now into `el`, whose parts are
     /// then applied together; their later runs queue patches against what
-    /// [`Self::keep_bound`] records.
-    pub(super) fn bind_parts(&mut self, host: NodeId, id: NodeId, bound: Bound, el: &mut ElNode) {
+    /// [`Self::keep_bound`] records. The computation of an input's text, if
+    /// it is bound.
+    pub(super) fn bind_parts(
+        &mut self,
+        host: NodeId,
+        id: NodeId,
+        bound: Bound,
+        el: &mut ElNode,
+    ) -> Option<Node> {
         let patches = self.components.patches.clone();
+        let mut value = None;
         if let Some(text) = bound.text {
             let patches = patches.clone();
             let (runs, first) = Runs::new();
@@ -271,13 +281,21 @@ impl<M: TextEngine> Core<M> {
         }
         if !bound.attrs.is_empty() {
             let base = el.attrs.clone();
-            let parts = bound.attrs;
+            let mut parts = bound.attrs;
+            for part in &mut parts {
+                if let BoundAttrs::Value(text) = part {
+                    let text = text.clone();
+                    let text = computed(move || text());
+                    value = Some(text.node());
+                    *part = BoundAttrs::Value(Rc::new(move || text.get()));
+                }
+            }
             let patches = patches.clone();
             let (runs, first) = Runs::new();
             render_effect(move || {
                 let mut attrs = base.clone();
                 for part in &parts {
-                    part(&mut attrs);
+                    part.apply(&mut attrs);
                 }
                 runs.run(attrs, |attrs| {
                     patches.borrow_mut().push(Patch::Attrs {
@@ -309,28 +327,68 @@ impl<M: TextEngine> Core<M> {
                 *c = config;
             }
         }
+        value
     }
 
     /// Records what was applied to node `id` of a view with bindings (its
     /// parts with the bindings' first values): what their patches apply
-    /// against.
+    /// against. The props move here, and `attrs` keeps its refs alone.
     pub(super) fn keep_bound(
         inst: &mut Instance,
         id: NodeId,
-        attrs: &Attrs,
+        attrs: &mut Attrs,
         style: &StyleRefinement,
         classes: Classes,
         text: Option<(SharedString, NodeId)>,
+        value: Option<Node>,
     ) {
+        let refs = attrs.refs();
         inst.bound.insert(
             id,
             Box::new(BoundNode {
-                attrs: attrs.clone(),
+                attrs: std::mem::replace(attrs, refs),
                 style: style.clone(),
                 classes,
                 text,
+                value,
             }),
         );
+    }
+
+    /// The user typed into input `id`: when a Rust view binds its text, a
+    /// write to what the text depends on puts it back, one that changes
+    /// nothing too ([`crate::reactive::Graph::edited`]).
+    pub(super) fn typed_over(&mut self, id: NodeId) {
+        let Some(host) = self.host_of(id) else {
+            return;
+        };
+        // A host's node is its view's root, which its bindings name as the
+        // host they are of.
+        let id = if self.is_host(id) { host } else { id };
+        let value = self
+            .components
+            .instances
+            .get(&host)
+            .and_then(|inst| inst.bound.get(&id))
+            .and_then(|node| node.value);
+        let Some(value) = value else {
+            return;
+        };
+        self.components.runtime.edited(value, id);
+        // What the text depends on may be a prop of the component JS placed,
+        // the outermost around the input: only JS knows what it is written.
+        let mut host = host;
+        while let Some(&above) = self.components.owners.get(&host) {
+            host = above;
+        }
+        let given = self
+            .components
+            .instances
+            .get(&host)
+            .is_some_and(|inst| inst.js_props);
+        if given && self.components.runtime.is_listened(host) {
+            self.events.push(JsEvent::Typed { host });
+        }
     }
 
     /// Binds the styles a view gives nested component `host` under the
@@ -365,7 +423,7 @@ impl<M: TextEngine> Core<M> {
         render_effect(move || {
             let mut attrs = resolve.clone();
             for part in &parts {
-                part(&mut attrs);
+                part.apply(&mut attrs);
             }
             runs.run(attrs, |attrs| {
                 patches.borrow_mut().push(Patch::NestedAttrs {
@@ -580,7 +638,8 @@ impl<M: TextEngine> Core<M> {
             }
             let emits = self.components.runtime.take_emits();
             let patches = std::mem::take(&mut *self.components.patches.borrow_mut());
-            if emits.is_empty() && patches.is_empty() {
+            let rewritten = self.components.runtime.take_rewritten();
+            if emits.is_empty() && patches.is_empty() && rewritten.is_empty() {
                 return any;
             }
             any = true;
@@ -593,6 +652,12 @@ impl<M: TextEngine> Core<M> {
                     continue;
                 }
                 self.apply_patch(patch);
+            }
+            // The binding's patches found the text as they gave it before
+            // and sent nothing; the core compares it with what was typed.
+            for (id, text) in rewritten {
+                let prop = Prop::Value(text);
+                let _ = self.apply_op(Op::SetProp { id, prop });
             }
             // No event or next round of bindings can observe the released
             // records. Clean each affected host once, after all regions in
@@ -1345,23 +1410,25 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Releases the regions owned by a host's view (the host goes).
-    pub(super) fn release_regions(&mut self, regions: rustc_hash::FxHashSet<u32>) {
+    /// `deleted`: its node is deleted next.
+    pub(super) fn release_regions(&mut self, regions: rustc_hash::FxHashSet<u32>, deleted: bool) {
         // Their nodes go too (a region inside another is released with it).
         for region in regions {
             #[cfg(test)]
             self.components
                 .region_release_work
                 .set(self.components.region_release_work.get() + 1);
-            self.release_region(region);
+            self.release_region(region, deleted);
         }
     }
 
-    /// Releases region `region`'s nodes (its placeholder goes).
-    pub(super) fn release_region(&mut self, region: u32) {
+    /// Releases region `region`'s nodes (its placeholder goes). `deleted`:
+    /// the view they are in is deleted next.
+    pub(super) fn release_region(&mut self, region: u32, deleted: bool) {
         if let Some(state) = self.components.regions.remove(&region) {
             self.components.record_released_region(state.host, region);
             for e in state.children {
-                self.release_expanded(e);
+                self.release_expanded_in(e, deleted);
             }
         }
     }

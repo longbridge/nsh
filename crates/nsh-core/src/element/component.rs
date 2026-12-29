@@ -434,6 +434,7 @@ pub const HOST_PROPS: &[&str] = &[
     "focusable",
     "onLayout",
     "onFileDragEnter",
+    "onFileDragOver",
     "onFileDragLeave",
     "onFileDrop",
     "onMouseEnter",

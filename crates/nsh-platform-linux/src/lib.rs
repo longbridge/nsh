@@ -48,6 +48,7 @@ mod native;
 mod navigation;
 mod notifications;
 mod popup;
+mod popup_present;
 mod presenting;
 mod quit_request;
 mod scroll;

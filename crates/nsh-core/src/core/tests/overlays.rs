@@ -339,6 +339,48 @@ fn menu_and_tray_icons_load_what_the_check_granted() {
     assert_eq!(icons(checked).len(), 3);
 }
 
+/// A notification's icon loads what the check granted too; one refused
+/// leaves the notification without it.
+#[test]
+fn a_notification_icon_loads_what_the_check_granted() {
+    use crate::notifications::Notification;
+    let shown = |c: &mut Core<FakeEngine>, uri: &str| {
+        let mut notification = Notification::new("a", "T", "B").icon(uri.to_owned());
+        c.resolve_notification_icon(&mut notification);
+        assert_eq!(notification.title, "T");
+        notification.icon.map(|i| i.uri.to_string())
+    };
+    let (granted, refused) = (
+        "https://cdn.example.com/a.png",
+        "https://evil.example/a.png",
+    );
+    let mut c = core();
+    assert_eq!(shown(&mut c, refused).as_deref(), Some(refused));
+    c.set_access(Arc::new(crate::access::Access {
+        declared: crate::access::Capabilities::from_json(
+            &serde_json::json!({ "network": { "hosts": ["cdn.example.com"] } }),
+        )
+        .unwrap(),
+        granted: None,
+    }));
+    assert_eq!(shown(&mut c, granted).as_deref(), Some(granted));
+    assert_eq!(shown(&mut c, refused), None);
+    // An asset in several densities loads the one for the screen.
+    c.set_environment(crate::element::Environment {
+        pixel_ratio: 2.0,
+        ..Default::default()
+    });
+    let mut notification = Notification::new("a", "T", "").icon(crate::element::ImageAsset {
+        url: "asset:/ada.png",
+        size: Size::new(px(8.0), px(8.0)),
+        scales: &[1.0, 2.0],
+    });
+    c.resolve_notification_icon(&mut notification);
+    let icon = notification.icon.expect("an icon");
+    assert_eq!(&*icon.uri, "asset:/ada@2x.png");
+    assert!(icon.scales.is_empty());
+}
+
 #[test]
 fn context_menus_reach_rust_listeners_with_their_positions() {
     use crate::prelude::*;
@@ -870,6 +912,177 @@ fn overlays_held_to_the_room_they_were_told_flip_at_their_natural_size() {
     );
     let batch = c.commit().unwrap();
     assert_eq!(frame_of(&batch, 10), Some(rect(0.0, 276.0, 120.0, 100.0)));
+}
+
+#[test]
+fn closing_anchored_overlay_keeps_its_side_while_resizing_until_reopened() {
+    use StyleValue::Number;
+
+    use crate::{OverlayProp, overlay::OverlayAnchor};
+
+    let mut c = core();
+    c.set_overlay_area(Some(rect(0.0, 0.0, 320.0, 480.0)));
+    add(&mut c, 2, Tag::Overlay, ROOT_ID, &[]);
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        2,
+        &[("width", Number(120.0)), ("height", Number(100.0))],
+    );
+    apply(
+        &mut c,
+        vec![overlay_prop(
+            2,
+            OverlayProp::Anchor(OverlayAnchor::Point(point(px(160.0), px(440.0)))),
+        )],
+    );
+    let batch = c.commit().unwrap();
+    // Default placement is Bottom, flipped to Top because 100pt does not fit below y=440.
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 340.0, 120.0, 100.0)));
+
+    // Shrinking while closing stays on Top anchored at y=440 instead of flipping below.
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(2, OverlayProp::Closing(true)),
+            style_op(4, &[("width", Number(120.0)), ("height", Number(20.0))]),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 420.0, 120.0, 20.0)));
+
+    // Growing while closing expands upward above y=440 rather than covering the trigger.
+    apply(
+        &mut c,
+        vec![style_op(
+            4,
+            &[("width", Number(120.0)), ("height", Number(200.0))],
+        )],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 240.0, 120.0, 200.0)));
+
+    // Reopening lets placement choose sides normally again.
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(2, OverlayProp::Closing(false)),
+            style_op(4, &[("width", Number(120.0)), ("height", Number(20.0))]),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 440.0, 120.0, 20.0)));
+}
+
+#[test]
+fn closing_anchored_overlay_keeps_last_anchor_when_trigger_is_removed() {
+    use StyleValue::Number;
+
+    use crate::{OverlayProp, overlay::OverlayAnchor};
+
+    let mut c = core();
+    c.set_overlay_area(Some(rect(0.0, 0.0, 320.0, 480.0)));
+    add(
+        &mut c,
+        3,
+        Tag::View,
+        ROOT_ID,
+        &[
+            ("position", StyleValue::Str("absolute")),
+            ("left", Number(120.0)),
+            ("top", Number(440.0)),
+            ("width", Number(80.0)),
+            ("height", Number(20.0)),
+        ],
+    );
+    add(&mut c, 2, Tag::Overlay, ROOT_ID, &[]);
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        2,
+        &[("width", Number(120.0)), ("height", Number(100.0))],
+    );
+    apply(
+        &mut c,
+        vec![overlay_prop(2, OverlayProp::Anchor(OverlayAnchor::Node(3)))],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 340.0, 120.0, 100.0)));
+
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(2, OverlayProp::Closing(true)),
+            Op::Remove {
+                parent: ROOT_ID,
+                child: 3,
+            },
+            style_op(4, &[("width", Number(120.0)), ("height", Number(20.0))]),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 420.0, 120.0, 20.0)));
+}
+
+#[test]
+fn closing_unanchored_overlay_keeps_following_its_insets_and_size() {
+    use StyleValue::Number;
+
+    use crate::OverlayProp;
+
+    let mut c = core();
+    c.set_viewport(Size::new(px(320.0), px(480.0)));
+    add(
+        &mut c,
+        2,
+        Tag::Overlay,
+        ROOT_ID,
+        &[
+            ("left", Number(0.0)),
+            ("right", Number(0.0)),
+            ("bottom", Number(200.0)),
+        ],
+    );
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        2,
+        &[("width", Number(320.0)), ("height", Number(100.0))],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(0.0, 180.0, 320.0, 100.0)));
+
+    // Docked panel with bottom: 200 -> 0 (keyboard leaving) while closing.
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(2, OverlayProp::Closing(true)),
+            style_op(
+                2,
+                &[
+                    ("left", Number(0.0)),
+                    ("right", Number(0.0)),
+                    ("bottom", Number(0.0)),
+                ],
+            ),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(0.0, 380.0, 320.0, 100.0)));
+
+    // Docked panel at bottom: 0 whose content shrinks 100 -> 60 stays on the bottom edge.
+    apply(
+        &mut c,
+        vec![style_op(
+            4,
+            &[("width", Number(320.0)), ("height", Number(60.0))],
+        )],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(0.0, 420.0, 320.0, 60.0)));
 }
 
 #[test]
@@ -1765,6 +1978,224 @@ fn an_anchored_overlay_lands_on_whole_device_pixels() {
     }
 }
 
+/// Scroll view 2 at (40, 60), holding what `anchor` adds, scrolled by
+/// (10, 10) and zoomed to `zoom`: a point `p` of its content shows at
+/// `(30, 50) + p * zoom`. Overlay 8, 30 × 16, is 4 points from its anchor.
+fn beside_a_zoomed_anchor(
+    zoom: f32,
+    anchor: crate::overlay::OverlayAnchor,
+    add_anchor: impl Fn(&mut Core<FakeEngine>),
+) -> Core<FakeEngine> {
+    use StyleValue::Number;
+    let mut c = core();
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &at(40.0, 60.0, 240.0, 300.0),
+    );
+    add_anchor(&mut c);
+    add(&mut c, 8, Tag::Overlay, ROOT_ID, &[]);
+    add(
+        &mut c,
+        10,
+        Tag::View,
+        8,
+        &[("width", Number(30.0)), ("height", Number(16.0))],
+    );
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(8, crate::OverlayProp::Anchor(anchor)),
+            overlay_prop(8, crate::OverlayProp::Offset(px(4.0))),
+            overlay_prop(8, crate::OverlayProp::Margin(px(0.0))),
+        ],
+    );
+    c.commit().unwrap();
+    // While it is open, as a pinch reports it.
+    c.set_scroll_offset(2, point(px(10.0), px(10.0)), u32::MAX);
+    c.set_zoom(2, zoom);
+    c.commit();
+    c
+}
+
+fn shown_at(c: &Core<FakeEngine>, id: NodeId) -> Bounds<Points> {
+    c.nodes[c.key(id).unwrap() as usize].frame
+}
+
+#[test]
+fn overlays_go_beside_a_zoomed_anchor_as_large_as_it_shows() {
+    use StyleValue::{Number, Str};
+
+    use crate::overlay::{Align, OverlayAnchor, Placement};
+    // The same 48 × 24 box at (20, 30) in the content: a view, and what a
+    // stretched wrapper draws around its child.
+    let node = |c: &mut Core<FakeEngine>| {
+        add(c, 4, Tag::View, 2, &at(20.0, 30.0, 48.0, 24.0));
+    };
+    let content = |c: &mut Core<FakeEngine>| {
+        add(c, 3, Tag::View, 2, &at(20.0, 30.0, 100.0, 60.0));
+        add(
+            c,
+            4,
+            Tag::View,
+            3,
+            &[
+                ("paddingLeft", Number(4.0)),
+                ("paddingRight", Number(4.0)),
+                ("paddingTop", Number(2.0)),
+                ("paddingBottom", Number(2.0)),
+            ],
+        );
+        add(
+            c,
+            6,
+            Tag::View,
+            4,
+            &[
+                ("width", Number(40.0)),
+                ("height", Number(20.0)),
+                ("alignSelf", Str("flex-start")),
+            ],
+        );
+    };
+    for zoom in [0.5, 1.0, 2.0] {
+        let (x, y) = (30.0 + 20.0 * zoom, 50.0 + 30.0 * zoom);
+        let (w, h) = (48.0 * zoom, 24.0 * zoom);
+        for mut c in [
+            beside_a_zoomed_anchor(zoom, OverlayAnchor::Node(4), node),
+            beside_a_zoomed_anchor(zoom, OverlayAnchor::Content(4), content),
+        ] {
+            // The platforms place their popup windows against it.
+            let anchor = c.overlay(c.key(8).unwrap()).unwrap().native_anchor;
+            assert_eq!(anchor.unwrap().bounds, rect(x, y, w, h), "at {zoom}");
+            for (align, along) in [(Align::Start, 0.0), (Align::Center, 0.5), (Align::End, 1.0)] {
+                let (ax, ay) = (x + (w - 30.0) * along, y + (h - 16.0) * along);
+                for (placement, to) in [
+                    (Placement::Top, (ax, y - 20.0)),
+                    (Placement::Bottom, (ax, y + h + 4.0)),
+                    (Placement::Left, (x - 34.0, ay)),
+                    (Placement::Right, (x + w + 4.0, ay)),
+                ] {
+                    apply(
+                        &mut c,
+                        vec![
+                            overlay_prop(8, crate::OverlayProp::Placement(placement)),
+                            overlay_prop(8, crate::OverlayProp::Align(align)),
+                        ],
+                    );
+                    c.commit();
+                    assert_eq!(
+                        shown_at(&c, 8),
+                        rect(to.0, to.1, 30.0, 16.0),
+                        "{placement:?} {align:?} at {zoom}"
+                    );
+                }
+            }
+        }
+        // What `ref.measure()` tells keeps the layout's size.
+        let c = beside_a_zoomed_anchor(zoom, OverlayAnchor::Node(4), node);
+        let told = c.measure(4).unwrap();
+        assert_eq!(told.frame, rect(20.0, 30.0, 48.0, 24.0));
+        assert_eq!(told.page, point(px(x), px(y)));
+    }
+}
+
+#[test]
+fn overlays_beside_a_zoomed_row_go_outside_the_menu_around_it() {
+    use StyleValue::Number;
+
+    use crate::overlay::{Align, OverlayAnchor, Placement};
+    let menu = |c: &mut Core<FakeEngine>| {
+        let mut style = at(20.0, 30.0, 60.0, 60.0).to_vec();
+        style.push(("padding", Number(6.0)));
+        add(c, 4, Tag::View, 2, &style);
+        add(c, 6, Tag::View, 4, &[("height", Number(20.0))]);
+    };
+    for zoom in [0.5, 1.0, 2.0] {
+        let mut c = beside_a_zoomed_anchor(zoom, OverlayAnchor::Beside { node: 6, edges: 4 }, menu);
+        // The row is 48 × 20 at (26, 36), the menu 60 × 60 at (20, 30).
+        let (right, bottom) = (30.0 + 80.0 * zoom, 50.0 + 56.0 * zoom);
+        for (placement, to) in [
+            (Placement::Right, (right + 4.0, bottom - 16.0)),
+            (
+                Placement::Bottom,
+                (30.0 + 74.0 * zoom - 30.0, 50.0 + 90.0 * zoom + 4.0),
+            ),
+        ] {
+            apply(
+                &mut c,
+                vec![
+                    overlay_prop(8, crate::OverlayProp::Placement(placement)),
+                    overlay_prop(8, crate::OverlayProp::Align(Align::End)),
+                ],
+            );
+            c.commit();
+            assert_eq!(
+                shown_at(&c, 8),
+                rect(to.0, to.1, 30.0, 16.0),
+                "{placement:?} at {zoom}"
+            );
+        }
+    }
+}
+
+#[test]
+fn overlays_cover_the_middle_of_a_zoomed_anchor() {
+    for zoom in [0.5, 1.0, 2.0] {
+        let mut c = beside_a_zoomed_anchor(zoom, crate::overlay::OverlayAnchor::Node(4), |c| {
+            add(c, 4, Tag::View, 2, &at(20.0, 30.0, 48.0, 24.0));
+        });
+        apply(
+            &mut c,
+            vec![overlay_prop(8, crate::OverlayProp::Cover(Some(10)))],
+        );
+        c.commit();
+        // Its start on the anchor's, its middle on the anchor's.
+        assert_eq!(
+            shown_at(&c, 8),
+            rect(30.0 + 20.0 * zoom, 50.0 + 42.0 * zoom - 8.0, 30.0, 16.0),
+            "at {zoom}"
+        );
+    }
+}
+
+#[test]
+fn overlays_cover_an_anchor_with_a_view_zoomed_inside_them() {
+    use StyleValue::Number;
+    for zoom in [0.5, 1.0, 2.0] {
+        // The anchor shows at (50, 80), 48 × 24: its middle is at y 92.
+        let mut c = beside_a_zoomed_anchor(1.0, crate::overlay::OverlayAnchor::Node(4), |c| {
+            add(c, 4, Tag::View, 2, &at(20.0, 30.0, 48.0, 24.0));
+        });
+        // Below the overlay's 16-point view, a scroll view of its own holds
+        // the cover view, 20 high and 10 down its content.
+        add(
+            &mut c,
+            12,
+            Tag::Scroll,
+            8,
+            &[("width", Number(100.0)), ("height", Number(80.0))],
+        );
+        add(&mut c, 14, Tag::View, 12, &at(10.0, 10.0, 40.0, 20.0));
+        c.commit().unwrap();
+        c.set_zoom(12, zoom);
+        apply(
+            &mut c,
+            vec![overlay_prop(8, crate::OverlayProp::Cover(Some(14)))],
+        );
+        c.commit();
+        // The cover view's middle as it shows, 16 + 20 * zoom down the
+        // overlay, is on the anchor's.
+        assert_eq!(
+            shown_at(&c, 8),
+            rect(50.0, 92.0 - 16.0 - 20.0 * zoom, 100.0, 96.0),
+            "at {zoom}"
+        );
+    }
+}
+
 #[test]
 fn overlays_with_a_cover_lay_that_view_over_the_anchor() {
     use StyleValue::Number;
@@ -2104,6 +2535,44 @@ fn a_tooltip_element_that_is_a_hint_overlay_is_the_tooltip_itself() {
     c.commit();
     assert_eq!(c.nodes[c.key(4).unwrap() as usize].parent, NO_KEY);
     assert_ne!(c.overlay_state.tooltips[&2].overlay, 4);
+}
+
+#[test]
+fn a_hint_tooltip_in_a_long_view_leaves_no_released_child() {
+    // Enough children for a released one to be let go of later: the hint
+    // the core made in the view gives way to the app's in the commit.
+    for tag in [Tag::Text, Tag::View] {
+        let mut c = core_on(crate::platform::Os::MacOs);
+        add(&mut c, 2, tag, ROOT_ID, &[]);
+        for i in 0..40 {
+            add(&mut c, 100 + i, Tag::View, 2, &[]);
+        }
+        give_hint_tooltip(&mut c, 2, 300, std::time::Duration::ZERO);
+        apply(
+            &mut c,
+            vec![
+                Op::CreateText {
+                    id: 302,
+                    text: "Saves it".into(),
+                },
+                Op::Insert {
+                    parent: 300,
+                    child: 302,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            named_in(&batch, 2),
+            Some(Some("Saves it".into())),
+            "{tag:?}"
+        );
+        let key = c.key(2).unwrap();
+        let children = &c.nodes[key as usize].children;
+        assert_eq!(children.len(), 41, "{tag:?}: its own and the tooltip");
+        assert!(children.iter().all(|&k| c.own_child(key, k)), "{tag:?}");
+    }
 }
 
 #[test]
@@ -4264,6 +4733,35 @@ fn a_cut_text_shows_all_of_itself_under_the_pointer() {
         let mut c = clamped(class, 60.0, Desktop);
         rest_on(&mut c, &clock, EventKind::MouseEnter);
         assert_eq!(!c.overlays.is_empty(), shows, "{class}");
+    }
+}
+
+#[test]
+fn a_cut_text_that_comes_under_the_pointer_waits_for_a_move_but_not_a_drag() {
+    use crate::{MouseButton, MouseEvent};
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mouse = |at_rest, pressed_button| {
+        EventPayload::Mouse(MouseEvent {
+            at_rest,
+            pressed_button,
+            ..Default::default()
+        })
+    };
+    for (held, shown) in [(None, 1), (Some(MouseButton::Left), 0)] {
+        let mut c = clamped("truncate", 60.0, crate::platform::Idiom::Desktop);
+        // The platforms tell it no press, only that the move is a drag.
+        for (kind, event) in [
+            (EventKind::MouseEnter, mouse(true, None)),
+            (EventKind::MouseMove, mouse(false, held)),
+            (EventKind::MouseMove, mouse(false, None)),
+        ] {
+            c.component_event(2, kind, &event);
+            clock.advance_to(crate::time::now() + std::time::Duration::from_secs(2));
+            c.run_component_tasks();
+            c.commit();
+        }
+        assert_eq!(c.overlay_state.shown, shown, "{held:?}");
     }
 }
 

@@ -1116,6 +1116,14 @@ fn whatwg_stripped(uri: &str) -> Cow<'_, str> {
     }
 }
 
+/// Whether a browser reads `url` as a `javascript:` address, which runs code
+/// in the page shown now instead of loading one. Android's WebView also drops
+/// Unicode spaces before the scheme.
+pub(crate) fn is_script_address(url: &str) -> bool {
+    let url = url.trim_start_matches(|c: char| c <= ' ' || c.is_whitespace());
+    scheme_of(&whatwg_stripped(url)).is_some_and(|s| s.eq_ignore_ascii_case("javascript"))
+}
+
 /// The scheme `uri` starts with (`[A-Za-z][A-Za-z0-9+.-]*:`), if any.
 fn scheme_of(uri: &str) -> Option<&str> {
     let (scheme, _) = uri.split_once(':')?;
@@ -1310,7 +1318,8 @@ impl std::fmt::Display for WebOrigin {
 /// granted by the app's capabilities, and an empty list refuses every web
 /// page. URLs of other schemes (`about:blank`, the app's own `file://`
 /// page and URL schemes) are left to the app's rules. The check runs where
-/// the platform decides a navigation, before its request is made.
+/// the platform decides a navigation, before its request is made (WebView2
+/// on Windows may have sent its `GET` by then).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WebHosts(Vec<HostPattern>);
 
@@ -2496,8 +2505,7 @@ impl Access {
         f(&self.declared) && self.granted.as_ref().is_none_or(f)
     }
 
-    /// True when nothing is restricted (no check needed, redirects may be
-    /// followed by the platform).
+    /// True when nothing is restricted (no check needed).
     pub fn is_unrestricted(&self) -> bool {
         let all = Capabilities::all();
         self.declared == all && self.granted.as_ref().is_none_or(|g| *g == all)

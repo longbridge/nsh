@@ -954,6 +954,14 @@ fn DynamicDisabledHarness(props: DynamicDisabledProps) -> impl IntoElement {
     let range = props.value.is_range();
     let control = component_ref::<Slider>();
     on_key("f8", move |_| disabled.update(|d| *d = !*d));
+    on_key("f9", move |_| {
+        value.update(|v| {
+            *v = match *v {
+                SliderValue::Range(_, end) => SliderValue::Single(end),
+                SliderValue::Single(end) => SliderValue::Range(20.0, end),
+            };
+        });
+    });
     for (key, thumb) in [
         ("f5", None),
         ("f6", Some(SliderThumb::Start)),
@@ -1468,4 +1476,67 @@ fn off_grid_value_in_a_short_last_step_decrements_to_the_last_grid_value() {
     app.wait_for("text:Value 10").unwrap();
     assert!(app.shows("Changes 9, 10"));
     assert!(app.shows("Ends 9, 10"));
+}
+
+#[test]
+fn switching_from_range_to_single_drops_start_thumb_focus_and_drag() {
+    let mut app = start_dynamic(DynamicDisabledProps {
+        value: SliderValue::Range(20.0, 60.0),
+        refusing: false,
+        disabled: false,
+    });
+
+    // 1. Focus the start thumb, then switch the controlled value to Single.
+    app.press_key("tab").unwrap();
+    assert_eq!(marked(&mut app), ["start-focus"]);
+    app.press_key("right").unwrap();
+    app.wait_for("text:Value 25-60").unwrap();
+    assert!(app.shows("OuterKeys []"));
+
+    app.press_key("f9").unwrap();
+    app.wait_for("text:Value 60").unwrap();
+    assert!(marked(&mut app).is_empty());
+
+    // Slider keys must be unbound so outer handlers receive them and the
+    // single slider value is not mutated by the unmounted start thumb.
+    for key in ["right", "left", "home", "end"] {
+        app.press_key(key).unwrap();
+    }
+    app.wait_for("text:OuterKeys [right, left, home, end]")
+        .unwrap();
+    assert!(app.shows("Value 60"));
+    assert!(app.shows("Changes [25-60]"));
+    assert!(app.shows("Ends [25-60]"));
+
+    // Switching back to Range must not resurrect stale start-thumb focus.
+    app.press_key("f9").unwrap();
+    app.wait_for("text:Value 20-60").unwrap();
+    assert!(marked(&mut app).is_empty());
+    app.press_key("right").unwrap();
+    app.wait_for("text:OuterKeys [right, left, home, end, right]")
+        .unwrap();
+    assert!(app.shows("Value 20-60"));
+
+    // 2. Pressing the start thumb (setting `drag`/`dragging` before any move)
+    //    and switching to Single must cancel that drag so no stale dragging
+    //    state survives when switching back to Range.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![TouchAction::Down {
+            target: "label:Low".into(),
+            position: Some(point(px(5.0), px(5.0))),
+        }],
+    )])
+    .unwrap();
+    app.idle(Duration::from_millis(20)).unwrap();
+    assert!(marked(&mut app).contains(&"start-dragging".to_owned()));
+
+    app.press_key("f9").unwrap();
+    app.wait_for("text:Value 60").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("text:Value 20-60").unwrap();
+    assert!(
+        !marked(&mut app).iter().any(|m| m.ends_with("-dragging")),
+        "unmounting the start thumb must clear its drag state"
+    );
 }

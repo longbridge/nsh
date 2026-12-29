@@ -8,11 +8,11 @@
 use std::sync::Arc;
 
 use super::{
-    Accessible, AnyElement, Interactive, IntoReactive,
-    builder::{ElNode, Element, IntoElement, IntoListener, Listener, ParentElement},
+    Accessible, AnyElement, Interactive, IntoReactive, Reactive,
+    builder::{BoundAttrs, ElNode, Element, IntoElement, IntoListener, Listener, ParentElement},
     events::{
-        self, CaretEvent, Composition, HintReason, NativeEvent, OverlayPosition, Selection,
-        ShaderErrorEvent, VideoInfo, VideoProgress, WebNavigation,
+        self, CaretEvent, Composition, GpuViewErrorEvent, HintReason, NativeEvent, OverlayPosition,
+        Selection, ShaderErrorEvent, VideoInfo, VideoProgress, WebNavigation,
     },
 };
 use crate::{
@@ -388,6 +388,16 @@ pub fn canvas(painter: impl IntoReactive<Painter>) -> CanvasView {
 
 crate::static_reactive!(Painter: Painter, Drawing);
 
+impl CanvasView {
+    /// Scales a fitted drawing's natural size by the canvas's resolved
+    /// font size (and its enclosing text's font scale) over `base`.
+    #[doc(hidden)]
+    pub fn scale_by_font_size(mut self, base: Points) -> Self {
+        set(&mut self.0, Prop::CanvasFontSize(base));
+        self
+    }
+}
+
 /// An SVG image drawn as authored, in its own colors, as an `<svg>` written
 /// inline in a web page draws: `svg(asset!("logo.svg"))`, a URL, a file or
 /// the markup itself (`svg(ImageSrc::svg_markup(include_str!("logo.svg")))`).
@@ -473,9 +483,21 @@ fn svg_drawing(
                 lease.replace(crate::image::Lease::none());
                 return;
             };
-            if let Some((drawing, held)) = crate::svg::drawings::now(&location) {
+            if let Some((drawing, source_key, held)) =
+                crate::svg::drawings::now_keyed(&location, &context)
+            {
                 shown.set(Some(drawing));
                 lease.replace(held);
+                if let Some(refresh) =
+                    crate::svg::drawings::revalidate(location, context, source_key)
+                {
+                    task.replace(Some(super::spawn(async move {
+                        if let Some((drawing, held)) = refresh.await {
+                            shown.set(Some(drawing));
+                            lease.replace(held);
+                        }
+                    })));
+                }
                 return;
             }
             let load = crate::svg::drawings::load(location, context);
@@ -760,8 +782,12 @@ pub fn native(name: &str) -> NativeView {
 impl Input {
     /// The text, when the component controls it (update it from
     /// [`Self::on_change`]).
-    pub fn value(self, text: impl IntoReactive<String>) -> Self {
-        self.bind_prop(text, |text: String| Prop::Value(text))
+    pub fn value(mut self, text: impl IntoReactive<String>) -> Self {
+        match text.into_reactive() {
+            Reactive::Static(text) => set_in(&mut self.0.attrs.props, Prop::Value(text)),
+            Reactive::Bound(text) => self.0.bound_attrs.push(BoundAttrs::Value(text)),
+        }
+        self
     }
 
     /// The first text, when the input keeps its own.
@@ -822,10 +848,24 @@ impl Input {
         self.bind_prop(mode, |mode: AutoCapitalize| Prop::AutoCapitalize(mode))
     }
 
-    /// The system's corrections (default on): spelling and, on iOS and
-    /// macOS, smart quotes, dashes and text replacement.
+    /// The system's autocorrection and, on iOS and macOS, smart quotes, dashes
+    /// and text replacement (default on). Spelling is `spell_check`'s.
     pub fn auto_correct(self, on: impl IntoReactive<bool>) -> Self {
         self.bind_prop(on, |on: bool| Prop::AutoCorrect(on))
+    }
+
+    /// Whether misspelled words are underlined, with the system's suggestions
+    /// (TS: `spellCheck`). Unset follows `autoCorrect` on Android, Windows, the
+    /// web and macOS multiline fields, leaves the choice to the system on iOS
+    /// (which underlines nothing while `autoCorrect` is off), and keeps
+    /// AppKit's own state on macOS single-line fields. Linux ignores it and
+    /// draws no underline. Passwords and read-only Windows fields never check.
+    /// On Android, spelling off asks the keyboard for no suggestions and
+    /// `autoCorrect` off does not ask it for autocorrection; the keyboard
+    /// decides, and Gboard may correct words in either case. On Windows,
+    /// spelling off also stops autocorrection.
+    pub fn spell_check(self, on: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(on, |on: bool| Prop::SpellCheck(Some(on)))
     }
 
     /// What it holds, for autofill and suggestions.
@@ -1839,8 +1879,9 @@ impl WebView {
     /// `webview.hosts`: the same host patterns (`*`, `*.example.com`, a host
     /// name); an empty list refuses every web page
     /// ([`crate::access::WebHosts`]). The platform refuses any other `http`
-    /// or `https` page before its request is made and reports `on_error`
-    /// with `ERR_ACCESS_DENIED`. It never widens the app's grant.
+    /// or `https` page before its request is made (on Windows its `GET` may
+    /// still be sent) and reports `on_error` with `ERR_ACCESS_DENIED`. It
+    /// never widens the app's grant.
     pub fn allow_navigation<S: Into<Arc<str>>>(self, hosts: impl IntoIterator<Item = S>) -> Self {
         let hosts = hosts.into_iter().map(Into::into).collect();
         self.set(Prop::Native(NativeProp::AllowNavigation(Some(hosts))))
@@ -1883,8 +1924,11 @@ impl WebView {
 
     /// Keeps the page's website data (cookies, storage, the cache) only
     /// as long as the web view, apart from the app's other web views
-    /// (default no; Android: no HTTP cache and no saved form data). Read
-    /// when the web view is made, so it takes a value, not a signal.
+    /// (default no). On Windows the incognito web views open at the same
+    /// time share theirs, until the last of them closes. On Android every
+    /// web view shares the app's cookies and storage: an incognito one only
+    /// loads without the HTTP cache and saves no form data. Read when the
+    /// web view is made, so it takes a value, not a signal.
     pub fn incognito(self, incognito: bool) -> Self {
         self.set(Prop::Native(NativeProp::Incognito(incognito)))
     }
@@ -2215,6 +2259,19 @@ impl GpuView {
             self.0.attrs.rare_mut().bound.push(node);
         }
         self
+    }
+
+    /// No renderer is registered under this name, the GPU could not start,
+    /// or the renderer panicked on a native platform. Losing a running
+    /// device does not trigger this callback. GPUI does not draw GPU views
+    /// or report rendering errors. Renderer-defined events still go to
+    /// [`Self::on_native_event`].
+    pub fn on_error<M>(self, listener: impl IntoListener<GpuViewErrorEvent, M>) -> Self {
+        self.listen(
+            EventKind::Error,
+            listener.into_listener(),
+            events::gpu_view_error,
+        )
     }
 
     /// Its renderer emitted an event.
@@ -2825,6 +2882,23 @@ impl Painter {
                 rule: FillRule::NonZero,
             },
             CanvasOp::Fill(None, FillRule::NonZero),
+        )
+    }
+
+    /// Fits `view_box` into the canvas's laid-out box ([`ViewPaint::Fit`]),
+    /// centered with its aspect ratio kept, and lays the canvas out at
+    /// `view_box.size` where its style sets no size. Record it before the
+    /// operations drawn in `view_box`'s coordinates.
+    #[doc(hidden)]
+    pub fn fit_view_box(self, view_box: Bounds<Points>) -> Self {
+        self.view_paint(
+            ViewPaint::Fit(crate::canvas::ViewBoxFit {
+                view_box,
+                align: Some((Percentage(0.5), Percentage(0.5))),
+                slice: false,
+                size: view_box.size,
+            }),
+            CanvasOp::Transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0].map(Num::Const)),
         )
     }
 

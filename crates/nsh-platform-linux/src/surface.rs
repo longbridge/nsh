@@ -35,15 +35,22 @@ use rustc_hash::FxHashMap;
 
 use crate::{animation::UiAnimation, mount::Mounter, text::PangoTextEngine, view::NshView};
 
-/// The main loop's priority for taking what the engine thread sent: after
-/// input (`G_PRIORITY_DEFAULT`), before the frame clock lays out and paints
-/// (`GDK_PRIORITY_REDRAW`, 120). At GLib's idle priority (200, what
-/// `MainContext::invoke` uses) a wake-up waits for the loop to have nothing
-/// else to do, and while a frame costs more than a refresh and something
-/// animates, the next paint is always due first: no batch was applied and no
-/// frame reached JS until a frame came in under a refresh, so an app that
-/// drew slowly did not slow down, it stopped.
-const DRAIN_PRIORITY: glib::Priority = glib::Priority::HIGH_IDLE;
+/// The main loop's priority for taking what another thread sent (the
+/// engine's batches, loaded images): after input (`G_PRIORITY_DEFAULT`),
+/// before the frame clock lays out and paints (`GDK_PRIORITY_REDRAW`, 120).
+/// At GLib's idle priority (200, what `MainContext::invoke` uses) a wake-up
+/// waits for the loop to have nothing else to do, and while a frame costs
+/// more than a refresh and something animates, the next paint is always due
+/// first: no batch was applied, no frame reached JS and no image showed
+/// until a frame came in under a refresh, so an app that drew slowly did not
+/// slow down, it stopped.
+pub(crate) const DRAIN_PRIORITY: glib::Priority = glib::Priority::HIGH_IDLE;
+
+/// Runs `f` on the main thread: here and now when called there, else at
+/// [`DRAIN_PRIORITY`], after what was sent before it.
+pub(crate) fn run_on_main(f: impl FnOnce() + Send + 'static) {
+    glib::MainContext::default().invoke_with_priority(DRAIN_PRIORITY, f);
+}
 
 /// What the engine thread sends the main thread.
 enum Message {
@@ -197,7 +204,7 @@ impl Sink {
         let _ = self.tx.send(message);
         if !self.pending.swap(true, Ordering::AcqRel) {
             let key = self.key;
-            glib::MainContext::default().invoke_with_priority(DRAIN_PRIORITY, move || {
+            run_on_main(move || {
                 let surface = SURFACES.with(|s| s.borrow().get(&key).and_then(Weak::upgrade));
                 if let Some(surface) = surface {
                     surface.drain();
@@ -286,9 +293,15 @@ pub(crate) struct Surface {
     draining: Cell<bool>,
     /// The environment the engine was last told about.
     pub(crate) environment: Cell<Environment>,
-    /// The app's appearance (`nsh.json`, `setColorScheme`): the color
-    /// scheme is the system's resolved with it ([`crate::system`]).
+    /// The app's appearance (`nsh.json`, `setColorScheme`): what is drawn
+    /// follows it over the environment's color scheme, which stays the
+    /// system's ([`crate::system::dark`]).
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
+    /// Whether the running app set `appearance` itself. Until then it is the
+    /// launch value (`AppOptions::appearance`, or what an app before it
+    /// left), which the engine does not know: it hears that one as the
+    /// system's.
+    pub(crate) appearance_set: Cell<bool>,
     /// The embedding app's light or dark mode
     /// ([`crate::AppView::set_appearance`]), which stands in for the
     /// system's (`None`: the system's).
@@ -464,6 +477,7 @@ impl Surface {
             draining: Cell::new(false),
             environment: Cell::new(environment),
             appearance: Cell::default(),
+            appearance_set: Cell::new(false),
             host_dark: Cell::new(None),
             host_environment: Cell::default(),
             host_tokens: RefCell::new(None),
@@ -540,11 +554,14 @@ impl Surface {
             }
         });
         let weak = Rc::downgrade(&surface);
-        root.connect_unmap(move |_| {
+        root.connect_unmap(move |root| {
+            crate::popup::close_menus(root.upcast_ref());
             if let Some(surface) = weak.upgrade() {
+                crate::chrome::close_bar_menus(&surface);
                 surface.ensure_ticking();
             }
         });
+        crate::popup::watch(&surface, &surface.root);
         crate::input::install(&surface);
         crate::scroll::install_keyboard(&surface);
         crate::key_focus::install(&surface);
@@ -646,11 +663,14 @@ impl Surface {
     /// Starts `config`'s app, replacing what ran.
     pub(crate) fn start(self: &Rc<Self>, mut config: EngineConfig) {
         self.stop();
-        *self.access.borrow_mut() = Arc::new(match &config.app {
-            nsh_engine::App::Js(bundle) => bundle.policy.access(),
-            nsh_engine::App::Rust(_) => nsh_engine::Policy::default().access(),
-        });
-        let env = self.environment.get();
+        *self.access.borrow_mut() = Arc::new(config.app.access());
+        let mut env = self.environment.get();
+        // The app that ran may have left an appearance it forced, which is a
+        // launch value to the one that starts.
+        if self.appearance_set.replace(false) {
+            env.color_scheme = self.appearance.get().resolve(env.color_scheme);
+            self.environment.set(env);
+        }
         config.viewport = Size::new(env.window.width, env.window.height);
         config.environment = env;
         // A test session's app: the test's storage, network and trace.
@@ -1877,19 +1897,11 @@ mod tests {
                 tx,
                 pending,
             };
-            // A source at the frame clock's paint priority that is ready at
-            // every turn of the loop, as the clock's own is while each frame
-            // takes longer than the refresh interval.
-            let painting = glib::idle_add_local_full(
-                glib::Priority::from(gtk::gdk::PRIORITY_REDRAW as i32),
-                || glib::ControlFlow::Continue,
-            );
             // From another thread, as the engine's is: JS asks for a frame.
             std::thread::spawn(move || sink.request_frame())
                 .join()
                 .expect("the request is sent");
-            let asked = gtk_test::wait_until(|| surface.js_frame.get());
-            painting.remove();
+            let asked = gtk_test::wait_while_painting(|| surface.js_frame.get());
             assert!(asked, "the request waited for the paints to end");
         });
     }

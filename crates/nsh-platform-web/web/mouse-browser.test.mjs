@@ -39,6 +39,13 @@ test('browser mouse coordinates follow nested transforms and rendering emits no 
         const close=(a,b)=>Math.abs(a-b)<0.001;
         if(sent.length!==2 || sent[0][0]!==3 || sent[1][0]!==2 || !close(sent[0][2].position.x,20) || !close(sent[0][2].position.y,30) || sent[0][2].pressedButton!=="left"
           || !close(sent[1][2].position.x,outerPoint.x) || !close(sent[1][2].position.y,outerPoint.y)) throw Error(JSON.stringify(sent));
+        // The content came to the mouse where it last moved to, unless it left the player and came back there.
+        inner._events.add('onMouseEnter'); player.installMouse(inner);
+        const enters=()=>{ inner.dispatchEvent(new PointerEvent('pointerenter',event)); return sent.pop()[2].atRest; };
+        const brought=enters();
+        root.dispatchEvent(new PointerEvent('pointerleave',{...event,bubbles:false}));
+        const back=enters();
+        if(!brought || back) throw Error('at rest under the content: '+brought+', back in the player: '+back);
         inner.style.background='red'; inner.style.left='16px';
         setTimeout(()=>{ document.body.dataset.result=sent.length===2?'passed':'render emitted motion'; },50);
       } catch(e) { document.body.dataset.result='failed: '+e.message; }
@@ -46,7 +53,7 @@ test('browser mouse coordinates follow nested transforms and rendering emits no 
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], "passed");
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });

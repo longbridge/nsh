@@ -12,6 +12,7 @@ use crate::{
         REM_SIZE, Radians, Size, deg, point, size,
     },
     style::{BorderStyle, Color, CornerRadii},
+    transition::Mix,
 };
 
 /// `clipPath`'s [`ClipPath::Inset`]: CSS's `inset()` shape, a rectangle inset from the view's
@@ -219,28 +220,34 @@ impl ClipInset {
     /// corner by corner (`t` beyond 0..1 overshoots, radii stay at 0 or
     /// more).
     pub fn lerp(&self, to: &Self, t: f32) -> Self {
-        let l = |a: f32, b: f32| a + (b - a) * t;
-        let lp = |a: Points, b: Points| Points(l(a.0, b.0));
-        let lf = |a: Percentage, b: Percentage| Percentage(l(a.0, b.0));
+        self.mix(to, &mut Mix::at(t))
+    }
+
+    fn mix(&self, to: &Self, mix: &mut Mix) -> Self {
+        let mut l = |a: Points, b: Points| mix.points(a, b);
+        let offsets = Edges {
+            top: l(self.offsets.top, to.offsets.top),
+            right: l(self.offsets.right, to.offsets.right),
+            bottom: l(self.offsets.bottom, to.offsets.bottom),
+            left: l(self.offsets.left, to.offsets.left),
+        };
+        let radii = Corners {
+            top_left: l(self.radii.top_left, to.radii.top_left).max(Points::ZERO),
+            top_right: l(self.radii.top_right, to.radii.top_right).max(Points::ZERO),
+            bottom_right: l(self.radii.bottom_right, to.radii.bottom_right).max(Points::ZERO),
+            bottom_left: l(self.radii.bottom_left, to.radii.bottom_left).max(Points::ZERO),
+        };
+        let mut l = |a: Percentage, b: Percentage| Percentage(mix.number(a.0, b.0));
+        let fractions = Edges {
+            top: l(self.fractions.top, to.fractions.top),
+            right: l(self.fractions.right, to.fractions.right),
+            bottom: l(self.fractions.bottom, to.fractions.bottom),
+            left: l(self.fractions.left, to.fractions.left),
+        };
         Self {
-            offsets: Edges {
-                top: lp(self.offsets.top, to.offsets.top),
-                right: lp(self.offsets.right, to.offsets.right),
-                bottom: lp(self.offsets.bottom, to.offsets.bottom),
-                left: lp(self.offsets.left, to.offsets.left),
-            },
-            fractions: Edges {
-                top: lf(self.fractions.top, to.fractions.top),
-                right: lf(self.fractions.right, to.fractions.right),
-                bottom: lf(self.fractions.bottom, to.fractions.bottom),
-                left: lf(self.fractions.left, to.fractions.left),
-            },
-            radii: Corners {
-                top_left: lp(self.radii.top_left, to.radii.top_left).max(Points::ZERO),
-                top_right: lp(self.radii.top_right, to.radii.top_right).max(Points::ZERO),
-                bottom_right: lp(self.radii.bottom_right, to.radii.bottom_right).max(Points::ZERO),
-                bottom_left: lp(self.radii.bottom_left, to.radii.bottom_left).max(Points::ZERO),
-            },
+            offsets,
+            fractions,
+            radii,
         }
     }
 }
@@ -358,13 +365,17 @@ impl ClipPath {
     /// do not interpolate: an inset and a polygon, or polygons that differ in
     /// their fill rule or number of points.
     pub fn lerp(&self, to: &Self, t: f32) -> Option<Self> {
+        self.mix(to, &mut Mix::at(t))
+    }
+
+    pub(crate) fn mix(&self, to: &Self, mix: &mut Mix) -> Option<Self> {
         if !self.interpolates(to) {
             return None;
         }
         Some(match (self, to) {
-            (Self::Inset(a), Self::Inset(b)) => Self::Inset(a.lerp(b, t)),
+            (Self::Inset(a), Self::Inset(b)) => Self::Inset(a.mix(b, mix)),
             (Self::Polygon { fill_rule, points }, Self::Polygon { points: to, .. }) => {
-                let l = |a: f32, b: f32| a + (b - a) * t;
+                let mut l = |a: f32, b: f32| mix.number(a, b);
                 Self::Polygon {
                     fill_rule: *fill_rule,
                     points: points
@@ -480,6 +491,56 @@ pub enum GradientSize {
     FarthestSide,
     /// To the farthest corner (CSS default).
     FarthestCorner,
+    /// Explicit, non-negative radii. For a circle both are the same length.
+    Radii {
+        /// Horizontal radius, a length or a fraction of the box's width.
+        x: DefiniteLength,
+        /// Vertical radius, a length or a fraction of the box's height.
+        y: DefiniteLength,
+    },
+}
+
+impl GradientSize {
+    /// The radii of the ending shape for a gradient centered at `center`
+    /// (fractions of the box). `circle` selects how to fit a keyword size;
+    /// explicit radii already describe both axes.
+    pub fn radii(
+        self,
+        circle: bool,
+        center: Point<Percentage>,
+        bounds: Size<Points>,
+    ) -> Size<Points> {
+        let (w, h) = (bounds.width.0, bounds.height.0);
+        let (cx, cy) = (center.x.0 * w, center.y.0 * h);
+        let (dx, dy) = match self {
+            Self::Radii { x, y } => {
+                return size(
+                    x.to_points(bounds.width.into(), REM_SIZE),
+                    y.to_points(bounds.height.into(), REM_SIZE),
+                );
+            }
+            Self::ClosestSide | Self::ClosestCorner => (cx.min(w - cx).abs(), cy.min(h - cy).abs()),
+            Self::FarthestSide | Self::FarthestCorner => {
+                (cx.max(w - cx).abs(), cy.max(h - cy).abs())
+            }
+        };
+        if circle {
+            let r = match self {
+                Self::ClosestSide => dx.min(dy),
+                Self::FarthestSide => dx.max(dy),
+                _ => dx.hypot(dy),
+            };
+            return size(Points(r), Points(r));
+        }
+        // An ellipse to a corner keeps the side ellipse's aspect ratio.
+        let (rx, ry) = if matches!(self, Self::ClosestCorner | Self::FarthestCorner) {
+            let s = std::f32::consts::SQRT_2;
+            (dx * s, dy * s)
+        } else {
+            (dx, dy)
+        };
+        size(Points(rx), Points(ry))
+    }
 }
 
 /// The geometry of a gradient.
@@ -630,10 +691,14 @@ impl Gradient {
     /// stop placed in one and not the other, or as a fraction in one and a
     /// length in the other.
     pub fn lerp(&self, to: &Self, t: f32) -> Option<Self> {
+        self.mix(to, &mut Mix::at(t))
+    }
+
+    pub(crate) fn mix(&self, to: &Self, mix: &mut Mix) -> Option<Self> {
         if self.repeating != to.repeating || self.stops.len() != to.stops.len() {
             return None;
         }
-        let l = |a: f32, b: f32| a + (b - a) * t;
+        let mut l = |a: f32, b: f32| mix.number(a, b);
         let kind = match (self.kind, to.kind) {
             (GradientKind::Linear { angle: a }, GradientKind::Linear { angle: b }) => {
                 GradientKind::Linear {
@@ -686,18 +751,18 @@ impl Gradient {
                 let position = match (a.position, b.position) {
                     (None, None) => None,
                     (Some(DefiniteLength::Fraction(pa)), Some(DefiniteLength::Fraction(pb))) => {
-                        Some(DefiniteLength::Fraction(Percentage(l(pa.0, pb.0))))
+                        Some(DefiniteLength::Fraction(Percentage(mix.number(pa.0, pb.0))))
                     }
                     (Some(DefiniteLength::Absolute(pa)), Some(DefiniteLength::Absolute(pb))) => {
                         let (pa, pb) = (pa.to_points(REM_SIZE), pb.to_points(REM_SIZE));
-                        Some(DefiniteLength::Absolute(AbsoluteLength::Points(Points(l(
-                            pa.0, pb.0,
-                        )))))
+                        Some(DefiniteLength::Absolute(AbsoluteLength::Points(
+                            mix.points(pa, pb),
+                        )))
                     }
                     _ => return None,
                 };
                 Some(ColorStop {
-                    color: crate::transition::lerp_color(a.color, b.color, t),
+                    color: mix.color(a.color, b.color),
                     position,
                 })
             })
@@ -731,7 +796,7 @@ impl Gradient {
                 size: shape,
                 x,
                 y,
-            } => radial_radii(circle, shape, x.0 * w, y.0 * h, w, h).0,
+            } => shape.radii(circle, point(x, y), size).width.0,
             GradientKind::Conic { .. } => 0.0,
             kind => {
                 let angle = kind.linear_angle(size).unwrap_or(deg(180.0));
@@ -870,33 +935,40 @@ fn repeat_stops(stops: &[(Color, Percentage)], reach: f32) -> Option<Vec<(Color,
 }
 
 /// `stops` (ascending positions) cut to `0..=reach`: those inside as they
-/// are, and at each end the color there, between the stops around it (at
-/// a hard edge, two stops at one position, the later one's).
+/// are, and at each end the color there, between the stops around it. At a
+/// hard edge (two stops at one position) that is the color on the inside: the
+/// later one's at the start, the earlier one's at the end.
 pub(crate) fn cut_stops(
     stops: &[(Color, Percentage)],
     reach: Percentage,
 ) -> Vec<(Color, Percentage)> {
-    let color_at = |t: f32| {
-        let Some(i) = stops.iter().rposition(|s| s.1.0 <= t) else {
-            return stops.first().map_or(Color::TRANSPARENT, |s| s.0);
-        };
-        match stops.get(i + 1) {
-            Some(&(c, p)) if p.0 > stops[i].1.0 => {
-                mix(stops[i].0, c, (t - stops[i].1.0) / (p.0 - stops[i].1.0))
+    // Repeated stops round to a hair beside where they are: the next period
+    // that starts at the end is not to show there.
+    let hair = reach.0 * 1e-6;
+    let start = stops.partition_point(|s| s.1.0 <= hair);
+    let end = stops.partition_point(|s| s.1.0 < reach.0 - hair);
+    // The color at `t`, between the last stop before `next` and that one.
+    let color_at = |t: f32, next: usize| {
+        let before = next.checked_sub(1).map(|i| stops[i]);
+        match (before, stops.get(next)) {
+            (Some((a, from)), Some(&(b, to))) => {
+                let part = (t - from.0) / (to.0 - from.0);
+                mix(a, b, part.clamp(0.0, 1.0))
             }
-            _ => stops[i].0,
+            (Some((color, _)), None) | (None, Some(&(color, _))) => color,
+            (None, None) => Color::TRANSPARENT,
         }
     };
-    let mut out = Vec::with_capacity(stops.len() + 2);
-    out.push((color_at(0.0), Percentage(0.0)));
-    out.extend(stops.iter().copied().filter(|s| s.1.0 > 0.0 && s.1 < reach));
-    out.push((color_at(reach.0), reach));
+    let mut out = Vec::with_capacity(end - start + 2);
+    out.push((color_at(0.0, start), Percentage(0.0)));
+    out.extend_from_slice(&stops[start..end]);
+    out.push((color_at(reach.0, end), reach));
     out
 }
 
 /// `a` mixed with `b` by `t` (0: `a`) with premultiplied alpha, as CSS
-/// interpolates gradients: a fade to transparent keeps its hue.
-fn mix(a: Color, b: Color, t: f32) -> Color {
+/// interpolates colors: a fade to transparent keeps its hue.
+pub(crate) fn mix(a: Color, b: Color, t: f32) -> Color {
     let channel = |c: Color, shift: u32| ((c.0 >> shift) & 0xff) as f32;
     let (alpha_a, alpha_b) = (channel(a, 0), channel(b, 0));
     let alpha = alpha_a + (alpha_b - alpha_a) * t;
@@ -909,30 +981,6 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
     };
     let alpha_byte = alpha.round().clamp(0.0, 255.0) as u32;
     Color((color(24) << 24) | (color(16) << 16) | (color(8) << 8) | alpha_byte)
-}
-
-/// The radii of a radial gradient's ending shape centered at `cx`, `cy`
-/// in a `w` × `h` box.
-fn radial_radii(circle: bool, size: GradientSize, cx: f32, cy: f32, w: f32, h: f32) -> (f32, f32) {
-    let near = (cx.min(w - cx).abs(), cy.min(h - cy).abs());
-    let far = (cx.max(w - cx).abs(), cy.max(h - cy).abs());
-    if circle {
-        let r = match size {
-            GradientSize::ClosestSide => near.0.min(near.1),
-            GradientSize::FarthestSide => far.0.max(far.1),
-            GradientSize::ClosestCorner => near.0.hypot(near.1),
-            GradientSize::FarthestCorner => far.0.hypot(far.1),
-        };
-        return (r, r);
-    }
-    // An ellipse to a corner keeps the side ellipse's aspect ratio.
-    let s = std::f32::consts::SQRT_2;
-    match size {
-        GradientSize::ClosestSide => near,
-        GradientSize::FarthestSide => far,
-        GradientSize::ClosestCorner => (near.0 * s, near.1 * s),
-        GradientSize::FarthestCorner => (far.0 * s, far.1 * s),
-    }
 }
 
 /// One function of `filter` / `backdropFilter`.
@@ -1559,6 +1607,9 @@ pub enum Cursor {
     SeResize,
     /// Move the southwest corner (`sw-resize`).
     SwResize,
+    /// Select vertical text (`vertical-text`): [`Cursor::Text`]'s I-beam
+    /// lying on its side.
+    VerticalText,
 }
 
 impl Cursor {
@@ -1594,6 +1645,7 @@ impl Cursor {
             Cursor::NwResize => "nw-resize",
             Cursor::SeResize => "se-resize",
             Cursor::SwResize => "sw-resize",
+            Cursor::VerticalText => "vertical-text",
         }
     }
 
@@ -1603,7 +1655,8 @@ impl Cursor {
             "auto" => Cursor::Auto,
             "default" | "context-menu" | "alias" | "copy" | "cell" => Cursor::Default,
             "pointer" => Cursor::Pointer,
-            "text" | "vertical-text" => Cursor::Text,
+            "text" => Cursor::Text,
+            "vertical-text" => Cursor::VerticalText,
             "wait" => Cursor::Wait,
             "progress" => Cursor::Progress,
             "help" => Cursor::Help,
@@ -1654,7 +1707,7 @@ impl TransitionProps {
     /// `maskImage` (CSS's `mask-image`): gradients of the same shape and
     /// stop count, stop by stop.
     pub const MASK: u8 = 64;
-    /// `filter`: a lone `blur()` radius (including to or from `none`).
+    /// `filter`: matching functions in order, including to or from `none`.
     pub const FILTER: u8 = 128;
     /// Everything that can transition.
     pub const ALL: u8 = 0xff;
@@ -1684,7 +1737,7 @@ pub struct Transition {
     /// ([`Spring::settle_ms`](crate::element::Spring::settle_ms)), so
     /// `duration` is not used, nor the spring's `velocity` and
     /// `frame_rate`. A change that arrives mid-way starts again from what
-    /// is on screen, at rest.
+    /// is on screen, at the speed it moves at.
     pub spring: Option<crate::element::Spring>,
 }
 
@@ -2082,6 +2135,25 @@ mod tests {
     }
 
     #[test]
+    fn radial_sizes() {
+        let center = point(percentage(0.5), percentage(0.5));
+        let r = GradientSize::FarthestCorner.radii(true, center, size(px(100.0), px(100.0)));
+        assert!((r.width.0 - 50.0 * std::f32::consts::SQRT_2).abs() < 0.001);
+        assert_eq!(r.width, r.height);
+
+        let center = point(percentage(0.125), percentage(0.5));
+        let bounds = size(px(200.0), px(100.0));
+        assert_eq!(
+            GradientSize::FarthestSide.radii(false, center, bounds),
+            size(px(175.0), px(50.0))
+        );
+        assert_eq!(
+            GradientSize::ClosestSide.radii(true, center, bounds),
+            size(px(25.0), px(25.0))
+        );
+    }
+
+    #[test]
     fn lengths_resolve_against_the_line() {
         let c = Color::BLACK;
         let stop = |p: Option<DefiniteLength>| ColorStop {
@@ -2195,6 +2267,33 @@ mod tests {
                 .any(|s| s.0 == blue && (s.1.0 - p).abs() < 1e-4)
         };
         assert!(blue_at(0.05) && blue_at(0.95), "{stops:?}");
+    }
+
+    /// A line that ends with a period ends with that one's last color: the
+    /// next period, whose first color is at the same place or rounds to a hair
+    /// before it, does not show.
+    #[test]
+    fn repeating_stops_end_with_the_period_the_line_ends_with() {
+        let (red, clear) = (Color(0xff00_00ff), Color::TRANSPARENT);
+        let stop = |color, at: f32| ColorStop {
+            color,
+            position: Some(DefiniteLength::from(px(at))),
+        };
+        let lines = Gradient {
+            stops: vec![
+                stop(red, 0.0),
+                stop(red, 1.0),
+                stop(clear, 1.0),
+                stop(clear, 24.0),
+            ],
+            ..bands(&[], true)
+        };
+        for periods in 1..100 {
+            let box_size = size(px(periods as f32 * 24.0), px(10.0));
+            let stops = lines.unrolled_stops(box_size, percentage(1.0));
+            let colors: Vec<_> = stops.iter().map(|s| s.0).collect();
+            assert_eq!(colors, [red, red, clear, clear].repeat(periods));
+        }
     }
 
     /// A hatch's copies stay in order over any box: a copy's first stop,

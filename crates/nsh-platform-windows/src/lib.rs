@@ -35,6 +35,7 @@ mod box_none;
 mod canvas;
 mod chrome;
 mod compose;
+mod cursor;
 mod cxx_guard;
 mod decor;
 #[cfg(feature = "dev")]
@@ -85,6 +86,7 @@ mod view;
 mod window;
 mod window_close;
 mod window_state;
+mod words;
 
 pub use nsh_core::{
     Cursor, FocusDirection, file_type,

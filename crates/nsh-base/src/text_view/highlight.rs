@@ -636,6 +636,19 @@ mod syntect_highlighter {
         }
 
         #[test]
+        fn json_keys_are_told_from_string_values() {
+            let json = r#"{"name": "value", "a\nb": {"in": ["item", {"deep": "end"}]}, "n": 1}"#;
+            let tokens = check("json", json);
+            for key in [r#""name""#, r#""a\nb""#, r#""in""#, r#""deep""#, r#""n""#] {
+                assert_eq!(token_of(&tokens, json, key), Some(Token::Attr), "{key}");
+            }
+            for value in [r#""value""#, r#""item""#, r#""end""#] {
+                assert_eq!(token_of(&tokens, json, value), Some(Token::String), "{value}");
+            }
+            assert_eq!(token_of(&tokens, json, "1"), Some(Token::Number));
+        }
+
+        #[test]
         fn typescript_and_rust_keywords_are_colored() {
             let ts = "// 注释 ✓\nexport async function load(id: number): Promise<string> {\n  const s = \"héllo\";\n  return s;\n}";
             let tokens = check("ts", ts);
@@ -674,6 +687,19 @@ mod syntect_highlighter {
                 "yaml",
                 "yml",
                 "md",
+                "gfm",
+                "mdx",
+                "latex",
+                "tex",
+                "ltx",
+                "bib",
+                "bibtex",
+                "javascriptreact",
+                "typescriptreact",
+                "mts",
+                "cts",
+                "containerfile",
+                "python3",
                 "diff",
                 "Rust",
             ] {
@@ -694,7 +720,20 @@ mod syntect_highlighter {
                 ("fsharp", "F#"),
                 ("f#", "F#"),
                 ("mkd", "Markdown"),
+                ("gfm", "Markdown"),
+                ("mdx", "Markdown"),
+                ("tex", "LaTeX"),
+                ("latex", "LaTeX"),
+                ("ltx", "LaTeX"),
+                ("bib", "BibTeX"),
+                ("bibtex", "BibTeX"),
+                ("javascriptreact", "TypeScriptReact"),
+                ("typescriptreact", "TypeScriptReact"),
+                ("mts", "TypeScript"),
+                ("cts", "TypeScript"),
+                ("containerfile", "Dockerfile"),
                 ("ipython", "Python"),
+                ("python3", "Python"),
                 ("php-template", "PHP"),
                 ("nginxconf", "nginx"),
                 ("apacheconf", "Apache Conf"),
@@ -725,6 +764,12 @@ mod syntect_highlighter {
                 ("rust,ignore", "Rust"),
                 ("rust, no_run", "Rust"),
                 ("objectivec {1-3}", "Objective-C"),
+                ("ts{1,3-5}", "TypeScript"),
+                ("python{exec}", "Python"),
+                ("{python}", "Python"),
+                ("{r, echo=FALSE}", "R"),
+                ("{.python .numberLines}", "Python"),
+                ("{.latex}", "LaTeX"),
                 // A whole name with spaces comes first.
                 ("Git Commit", "Git Commit"),
             ] {
@@ -734,7 +779,19 @@ mod syntect_highlighter {
                     "{language}"
                 );
             }
-            for language in ["text title=\"a.txt\"", "no-such-language rust", ","] {
+            for language in [
+                "text title=\"a.txt\"",
+                "no-such-language rust",
+                ",",
+                "{}",
+                "{.}",
+                "{1}",
+                "{1,3}",
+                "{1-3}",
+                "1,3",
+                "{text}",
+                "{.text .numberLines}",
+            ] {
                 assert!(find_syntax(language).is_none(), "{language}");
             }
         }

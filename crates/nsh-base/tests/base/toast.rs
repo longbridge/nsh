@@ -306,3 +306,259 @@ fn toast_defaults_to_alert_and_respects_role_prop() {
     assert_eq!(app.screen().count("role:alert[Syncing]"), Ok(1));
     assert_eq!(app.screen().count("role:status[Syncing]"), Ok(0));
 }
+
+#[component]
+fn AutoDismissAfterHoveredClose() -> impl IntoElement {
+    use std::time::Duration;
+
+    use nsh_base::{ToastManager, ToastMotion, ToastOptions, ToastStackState};
+    use nsh_core::time::now;
+
+    let manager = stored(ToastManager::<u32, &'static str>::new(ToastMotion {
+        duration: Duration::from_millis(50),
+        exit_duration: Duration::from_millis(50),
+        ..ToastMotion::sonner()
+    }));
+    let shown = signal(Vec::<(u32, &'static str, ToastTransitionStatus)>::new());
+    let state = ToastStackState::new();
+    let sync = move || {
+        shown.set(manager.with(|m| {
+            m.visible(3)
+                .map(|(id, label, status)| (*id, *label, status))
+                .collect::<Vec<_>>()
+        }))
+    };
+    set_interval(Duration::from_millis(50), move || {
+        if manager.with(|m| m.advance(now(), state.is_expanded()).changed) {
+            sync();
+        }
+    });
+    let push_toast = move |id: u32, label: &'static str| {
+        manager.with(|m| {
+            m.push(
+                id,
+                label,
+                ToastOptions::timeout(Some(Duration::from_millis(500))),
+                now(),
+            )
+        });
+        sync();
+    };
+
+    view()
+        .size_full()
+        .flex_col()
+        .child(
+            view()
+                .on_press(move || {
+                    push_toast(1, "First");
+                    spawn(async move {
+                        timer(Duration::from_millis(1400)).await;
+                        push_toast(2, "Second");
+                    });
+                })
+                .child(text("Trigger")),
+        )
+        .child(text(move || format!("expanded:{}", state.is_expanded())))
+        .child(
+            toast_stack()
+                .w(px(300.0))
+                .state(state)
+                .child(each(
+                    shown,
+                    |(id, _, _)| *id,
+                    move |item, _| {
+                        let id = item.get_untracked().0;
+                        toast()
+                            .transition_status(move || item.get().2)
+                            .h(px(40.0))
+                            .flex_row()
+                            .items_center()
+                            .child(text(move || item.get().1))
+                            .child(
+                                view()
+                                    .role(AccessibilityRole::Button)
+                                    .label("Dismiss")
+                                    .on_press(move || {
+                                        manager.with(|m| m.dismiss(&id, now()));
+                                        sync();
+                                    })
+                                    .child(text("X")),
+                            )
+                    },
+                )),
+        )
+}
+
+#[test]
+fn dismissing_the_last_hovered_toast_clears_expanded_so_later_toasts_auto_dismiss() {
+    use std::time::{Duration, SystemTime};
+
+    let mut config = EngineConfig {
+        clock: nsh_engine::Clock::manual(SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<AutoDismissAfterHoveredClose>())
+    };
+    config.environment.os = nsh_core::platform::Os::Linux;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+
+    app.press("Trigger").unwrap();
+    app.wait_for("text:First").unwrap();
+
+    app.hover("text:First").unwrap();
+    app.wait_for("text:expanded:true").unwrap();
+    assert!(
+        app.wait_for_gone("text:First", Duration::from_secs(1))
+            .is_err(),
+        "hovered toast must stay paused while hovered"
+    );
+
+    // Dismissing the hovered toast without moving the pointer must emit ExpandedChange(false).
+    app.press("role:button[Dismiss]").unwrap();
+    app.wait_for_gone("text:First", Duration::from_millis(500))
+        .unwrap();
+    app.wait_for("text:expanded:false").unwrap();
+
+    app.wait_for("text:Second").unwrap();
+    app.wait_for_gone("text:Second", Duration::from_secs(2))
+        .unwrap();
+}
+
+#[test]
+fn hovering_a_later_toast_after_dismissing_the_last_hovered_toast_pauses_it() {
+    use std::time::{Duration, SystemTime};
+
+    let mut config = EngineConfig {
+        clock: nsh_engine::Clock::manual(SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<AutoDismissAfterHoveredClose>())
+    };
+    config.environment.os = nsh_core::platform::Os::Linux;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+
+    app.press("Trigger").unwrap();
+    app.wait_for("text:First").unwrap();
+
+    app.hover("text:First").unwrap();
+    app.wait_for("text:expanded:true").unwrap();
+    assert!(
+        app.wait_for_gone("text:First", Duration::from_secs(1))
+            .is_err(),
+        "hovered toast must stay paused while hovered"
+    );
+
+    app.press("role:button[Dismiss]").unwrap();
+    app.wait_for_gone("text:First", Duration::from_millis(500))
+        .unwrap();
+    app.wait_for("text:expanded:false").unwrap();
+
+    app.wait_for("text:Second").unwrap();
+    // Moving onto "Second" after the stack emptied under the pointer must re-enter hover.
+    app.hover("text:Second").unwrap();
+    app.wait_for("text:expanded:true").unwrap();
+    assert!(
+        app.wait_for_gone("text:Second", Duration::from_secs(1))
+            .is_err(),
+        "later toast must stay paused while hovered"
+    );
+
+    app.hover("text:Trigger").unwrap();
+    app.wait_for("text:expanded:false").unwrap();
+    app.wait_for_gone("text:Second", Duration::from_secs(2))
+        .unwrap();
+}
+
+#[component]
+fn Moving() -> impl IntoElement {
+    let shown = signal(false);
+    let status = signal(ToastTransitionStatus::Starting);
+    let button = |label: &'static str| view().child(text(label));
+    view()
+        .child(button("Show").on_press(move || shown.set(true)))
+        .child(button("Dismiss").on_press(move || status.set(ToastTransitionStatus::Ending)))
+        .child(when(shown, move || {
+            toast()
+                .transition_status(status)
+                .transition_all()
+                .duration(200.0)
+                .ease_linear()
+                .starting_class("opacity-0 translate-y-4")
+                .ending_class("opacity-0 scale-50")
+                .child(text("Hello"))
+        }))
+}
+
+#[test]
+fn the_state_classes_move_and_scale_a_toast_over_its_transition() {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use nsh_core::{
+        MAX_TRANSFORMS, MountItem, TransformKind,
+        transition::{Live, restyle},
+    };
+
+    // Each change of the toast's style (the one view with a transition), as
+    // a desktop backend shows it halfway, its swipe standing at 3 and 5.
+    let halfway = Arc::new(Mutex::new(Vec::new()));
+    let seen = halfway.clone();
+    let mut styles = HashMap::new();
+    let mut app =
+        Headless::start(EngineConfig::new(nsh_testing::windowed_root::<Moving>())).unwrap();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            let MountItem::ViewStyle { id, style } = item else {
+                continue;
+            };
+            let old = styles.insert(*id, style.clone());
+            let (Some(old), true) = (old, style.transition.is_some()) else {
+                continue;
+            };
+            let mut shown = style.clone();
+            let Some(change) = restyle(&old, &mut shown, false) else {
+                continue;
+            };
+            let (mut live, mut frame) = (Live::default(), Bounds::default());
+            live.restyle(change);
+            live.step(0.0, &mut frame, &mut shown);
+            live.step(100.0, &mut frame, &mut shown);
+            // The swipe's steps are the last two of the toast's own list.
+            let swipe = style.transform.ops().len() - 2;
+            let mut animated = [None; MAX_TRANSFORMS];
+            (animated[swipe], animated[swipe + 1]) = (Some(3.0), Some(5.0));
+            let steps: Vec<_> = shown
+                .transform
+                .animated_ops(&animated)
+                .map(|op| (op.kind, op.value))
+                .collect();
+            seen.lock().unwrap().push((shown.opacity, steps));
+        }
+    });
+    let changed = |app: &mut Headless, times: usize| {
+        app.wait_until("the toast to change", Duration::from_secs(10), |_| {
+            halfway.lock().unwrap().len() >= times
+        })
+        .unwrap();
+    };
+    app.wait_for("Show").unwrap();
+    app.press("Show").unwrap();
+    changed(&mut app, 1);
+    app.press("Dismiss").unwrap();
+    changed(&mut app, 2);
+
+    let swipe = [
+        (TransformKind::TranslateX, 3.0),
+        (TransformKind::TranslateY, 5.0),
+    ];
+    let with = |step| [step, swipe[0], swipe[1]].to_vec();
+    assert_eq!(
+        *halfway.lock().unwrap(),
+        [
+            (0.5, with((TransformKind::TranslateY, 8.0))),
+            (0.5, with((TransformKind::Scale, 0.75))),
+        ]
+    );
+}

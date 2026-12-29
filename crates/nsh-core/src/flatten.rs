@@ -36,6 +36,15 @@
 //! a layout animation for insertions is active stay real, so they animate as
 //! one view.
 //!
+//! A flat node that a layout animation moves takes its views along. The core
+//! may send such a view a frame of its own in the same batch, at once: moved
+//! by a fraction of a device pixel, it rounds to another place or size in
+//! its parent. A view has one move, which that frame would end, so the move
+//! goes there instead ([`Flattener::sync_frame`]). A frame that changes by
+//! more is a change of the content, and stays at once, as do the frames of a
+//! view with a move of its own in the batch (a shared element,
+//! [`moved_apart`]).
+//!
 //! The batch the core produced is the logical tree; only the platform sees
 //! the rewritten one. Design and measurements: longbridge/nsh-docs
 //! `dev/android.md`, "Fewer views".
@@ -49,6 +58,10 @@ use crate::{
     platform::MENU_BUTTON_COMPONENT,
 };
 
+/// The furthest a side of a view goes by rounding anew (points): a device
+/// pixel, at one or more a point.
+const ROUNDING: f32 = 1.0;
+
 #[derive(Debug)]
 struct Node {
     kind: ViewKind,
@@ -56,11 +69,40 @@ struct Node {
     parent: Option<NodeId>,
     children: Vec<NodeId>,
     frame: Option<Bounds<Points>>,
-    /// While flat: the `Overflow` area last mounted for it, sent if it is
-    /// promoted.
-    overflow: Option<Bounds<Points>>,
-    /// The frame last sent for it while real, in its host's coordinates.
-    sent: Option<Bounds<Points>>,
+    /// While flat, the `Overflow` area last mounted for it, sent if it is
+    /// promoted. While real, the frame last sent for it, in its host's
+    /// coordinates.
+    last: Option<Bounds<Points>>,
+    /// Where that frame is in the rewritten batch it went out in, when a flat
+    /// node took the view along under a layout animation, else
+    /// [`NOT_CARRIED`]. In a later batch no frame of the view is there until
+    /// another is sent, which sets this again.
+    carried: u32,
+    /// The batch being rewritten deletes it.
+    deleting: bool,
+}
+
+/// See [`Node::carried`].
+const NOT_CARRIED: u32 = u32::MAX;
+
+/// Why a view is sent a frame ([`Flattener::sync_frame`]), with what follows
+/// in the core's batch.
+#[derive(Debug, Clone, Copy)]
+enum Cause<'a> {
+    /// It is put in its host.
+    Placed,
+    /// The core sent it one.
+    Own(&'a [MountItem]),
+    /// A flat node around it moved.
+    Along(&'a [MountItem]),
+}
+
+impl Node {
+    fn forget_child(&mut self, id: NodeId) {
+        if let Some(at) = self.children.iter().rposition(|c| *c == id) {
+            self.children.remove(at);
+        }
+    }
 }
 
 /// What a batch says of a node ([`Flattener::choose`]).
@@ -81,6 +123,10 @@ struct Mention {
 #[derive(Debug, Default)]
 pub struct Flattener {
     nodes: FxHashMap<NodeId, Node>,
+    /// Whether the batch being rewritten animates the frames that follow.
+    animates: bool,
+    /// The views it moves on their own ([`moved_apart`]), once asked for.
+    apart: Option<Vec<NodeId>>,
 }
 
 impl Flattener {
@@ -105,7 +151,7 @@ impl Flattener {
             return (id, None, None);
         };
         let host = self.host(parent);
-        let offset = self.offset(id);
+        let offset = self.offset(node);
         let frame = node.frame.unwrap_or_default();
         let at = Point {
             x: Points(offset.x.0 + frame.origin.x.0),
@@ -117,16 +163,19 @@ impl Flattener {
     /// Rewrite `batch` in place for the platform.
     pub fn rewrite(&mut self, batch: &mut MountBatch) {
         let (flat, around_buttons) = self.choose(&batch.items);
-        // A released subtree's children need not leave their parent's list
-        // one by one (quadratic for a large one): the parent goes too.
-        let deleting: FxHashSet<NodeId> = batch
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                MountItem::Delete { id } => Some(*id),
-                _ => None,
-            })
-            .collect();
+        // What the batch both creates and deletes is not known yet.
+        let mut passing: FxHashSet<NodeId> = FxHashSet::default();
+        for item in &batch.items {
+            if let MountItem::Delete { id } = item {
+                if let Some(node) = self.nodes.get_mut(id) {
+                    node.deleting = true;
+                } else {
+                    passing.insert(*id);
+                }
+            }
+        }
+        self.animates = false;
+        self.apart = None;
         let items = std::mem::take(&mut batch.items);
         let mut out = Vec::with_capacity(items.len());
         // Before the batch's own items (module docs).
@@ -135,8 +184,9 @@ impl Flattener {
                 self.promote(id, &mut out);
             }
         }
-        for item in items {
-            self.apply(item, &flat, &deleting, &mut out);
+        let mut items = items.into_iter();
+        while let Some(item) = items.next() {
+            self.apply(item, items.as_slice(), &flat, &passing, &mut out);
         }
         batch.items = out;
     }
@@ -210,8 +260,9 @@ impl Flattener {
     fn apply(
         &mut self,
         item: MountItem,
+        rest: &[MountItem],
         flat: &FxHashSet<NodeId>,
-        deleting: &FxHashSet<NodeId>,
+        passing: &FxHashSet<NodeId>,
         out: &mut Vec<MountItem>,
     ) {
         match item {
@@ -225,8 +276,9 @@ impl Flattener {
                         parent: None,
                         children: Vec::new(),
                         frame: None,
-                        overflow: None,
-                        sent: None,
+                        last: None,
+                        carried: NOT_CARRIED,
+                        deleting: passing.contains(&id),
                     },
                 );
                 if !is_flat {
@@ -243,25 +295,33 @@ impl Flattener {
                 self.remove_views(id, out);
             }
             MountItem::Delete { id } => {
-                let parent = self.nodes.get(&id).and_then(|n| n.parent);
-                if parent.is_some_and(|p| deleting.contains(&p)) {
-                    if let Some(n) = self.nodes.get_mut(&id) {
-                        n.parent = None;
-                    }
-                } else {
-                    self.detach(id);
+                let Some(node) = self.nodes.remove(&id) else {
+                    out.push(MountItem::Delete { id });
+                    return;
+                };
+                // A released subtree's children need not leave their
+                // parent's list one by one (quadratic for a large one): the
+                // parent goes too.
+                if let Some(parent) = node.parent.and_then(|p| self.nodes.get_mut(&p))
+                    && !parent.deleting
+                {
+                    parent.forget_child(id);
                 }
-                if let Some(node) = self.nodes.remove(&id) {
-                    for child in node.children {
-                        if let Some(c) = self.nodes.get_mut(&child) {
-                            c.parent = None;
-                        }
-                    }
-                    if node.flat {
-                        return;
+                for child in node.children {
+                    let Some(c) = self.nodes.get_mut(&child) else {
+                        continue;
+                    };
+                    c.parent = None;
+                    // A view takes along what is in it. A flat node has
+                    // none: what the batch keeps of its content leaves the
+                    // host.
+                    if node.flat && !c.deleting {
+                        self.remove_views(child, out);
                     }
                 }
-                out.push(MountItem::Delete { id });
+                if !node.flat {
+                    out.push(MountItem::Delete { id });
+                }
             }
             MountItem::Frame { id, frame } => {
                 let Some(node) = self.nodes.get_mut(&id) else {
@@ -273,20 +333,24 @@ impl Flattener {
                 if node.flat {
                     if moved {
                         for d in self.real_descendants(id) {
-                            self.sync_frame(d, false, out);
+                            self.sync_frame(d, Cause::Along(rest), out);
                         }
                     }
                 } else {
-                    self.sync_frame(id, true, out);
+                    self.sync_frame(id, Cause::Own(rest), out);
                 }
             }
             MountItem::Overflow { id, extent } => match self.nodes.get_mut(&id) {
-                Some(node) if node.flat => node.overflow = extent,
+                Some(node) if node.flat => node.last = extent,
                 _ => out.push(MountItem::Overflow { id, extent }),
             },
             MountItem::TreeOrder(mut order) => {
                 order.retain(|id| !self.is_flat(*id));
                 out.push(MountItem::TreeOrder(order));
+            }
+            MountItem::LayoutAnimation(animation) => {
+                self.animates = animation.update.is_some();
+                out.push(MountItem::LayoutAnimation(animation));
             }
             // A flat node it names was promoted as the batch began.
             other => out.push(other),
@@ -349,7 +413,7 @@ impl Flattener {
                 child: view,
                 before: below,
             });
-            self.sync_frame(view, false, out);
+            self.sync_frame(view, Cause::Placed, out);
         }
     }
 
@@ -358,10 +422,8 @@ impl Flattener {
         let Some(parent) = self.nodes.get_mut(&id).and_then(|n| n.parent.take()) else {
             return;
         };
-        if let Some(p) = self.nodes.get_mut(&parent)
-            && let Some(at) = p.children.iter().rposition(|c| *c == id)
-        {
-            p.children.remove(at);
+        if let Some(p) = self.nodes.get_mut(&parent) {
+            p.forget_child(id);
         }
     }
 
@@ -385,7 +447,7 @@ impl Flattener {
         node.flat = false;
         let kind = node.kind;
         let parent = node.parent;
-        let overflow = node.overflow.take();
+        let overflow = node.last.take();
         out.push(MountItem::Create { id, kind });
         if let Some(parent) = parent {
             let host = self.host(parent);
@@ -398,7 +460,7 @@ impl Flattener {
                 });
             }
         }
-        self.sync_frame(id, false, out);
+        self.sync_frame(id, Cause::Placed, out);
         if overflow.is_some() {
             out.push(MountItem::Overflow {
                 id,
@@ -411,7 +473,7 @@ impl Flattener {
                 child: view,
                 before: None,
             });
-            self.sync_frame(view, false, out);
+            self.sync_frame(view, Cause::Placed, out);
         }
     }
 
@@ -426,17 +488,13 @@ impl Flattener {
         id
     }
 
-    /// The offset of `id`'s frame origin in its host: the summed origins of
+    /// The offset of `node`'s frame origin in its host: the summed origins of
     /// the flat nodes between them. A modal's root is placed against its
     /// window, not its parent, so it has no offset (#5904).
-    fn offset(&self, id: NodeId) -> Point<Points> {
+    fn offset(&self, node: &Node) -> Point<Points> {
         let mut x = 0.0;
         let mut y = 0.0;
-        let mut at = self
-            .nodes
-            .get(&id)
-            .filter(|n| n.kind != ViewKind::Modal)
-            .and_then(|n| n.parent);
+        let mut at = node.parent.filter(|_| node.kind != ViewKind::Modal);
         while let Some(p) = at {
             let Some(node) = self.nodes.get(&p) else {
                 break;
@@ -456,13 +514,18 @@ impl Flattener {
         }
     }
 
-    /// Send real `id`'s frame in its host's coordinates (unless already sent,
-    /// or `force`).
-    fn sync_frame(&mut self, id: NodeId, force: bool, out: &mut Vec<MountItem>) {
-        let Some(frame) = self.nodes.get(&id).and_then(|n| n.frame) else {
+    /// Send real `id`'s frame in its host's coordinates. One that is there
+    /// already is not sent again, unless the core sent it, and one that only
+    /// rounds anew goes in place of the frame a flat node's move gave the view
+    /// in this batch (module docs).
+    fn sync_frame(&mut self, id: NodeId, cause: Cause, out: &mut Vec<MountItem>) {
+        let Some(node) = self.nodes.get(&id) else {
             return;
         };
-        let offset = self.offset(id);
+        let Some(frame) = node.frame else {
+            return;
+        };
+        let offset = self.offset(node);
         let placed = Bounds {
             origin: Point {
                 x: Points(frame.origin.x.0 + offset.x.0),
@@ -473,20 +536,41 @@ impl Flattener {
         let Some(node) = self.nodes.get_mut(&id) else {
             return;
         };
-        if !force && node.sent == Some(placed) {
+        if !matches!(cause, Cause::Own(_)) && node.last == Some(placed) {
             return;
         }
-        node.sent = Some(placed);
+        let before = node.last.replace(placed);
+        // Only rounded anew in the flat node that takes it along: its move
+        // goes there (module docs).
+        if !self.animates
+            && let Cause::Own(rest) | Cause::Along(rest) = cause
+            && let Some(MountItem::Frame { id: at, frame }) = out.get_mut(node.carried as usize)
+            && *at == id
+            && before.is_some_and(|before| rounds_to(before, placed))
+            && !self
+                .apart
+                .get_or_insert_with(|| moved_apart(rest))
+                .binary_search(&id)
+                .is_ok()
+        {
+            *frame = placed;
+            return;
+        }
+        node.carried = match cause {
+            Cause::Along(_) if self.animates => out.len() as u32,
+            _ => NOT_CARRIED,
+        };
         out.push(MountItem::Frame { id, frame: placed });
     }
 
     /// The topmost real nodes inside flat `id`, in tree order.
     fn real_descendants(&self, id: NodeId) -> Vec<NodeId> {
-        let mut views = Vec::new();
-        if let Some(node) = self.nodes.get(&id) {
-            for child in &node.children {
-                self.collect_real(*child, &mut views);
-            }
+        let Some(node) = self.nodes.get(&id) else {
+            return Vec::new();
+        };
+        let mut views = Vec::with_capacity(node.children.len());
+        for child in &node.children {
+            self.collect_real(*child, &mut views);
         }
         views
     }
@@ -528,6 +612,33 @@ impl Flattener {
     }
 }
 
+/// The views `rest` of a batch moves on their own, sorted: a shared element
+/// is placed where its move starts, at once, and then sent to where it ends.
+/// The core sends these moves last in a batch.
+#[cold]
+fn moved_apart(rest: &[MountItem]) -> Vec<NodeId> {
+    let mut animates = false;
+    let mut apart = Vec::new();
+    for item in rest {
+        match item {
+            MountItem::LayoutAnimation(animation) => animates = animation.update.is_some(),
+            MountItem::Frame { id, .. } if animates => apart.push(*id),
+            _ => {}
+        }
+    }
+    apart.sort_unstable();
+    apart
+}
+
+/// Whether `b` is `a` but for the rounding of its sides ([`ROUNDING`]).
+fn rounds_to(a: Bounds<Points>, b: Bounds<Points>) -> bool {
+    let near = |a: Points, b: Points| (a.0 - b.0).abs() <= ROUNDING;
+    near(a.left(), b.left())
+        && near(a.top(), b.top())
+        && near(a.right(), b.right())
+        && near(a.bottom(), b.bottom())
+}
+
 /// The node an item promotes when that node is flat: the one it is about,
 /// unless the item is one a flat node takes (module docs).
 fn promoted_by(item: &MountItem) -> Option<NodeId> {
@@ -553,6 +664,7 @@ fn subject(item: &MountItem) -> Option<NodeId> {
         | M::Remove { id }
         | M::Delete { id }
         | M::Frame { id, .. }
+        | M::FrameFrom { id, .. }
         | M::FrameContent { id, .. }
         | M::Overflow { id, .. }
         | M::ViewStyle { id, .. }

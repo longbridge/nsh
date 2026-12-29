@@ -12,7 +12,6 @@
   --lamp: var(--glass-accent);
   --lamp-edge: var(--glass-accent-edge);
   --focus: var(--ring);
-  --halo: var(--focus-halo);
   --mono: var(--font-mono);
   --sans: var(--font-sans);
   /* The apps shown on the page use the system's font, as apps do. */
@@ -168,35 +167,6 @@ html[lang^="zh"] .home :is(h1, h2, h3) { font-feature-settings: normal; }
   letter-spacing: -.022em;
   white-space: nowrap;
 }
-.home .h-name p span {
-  --a: #0f1a0b;
-  --g1: #29b400;
-  --g2: #6be61c;
-  background: linear-gradient(100deg in oklch,var(--a) 41%,var(--g1) 47%,var(--g2) 51.5%,var(--g1) 55%,var(--a) 60%) 90% 0/320% 100% no-repeat;
-  animation: h-pass 15s cubic-bezier(.4,.25,.6,.75) 1s infinite;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  padding-bottom: .16em;
-}
-html:not(.light) .home .h-name p span {
-  --a: #f4faf6;
-  --g1: #73f53a;
-  --g2: #b8ff7a;
-}
-@keyframes h-pass {
-  0% {
-    background-position: 90% 0;
-  }
-  74%,100% {
-    background-position: 12% 0;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .home .h-name p span {
-    animation: none;
-  }
-}
 .home .h-room {
   min-height: 360px;
 }
@@ -204,45 +174,15 @@ html:not(.light) .home .h-name p span {
   -webkit-mask-image: linear-gradient(to top,transparent var(--cut),rgb(0 0 0/.16) calc(var(--cut) + var(--fade)*.25),rgb(0 0 0/.5) calc(var(--cut) + var(--fade)*.5),rgb(0 0 0/.84) calc(var(--cut) + var(--fade)*.75),#000 calc(var(--cut) + var(--fade)));
   mask-image: linear-gradient(to top,transparent var(--cut),rgb(0 0 0/.16) calc(var(--cut) + var(--fade)*.25),rgb(0 0 0/.5) calc(var(--cut) + var(--fade)*.5),rgb(0 0 0/.84) calc(var(--cut) + var(--fade)*.75),#000 calc(var(--cut) + var(--fade)));
 }
-.home .h-ground {
+/* the platforms in one line, evenly spaced; a slash, thin and faded at both ends, sets the two that are not systems apart */
+.home .h-os {
   grid-column: 1/-1;
   display: flex;
-  padding-top: 20px;
+  justify-content: space-between;
+  align-items: flex-end;
+  padding-top: 24px;
 }
-/* a slash stands in the middle of each gap, thin and faded at both ends; the two beside the lit platform light up with it */
-.home .h-ground li {
-  display: flex;
-  align-items: center;
-}
-.home .h-ground li+li {
-  flex: 1 1 auto;
-}
-.home .h-ground li+li:before {
-  content: "";
-  flex: none;
-  width: 1.25px;
-  height: 22px;
-  margin: 0 auto;
-  rotate: 18deg;
-  border-radius: 1px;
-  background: linear-gradient(transparent,var(--h-slash) 28%,var(--h-slash) 72%,transparent);
-  transition: --h-slash 260ms;
-}
-.home .h-ground li {
-  --h-slash: rgb(10 28 7/.24);
-}
-html:not(.light) .home .h-ground li {
-  --h-slash: rgb(255 255 255/.26);
-}
-.home .h-ground li:has(.on),
-.home .h-ground li:has(.on)+li {
-  --h-slash: #4cc81f;
-}
-html:not(.light) .home .h-ground li:has(.on),
-html:not(.light) .home .h-ground li:has(.on)+li {
-  --h-slash: #88f04f;
-}
-.home .h-ground button {
+.home .h-os button {
   position: relative;
   display: grid;
   gap: 3px;
@@ -253,50 +193,51 @@ html:not(.light) .home .h-ground li:has(.on)+li {
   line-height: 1.25;
   transition: color 200ms;
 }
-.home .h-ground button:before {
+.home .h-os button:before {
   content: "";
   position: absolute;
-  inset: -12px -16px -10px;
+  inset: -12px -14px -10px;
 }
-.home .h-ground button:focus-visible {
-  outline: 0;
-}
-.home .h-ground button:focus-visible:before {
-  border-radius: 14px;
-  inset: -8px -14px;
-  box-shadow: inset 0 0 0 1px var(--focus),0 0 0 3px var(--halo);
-}
-.home .h-ground button.on {
-  color: #4cc81f;
-}
-.home .h-ground small {
+.home .h-os small {
   font: 400 11px/16px var(--mono);
   letter-spacing: 0;
   color: var(--h-ink3);
 }
-/* the two that are not systems: the same row once more, a size smaller, in the middle */
-.home .h-ground.h-also {
-  justify-content: center;
-  padding-top: 24px;
+.home .h-os .also button {
+  font-size: clamp(16px,1.3vw,19px);
 }
-.home .h-ground.h-also li {
-  flex: none;
+.home .h-os li:not(.also)+.also {
+  position: relative;
 }
-.home .h-ground.h-also li+li:before {
-  height: 18px;
-  margin: 0 44px;
+.home .h-os li:not(.also)+.also:before {
+  content: "";
+  position: absolute;
+  top: calc(50% - 11px);
+  left: clamp(-58px,-3.9vw,-32px);
+  width: 1.25px;
+  height: 22px;
+  rotate: 18deg;
+  border-radius: 1px;
+  --h-slash: rgb(10 28 7/.24);
+  background: linear-gradient(transparent,var(--h-slash) 28%,var(--h-slash) 72%,transparent);
 }
-.home .h-ground.h-also button {
-  font-size: clamp(17px,1.4vw,21px);
+html:not(.light) .home .h-os li:not(.also)+.also:before {
+  --h-slash: rgb(255 255 255/.26);
 }
-.home .h-also button:focus-visible {
-  outline: 0;
+.home .h-os button.on {
+  color: #3aab0e;
 }
-.home .h-also button:focus-visible:before {
-  box-shadow: inset 0 0 0 1px var(--focus),0 0 0 3px var(--halo);
-}
-html:not(.light) .home .h-ground button.on {
+html:not(.light) .home .h-os button.on {
   color: #88f04f;
+}
+.home .h-os button:focus-visible {
+  outline: 0;
+  box-shadow: none;
+}
+.home .h-os button:focus-visible:before {
+  border-radius: 12px;
+  inset: -8px -12px;
+  box-shadow: inset 0 0 0 1px var(--h-ink3);
 }
 .home #hero-read {
   position: absolute;
@@ -312,7 +253,7 @@ html:not(.light) .home .h-hero {
   --h-line: rgb(255 255 255/.16);
 }
 .home .h-lead {
-  max-width: 34em;
+  max-width: 39em;
   margin-top: 22px;
   font-size: 17px;
   line-height: 1.6;
@@ -713,23 +654,17 @@ html:not(.light) .home .h-rim__shine {
     min-height: 0;
     margin-top: 20px;
   }
-  .home .h-ground {
+  /* four by two, filled: every name on one of four lines */
+  .home .h-os {
     display: grid;
-    grid-template-columns: auto auto auto auto;
-    justify-content: space-between;
-    gap: 14px 0;
+    grid-template-columns: repeat(4,minmax(0,1fr));
+    gap: 18px 8px;
   }
-  .home .h-ground li+li:before {
-    height: 24px;
-    margin: 0 12px 0 0;
-  }
-  .home .h-ground li:nth-child(4n+1):before {
-    display: none;
-  }
-  .home .h-ground button {
+  .home .h-os button,
+  .home .h-os .also button {
     font-size: 16px;
   }
-  .home .h-ground small {
+  .home .h-os li:not(.also)+.also:before {
     display: none;
   }
   .home .h-say,
@@ -761,4 +696,8 @@ html.light .home .on-dark, html:not(.light) .home .on-light { display: none; }
 @media (prefers-reduced-motion: reduce) {
   .home .h-gau [data-look] > g { transition: none; }
   .home .h-gau .on > g { transform: none; }
+}
+/* on a phone the toolkits' names would not fit their columns */
+@media (max-width: 600px) {
+  .home .h-os small { display: none; }
 }

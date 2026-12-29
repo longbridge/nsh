@@ -98,8 +98,8 @@ public final class AppActivity extends Activity {
             if (firstDelivery) shares.handle(this, intent, view::openUrl, view::openText);
             return;
         }
-        view.handleNotificationIntent(intent);
         if (!firstDelivery || intent == null) return;
+        view.handleNotificationIntent(intent);
         // An explicit VIEW intent can bypass the manifest filters. Only files
         // copied from a share should reach the open-files route.
         Uri data = intent.getData();

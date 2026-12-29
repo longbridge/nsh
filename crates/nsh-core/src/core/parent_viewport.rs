@@ -32,7 +32,7 @@
 use super::{
     Core, Key, Kind, NO_KEY, ScrollState, dirty,
     list::{Outer, PendingScroll, StickyRange, ignored, push_pending, replay},
-    scroll_axis_range,
+    prop_bit, scroll_axis_range,
 };
 use crate::{
     ListViewport,
@@ -92,6 +92,80 @@ pub(super) fn scroll_bounds(node: &super::Node) -> Option<(f32, f32)> {
         trail,
         zoom,
     ))
+}
+
+/// How far from where it was sent a scroll may end and still count as
+/// landed: platforms round the offsets of the scroll and of each `ScrollBy`
+/// during it to device pixels.
+const LANDING_SLACK: f32 = 2.0;
+
+/// Where the last `ScrollTo` sent to a scroll view lands: the `ScrollBy`s
+/// after it move a running animation's end along with the content.
+#[derive(Debug)]
+pub(super) struct Landing {
+    /// Its number in [`super::ScrollState::issued`].
+    issued: u32,
+    /// Whether a report showed it applied.
+    applied: bool,
+    /// Where it goes along the main axis, with the `ScrollBy`s known to be
+    /// applied.
+    to: f32,
+    /// The later ones, by their numbers.
+    shifts: Vec<(u32, f32)>,
+}
+
+impl Landing {
+    pub(super) fn new(issued: u32, to: f32) -> Self {
+        Self {
+            issued,
+            applied: false,
+            to,
+            shifts: Vec::new(),
+        }
+    }
+
+    /// The platform applied the first `count` scrolls the core issued.
+    pub(super) fn applied(&mut self, count: u32) {
+        self.applied |= self.issued <= count;
+        let to = &mut self.to;
+        self.shifts.retain(|&(n, by)| {
+            if n <= count {
+                *to += by;
+            }
+            n > count
+        });
+    }
+}
+
+impl<M: TextEngine> Core<M> {
+    /// Whether scroll view `id`, at rest at `offset` (`onScrollEnd`), is
+    /// where the last `ScrollTo` sent it, or where the user took it. `None`
+    /// without one, or while the end can be that of a scroll before it.
+    pub(super) fn scroll_landed(
+        &self,
+        id: crate::NodeId,
+        offset: crate::Point<Points>,
+    ) -> Option<bool> {
+        let node = &self.nodes[self.key(id).ok()? as usize];
+        let scroll = node.scroll.as_ref()?;
+        let landing = scroll.landing.as_ref().filter(|l| l.applied)?;
+        let at = if scroll.horizontal {
+            offset.x.0
+        } else {
+            offset.y.0
+        };
+        let bounds = scroll_bounds(node);
+        let landed = |to: f32| (at - clamp_bounds(to, bounds)).abs() <= LANDING_SLACK;
+        // A `ScrollBy` on its way may have reached the platform or not.
+        let mut to = landing.to;
+        Some(
+            landed(to)
+                || landing.shifts.iter().any(|&(_, by)| {
+                    to += by;
+                    landed(to)
+                }),
+        )
+    }
 }
 
 fn clamp_bounds(offset: f32, bounds: Option<(f32, f32)>) -> f32 {
@@ -271,6 +345,7 @@ impl<M: TextEngine> Core<M> {
                 (false, true) => dirty::VIEW | dirty::SCROLL | dirty::REFRESHING,
             };
             self.mark(key, flags);
+            self.smooth_stale |= !parent && self.smooth_windows;
         }
         if parent {
             self.warn_ignored(key);
@@ -819,9 +894,12 @@ impl<M: TextEngine> Core<M> {
             {
                 bits |= ignored::REFRESH;
             }
-            // The app's refresh indicator counts as refresh above.
+            // The app's refresh indicator counts as refresh above, and its
+            // window's `smoothWheel` is none of its own.
             let behavior = ScrollBehavior {
                 refresh_indicator: None,
+                smooth_wheel: scroll.behavior.smooth_wheel
+                    && node.prop_bits & prop_bit::OWN_SMOOTH_WHEEL != 0,
                 ..scroll.behavior.clone()
             };
             if behavior != ScrollBehavior::default()
@@ -861,6 +939,11 @@ fn issue(scroll: &mut ScrollState, pending: PendingScroll) {
             }
         }
     }
+    if let Some(landing) = scroll.landing.as_mut()
+        && let PendingScroll::By(by) = pending
+    {
+        landing.shifts.push((scroll.issued, by));
+    }
     if !scroll.dependents.is_empty() {
         push_pending(&mut scroll.pending, scroll.issued, pending);
     }
@@ -887,7 +970,7 @@ const IGNORED: [(u16, &str, &str); 8] = [
     ),
     (
         ignored::BEHAVIOR,
-        "paging, snapping, `contentInset`, `scrollbarInset`, `contentOffset`, `bounces`, `scrollsToTop`, `smoothWheel`, `wheelLineHeight`, `scrollable` and `keyboardDismissMode`",
+        "paging, snapping, `contentInset`, `scrollbarInset`, `contentOffset`, `bounces`, `scrollsToTop`, `smoothWheel`, `wheelMomentum`, `wheelLineHeight`, `scrollable` and `keyboardDismissMode`",
         AROUND,
     ),
     (ignored::SCROLLBAR, "`scrollbar`", AROUND),

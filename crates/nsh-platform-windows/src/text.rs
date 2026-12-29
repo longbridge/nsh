@@ -39,8 +39,8 @@ use std::{
 
 use nsh_core::{
     Affinity, AttributedText, Bounds, Color, DecorationStyle, EllipsizeMode, EventKind, FontFamily,
-    Points, ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextLine, TextPosition,
-    TextSpan, geometry::px,
+    NodeId, Points, ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextLine, TextLink,
+    TextPosition, TextSpan, geometry::px,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use windows::{
@@ -189,6 +189,24 @@ pub(crate) fn font_generation() -> u64 {
     FONT_GENERATION.load(Ordering::Acquire)
 }
 
+/// The tests share the process's registered fonts: each registration holds this
+/// exclusively, a test that needs the fonts to stay the same holds it shared.
+#[cfg(test)]
+static TEST_FONTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Keeps parallel tests from registering a font until dropped. A test holds
+/// one at a time, and registers none itself meanwhile (it would wait forever).
+#[cfg(test)]
+pub(crate) fn hold_fonts() -> std::sync::RwLockReadGuard<'static, ()> {
+    TEST_FONTS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Waits until no test holds the fonts, and keeps them from it until dropped.
+#[cfg(test)]
+fn hold_fonts_exclusive() -> std::sync::RwLockWriteGuard<'static, ()> {
+    TEST_FONTS.write().unwrap_or_else(|e| e.into_inner())
+}
+
 fn hash(data: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
@@ -313,6 +331,8 @@ fn add_font(data: &[u8]) -> Result<(), String> {
         .cast()
         .map_err(|_| "custom fonts need Windows 10 1803 or later".to_owned())?;
     let key = hash(data);
+    #[cfg(test)]
+    let _fonts = hold_fonts_exclusive();
     let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let r = &mut registry.0;
     if r.files.contains(&key) {
@@ -398,6 +418,8 @@ fn add_font_file(path: &Path) -> Result<bool, String> {
         .cast()
         .map_err(|_| "custom fonts need Windows 10 1803 or later".to_owned())?;
 
+    #[cfg(test)]
+    let _fonts = hold_fonts_exclusive();
     let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let r = &mut registry.0;
     if r.files.contains(&key) {
@@ -886,6 +908,18 @@ impl PresentationFonts {
 
 thread_local! {
     static PRESENTATION_FONTS: RefCell<Option<Option<PresentationFonts>>> = const { RefCell::new(None) };
+}
+
+/// Drops the system fonts this UI thread keeps for emoji presentation. They
+/// belong to DirectWrite, not to the graphics device, so losing the device
+/// keeps them.
+pub(crate) fn clear_presentation_fonts() {
+    let _ = PRESENTATION_FONTS.try_with(|fonts| fonts.borrow_mut().take());
+}
+
+#[cfg(test)]
+pub(crate) fn presentation_fonts_cached() -> bool {
+    PRESENTATION_FONTS.with_borrow(Option::is_some)
 }
 
 #[derive(Debug)]
@@ -5167,6 +5201,18 @@ impl TextEngine for DWriteTextEngine {
 
 // --- Drawing --------------------------------------------------------------------------------
 
+/// Horizontal padding around each line rectangle of a focused inline link (points).
+const LINK_RING_PAD_X: f32 = 2.5;
+/// Vertical padding around each line rectangle of a focused inline link (points).
+const LINK_RING_PAD_Y: f32 = 1.5;
+/// Stroke width of the focused inline link ring (points).
+const LINK_RING_STROKE: f32 = 2.0;
+/// Corner radius of the focused inline link ring (points).
+const LINK_RING_RADIUS: f32 = 3.0;
+
+/// Cached `(width_bits, height_bits, has_focus_ring)` key paired with its overflow.
+type OverflowCache = ((u32, u32, bool), TextOverflow);
+
 /// The text a view draws.
 pub(crate) struct DrawnText {
     /// What it says (spans, colors).
@@ -5180,11 +5226,18 @@ pub(crate) struct DrawnText {
     /// The part of a selectable view's selection in this text (UTF-16,
     /// `start < end`), which [`crate::selectable_view`] sets.
     pub(crate) area_range: Cell<Option<(u32, u32)>>,
+    /// The inline link node inside this text that currently holds keyboard
+    /// focus, if any: updated when keyboard focus enters or leaves a link so
+    /// drawing needs no per-view table lookup.
+    focused_link: Cell<Option<NodeId>>,
+    /// Whether any link of the text is a stop of Tab (`TextLink::focus_stop`).
+    pub(crate) link_stops: bool,
     /// The text shadow's effect, cached for the recording's settings.
     shadow: RefCell<Option<CachedShadow>>,
-    /// Cached `paint_overflow` keyed by `(frame.width.to_bits(), frame.height.to_bits())`
+    /// Cached `paint_overflow` keyed by
+    /// `(frame.width.to_bits(), frame.height.to_bits(), has_focus_ring)`
     /// so repeated draw and damage queries stay O(1).
-    overflow: Cell<Option<((u32, u32), TextOverflow)>>,
+    overflow: Cell<Option<OverflowCache>>,
     /// Cached vertical reach `(above, below)` of underline / strikethrough
     /// decorations relative to a line's baseline, for vertical line culling.
     decoration_reach: Cell<Option<(f32, f32)>>,
@@ -5208,6 +5261,7 @@ pub(crate) fn set(
     let was = old.as_ref().is_some_and(|o| o.text.is_selectable());
     // The area clamps it to the new content at the batch's end.
     let area_range = old.as_ref().and_then(|o| o.area_range.get());
+    let focused_link = old.as_ref().and_then(|o| o.focused_link.get());
     let selection = match old.and_then(|o| o.selection.map(|s| (s, o.text))) {
         Some((s, old)) if text.is_selectable() => {
             // Offsets into other text mean nothing: the selection goes,
@@ -5232,6 +5286,8 @@ pub(crate) fn set(
         content,
         selection,
         area_range: Cell::new(area_range),
+        focused_link: Cell::new(focused_link),
+        link_stops: text.links.iter().any(|l| l.focus_stop && l.start < l.end),
         shadow: RefCell::new(None),
         overflow: Cell::new(None),
         decoration_reach: Cell::new(None),
@@ -5241,6 +5297,99 @@ pub(crate) fn set(
         crate::input::style_changed(view);
     }
     view.changed();
+}
+
+/// Marks `link` (or none) as the inline link holding keyboard focus inside
+/// `view`, invalidating its cached paint overflow.
+pub(crate) fn set_focused_link(view: &NshView, link: Option<NodeId>) {
+    if let Some(state) = view.try_state()
+        && let Some(drawn) = &state.text
+    {
+        drawn.focused_link.set(link);
+        drawn.overflow.set(None);
+    }
+}
+
+/// The inline link node currently marked focused inside `state`'s text.
+#[cfg(test)]
+pub(crate) fn focused_link(state: &ViewState) -> Option<NodeId> {
+    state.text.as_ref()?.focused_link.get()
+}
+
+/// Whether `link` has at least one visible laid-out stop in `layout`.
+fn link_visible(text: &AttributedText, layout: &WinLayout, link: &TextLink) -> bool {
+    if !text.has_hidden() {
+        return layout.has_visible_stop(link.start, link.end);
+    }
+    text.visible_ranges(link.start..link.end)
+        .into_iter()
+        .any(|range| layout.has_visible_stop(range.start, range.end))
+}
+
+/// Eligible inline link Tab stops in `state`'s text in document order
+/// `(start, Reverse(end))` (nested inner links after outer links, deduplicated
+/// by node id), excluding links completely hidden or truncated away by
+/// `numberOfLines`, into `out` (cleared first). Pure-Rust O(lines) with no
+/// DirectWrite calls.
+pub(crate) fn visible_link_stops(state: &ViewState, out: &mut Vec<NodeId>) {
+    out.clear();
+    let Some(drawn) = state.text.as_ref().filter(|drawn| drawn.link_stops) else {
+        return;
+    };
+    let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
+        return;
+    };
+    let links = &drawn.text.links;
+    let shown = |link: &TextLink| {
+        link.focus_stop && link.start < link.end && link_visible(&drawn.text, layout, link)
+    };
+    if let [link] = links.as_slice() {
+        if shown(link) {
+            out.push(link.node);
+        }
+        return;
+    }
+    let mut eligible: Vec<_> = links
+        .iter()
+        .enumerate()
+        .filter(|(_, link)| shown(link))
+        .map(|(i, link)| {
+            (
+                link.start,
+                std::cmp::Reverse(link.end),
+                std::cmp::Reverse(i),
+                link.node,
+            )
+        })
+        .collect();
+    eligible.sort_unstable();
+    let mut seen = FxHashSet::default();
+    out.extend(
+        eligible
+            .into_iter()
+            .map(|(.., node)| node)
+            .filter(|node| seen.insert(*node)),
+    );
+}
+
+/// Whether `node` is currently an eligible visible inline link Tab stop in
+/// `state`'s text (zero allocations when no spans are hidden).
+pub(crate) fn is_visible_link_stop(state: &ViewState, node: NodeId) -> bool {
+    let Some(drawn) = state.text.as_ref().filter(|drawn| drawn.link_stops) else {
+        return false;
+    };
+    let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
+        return false;
+    };
+    if layout.lines.is_empty() {
+        return false;
+    }
+    drawn.text.links.iter().any(|link| {
+        link.node == node
+            && link.focus_stop
+            && link.start < link.end
+            && link_visible(&drawn.text, layout, link)
+    })
 }
 
 /// Minimum display gamma for DirectWrite text rendering. Windows' uncalibrated
@@ -6247,9 +6396,12 @@ pub(crate) fn paint_overflow(state: &ViewState) -> TextOverflow {
     let Some(drawn) = &state.text else {
         return TextOverflow::default();
     };
+    let has_ring =
+        drawn.focused_link.get().is_some() && !state.clips() && drawn.text.max_lines == 0;
     let key = (
         state.frame.size.width.0.to_bits(),
         state.frame.size.height.0.to_bits(),
+        has_ring,
     );
     if let Some((cached_key, cached)) = drawn.overflow.get()
         && cached_key == key
@@ -6262,6 +6414,14 @@ pub(crate) fn paint_overflow(state: &ViewState) -> TextOverflow {
     let (above, below) = vertical_overflow(state);
     out.top = out.top.max(above.ceil());
     out.bottom = out.bottom.max(below.ceil());
+    if has_ring {
+        let pad_x = (LINK_RING_PAD_X + LINK_RING_STROKE * 0.5).ceil();
+        let pad_y = (LINK_RING_PAD_Y + LINK_RING_STROKE * 0.5).ceil();
+        out.left = out.left.max(pad_x);
+        out.right = out.right.max(pad_x);
+        out.top = out.top.max(pad_y);
+        out.bottom = out.bottom.max(pad_y);
+    }
     drawn.overflow.set(Some((key, out)));
     out
 }
@@ -6556,46 +6716,165 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
             });
         }
     }
-    if layout.runs.is_empty() {
-        return;
-    }
-    let Some(res) = resources(cx.gfx) else { return };
-    let brush = cx.solid(Color::BLACK).clone();
-    let scale = cx.scale.max(0.01);
-    let painter = Painter {
-        fill: None,
-        dc: cx.dc,
-        brush: &brush,
-        res: &res,
-        transform: cx.transform.to_3x2(),
-        scale,
-        px: 1.0 / scale,
-    };
-    let deco = decoration_reach(drawn, layout);
-    if let Some(shadow) = drawn.text.shadow
-        && !shadow.color.is_transparent()
+    if !layout.runs.is_empty()
+        && let Some(res) = resources(cx.gfx)
     {
-        if shadow.radius <= Points::ZERO {
-            painter.paint_clipped(
+        let brush = cx.solid(Color::BLACK).clone();
+        let scale = cx.scale.max(0.01);
+        let painter = Painter {
+            fill: None,
+            dc: cx.dc,
+            brush: &brush,
+            res: &res,
+            transform: cx.transform.to_3x2(),
+            scale,
+            px: 1.0 / scale,
+        };
+        let deco = decoration_reach(drawn, layout);
+        if let Some(shadow) = drawn.text.shadow
+            && !shadow.color.is_transparent()
+        {
+            if shadow.radius <= Points::ZERO {
+                painter.paint_clipped(
+                    &drawn.text,
+                    layout,
+                    ox + shadow.offset_x.0,
+                    oy + shadow.offset_y.0,
+                    Some(shadow.color),
+                    y_clip,
+                    deco,
+                );
+            } else {
+                draw_shadow(cx, &res, drawn, layout, shadow);
+            }
+        }
+        // An animated color, or a transition of the text's color, over the
+        // runs' own.
+        let color = state
+            .anim
+            .color
+            .or_else(|| state.live.as_ref()?.text_color());
+        painter.paint_clipped(&drawn.text, layout, ox, oy, color, y_clip, deco);
+    }
+    if let Some(link_node) = drawn.focused_link.get() {
+        draw_link_focus_ring(cx, state, link_node, y_clip);
+    }
+}
+
+/// Calls `f` with each padded (and, when clipped, inset-clamped) rounded focus
+/// ring rectangle in view coordinates for inline link `node`.
+fn link_ring_rects(
+    state: &ViewState,
+    node: NodeId,
+    y_clip: Option<&YClip>,
+    mut f: impl FnMut(Bounds<Points>),
+) {
+    let Some(drawn) = &state.text else { return };
+    let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
+        return;
+    };
+    let (ox, oy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
+    let clamp = state.clips() || drawn.text.max_lines > 0;
+    let (fw, fh) = (state.frame.size.width.0, state.frame.size.height.0);
+    let mut emit = |x: f32, y: f32, w: f32, h: f32| {
+        let mut left = ox + x - LINK_RING_PAD_X;
+        let mut top = oy + y - LINK_RING_PAD_Y;
+        let mut right = ox + x + w + LINK_RING_PAD_X;
+        let mut bottom = oy + y + h + LINK_RING_PAD_Y;
+        if clamp {
+            let half = LINK_RING_STROKE * 0.5;
+            if fw >= LINK_RING_STROKE {
+                left = left.clamp(half, fw - half);
+                right = right.clamp(left, fw - half);
+            } else {
+                left = left.clamp(0.0, fw);
+                right = right.clamp(left, fw);
+            }
+            if fh >= LINK_RING_STROKE {
+                top = top.clamp(half, fh - half);
+                bottom = bottom.clamp(top, fh - half);
+            } else {
+                top = top.clamp(0.0, fh);
+                bottom = bottom.clamp(top, fh);
+            }
+        }
+        if right > left && bottom > top {
+            f(crate::geom::rect(left, top, right - left, bottom - top));
+        }
+    };
+    for link in &drawn.text.links {
+        if link.node != node || !link.focus_stop || link.start >= link.end {
+            continue;
+        }
+        if !drawn.text.has_hidden() {
+            layout.trimmed_range_rects_clipped(
                 &drawn.text,
-                layout,
-                ox + shadow.offset_x.0,
-                oy + shadow.offset_y.0,
-                Some(shadow.color),
+                (link.start, link.end),
+                oy,
                 y_clip,
-                deco,
+                &mut emit,
             );
         } else {
-            draw_shadow(cx, &res, drawn, layout, shadow);
+            for shown in drawn.text.visible_ranges(link.start..link.end) {
+                layout.trimmed_range_rects_clipped(
+                    &drawn.text,
+                    (shown.start, shown.end),
+                    oy,
+                    y_clip,
+                    &mut emit,
+                );
+            }
         }
     }
-    // An animated color, or a transition of the text's color, over the
-    // runs' own.
-    let color = state
-        .anim
-        .color
-        .or_else(|| state.live.as_ref()?.text_color());
-    painter.paint_clipped(&drawn.text, layout, ox, oy, color, y_clip, deco);
+}
+
+/// Draws the theme-aware rounded focus ring around focused inline link
+/// `link_node`.
+fn draw_link_focus_ring(
+    cx: &DrawCx<'_>,
+    state: &ViewState,
+    link_node: NodeId,
+    y_clip: Option<&YClip>,
+) {
+    let brush = cx.solid(crate::system::accent(cx.dark));
+    link_ring_rects(state, link_node, y_clip, |r| {
+        let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+            rect: rect_f(r.origin.x.0, r.origin.y.0, r.size.width.0, r.size.height.0),
+            radiusX: LINK_RING_RADIUS,
+            radiusY: LINK_RING_RADIUS,
+        };
+        // SAFETY: a COM call between BeginDraw and EndDraw with the pass's
+        // live device context and solid brush.
+        unsafe {
+            cx.dc
+                .DrawRoundedRectangle(&rr, brush, LINK_RING_STROKE, None);
+        }
+    });
+}
+
+/// The bounding box (view coordinates) around focused inline link `node`
+/// including its focus ring stroke, for scrolling it into view.
+pub(crate) fn link_reveal_rect(state: &ViewState, node: NodeId) -> Option<Bounds<Points>> {
+    let half = LINK_RING_STROKE * 0.5;
+    let mut out: Option<Bounds<Points>> = None;
+    link_ring_rects(state, node, None, |r| {
+        let grown = crate::geom::rect(
+            r.origin.x.0 - half,
+            r.origin.y.0 - half,
+            r.size.width.0 + LINK_RING_STROKE,
+            r.size.height.0 + LINK_RING_STROKE,
+        );
+        out = Some(out.map_or(grown, |b| b.union(&grown)));
+    });
+    out
+}
+
+/// Focus ring rectangles (view coordinates) for inline link `node`.
+#[cfg(test)]
+pub(crate) fn link_focus_ring_rects(state: &ViewState, node: NodeId) -> Vec<Bounds<Points>> {
+    let mut out = Vec::new();
+    link_ring_rects(state, node, None, |r| out.push(r));
+    out
 }
 
 /// `backgroundClip: "text"`: paints the view's background inside its
@@ -7252,7 +7531,9 @@ pub(crate) fn key(
     }) else {
         return false;
     };
-    let ctrl = event.modifiers.ctrl && !event.modifiers.alt;
+    let m = event.modifiers;
+    let ctrl = m.ctrl && !m.alt && !m.shift && !m.meta;
+    let plain = !m.ctrl && !m.alt && !m.shift && !m.meta;
     match event.vk {
         VK_C | VK_INSERT if ctrl => {
             if let Some(text) = selected_text(&view) {
@@ -7263,7 +7544,7 @@ pub(crate) fn key(
             let len = view.state().text.as_ref().map_or(0, |t| t.text.len_utf16());
             select(surface.key(), &view, Some((0, len)));
         }
-        VK_ESCAPE => select(surface.key(), &view, None),
+        VK_ESCAPE if plain => select(surface.key(), &view, None),
         _ => return false,
     }
     true
@@ -7298,8 +7579,18 @@ fn word_class(c: char) -> u8 {
 
 /// The word or paragraph (`unit`) holding the character at `index`
 /// (UTF-16): a run of letters and digits (apostrophes inside them too),
-/// of CJK characters or of spaces, or one other character.
+/// of CJK characters (a dictionary word where available) or of spaces,
+/// or one other character.
 fn unit_at(text: &str, index: u32, unit: Unit) -> (u32, u32) {
+    unit_with(text, index, unit, nsh_core::words::spaceless_word_at)
+}
+
+fn unit_with(
+    text: &str,
+    index: u32,
+    unit: Unit,
+    segment: nsh_core::words::Segmenter,
+) -> (u32, u32) {
     let chars: Vec<(u32, char)> = text
         .chars()
         .scan(0u32, |at, c| {
@@ -7328,6 +7619,14 @@ fn unit_at(text: &str, index: u32, unit: Unit) -> (u32, u32) {
             (end_of(start), end_of(end))
         }
         Unit::Word => {
+            if nsh_core::words::is_spaceless(chars[k].1)
+                && let Some((at, _)) = text.char_indices().nth(k)
+                && let Some(word) = segment(text, at)
+            {
+                use nsh_core::text_edit::utf16_len;
+                let start = chars[k].0 - utf16_len(&text[word.start..at]) as u32;
+                return (start, start + utf16_len(&text[word]) as u32);
+            }
             let class = |j: usize| {
                 let c = chars[j].1;
                 let word = |j: Option<usize>| {
@@ -7583,6 +7882,108 @@ impl WinLayout {
         }
     }
 
+    /// Whether any non-sign laid-out glyph or inline attachment with positive
+    /// width falls within UTF-16 range `a..b`. Pure-Rust O(lines) with no
+    /// DirectWrite calls.
+    fn has_visible_stop(&self, a: u32, b: u32) -> bool {
+        if a >= b {
+            return false;
+        }
+        for line in &self.lines {
+            if line.stop_range.end <= a || line.stop_range.start >= b {
+                continue;
+            }
+            if self
+                .runs
+                .get(line.runs.clone())
+                .unwrap_or_default()
+                .iter()
+                .any(|run| {
+                    !run.sign
+                        && run
+                            .indices
+                            .iter()
+                            .zip(run.advances.iter())
+                            .any(|(&idx, &w)| idx >= a && idx < b && w > 0.0)
+                })
+            {
+                return true;
+            }
+            let (start, end) = (line.info.start, line.info.end);
+            if self.inline.iter().any(|o| {
+                o.width > 0.0 && o.index >= start && o.index < end && o.index >= a && o.index < b
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// As [`Self::range_rects_clipped`], trimming trailing line-wrap whitespace
+    /// on lines broken before the end of the paragraph so a multi-line link's
+    /// focus ring does not extend over trailing spaces at wrapped line ends.
+    fn trimmed_range_rects_clipped(
+        &self,
+        text: &AttributedText,
+        (a, b): (u32, u32),
+        oy: f32,
+        y_clip: Option<&YClip>,
+        mut f: impl FnMut(f32, f32, f32, f32),
+    ) {
+        if a >= b {
+            return;
+        }
+        let text_len = text.len_utf16();
+        let mut spans: Vec<(f32, f32)> = Vec::new();
+        for (line_idx, line) in self.lines.iter().enumerate() {
+            if line.stop_range.end <= a || line.stop_range.start >= b {
+                continue;
+            }
+            let (y, h) = (line.info.y.0, line.info.height.0);
+            if let Some(clip) = y_clip
+                && !clip.intersects(
+                    oy + y - (LINK_RING_PAD_Y + LINK_RING_STROKE),
+                    oy + y + h + (LINK_RING_PAD_Y + LINK_RING_STROKE),
+                )
+            {
+                continue;
+            }
+            let line_end = if line_idx + 1 < self.lines.len() || line.info.end < text_len {
+                b.min(trimmed_utf16_end(
+                    &text.text,
+                    line.info.start,
+                    line.info.end,
+                ))
+            } else {
+                b
+            };
+            if a >= line_end {
+                continue;
+            }
+            spans.clear();
+            for s in self.line_stops(line) {
+                if !s.sign && s.width > 0.0 && s.index >= a && s.index < line_end {
+                    spans.push((s.x, s.x + s.width));
+                }
+            }
+            spans.sort_by(|p, q| p.0.total_cmp(&q.0));
+            let mut current: Option<(f32, f32)> = None;
+            for &(x0, x1) in &spans {
+                current = match current {
+                    Some((c0, c1)) if x0 <= c1 + 0.5 => Some((c0, c1.max(x1))),
+                    Some((c0, c1)) => {
+                        f(c0, y, c1 - c0, h);
+                        Some((x0, x1))
+                    }
+                    None => Some((x0, x1)),
+                };
+            }
+            if let Some((c0, c1)) = current {
+                f(c0, y, c1 - c0, h);
+            }
+        }
+    }
+
     /// Calls `f(x, y, width, height)` with the rectangles (content
     /// coordinates) that highlight the characters of `range`: per line,
     /// the spans of selected glyphs and attachments, line high. The
@@ -7639,6 +8040,37 @@ impl WinLayout {
             }
         }
     }
+}
+
+/// The UTF-16 offset after the last non-whitespace character in `text` within
+/// UTF-16 range `start..end` (returns `start` when the slice is all
+/// whitespace).
+fn trimmed_utf16_end(text: &str, start: u32, end: u32) -> u32 {
+    if start >= end {
+        return start;
+    }
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let s = (start as usize).min(bytes.len());
+        let mut e = (end as usize).min(bytes.len());
+        while e > s && bytes[e - 1].is_ascii_whitespace() {
+            e -= 1;
+        }
+        return e as u32;
+    }
+    let mut at = 0u32;
+    let mut trimmed = start;
+    for ch in text.chars() {
+        let next = at + ch.len_utf16() as u32;
+        if next > end {
+            break;
+        }
+        if at >= start && !ch.is_whitespace() {
+            trimmed = next;
+        }
+        at = next;
+    }
+    trimmed
 }
 
 /// `data`'s first font, if it has the tables every font does.
@@ -10810,7 +11242,7 @@ mod tests {
 
     #[test]
     fn word_and_paragraph_units() {
-        let s = "Hello, don't stop\n中文字 next  end";
+        let s = "Hello, don't stop\n한글날 next  end";
         assert_eq!(unit_at(s, 1, Unit::Word), (0, 5));
         assert_eq!(unit_at(s, 5, Unit::Word), (5, 6));
         // Apostrophes inside a word belong to it.
@@ -10824,6 +11256,22 @@ mod tests {
         assert_eq!(unit_at("", 0, Unit::Word), (0, 0));
         // Surrogate pairs count two units.
         assert_eq!(unit_at("a😀b c", 3, Unit::Word), (3, 4));
+        // A missing or still loading dictionary leaves the run intact.
+        assert_eq!(unit_with("中文字", 1, Unit::Word, |_, _| None), (0, 3));
+    }
+
+    #[test]
+    fn double_click_and_drag_select_dictionary_words() {
+        nsh_core::words::install(crate::words::word_at);
+        let s = "𠀀选择这一句话";
+        let mut text = AttributedText::default();
+        text.push(s, plain(15.0));
+        crate::words::prepare(&text);
+        crate::words::wait_for_dictionary();
+        assert_eq!(unit_at(s, 3, Unit::Word), (2, 4));
+        assert_eq!(extend(s, (2, 4), 6, Unit::Word), (2, 7));
+        assert_eq!(unit_at("我喜欢北京天安门", 6, Unit::Word), (5, 8));
+        assert_eq!(unit_at("今日は良い天気ですね", 3, Unit::Word), (3, 5));
     }
 
     #[test]
@@ -11284,6 +11732,8 @@ mod tests {
     #[test]
     fn prepared_lazily_builds_and_releases_dwrite_state_after_layout() {
         let engine = engine();
+        // So that no retained layout expires on a runner that stalls.
+        engine.set_hot_reflow_clock(Instant::now());
         let t = text(&[(
             "Lazy DirectWrite state should not sit on resting text nodes",
             plain(14.0),
@@ -11400,25 +11850,13 @@ mod tests {
         // nodes. The loop stamps each retention touch with a pinned clock:
         // on a busy runner it can outlast `HOT_REFLOW_TTL`, and wall-clock
         // stamps would let early entries expire before the loop ends.
-        // A parallel test's font registration bumps `FONT_GENERATION` and
-        // clears `hot_reflow`; retry if the generation moved mid-loop.
-        let mut reflow_clock = Instant::now();
-        loop {
-            engine.set_hot_reflow_clock(reflow_clock);
-            let generation = font_generation();
-            for p in &nodes {
-                let m = engine.measure(p, Some(px(300.0)));
-                let _ = engine.layout(p, m);
-            }
-            if font_generation() == generation {
-                break;
-            }
-            for p in &nodes {
-                let m = engine.measure(p, Some(px(180.0)));
-                let _ = engine.layout(p, m);
-            }
-            reflow_clock += HOT_REFLOW_TTL + Duration::from_secs(1);
-            engine.sweep_hot_reflow_at(reflow_clock);
+        // A parallel test's font registration would clear `hot_reflow`.
+        let _fonts = hold_fonts();
+        let reflow_clock = Instant::now();
+        engine.set_hot_reflow_clock(reflow_clock);
+        for p in &nodes {
+            let m = engine.measure(p, Some(px(300.0)));
+            let _ = engine.layout(p, m);
         }
         engine.clear_hot_reflow_clock();
         assert_eq!(
@@ -11807,10 +12245,187 @@ mod tests {
             assert_eq!(commands(&surface), 1);
             assert!(crate::keymap::key(&surface, &key_down(0x43, true, false)));
             assert_eq!(commands(&surface), 1);
+
+            let field = crate::text_input::focused(&surface).expect("focused editor sink");
+            let apply_selection = |selection: Option<(u32, u32)>, text_val: &str| {
+                let mut props = field.state().props.clone();
+                props.accessibility.value = Some(nsh_core::AccessibilityValue {
+                    text: Some(text_val.into()),
+                    text_selection: selection,
+                    ..Default::default()
+                });
+                let old = std::mem::replace(&mut field.state_mut().props, props.clone());
+                crate::text_input::props_changed(&surface, &field, &old, &props);
+            };
+
+            // Direction 1 (editor selected first, then outside text selected — nsh#6663):
+            // keeping the editor's non-empty selection unchanged must NOT override
+            // the newer surrounding text selection.
+            apply_selection(Some((0, 6)), "Editor text");
+            select(surface.key(), &text_a, Some((0, 5)));
+            apply_selection(Some((0, 6)), "Editor text");
+            surface.take_events();
+            assert!(crate::keymap::key(&surface, &key_down(0x43, true, false)));
+            assert_eq!(crate::system::clipboard_text().as_deref(), Some("Hello"));
+            assert_eq!(commands(&surface), 0);
+            assert_eq!(range(), Some((0, 5)));
+
+            // Direction 2 (outside text selected first, then editor selection changes to a
+            // new non-empty range): the newer editor selection clears the stale outside
+            // selection so Ctrl+C fires the editor's focus binding.
+            apply_selection(Some((7, 11)), "Editor text");
+            assert_eq!(range(), None);
+            assert!(!crate::text_input::copies_around(
+                &surface,
+                surface.input_root().id()
+            ));
+            surface.take_events();
+            assert!(crate::keymap::key(&surface, &key_down(0x43, true, false)));
+            assert_eq!(commands(&surface), 1);
             crate::text_input::stopped(&surface);
         })
         .join()
         .expect("editor copy selection thread panicked");
+    }
+
+    #[test]
+    fn editor_selection_props_update_scopes_clearing_to_its_own_window() {
+        std::thread::spawn(|| {
+            use nsh_core::{
+                EventKind, MountItem, ViewKind,
+                keymap::{KeyBinding, Keymap, Keystroke, When},
+                platform::Os,
+            };
+
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            surface.record_events();
+            let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+            let _ = crate::app_window::tests::open_test_window(surface, 8, None);
+            let win7 = crate::app_window::root_view(surface, 7).unwrap();
+            let win8 = crate::app_window::root_view(surface, 8).unwrap();
+
+            // Mount the editor input sink in secondary window 7 through Mounter.
+            {
+                let mut mounter = surface.mounter.borrow_mut();
+                for item in [
+                    MountItem::Create {
+                        id: 41,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: 7,
+                        child: 41,
+                        before: None,
+                    },
+                    MountItem::Input {
+                        id: 41,
+                        config: Default::default(),
+                    },
+                ] {
+                    mounter.apply(surface, &item);
+                }
+            }
+            let field = win7
+                .with_children(|children| children.iter().find(|v| v.id() == 41).cloned())
+                .expect("mounted input");
+            crate::text_input::focus(&field);
+
+            let engine = engine();
+            let make_text = |id: u32, parent: &NshView| {
+                let view = NshView::new(id, ViewKind::Text);
+                view.state_mut().frame = crate::geom::rect(10.0, 10.0, 200.0, 40.0);
+                let mut content = text(&[("Hello selectable world", plain(15.0))]);
+                content.selectable = Some(true);
+                let content = Arc::new(content);
+                let (size, layout) = layout_of(&engine, &content, None);
+                set(
+                    &view,
+                    &content,
+                    &layout,
+                    Bounds::new(nsh_core::Point::default(), size),
+                );
+                view.insert_before(parent, None);
+                view
+            };
+            let text_7 = make_text(70, &win7);
+            let text_8 = make_text(80, &win8);
+
+            let binding = KeyBinding::new(
+                1,
+                Keystroke::parse("ctrl+c", Os::Windows).unwrap(),
+                When::Always,
+                true,
+            )
+            .focus_keys(true);
+            crate::keymap::set(surface, Arc::new(Keymap::new(vec![binding])));
+            let commands = || {
+                surface
+                    .take_events()
+                    .into_iter()
+                    .filter(|(_, kind, _)| *kind == EventKind::KeyCommand)
+                    .count()
+            };
+            let apply_selection = |selection: Option<(u32, u32)>, text_val: &str| {
+                let mut props = field.state().props.clone();
+                props.accessibility.value = Some(nsh_core::AccessibilityValue {
+                    text: Some(text_val.into()),
+                    text_selection: selection,
+                    ..Default::default()
+                });
+                surface
+                    .mounter
+                    .borrow_mut()
+                    .apply(surface, &MountItem::ViewProps { id: 41, props });
+            };
+
+            // With input_root still at ROOT_ID (as during WM_NSH_WAKE):
+            // 1. A selection in another window (window 8) must stay intact.
+            select(surface.key(), &text_8, Some((0, 5)));
+            apply_selection(Some((0, 6)), "Editor text");
+            assert_eq!(view_selection(&text_8).unwrap().range.get(), Some((0, 5)));
+
+            // 2. Selecting outside text in window 7 after the editor already had a
+            //    selection keeps the outside selection across unchanged prop updates (nsh#6663).
+            select(surface.key(), &text_7, Some((0, 5)));
+            apply_selection(Some((0, 6)), "Editor text");
+            assert_eq!(view_selection(&text_7).unwrap().range.get(), Some((0, 5)));
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                surface.take_events();
+                assert!(crate::keymap::key(surface, &key_down(0x43, true, false)));
+                assert_eq!(crate::system::clipboard_text().as_deref(), Some("Hello"));
+                assert_eq!(commands(), 0);
+            }
+
+            // 3. Programmatic edits that shift text_selection along with a text change
+            //    (e.g. inserting before the selection) must leave the outside selection intact.
+            apply_selection(Some((2, 8)), "xxEditor text");
+            assert_eq!(view_selection(&text_7).unwrap().range.get(), Some((0, 5)));
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                surface.take_events();
+                assert!(crate::keymap::key(surface, &key_down(0x43, true, false)));
+                assert_eq!(crate::system::clipboard_text().as_deref(), Some("Hello"));
+                assert_eq!(commands(), 0);
+            }
+
+            // 4. Updating the editor selection to a new non-empty range with unchanged text
+            //    via MountItem::ViewProps while input_root is ROOT_ID clears window 7's
+            //    outside selection.
+            assert_eq!(surface.input_root().id(), nsh_core::ROOT_ID);
+            apply_selection(Some((9, 13)), "xxEditor text");
+            assert_eq!(view_selection(&text_7).unwrap().range.get(), None);
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                surface.take_events();
+                assert!(crate::keymap::key(surface, &key_down(0x43, true, false)));
+                assert_eq!(commands(), 1);
+            }
+            crate::text_input::stopped(surface);
+        })
+        .join()
+        .expect("secondary window editor selection thread panicked");
     }
 
     #[test]
@@ -11937,13 +12552,102 @@ mod tests {
                 );
             }
 
-            // 4. In window 7, Ctrl+A expands and Escape clears as expected.
+            // 4. In window 7, modified shortcuts pass through while Ctrl+A and plain Escape work.
             select(surface.key(), &text_a, Some((0, 5)));
             {
                 let _win7 = crate::app_window::enter(surface, 7);
+                let with_mods = |vk: u16, modifiers: crate::input::Modifiers| crate::input::KeyEvent {
+                    vk,
+                    down: true,
+                    repeat: false,
+                    modifiers,
+                    scan: 0,
+                    extended: false,
+                    sys: false,
+                    translated: false,
+                    time: None,
+                };
+                let ctrl_shift = crate::input::Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                };
+                let ctrl_alt = crate::input::Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    ..Default::default()
+                };
+                let ctrl_meta = crate::input::Modifiers {
+                    ctrl: true,
+                    meta: true,
+                    ..Default::default()
+                };
+                let shift_only = crate::input::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                };
+                assert!(!key(surface, &with_mods(0x41, ctrl_shift))); // Ctrl+Shift+A
+                assert!(!key(surface, &with_mods(0x43, ctrl_shift))); // Ctrl+Shift+C
+                assert!(!key(surface, &with_mods(0x2D, ctrl_shift))); // Ctrl+Shift+Insert
+                assert!(!key(surface, &with_mods(0x41, ctrl_meta))); // Ctrl+Win+A
+                assert!(!key(surface, &with_mods(0x43, ctrl_meta))); // Ctrl+Win+C
+                assert!(!key(surface, &with_mods(0x43, ctrl_alt))); // Ctrl+Alt+C
+                assert!(!key(surface, &with_mods(0x1B, shift_only))); // Shift+Escape
+                assert!(!key(surface, &key_down(0x1B, true))); // Ctrl+Escape
+                assert_eq!(range(), Some((0, 5)));
+
                 assert!(key(surface, &key_down(0x41, true)));
                 assert_eq!(range(), Some((0, full_len)));
                 assert!(key(surface, &key_down(0x1B, false)));
+                assert_eq!(range(), None);
+
+                // 5. Through full input::key dispatch: with a focused field (empty selection)
+                // and surrounding selected text, modified shortcuts pass through intact;
+                // after blurring the field, modified Escape/Copy/Select All also pass through
+                // while exact Ctrl+A and plain Escape still act.
+                let field = NshView::new(73, ViewKind::Input);
+                crate::text_input::create(surface, &field);
+                field.insert_before(&win7, None);
+                crate::text_input::focus(&field);
+                crate::text_input::value(&field, "draft", 0);
+                select(surface.key(), &text_a, Some((0, 5)));
+                assert!(crate::text_input::copies_around(surface, 7));
+                let ctrl_only = crate::input::Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                };
+                for (vk, mods) in [
+                    (0x41, ctrl_shift),
+                    (0x41, ctrl_meta),
+                    (0x43, ctrl_shift),
+                    (0x43, ctrl_meta),
+                    (0x43, ctrl_alt),
+                    (0x2D, ctrl_shift),
+                    (0x2D, ctrl_meta),
+                    (0x1B, ctrl_only),
+                ] {
+                    assert!(!crate::input::key(surface, with_mods(vk, mods)));
+                    assert_eq!(range(), Some((0, 5)));
+                }
+                crate::text_input::blur(&field);
+                assert!(!crate::text_input::copies_around(surface, 7));
+                for (vk, mods) in [
+                    (0x41, ctrl_shift),
+                    (0x41, ctrl_meta),
+                    (0x43, ctrl_shift),
+                    (0x43, ctrl_meta),
+                    (0x43, ctrl_alt),
+                    (0x2D, ctrl_shift),
+                    (0x2D, ctrl_meta),
+                    (0x1B, shift_only),
+                    (0x1B, ctrl_only),
+                ] {
+                    assert!(!crate::input::key(surface, with_mods(vk, mods)));
+                    assert_eq!(range(), Some((0, 5)));
+                }
+                assert!(crate::input::key(surface, key_down(0x41, true)));
+                assert_eq!(range(), Some((0, full_len)));
+                assert!(crate::input::key(surface, key_down(0x1B, false)));
                 assert_eq!(range(), None);
             }
 
@@ -12665,5 +13369,274 @@ mod tests {
             height: Points(18.0),
         });
         check("attachments", &attached, Some(110.0), None);
+    }
+
+    fn link_stops(view: &NshView) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        visible_link_stops(&view.state(), &mut out);
+        out
+    }
+
+    #[test]
+    fn visible_link_stops_orders_nested_dedupes_and_excludes_truncated_or_hidden() {
+        let eng = engine();
+        let style = plain(14.0);
+        let hidden = ResolvedTextStyle {
+            hidden: true,
+            ..style
+        };
+        let mut press_events = nsh_core::EventMask::default();
+        press_events.set(EventKind::Press, true);
+
+        let mount = |t: AttributedText, width: f32| -> NshView {
+            let (size, layout) = layout_of(&eng, &t, Some(width));
+            let view = NshView::new(2, nsh_core::ViewKind::Text);
+            view.state_mut().frame = crate::geom::rect(0.0, 0.0, width, size.height.0.max(20.0));
+            set(
+                &view,
+                &Arc::new(t),
+                &layout,
+                crate::geom::rect(0.0, 0.0, width, size.height.0.max(20.0)),
+            );
+            view
+        };
+
+        // Nested links (inner pushed before outer as core does), split/duplicate
+        // node id, non-focusable link, and completely hidden-span link.
+        let mut t = text(&[
+            ("Read ", style),
+            ("outer ", style),
+            ("inner", style),
+            (" tail ", style),
+            ("skip ", style),
+            ("ghost", hidden),
+            (" end", style),
+        ]);
+        // Inner (11..16) pushed before outer (5..21), plus duplicate of outer
+        // and same-start nested link (5..10) after outer.
+        t.links = vec![
+            TextLink {
+                start: 11,
+                end: 16,
+                node: 20,
+                events: press_events,
+                focus_stop: true,
+            },
+            TextLink {
+                start: 5,
+                end: 10,
+                node: 15,
+                events: press_events,
+                focus_stop: true,
+            },
+            TextLink {
+                start: 5,
+                end: 21,
+                node: 10,
+                events: press_events,
+                focus_stop: true,
+            },
+            TextLink {
+                start: 16,
+                end: 21,
+                node: 10,
+                events: press_events,
+                focus_stop: true,
+            },
+            TextLink {
+                start: 22,
+                end: 26,
+                node: 30,
+                events: press_events,
+                focus_stop: false,
+            },
+            TextLink {
+                start: 27,
+                end: 32,
+                node: 40,
+                events: press_events,
+                focus_stop: true,
+            },
+        ];
+        let view = mount(t, 400.0);
+        // Outer (5..21) first, then same-start narrower inner (5..10), then
+        // later inner (11..16); node 10 deduplicated; node 30 (`focus_stop:
+        // false`) and node 40 (hidden span) excluded.
+        assert_eq!(link_stops(&view), vec![10, 15, 20]);
+        assert!(is_visible_link_stop(&view.state(), 10));
+        assert!(is_visible_link_stop(&view.state(), 15));
+        assert!(is_visible_link_stop(&view.state(), 20));
+        assert!(!is_visible_link_stop(&view.state(), 30));
+        assert!(!is_visible_link_stop(&view.state(), 40));
+
+        // Tail truncation (`numberOfLines = 1`) keeps the first link and drops
+        // the link cut away onto line 2+.
+        let mut trunc = text(&[(
+            "First link here followed by a lot of filler words before second link at the very end",
+            style,
+        )]);
+        trunc.max_lines = 1;
+        trunc.ellipsize = EllipsizeMode::Tail;
+        trunc.links = vec![
+            TextLink {
+                start: 0,
+                end: 10,
+                node: 101,
+                events: press_events,
+                focus_stop: true,
+            },
+            TextLink {
+                start: 57,
+                end: 68,
+                node: 102,
+                events: press_events,
+                focus_stop: true,
+            },
+        ];
+        let trunc_view = mount(trunc, 140.0);
+        assert_eq!(link_stops(&trunc_view), vec![101]);
+        assert!(is_visible_link_stop(&trunc_view.state(), 101));
+        assert!(!is_visible_link_stop(&trunc_view.state(), 102));
+
+        // Middle ellipsis excludes a link replaced by the ellipsis sign even
+        // though the single line's `stop_range` spans around it.
+        let mut middle = text(&[(
+            "Start word then middlelinkword in the center then trailing end words",
+            style,
+        )]);
+        middle.max_lines = 1;
+        middle.ellipsize = EllipsizeMode::Middle;
+        middle.links = vec![
+            TextLink {
+                start: 0,
+                end: 5,
+                node: 201,
+                events: press_events,
+                focus_stop: true,
+            },
+            TextLink {
+                start: 16,
+                end: 30,
+                node: 202,
+                events: press_events,
+                focus_stop: true,
+            },
+            TextLink {
+                start: 63,
+                end: 68,
+                node: 203,
+                events: press_events,
+                focus_stop: true,
+            },
+        ];
+        let middle_view = mount(middle, 130.0);
+        assert_eq!(link_stops(&middle_view), vec![201, 203]);
+        assert!(!is_visible_link_stop(&middle_view.state(), 202));
+    }
+
+    #[test]
+    fn link_focus_ring_trims_trailing_wrap_whitespace_and_clamps_when_clipped() {
+        let eng = engine();
+        let style = plain(15.0);
+        let mut press_events = nsh_core::EventMask::default();
+        press_events.set(EventKind::Press, true);
+
+        // Wrap mid-link so line 0 ends with a trailing space ("very long ") and
+        // line 1 starts with "documentation".
+        let mut t = text(&[("Visit our very long documentation link today", style)]);
+        let link_start = 10;
+        let link_end = 38; // "very long documentation link"
+        t.links = vec![TextLink {
+            start: link_start,
+            end: link_end,
+            node: 77,
+            events: press_events,
+            focus_stop: true,
+        }];
+        let width = 155.0;
+        let (size, layout) = layout_of(&eng, &t, Some(width));
+        let wl = layout.downcast::<WinLayout>().unwrap();
+        assert!(
+            wl.lines.len() >= 2,
+            "expected wrapped multi-line link, got {} line(s)",
+            wl.lines.len()
+        );
+        // Verify line 0 actually ends with whitespace inside the link range so
+        // this test exercises trailing-space trimming.
+        let line0_end = wl.lines[0].info.end;
+        assert!(
+            line0_end > link_start && line0_end < link_end,
+            "expected line 0 to wrap inside link {link_start}..{link_end}, got end={line0_end}"
+        );
+        let trimmed_end = trimmed_utf16_end(&t.text, wl.lines[0].info.start, line0_end);
+        assert!(
+            trimmed_end < line0_end,
+            "expected trailing space on wrapped line 0 ({trimmed_end} < {line0_end})"
+        );
+
+        let view = NshView::new(2, nsh_core::ViewKind::Text);
+        view.state_mut().frame = crate::geom::rect(0.0, 0.0, width, size.height.0);
+        set(
+            &view,
+            &Arc::new(t),
+            &layout,
+            crate::geom::rect(0.0, 0.0, width, size.height.0),
+        );
+
+        // Compare line 0's raw range rect (which includes the trailing space)
+        // with the focus ring rect (which trims the trailing space and adds
+        // LINK_RING_PAD_X on both sides).
+        let mut raw_rects = Vec::new();
+        wl.range_rects((link_start, link_end), |x, y, w, h| {
+            raw_rects.push((x, y, w, h));
+        });
+        let mut trimmed_rects = Vec::new();
+        wl.range_rects((link_start, trimmed_end), |x, y, w, h| {
+            trimmed_rects.push((x, y, w, h));
+        });
+        assert!(
+            trimmed_rects[0].2 < raw_rects[0].2,
+            "trailing wrap space should have positive width ({:?} vs {:?})",
+            trimmed_rects[0],
+            raw_rects[0]
+        );
+
+        let ring_rects = link_focus_ring_rects(&view.state(), 77);
+        assert!(ring_rects.len() >= 2);
+        let expected_w = trimmed_rects[0].2 + 2.0 * LINK_RING_PAD_X;
+        assert!(
+            (ring_rects[0].size.width.0 - expected_w).abs() < 0.05,
+            "line 0 ring width {} should match trimmed width {expected_w} (untrimmed would be {})",
+            ring_rects[0].size.width.0,
+            raw_rects[0].2 + 2.0 * LINK_RING_PAD_X
+        );
+
+        // Unclipped text widens `paint_overflow` while a link is focused so the
+        // ring is neither clipped nor left behind by partial damage.
+        let before_overflow = paint_overflow(&view.state());
+        set_focused_link(&view, Some(77));
+        let focused_overflow = paint_overflow(&view.state());
+        assert!(focused_overflow.left >= 4.0 && focused_overflow.right >= 4.0);
+        assert!(focused_overflow.top >= 3.0 && focused_overflow.bottom >= 3.0);
+        set_focused_link(&view, None);
+        assert_eq!(paint_overflow(&view.state()), before_overflow);
+
+        // When the view clips (`overflow_hidden`), focus ring rects clamp
+        // inside `[stroke/2, frame - stroke/2]` so the stroke is never cut off.
+        view.state_mut().style.overflow_hidden = true;
+        let clamped = link_focus_ring_rects(&view.state(), 77);
+        let half = LINK_RING_STROKE * 0.5;
+        for r in &clamped {
+            assert!(r.origin.x.0 >= half - 1e-4, "{r:?}");
+            assert!(r.origin.y.0 >= half - 1e-4, "{r:?}");
+            assert!(
+                r.origin.x.0 + r.size.width.0 <= width - half + 1e-4,
+                "{r:?}"
+            );
+            assert!(
+                r.origin.y.0 + r.size.height.0 <= size.height.0 - half + 1e-4,
+                "{r:?}"
+            );
+        }
     }
 }
