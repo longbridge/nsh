@@ -28,7 +28,7 @@ pub(crate) use nsh_core::scroll::ScrollState;
 use nsh_core::{
     Bounds, EventMask, NodeId, Points, TransformKind, ViewKind, ViewProps, ViewStyle,
     animation::AnimValues,
-    geometry::{AbsoluteLength, DefiniteLength, REM_SIZE},
+    geometry::{AbsoluteLength, DefiniteLength, REM_SIZE, point},
 };
 use rustc_hash::FxHashSet;
 
@@ -1064,7 +1064,8 @@ impl NshView {
     /// through them: a scroll view's, and a list's in its parent's viewport
     /// (`ViewProps::screen_order`), as they are on screen (a list's
     /// recycled cells are not in their rows' order in the tree:
-    /// [`nsh_core::scroll::reading_order`]), any other view's in tree order
+    /// [`nsh_core::scroll::reading_order`]; from the right where it is laid
+    /// out so, `ViewProps::right_to_left`), any other view's in tree order
     /// (`ViewState::tree_order`), whatever their `zIndex`.
     pub(crate) fn with_children_in_reading_order<R>(&self, f: impl FnOnce(&[NshView]) -> R) -> R {
         let sorted = self.try_state().and_then(|s| {
@@ -1073,6 +1074,20 @@ impl NshView {
                 Some(_) => nsh_core::geometry::Axis::Vertical,
                 None => s.props.screen_order?,
             };
+            if s.props.right_to_left {
+                let mut placed: Vec<_> = self.with_children(|kids| {
+                    let from_right = |v: &NshView| {
+                        v.try_state().map_or_else(Default::default, |s| {
+                            // The sum is rounded: `reading_order`.
+                            let right = s.frame.right().0 + 196_608.0;
+                            point(Points(-right), s.frame.origin.y)
+                        })
+                    };
+                    kids.iter().map(|v| (from_right(v), v.clone())).collect()
+                });
+                nsh_core::scroll::reading_order(axis, &mut placed, |(at, _)| *at);
+                return Some(placed.into_iter().map(|(_, v)| v).collect());
+            }
             let mut kids = self.child_views();
             nsh_core::scroll::reading_order(axis, &mut kids, |v| {
                 v.try_state()

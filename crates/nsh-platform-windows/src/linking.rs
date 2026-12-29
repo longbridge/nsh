@@ -25,6 +25,8 @@
 //!   shows in Open With; written at startup as the schemes are. An argument
 //!   that is an existing file of those types goes to the app as a `file://`
 //!   URL, as a link does, and a later launch forwards it the same way.
+//! - Uninstalling: what these registered goes when it runs this executable
+//!   ([`unregister`], and the script of `nsh package`'s installer).
 //! - Single instance (nsh.json `singleInstance`): the same mutex, made with
 //!   or without schemes. A later launch, with a URL or not, hands the
 //!   running instance its arguments and working directory
@@ -48,8 +50,9 @@ use windows::{
         System::{
             DataExchange::COPYDATASTRUCT,
             Registry::{
-                HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW,
-                RegSetKeyValueW,
+                HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ, RRF_RT_REG_SZ, RegCloseKey,
+                RegDeleteKeyValueW, RegDeleteKeyW, RegDeleteTreeW, RegGetValueW, RegOpenKeyExW,
+                RegQueryInfoKeyW, RegSetKeyValueW,
             },
         },
         UI::{
@@ -412,7 +415,9 @@ fn property(id: &str) -> HSTRING {
     HSTRING::from(format!("nsh.app.{}", sanitize(id)))
 }
 
-/// `id` with only characters safe in kernel object and property names.
+/// `id` with only characters safe in kernel object, property and registry
+/// key names. The uninstaller `nsh package` makes names the same keys
+/// (`registry_name` in `nsh-cli`'s `windows.rs`).
 fn sanitize(id: &str) -> String {
     id.chars()
         .map(|c| {
@@ -524,6 +529,98 @@ fn register_folders(id: &str, name: &str, file_types: &[FileType]) -> Result<()>
     set_value(&key, None, &format!("Open with {name}"))?;
     set_value(&key, Some("Icon"), &format!("{},0", exe.display()))?;
     set_value(&command_key, None, &command)
+}
+
+/// Removes what [`register`], [`register_file_types`] and
+/// [`register_folders`] wrote for the app `id`, where the command runs this
+/// executable: another copy of the app, or an app that has taken over a
+/// scheme, keeps its own. `run_app` does it for
+/// [`UNREGISTER_ARG`](nsh_core::notifications::windows_registry::UNREGISTER_ARG).
+/// The installer `nsh package` makes removes the same keys (`nsh-cli`'s
+/// `windows.rs`).
+pub(crate) fn unregister(id: &str, schemes: &[String], file_types: &[FileType]) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let command = format!("\"{}\" \"%1\"", exe.display());
+    // Whether `key` was this executable's, and is gone.
+    let forget = |key: &str, verb: &str| {
+        let ours = read_value(&format!("{key}{verb}"))
+            .is_some_and(|current| current.eq_ignore_ascii_case(&command));
+        if ours {
+            // SAFETY: a valid key name under the current user's hive.
+            let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(key)) };
+            if status.is_err() {
+                log::warn!("links: cannot remove {key}: {status:?}");
+            }
+        }
+        ours
+    };
+    for scheme in schemes {
+        forget(
+            &format!("Software\\Classes\\{scheme}"),
+            "\\shell\\open\\command",
+        );
+    }
+    for (n, file_type) in file_types.iter().enumerate() {
+        let prog_id = format!("{}.{}", sanitize(id), n + 1);
+        if !forget(
+            &format!("Software\\Classes\\{prog_id}"),
+            "\\shell\\open\\command",
+        ) {
+            continue;
+        }
+        for extension in &file_type.extensions {
+            let key = format!("Software\\Classes\\.{extension}");
+            let list = format!("{key}\\OpenWithProgids");
+            // SAFETY: valid names; a value already gone is fine.
+            let _ = unsafe {
+                RegDeleteKeyValueW(
+                    HKEY_CURRENT_USER,
+                    &HSTRING::from(&list),
+                    &HSTRING::from(&prog_id),
+                )
+            };
+            // Other apps' ProgIDs, and what else the extension has, stay.
+            remove_empty_key(&list);
+            remove_empty_key(&key);
+        }
+    }
+    forget(&folder_verb_key(id), "\\command");
+}
+
+/// Removes `key` under `HKEY_CURRENT_USER` when it holds no value and no key.
+fn remove_empty_key(key: &str) {
+    let name = HSTRING::from(key);
+    let mut opened = HKEY::default();
+    // SAFETY: a valid name; the key opened is closed below.
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &name, None, KEY_READ, &mut opened) }.is_err() {
+        return;
+    }
+    let (mut keys, mut values) = (0u32, 0u32);
+    // SAFETY: the key is open, and the counts outlive the call.
+    let counted = unsafe {
+        RegQueryInfoKeyW(
+            opened,
+            None,
+            None,
+            None,
+            Some(&mut keys),
+            None,
+            None,
+            Some(&mut values),
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    // SAFETY: opened above, closed once.
+    let _ = unsafe { RegCloseKey(opened) };
+    if counted.is_ok() && keys == 0 && values == 0 {
+        // SAFETY: a valid name.
+        let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &name) };
+    }
 }
 
 /// The default string value of `key` under `HKEY_CURRENT_USER`.
@@ -638,6 +735,71 @@ mod tests {
             "Software\\Classes\\Directory\\shell\\com.example_app"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unregistering_removes_only_what_runs_this_executable() {
+        let id = format!("com.example.nsh test {}", std::process::id());
+        let name = format!("nsh-test-{}", std::process::id());
+        let taken = format!("{name}-taken");
+        let (note, shared) = (format!("{name}-note"), format!("{name}-shared"));
+        let types = nsh_core::file_type::file_types_from_json(&serde_json::json!([
+            { "name": "Note", "extensions": [note, shared] },
+            { "name": "Folder", "contentTypes": ["public.folder"] },
+        ]));
+        let schemes = [name.clone(), taken.clone()];
+        for scheme in &schemes {
+            register(scheme, "Test").unwrap();
+        }
+        register_file_types(&id, &types).unwrap();
+        register_folders(&id, "Test", &types).unwrap();
+        let class = |key: &str| format!("Software\\Classes\\{key}");
+        let command = class(&format!("{taken}\\shell\\open\\command"));
+        let other = "\"C:\\other.exe\" \"%1\"";
+        set_value(&command, None, other).unwrap();
+        let list = class(&format!(".{shared}\\OpenWithProgids"));
+        set_value(&list, Some("other.1"), "").unwrap();
+
+        unregister(&id, &schemes, &types);
+
+        let exists = |key: &str| {
+            let mut opened = HKEY::default();
+            // SAFETY: a valid name; the key opened is closed.
+            unsafe {
+                let found = RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    &HSTRING::from(key),
+                    None,
+                    KEY_READ,
+                    &mut opened,
+                )
+                .is_ok();
+                if found {
+                    let _ = RegCloseKey(opened);
+                }
+                found
+            }
+        };
+        let gone = [
+            class(&name),
+            class(&format!("{}.1", sanitize(&id))),
+            class(&format!("{}.2", sanitize(&id))),
+            class(&format!(".{note}")),
+            folder_verb_key(&id),
+        ];
+        let left: Vec<_> = gone.iter().filter(|key| exists(key)).cloned().collect();
+        let kept = read_value(&command);
+        let listed = exists(&list);
+        for key in gone
+            .into_iter()
+            .chain([class(&taken), class(&format!(".{shared}"))])
+        {
+            // SAFETY: the test's own keys.
+            let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(key)) };
+        }
+        assert!(left.is_empty(), "left {left:?}");
+        assert_eq!(kept.as_deref(), Some(other));
+        assert!(listed);
     }
 
     #[test]

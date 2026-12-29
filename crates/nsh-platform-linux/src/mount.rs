@@ -423,7 +423,11 @@ impl Mounter {
                     crate::scroll::scroll_by(surface, view, dx.0, dy.0);
                 }
             }
-            MountItem::LayoutDirection { rtl } => self.rtl = *rtl,
+            MountItem::LayoutDirection { rtl } => {
+                self.rtl = *rtl;
+                // What Tab goes by in it (`key_focus::directed`).
+                self.root.state_mut().right_to_left = Some(*rtl);
+            }
             MountItem::Overflow { id, extent } => {
                 if let Some(view) = self.get(*id) {
                     let old = std::mem::replace(&mut view.state_mut().overflow, *extent);
@@ -564,6 +568,16 @@ impl Mounter {
                 }
             }
             MountItem::Command { id, command } => self.command(surface, *id, command),
+            MountItem::Directions(directions) => {
+                for &(id, rtl, from_left) in directions {
+                    if let Some(view) = self.get(id) {
+                        crate::key_focus::told(rtl, from_left);
+                        let mut state = view.state_mut();
+                        state.right_to_left = rtl;
+                        state.from_left = from_left;
+                    }
+                }
+            }
             // The animator's (`Surface::apply`).
             MountItem::Animation(_)
             | MountItem::AnimationBindings { .. }

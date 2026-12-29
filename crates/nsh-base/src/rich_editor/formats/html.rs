@@ -1454,7 +1454,12 @@ impl<'p> ParseContext<'p> {
         let top = &mut self.nodes[open];
         let parent_match = top.mtch.clone();
         top.mtch = parent_match.as_ref().and_then(|m| m.match_type(&ty));
-        let mut options = ws_options_for(Some(&ty), preserve, top.options);
+        let base = if solid && self.local_preserve_ws {
+            top.options | OPT_PRESERVE_WS
+        } else {
+            top.options
+        };
+        let mut options = ws_options_for(Some(&ty), preserve, base);
         if top.options & OPT_OPEN_LEFT != 0 && top.content.is_empty() && !ty.spec().isolating {
             options |= OPT_OPEN_LEFT;
         }

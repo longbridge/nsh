@@ -544,6 +544,51 @@ fn a_test_session_asks_its_host_for_steps_and_hears_their_outcomes() {
 }
 
 #[test]
+fn a_step_is_answered_as_soon_as_the_host_took_it() {
+    use nsh_dev::protocol::{StepOutcome, TestStep};
+
+    const STEPS: usize = 50;
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    server.test_session();
+    let url = format!("ws://{}{WS_PATH}", server.local_addr());
+    let (tx, taken) = mpsc::channel();
+    let client = DevClient::start(url, stepping_host("tester", "bc-1", false), move |event| {
+        if let DevEvent::Step { id, .. } = event {
+            let _ = tx.send(id);
+        }
+    })
+    .unwrap();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while !server.has_tester() {
+        assert!(std::time::Instant::now() < deadline, "the host never came");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let client = &client;
+    let median = std::thread::scope(|scope| {
+        // As a test agent, on a thread of its own.
+        scope.spawn(move || {
+            for _ in 0..STEPS {
+                let id = taken.recv_timeout(TIMEOUT).expect("a step");
+                let value = serde_json::Value::Null;
+                client.step_done(id, StepOutcome::Done { value });
+            }
+        });
+        let mut times = [Duration::ZERO; STEPS];
+        for time in &mut times {
+            let started = std::time::Instant::now();
+            server
+                .step(TestStep::Texts { selector: None }, TIMEOUT)
+                .unwrap();
+            *time = started.elapsed();
+        }
+        times.sort();
+        times[STEPS / 2]
+    });
+    // An answer that waits for the client's read to give up takes 15 ms.
+    assert!(median < Duration::from_millis(10), "{median:?}");
+}
+
+#[test]
 fn a_step_taken_after_a_build_is_published_reaches_the_host_after_it() {
     use nsh_dev::protocol::{StepOutcome, TestStep};
 
@@ -591,6 +636,155 @@ fn a_step_taken_after_a_build_is_published_reaches_the_host_after_it() {
             "the step of build {build}"
         );
     }
+}
+
+/// Only the host a step was sent to ends it: the outcome another connection
+/// reports for its id changes nothing.
+#[test]
+fn a_step_ends_with_the_outcome_of_the_host_that_took_it() {
+    use nsh_dev::protocol::{StepOutcome, TestStep};
+
+    let (events_tx, events) = mpsc::channel();
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, move |e| {
+        let _ = events_tx.send(e);
+    })
+    .unwrap();
+    server.test_session();
+    let url = format!("ws://{}{WS_PATH}", server.local_addr());
+    let connected = |device: &str| loop {
+        if let ClientEvent::Connected { device: name, .. } = events.recv_timeout(TIMEOUT).unwrap()
+            && name == device
+        {
+            break;
+        }
+    };
+    let bystander = DevClient::start(
+        url.clone(),
+        stepping_host("bystander", "bc-1", false),
+        |_| {},
+    )
+    .unwrap();
+    connected("bystander");
+    // The last host to connect takes the steps.
+    let (step_tx, steps) = mpsc::channel();
+    let tester = DevClient::start(url, stepping_host("tester", "bc-1", false), move |event| {
+        if let DevEvent::Step { id, .. } = event {
+            let _ = step_tx.send(id);
+        }
+    })
+    .unwrap();
+    connected("tester");
+
+    let outcome = |value: &str| StepOutcome::Done {
+        value: serde_json::json!(value),
+    };
+    std::thread::scope(|scope| {
+        let step = scope.spawn(|| server.step(TestStep::Texts { selector: None }, TIMEOUT));
+        let id = steps.recv_timeout(TIMEOUT).expect("the step");
+        bystander.step_done(id, outcome("bystander"));
+        // Replies go out before a trace sent after them: once it arrives,
+        // the server has seen the outcome.
+        bystander.trace(vec!["sent".into()]);
+        loop {
+            if let ClientEvent::Trace { .. } = events.recv_timeout(TIMEOUT).unwrap() {
+                break;
+            }
+        }
+        tester.step_done(id, outcome("tester"));
+        assert_eq!(step.join().unwrap(), Ok(serde_json::json!("tester")));
+    });
+}
+
+/// What hosts send for people to read reaches the server's owner without
+/// what a terminal would act on; colors stay in log messages.
+#[test]
+fn text_from_hosts_carries_no_terminal_controls() {
+    use nsh_dev::protocol::{StepOutcome, TestStep};
+
+    const HOSTILE: &str = "a\u{1b}]0;title\u{7}b\u{1b}[2Jc\rd\u{8}e\u{9b}31mf\u{85}g";
+    let (events_tx, events) = mpsc::channel();
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, move |e| {
+        let _ = events_tx.send(e);
+    })
+    .unwrap();
+    server.test_session();
+    let url = format!("ws://{}{WS_PATH}", server.local_addr());
+    let (step_tx, steps) = mpsc::channel();
+    let device = format!("{HOSTILE}\n\u{1b}[31mPhone\u{1b}[0m");
+    let client = DevClient::start(url, stepping_host(&device, "bc-1", false), move |event| {
+        if let DevEvent::Step { id, .. } = event {
+            let _ = step_tx.send(id);
+        }
+    })
+    .unwrap();
+    let next = || events.recv_timeout(TIMEOUT).unwrap();
+    // A name is one line of plain text.
+    let name = "abcdefg Phone";
+    match next() {
+        ClientEvent::Connected { device, .. } => assert_eq!(device, name),
+        other => panic!("{other:?}"),
+    }
+
+    client.log(LogLevel::Info, HOSTILE, &format!("{HOSTILE}\n\tnext"));
+    match next() {
+        ClientEvent::Log(log) => {
+            assert_eq!(log.device, name);
+            assert_eq!(log.target, "abcdefg");
+            assert_eq!(log.message, "abcdefg\n\tnext");
+        }
+        other => panic!("{other:?}"),
+    }
+    let colored = "\u{1b}[1;38;5;208mwarm\u{1b}[0m";
+    client.log(LogLevel::Info, "js", colored);
+    match next() {
+        ClientEvent::Log(log) => assert_eq!(log.message, colored),
+        other => panic!("{other:?}"),
+    }
+    client.trace(vec![HOSTILE.into()]);
+    match next() {
+        ClientEvent::Trace { items } => assert_eq!(items, ["abcdefg"]),
+        other => panic!("{other:?}"),
+    }
+
+    // Why a step failed is for people; what a query gives is data, exact.
+    for (outcome, expected) in [
+        (
+            StepOutcome::Failed {
+                message: HOSTILE.into(),
+            },
+            Err("abcdefg".to_owned()),
+        ),
+        (
+            StepOutcome::Done {
+                value: serde_json::json!(HOSTILE),
+            },
+            Ok(serde_json::json!(HOSTILE)),
+        ),
+    ] {
+        std::thread::scope(|scope| {
+            let step = scope.spawn(|| server.step(TestStep::Back, TIMEOUT));
+            let id = steps.recv_timeout(TIMEOUT).expect("the step");
+            client.step_done(id, outcome);
+            assert_eq!(step.join().unwrap(), expected);
+        });
+    }
+    drop(client);
+    match next() {
+        ClientEvent::Disconnected { device } => assert_eq!(device, name),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// An attached session hears the names of the hosts as the session shows
+/// them.
+#[test]
+fn an_attached_session_lists_hosts_by_their_plain_names() {
+    use nsh_dev::Attachment;
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    server.set_attach_token(Some("secret".into()));
+    let _host = attached_host(&server, "Pho\u{1b}[2Jne\r\u{9b}K");
+    let (_, hosts) = Attachment::connect(server.local_addr(), "secret").unwrap();
+    assert_eq!(hosts[0].device, "Phone");
 }
 
 /// A host on `server` that takes steps `nsh test --attach` sends, answering

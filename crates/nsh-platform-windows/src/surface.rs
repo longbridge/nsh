@@ -2422,7 +2422,7 @@ impl Surface {
         let mut notifications = Vec::new();
         let mut media_sessions = Vec::new();
         self.mounter.borrow_mut().begin_batch();
-        for item in &batch.items {
+        for (at, item) in batch.items.iter().enumerate() {
             self.anim.borrow_mut().apply(item);
             if let MountItem::Command {
                 command: Command::Notification(command),
@@ -2449,13 +2449,14 @@ impl Surface {
                 // one can paint it): the views take the animated values set
                 // so far first, or one entering with a motion is drawn as
                 // its style is, then at the motion's start, and flashes.
-                if matches!(
-                    item,
-                    MountItem::Command {
-                        command: Command::Desktop(_),
-                        ..
+                if let MountItem::Command {
+                    command: Command::Desktop(command),
+                    ..
+                } = item
+                {
+                    if matches!(**command, nsh_core::desktop::DesktopCommand::OpenWindow(_)) {
+                        crate::chrome::batch_opens_window(self, &batch.items, at);
                     }
-                ) {
                     self.mounter.borrow_mut().flush_unparents();
                     self.anim.borrow_mut().write(&self.mounter.borrow());
                 }

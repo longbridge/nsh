@@ -517,7 +517,8 @@ impl Mounter {
             | MountItem::AnimationBindings { .. }
             | MountItem::ComponentPropSlots { .. }
             | MountItem::TreeOrder(_)
-            | MountItem::ProjectStates { .. } => {}
+            | MountItem::ProjectStates { .. }
+            | MountItem::Directions(_) => {}
         }
     }
 
