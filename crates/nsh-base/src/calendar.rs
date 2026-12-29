@@ -79,7 +79,7 @@ use chrono::{Datelike, Days, Months, NaiveDate};
 use nsh_core::{
     element::{
         Arg, Callback, JsHost, JsIn, JsKind, JsOwned, JsValue, PropError, Style, TextPartStyle,
-        TsTypes, after_answer, after_render, layout_rtl,
+        TsTypes, after_answer, layout_rtl, render_round,
     },
     keymap::When,
     prelude::*,
@@ -847,7 +847,9 @@ pub(crate) struct Grid {
     /// opening on the desktops puts it on today).
     reach: Signal<Option<NaiveDate>>,
     /// The day to give the focus to once it is made.
-    focus_to: Signal<Option<NaiveDate>>,
+    focus_to: Stored<Option<NaiveDate>>,
+    /// Changes with each request of `focus_to`: taking one notifies no day.
+    focus_asked: Signal<u64>,
     /// The days' stop of Tab as each day reads it ([`Grid::is_stop`]).
     stop_lit: Stored<[Signal<Option<NaiveDate>>; LIT]>,
     /// A day has the keyboard focus.
@@ -860,8 +862,10 @@ pub(crate) struct Grid {
     /// yet. A blur meanwhile is the keyboard moving, not leaving the days,
     /// and `cursor` is ahead of the focus of all of them.
     moving: Stored<VecDeque<usize>>,
-    /// The cell that takes the focus once this update is made.
-    next_cell: Stored<Option<usize>>,
+    /// The round ([`render_round`]) and the cell of the last move put in
+    /// `moving`. Further keys in that round can pass the cell, and the app
+    /// can take it away: no focus comes from one the round ends as no stop.
+    moved: Stored<Option<(u64, usize)>>,
     /// The month (its number) or the year the keyboard is on while an item
     /// of the month or the year view has the focus.
     pick_cursor: Signal<Option<i32>>,
@@ -920,12 +924,13 @@ impl Grid {
             today,
             cursor: signal(None),
             reach: signal(None),
-            focus_to: signal(None),
+            focus_to: stored(None),
+            focus_asked: signal(0),
             stop_lit: stored(std::array::from_fn(|_| signal(None))),
             days_focused: signal(false),
             focused_cell: stored(None),
             moving: stored(VecDeque::new()),
-            next_cell: stored(None),
+            moved: stored(None),
             pick_cursor: signal(None),
             pick_focus_to: signal(None),
             picker_focused: signal(false),
@@ -1318,7 +1323,25 @@ impl Grid {
         if self.unanswered(day) {
             self.came.replace(Some((day, 1)));
         }
-        self.focus_to.set(Some(day));
+        self.ask_focus(day);
+    }
+
+    /// Asks the cell of `day` to take the focus once it is the stop.
+    fn ask_focus(self, day: NaiveDate) {
+        self.focus_to.replace(Some(day));
+        self.focus_asked.update(|n| *n += 1);
+    }
+
+    /// Waits no longer for the focus of `cell` if this round moved to it: the
+    /// round ends it as no stop, or a further key passed it.
+    fn forget_move(self, cell: usize) {
+        if self.moved.get() == Some((render_round(), cell)) {
+            self.moving.with(|cells| {
+                if cells.back() == Some(&cell) {
+                    cells.pop_back();
+                }
+            });
+        }
     }
 
     /// Moves the keyboard to `day`, turning the months to it.
@@ -1334,7 +1357,7 @@ impl Grid {
                 });
             }
             self.cursor.set(Some(day));
-            self.focus_to.set(Some(day));
+            self.ask_focus(day);
         });
     }
 
@@ -1664,12 +1687,11 @@ pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyEle
             grid.picker_moving.replace(false);
             grid.focused_cell.replace(None);
             grid.moving.with(VecDeque::clear);
-            grid.next_cell.replace(None);
             batch(|| {
                 grid.pick_focus_to.set(None);
                 grid.picker_focused.set(false);
                 if view != Mode::Day {
-                    grid.focus_to.set(None);
+                    grid.focus_to.replace(None);
                     grid.came.replace(None);
                 }
                 grid.days_focused.set(false);
@@ -1736,21 +1758,27 @@ pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyEle
         let months = grid.months() as usize;
         untracked(|| {
             let limit = months.saturating_mul(CELLS);
-            let dropped_focus = grid.focused_cell.get().is_some_and(|id| id >= limit);
-            let dropped_target = grid
-                .focus_to
-                .get_untracked()
-                .is_some_and(|day| !grid.shows(day));
+            // No focus comes from a cell that went: the days lost it when the
+            // cell it left has reported so.
+            let awaited = grid.moving.with(|cells| {
+                let any = !cells.is_empty();
+                cells.retain(|id| *id < limit);
+                any && cells.is_empty()
+            });
+            let dropped_focus = match grid.focused_cell.get() {
+                Some(id) => id >= limit,
+                None => awaited,
+            };
+            let dropped_target = grid.focus_to.get().is_some_and(|day| !grid.shows(day));
             if dropped_focus {
                 grid.focused_cell.replace(None);
                 grid.moving.with(VecDeque::clear);
-                grid.next_cell.replace(None);
                 grid.came.replace(None);
             }
             if dropped_focus || dropped_target {
                 batch(|| {
                     if dropped_target {
-                        grid.focus_to.set(None);
+                        grid.focus_to.replace(None);
                     }
                     if dropped_focus {
                         grid.days_focused.set(false);
@@ -2591,36 +2619,47 @@ fn day(grid: Grid, cell: Cell, changed: Rc<dyn Fn(Date)>) -> AnyElement {
     // view only once it is made, and a popup's only once it is placed.
     // Only the stop reads the request.
     effect(move || {
-        if !laid_out.get() || !is_stop.get() || grid.focus_to.get() != Some(date.get_untracked()) {
+        let stop = is_stop.get();
+        if !stop || disabled.get() {
+            grid.forget_move(id);
+        }
+        if !stop || !laid_out.get() {
+            return;
+        }
+        grid.focus_asked.get();
+        if grid.focus_to.get() != Some(date.get_untracked()) {
             return;
         }
         untracked(|| {
-            grid.focus_to.set(None);
-            // Once the update is made, for the last of the cells its keys
-            // asked for: a platform reports no focus for one only passed,
-            // nor for the one that has it.
-            grid.next_cell.replace(Some(id));
-            after_render(move || {
-                let last = grid
-                    .next_cell
-                    .try_with(|cell| cell.take_if(|cell| *cell == id).is_some());
-                // The cell can go in the same update (fewer months).
-                let (Some(true), Some(disabled)) = (last, untracked(|| disabled.try_get())) else {
-                    return;
-                };
-                let held = grid
-                    .moving
-                    .with(|cells| cells.back().copied())
-                    .or_else(|| grid.focused_cell.get());
-                if held == Some(id) {
-                    // The months turned under the cell with the focus.
-                    return;
+            grid.focus_to.replace(None);
+            // The keys of one round can ask for several cells. All but the
+            // last are no stop once it is made, so no focus comes from them,
+            // nor from the one that has it.
+            let round = render_round();
+            let passed = match grid.moved.get() {
+                Some((at, cell)) if at == round => {
+                    grid.forget_move(cell);
+                    true
                 }
-                if held.is_some() && !disabled {
-                    grid.moving.with(|cells| cells.push_back(id));
+                _ => false,
+            };
+            let held = grid
+                .moving
+                .with(|cells| cells.back().copied())
+                .or_else(|| grid.focused_cell.get());
+            if held == Some(id) {
+                // Back to it, or the months turned under the cell with the
+                // focus.
+                if passed {
+                    me.focus();
                 }
-                me.focus();
-            });
+                return;
+            }
+            if held.is_some() && !disabled.get() {
+                grid.moving.with(|cells| cells.push_back(id));
+                grid.moved.replace(Some((round, id)));
+            }
+            me.focus();
         });
     });
     // Screen readers hear the whole date (`gpui-base`'s `aria_label`).
@@ -2908,12 +2947,13 @@ mod tests {
             today,
             cursor: signal(None),
             reach: signal(None),
-            focus_to: signal(None),
+            focus_to: stored(None),
+            focus_asked: signal(0),
             stop_lit: stored(std::array::from_fn(|_| signal(None))),
             days_focused: signal(false),
             focused_cell: stored(None),
             moving: stored(VecDeque::new()),
-            next_cell: stored(None),
+            moved: stored(None),
             pick_cursor: signal(None),
             pick_focus_to: signal(None),
             picker_focused: signal(false),

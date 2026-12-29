@@ -8522,7 +8522,7 @@ mount(() => (
                 asked = focuses(b).pop().or(asked);
             }
             self.all.extend(batches);
-            match asked.filter(|id| *id != self.focused) {
+            match asked.filter(|id| *id != self.focused && self.takes_focus(*id)) {
                 Some(id) => self.focus(id),
                 None => return,
             }
@@ -8554,6 +8554,27 @@ mount(() => (
         self.hear();
     }
 
+    /// Whether platforms give `id` a focus asked for: not once it is no stop.
+    fn takes_focus(&self, id: nsh_core::NodeId) -> bool {
+        let items = self.all.iter().flat_map(|b| &b.items);
+        items
+            .filter_map(|i| match i {
+                MountItem::ViewProps { id: to, props } if *to == id => Some(props),
+                _ => None,
+            })
+            .next_back()
+            .is_some_and(|p| p.focusable == Some(true) && !p.accessibility.state.disabled)
+    }
+
+    /// Whether the days' Right is bound.
+    fn arrows_bound(&self) -> bool {
+        let right = Keystroke::parse("right", nsh_engine::Os::MacOs).unwrap();
+        matches!(
+            find_in_any(self.keymap.as_ref().unwrap(), right),
+            KeyMatch::Fire(_)
+        )
+    }
+
     fn picked(&self) -> String {
         self.all
             .iter()
@@ -8576,6 +8597,53 @@ fn late_calendar_picks(disabled: &str, props: &str, steps: &[&str]) -> String {
         calendar.act(step);
     }
     calendar.picked()
+}
+
+/// The keys that one turn takes, there and back or over several months, end
+/// on the last one's day, with a function or without: Return picks it, and
+/// the days' keys are unbound once the focus leaves.
+#[test]
+fn a_calendars_keys_of_one_turn_leave_none_bound() {
+    let rule = r#"disabledMatcher={{ before: "2000-01-01" }}"#;
+    for props in ["", rule] {
+        for (keys, day) in [
+            ("right", "2027-01-01"),
+            ("right+left", "2026-12-31"),
+            ("right+left+right", "2027-01-01"),
+            ("pagedown+pageup+pagedown", "2027-01-31"),
+            ("pagedown+pagedown+right", "2027-03-01"),
+        ] {
+            let mut calendar = LateCalendar::new("false", props);
+            for step in [keys, "answer", "enter", "answer"] {
+                calendar.act(step);
+            }
+            assert_eq!(calendar.picked(), day, "{keys} with {props:?}");
+            calendar.act(keys);
+            calendar.act("leave");
+            assert!(
+                !calendar.arrows_bound(),
+                "{keys} with {props:?} leaves the arrows bound"
+            );
+        }
+    }
+}
+
+/// A day a key moved to gives no focus when the app takes it away in the
+/// same turn, as disabled or with its month: the days' keys are unbound once
+/// the focus leaves.
+#[test]
+fn a_calendars_keys_unbind_after_a_move_the_app_undid() {
+    for props in [
+        r#"disabledMatcher={{ before: value() === "2026-12-10" ? "2100-01-01" : "2000-01-01" }}"#,
+        r#"disabledMatcher={undefined} numberOfMonths={value() === "2026-12-10" ? 1 : 2}"#,
+    ] {
+        for steps in ["right+set", "set+right", "left+set", "set+left"] {
+            let mut calendar = LateCalendar::new("false", props);
+            calendar.act(steps);
+            calendar.act("leave");
+            assert!(!calendar.arrows_bound(), "{steps} with {props}");
+        }
+    }
 }
 
 /// A key moves at once to a day the function did not answer about. Once it
