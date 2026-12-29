@@ -3234,6 +3234,7 @@ fn traits(view: &AnyObject, config: &InputConfig) {
         // React Native's `numeric`: digits and a decimal separator.
         KeyboardType::Decimal | KeyboardType::Numeric => UIKeyboardType::DecimalPad,
         KeyboardType::NumbersAndPunctuation => UIKeyboardType::NumbersAndPunctuation,
+        KeyboardType::AsciiCapable => UIKeyboardType::ASCIICapable,
         KeyboardType::Email => UIKeyboardType::EmailAddress,
         KeyboardType::Phone => UIKeyboardType::PhonePad,
         KeyboardType::Url => UIKeyboardType::URL,

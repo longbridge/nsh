@@ -45,7 +45,10 @@
 // whose `call(name, args)` returns the result or a promise of it; a throw
 // or a rejection rejects the app's call; its optional `post(name, args)`
 // takes the app's `host.post`, which goes to `call` without one, its result
-// and failures dropped; without it `host.available()` is
+// and failures dropped; its optional `openUrl(url)` gets each URL the app
+// opens (`openUrl`, a `TextView`'s links) before the browser does: `true`,
+// or a promise of it, when the page opened it itself, anything else for
+// the browser to open it; without a `host`, `host.available()` is
 // false). The page sends
 // `host.on` listeners events with `player.hostEvent(event, payload)`
 // (JSON; it throws when the payload is not); events sent before the app
@@ -12244,7 +12247,8 @@ class Player {
     this.earlierEntries = earlierEntries(history.state);
     // A press or key of the user's is a navigation of its own: its pages
     // get new entries, as the browser drops the forward ones for them.
-    for (const type of ["pointerdown", "keydown"]) {
+    // (`click`: a screen reader's press has neither of the others.)
+    for (const type of ["pointerdown", "keydown", "click"]) {
       window.addEventListener(type, () => (this.earlierEntries = null), { capture: true, once: true });
     }
     // Entries are this page load's: those of an earlier load (a reload
@@ -12433,6 +12437,8 @@ class Player {
    * Pages deeper than the earlier load's are pushed after it. Returns the
    * depth the entries now have. An app whose first pages are its root only
    * (a wide layout) keeps the entry as its first, in a session of its own.
+   * With fewer pages than the entry had, `syncHistory` takes the entry over
+   * as deep as it was and goes back from it.
    */
   takeEarlierEntries(depth, earlier) {
     const have = this.historyDepth;
@@ -12448,6 +12454,15 @@ class Player {
     history.replaceState(this.historyState(at), "");
     this.historyDepth = at;
     return at;
+  }
+
+  /** Whether the entry the earlier load's root had, under its current one,
+   * has the address shown (the Navigation API tells; `false` without it). */
+  earlierRootHere(earlier) {
+    const index = earlier.depth ? earlier.depths.lastIndexOf(0) : earlier.index;
+    const at = navigationIndex();
+    if (index < 0 || at == null) return false;
+    return globalThis.navigation.entries?.()[at - (earlier.index - index)]?.url === location.href;
   }
 
   /** A new run starts at the app's first entry. */
@@ -12740,12 +12755,36 @@ class Player {
     const depth = this.backDepth();
     let have = this.historyDepth;
     // Entries pushed now would go after the entry a waiting step leaves
-    // (`stepHistory`): they are written once its traversal lands.
-    if (this.owedTo != null && depth > have) return;
-    // The first pages shown on an earlier load's entry take its entries.
+    // (`stepHistory`), or the one a step back from an earlier load's entry
+    // does: they are written once its traversal lands.
+    if (!this.ignoredPops) this.leavingEarlier = false;
+    if ((this.owedTo != null || this.leavingEarlier) && depth > have) return;
     const earlierLoad = this.earlierEntries;
-    this.earlierEntries = null;
-    if (depth > have) have = this.takeEarlierEntries(depth, earlierLoad);
+    if (earlierLoad && !depth && (this.pageUrl == null || this.pageUrl === location.href)) {
+      // The app's root at the entry's own address: all it shows (a wide
+      // layout), or its pages are still to come.
+      earlierLoad.rootShown = true;
+    } else if (earlierLoad) {
+      // The first pages shown on an earlier load's entry take its entries,
+      // and so does the root at an address of its own, whose pages are
+      // still to come (one pushed goes after the entry). Pages that come
+      // over the root with no address (a dialog) leave the root's when they
+      // go: they take the entries only over a root of that address.
+      this.earlierEntries = null;
+      const fewer = depth < earlierLoad.depth && (depth > 0 || !this.pageUrlPush);
+      if ((fewer || depth) && (!earlierLoad.rootShown || this.pageUrl != null || this.earlierRootHere(earlierLoad))) {
+        have = this.takeEarlierEntries(fewer ? earlierLoad.depth : depth, earlierLoad);
+        if (depth < have) {
+          this.leavingEarlier = true;
+          // The entry gone back to is the page's shown, at the address the
+          // page loaded unless the app set another.
+          if (this.pageUrl == null) {
+            this.pageUrl = location.href;
+            this.pageUrlDepth = depth;
+          }
+        }
+      }
+    }
     const held = depth > have && this.heldIndex === this.historyIndex && this.holdsBack();
     const earlier = this.writeEarlierUrls(depth, have, held);
     if (held) this.liftHeldEntry();
@@ -14206,7 +14245,7 @@ class Player {
       case "playerSet": this.playerSet(args[0], { volume: args[1], rate: args[2], loop: args[3] }); break;
       case "playerClose": this.playerClose(args[0]); break;
       case "setBadge": this.setBadge(args[0]); break;
-      case "openUrl": this.event(ROOT_ID, "onOpenUrl", { id: args[0], opened: this.openUrl(args[1]) }); break;
+      case "openUrl": this.hostOpenUrl(args[0], args[1]); break;
       case "setClipboard": this.writeClipboard(args[0], undefined, (written) => this.event(ROOT_ID, "onClipboardWrite", { written })); break;
       case "setClipboardItem": this.writeClipboard(args[0], args[1] ?? undefined, (written) => this.event(ROOT_ID, "onClipboardWrite", { written })); break;
       case "readClipboard": this.readClipboard(args[0], args[1]); break;
@@ -14916,9 +14955,10 @@ class Player {
     }
   }
 
-  // `openUrl` (the URL passed nsh_core::open_url's check): a web page in a
-  // new tab, another scheme (mailto:, tel:, ...) through the browser's
-  // handler. Whether the browser let it open (a blocked pop-up is false).
+  // `openUrl` of a URL the page's host did not take (`hostOpenUrl`; the URL
+  // passed nsh_core::open_url's check): a web page in a new tab, another
+  // scheme (mailto:, tel:, ...) through the browser's handler. Whether the
+  // browser let it open (a blocked pop-up is false).
   openUrl(url) {
     let opened = null;
     try {
@@ -15189,6 +15229,42 @@ class Player {
       const done = typeof host?.post === "function" ? host.post(name, args) : host?.call?.(name, args);
       Promise.resolve(done).catch(() => {});
     } catch {}
+  }
+
+  /**
+   * The app's `openUrl`: `options.host.openUrl(url)` takes the URL when it
+   * answers `true` or a promise of it. Any other answer leaves it to the
+   * browser (`openUrl`), as a throw or a rejection does, which the console
+   * reports. Only a promise is waited for: a browser lets a page open a
+   * tab only shortly after the user's press (Safari is the strictest), so
+   * any other answer goes on in this task.
+   */
+  hostOpenUrl(request, url) {
+    const app = this.app;
+    const settle = (taken) => {
+      // An app replaced meanwhile gets no answer, and its URL stays closed.
+      if (app !== this.app) return;
+      this.event(ROOT_ID, "onOpenUrl", { id: request, opened: taken === true || this.openUrl(url) });
+    };
+    if (!this.options.host?.openUrl) return settle(false);
+    const failed = (err) => {
+      console.warn("[nsh] host.openUrl:", err);
+      settle(false);
+    };
+    // Once the current engine call finished, still in this task: the page
+    // may run another app in this one's place, which stops the engine.
+    this.call(() => {
+      // It did, over an earlier URL of the same batch.
+      if (app !== this.app) return;
+      let taken;
+      try {
+        taken = this.options.host.openUrl(url);
+      } catch (err) {
+        return failed(err);
+      }
+      if (typeof taken?.then === "function") Promise.resolve(taken).then(settle, failed);
+      else settle(taken);
+    });
   }
 
   /**

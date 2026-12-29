@@ -90,6 +90,9 @@ const WHEEL_IDLE: f64 = 150.0;
 /// After a trackpad gesture ends, the system's momentum begins within this
 /// long (ms), or there is none.
 const MOMENTUM_WAIT: f64 = 100.0;
+/// Minimum interval (ms) between scrollbar accessibility notifications while
+/// a scroll phase is active. Returning to [`Phase::Idle`] always flushes.
+const AX_SCROLL_THROTTLE_MS: f64 = 120.0;
 /// Duration of animated scrolls (ms).
 const ANIMATION: f64 = 300.0;
 /// Every spring back from past an edge is `NSScrollView`'s
@@ -417,6 +420,9 @@ pub(crate) struct Live {
     pinch_from: f32,
     /// The zoom last reported to the engine.
     reported_zoom: f32,
+    /// When the scrollbar accessibility notification was last posted
+    /// (`real_now()` ms).
+    last_ax_report: f64,
     /// The core deleted the view ([`deleted`]): its refresh spinner no
     /// longer turns.
     deleted: bool,
@@ -1681,8 +1687,20 @@ fn wake_idle_move(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
+fn ax_report_due(idle: bool, now_ms: f64, last_ms: f64) -> bool {
+    idle || now_ms - last_ms >= AX_SCROLL_THROTTLE_MS
+}
+
+fn report_ax_idle(view: &NshView) {
+    let t = real_now();
+    if let Some(s) = view.state_mut().scroll.as_mut() {
+        s.live.last_ax_report = t;
+    }
+    crate::access::scroll_bar::moved(view);
+}
+
 fn report(surface: &Surface, view: &NshView) {
-    let (id, x, y, applied, zoom, unzoomed) = {
+    let (id, x, y, applied, zoom, unzoomed, post_ax) = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
             return;
@@ -1699,15 +1717,23 @@ fn report(surface: &Surface, view: &NshView) {
             s.zoom
         });
         let unzoomed = (s.zoom - 1.0).abs() < 1e-4;
+        let idle = matches!(s.live.phase, Phase::Idle);
+        let t = real_now();
+        let post_ax = ax_report_due(idle, t, s.live.last_ax_report);
+        if post_ax {
+            s.live.last_ax_report = t;
+        }
         let (x, y) = reported(&state);
-        (state.id, x, y, applied, zoom, unzoomed)
+        (state.id, x, y, applied, zoom, unzoomed, post_ax)
     };
     surface.set_raster_scroll(id, unzoomed.then_some((x, y)));
     if let Some(zoom) = zoom {
         surface.control(|c| c.zoom(id, zoom));
     }
     surface.control(|c| c.scroll(id, point(Points(x), Points(y)), applied));
-    crate::access::scroll_bar::moved(view);
+    if post_ax {
+        crate::access::scroll_bar::moved(view);
+    }
 }
 
 /// Eases to `to` (clamped to the rest limits).
@@ -1813,6 +1839,7 @@ fn release(surface: &Rc<Surface>, view: &NshView, speed: Offset, snap_velocity: 
     } else {
         set_phase(view, Phase::Idle);
         emit(surface, view, EventKind::ScrollEnd);
+        report_ax_idle(view);
     }
 }
 
@@ -2052,6 +2079,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
                 if end {
                     emit(surface, view, EventKind::ScrollEnd);
                 }
+                report_ax_idle(view);
             }
         }
         // A glide's from when the frames show where the fingers left it.
@@ -2071,6 +2099,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
                     emit(surface, view, EventKind::MomentumEnd);
                 }
                 emit(surface, view, EventKind::ScrollEnd);
+                report_ax_idle(view);
             } else {
                 // An axis that ran into an edge springs back from it; one
                 // that came to rest stays where it is.
@@ -2149,6 +2178,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
         Phase::AwaitMomentum { since, .. } if now - since > MOMENTUM_WAIT => {
             set_phase(view, Phase::Idle);
             emit(surface, view, EventKind::ScrollEnd);
+            report_ax_idle(view);
         }
         // Nothing moves it: an offset past either end goes back.
         Phase::Idle => {
@@ -4385,6 +4415,7 @@ pub(crate) fn momentum_end(surface: &Rc<Surface>, view: &NshView) {
     }
     emit(surface, view, EventKind::MomentumEnd);
     emit(surface, view, EventKind::ScrollEnd);
+    report_ax_idle(view);
 }
 
 /// Puts `view` into an active momentum coast started `elapsed_ms` ago at
@@ -5601,5 +5632,13 @@ mod tests {
             stops_of(&s, (200.0, 50.0)),
             [(0.0, 0.0), (1.0, 0.05), (1.0, 0.8), (1.0, 1.0)],
         );
+    }
+
+    #[test]
+    fn ax_scroll_notifications_throttle_during_motion_and_flush_on_idle() {
+        assert!(!ax_report_due(false, 1050.0, 1000.0));
+        assert!(!ax_report_due(false, 1119.9, 1000.0));
+        assert!(ax_report_due(false, 1120.0, 1000.0));
+        assert!(ax_report_due(true, 1005.0, 1000.0));
     }
 }
