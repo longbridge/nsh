@@ -144,14 +144,32 @@ pub(super) fn split(attrs: &Attrs) -> (Attrs, Attrs) {
 }
 
 /// The refs of a slot's element, which [`merged`] leaves out: each
-/// component's is on the target, beside the others'.
-fn refs(own: &Attrs) -> Attrs {
-    let mut refs = Attrs::default();
-    if own.element_ref().is_some() || own.component_ref().is_some() {
-        refs.set_element_ref(own.element_ref().cloned());
-        refs.set_component_ref(own.component_ref().cloned());
+/// component's is on the target, beside the others'. Most have none.
+fn refs(own: &Attrs) -> Option<Attrs> {
+    if own.element_ref().is_none() && own.component_ref().is_none() {
+        return None;
     }
-    refs
+    let mut refs = Attrs::default();
+    refs.set_element_ref(own.element_ref().cloned());
+    refs.set_component_ref(own.component_ref().cloned());
+    Some(refs)
+}
+
+/// The attributes of a node whose own are `js`, with the parts of slot
+/// `holders` (innermost first) over them.
+fn with_slots(
+    js: &Attrs,
+    holders: &[NodeId],
+    targets: &rustc_hash::FxHashMap<NodeId, SlotTarget>,
+) -> Attrs {
+    let mut parts = holders
+        .iter()
+        .filter_map(|h| targets.get(h))
+        .map(|t| &t.own);
+    let Some(inner) = parts.next() else {
+        return js.clone();
+    };
+    parts.fold(merged(js, inner), |attrs, own| merged(&attrs, own))
 }
 
 /// The props of the app's element: the component's `own` over JS's `js`,
@@ -336,21 +354,12 @@ impl<M: TextEngine> Core<M> {
             .filter_map(|h| self.components.slot_targets.get(h).map(|t| t.host))
     }
 
-    /// The attributes of a node whose own are `js`, with the parts of slot
-    /// `holders` (innermost first) over them.
-    fn with_slots(&self, js: &Attrs, holders: &[NodeId]) -> Attrs {
-        holders
-            .iter()
-            .filter_map(|h| self.components.slot_targets.get(h))
-            .fold(js.clone(), |attrs, target| merged(&attrs, &target.own))
-    }
-
     /// What is applied to slot target `node`: the app's element with the
     /// parts of the slots it is in, or a holder with its own.
     fn target_attrs(&self, node: NodeId) -> Attrs {
         match self.components.adopted.get(&node) {
-            Some(a) => self.with_slots(&a.js, &a.holders),
-            None => self.with_slots(&Attrs::default(), &[node]),
+            Some(a) => with_slots(&a.js, &a.holders, &self.components.slot_targets),
+            None => with_slots(&Attrs::default(), &[node], &self.components.slot_targets),
         }
     }
 
@@ -385,8 +394,8 @@ impl<M: TextEngine> Core<M> {
         };
         let (mut rest, mut side) = split(new);
         let (mut old_rest, old_side) = split(old);
-        let before = self.with_slots(&old_side, &adopted.holders);
-        let after = self.with_slots(&side, &adopted.holders);
+        let before = with_slots(&old_side, &adopted.holders, &self.components.slot_targets);
+        let after = with_slots(&side, &adopted.holders, &self.components.slot_targets);
         // Its own refs go with the rest: the combination has none.
         side.set_element_ref(None);
         side.set_component_ref(None);
@@ -519,7 +528,15 @@ impl<M: TextEngine> Core<M> {
         }
         let after = self.target_attrs(node);
         self.apply_attrs(node, &after, &before);
-        self.apply_attrs(node, &own_refs, &before_refs);
+        self.apply_refs(node, own_refs, before_refs);
+    }
+
+    /// The [`refs`] a component has on slot target `node`: `new`, in place of
+    /// `old`.
+    fn apply_refs(&mut self, node: NodeId, new: Option<Attrs>, old: Option<Attrs>) {
+        if new.is_some() || old.is_some() {
+            self.apply_attrs(node, &new.unwrap_or_default(), &old.unwrap_or_default());
+        }
     }
 
     /// Gives the slot's target the handlers and touch responder of the
@@ -689,7 +706,7 @@ impl<M: TextEngine> Core<M> {
         let (events, refs) = (target.events, refs(&target.own));
         let after = self.target_attrs(node);
         self.apply_attrs(node, &after, &before);
-        self.apply_attrs(node, &refs, &Attrs::default());
+        self.apply_refs(node, refs, None);
         let others = self.others_events(node, holder);
         self.listen_changes(node, EventMask::default(), events, others);
     }
@@ -736,7 +753,7 @@ impl<M: TextEngine> Core<M> {
         }
         if self.key(node).is_ok() {
             self.apply_attrs(node, &after, &before);
-            self.apply_attrs(node, &Attrs::default(), &refs);
+            self.apply_refs(node, None, refs);
             self.listen_changes(node, events, EventMask::default(), others);
         }
     }
@@ -767,8 +784,8 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn js_slot_op(&mut self, op: Op) -> Option<Op> {
         match op {
             Op::SetProp { id, prop } => {
-                let before = self.target_attrs(id);
                 let adopted = self.components.adopted.get_mut(&id)?;
+                let targets = &self.components.slot_targets;
                 // `importantForAccessibility` sets whether it is an element
                 // (combined) and whether its subtree is hidden (JS's).
                 let (prop, hidden) = match prop {
@@ -778,10 +795,11 @@ impl<M: TextEngine> Core<M> {
                     ),
                     prop => (prop, None),
                 };
+                let before = with_slots(&adopted.js, &adopted.holders, targets);
                 if !absorb(&mut adopted.js, &prop) {
                     return Some(Op::SetProp { id, prop });
                 }
-                let after = self.target_attrs(id);
+                let after = with_slots(&adopted.js, &adopted.holders, targets);
                 if let Some(hidden) = hidden {
                     let _ = self.apply_op(Op::SetProp {
                         id,

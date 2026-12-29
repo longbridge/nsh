@@ -82,7 +82,7 @@ impl<M: TextEngine> Core<M> {
                     .path
                     .iter()
                     .copied()
-                    .flat_map(|id| self.touch_hosts(id).into_iter().map(move |host| (id, host)))
+                    .flat_map(|id| self.touch_hosts(id).map(move |host| (id, host)))
                     .filter(|&(id, host)| self.hears_touches(id, host))
                     .collect();
                 let paths = &mut self.components.touch.paths;
@@ -130,7 +130,7 @@ impl<M: TextEngine> Core<M> {
         if let Some(id) = touch.activated {
             let responder = self.live_responder();
             let event = self.responder_event_now(about, touch);
-            for host in self.touch_hosts(id) {
+            for host in self.touch_hosts(id).collect::<Vec<_>>() {
                 let target = (id, host);
                 if responder != Some(target)
                     && let Some(block) = self.claims(target, ClaimPhase::Pan, false, event)
@@ -181,24 +181,23 @@ impl<M: TextEngine> Core<M> {
     /// The components that hear the touches of node `id`, innermost first:
     /// a component's own root is inside the listeners of the slots it is in,
     /// even though they occupy the same platform node.
-    fn touch_hosts(&self, id: NodeId) -> Vec<NodeId> {
-        if self.is_host(id) {
-            let own = self.base_of(id);
-            let slots = self.adopted_hosts(id).filter(|&host| host != own);
-            std::iter::once(own).chain(slots).collect()
-        } else {
+    fn touch_hosts(&self, id: NodeId) -> impl Iterator<Item = NodeId> {
+        let (first, slots, last) = if self.is_host(id) {
+            (Some(self.base_of(id)), Some(self.adopted_hosts(id)), None)
+        } else if let Some(&slot_of) = self.components.slot_hosts.get(&id) {
             // A slot's node: the component it is a slot of (a context
             // menu's trigger), then the one whose view made it, as its
             // other events go ([`Core::dispatch_event`]).
-            let mut hosts: Vec<NodeId> = match self.components.slot_hosts.get(&id) {
-                Some(&host) => vec![host],
-                None => self.adopted_hosts(id).collect(),
-            };
-            if let Some(owner) = self.host_of(id).filter(|host| !hosts.contains(host)) {
-                hosts.push(owner);
-            }
-            hosts
-        }
+            (Some(slot_of), None, self.host_of(id))
+        } else {
+            let made_by = self.host_of(id);
+            let last = made_by.filter(|&host| !self.adopted_hosts(id).any(|slot| slot == host));
+            (None, Some(self.adopted_hosts(id)), last)
+        };
+        let others = slots.into_iter().flatten().chain(last);
+        first
+            .into_iter()
+            .chain(others.filter(move |&host| Some(host) != first))
     }
 
     fn hears_touches(&self, id: NodeId, host: NodeId) -> bool {
