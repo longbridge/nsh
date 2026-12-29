@@ -290,6 +290,11 @@ type DialogHandler = Box<dyn FnMut(&AlertDialogRequest) -> DialogAnswer + Send>;
 type HostCalls = Box<dyn FnMut(u64, &str, &nsh_core::JsonValue) + Send>;
 #[cfg(feature = "js")]
 type HostPosts = Box<dyn FnMut(&str, &nsh_core::JsonValue) + Send>;
+/// Offers a URL the app opens to the web page's host
+/// ([`Headless::on_open_url`]): the request, the URL and whether it opens
+/// when the page does not take it.
+#[cfg(feature = "js")]
+type HostUrls = Box<dyn FnMut(u32, &str, bool) + Send>;
 
 /// The answer to a dialog (`AlertDialog.show`, an action sheet).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -531,6 +536,8 @@ pub struct Headless {
     host_calls: Option<HostCalls>,
     #[cfg(feature = "js")]
     host_posts: Option<HostPosts>,
+    #[cfg(feature = "js")]
+    host_urls: Option<HostUrls>,
     /// The app's windows, on a desktop ([`windows`]); `None` elsewhere, and
     /// when the config gives its own windows (`EngineConfig::windows`).
     windows: Option<windows::Windows>,
@@ -793,6 +800,8 @@ impl Headless {
             host_calls: None,
             #[cfg(feature = "js")]
             host_posts: None,
+            #[cfg(feature = "js")]
+            host_urls: None,
             windows,
             history: None,
             _fakes_turn: fakes_turn,
@@ -1566,6 +1575,15 @@ impl Headless {
         self.host_posts = Some(Box::new(posts));
     }
 
+    /// Offers the URLs the app opens (the root's `Command::OpenUrl`) to
+    /// `urls` as their batches are applied. It answers the app
+    /// (`EventKind::OpenUrl`), with its last argument for a URL it does not
+    /// take.
+    #[cfg(feature = "js")]
+    pub(crate) fn on_open_url(&mut self, urls: impl FnMut(u32, &str, bool) + Send + 'static) {
+        self.host_urls = Some(Box::new(urls));
+    }
+
     /// Puts `text` on the clipboard (`None`: nothing), as the user copying.
     pub fn set_clipboard(&mut self, text: Option<String>) {
         self.screen.set_clipboard(text);
@@ -1753,9 +1771,15 @@ impl Headless {
         self.fail_matching_images();
         // URLs are recorded (`Screen::opened_urls`) and reported opened, as
         // a device with an app for every scheme would, but for those the
-        // test fails (`fail_open_urls`).
+        // test fails (`fail_open_urls`). The page's host is asked first, and
+        // answers the app.
         for (id, url) in self.screen.take_url_opens() {
             let opened = !self.failing_url_opens.iter().any(|u| u.matches(&url));
+            #[cfg(feature = "js")]
+            if let Some(urls) = &mut self.host_urls {
+                urls(id, &url, opened);
+                continue;
+            }
             let fields = vec![
                 ("id", PayloadValue::Number(f64::from(id))),
                 ("opened", PayloadValue::Bool(opened)),
