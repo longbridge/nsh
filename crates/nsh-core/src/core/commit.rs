@@ -146,11 +146,8 @@ impl<M: TextEngine> Core<M> {
         }
         self.split_scoped_frames();
         self.mark_shader_inputs();
-        if !self.transition_starts.is_empty() {
-            // Before the changes they are about: the platform pictures what
-            // showed before them.
-            let starts = std::mem::take(&mut self.transition_starts);
-            self.mount.splice(0..0, starts);
+        if !self.transition_values.is_empty() {
+            self.start_transitions();
         }
         if std::mem::take(&mut self.tab_places_stale)
             && !self.overlay_state.shown_overlays.is_empty()

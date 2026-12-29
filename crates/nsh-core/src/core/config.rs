@@ -133,7 +133,7 @@ impl<M: TextEngine> Core<M> {
             shaders: Default::default(),
             detached_shader_refusals: Vec::new(),
             web_unchecked: Default::default(),
-            transition_starts: Vec::new(),
+            transition_values: Vec::new(),
             pictured: Default::default(),
             unlinked_from: Vec::new(),
             roots: Vec::new(),

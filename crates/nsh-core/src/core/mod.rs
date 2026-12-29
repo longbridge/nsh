@@ -2481,9 +2481,9 @@ pub struct Core<M: TextEngine> {
     /// `url_scheme` that serves a URL of the app's own scheme, so they are
     /// checked when their props go out ([`Self::settle_web_urls`]).
     web_unchecked: rustc_hash::FxHashSet<(Key, NodeId)>,
-    /// Shader transitions this commit starts ([`MountItem::ShaderTransition`]),
-    /// put first in its batch.
-    transition_starts: Vec<MountItem>,
+    /// Shader transitions whose `value` was set since the last commit, which
+    /// starts them ([`Core::start_transitions`]).
+    transition_values: Vec<NodeId>,
     /// The shader views whose layers read pictures (`sample_content`, ...).
     pictured: rustc_hash::FxHashSet<NodeId>,
     /// The parents views left this commit, while any shader reads

@@ -8948,6 +8948,200 @@ fn shader_transition_skips_when_reduce_motion_is_enabled() {
     }
 }
 
+/// A transition node `tag` with these props, committed, and its later
+/// batches of props: the starts each one has, `(duration in ms, reverse)`.
+fn transition_starts(
+    tag: Tag,
+    first: Vec<Prop>,
+    batches: Vec<Vec<Prop>>,
+) -> Vec<Vec<(u128, bool)>> {
+    let set = |props: Vec<Prop>| {
+        props
+            .into_iter()
+            .map(|prop| Op::SetProp { id: 2, prop })
+            .collect::<Vec<_>>()
+    };
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create { id: 2, tag },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    ops.extend(set(first));
+    let mut starts = Vec::new();
+    for ops in std::iter::once(ops).chain(batches.into_iter().map(set)) {
+        apply(&mut c, ops);
+        let items = c.commit().map(|batch| batch.items).unwrap_or_default();
+        let of = |item: &MountItem| match item {
+            MountItem::ShaderTransition {
+                id: 2,
+                duration,
+                reverse,
+            } => Some((duration.as_millis(), *reverse)),
+            _ => None,
+        };
+        let found: Vec<_> = items.iter().filter_map(of).collect();
+        assert!(
+            items.iter().take(found.len()).all(|i| of(i).is_some()),
+            "first in the batch: {items:?}"
+        );
+        starts.push(found);
+    }
+    assert_eq!(starts.remove(0), [], "the first value starts nothing");
+    starts
+}
+
+fn page(n: u64) -> Prop {
+    Prop::TransitionValue(Some(crate::shader::TransitionKey::Number(n)))
+}
+
+/// A run takes the props of the batch its `value` changes in, set before it
+/// or after it (attributes are set in the order they are written in).
+#[test]
+fn a_transition_takes_the_props_set_with_its_value_in_any_order() {
+    use crate::TransitionFallback::{Cut, Fade};
+    let source = || {
+        Prop::ShaderSource(Some(
+            "fn shade(uv: vec2f) -> vec4f { return mix(sample_from(uv), sample_to(uv), nsh.progress); }"
+                .into(),
+        ))
+    };
+    let cases = [
+        (
+            "a longer duration",
+            Prop::TransitionDuration(Some(100.0)),
+            Prop::TransitionDuration(Some(500.0)),
+            vec![(500, false)],
+        ),
+        (
+            "no duration",
+            Prop::TransitionDuration(Some(100.0)),
+            Prop::TransitionDuration(Some(0.0)),
+            vec![],
+        ),
+        (
+            "the default duration",
+            Prop::TransitionDuration(Some(100.0)),
+            Prop::TransitionDuration(None),
+            vec![(300, false)],
+        ),
+        (
+            "a cut",
+            Prop::TransitionFallback(Fade),
+            Prop::TransitionFallback(Cut),
+            vec![],
+        ),
+        (
+            "a fade",
+            Prop::TransitionFallback(Cut),
+            Prop::TransitionFallback(Fade),
+            vec![(300, false)],
+        ),
+        (
+            "a shader",
+            Prop::TransitionFallback(Cut),
+            source(),
+            vec![(300, false)],
+        ),
+    ];
+    for tag in [Tag::ShaderTransition, Tag::ScreenTransition] {
+        for (name, first, then, want) in &cases {
+            for value_first in [true, false] {
+                let mut batch = vec![page(2), then.clone()];
+                if !value_first {
+                    batch.reverse();
+                }
+                assert_eq!(
+                    transition_starts(tag, vec![first.clone(), page(1)], vec![batch]),
+                    std::slice::from_ref(want),
+                    "{tag:?}, {name}, value first: {value_first}"
+                );
+            }
+        }
+    }
+}
+
+/// What a batch leaves is what counts: one run for a value set twice, none
+/// for one set back, and a run under way goes on or turns around as if the
+/// values between had not been.
+#[test]
+fn a_transition_starts_once_for_the_value_its_batch_leaves() {
+    let long = || Prop::TransitionDuration(Some(60_000.0));
+    for tag in [Tag::ShaderTransition, Tag::ScreenTransition] {
+        assert_eq!(
+            transition_starts(
+                tag,
+                vec![long(), page(0), page(1)],
+                vec![
+                    vec![page(2), page(1)],
+                    vec![page(3), page(2)],
+                    vec![page(3), page(2)],
+                    vec![page(3), page(1)],
+                    vec![page(3)],
+                ],
+            ),
+            [
+                vec![],
+                vec![(60_000, false)],
+                vec![],
+                vec![(60_000, true)],
+                vec![(60_000, false)],
+            ],
+            "{tag:?}"
+        );
+    }
+}
+
+/// The view went in the batch its value changed in.
+#[test]
+fn a_removed_transition_starts_nothing() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::ShaderTransition,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: page(1),
+            },
+        ],
+    );
+    c.commit().unwrap();
+    apply(
+        &mut c,
+        vec![
+            Op::SetProp {
+                id: 2,
+                prop: page(2),
+            },
+            Op::Remove {
+                parent: ROOT_ID,
+                child: 2,
+            },
+            Op::Release { id: 2 },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::ShaderTransition { .. })),
+        "{batch:?}"
+    );
+}
+
 /// JS makes the host, and gives it a style: in the batch the component is
 /// made in, or in one sent before, where the host stays a view with the
 /// shader inside it.
