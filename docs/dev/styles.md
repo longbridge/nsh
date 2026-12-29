@@ -672,14 +672,14 @@ band refracts and gathers what is behind towards the center, the body takes the 
 resaturates, clear lifts it) and `glassTintColor`, and a rim and an inner highlight follow the shape's signed distance.
 `Decor.draw` draws the glass node where it would draw the plain backdrop, clipped to the view's shape. The glass node
 only refers to the backdrop node, so it is recorded again only when its size changes; an effect copies the shader's
-uniforms when it is made, so it is made again when they change (size, corner radii, style, tint, density). The dark
-appearance has its own body, in a shader of its own (`Glass.DARK`), so the light one is not slower for it: regular
-lifts dark content a little and holds light content back instead of whitening, a tint keeps its own lightness over it,
-and it brightens while held. Clear is the same in both, its tint too: a color darkens with the glass, an exact gray
-mostly does not. `GlassTint` works a tint out when the material
-is set, not per frame; the shader only lays it over the body. `Mounter.glassAppearance` swaps the shader when the appearance
-shown changes (`setColorScheme`, or the system's). The outline is the view's box, since nothing is drawn outside it.
-Below API 33 the view draws `backdropFilter`'s blur as before.
+uniforms when it is made, so it is made again when they change (size, corner radii, style, tint, density). Regular in the
+light appearance, regular in the dark one and clear each have a body in a shader of their own (`Glass.LIGHT`, `DARK`,
+`CLEAR`), so none is slower for another. Dark regular lifts dark content a little and holds light content back instead of
+whitening, a tint keeps its own lightness over it, and it brightens while held. Clear is the same in both appearances,
+its tint too: a color darkens with the glass, an exact gray mostly does not. `GlassTint` works that tint out when the
+material is set, not per frame; the shader only lays it over the body.
+`Mounter.glassAppearance` swaps regular's shader when the appearance shown changes (`setColorScheme`, or the system's). The
+outline is the view's box, since nothing is drawn outside it. Below API 33 the view draws `backdropFilter`'s blur as before.
 
 `interactive` never changes which view takes a touch. A touch the box or a view inside it took goes to `Glass.touch`
 (`Box.dispatchTouchEvent`), which holds the glass until its UP or CANCEL. One that none of them takes is left to the
@@ -693,5 +693,5 @@ the shader's `press` (0 to 1) and `glow` (the finger, pt). The swell is the view
 as its transform places it, so the style's transform properties stay its own; the backdrop is not recorded again for
 it, so what shows through grows with the view. `press` mixes regular's body towards the held curve (nearly white over
 light content), drops the resaturation and the thickness shade, moves the rim in and adds a warm band inside the top
-edge; clear brightens in both appearances, its tint with it (`CLEAR_HELD`), swells and moves its rim. The springs and the curve come from
-recordings of iOS's interactive glass. Content on the glass is not softened while held, as it is on iOS.
+edge; clear brightens in both appearances, its tint with it (`CLEAR_HELD`), swells and moves its rim. The springs and the
+curve come from recordings of iOS's interactive glass. Content on the glass is not softened while held, as it is on iOS.
