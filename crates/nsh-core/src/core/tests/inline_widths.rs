@@ -278,6 +278,61 @@ fn a_text_cut_by_a_maximum_widens_with_its_room() {
     }
 }
 
+/// A text whose view was dropped far from the window, as its box got wider, is
+/// shown in what that leaves it.
+#[test]
+fn a_cut_text_widens_with_its_box_out_of_sight() {
+    let label = "a label on several lines";
+    let (mut c, _) = paragraph(
+        crate::ApproxTextEngine,
+        "items-start w-[90px]",
+        "max-w-full",
+        "",
+        "",
+        label,
+    );
+    let mut ops = Vec::new();
+    ops.extend(create(2000, Tag::Scroll, "h-[100px]"));
+    ops.extend([insert(ROOT_ID, 2000), insert(2000, 1000)]);
+    for id in 2001..2061 {
+        ops.extend(create(id, Tag::View, "h-[100px]"));
+        ops.push(insert(2000, id));
+    }
+    apply(&mut c, ops);
+    let scroll = |c: &mut Core<_>, y: f32| {
+        c.set_scroll_offset(2000, point(Points::ZERO, Points(y)), u32::MAX);
+        while c.commit().is_some() {}
+    };
+    while c.commit().is_some() {}
+    scroll(&mut c, 2000.0);
+    scroll(&mut c, 5000.0);
+    let text = c.key(TEXT).unwrap();
+    assert!(!c.nodes[text as usize].created);
+    apply(&mut c, vec![class_op(1000, "items-start w-[200px]")]);
+    while c.commit().is_some() {}
+    scroll(&mut c, 0.0);
+    assert!(c.nodes[text as usize].created);
+    assert_eq!(c.measure(TEXT).unwrap().frame.size.width, Points(132.0));
+}
+
+/// A maximum in points that becomes a share of the box around the text, as
+/// wide at first, follows that box from then on.
+#[test]
+fn a_maximum_that_becomes_a_share_widens_with_its_box() {
+    for longest in [false, true] {
+        for view in ["", "px-2"] {
+            let steps = [
+                (90, "max-w-[90px]"),
+                (90, "max-w-full"),
+                (130, "max-w-full"),
+                (300, "max-w-full"),
+            ]
+            .map(|(w, text)| (format!("items-start w-[{w}px]"), text.to_string(), 320.0));
+            widths(longest, "", view, &steps);
+        }
+    }
+}
+
 /// A view that is a share of a text cut by its maximum leaves that narrower
 /// than the maximum each time, which is no more room for it.
 #[test]

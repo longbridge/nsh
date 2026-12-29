@@ -1731,7 +1731,7 @@ impl Node {
 /// What cuts the attachments of a text block that are wider than it is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Cut {
-    /// Nothing, or what is around it: once that gets wider, so does the text.
+    /// Nothing, or what is around it: it is not looked at again.
     Around,
     /// Its own width or maximum: as wide as they came out in that, it does not
     /// get wider by itself once there is more.

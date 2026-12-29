@@ -8,6 +8,13 @@ use crate::style::VerticalAlign;
 /// ([`Core::widen_attachments`]).
 const WIDENED_AT_MOST: usize = 3;
 
+/// Whether what `style` leaves a text at most depends on the box around it.
+fn takes_share(style: &taffy::Style) -> bool {
+    style.max_size.width.into_raw().uses_percentage()
+        || style.padding.left.into_raw().uses_percentage()
+        || style.padding.right.into_raw().uses_percentage()
+}
+
 impl<M: TextEngine> Core<M> {
     #[inline]
     pub(super) fn merge_paint_spans(&self) -> bool {
@@ -1166,9 +1173,7 @@ impl<M: TextEngine> Core<M> {
         let tree = &self.layout;
         let style = tree.style(layout);
         let max = style.max_size.width;
-        let share = max.into_raw().uses_percentage()
-            || style.padding.left.into_raw().uses_percentage()
-            || style.padding.right.into_raw().uses_percentage();
+        let share = takes_share(style);
         // Not of one that fills its parent, which its maximum lets be wider, nor
         // a percentage of a box that is itself as wide as what is in it: that
         // gets no wider before the text does.
@@ -1176,18 +1181,22 @@ impl<M: TextEngine> Core<M> {
             || !max.is_auto()
                 && tree.hugs_content(layout)
                 && !(share && tree.parent(layout).is_some_and(|p| tree.hugs_content(p)));
-        let bits = &mut self.nodes[key as usize].prop_bits;
-        if own && share {
-            *bits |= prop_bit::CUT_BY_SHARE;
-        } else {
-            *bits &= !prop_bit::CUT_BY_SHARE;
-        }
+        self.set_cut_by_share(key, own && share);
         if own {
             let limit = self.content_limit(layout);
             let cx = self.text_cx(layout);
             (cx.cut, cx.cut_limit) = (Cut::Own, limit);
         } else {
             self.text_cx(layout).cut = Cut::Around;
+        }
+    }
+
+    fn set_cut_by_share(&mut self, key: Key, on: bool) {
+        let bits = &mut self.nodes[key as usize].prop_bits;
+        if on {
+            *bits |= prop_bit::CUT_BY_SHARE;
+        } else {
+            *bits &= !prop_bit::CUT_BY_SHARE;
         }
     }
 
@@ -1303,9 +1312,11 @@ impl<M: TextEngine> Core<M> {
     #[inline(never)]
     pub(super) fn queue_widened(&mut self, key: Key, layout: LayoutId) {
         if self.text_cx(layout).cut == Cut::Around {
-            self.nodes[key as usize].prop_bits &= !prop_bit::CUT_BY_SHARE;
+            self.set_cut_by_share(key, false);
             return;
         }
+        // It may have got another style.
+        self.set_cut_by_share(key, takes_share(self.layout.style(layout)));
         let limit = self.content_limit(layout);
         let cx = self.text_cx(layout);
         let had = std::mem::replace(&mut cx.cut_limit, limit);
