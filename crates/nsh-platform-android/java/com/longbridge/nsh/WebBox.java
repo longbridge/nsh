@@ -798,6 +798,7 @@ final class WebBox extends WidgetBox {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         fullScreen = cover;
         fullScreenExit = callback;
+        HostStatusBar.read(mounter);
         barsBefore = SystemUi.hideBars(root);
         view.requestFocus();
         mounter.webFullScreen(this, true);

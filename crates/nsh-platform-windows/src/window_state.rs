@@ -70,6 +70,24 @@ pub(crate) fn displays() -> Vec<Display> {
     with_screens(Screens::displays)
 }
 
+/// Resolves a host [`WindowDisplay`](crate::WindowDisplay) to its
+/// [`DisplayId`], warning when an explicit index is out of range and falling
+/// back to the primary display.
+pub(crate) fn resolve_display(which: crate::WindowDisplay) -> Option<DisplayId> {
+    with_screens(|screens| {
+        if let crate::WindowDisplay::Index(index) = which
+            && index >= screens.0.len()
+        {
+            log::warn!(
+                "there is no display {} ({} connected): the windows open on the primary one",
+                index + 1,
+                screens.0.len()
+            );
+        }
+        screens.resolve(which).map(|screen| screen.display.id)
+    })
+}
+
 /// A top-level window, not a child of the embedding app's.
 pub(crate) fn top_level(hwnd: HWND) -> bool {
     // SAFETY: a plain query of a window of this thread.
@@ -797,61 +815,92 @@ pub(crate) fn resize_area_of(hwnd: HWND) -> Option<RECT> {
     .then(|| monitor_area_for_level(info.rcMonitor, info.rcWork, opening_level(hwnd)))
 }
 
+/// Pure version of [`opening_rect`] over an explicit [`Screens`] snapshot.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn opening_rect_in(
+    screens: &Screens,
+    content: nsh_core::geometry::Size<Points>,
+    origin: Option<nsh_core::geometry::Point<Points>>,
+    center_on: Option<Bounds<Points>>,
+    display: Option<DisplayId>,
+    level: WindowLevel,
+    keep_size: bool,
+    frame: impl Fn(f32) -> (Margins, Margins),
+) -> Option<RECT> {
+    let screen = match (origin, center_on, display) {
+        (Some(at), ..) => screens.logical_screen(Bounds::new(at, content)),
+        (None, Some(area), _) => screens.logical_screen(area),
+        (None, None, Some(id)) => screens.by_id(id),
+        (None, None, None) => None,
+    }
+    .or(display.and_then(|id| screens.by_id(id)))
+    .or(screens.primary())?;
+    let (extents, hidden) = frame(screen.scale);
+    // The frame that shows, in points.
+    let shown = |a: i32, b: i32| Points((a - b).max(0) as f32 / screen.scale);
+    let (l, t) = (shown(extents.0, hidden.0), shown(extents.1, hidden.1));
+    let (r, b) = (shown(extents.2, hidden.2), shown(extents.3, hidden.3));
+    // An opening window stays inside its available area: one larger than it
+    // is shrunk ([`fit_size`]) unless `keep_size` preserves the requested
+    // size, and an origin that would put an edge off it moved in (the first
+    // window comes at the hidden host's size and origin, which a small or
+    // scaled display has no room for).
+    let work = opening_area(&screen.display, level);
+    let content = if keep_size {
+        content
+    } else {
+        fit_size(content, work.size, (l, t, r, b))
+    };
+    let (outer_w, outer_h) = (l + content.width + r, t + content.height + b);
+    let area = center_on.unwrap_or(work);
+    let at = match origin {
+        Some(at) => {
+            let keep = |v: Points, start: Points, room: Points, size: Points| {
+                Points(v.0.min(start.0 + room.0 - size.0).max(start.0))
+            };
+            point(
+                keep(at.x, work.origin.x, work.size.width, outer_w),
+                keep(at.y, work.origin.y, work.size.height, outer_h),
+            )
+        }
+        None if center_on.is_none() => {
+            // Centered on the display's available area; when `keep_size` keeps
+            // a window larger than the area, its top left (the title bar) stays
+            // inside the area rather than going off screen.
+            point(
+                area.origin.x + Points(((area.size.width.0 - outer_w.0) / 2.0).max(0.0)),
+                area.origin.y + Points(((area.size.height.0 - outer_h.0) / 2.0).max(0.0)),
+            )
+        }
+        None => point(
+            area.origin.x + (area.size.width - outer_w) / 2.0,
+            area.origin.y + (area.size.height - outer_h) / 2.0,
+        ),
+    };
+    let inner = screen.native_bounds(Bounds::new(point(at.x + l, at.y + t), content));
+    Some(outset(inner, extents))
+}
+
 /// The outer rectangle (pixels) that a window with content `content`
 /// (points) gets with its visible top left corner at `origin` (screen
 /// points; what shows of it centered on `center_on`'s work area, a
 /// rectangle in points, without it) on the display there, its frame
 /// `frame` pixels (left, top, right, bottom) at that display's scale, of
 /// which `hidden` do not show ([`visible_rect`]): what opening a window
-/// asks for.
+/// asks for. With `keep_size`, `content` is not shrunk to fit the display.
 pub(crate) fn opening_rect(
     content: nsh_core::geometry::Size<Points>,
     origin: Option<nsh_core::geometry::Point<Points>>,
     center_on: Option<Bounds<Points>>,
     display: Option<DisplayId>,
     level: WindowLevel,
+    keep_size: bool,
     frame: impl Fn(f32) -> (Margins, Margins),
 ) -> Option<RECT> {
     with_screens(|screens| {
-        let screen = match (origin, center_on, display) {
-            (Some(at), ..) => screens.logical_screen(Bounds::new(at, content)),
-            (None, Some(area), _) => screens.logical_screen(area),
-            (None, None, Some(id)) => screens.by_id(id),
-            (None, None, None) => None,
-        }
-        .or(display.and_then(|id| screens.by_id(id)))
-        .or(screens.primary())?;
-        let (extents, hidden) = frame(screen.scale);
-        // The frame that shows, in points.
-        let shown = |a: i32, b: i32| Points((a - b).max(0) as f32 / screen.scale);
-        let (l, t) = (shown(extents.0, hidden.0), shown(extents.1, hidden.1));
-        let (r, b) = (shown(extents.2, hidden.2), shown(extents.3, hidden.3));
-        // An opening window stays inside its available area: one
-        // larger than it is shrunk ([`fit_size`]) and an origin that would
-        // put an edge off it moved in (the first window comes at the hidden
-        // host's size and origin, which a small or scaled display has no
-        // room for).
-        let work = opening_area(&screen.display, level);
-        let content = fit_size(content, work.size, (l, t, r, b));
-        let (outer_w, outer_h) = (l + content.width + r, t + content.height + b);
-        let area = center_on.unwrap_or(work);
-        let at = match origin {
-            Some(at) => {
-                let keep = |v: Points, start: Points, room: Points, size: Points| {
-                    Points(v.0.min(start.0 + room.0 - size.0).max(start.0))
-                };
-                point(
-                    keep(at.x, work.origin.x, work.size.width, outer_w),
-                    keep(at.y, work.origin.y, work.size.height, outer_h),
-                )
-            }
-            None => point(
-                area.origin.x + (area.size.width - outer_w) / 2.0,
-                area.origin.y + (area.size.height - outer_h) / 2.0,
-            ),
-        };
-        let inner = screen.native_bounds(Bounds::new(point(at.x + l, at.y + t), content));
-        Some(outset(inner, extents))
+        opening_rect_in(
+            screens, content, origin, center_on, display, level, keep_size, frame,
+        )
     })
 }
 
@@ -870,10 +919,15 @@ fn fit_size(
 }
 
 /// Opens `hwnd`, sized to `content` points where the system placed it,
-/// centered on its display's work area (and fitted to it) instead when it
-/// does not fit there: the first window takes the size of the host it is
-/// made from, which a small or scaled display does not have room for.
-pub(crate) fn open_in_work_area(hwnd: HWND, content: nsh_core::geometry::Size<Points>) {
+/// centered on its display's work area (and fitted to it unless `keep_size`)
+/// instead when it does not fit there: the first window takes the size of the
+/// host it is made from, which a small or scaled display does not have room
+/// for.
+pub(crate) fn open_in_work_area(
+    hwnd: HWND,
+    content: nsh_core::geometry::Size<Points>,
+    keep_size: bool,
+) {
     let Some(rect) = visible_rect(hwnd) else {
         return;
     };
@@ -888,27 +942,29 @@ pub(crate) fn open_in_work_area(hwnd: HWND, content: nsh_core::geometry::Size<Po
         Some((inside, screen.display.id))
     });
     if let Some((false, display)) = fits {
-        open_at(hwnd, content, None, None, Some(display));
+        open_at(hwnd, content, None, None, Some(display), keep_size);
     }
 }
 
 /// Sizes `hwnd` to a content of `content` points and places it at `origin`
 /// (screen points), centered on `center_on` (screen points) or on the
 /// work area of `display` (else the primary one's): what opening a window
-/// asks for.
+/// asks for. With `keep_size`, `content` is not shrunk to fit the display.
 pub(crate) fn open_at(
     hwnd: HWND,
     content: nsh_core::geometry::Size<Points>,
     origin: Option<nsh_core::geometry::Point<Points>>,
     center_on: Option<Bounds<Points>>,
     display: Option<DisplayId>,
+    keep_size: bool,
 ) {
     let level = opening_level(hwnd);
-    // Twice: moved to a monitor of another scale, the window is scaled
-    // with it (`WM_DPICHANGED`); the second time it is at the scale its
-    // size is reckoned in.
-    for _ in 0..2 {
-        let scale = window::dpi(hwnd) as f32 / 96.0;
+    // Twice when moving to a monitor of another scale: `place_at` guards
+    // against `WM_DPICHANGED` double-scaling the target rect, and a second
+    // pass recomputes with frame extents and margins measured at the new DPI.
+    for pass in 0..2 {
+        let dpi_before = window::dpi(hwnd);
+        let scale = dpi_before as f32 / 96.0;
         let extents = window::frame_extents(hwnd);
         let hidden = normal_margins(hwnd);
         let frame = |at: f32| {
@@ -919,21 +975,20 @@ pub(crate) fn open_at(
             };
             (e(extents), e(hidden))
         };
-        let Some(rect) = opening_rect(content, origin, center_on, display, level, frame) else {
+        let Some(rect) = opening_rect(content, origin, center_on, display, level, keep_size, frame)
+        else {
             return;
         };
-        // SAFETY: a plain call on a live window.
-        let _ = unsafe {
-            SetWindowPos(
-                hwnd,
-                None,
-                rect.left,
-                rect.top,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            )
-        };
+        if pass > 0 && window_rect(hwnd) == Some(rect) {
+            return;
+        }
+        place_at(hwnd, rect, SWP_NOZORDER | SWP_NOACTIVATE);
+        if window::dpi(hwnd) == dpi_before
+            && window::frame_extents(hwnd) == extents
+            && window_rect(hwnd) == Some(rect)
+        {
+            return;
+        }
     }
 }
 
@@ -1870,5 +1925,310 @@ mod tests {
 
         // SAFETY: the test's own window.
         let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    fn test_screen(id: u64, native: RECT, work: RECT, scale: f32, primary: bool) -> Screen {
+        use windows::Win32::Graphics::Gdi::HMONITOR;
+        Screen {
+            monitor: HMONITOR(id as usize as *mut _),
+            native,
+            work,
+            scale,
+            display: Display::new(DisplayId(id), Bounds::default(), Bounds::default(), primary),
+        }
+    }
+
+    #[test]
+    fn opening_rect_centers_across_mixed_dpi_displays() {
+        let screens = Screens::layout(vec![
+            test_screen(
+                1,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080,
+                },
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1040,
+                },
+                1.0,
+                true,
+            ),
+            test_screen(
+                2,
+                RECT {
+                    left: 1920,
+                    top: 0,
+                    right: 4800,
+                    bottom: 1620,
+                },
+                RECT {
+                    left: 1920,
+                    top: 0,
+                    right: 4800,
+                    bottom: 1560,
+                },
+                1.5,
+                false,
+            ),
+            test_screen(
+                3,
+                RECT {
+                    left: -3840,
+                    top: 0,
+                    right: 0,
+                    bottom: 2160,
+                },
+                RECT {
+                    left: -3840,
+                    top: 0,
+                    right: 0,
+                    bottom: 2080,
+                },
+                2.0,
+                false,
+            ),
+        ]);
+        let content = size(px(800.0), px(600.0));
+        let frame = |scale: f32| {
+            let s = |v: f32| (v * scale).round() as i32;
+            (
+                (s(8.0), s(31.0), s(8.0), s(8.0)),
+                (s(7.0), 0, s(7.0), s(7.0)),
+            )
+        };
+
+        for (id, expected_scale) in [
+            (DisplayId(1), 1.0f32),
+            (DisplayId(2), 1.5),
+            (DisplayId(3), 2.0),
+        ] {
+            let screen = screens.by_id(id).unwrap();
+            let (extents, hidden) = frame(expected_scale);
+            let outer = opening_rect_in(
+                &screens,
+                content,
+                None,
+                None,
+                Some(id),
+                WindowLevel::Normal,
+                false,
+                frame,
+            )
+            .expect("target display resolves");
+            let client = inset(outer, extents);
+            assert_eq!(
+                client.right - client.left,
+                (content.width.0 * expected_scale).round() as i32,
+                "client width at {expected_scale}x"
+            );
+            assert_eq!(
+                client.bottom - client.top,
+                (content.height.0 * expected_scale).round() as i32,
+                "client height at {expected_scale}x"
+            );
+            let visible = inset(outer, hidden);
+            let left_margin = visible.left - screen.work.left;
+            let right_margin = screen.work.right - visible.right;
+            let top_margin = visible.top - screen.work.top;
+            let bottom_margin = screen.work.bottom - visible.bottom;
+            assert!(
+                (left_margin - right_margin).abs() <= 1,
+                "horizontally centered on {id:?}: left={left_margin}, right={right_margin}"
+            );
+            assert!(
+                (top_margin - bottom_margin).abs() <= 1,
+                "vertically centered on {id:?}: top={top_margin}, bottom={bottom_margin}"
+            );
+        }
+    }
+
+    #[test]
+    fn opening_rect_keep_size_preserves_oversized_content_while_default_clamps() {
+        // Secondary display: 1920x1080 at 150% -> 1280x680 point work area.
+        let work = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1020,
+        };
+        let screens = Screens::layout(vec![
+            test_screen(
+                1,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080,
+                },
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1040,
+                },
+                1.0,
+                true,
+            ),
+            test_screen(
+                2,
+                RECT {
+                    left: 1920,
+                    top: 0,
+                    right: 3840,
+                    bottom: 1080,
+                },
+                work,
+                1.5,
+                false,
+            ),
+        ]);
+        let oversized = size(px(1400.0), px(844.0));
+        let extents = (12, 46, 12, 12);
+        let hidden = (11, 0, 11, 11);
+        let frame = |_: f32| (extents, hidden);
+
+        let clamped_outer = opening_rect_in(
+            &screens,
+            oversized,
+            None,
+            None,
+            Some(DisplayId(2)),
+            WindowLevel::Normal,
+            false,
+            frame,
+        )
+        .unwrap();
+        let clamped_visible = inset(clamped_outer, hidden);
+        assert!(clamped_visible.left >= work.left && clamped_visible.right <= work.right);
+        assert!(clamped_visible.top >= work.top && clamped_visible.bottom <= work.bottom);
+        let clamped_client = inset(clamped_outer, extents);
+        assert!(clamped_client.right - clamped_client.left < (oversized.width.0 * 1.5) as i32);
+        assert!(clamped_client.bottom - clamped_client.top < (oversized.height.0 * 1.5) as i32);
+
+        let kept_outer = opening_rect_in(
+            &screens,
+            oversized,
+            None,
+            None,
+            Some(DisplayId(2)),
+            WindowLevel::Normal,
+            true,
+            frame,
+        )
+        .unwrap();
+        let kept_client = inset(kept_outer, extents);
+        assert_eq!(
+            kept_client.right - kept_client.left,
+            (oversized.width.0 * 1.5).round() as i32
+        );
+        assert_eq!(
+            kept_client.bottom - kept_client.top,
+            (oversized.height.0 * 1.5).round() as i32
+        );
+        let kept_visible = inset(kept_outer, hidden);
+        assert_eq!(
+            kept_visible.left, work.left,
+            "oversized window keeps its left edge on the display"
+        );
+        assert_eq!(
+            kept_visible.top, work.top,
+            "oversized window keeps its title bar on the display"
+        );
+    }
+
+    #[test]
+    fn keep_size_raises_max_track_size_and_preserves_oversized_window() {
+        use nsh_core::desktop::WindowRequest;
+
+        let Some(primary) = displays().into_iter().find(|d| d.primary) else {
+            return;
+        };
+        let scale = primary.scale_factor.max(1.0);
+        // SAFETY: plain system metric query.
+        let max_track_pt = unsafe { GetSystemMetrics(SM_CYMAXTRACK) } as f32 / scale;
+        let oversized_h = (primary.visible_bounds.size.height.0 + 300.0)
+            .max(max_track_pt + 120.0)
+            .ceil();
+        let client_height_pt = |hwnd: HWND| {
+            let mut client = RECT::default();
+            // SAFETY: plain query on a live test window with a local out value.
+            unsafe { GetClientRect(hwnd, &mut client) }.unwrap();
+            (client.bottom - client.top) as f32 / (window::dpi(hwnd) as f32 / 96.0)
+        };
+
+        let kept_app = crate::AppView::new(
+            None,
+            crate::AppOptions {
+                keep_size: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let kept_hwnd = kept_app.hwnd();
+        open_at(
+            kept_hwnd,
+            size(px(400.0), px(oversized_h)),
+            None,
+            None,
+            Some(primary.id),
+            true,
+        );
+        let after_open = client_height_pt(kept_hwnd);
+        assert!(
+            (after_open - oversized_h).abs() <= 1.0,
+            "keep_size open_at must preserve oversized height {oversized_h}, got {after_open}"
+        );
+        let taller_h = oversized_h + 100.0;
+        crate::shell::request(
+            kept_hwnd,
+            &WindowRequest::SetContentSize {
+                width: None,
+                height: Some(px(taller_h)),
+            },
+        );
+        let after_resize = client_height_pt(kept_hwnd);
+        assert!(
+            (after_resize - taller_h).abs() <= 1.0,
+            "keep_size SetContentSize must preserve oversized height {taller_h}, got {after_resize}"
+        );
+        // SAFETY: destroys the test's own window.
+        let _ = unsafe { DestroyWindow(kept_hwnd) };
+
+        let clamped_app = crate::AppView::new(None, Default::default()).unwrap();
+        let clamped_hwnd = clamped_app.hwnd();
+        open_at(
+            clamped_hwnd,
+            size(px(400.0), px(oversized_h)),
+            None,
+            None,
+            Some(primary.id),
+            false,
+        );
+        let clamped_open = client_height_pt(clamped_hwnd);
+        assert!(
+            clamped_open <= primary.visible_bounds.size.height.0 + 1.0,
+            "default open_at must clamp height to work area {}, got {clamped_open}",
+            primary.visible_bounds.size.height.0
+        );
+        crate::shell::request(
+            clamped_hwnd,
+            &WindowRequest::SetContentSize {
+                width: None,
+                height: Some(px(oversized_h)),
+            },
+        );
+        let clamped_resize = client_height_pt(clamped_hwnd);
+        assert!(
+            clamped_resize <= primary.visible_bounds.size.height.0 + 1.0,
+            "default SetContentSize must clamp height to work area {}, got {clamped_resize}",
+            primary.visible_bounds.size.height.0
+        );
+        // SAFETY: destroys the test's own window.
+        let _ = unsafe { DestroyWindow(clamped_hwnd) };
     }
 }

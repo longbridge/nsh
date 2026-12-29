@@ -1356,10 +1356,17 @@ define_class!(
             // where `input::enter` or `window::blocked`'s beep must not run, while
             // views in a window under a modal dialog still refuse first responder.
             let view = NshView(self.retain());
-            (self.is_window_root() || crate::input::is_key_stop(&view))
+            let root = self.is_window_root();
+            (root || crate::input::is_key_stop(&view))
                 && self
                     .root_surface(Self::unblocked_content_surface)
-                    .is_some_and(|s| !(crate::text_input::editing(&s) && clicking(self.mtm())))
+                    .is_some_and(|s| {
+                        !(crate::text_input::editing(&s) && clicking(self.mtm()))
+                            && !(root
+                                && arriving_press(self.mtm()).is_some_and(|event| {
+                                    crate::input::press_keeps_focus(&s, &view, &event)
+                                }))
+                    })
         }
 
         #[unsafe(method(becomeFirstResponder))]
@@ -2721,6 +2728,9 @@ impl ViewObj {
     }
 
     fn pointer(&self, event: &NSEvent) {
+        if is_mouse_down(event) {
+            ARRIVED.set(event.timestamp());
+        }
         #[cfg(feature = "dev")]
         {
             let surface = self.surface().or_else(|| self.ivars().upgrade_window());
@@ -3207,6 +3217,28 @@ fn clicking(mtm: MainThreadMarker) -> bool {
                     | NSEventType::OtherMouseDown
             )
         })
+}
+
+fn is_mouse_down(event: &NSEvent) -> bool {
+    matches!(
+        event.r#type(),
+        NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
+    )
+}
+
+thread_local! {
+    /// When the last press a view of ours was handed happened.
+    static ARRIVED: Cell<f64> = const { Cell::new(-1.0) };
+}
+
+/// The mouse press AppKit handles and has not handed to a view yet. It stays
+/// the application's current event afterwards, while windows are drawn and
+/// the app moves the focus.
+fn arriving_press(mtm: MainThreadMarker) -> Option<Retained<NSEvent>> {
+    SCRIPTED
+        .with_borrow(|e| e.clone())
+        .or_else(|| objc2_app_kit::NSApplication::sharedApplication(mtm).currentEvent())
+        .filter(|e| is_mouse_down(e) && e.timestamp() != ARRIVED.get())
 }
 
 /// Whether the event AppKit handles (or the test agent hands the window)
@@ -4484,6 +4516,9 @@ impl NshView {
                         b.removeFromSuperlayer();
                     });
                     self.ivars().box_paint.take();
+                    // The box drew what changed since: its view's layer has
+                    // the background from before it was a leaf.
+                    crate::decor::apply_after_leaf(self);
                 }
                 return;
             }
@@ -5085,6 +5120,17 @@ impl NshView {
             self.ivars().ns_frame.get()
         } else {
             self.ns().frame()
+        }
+    }
+
+    /// The view's bounds, in its own coordinates: [`NshView::view_frame`]'s
+    /// size for a leaf layer, whose `NSView` is never sized, and AppKit's
+    /// for a real `NSView`.
+    pub(crate) fn view_bounds(&self) -> NSRect {
+        if self.is_leaf_layer() {
+            NSRect::new(NSPoint::ZERO, self.view_frame().size)
+        } else {
+            self.ns().bounds()
         }
     }
 
@@ -7107,6 +7153,37 @@ mod tests {
         assert!(text.ivars().content.borrow().is_none());
         text.recycle(&mut spare, 0);
         assert!(spare.is_empty(), "no more than the limit");
+    }
+
+    #[test]
+    fn a_leaf_that_is_a_view_again_shows_the_background_it_got_meanwhile() {
+        // SAFETY: the views are in no window, and this test alone uses them.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let shown = |v: &NshView| {
+            let color = v.ns().layer().and_then(|l| l.backgroundColor());
+            color.expect("a background")
+        };
+        let background = |v: &NshView, color: nsh_core::Color| {
+            v.state_mut().style_box_mut().background_color = color;
+        };
+        let parent = NshView::new(mtm, 1, ViewKind::View);
+        // Made with a layer, as one that heard a press once.
+        let cell = NshView::new(mtm, 2, ViewKind::View);
+        background(&cell, nsh_core::Color::rgba(255, 0, 0, 255));
+        cell.restyle();
+        let red = shown(&cell);
+        cell.insert_before(&parent, None);
+        assert!(cell.is_leaf_layer());
+        background(&cell, nsh_core::Color::rgba(0, 0, 255, 255));
+        assert!(cell.apply_leaf_bg(), "its box alone is painted");
+
+        parent.materialize_leaves();
+        assert!(!cell.is_leaf_layer());
+        let other = NshView::new(mtm, 3, ViewKind::View);
+        background(&other, nsh_core::Color::rgba(0, 0, 255, 255));
+        other.restyle();
+        assert!(shown(&cell) == shown(&other));
+        assert!(shown(&cell) != red);
     }
 
     #[test]
