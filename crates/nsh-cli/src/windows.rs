@@ -839,12 +839,24 @@ fn inno_script(app: &InnoApp<'_>) -> anyhow::Result<String> {
         }
     }
     // Schemes and extensions are checked: no `'` in them.
+    let class = registry_name(app.id);
     for scheme in &app.schemes {
+        if nsh_core::url_scheme::is_shared_scheme(scheme) {
+            // The app's own ProgID, and the app among the default apps.
+            s.push_str(&format!(
+                concat!(
+                    "  if NshForget('{class}.{scheme}', '\\shell\\open\\command', Exe) then\n",
+                    "    RegDeleteValue(HKEY_CURRENT_USER, 'Software\\RegisteredApplications', '{class}');\n",
+                ),
+                class = class,
+                scheme = scheme,
+            ));
+            continue;
+        }
         s.push_str(&format!(
             "  NshForget('{scheme}', '\\shell\\open\\command', Exe);\n"
         ));
     }
-    let class = registry_name(app.id);
     for (n, file_type) in app.file_types.iter().enumerate() {
         let prog_id = format!("{class}.{}", n + 1);
         let forget = format!("NshForget('{prog_id}', '\\shell\\open\\command', Exe)");
@@ -1913,7 +1925,7 @@ mod tests {
                 { "name": "Note", "extensions": ["nshnote", "tar.gz"] },
                 { "name": "Folder", "contentTypes": ["public.folder"] },
             ]),
-            &["nsh-links", "links2"],
+            &["nsh-links", "links2", "mailto"],
         ))
         .unwrap();
         let step = &script[script
@@ -1924,6 +1936,8 @@ mod tests {
         let removes = [
             r"  NshForget('nsh-links', '\shell\open\command', Exe);",
             r"  NshForget('links2', '\shell\open\command', Exe);",
+            r"  if NshForget('com.example.o_hare_app.mailto', '\shell\open\command', Exe) then",
+            r"    RegDeleteValue(HKEY_CURRENT_USER, 'Software\RegisteredApplications', 'com.example.o_hare_app');",
             r"  if NshForget('com.example.o_hare_app.1', '\shell\open\command', Exe) then",
             "  begin",
             "    NshForgetExtension('.nshnote', 'com.example.o_hare_app.1');",

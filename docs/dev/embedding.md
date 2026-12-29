@@ -73,6 +73,8 @@
   core drops the links of other schemes and keeps the rest until the app listens (`UrlScheme.on("open")`,
   `next_url_scheme_open()`; a native module waiting for a link of one scheme, `next_url_scheme_open_for(scheme)`,
   takes those alone while it waits). Links are untrusted input: the app checks what they ask for, and nothing navigates on its own.
+  `mailto` is the one scheme of other apps it may name (`url_scheme::is_shared_scheme`): the user chooses who opens it, so a
+  backend adds the app to the choice and never takes the scheme (Windows: a ProgID and `RegisteredApplications`, `linking.rs`).
   A signed package embedded in another app claims no schemes: the embedding app owns them.
 - Handoff: `nsh.json` `"handoff": true` makes `nsh package` declare `<id>.url` in `NSUserActivityTypes` on macOS and
   iOS; the release runners turn it on when their bundle declares it (`nsh_platform_apple::handoff::declared`), and an
