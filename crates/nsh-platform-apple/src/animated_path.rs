@@ -9,7 +9,7 @@
 //! box that collapses or shrinks to a pill loses them on the way, so its
 //! animation gets both outlines with all that one can have.
 
-use std::{array, ffi::c_void, ptr::NonNull};
+use std::{array, ffi::c_void, iter, ptr::NonNull};
 
 use objc2_core_foundation::{CFRetained, CGPoint, Type};
 use objc2_core_graphics::{CGMutablePath, CGPath, CGPathElement, CGPathElementType};
@@ -17,10 +17,11 @@ use objc2_core_graphics::{CGMutablePath, CGPath, CGPathElement, CGPathElementTyp
 /// `from` and `to`, outlines of boxes, with the same segments for an
 /// animation between them: what one of them leaves out is there without
 /// length. `None` if they have the same ones already, as in a resize that
-/// keeps the corners, or if either has other shapes.
+/// keeps the corners, also from the middle of another one, or if either has
+/// other shapes.
 pub fn matched(from: &CGPath, to: &CGPath) -> Option<(CFRetained<CGPath>, CFRetained<CGPath>)> {
     let (from, to) = (elements(from), elements(to));
-    if from.iter().map(|e| e.kind).eq(to.iter().map(|e| e.kind)) {
+    if kinds(&from).eq(kinds(&to)) {
         return None;
     }
     let (mut from, mut to) = (outlines(&from)?, outlines(&to)?);
@@ -82,6 +83,18 @@ fn elements(path: &CGPath) -> Vec<Element> {
     // SAFETY: `visit` uses `v` only during the call.
     unsafe { CGPath::apply(Some(path), (&raw mut v).cast(), Some(visit)) };
     v.elements
+}
+
+/// The kinds of `elements`, with a straight curve as the line it is: Core
+/// Animation shows a line on its way as a curve, and moves one to the other.
+fn kinds(elements: &[Element]) -> impl Iterator<Item = CGPathElementType> {
+    let starts = iter::once(CGPoint::ZERO).chain(elements.iter().map(|e| e.points[2]));
+    starts.zip(elements).map(|(start, e)| match e.kind {
+        CGPathElementType::AddCurveToPoint if is_straight(start, e.points) => {
+            CGPathElementType::AddLineToPoint
+        }
+        kind => kind,
+    })
 }
 
 /// Whether the control points of a curve from `start` are on the line to its
@@ -466,6 +479,20 @@ mod tests {
         for (radius, continuous) in [(0.0, false), (12.0, false), (12.0, true)] {
             let card = |h| ring([200.0, h], [radius; 4], [1.0; 4], continuous);
             assert!(matched(&card(160.0), &card(80.0)).is_none());
+        }
+    }
+
+    /// Its lines are curves there, which Core Animation moves to lines.
+    #[test]
+    fn a_resize_that_keeps_the_corners_is_left_alone_midway() {
+        for (radius, continuous) in [(0.0, false), (12.0, false), (12.0, true)] {
+            let card = |h| ring([200.0, h], [radius; 4], [2.0; 4], continuous);
+            let midway = shown(&card(160.0), &card(120.0), 0.5);
+            for h in [60.0, 160.0] {
+                assert!(matched(&midway, &card(h)).is_none());
+            }
+            // Without its corners it still gets all segments.
+            assert!(matched(&midway, &card(2.0)).is_some());
         }
     }
 
