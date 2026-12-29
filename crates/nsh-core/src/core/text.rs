@@ -1122,6 +1122,8 @@ impl<M: TextEngine> Core<M> {
             .max_size
             .width
             .maybe_resolve(width, |_, _| 0.0)
+            // `width` at most also where its content does not wrap, as with a
+            // maximum of 100% of its own.
             .or(width.filter(|_| held))
             .map(|w| w.max(0.0));
         let fits = inline.style.size.width.is_auto() && (width.is_some() || max_w.is_some());
