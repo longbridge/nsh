@@ -90,6 +90,6 @@ test("items that load after a menu opened again leave the focus in its filter", 
   await app.type("id:filter", "a");
   await app.clock!.runFor(600);
   await app.waitFor("item last");
-  await app.keyboard.type("b");
+  await app.keyboard.press("b");
   await app.waitFor("Filter: ab");
 });
