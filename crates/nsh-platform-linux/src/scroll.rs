@@ -374,19 +374,22 @@ impl<'a> BarsInSight<'a> {
         Some((view, sight))
     }
 
-    /// The bars that are off when `moved` are the rows of one list, each a
-    /// scroll view or around a single one, as most often. `None` when they are
-    /// anything else.
+    /// Gives `place` the bars that are off when `moved` are the rows of one
+    /// list, each a scroll view or around a single one, as most often. `None`
+    /// when they are anything else, maybe after some.
     ///
     /// What a row leaves in sight is not kept in `around`: written there one
     /// edge at a time and read back at once, it made the CPU wait longer than
     /// all the rest takes.
-    fn off_in_rows(&mut self, moved: &[NodeId]) -> Option<Vec<(NshView, Point<Points>)>> {
+    fn off_in_rows(
+        &mut self,
+        moved: &[NodeId],
+        place: impl Fn(&NshView, Point<Points>),
+    ) -> Option<()> {
         let views = self.views;
         let list_id = views.get(moved.first()?)?.parent_id()?;
         let (list, in_list) = self.inside(list_id)?;
         let list = list.state();
-        let mut off = Vec::new();
         for &id in moved {
             let row = views.get(&id)?;
             if row.parent_id() != Some(list_id) {
@@ -409,11 +412,12 @@ impl<'a> BarsInSight<'a> {
                 };
                 (scroll, shift)
             };
+            drop(state);
             if let Some(shift) = shift {
-                off.push((scroll.clone(), shift));
+                place(scroll, shift);
             }
         }
-        Some(off)
+        Some(())
     }
 }
 
@@ -508,42 +512,31 @@ fn pin_bars_under(surface: &Surface, moved: &[NodeId]) {
     if moved.is_empty() {
         return;
     }
-    let off = match surface.mounter.try_borrow() {
-        Ok(mounter) => bars_off_under(surface, &mounter.views, moved),
-        Err(_) => return,
+    let Ok(mounter) = surface.mounter.try_borrow() else {
+        return;
     };
-    for (view, shift) in off {
-        pin_cells(surface, &view, Some(shift));
-    }
-}
-
-/// The scroll views at and under `moved` whose bars are off, and where each
-/// goes.
-fn bars_off_under(
-    surface: &Surface,
-    views: &FxHashMap<NodeId, NshView>,
-    moved: &[NodeId],
-) -> Vec<(NshView, Point<Points>)> {
+    let views = &mounter.views;
     let mut sight = BarsInSight::new(views);
-    let mut off = Vec::new();
+    // At once: where a bar is says nothing about what is in sight.
+    let place = |view: &NshView, shift| pin_cells(surface, view, Some(shift));
     let view = |id: &NodeId| views.get(id);
     let bars = surface.moved_bars.borrow();
     // Fewer bars than rows: most rows hold a scroll view without one.
     let mut few = bars.few(moved.len() / 4);
     if few.is_none() {
-        if let Some(off) = sight.off_in_rows(moved) {
-            return off;
+        if sight.off_in_rows(moved, place).is_some() {
+            return;
         }
         few = bars.few(moved.len());
     }
     let mut look = |view: &NshView| {
         if let Some(shift) = sight.off(view) {
-            off.push((view.clone(), shift));
+            place(view, shift);
         }
     };
     if let Some(bars) = few {
         bars.iter().filter_map(view).for_each(look);
-        return off;
+        return;
     }
     let mut around: Vec<&NshView> = moved.iter().filter_map(view).collect();
     MovedBars::outermost(moved, &mut around, |v| v.id(), |v| view(&v.parent_id()?));
@@ -557,7 +550,6 @@ fn bars_off_under(
         }
         visit_nested_scrolls(around, &mut look);
     }
-    off
 }
 
 /// Pins again the sticky cells of the scroll views whose cells stick an
