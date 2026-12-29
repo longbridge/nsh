@@ -37,6 +37,7 @@ on:
       - "crates/nsh-platform-apple/**"
       - "crates/nsh-platform-ios/**"
       - "crates/nsh-platform-macos/**"
+      - "crates/nsh-platform-windows/**"
       - "crates/xtask/**"
       - "examples/counter/**"
       - "examples/gallery/**"
