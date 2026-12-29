@@ -49,6 +49,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use block2::RcBlock;
 use crossbeam_channel::{Receiver, Sender};
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 use nsh_core::{EventKind, EventPayload, MountBatch, MountItem, NodeId, Points, ROOT_ID, Size};
@@ -60,7 +61,7 @@ use nsh_platform_apple::core_text::DeviceScale;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol};
+use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
 use objc2_quartz_core::{CADisplayLink, CATransaction};
 use rustc_hash::FxHashMap;
 
@@ -413,6 +414,11 @@ pub(crate) struct Surface {
     pub(crate) handoff: RefCell<Option<nsh_platform_apple::handoff::Activity>>,
     /// JS asked for a display frame.
     js_frame: Cell<bool>,
+    /// Display-link ticks to stay unpaused after dispatching `js_frame` to the
+    /// engine thread so active `next_frame`/`requestAnimationFrame` loops do
+    /// not pause/unpause `CADisplayLink` on every frame (which resets ProMotion
+    /// cadence and causes 80 Hz / 21 ms stutters).
+    js_frame_grace: Cell<u8>,
     /// Batches that arrived while animations run, and what came after
     /// them, applied at the start of the next frames
     /// ([`Surface::apply_queued`]).
@@ -639,6 +645,7 @@ impl Surface {
             launch_links: RefCell::new(Vec::new()),
             handoff: RefCell::new(None),
             js_frame: Cell::new(false),
+            js_frame_grace: Cell::new(0),
             queued: RefCell::default(),
             frame_callbacks: RefCell::default(),
             background_frames: Cell::new(0),
@@ -1600,7 +1607,9 @@ impl Surface {
                 self.keep_deadline();
             }
             if self.perf.borrow().is_none() {
-                if let Some(link) = self.link.borrow().as_ref() {
+                if self.js_frame_grace.get() == 0
+                    && let Some(link) = self.link.borrow().as_ref()
+                {
                     link.link.setPaused(true);
                 }
                 return;
@@ -1941,7 +1950,12 @@ impl Surface {
             return;
         };
         if !self.wants_frames() && self.perf.borrow().is_none() {
-            current.link.setPaused(true);
+            let grace = self.js_frame_grace.get();
+            if grace > 0 {
+                self.js_frame_grace.set(grace - 1);
+            } else {
+                current.link.setPaused(true);
+            }
         } else {
             self.follow_screen(current);
             self.update_frame_rate(current, false);
@@ -2037,6 +2051,7 @@ impl Surface {
             }
         }
         if self.js_frame.replace(false) {
+            self.js_frame_grace.set(2);
             self.control(|c| c.frame());
         }
         // A batch changes more than moves count (clips, deletions); else
@@ -2209,6 +2224,17 @@ pub(crate) fn quiet<R>(f: impl FnOnce() -> R) -> R {
     let r = f();
     CATransaction::commit();
     r
+}
+
+/// Runs `f` from the main run loop once the batch being applied is done, in
+/// the order asked. For what AppKit animates before its call returns (a
+/// sheet that opens): in the batch's transaction ([`quiet`]) no frame of it
+/// reaches the screen.
+pub(crate) fn after_batch(f: impl Fn() + 'static) {
+    // SAFETY: an immutable constant of Foundation.
+    let modes = NSArray::from_slice(&[unsafe { NSRunLoopCommonModes }]);
+    // SAFETY: the block runs on the main thread, where it was made.
+    unsafe { NSRunLoop::mainRunLoop().performInModes_block(&modes, &RcBlock::new(f)) };
 }
 
 /// How many milliseconds the timer that keeps deadline `at` waits

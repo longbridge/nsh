@@ -179,7 +179,7 @@ impl TextTree for Views {
 
     fn children(&self, view: &NshView, out: &mut Vec<(NshView, Bounds<Points>)>) {
         for child in view.child_views() {
-            let frame = child.ns().frame();
+            let frame = child.view_frame();
             let frame = bounds(
                 point(Points(frame.origin.x as f32), Points(frame.origin.y as f32)),
                 size(
