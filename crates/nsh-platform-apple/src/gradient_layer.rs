@@ -25,8 +25,8 @@ use crate::{canvas_colors::srgb, generations::Generations, rgba};
 /// evenly over the gradient's line however long it is.
 const COLORS: CGFloat = 256.0;
 
-/// The most pixels of a line's picture: a texture's longest side.
-const MAX_PIXELS: CGFloat = 16_384.0;
+/// The most pixels of a line's picture: a texture has at most 16,384 on a side.
+const MAX_PIXELS: CGFloat = 16_000.0;
 
 type Stop = (Color, Percentage);
 
@@ -251,19 +251,22 @@ fn draw_picture(
 /// screen, has: as many where a band is so narrow that its place among them
 /// shows, or a stop is in points. Those are often on the edge of a pixel, which
 /// other pixels blur, and move along the line in every resize. Else a few more,
-/// up to twice as many, so that a box keeps its picture while it is resized:
-/// a new one takes longer to commit than the colors of a gradient layer.
+/// so that a box keeps its picture for most of a resize: a new one takes longer
+/// to commit than the colors of a gradient layer.
 fn picture_pixels(gradient: &Gradient, stops: &[Stop], pixels: CGFloat) -> u32 {
     let is_narrow = |s: &[Stop]| {
         let width = (s[1].1.0 - s[0].1.0) as CGFloat * pixels;
         width > 0.0 && width < 8.0
     };
     let is_exact = gradient.has_lengths() || stops.windows(2).any(is_narrow);
-    match pixels as u32 {
-        pixels if is_exact => pixels,
-        pixels @ ..=2048 => pixels.next_power_of_two(),
-        pixels => pixels.next_multiple_of(2048),
+    let pixels = pixels as u32;
+    if is_exact {
+        return pixels;
     }
+    // Each percent has five of 500, so an edge at a whole one stays sharp. And
+    // 4096, to which powers of two go, fill a page of memory: such a picture
+    // takes Core Animation half again as long to commit as one of 4000.
+    pixels.next_multiple_of(500)
 }
 
 thread_local! {
@@ -296,13 +299,7 @@ impl Pictures {
             if is_back {
                 line.as_chunks_mut::<4>().0.reverse();
             }
-            // Core Animation commits a picture that almost fills a page of
-            // memory at a fifth more than one of two rows, which does not.
-            let rows = if (3072..4096).contains(&pixels) { 2 } else { 1 };
-            if rows == 2 {
-                line.extend_from_within(..);
-            }
-            rgba::premultiplied(pixels, rows, line, &colors.space)
+            rgba::premultiplied(pixels, 1, line, &colors.space)
         })
     }
 }
@@ -718,11 +715,11 @@ mod tests {
         assert_ne!(shown(&second, 300.0, 60.0), image, "along the line");
     }
 
-    /// The columns and the rows of a picture.
-    fn pixels_of(image: &AnyObject) -> (usize, usize) {
+    /// How many pixels a picture has along the line.
+    fn pixels_of(image: &AnyObject) -> usize {
         // SAFETY: a CGImage, as the contents of these layers are.
         let image = unsafe { &*std::ptr::from_ref(image).cast::<CGImage>() };
-        (CGImage::width(Some(image)), CGImage::height(Some(image)))
+        CGImage::width(Some(image))
     }
 
     /// Else the lines would be of uneven widths, and the stripes, which are on
@@ -739,7 +736,7 @@ mod tests {
             ..lines.clone()
         };
         let g = CAGradientLayer::new();
-        for (width, pixels) in [(1300.0, (2600, 1)), (1920.0, (3840, 2))] {
+        for (width, pixels) in [(1300.0, 2600), (1920.0, 3840)] {
             for gradient in [&lines, &stripes] {
                 set_colors(&g, gradient, CGSize::new(width, 40.0), 1.0, 2.0);
                 assert_eq!(pixels_of(&contents(&g)), pixels, "{width}");
@@ -753,17 +750,17 @@ mod tests {
         let bands = linear(90.0, &[(RED, 0.5), (BLUE, 0.5), (BLUE, 0.6), (RED, 0.6)]);
         let g = CAGradientLayer::new();
         for (width, pixels) in [
-            (1920.0, Some(4096)),
-            (1200.0, Some(4096)),
-            (128.5, Some(512)),
-            (128.0, Some(512)),
-            (64.5, Some(512)),
+            (1920.0, Some(4000)),
+            (1200.0, Some(2500)),
+            (128.5, Some(500)),
+            (128.0, Some(1000)),
+            (64.5, Some(500)),
             (64.0, None),
             (0.0, None),
         ] {
             let size = CGSize::new(width, 40.0);
             set_colors(&g, &bands, size, 1.0, 2.0);
-            let drawn = (made_of(&g) != Drawn::Colors).then(|| pixels_of(&contents(&g)).0);
+            let drawn = (made_of(&g) != Drawn::Colors).then(|| pixels_of(&contents(&g)));
             assert_eq!(drawn, pixels, "{width}");
         }
     }
