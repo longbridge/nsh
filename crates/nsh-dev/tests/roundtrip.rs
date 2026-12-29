@@ -544,6 +544,51 @@ fn a_test_session_asks_its_host_for_steps_and_hears_their_outcomes() {
 }
 
 #[test]
+fn a_step_is_answered_as_soon_as_the_host_took_it() {
+    use nsh_dev::protocol::{StepOutcome, TestStep};
+
+    const STEPS: usize = 50;
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    server.test_session();
+    let url = format!("ws://{}{WS_PATH}", server.local_addr());
+    let (tx, taken) = mpsc::channel();
+    let client = DevClient::start(url, stepping_host("tester", "bc-1", false), move |event| {
+        if let DevEvent::Step { id, .. } = event {
+            let _ = tx.send(id);
+        }
+    })
+    .unwrap();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while !server.has_tester() {
+        assert!(std::time::Instant::now() < deadline, "the host never came");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let client = &client;
+    let median = std::thread::scope(|scope| {
+        // As a test agent, on a thread of its own.
+        scope.spawn(move || {
+            for _ in 0..STEPS {
+                let id = taken.recv_timeout(TIMEOUT).expect("a step");
+                let value = serde_json::Value::Null;
+                client.step_done(id, StepOutcome::Done { value });
+            }
+        });
+        let mut times = [Duration::ZERO; STEPS];
+        for time in &mut times {
+            let started = std::time::Instant::now();
+            server
+                .step(TestStep::Texts { selector: None }, TIMEOUT)
+                .unwrap();
+            *time = started.elapsed();
+        }
+        times.sort();
+        times[STEPS / 2]
+    });
+    // An answer that waits for the client's read to give up takes 15 ms.
+    assert!(median < Duration::from_millis(10), "{median:?}");
+}
+
+#[test]
 fn a_step_taken_after_a_build_is_published_reaches_the_host_after_it() {
     use nsh_dev::protocol::{StepOutcome, TestStep};
 

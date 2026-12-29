@@ -466,6 +466,17 @@ in. The window that would have the keyboard is kept in `window.rs` ("Running in 
 their caret, the agent's keys go to it, and `WindowState.focused` and `closeOnBlur` follow it. `lifecycle()` stays
 `inactive`.
 
+`nsh test` also passes `--display` (the display `nsh test --display` names, 1-based, else `secondary`) and
+`--keep-window-size` (`AppOptions::display`, `WindowDisplay`, `AppOptions::keep_size`). `Screens::resolve`
+(`window_state/screens.rs`) maps `WindowDisplay::Index` to the 0-based monitor list (primary at index `0`) and
+`WindowDisplay::Secondary` to the first non-primary monitor that does not overlap the primary monitor's bounds, falling
+back to the primary monitor when none exists. Both `place_main_window` (`app.rs`) and `<Window>` placement
+(`app_window.rs`) center windows without an explicit position, display, parent-centered dialog owner or restored
+placement on the resolved host display, using `place_at` (`PLACING` guard) so cross-DPI moves are not double-scaled by
+`WM_DPICHANGED`. With `keep_size`, `opening_rect_in`, `open_in_work_area`, `shell::set_content_size` and
+`WM_GETMINMAXINFO` (`ptMaxTrackSize`) preserve the requested content size even when it exceeds the target display's work
+area, keeping the top-left corner inside the work area when centering.
+
 ```sh
 target\debug\nsh test examples\gallery --target windows
 echo 'await app.screenshot("a.png"); await app.press("label:Navigation"); await app.screenshot("b.png")' | target\debug\nsh test examples\gallery\App.tsx --target windows

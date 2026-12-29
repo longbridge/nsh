@@ -531,6 +531,8 @@ Things that were found the hard way. Read the section of the area you change bef
   the modals the app still shows that went along. A dismissal still waiting for another transition to end counts as
   leaving too. A modal also leaves with the subtree it is in, not only when its own node is removed, and reports its
   close (`onClose`) once gone, also when its node was released in the same batch (as JS does when the app closes it).
+  That batch deletes its content before UIKit starts to move it, so `Mounter::keep_leaving_modals` keeps the views until
+  the modal is gone; without it an empty sheet slides down. `tests/sheet/Leaving.test.tsx` checks it (`nsh test --target ios`).
 
 - **iOS, presses near the top of the window**: UIKit attaches tap recognizers to the window that skip `UIControl`s, and a
   press is a gesture recognizer, not a control. On iOS 26+ the window's `_UIDoubleTapInteraction` (a single-tap
