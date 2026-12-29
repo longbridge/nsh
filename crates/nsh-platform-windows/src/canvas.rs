@@ -62,9 +62,7 @@ use nsh_core::{
     },
     geometry::{Percentage, Radians, point, size},
 };
-pub(crate) use offscreen::{
-    cancel_surface as cancel_offscreen, encode_png_source, render as render_offscreen,
-};
+pub(crate) use offscreen::{cancel_surface as cancel_offscreen, render as render_offscreen};
 use rustc_hash::FxHashMap;
 use windows::{
     Win32::Graphics::{

@@ -1299,23 +1299,6 @@ impl Surface {
         self.control(|c| c.dispatch_event(id, kind, payload));
     }
 
-    /// [`Self::event`] with a payload that takes long to make: made on the
-    /// engine's thread, in the event's turn
-    /// ([`nsh_engine::EngineControl::dispatch_event_with`]).
-    pub(crate) fn event_with(
-        &self,
-        id: NodeId,
-        kind: EventKind,
-        payload: impl FnOnce() -> EventPayload + Send + 'static,
-    ) {
-        #[cfg(test)]
-        if self.recorded_events.borrow().is_some() {
-            self.event(id, kind, payload());
-            return;
-        }
-        self.control(|c| c.dispatch_event_with(id, kind, payload));
-    }
-
     /// A queue as an engine's ([`Surface::start`]'s sink) for a test
     /// without one: what it is sent wakes the window and is drained there.
     #[cfg(test)]

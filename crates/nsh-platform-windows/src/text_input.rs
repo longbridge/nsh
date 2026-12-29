@@ -5554,40 +5554,37 @@ fn paste(surface: &Surface, view: &NshView, input: &InputState) {
     }
     let text = crate::system::clipboard_text();
     let mut paste = nsh_core::PasteEvent::new(text.unwrap_or_default());
-    let mut picture = None;
     if view.state().events.contains(EventKind::Paste) {
         paste.html = crate::system::clipboard_html().unwrap_or_default();
-        (paste.uris, picture) = crate::system::clipboard_paste_files();
+        let (uris, image) = crate::system::clipboard_paste_files();
+        paste.uris = uris;
+        if let Some(image) = image {
+            paste.files.push(nsh_core::PastedFile::image(image));
+        }
     }
-    paste_content(surface, view, input, paste, picture);
+    paste_content(surface, view, input, paste);
 }
 
 /// Pastes `paste` into `view` as the user's paste of it does: reports it
-/// (`onPaste`) if the app listens, with `picture` among its files, then
-/// inserts its text as `pasteBehavior` says. Nothing happens in a read-only
-/// field or during an IME composition.
-///
-/// The picture's file is made on the engine's thread, in the event's turn:
-/// a bitmap is compressed, which would hold the window for many frames
-/// here. The event keeps its place before the `onChange` of the text
-/// inserted below and before the keys typed after it.
+/// (`onPaste`) if the app listens, then inserts its text as
+/// `pasteBehavior` says. Nothing happens in a read-only field or during an
+/// IME composition.
 fn paste_content(
     surface: &Surface,
     view: &NshView,
     input: &InputState,
-    mut paste: nsh_core::PasteEvent,
-    picture: Option<crate::system::ClipboardPicture>,
+    paste: nsh_core::PasteEvent,
 ) {
     if !can_paste(input) {
         return;
     }
     let text = paste.text.clone();
     if view.state().events.contains(EventKind::Paste) {
-        surface.event_with(view.id(), EventKind::Paste, move || {
-            let file = picture.and_then(crate::system::ClipboardPicture::into_png);
-            paste.files.extend(file.map(nsh_core::PastedFile::image));
-            EventPayload::Paste(Box::new(paste))
-        });
+        surface.event(
+            view.id(),
+            EventKind::Paste,
+            EventPayload::Paste(Box::new(paste)),
+        );
     }
     if input.config.borrow().paste_behavior != nsh_core::PasteBehavior::Insert {
         return;
@@ -5615,7 +5612,7 @@ pub(crate) fn paste_focused(
     if !input.config.borrow().editable {
         return Err("the focused input is read-only".into());
     }
-    paste_content(surface, &view, &input, content, None);
+    paste_content(surface, &view, &input, content);
     Ok(())
 }
 
@@ -10852,7 +10849,7 @@ mod tests {
         assert!(key(&surface, &ctrl_v));
         assert!(key(&surface, &shift_insert));
         paste(&surface, &view, &input);
-        paste_content(&surface, &view, &input, PasteEvent::new("CLIP"), None);
+        paste_content(&surface, &view, &input, PasteEvent::new("CLIP"));
         assert!(surface.take_events().is_empty());
         assert_eq!(input.text(), "abc");
 
@@ -10869,7 +10866,7 @@ mod tests {
         assert!(key(&surface, &ctrl_v));
         assert!(key(&surface, &shift_insert));
         paste(&surface, &view, &input);
-        paste_content(&surface, &view, &input, PasteEvent::new("CLIP"), None);
+        paste_content(&surface, &view, &input, PasteEvent::new("CLIP"));
 
         let items = edit_menu_items(&view, &[EditAction::Copy, EditAction::Paste]);
         let paste_item = items.iter().find_map(|item| match item {
@@ -10900,7 +10897,7 @@ mod tests {
         assert_eq!(input.text(), "aXc");
         surface.take_events();
 
-        paste_content(&surface, &view, &input, PasteEvent::new("CLIP"), None);
+        paste_content(&surface, &view, &input, PasteEvent::new("CLIP"));
         assert_eq!(input.text(), "aXCLIPc");
         let events = surface.take_events();
         assert!(events.iter().any(|(ev_id, kind, payload)| {

@@ -2657,68 +2657,6 @@ fn pasted_files_past_the_inputs_limit_reach_js_unread() {
     assert!(batches.iter().any(|b| shows(b, wanted)), "{wanted}");
 }
 
-const SLOW_PASTE: &str = r#"import { mount, signal, Text, View } from "nsh";
-import { Input } from "nsh/base";
-
-const heard = signal("");
-const hear = (what) => heard.update((h) => `${h} ${what}`);
-
-mount(() => (
-  <View>
-    <Input
-      onPaste={(e) => hear(`paste:${e.files.map((f) => f.type)}`)}
-      onChange={(e) => hear(`change:${e.value}`)}
-    />
-    <Text>{`heard${heard()}`}</Text>
-  </View>
-));
-"#;
-
-/// A pasted bitmap is compressed on the engine's thread, not the platform's,
-/// and what the platform sends meanwhile (the change the paste makes, the keys
-/// after it) is still heard after the paste.
-#[test]
-fn a_payload_made_on_the_engines_thread_keeps_the_events_order() {
-    let (engine, rx) = start(SLOW_PASTE);
-    let control = engine.control();
-    let mut field = None;
-    until(&rx, |batch| {
-        field = field.or(batch.items.iter().find_map(|item| match item {
-            MountItem::Input { id, .. } => Some(*id),
-            _ => None,
-        }));
-        field.is_some()
-    });
-    let field = field.expect("the field");
-    // Held until everything after it was sent: sending did not wait for it.
-    let (go, held) = std::sync::mpsc::channel::<()>();
-    let (tx, made_on) = std::sync::mpsc::channel();
-    control.dispatch_event_with(field, EventKind::Paste, move || {
-        held.recv_timeout(std::time::Duration::from_secs(5))
-            .expect("the platform's thread went on");
-        tx.send(std::thread::current().id()).unwrap();
-        let mut paste = nsh_core::PasteEvent::new("");
-        let png = b"\x89PNG\r\n\x1a\n".to_vec();
-        paste.files = vec![nsh_core::PastedFile::image(png)];
-        EventPayload::Paste(Box::new(paste))
-    });
-    for (text, count) in [("a", 1), ("ab", 2)] {
-        control.dispatch_event(
-            field,
-            EventKind::ChangeText,
-            EventPayload::Text {
-                text: text.into(),
-                count,
-            },
-        );
-    }
-    go.send(()).unwrap();
-    let wanted = "heard paste:image/png change:a change:ab";
-    let batches = until(&rx, |batch| shows(batch, wanted));
-    assert!(batches.iter().any(|b| shows(b, wanted)), "{batches:?}");
-    assert_ne!(made_on.recv().unwrap(), std::thread::current().id());
-}
-
 const PICK: &str = r#"import { mount, signal, Text } from "nsh";
 import { Picker } from "nsh";
 

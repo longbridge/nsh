@@ -1653,6 +1653,42 @@ mod tests {
         AskedOrientations, alert_tint, alert_tint_color, observe_memory, page_orientations,
     };
 
+    /// The files a pasteboard held as data are copied in their order, each
+    /// into a directory of its own, so that two of one name are both there.
+    #[test]
+    fn files_held_as_data_are_copied_in_order() {
+        use objc2_foundation::{NSData, NSString, NSURL};
+
+        let files: [(&str, &[u8]); 3] = [
+            ("report.pdf", b"%PDF-1.4 first"),
+            ("notes.csv", b"a,b\n1,2\n"),
+            ("notes.csv", b"c,d\n3,4\n"),
+        ];
+        let held: Vec<super::HeldFile> = files
+            .iter()
+            .map(|(name, bytes)| super::HeldFile {
+                name: (*name).to_owned(),
+                data: NSData::with_bytes(bytes),
+            })
+            .collect();
+        let paths: Vec<std::path::PathBuf> = super::write_files(&held)
+            .iter()
+            .map(|url| {
+                let url = NSURL::URLWithString(&NSString::from_str(url)).expect("a file URL");
+                url.path().expect("a path").to_string().into()
+            })
+            .collect();
+        assert_eq!(paths.len(), files.len());
+        for (path, (name, bytes)) in paths.iter().zip(files) {
+            assert!(path.ends_with(name), "{path:?}");
+            assert_eq!(std::fs::read(path).expect("the copy"), bytes);
+        }
+        assert_ne!(paths[1], paths[2]);
+        if let Some(drop) = paths[0].parent().and_then(|item| item.parent()) {
+            let _ = std::fs::remove_dir_all(drop);
+        }
+    }
+
     /// Each view's orientations are its own: the last to ask decides, and
     /// one that goes leaves the others' in force, or the host's.
     #[test]
