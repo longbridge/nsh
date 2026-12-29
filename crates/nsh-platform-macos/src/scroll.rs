@@ -2789,7 +2789,7 @@ impl<'a> BarsInSight<'a> {
         }
         self.around.truncate(shared);
         while let Some(v) = self.up.pop() {
-            let mut sight = self.into_child(v);
+            let mut sight = self.sight_in(v);
             let state = v.state();
             if let Some([left, top, right, bottom]) = &mut sight
                 && state.clips_at(true)
@@ -2800,12 +2800,12 @@ impl<'a> BarsInSight<'a> {
             }
             self.around.push((v, sight));
         }
-        self.into_child(view)
+        self.sight_in(view)
     }
 
     /// The part in sight of the last of `around`, in its child `child`'s
     /// coordinates.
-    fn into_child(&self, child: &NshView) -> Option<[f32; 4]> {
+    fn sight_in(&self, child: &NshView) -> Option<[f32; 4]> {
         let Some((parent, sight)) = self.around.last() else {
             return Some([f32::MIN, f32::MIN, f32::MAX, f32::MAX]);
         };
