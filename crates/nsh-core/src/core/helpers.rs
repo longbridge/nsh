@@ -650,6 +650,9 @@ pub(super) struct LaidOut {
     pub(super) shares: bool,
     /// The margins its style sets are others than its last layout had.
     pub(super) margins_changed: bool,
+    /// The width its content gives its box where there is room for it, without
+    /// its margins; 0 where its content gives it none.
+    pub(super) natural_width: f32,
 }
 
 /// How an attachment stands in its line ([`Core::attachments_in_line`]).

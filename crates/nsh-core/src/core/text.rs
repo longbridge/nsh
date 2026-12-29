@@ -987,7 +987,7 @@ impl<M: TextEngine> Core<M> {
         }
         let (block_id, created, block_layout) = (block.id, block.created, block.layout);
         let hidden = created && self.displays_none(key);
-        let width = block_layout.and_then(|l| self.text_cx(l).attachment_width);
+        let mut width = block_layout.and_then(|l| self.text_cx(l).attachment_width);
         let old = self.nodes[key as usize]
             .rare
             .as_deref_mut()
@@ -1010,21 +1010,22 @@ impl<M: TextEngine> Core<M> {
             let dirty = self.layout.dirty(layout);
             if dirty {
                 let before = self.layout.unrounded_layout(layout).margin;
-                self.layout_attachment(a, layout, width);
-                let now = self.layout.unrounded_layout(layout).margin;
-                if now != before {
+                let laid = self.layout_attachment(a, layout, width);
+                unplaced |= created && self.layout.unrounded_layout(layout).margin != before;
+                if width.is_some()
+                    && let Some(l) = block_layout
+                    && self.text_cx(l).attachments_fit
+                    && self.is_squeezed(layout, &laid)
+                    && self.layout.width_from_content(l)
+                {
+                    // What is around the text did not cut its views, and the
+                    // width it got from what was in it is no limit to what is
+                    // in it now: they are fitted again in the one it then has.
+                    self.text_cx(l).attachment_width = None;
+                    width = None;
+                    self.layout_attachment(a, layout, None);
+                    // Also where the text comes out as it was.
                     unplaced |= created;
-                    // A text sized by the view was as wide as it was with its
-                    // old margins, which wider ones would take from the view:
-                    // it is fitted again in the width the text then has.
-                    if now.horizontal_axis_sum() > before.horizontal_axis_sum()
-                        && width.is_some()
-                        && let Some(l) = block_layout
-                        && self.layout.style(l).size.width.is_auto()
-                    {
-                        self.text_cx(l).attachment_width = None;
-                        self.layout_attachment(a, layout, None);
-                    }
                 }
             }
             if created && (dirty || new) {
@@ -1064,22 +1065,23 @@ impl<M: TextEngine> Core<M> {
         let Some(l) = self.nodes[key as usize].layout else {
             return false;
         };
-        let fitted = self.attachments_fitted.contains(&key);
         let cx = self.text_cx(l);
-        if fitted {
+        let last = cx.attachment_width.replace(width);
+        if last == Some(width) {
+            return false;
+        }
+        if !self.attachments_fitted.contains(&key) {
+            self.attachments_fitted.push(key);
+        } else if last.is_some() {
             // Fitted once in this commit, the text took another width from
             // them: sized by its content, its attachments by its width (a
             // cyclic percentage). That width is the one they settle in, or
             // each later layout of the text would fit them again and widen
-            // it again.
-            cx.attachment_width = Some(width);
+            // it again. Not where a later round let them take their own widths
+            // again (`update_attachments`).
             return false;
         }
-        if cx.attachment_width == Some(width) {
-            return false;
-        }
-        cx.attachment_width = Some(width);
-        self.attachments_fitted.push(key);
+        let mut fit = true;
         let attached = self.nodes[key as usize]
             .rare
             .as_deref_mut()
@@ -1096,6 +1098,7 @@ impl<M: TextEngine> Core<M> {
             let before = placed(self.layout.unrounded_layout(layout));
             let laid = self.layout_attachment(a, layout, Some(width));
             let now = placed(self.layout.unrounded_layout(layout));
+            fit &= !self.is_squeezed(layout, &laid);
             let size = |(at, size)| rounded_size(at, size, ratio);
             if laid.margins_changed || now != before && size(now) != size(before) {
                 resized = true;
@@ -1110,6 +1113,7 @@ impl<M: TextEngine> Core<M> {
             }
         }
         self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
+        self.text_cx(l).attachments_fit = fit;
         resized = resized || moved && self.baselines_moved(key, l);
         if resized {
             // Mounted also where the text comes out equal, as when a view gives
@@ -1172,7 +1176,16 @@ impl<M: TextEngine> Core<M> {
             let before = self.layout.unrounded_layout(layout).margin;
             (before, self.inline_margin(layout, width))
         });
-        if !fits || !self.fit_attachment_box(layout, width, margins.map(|m| m.1), max_w) {
+        let mut natural_width = 0.0;
+        if !fits
+            || !self.fit_attachment_box(
+                layout,
+                width,
+                margins.map(|m| m.1),
+                max_w,
+                &mut natural_width,
+            )
+        {
             // It takes all that its margins leave: those its line keeps, where
             // the layout takes them between pixels.
             let space = match margins {
@@ -1196,7 +1209,17 @@ impl<M: TextEngine> Core<M> {
         LaidOut {
             shares,
             margins_changed: margins.is_some_and(|(before, now)| before != now.kept),
+            natural_width,
         }
+    }
+
+    /// Whether an attachment is narrower in the width it was laid out in than
+    /// its content makes it: a text that wraps is as wide as its longest line,
+    /// so it need not fill that width.
+    fn is_squeezed(&self, layout: LayoutId, laid: &LaidOut) -> bool {
+        // By less, additions of its widths were rounded.
+        const LESS: f32 = 0.01;
+        self.layout.unrounded_layout(layout).size.width + LESS < laid.natural_width
     }
 
     /// The size of the box of an attachment, rounded as [`Self::rounded_layout`]
@@ -1220,13 +1243,15 @@ impl<M: TextEngine> Core<M> {
     /// content, as an `inline-block` does: at its max-content width where that
     /// fits in what its margins leave of its text's content width `width` and
     /// in its maximum `max_w`. Returns false if it does not fit in the former:
-    /// its box then takes all of that, and its content wraps.
+    /// its box then takes all of that, and its content wraps. Sets
+    /// `natural_width` ([`LaidOut::natural_width`]).
     fn fit_attachment_box(
         &mut self,
         layout: LayoutId,
         width: Option<f32>,
         margin: Option<InlineMargin>,
         max_w: Option<f32>,
+        natural_width: &mut f32,
     ) -> bool {
         use taffy::{MaybeResolve, ResolveOrZero};
 
@@ -1235,6 +1260,7 @@ impl<M: TextEngine> Core<M> {
         let inside_x = margin.map_or(0.0, |m| if m.inside { m.laid_x } else { 0.0 });
         self.layout_root(layout, attachment_space(None));
         let laid_width = self.layout.unrounded_layout(layout).size.width - inside_x;
+        *natural_width = laid_width;
         let available_w = width.map(|w| (w - margin_x).max(0.0));
         if let Some(max_w) = max_w {
             let style = self.layout.style(layout);
@@ -1252,6 +1278,11 @@ impl<M: TextEngine> Core<M> {
                 .map(|w| w.max(0.0));
             let upper = available_w.map_or(max_w, |w| max_w.min((w - content_inset).max(0.0)));
             let cap = min_w.map_or(upper, |min| upper.max(min));
+            // No wider than a maximum of its own, which is not the text's.
+            if !style.max_size.width.into_raw().uses_percentage() {
+                *natural_width =
+                    laid_width.min(min_w.map_or(max_w, |min| max_w.max(min)) + content_inset);
+            }
             if laid_width >= cap + content_inset {
                 self.layout_root_with_width(layout, cap + inside_x, attachment_space(width));
                 return true;

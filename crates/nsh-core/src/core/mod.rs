@@ -1785,8 +1785,13 @@ struct TextContext<P> {
     content_box: Bounds<Points>,
     /// The width of the content box its attachments are laid out in (that
     /// of its last final layout, [`Core::fit_attachments`]); `None` until
-    /// it has one, when they take their max-content width.
+    /// it has one, or it is to take another from them, when they take their
+    /// max-content width.
     attachment_width: Option<f32>,
+    /// Its attachments are as wide in [`Self::attachment_width`] as they would
+    /// be with more room: one that is not later may be cut by a width that came
+    /// from them ([`Core::update_attachments`]).
+    attachments_fit: bool,
     /// New test metadata must be mounted even when the glyphs are unchanged.
     metadata_changed: bool,
     /// `text-pretty`: a short last line takes words from the lines above
@@ -1950,6 +1955,7 @@ impl<P> TextContext<P> {
             laid_out: None,
             content_box: Bounds::default(),
             attachment_width: None,
+            attachments_fit: false,
             metadata_changed: false,
             pretty: None,
         }
@@ -1980,6 +1986,7 @@ impl<P> TextContext<P> {
             laid_out: None,
             content_box: Bounds::default(),
             attachment_width: self.attachment_width,
+            attachments_fit: self.attachments_fit,
             metadata_changed: false,
             pretty: self.pretty.as_ref().map(|_| Box::new(Pretty::new())),
         }

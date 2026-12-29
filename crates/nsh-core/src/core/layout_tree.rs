@@ -1710,6 +1710,28 @@ impl<C> LayoutTree<C> {
         self.set_unrounded(node, layout);
     }
 
+    /// Whether the width of the box of `node` can come from what is in it: it,
+    /// or a box around it that it takes its width from, is as wide as its
+    /// content. In a grid, whose columns seldom are, it is taken not to be.
+    pub(crate) fn width_from_content(&self, node: NodeId) -> bool {
+        let mut n = &self.nodes[key(node)];
+        loop {
+            if is_length(n.style.size.width.into_raw()) {
+                return false;
+            }
+            // A root with no width of its own (a view in a line of text, a
+            // popup) is laid out to fit its content.
+            let Some(parent) = n.parent.get() else {
+                return true;
+            };
+            let parent = &self.nodes[key(parent)];
+            if hugs(&n.style, &parent.style) {
+                return true;
+            }
+            n = parent;
+        }
+    }
+
     /// Whether the maximum width of the box of `node` is a percentage that
     /// keeps it in the width around it.
     pub(crate) fn has_percent_maximum(&self, node: NodeId) -> bool {

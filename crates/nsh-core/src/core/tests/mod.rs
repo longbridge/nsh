@@ -5618,6 +5618,7 @@ mod focus;
 mod hero_links;
 mod images;
 mod inline_margins;
+mod inline_widths;
 mod inputs;
 mod layout;
 mod lists;

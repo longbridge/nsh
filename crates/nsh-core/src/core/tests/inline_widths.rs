@@ -1,0 +1,333 @@
+//! Views in a line of text that take another width later: the text is as wide,
+//! and they wrap, as if they had been so from the start.
+
+use super::inline_margins::{LABEL, TEXT, VIEW, create, frame, insert, paragraph, raw, settled};
+use super::*;
+
+const LABEL_TEXT: NodeId = 12;
+const LABELS: [&str; 6] = [
+    "hello world and more",
+    "hi",
+    "hello world",
+    "hello",
+    "a label that takes far more than the room there is in the window for it, on several lines",
+    "hello",
+];
+
+/// The last frames of the text, its view and the label in it.
+fn frames(batch: &MountBatch) -> [(f32, f32, f32, f32); 3] {
+    [TEXT, VIEW, LABEL].map(|id| frame(batch, id))
+}
+
+/// Lines of whole words, 5 a character, and texts as wide as their longest
+/// line, as those of the platforms: a view that wraps its label is narrower
+/// than the width it was laid out in.
+struct LongestLine;
+
+impl TextEngine for LongestLine {
+    type Prepared = AttributedText;
+
+    fn prepare(&self, text: &AttributedText) -> AttributedText {
+        text.clone()
+    }
+
+    fn measure(&self, text: &AttributedText, max_width: Option<Points>) -> Size<Points> {
+        let max = max_width.map_or(f32::INFINITY, |w| w.0);
+        let mut views = text.attachments.iter();
+        let (mut longest, mut x) = (0.0f32, 0.0);
+        let (mut height, mut line) = (0.0, 12.0f32);
+        for word in text.text.split_inclusive(' ') {
+            let mut width = 0.0;
+            let mut tall = 12.0f32;
+            for c in word.trim_end().chars() {
+                let view = (c == crate::text::ATTACHMENT_CHAR)
+                    .then(|| views.next().expect("a view for each"));
+                width += view.map_or(5.0, |view| view.width.0);
+                tall = tall.max(view.map_or(0.0, |view| view.height.0));
+            }
+            if x > 0.0 && x + width > max {
+                height += line;
+                (x, line) = (0.0, 12.0);
+            }
+            x += width;
+            longest = longest.max(x);
+            x += if word.ends_with(' ') { 5.0 } else { 0.0 };
+            line = line.max(tall);
+        }
+        size_pt(longest, height + line)
+    }
+
+    fn layout(&self, _: &AttributedText, _: Size<Points>) -> TextLayout {
+        TextLayout(Arc::new(()))
+    }
+}
+
+/// Applies each of `steps`, a view's style and its label, to a text mounted
+/// with the first of them, and expects what a text mounted with that step
+/// shows.
+#[track_caller]
+fn as_from_the_start(around: &str, text: &str, before: &str, steps: &[(&str, &str)]) {
+    steps_with(|| crate::ApproxTextEngine, around, text, before, steps);
+}
+
+/// [`as_from_the_start`] with the texts measured by `engine`.
+#[track_caller]
+fn steps_with<M: TextEngine + 'static>(
+    engine: impl Fn() -> M,
+    around: &str,
+    text: &str,
+    before: &str,
+    steps: &[(&str, &str)],
+) {
+    let shown =
+        |(view, label): (&str, &str)| paragraph(engine(), around, text, before, view, label);
+    let (mut c, mut sent) = shown(steps[0]);
+    for &step in &steps[1..] {
+        let (view, label) = step;
+        apply(
+            &mut c,
+            vec![
+                class_op(VIEW, view),
+                Op::SetText {
+                    id: LABEL_TEXT,
+                    text: label.into(),
+                },
+            ],
+        );
+        // Frames that stay are not sent again.
+        sent.items.extend(settled(&mut c).items);
+        assert_eq!(
+            frames(&sent),
+            frames(&shown(step).1),
+            "{around:?} {text:?} {before:?} {step:?}"
+        );
+    }
+}
+
+/// A label that grows widens a text sized by it, up to the room there is, and
+/// one that shrinks narrows it.
+#[test]
+fn a_label_that_changes_sizes_the_text() {
+    for around in ["items-start", "flex-row", "items-start max-w-[90px]", ""] {
+        for before in ["", "ab "] {
+            for view in ["", "px-2", "mx-2", "max-w-[80px]", "max-w-full"] {
+                let steps: Vec<_> = LABELS.iter().map(|label| (view, *label)).collect();
+                as_from_the_start(around, "", before, &steps);
+            }
+        }
+    }
+}
+
+/// So too where a label that wraps does not fill the width it was given.
+#[test]
+fn a_label_that_wraps_short_of_the_text_sizes_it() {
+    for around in ["items-start", "flex-row", ""] {
+        for before in ["", "Tag "] {
+            for view in ["", "px-2", "max-w-full"] {
+                let steps: Vec<_> = LABELS.iter().map(|label| (view, *label)).collect();
+                steps_with(|| LongestLine, around, "", before, &steps);
+            }
+            let steps = ["", "px-2", "px-8", ""].map(|view| (view, "hello world"));
+            steps_with(|| LongestLine, around, "", before, &steps);
+        }
+    }
+}
+
+/// What the padding of a view grows by is not taken from its label.
+#[test]
+fn padding_that_changes_sizes_the_text() {
+    let steps = ["", "px-2", "px-8", "p-1", "px-3 border-2", ""].map(|view| (view, "hello world"));
+    for around in ["items-start", "items-start max-w-[90px]", ""] {
+        for before in ["", "ab "] {
+            as_from_the_start(around, "", before, &steps);
+        }
+    }
+}
+
+/// So does a maximum of its own that changes, which had cut it before.
+#[test]
+fn a_maximum_that_changes_sizes_the_text() {
+    let steps = ["80", "120", "40", "200", "60"].map(|w| format!("max-w-[{w}px]"));
+    let mut steps: Vec<_> = steps
+        .iter()
+        .map(|view| (view.as_str(), LABELS[4]))
+        .collect();
+    steps.push(("", LABELS[0]));
+    for around in ["items-start", "items-start max-w-[90px]", ""] {
+        for before in ["", "ab "] {
+            as_from_the_start(around, "", before, &steps);
+        }
+    }
+}
+
+/// A text as wide as a column that is sized by what is in it widens that.
+#[test]
+fn a_label_sizes_the_column_around_the_text() {
+    let shown = |label: &str| {
+        let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+        let mut ops = Vec::new();
+        ops.extend(create(1000, Tag::View, "items-start"));
+        ops.extend(create(1002, Tag::View, ""));
+        ops.extend(create(TEXT, Tag::Text, "text-[10px]"));
+        ops.extend(labelled(20, label));
+        ops.extend(create(30, Tag::Text, "text-[10px]"));
+        ops.extend([raw(32, "A heading"), insert(30, 32)]);
+        ops.extend([insert(1002, TEXT), insert(1002, 30)]);
+        ops.extend([insert(1000, 1002), insert(ROOT_ID, 1000)]);
+        apply(&mut c, ops);
+        let batch = settled(&mut c);
+        (c, batch)
+    };
+    let (mut c, mut sent) = shown("one");
+    for label in [
+        "two",
+        "a label wider than the heading",
+        "one",
+        LABELS[4],
+        "two",
+    ] {
+        let text = label.into();
+        apply(&mut c, vec![Op::SetText { id: 24, text }]);
+        sent.items.extend(settled(&mut c).items);
+        let (_, fresh) = shown(label);
+        for id in [1002, TEXT, 20, 22] {
+            assert_eq!(frame(&sent, id), frame(&fresh, id), "{label:?} {id}");
+        }
+    }
+}
+
+/// A text with a width of its own keeps it, and its views wrap in it.
+#[test]
+fn a_text_with_a_width_keeps_it() {
+    for text in ["w-[60px]", "w-full", "max-w-[60px]"] {
+        for view in ["", "px-2", "max-w-full"] {
+            let steps: Vec<_> = LABELS.iter().map(|label| (view, *label)).collect();
+            as_from_the_start("items-start", text, "", &steps);
+            as_from_the_start("items-start", text, "ab ", &steps);
+        }
+    }
+}
+
+/// `<Text>{view}{view}</Text>` with labels `labels`, in a column that leaves
+/// it as wide as its content.
+fn pair(labels: [&str; 2]) -> (Core<crate::ApproxTextEngine>, MountBatch) {
+    let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+    let mut ops = Vec::new();
+    ops.extend(create(1000, Tag::View, "items-start"));
+    ops.extend(create(TEXT, Tag::Text, "text-[10px]"));
+    for (i, label) in labels.into_iter().enumerate() {
+        ops.extend(labelled(20 + 10 * i as NodeId, label));
+    }
+    ops.extend([insert(1000, TEXT), insert(ROOT_ID, 1000)]);
+    apply(&mut c, ops);
+    let batch = settled(&mut c);
+    (c, batch)
+}
+
+/// A view `id` at the end of the text, with `label` in it.
+fn labelled(id: NodeId, label: &str) -> Vec<Op> {
+    let mut ops = Vec::new();
+    ops.extend(create(id, Tag::View, "px-1"));
+    ops.extend(create(id + 2, Tag::Text, "text-[10px]"));
+    ops.extend([
+        raw(id + 4, label),
+        insert(id + 2, id + 4),
+        insert(id, id + 2),
+        insert(TEXT, id),
+    ]);
+    ops
+}
+
+/// Each of several views gets the room it needs, whichever of them change.
+#[test]
+fn views_beside_each_other_size_the_text_together() {
+    let (mut c, mut sent) = pair(["one", "two"]);
+    for labels in [
+        ["one", "two with more words"],
+        ["one with more words", "two with more words"],
+        ["one", "two with even more words"],
+        ["one with even more words", "two"],
+        [
+            "one with more words than the window has room for beside",
+            "another one with more words than the window has room for",
+        ],
+        ["one", "two"],
+    ] {
+        let ops = labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| Op::SetText {
+                id: 24 + 10 * i as NodeId,
+                text: (*label).into(),
+            })
+            .collect();
+        apply(&mut c, ops);
+        sent.items.extend(settled(&mut c).items);
+        let (_, fresh) = pair(labels);
+        for id in [TEXT, 20, 22, 30, 32] {
+            assert_eq!(frame(&sent, id), frame(&fresh, id), "{labels:?} {id}");
+        }
+    }
+}
+
+/// A view that comes later widens a text narrower than it.
+#[test]
+fn a_view_that_is_added_widens_the_text() {
+    let label = "a view wider than the text";
+    let (_, with) = pair(["one", label]);
+    let (mut c, mut sent) = {
+        let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+        let mut ops = Vec::new();
+        ops.extend(create(1000, Tag::View, "items-start"));
+        ops.extend(create(TEXT, Tag::Text, "text-[10px]"));
+        ops.extend(labelled(20, "one"));
+        ops.extend([insert(1000, TEXT), insert(ROOT_ID, 1000)]);
+        apply(&mut c, ops);
+        let batch = settled(&mut c);
+        (c, batch)
+    };
+    apply(&mut c, labelled(30, label));
+    sent.items.extend(settled(&mut c).items);
+    for id in [TEXT, 20, 22, 30, 32] {
+        assert_eq!(frame(&sent, id), frame(&with, id), "{id}");
+    }
+}
+
+/// A text in a view of another text widens both.
+#[test]
+fn a_label_in_a_nested_text_sizes_both() {
+    let shown = |label: &str| {
+        let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+        let mut ops = Vec::new();
+        ops.extend(create(1000, Tag::View, "items-start"));
+        ops.extend(create(TEXT, Tag::Text, "text-[10px] max-w-[90px]"));
+        ops.extend(create(4, Tag::View, "px-1"));
+        ops.extend(create(6, Tag::Text, "text-[10px]"));
+        ops.extend([insert(4, 6), insert(TEXT, 4)]);
+        ops.extend(create(20, Tag::View, "px-1"));
+        ops.extend(create(22, Tag::Text, "text-[10px]"));
+        ops.extend([
+            raw(24, label),
+            insert(22, 24),
+            insert(20, 22),
+            insert(6, 20),
+        ]);
+        ops.extend([insert(1000, TEXT), insert(ROOT_ID, 1000)]);
+        apply(&mut c, ops);
+        let batch = settled(&mut c);
+        (c, batch)
+    };
+    let (mut c, mut sent) = shown(LABELS[0]);
+    for label in LABELS {
+        let text = label.into();
+        apply(&mut c, vec![Op::SetText { id: 24, text }]);
+        while let Some(next) = c.commit() {
+            sent.items.extend(next.items);
+        }
+        let (_, fresh) = shown(label);
+        for id in [TEXT, 4, 6, 20, 22] {
+            assert_eq!(frame(&sent, id), frame(&fresh, id), "{label:?} {id}");
+        }
+        // 90 less the padding of the view around it.
+    }
+}

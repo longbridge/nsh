@@ -4,11 +4,11 @@
 use super::*;
 use crate::{Prop, element::Registry, prelude::*};
 
-const TEXT: NodeId = 2;
-const VIEW: NodeId = 10;
-const LABEL: NodeId = 11;
+pub(super) const TEXT: NodeId = 2;
+pub(super) const VIEW: NodeId = 10;
+pub(super) const LABEL: NodeId = 11;
 
-fn insert(parent: NodeId, child: NodeId) -> Op {
+pub(super) fn insert(parent: NodeId, child: NodeId) -> Op {
     Op::Insert {
         parent,
         child,
@@ -16,11 +16,11 @@ fn insert(parent: NodeId, child: NodeId) -> Op {
     }
 }
 
-fn create(id: NodeId, tag: Tag, class: &str) -> [Op; 2] {
+pub(super) fn create(id: NodeId, tag: Tag, class: &str) -> [Op; 2] {
     [Op::Create { id, tag }, class_op(id, class)]
 }
 
-fn raw(id: NodeId, text: &str) -> Op {
+pub(super) fn raw(id: NodeId, text: &str) -> Op {
     Op::CreateText {
         id,
         text: text.into(),
@@ -30,7 +30,7 @@ fn raw(id: NodeId, text: &str) -> Op {
 /// `<View class={around}><Text class={text}>{before}{view}{after}</Text></View>`,
 /// the view holding `label` in a text of its own, or nothing where it is
 /// empty. Characters are 5.5 wide and lines 12 tall (10 point text).
-fn paragraph<M: TextEngine + 'static>(
+pub(super) fn paragraph<M: TextEngine + 'static>(
     engine: M,
     around: &str,
     text: &str,
@@ -59,7 +59,7 @@ fn paragraph<M: TextEngine + 'static>(
     (c, batch)
 }
 
-fn settled<M: TextEngine + 'static>(c: &mut Core<M>) -> MountBatch {
+pub(super) fn settled<M: TextEngine + 'static>(c: &mut Core<M>) -> MountBatch {
     let mut batch = c.commit().expect("something changed");
     while let Some(next) = c.commit() {
         batch.items.extend(next.items);
@@ -67,7 +67,7 @@ fn settled<M: TextEngine + 'static>(c: &mut Core<M>) -> MountBatch {
     batch
 }
 
-fn frame(batch: &MountBatch, id: NodeId) -> (f32, f32, f32, f32) {
+pub(super) fn frame(batch: &MountBatch, id: NodeId) -> (f32, f32, f32, f32) {
     let f = batch
         .items
         .iter()
