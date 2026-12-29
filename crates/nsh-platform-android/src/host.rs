@@ -860,8 +860,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         environment: Mutex::new(Environment {
             // `OpenPath` of one of the app's own files (`SystemUi.openPath`):
             // the system's viewer reads it through the FilesProvider. The
-            // open dialog and `export_file` are `Picker.java`'s; the rest
-            // have no answer here.
+            // dialogs have no answer here.
             file_requests: true,
             // `OffscreenCanvas`: `CanvasRender.java` replays drawings into
             // bitmaps with the on-screen canvas's painter.

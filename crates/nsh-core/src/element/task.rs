@@ -405,8 +405,6 @@ pub(crate) enum FileAnswer {
     /// Paths picked in a multi-select open dialog (`open_files`,
     /// `open_folders`), empty when cancelled.
     MultiplePaths(AnswerSlot<Result<Vec<std::path::PathBuf>, String>>),
-    /// Whether the file was handed out (`export_file`), or why not.
-    Exported(AnswerSlot<Result<bool, String>>),
     /// The path opened or showed in the file manager, or why not.
     Done(AnswerSlot<Result<(), String>>),
     /// Where the trashed item went, or why it was not.
@@ -425,10 +423,6 @@ impl FileAnswer {
             FileAnswer::MultiplePaths(slot) => slot.borrow_mut().deliver(match error {
                 Some(error) => Err(error),
                 None => Ok(paths),
-            }),
-            FileAnswer::Exported(slot) => slot.borrow_mut().deliver(match error {
-                Some(error) => Err(error),
-                None => Ok(!paths.is_empty()),
             }),
             FileAnswer::Done(slot) => slot.borrow_mut().deliver(match error {
                 Some(error) => Err(error),

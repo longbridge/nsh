@@ -999,9 +999,7 @@ pub(crate) fn encode(
                     // `SystemUi.openPath`: the file at the path, a `content:`
                     // URI the app's FilesProvider serves, to the system's
                     // viewer (`ACTION_VIEW`); open dialogs use `Picker.java`
-                    // to copy provider streams into app-owned paths, and
-                    // exports to copy an app's file into a document the user
-                    // makes.
+                    // to copy provider streams into app-owned paths.
                     Command::FileRequest { id, request } => match *request {
                         nsh_core::file_dialog::FileRequest::OpenDialog(dialog) => {
                             e.int(57);
@@ -1012,11 +1010,6 @@ pub(crate) fn encode(
                         }
                         nsh_core::file_dialog::FileRequest::OpenPath(path) => {
                             e.int(28);
-                            e.int(id as i32);
-                            e.string(path.to_string_lossy().into_owned());
-                        }
-                        nsh_core::file_dialog::FileRequest::ExportFile(path) => {
-                            e.int(77);
                             e.int(id as i32);
                             e.string(path.to_string_lossy().into_owned());
                         }
@@ -2799,14 +2792,6 @@ mod tests {
                 dialog
             })),
             vec![COMMAND, 3, 57, 7, 1, 1, 0]
-        );
-        // Op 77, the request id, the path's object index: `Picker.java`
-        // copies the file into a document the user makes.
-        assert_eq!(
-            ints(FileRequest::ExportFile(
-                "/data/user/0/app/cache/a.pdf".into()
-            )),
-            vec![COMMAND, 3, 77, 7, 0]
         );
         // `Environment::file_requests` is set, so the core waits for an
         // answer to every request: op 30 fails the rest instead of leaving

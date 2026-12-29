@@ -4659,16 +4659,6 @@ final class Mounter {
                 Picker.show(context, request);
                 break;
             }
-            case 77: {
-                Picker.Request request = new Picker.Request();
-                request.id = b.getInt();
-                request.export = (String) objects[b.getInt()];
-                request.files = true;
-                request.paths = this;
-                request.view = host;
-                Picker.show(context, request);
-                break;
-            }
             case 45: {
                 Picker.Request request = new Picker.Request();
                 request.id = b.getInt();

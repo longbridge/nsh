@@ -844,17 +844,11 @@ pub(crate) fn make_aar(built: &Path, abis: &[String], dev: bool, aar: &Path) -> 
     <!-- The default network's callback (`network()`). -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Text actions (Translate and the like) the selection menu offers,
-        as TextView's, and the apps a file of no known type opens in
-        (`SystemUi.openPath`): Android 11+ hides other apps' activities
-        otherwise. -->
+        as TextView's: Android 11+ hides other apps' activities otherwise. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
-        </intent>
-        <intent>
-            <action android:name="android.intent.action.VIEW" />
-            <data android:scheme="content" android:mimeType="application/octet-stream" />
         </intent>
     </queries>{}
 </manifest>

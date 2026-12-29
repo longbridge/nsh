@@ -397,7 +397,7 @@ Things that were found the hard way. Read the section of the area you change bef
   another presentation (Quick Look loads for about a second first), it writes a line to the log and never runs the
   completion. Nor does `presentingViewController` say so at once: it is nil until an accepted one starts.
   `presenting.rs` (`present_settled`) waits for what is in the way, watches whether its controller was taken, and
-  answers when it shows or after three seconds. A controller over the whole screen takes the root view out of its
+  answers when it shows or after ten seconds. A controller over the whole screen takes the root view out of its
   window: ask for the window before.
 - **UIKit anchors the keyboard's autocorrection prompt to the input's `firstRectForRange:`**: on iOS 26 a highlight over
   the word it will correct (`UIKeyboardImpl`'s `autocorrectPromptRectsForInput:`, drawn in the text effects window). A
@@ -1339,12 +1339,6 @@ Things that were found the hard way. Read the section of the area you change bef
   wgpu panics when a texture is asked of a surface whose configuration failed (it has no error sink then), and a
   window abandoned while a frame was on its way refuses its configuration: `FrameTarget::configure_window` checks
   it in error scopes and lets the window go instead (`docs/dev/gpu-views.md`).
-- **Android, the document picker does not say whose a document is**: `ACTION_CREATE_DOCUMENT` also answers with one the
-  user chose to overwrite. `FileExport` opens the app's file before it touches the document, and takes back only one that
-  is empty and no older than the picker. A provider may know mode `"w"` only, which can keep the end of a longer file.
-- **Android, `application/octet-stream` has takers that show nothing**: Google Play services take any such `content:` URI
-  for a wallet pass. `SystemUi.openPath` offers a file of no known type as that last, and answers an error where they are
-  the only ones (`ViewTypes`; the manifest's `queries` name the intent, or Android 11+ hides who takes it).
 
 ## Linux, GTK
 

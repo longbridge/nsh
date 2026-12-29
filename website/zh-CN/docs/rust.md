@@ -201,15 +201,8 @@ let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
 （macOS 告知时返回该项移到的位置）。用户取消时单选对话框返回 `Ok(None)`、
 多选对话框返回 `Ok(vec![])`，无法显示时返回错误（Linux 上没有文件选择 portal 时，
 以及没有文件对话框的平台上）。请求失败时一律返回错误，不返回 `false`。
-
-在 iOS 和 Android 上没有可以直接保存到的路径：先把文件写到应用能写的地方（它的缓存目录），
-再用 `export_file(path)` 显示系统的选择器，由用户选择副本放在哪里
-（`UIDocumentPickerViewController`、`ACTION_CREATE_DOCUMENT`）；副本写完后返回 `Ok(true)`，
-用户取消时返回 `Ok(false)`。应用自己的那份文件仍由应用删除。`open_file()`、`open_files()`、
-`open_folder()` 和 `open_path` 在那里也可用：`open_path` 在 iOS 上用“快速查看”显示文件，
-在 Android 上用用户的查看器打开（它读取应用的 cache 和 files 目录），显示出来后才返回。在 Android 上，
-没有应用能按自身类型打开的文本（源码、配置文件）按纯文本打开；其他没有应用能打开的文件返回错误。
-用户选择覆盖的文档不会被删除；如果那时应用的文件已经不在了，它保持原样。
+在手机上，`open_path` 也能打开应用自己的文件：iOS 上在应用上方用快速查看显示，文件显示出来后才返回；
+Android 上用用户的查看器打开。
 
 ```rust
 use nsh_core::prelude::*;

@@ -72,9 +72,9 @@ pub fn presenting_controller(mtm: MainThreadMarker) -> Option<Retained<UIViewCon
 /// way, in milliseconds (a frame).
 const LOOK_MS: u64 = 16;
 
-/// The most looks it makes (three seconds: a sheet's transition is half of
-/// one).
-const MAX_LOOKS: u32 = (3_000 / LOOK_MS) as u32;
+/// The most looks it makes (ten seconds: a sheet's transition is half of
+/// one, but Quick Look loads before it shows, for seconds on a busy device).
+const MAX_LOOKS: u32 = (10_000 / LOOK_MS) as u32;
 
 /// Presents `controller` over `view`'s window once nothing there is
 /// appearing or leaving, what the batch being applied closes included: UIKit
@@ -126,10 +126,11 @@ impl Presentation {
             return self.again(Self::look);
         }
         let done = self.done.clone();
-        let shown = block2::RcBlock::new(move || {
-            if let Some(done) = done.take() {
-                done(true);
-            }
+        let controller = self.controller.clone();
+        let shown = block2::RcBlock::new(move || match done.take() {
+            Some(done) => done(true),
+            // Too late: it was answered that it does not show.
+            None => controller.dismissViewControllerAnimated_completion(false, None),
         });
         top.presentViewController_animated_completion(&self.controller, true, Some(&shown));
         self.again(move |this| this.watch(top));

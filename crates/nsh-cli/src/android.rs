@@ -1542,17 +1542,11 @@ fn manifest_xml(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{package}">{permissions}
     <!-- Text actions (Translate and the like) the selection menu offers,
-        as TextView's, and the apps a file of no known type opens in
-        (`SystemUi.openPath`): Android 11+ hides other apps' activities
-        otherwise. -->
+        as TextView's: Android 11+ hides other apps' activities otherwise. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
-        </intent>
-        <intent>
-            <action android:name="android.intent.action.VIEW" />
-            <data android:scheme="content" android:mimeType="application/octet-stream" />
         </intent>{queries}
     </queries>
     <application android:label="{label}"{icon}{cleartext}{backup}
@@ -3303,10 +3297,7 @@ mod tests {
                 ..apk(false, false)
             });
             assert!(!none.contains("action.SEND"), "{none}");
-            // Beside the filters, `queries` names what `openPath` starts.
-            let filters = &none[none.find("<application").unwrap()..];
-            assert!(!filters.contains("action.VIEW"), "{none}");
-            assert_eq!(none.matches("action.VIEW").count(), 1, "{none}");
+            assert!(!none.contains("action.VIEW"), "{none}");
             assert!(!none.contains("SHARE_MIME_TYPES"), "{none}");
             assert!(!none.contains("singleTask"), "{none}");
         }
@@ -3876,17 +3867,11 @@ mod tests {
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Text actions (Translate and the like) the selection menu offers,
-        as TextView's, and the apps a file of no known type opens in
-        (`SystemUi.openPath`): Android 11+ hides other apps' activities
-        otherwise. -->
+        as TextView's: Android 11+ hides other apps' activities otherwise. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
-        </intent>
-        <intent>
-            <action android:name="android.intent.action.VIEW" />
-            <data android:scheme="content" android:mimeType="application/octet-stream" />
         </intent>
     </queries>
     <application android:label="App"

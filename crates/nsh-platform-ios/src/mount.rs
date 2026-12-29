@@ -3046,9 +3046,6 @@ impl Mounter {
                 nsh_core::file_dialog::FileRequest::OpenDialog(dialog) => {
                     crate::picker::pick_paths(request_id, dialog, native.view(), &self.control);
                 }
-                nsh_core::file_dialog::FileRequest::ExportFile(path) => {
-                    crate::picker::export_path(request_id, path, native.view(), &self.control);
-                }
                 nsh_core::file_dialog::FileRequest::OpenPath(path) => {
                     let control = self.control.clone();
                     crate::preview::open(&path, native.view(), move |opened| {
