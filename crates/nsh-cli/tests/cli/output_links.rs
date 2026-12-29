@@ -240,6 +240,66 @@ fn a_flathub_manifest_writes_through_no_link() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+#[test]
+fn an_update_manifest_writes_through_no_link() {
+    let project = Project::new("manifest");
+    project.keys();
+    let public = fs::read_to_string(project.root.join("release.pub")).unwrap();
+    let config = project.app.join("nsh.json");
+    let text = fs::read_to_string(&config).unwrap().replace(
+        r#""github": "example/demo""#,
+        &format!(
+            r#""github": "example/demo", "publicKey": "{}""#,
+            public.trim()
+        ),
+    );
+    fs::write(&config, text).unwrap();
+    project.run(&["package", "--target", "linux"]);
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let name = |version: &str| format!("Demo-{version}-{platform}.tar.gz");
+    let archive = project.app.join(".nsh/out").join(name("1.0.0"));
+    for version in ["0.9.0", "1.0.0"] {
+        fs::copy(&archive, project.root.join(name(version))).unwrap();
+    }
+    fs::write(project.root.join("notes.md"), "notes").unwrap();
+    let (archive, previous) = (
+        format!("../{}", name("1.0.0")),
+        format!("../{}", name("0.9.0")),
+    );
+    let args = [
+        "update-manifest",
+        &archive,
+        "--previous",
+        &previous,
+        "--key",
+        "../release.secret",
+        "--notes",
+        "../notes.md",
+        "--notes",
+        "ja=../notes.md",
+        "--out",
+        ".nsh/release",
+    ];
+    project.run(&args);
+    let written = names(&project.app.join(".nsh/release"));
+    let patch = format!("Demo-1.0.0-{platform}.from-0.9.0.patch");
+    let files = [
+        patch.as_str(),
+        "latest.json",
+        "latest.json.sig",
+        "notes.ja.md",
+    ];
+    assert_eq!(written, files);
+    // Without `--out`, the current directory.
+    project.run(&args[..args.len() - 2]);
+    assert!(files.iter().all(|file| project.app.join(file).is_file()));
+    let mut wrong = Vec::new();
+    for file in files {
+        wrong.extend(project.refuses_a_file(&args, &format!(".nsh/release/{file}")));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The user's own choice of a directory is taken as it is, and what an
 /// earlier run left there is written anew.
 #[test]

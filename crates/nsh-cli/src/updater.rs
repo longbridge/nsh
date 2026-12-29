@@ -498,9 +498,8 @@ fn write_delta(
         .or_else(|| file.strip_suffix(".zip"))
         .unwrap_or(file);
     let name = format!("{stem}.from-{from}.patch");
-    fs::create_dir_all(options.out)?;
     let path = options.out.join(&name);
-    fs::write(&path, &patch)?;
+    crate::output_dir::write(options.out, &path, &patch)?;
     ui::done(format!(
         "wrote {} ({}% of the archive)",
         ui::path(&path),
@@ -605,9 +604,8 @@ fn write_package_delta_within(
         old.build,
         &base_identity[..12]
     );
-    fs::create_dir_all(options.out)?;
     let path = options.out.join(&name);
-    fs::write(&path, &patch)?;
+    crate::output_dir::write(options.out, &path, &patch)?;
     ui::done(format!(
         "wrote {} ({}% of the package)",
         ui::path(&path),
@@ -766,7 +764,6 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
                 let Some(from) = previous_version(previous, &name, &platform) else {
                     continue;
                 };
-                fs::create_dir_all(options.out)?;
                 if let Some(delta) = write_delta(previous, &from, archive, &bytes, &options)? {
                     asset.deltas.push(delta);
                 }
@@ -830,14 +827,13 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
     manifest.platforms = platforms;
     manifest.package = package;
     let bytes = serde_json::to_vec_pretty(&manifest)?;
-    fs::create_dir_all(options.out)?;
     for (file, bytes) in &notes_files {
         let path = options.out.join(file);
-        fs::write(&path, bytes)?;
+        crate::output_dir::write(options.out, &path, bytes)?;
         ui::done(format!("wrote {}", ui::path(&path)));
     }
     let path = options.out.join(MANIFEST);
-    fs::write(&path, &bytes)?;
+    crate::output_dir::write(options.out, &path, &bytes)?;
     ui::done(format!("wrote {}", ui::path(&path)));
     match (options.key, &runtime.public_key) {
         (Some(key), Some(public)) => {
@@ -848,7 +844,7 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
             nsh_updater::verify(public, &bytes, signature.as_bytes())
                 .context("--key is not the key of nsh.json's updater.publicKey")?;
             let path = options.out.join(SIGNATURE);
-            fs::write(&path, format!("{signature}\n"))?;
+            crate::output_dir::write(options.out, &path, format!("{signature}\n"))?;
             ui::done(format!("wrote {}", ui::path(&path)));
         }
         (None, Some(_)) => {
