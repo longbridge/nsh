@@ -1399,7 +1399,8 @@ final class Mounter {
                 if (before != null) index = group.indexOfChild(before);
             }
             add(group, child, index);
-            transformChanges++;
+            // One just made (it was in no view) holds nothing a finger or a selection asked for.
+            if (params != null) transformChanges++;
             if (focus != null && !focus.isFocused() && focus.isAttachedToWindow()) focus.requestFocus();
         } finally {
             moving = wasMoving;
@@ -5263,7 +5264,7 @@ final class Mounter {
     private static final int R_TRANSFORMED = 0x7f0e7f06;
     /** Whether a view ever was: without one {@link #transformedIn} has nothing to look for. */
     private boolean transforms;
-    /** Counts what may change {@link #transformedIn} for a view: a mark set or cleared, a view put into another. */
+    /** Counts what may change {@link #transformedIn} for a view: a mark set or cleared, a view moved into another. */
     int transformChanges;
 
     /** Marks {@code v} as scaled, turned or skewed, or as no longer so. */
