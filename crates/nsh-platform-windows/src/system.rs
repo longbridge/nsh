@@ -5122,7 +5122,7 @@ impl ClipboardPicture {
     }
 
     /// The image's file; a bitmap's is a PNG one (a BMP one if it cannot be
-    /// converted). Not on the UI thread: it compresses the bitmap.
+    /// converted), which takes compressing it.
     fn into_png(self) -> Option<Vec<u8>> {
         let bitmap = matches!(self, ClipboardPicture::Bitmap(_));
         let file = self.into_file()?;
@@ -5157,11 +5157,12 @@ fn clipboard_picture() -> Option<ClipboardPicture> {
 }
 
 /// The clipboard's image for `onPaste`: an encoded image format, else its
-/// bitmap as a BMP file. The event comes before the `onChange` of the text
-/// the paste inserts, so nothing here may take long: converting the bitmap is
-/// `Clipboard.readImage`'s ([`read_clipboard_image`]).
+/// bitmap as a PNG file. Converted here, as the event comes before the
+/// `onChange` of the text the paste inserts and before the keys typed after
+/// it; `Clipboard.readImage` has no such order to keep and converts on a
+/// thread of its own ([`read_clipboard_image`]).
 fn clipboard_image() -> Option<Vec<u8>> {
-    clipboard_picture()?.into_file()
+    clipboard_picture()?.into_png()
 }
 
 /// A BMP file of a packed device-independent bitmap (`CF_DIB` or `CF_DIBV5`):
@@ -5406,22 +5407,16 @@ mod tests {
         // Minimal valid 1x1 GIF89a header (recognized by Image::sniff).
         let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
 
-        // Corrupt image/jpeg alongside a valid CF_DIB must fall back to it: as BMP
-        // for a paste, as PNG for `Clipboard.readImage`.
+        // Corrupt image/jpeg alongside a valid CF_DIB must fall back to it, as PNG.
         let jpeg_fmt = formats[3];
         let gif_fmt = formats[4];
-        let bitmap = || {
-            select_clipboard_image(
-                &formats,
-                |fmt| (fmt == jpeg_fmt).then(|| b"not a jpeg".to_vec()),
-                || Some(dib.clone()),
-            )
-            .expect("fallback to CF_DIB")
-        };
-        let pasted = bitmap().into_file().expect("a BMP file");
-        assert_eq!(&pasted[..2], b"BM");
-        assert_eq!(clipboard::image_size(&pasted), Some((2, 1)));
-        let picked = bitmap().into_png().expect("a PNG file");
+        let picked = select_clipboard_image(
+            &formats,
+            |fmt| (fmt == jpeg_fmt).then(|| b"not a jpeg".to_vec()),
+            || Some(dib.clone()),
+        )
+        .and_then(ClipboardPicture::into_png)
+        .expect("fallback to CF_DIB");
         let image = clipboard::Image::sniff(&picked).expect("recognized image");
         assert_eq!(image.mime, "image/png");
         assert_eq!((image.width, image.height), (2, 1));
@@ -5444,7 +5439,7 @@ mod tests {
             || Some(dib.clone()),
         )
         .expect("select valid encoded image");
-        // Its bytes as they are, for both.
+        // Its bytes as they are.
         assert_eq!(picked.into_png().as_deref(), Some(&gif[..]));
     }
 
