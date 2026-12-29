@@ -1432,10 +1432,19 @@ impl<M: TextEngine> Core<M> {
                 } else {
                     snap_to_pixel(size.width, ratio)
                 };
+                // A box that rounds to the same size keeps the lines it has
+                // while they fit it the same: a resize moves most texts by
+                // less than a pixel at a time.
+                let laid_width = (cx.laid_out.as_ref())
+                    .filter(|l| l.content.size == size)
+                    .map(|l| l.width);
+                let width = match laid_width {
+                    Some(laid) if fits_the_same(engine, cache, cx, laid, width) => laid,
+                    _ => width,
+                };
                 // Whether its last layout is the one for this box.
-                let stands = cx.laid_out.as_ref().is_some_and(|l| {
-                    l.content == content && (l.width == width || keeps_lines(cx, l, size))
-                });
+                let stands =
+                    matches!(&cx.laid_out, Some(l) if l.content == content && l.width == width);
                 if stands && let Some((text, layout)) = cx.remount_metadata(content) {
                     self.mount.push(MountItem::Text {
                         id,
@@ -1521,7 +1530,9 @@ impl<M: TextEngine> Core<M> {
                     }
                     // Another width with the same lines in the same places: what
                     // a window's resize does to most text, typeset for nothing.
-                    Some(l) if keeps_lines(cx, l, size) => (l.layout.clone(), false, l.shared),
+                    Some(l) if keeps_lines(cx, l, width, size.height) => {
+                        (l.layout.clone(), false, l.shared)
+                    }
                     _ => {
                         // A box another text of the same content laid out
                         // before shows the same layout (`shares_layout`).

@@ -1856,9 +1856,6 @@ pub(super) fn measure_text<M: TextEngine>(
     size
 }
 
-/// Whether `laid`, the layout of `cx`'s text, stands for a box of `size`:
-/// both widths break its lines the same ([`SameLines`]) and its lines start
-/// at the box's left, wherever its right is.
 /// The width `text-pretty` breaks a text's lines at in a box `width` wide:
 /// narrower when its last line would hold less than a quarter of it (a
 /// word or two left alone below a paragraph), as narrow as it takes for
@@ -1984,14 +1981,61 @@ pub(super) fn narrower_lines<M: TextEngine>(
     })
 }
 
-pub(super) fn keeps_lines<P>(cx: &TextContext<P>, laid: &LaidText, size: Size<Points>) -> bool {
+/// Whether `cx`'s text, typeset in `laid`, shows as well in `width`, two
+/// widths of a box that rounds to the same device pixels: as many lines, and
+/// none cut at one width that is whole at the other. Its lines then reach
+/// less than a pixel past the box or short of it, wherever they are aligned.
+pub(super) fn fits_the_same<M: TextEngine>(
+    engine: &M,
+    cache: &mut MeasureCache<M::Prepared>,
+    cx: &mut TextContext<M::Prepared>,
+    laid: Points,
+    width: Points,
+) -> bool {
+    if laid == width {
+        return true;
+    }
+    let (narrow, wide) = (laid.min(width), laid.max(width));
+    let limit = cx.text.max_lines;
+    if limit > 0 {
+        let whole = measure_text(engine, cache, cx, None).width;
+        if whole <= narrow {
+            return true;
+        }
+        // Cut at both. A measured width is rounded up by less than a pixel;
+        // past the first line, a line more than the limit has room for the
+        // spaces that lines leave out where they break.
+        let lines = if limit == 1 { 1 } else { limit + 1 };
+        if whole - Points(1.0 / cache.pixel_ratio()) > wide * lines as f32 {
+            return true;
+        }
+    }
+    let was = measure_text(engine, cache, cx, Some(laid.0)).height;
+    let height = measure_text(engine, cache, cx, Some(width.0)).height;
+    // A text as tall as its limit may be cut at one of them.
+    was == height
+        && (limit == 0
+            || line_height(engine, cache, &cx.text)
+                .is_some_and(|line| height < line * (limit as f32 - 0.5)))
+}
+
+/// Whether `laid`, the layout of `cx`'s text, stands for lines typeset in
+/// `width` in a box `height` tall: both widths break its lines the same
+/// ([`SameLines`]) and its lines start at the box's left, wherever its right
+/// is.
+pub(super) fn keeps_lines<P>(
+    cx: &TextContext<P>,
+    laid: &LaidText,
+    width: Points,
+    height: Points,
+) -> bool {
     let Some(same) = cx.same_lines else {
         return false;
     };
     let widths = same.narrowest..=same.widest;
-    laid.content.size.height == size.height
-        && widths.contains(&laid.content.size.width.0)
-        && widths.contains(&size.width.0)
+    laid.content.size.height == height
+        && widths.contains(&laid.width.0)
+        && widths.contains(&width.0)
         && Arc::ptr_eq(&laid.text, &cx.text)
         && lines_start_left(&cx.text)
 }
