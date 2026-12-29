@@ -796,13 +796,19 @@ echo 'console.log(app.texts()); await app.press("text:+1"); await app.screenshot
 - 步骤看到的是应用已经创建的视图。长列表在行接近屏幕时才创建它们，所以靠下的行要先 `scroll` 才能找到。
 - `--target`、`--trace`、`--fps`、`--display`、`--foreground` 和 `--headless` 是给测试打开的应用做准备的，不能和 `--attach` 一起用。
 
-macOS、Linux、Windows、GPUI、iOS 和 Android 的开发宿主接受附着的步骤。其他宿主（终端和浏览器）会明确报告不接受。
+macOS、Linux、Windows、GPUI、iOS 和 Android 的开发宿主接受附着的步骤。在 macOS、Linux 和 Windows 上，附着的步骤在不激活或将
+窗口切到前台的情况下驱动正在运行的窗口，不会打断你在其他应用中的工作。其他宿主（终端和浏览器）会明确报告不接受。
 
-只有本机能驱动会话。开发服务器只在回环地址上接受附着的步骤，拒绝任何网页（包括它自己的页面），还要求一个令牌。会话把令牌
-写在只有你的用户能读的文件里。网络上的其他机器、本机的其他用户和浏览器里打开的网页都无法驱动你的应用。
+在 Rust 中直接嵌入 `AppView` 的桌面应用（开启 `dev` 特性的 `nsh-platform-windows`、`nsh-platform-macos`、`nsh-platform-linux`）
+无需 `nsh dev` 服务器，也可以通过 `AppView::serve_attach(addr, token)` 或共享的 `dev::AttachServer` 与
+`AppView::attach_to(&server, name)` 暴露同一套回环附着协议，并由 `nsh_dev::Attachment::connect(addr, token)` 驱动。请在
+`AppView::load` 之前调用，让模型从首帧起就能看到每个批次。
 
-附着只用于开发。只有 `nsh run` 和 `nsh dev` 的宿主会连开发服务器、保留步骤需要的模型；打包的应用（`nsh package`）和正式构建的应用
-两样都没有，也就无法附着。
+只有本机能驱动会话。开发服务器（以及嵌入式 `AttachServer`）只在回环地址上接受附着的步骤，拒绝任何网页（包括它自己的页面），
+还要求一个令牌。网络上的其他机器、本机的其他用户和浏览器里打开的网页都无法驱动你的应用。
+
+附着只用于开发。只有带 `dev` 特性构建的宿主保留步骤需要的模型；打包的应用（`nsh package`）和正式构建的应用没有该模型，也就
+无法附着。
 
 示例中有可以参考的测试：Rust 应用见 `examples/gallery-rs`（`cargo test`，每个演示一个模块，以及 `App.test.tsx`），带 Rust crate
 的应用见 `examples/rust-exports`，TSX 应用见 `examples/counter` 和 `examples/gallery/tests`（存储、输入框、长列表、模拟请求、

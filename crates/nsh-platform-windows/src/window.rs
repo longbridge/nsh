@@ -796,11 +796,16 @@ pub(crate) fn show_as_it_is(hwnd: HWND) {
         a.activate && a.focusable
     });
     let background = in_background();
+    #[cfg(feature = "dev")]
+    let no_activate = background
+        || (surface_of(hwnd).is_some_and(|s| s.attached()) && !thread_has_active_window());
+    #[cfg(not(feature = "dev"))]
+    let no_activate = background;
     // SAFETY: plain calls on a live window.
     unsafe {
         let _ = ShowWindow(
             hwnd,
-            if activate && !background {
+            if activate && !no_activate {
                 SW_SHOW
             } else {
                 SW_SHOWNOACTIVATE
@@ -852,6 +857,37 @@ pub(crate) fn run_in_background() {
 /// Whether the app runs in the background ([`run_in_background`]).
 pub(crate) fn in_background() -> bool {
     BACKGROUND.get()
+}
+
+/// Whether `hwnd`'s top-level window is the active window of this thread, or
+/// `hwnd` (or a child of it) owns Win32 keyboard focus.
+#[cfg(feature = "dev")]
+pub(crate) fn root_is_active(hwnd: HWND) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus};
+    if hwnd.is_invalid() {
+        return false;
+    }
+    // SAFETY: plain queries on windows of this thread.
+    unsafe {
+        let active = GetActiveWindow();
+        if !active.is_invalid() {
+            let root = GetAncestor(hwnd, GA_ROOT);
+            let top = if root.is_invalid() { hwnd } else { root };
+            if active == hwnd || active == top {
+                return true;
+            }
+        }
+        let focus = GetFocus();
+        !focus.is_invalid() && (focus == hwnd || IsChild(hwnd, focus).as_bool())
+    }
+}
+
+/// Whether any window on this thread is currently active.
+#[cfg(feature = "dev")]
+pub(crate) fn thread_has_active_window() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    // SAFETY: a plain query of this thread's active window.
+    unsafe { !GetActiveWindow().is_invalid() }
 }
 
 /// The window last focused by `set_foreground` in background mode, without

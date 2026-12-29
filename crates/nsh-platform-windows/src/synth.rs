@@ -120,7 +120,7 @@ pub(crate) fn focused_child(surface: &Surface) -> Option<windows::Win32::Foundat
     use windows::Win32::UI::{Input::KeyboardAndMouse::GetFocus, WindowsAndMessaging::IsChild};
     // SAFETY: a plain query.
     let focus = unsafe { GetFocus() };
-    if crate::window::in_background() {
+    if crate::window::in_background() || surface.attached() {
         let window = crate::app_window::hwnd_showing(surface, &surface.input_root());
         // SAFETY: a plain query.
         if !unsafe { IsChild(window, focus) }.as_bool() {

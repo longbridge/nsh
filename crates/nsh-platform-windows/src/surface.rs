@@ -2613,6 +2613,51 @@ impl Surface {
         *self.test_model.borrow_mut() = model;
     }
 
+    /// Clears the test model if `model` is still installed on this surface,
+    /// leaving a newer session untouched.
+    #[cfg(feature = "dev")]
+    pub(crate) fn clear_test_model(&self, model: &std::sync::Arc<nsh_testing::agent::Model>) {
+        let mut current = self.test_model.borrow_mut();
+        if current
+            .as_ref()
+            .is_some_and(|installed| std::sync::Arc::ptr_eq(installed, model))
+        {
+            *current = None;
+            self.testing.set(false);
+        }
+    }
+
+    /// Whether an attach session (not a standalone `nsh test --target` run)
+    /// is observing this surface.
+    #[cfg(feature = "dev")]
+    pub(crate) fn attached(&self) -> bool {
+        self.test_model.borrow().is_some() && !self.testing.get()
+    }
+
+    /// Whether an attach session is observing this surface while `hwnd`'s
+    /// top-level window is not active (and the thread is not in global
+    /// background mode).
+    #[cfg(feature = "dev")]
+    pub(crate) fn attached_inactive(&self, hwnd: HWND) -> bool {
+        !crate::window::in_background() && self.attached() && !crate::window::root_is_active(hwnd)
+    }
+
+    /// Whether `hwnd` should avoid taking OS activation or foreground focus:
+    /// either the thread runs in background mode (`nsh test`), or an attach
+    /// session is driving this surface while its top-level window is inactive.
+    pub(crate) fn suppress_activation(&self, hwnd: HWND) -> bool {
+        #[cfg(feature = "dev")]
+        {
+            crate::window::in_background()
+                || (self.attached() && !crate::window::root_is_active(hwnd))
+        }
+        #[cfg(not(feature = "dev"))]
+        {
+            let _ = hwnd;
+            crate::window::in_background()
+        }
+    }
+
     /// Whether mounted view `id` is effectively visible in the live tree.
     /// The walk happens only when animation frame demand is recomputed;
     /// borrow-blocked trees stay conservatively visible.

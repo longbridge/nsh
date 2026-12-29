@@ -32,6 +32,7 @@ use std::{
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
+pub use nsh_dev::AttachServer;
 use nsh_dev::{
     DevClient, DevEvent, HostInfo,
     protocol::{BundleFormat, HostPlatform},
@@ -67,6 +68,157 @@ thread_local! {
 }
 
 static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
+
+/// A view's registration on an [`AttachServer`] ([`AppView::attach_to`]).
+///
+/// Dropping it unregisters the view from the server, stops its agent worker
+/// thread, and detaches its model from the surface (leaving any newer session
+/// untouched).
+pub struct AttachSession {
+    surface_key: u64,
+    model: Arc<nsh_testing::agent::Model>,
+    registration: Option<nsh_dev::AttachRegistration>,
+}
+
+impl AttachSession {
+    /// The host id this view is listed under on its [`AttachServer`].
+    pub fn id(&self) -> u64 {
+        self.registration
+            .as_ref()
+            .expect("AttachRegistration live until Drop")
+            .id()
+    }
+}
+
+impl Drop for AttachSession {
+    fn drop(&mut self) {
+        // Unregister first so the server stops sending steps and closes the
+        // worker channel before the model detaches.
+        self.registration.take();
+        let key = self.surface_key;
+        let model = self.model.clone();
+        if MainThreadMarker::new().is_some() {
+            if let Some(surface) = crate::surface::Surface::with_key(key) {
+                surface.clear_test_model(&model);
+            }
+        } else {
+            DispatchQueue::main().exec_async(move || {
+                if let Some(surface) = crate::surface::Surface::with_key(key) {
+                    surface.clear_test_model(&model);
+                }
+            });
+        }
+    }
+}
+
+/// A loopback [`AttachServer`] serving an [`AppView`] ([`AppView::serve_attach`]).
+///
+/// Dropping it stops the server and unregisters the view.
+pub struct AttachHandle {
+    session: AttachSession,
+    server: Arc<AttachServer>,
+}
+
+impl AttachHandle {
+    /// The loopback address the attach server listens on.
+    pub fn local_addr(&self) -> std::net::SocketAddr {
+        self.server.local_addr()
+    }
+
+    /// The host id this view is listed under on [`Self::server`].
+    pub fn id(&self) -> u64 {
+        self.session.id()
+    }
+
+    /// The underlying [`AttachServer`], so additional views can register on the
+    /// same port with [`AppView::attach_to`].
+    pub fn server(&self) -> &Arc<AttachServer> {
+        &self.server
+    }
+}
+
+impl Drop for AttachHandle {
+    fn drop(&mut self) {
+        self.server.stop();
+    }
+}
+
+/// Registers `view` on `server` under `name` (defaulting to the machine's
+/// device name when empty), driving it without activating the app.
+pub(crate) fn attach_to(
+    view: &Rc<AppView>,
+    server: &Arc<AttachServer>,
+    name: String,
+) -> std::io::Result<AttachSession> {
+    let surface = view.surface();
+    let key_of_surface = surface.key();
+    let model = Arc::new(nsh_testing::agent::Model::default());
+    let native = Box::new(crate::agent::MacNative::background(key_of_surface))
+        as Box<dyn nsh_testing::agent::Native>;
+    let (tx, rx) = std::sync::mpsc::channel::<(
+        nsh_dev::protocol::TestStep,
+        std::sync::mpsc::Sender<nsh_dev::protocol::StepOutcome>,
+    )>();
+    let agent_model = model.clone();
+    std::thread::Builder::new()
+        .name("nsh-attach-agent".into())
+        .spawn(move || {
+            let agent = nsh_testing::agent::Agent::new(agent_model, native);
+            while let Ok((step, reply)) = rx.recv() {
+                let _ = reply.send(agent.take(step));
+            }
+        })?;
+    surface.set_test_model(Some(model.clone()), false);
+    let device = if name.trim().is_empty() {
+        device_name()
+    } else {
+        name
+    };
+    let registration = server.register(device, Some(HostPlatform::MacOs), move |step, timeout| {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        if tx.send((step, reply_tx)).is_err() {
+            return nsh_dev::protocol::StepOutcome::Failed {
+                message: "the host is gone".into(),
+            };
+        }
+        match reply_rx.recv_timeout(timeout) {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                nsh_dev::protocol::StepOutcome::Failed {
+                    message: format!("the host did not take the step in {} s", timeout.as_secs()),
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                nsh_dev::protocol::StepOutcome::Failed {
+                    message: "the host is gone".into(),
+                }
+            }
+        }
+    });
+    Ok(AttachSession {
+        surface_key: key_of_surface,
+        model,
+        registration: Some(registration),
+    })
+}
+
+/// Starts a loopback [`AttachServer`] at `addr` requiring `token` and registers
+/// `view` on it.
+pub(crate) fn serve_attach(
+    view: &Rc<AppView>,
+    addr: std::net::SocketAddr,
+    token: String,
+) -> std::io::Result<AttachHandle> {
+    let server = AttachServer::start(addr, token)?;
+    let name = device_name();
+    match attach_to(view, &server, name) {
+        Ok(session) => Ok(AttachHandle { session, server }),
+        Err(err) => {
+            server.stop();
+            Err(err)
+        }
+    }
+}
 
 /// A connection to a dev server, loading its bundles into one view.
 /// Dropping it (with its [`AppView`]) stops the client.
@@ -174,8 +326,13 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
                 }
             }
         });
-        Box::new(crate::agent::MacNative::new(key_of_surface))
-            as Box<dyn nsh_testing::agent::Native>
+        if testing {
+            Box::new(crate::agent::MacNative::new(key_of_surface))
+                as Box<dyn nsh_testing::agent::Native>
+        } else {
+            Box::new(crate::agent::MacNative::background(key_of_surface))
+                as Box<dyn nsh_testing::agent::Native>
+        }
     };
     let tester = nsh_testing::agent::Tester::with_attach(
         move |model| keep_model(model, true),

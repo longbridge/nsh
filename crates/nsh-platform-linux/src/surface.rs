@@ -651,6 +651,20 @@ impl Surface {
         *self.test_model.borrow_mut() = model;
     }
 
+    /// Clears the test model if `model` is still installed on this surface,
+    /// leaving a newer session untouched.
+    #[cfg(feature = "dev")]
+    pub(crate) fn clear_test_model(&self, model: &Arc<nsh_testing::agent::Model>) {
+        let mut current = self.test_model.borrow_mut();
+        if current
+            .as_ref()
+            .is_some_and(|installed| Arc::ptr_eq(installed, model))
+        {
+            *current = None;
+            self.testing.set(false);
+        }
+    }
+
     /// Whether `nsh test` drives the app ([`Self::set_test_model`]): then
     /// the agent's pointer is its only one (`input::install_on`).
     pub(crate) fn testing(&self) -> bool {

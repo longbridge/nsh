@@ -71,14 +71,26 @@ pub(crate) struct MacNative {
     last_click: Mutex<Option<Click>>,
     /// The window pointer input goes to, by its root node.
     target: Mutex<NodeId>,
+    /// When true (an attached session), steps do not activate the app and
+    /// dispatch mouse events directly to the hit view while inactive.
+    background: bool,
 }
 
 impl MacNative {
     pub(crate) fn new(key: u64) -> Self {
+        Self::with_background(key, false)
+    }
+
+    pub(crate) fn background(key: u64) -> Self {
+        Self::with_background(key, true)
+    }
+
+    fn with_background(key: u64, background: bool) -> Self {
         MacNative {
             key,
             last_click: Mutex::new(None),
             target: Mutex::new(ROOT_ID),
+            background,
         }
     }
 
@@ -248,6 +260,9 @@ impl MacNative {
     /// lets it: its presses into web views go to them directly
     /// ([`mouse`]).
     fn activate(&self) {
+        if self.background {
+            return;
+        }
         let deadline = Instant::now() + ACTIVATION;
         while Instant::now() < deadline {
             let active = self.on_main(|_, window| {
@@ -274,76 +289,139 @@ impl MacNative {
 }
 
 thread_local! {
-    /// The web view a left button press of the inactive app went to
-    /// directly ([`mouse`]): its drags and its release follow it there.
-    static WEB_PRESS: RefCell<Option<Retained<NSView>>> = const { RefCell::new(None) };
+    /// The view a pointer press of an inactive app went to directly
+    /// ([`mouse`]): its drags and its release follow it there.
+    static DIRECT_PRESS: RefCell<Option<Retained<NSView>>> = const { RefCell::new(None) };
 }
 
-/// A left button event of `window` at `(x, y)` (content points), posted as
-/// the system posts it ([`synth::mouse`]); but a press into a web view
-/// while the app is not active (run in the background, or the screen
-/// locked) goes to the web view directly, and so do its drags and its
-/// release: AppKit hands an inactive app's window a first click only where
-/// the view accepts the first mouse, which a `WKWebView` does not for a
-/// click, so the press would only ask to activate the app. As
-/// `WebViewRef.sendInput` hands a page its clicks (`native::web_input`),
-/// and the web view takes the keyboard focus, as a click gives it.
-fn mouse(window: &NSWindow, kind: NSEventType, x: f64, y: f64, clicks: isize) {
+/// A mouse event of `window` at `(x, y)` (content points), posted as the
+/// system posts it ([`synth::mouse`]); while the app is not active, a press
+/// into a web view (or any view when `background` is true, as in an attached
+/// session) goes to the view directly, bypassing `NSWindow::sendEvent:` so the
+/// app is not activated.
+fn mouse(window: &NSWindow, kind: NSEventType, x: f64, y: f64, clicks: isize, background: bool) {
     let mtm = MainThreadMarker::from(window);
     let Some(event) = synth::mouse_event(window, kind, x, y, clicks, NSEventModifierFlags::empty())
     else {
         return;
     };
-    let web = if kind == NSEventType::LeftMouseDown {
-        let web = if NSApplication::sharedApplication(mtm).isActive() {
-            None
-        } else {
-            web_view_at(mtm, &event)
-        };
-        WEB_PRESS.set(web.clone());
-        web
-    } else {
-        WEB_PRESS.with_borrow(Clone::clone)
-    };
-    let Some(web) = web else {
+    let active = NSApplication::sharedApplication(mtm).isActive();
+    if active {
+        if matches!(
+            kind,
+            NSEventType::LeftMouseDown | NSEventType::RightMouseDown
+        ) {
+            DIRECT_PRESS.set(None);
+        }
         // Through the event queue, as real clicks come (`synth::mouse_with`).
         NSApplication::sharedApplication(mtm).postEvent_atStart(&event, false);
         return;
-    };
+    }
     match kind {
         NSEventType::LeftMouseDown => {
-            let focused = crate::popup::focus_window(window)
-                .firstResponder()
-                .is_some_and(|f| std::ptr::eq(Retained::as_ptr(&f).cast(), Retained::as_ptr(&web)));
-            if !focused {
-                crate::popup::make_first_responder(window, Some(&web));
+            let hit = view_at(mtm, &event);
+            let web = hit.clone().and_then(enclosing_web_view);
+            let target = if background {
+                web.clone().or(hit)
+            } else {
+                web.clone()
+            };
+            DIRECT_PRESS.set(target.clone());
+            let Some(view) = target else {
+                if !background {
+                    NSApplication::sharedApplication(mtm).postEvent_atStart(&event, false);
+                }
+                return;
+            };
+            if let Some(web) = web {
+                let focused = crate::popup::focus_window(window)
+                    .firstResponder()
+                    .is_some_and(|f| {
+                        std::ptr::eq(Retained::as_ptr(&f).cast(), Retained::as_ptr(&web))
+                    });
+                if !focused {
+                    crate::popup::make_first_responder(window, Some(&web));
+                }
             }
-            web.mouseDown(&event);
+            crate::view::scripted(&event, || view.mouseDown(&event));
         }
-        NSEventType::LeftMouseDragged => web.mouseDragged(&event),
+        NSEventType::LeftMouseDragged => {
+            if let Some(view) = DIRECT_PRESS.with_borrow(Clone::clone) {
+                crate::view::scripted(&event, || view.mouseDragged(&event));
+            } else if !background {
+                NSApplication::sharedApplication(mtm).postEvent_atStart(&event, false);
+            }
+        }
+        NSEventType::LeftMouseUp => {
+            if let Some(view) = DIRECT_PRESS.take() {
+                crate::view::scripted(&event, || view.mouseUp(&event));
+            } else if !background {
+                NSApplication::sharedApplication(mtm).postEvent_atStart(&event, false);
+            }
+        }
+        NSEventType::RightMouseDown if background => {
+            let target = view_at(mtm, &event);
+            DIRECT_PRESS.set(target.clone());
+            if let Some(view) = target {
+                crate::view::scripted(&event, || view.rightMouseDown(&event));
+            }
+        }
+        NSEventType::RightMouseUp if background => {
+            if let Some(view) = DIRECT_PRESS.take() {
+                crate::view::scripted(&event, || view.rightMouseUp(&event));
+            }
+        }
         _ => {
-            WEB_PRESS.set(None);
-            web.mouseUp(&event);
+            NSApplication::sharedApplication(mtm).postEvent_atStart(&event, false);
         }
+    }
+}
+
+/// Delivers a hover move directly to `surface`'s input layer without posting
+/// through `NSApplication`, keeping an inactive attached app inactive.
+fn move_pointer(surface: &Rc<Surface>, window: &NSWindow, target: NodeId, x: f64, y: f64) {
+    let event = synth::mouse_event(
+        window,
+        NSEventType::MouseMoved,
+        x,
+        y,
+        0,
+        NSEventModifierFlags::empty(),
+    );
+    if let Some(event) = event {
+        let root = (target != ROOT_ID)
+            .then(|| crate::window::root_view(surface, target))
+            .flatten();
+        // The window stays the input's, as after a real move: what
+        // the hover changes (the controls it shows) is picked again
+        // where the pointer is (`input::content_moved`), not in the
+        // main window, where the hovered views would hear a leave.
+        crate::input::enter(surface, root);
+        crate::input::event(surface, &event);
     }
 }
 
 /// Hit-test the press in its own window. Over an overlay, `locationInWindow`
 /// is a point in the panel and only the panel's content can take the press.
-fn web_view_at(mtm: MainThreadMarker, event: &NSEvent) -> Option<Retained<NSView>> {
-    let web_class = AnyClass::get(c"WKWebView")?;
+fn view_at(mtm: MainThreadMarker, event: &NSEvent) -> Option<Retained<NSView>> {
     let content = event.window(mtm)?.contentView()?;
     // `hitTest:` takes a point in the superview's coordinates.
     let p = match crate::view::superview(&content) {
         Some(outer) => outer.convertPoint_fromView(event.locationInWindow(), None),
         None => event.locationInWindow(),
     };
-    let mut view = crate::view::scripted(event, || content.hitTest(p));
-    while let Some(v) = view {
+    crate::view::scripted(event, || content.hitTest(p))
+}
+
+/// The enclosing `WKWebView` of `view`, if any.
+fn enclosing_web_view(view: Retained<NSView>) -> Option<Retained<NSView>> {
+    let web_class = AnyClass::get(c"WKWebView")?;
+    let mut cur = Some(view);
+    while let Some(v) = cur {
         if v.isKindOfClass(web_class) {
             return Some(v);
         }
-        view = crate::view::superview(&v);
+        cur = crate::view::superview(&v);
     }
     None
 }
@@ -529,27 +607,45 @@ impl Native for MacNative {
     fn press(&self, at: Point<Points>) {
         self.activate();
         let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
-        self.on_target(|_, window| {
+        let target = self.target();
+        let background = self.background;
+        self.on_target(|surface, window| {
             let clicks = self.click_count(window, x, y);
             // A real pointer arrives before it presses (hover state).
-            synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
-            mouse(window, NSEventType::LeftMouseDown, x, y, clicks);
-            mouse(window, NSEventType::LeftMouseUp, x, y, clicks);
+            if background
+                && !NSApplication::sharedApplication(MainThreadMarker::from(window)).isActive()
+            {
+                move_pointer(surface, window, target, x, y);
+            } else {
+                synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
+            }
+            mouse(window, NSEventType::LeftMouseDown, x, y, clicks, background);
+            mouse(window, NSEventType::LeftMouseUp, x, y, clicks, background);
         });
     }
 
     fn long_press(&self, at: Point<Points>, hold: Duration) {
         self.activate();
         let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
-        let clicks = self.on_target(|_, window| {
+        let target = self.target();
+        let background = self.background;
+        let clicks = self.on_target(|surface, window| {
             let clicks = self.click_count(window, x, y);
-            synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
-            mouse(window, NSEventType::LeftMouseDown, x, y, clicks);
+            if background
+                && !NSApplication::sharedApplication(MainThreadMarker::from(window)).isActive()
+            {
+                move_pointer(surface, window, target, x, y);
+            } else {
+                synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
+            }
+            mouse(window, NSEventType::LeftMouseDown, x, y, clicks, background);
             clicks
         });
         std::thread::sleep(hold);
         let clicks = clicks.unwrap_or(1);
-        self.on_target(|_, window| mouse(window, NSEventType::LeftMouseUp, x, y, clicks));
+        self.on_target(|_, window| {
+            mouse(window, NSEventType::LeftMouseUp, x, y, clicks, background)
+        });
     }
 
     fn scroll(&self, at: Point<Points>, delta: Point<Points>) {
@@ -588,11 +684,19 @@ impl Native for MacNative {
         nsh_testing::agent::refuse_custom_drag("drag", options)?;
         self.activate();
         let (x, y) = (f64::from(from.x.0), f64::from(from.y.0));
+        let target = self.target();
+        let background = self.background;
         let clicks = self
-            .on_target(move |_, window| {
+            .on_target(move |surface, window| {
                 let clicks = self.click_count(window, x, y);
-                synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
-                mouse(window, NSEventType::LeftMouseDown, x, y, clicks);
+                if background
+                    && !NSApplication::sharedApplication(MainThreadMarker::from(window)).isActive()
+                {
+                    move_pointer(surface, window, target, x, y);
+                } else {
+                    synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
+                }
+                mouse(window, NSEventType::LeftMouseDown, x, y, clicks, background);
                 clicks
             })
             .unwrap_or(1);
@@ -602,12 +706,21 @@ impl Native for MacNative {
             std::thread::sleep(nsh_testing::agent::FRAME);
             let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
             self.on_target(move |_, window| {
-                mouse(window, NSEventType::LeftMouseDragged, x, y, clicks);
+                mouse(
+                    window,
+                    NSEventType::LeftMouseDragged,
+                    x,
+                    y,
+                    clicks,
+                    background,
+                );
             });
             last = at;
         }
         let (x, y) = (f64::from(last.x.0), f64::from(last.y.0));
-        self.on_target(move |_, window| mouse(window, NSEventType::LeftMouseUp, x, y, clicks));
+        self.on_target(move |_, window| {
+            mouse(window, NSEventType::LeftMouseUp, x, y, clicks, background)
+        });
         Ok(())
     }
 
@@ -651,9 +764,10 @@ impl Native for MacNative {
         // Another button's press ends a run of left clicks.
         *self.last_click.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
+        let background = self.background;
         self.on_target(move |_, window| {
-            synth::mouse(window, NSEventType::RightMouseDown, x, y, 1);
-            synth::mouse(window, NSEventType::RightMouseUp, x, y, 1);
+            mouse(window, NSEventType::RightMouseDown, x, y, 1, background);
+            mouse(window, NSEventType::RightMouseUp, x, y, 1, background);
         })
         .ok_or_else(|| "the window is gone".to_owned())
     }
@@ -678,31 +792,11 @@ impl Native for MacNative {
 
     fn hover(&self, at: Point<Points>) -> Result<(), String> {
         let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
+        let target = self.target();
         // Straight to the surface's input: AppKit hands a posted mouse
         // move to the first responder only, not to the view under it.
-        self.on_target(move |surface, window| {
-            let event = synth::mouse_event(
-                window,
-                NSEventType::MouseMoved,
-                x,
-                y,
-                0,
-                objc2_app_kit::NSEventModifierFlags::empty(),
-            );
-            if let Some(event) = event {
-                let target = self.target();
-                let root = (target != ROOT_ID)
-                    .then(|| crate::window::root_view(surface, target))
-                    .flatten();
-                // The window stays the input's, as after a real move: what
-                // the hover changes (the controls it shows) is picked again
-                // where the pointer is (`input::content_moved`), not in the
-                // main window, where the hovered views would hear a leave.
-                crate::input::enter(surface, root);
-                crate::input::event(surface, &event);
-            }
-        })
-        .ok_or_else(|| "the window is gone".to_owned())
+        self.on_target(move |surface, window| move_pointer(surface, window, target, x, y))
+            .ok_or_else(|| "the window is gone".to_owned())
     }
 
     fn drop_files(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {

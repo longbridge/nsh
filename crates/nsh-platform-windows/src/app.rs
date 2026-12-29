@@ -576,6 +576,42 @@ impl AppView {
         crate::dev::start(self, url.into());
     }
 
+    /// Development: serves the loopback attach protocol (`/attach`) at `addr`
+    /// requiring `token`, and registers this view on it so an external driver
+    /// (`nsh_dev::Attachment`) can inspect and drive the running app without
+    /// activating or foregrounding its window.
+    ///
+    /// Call before [`AppView::load`] so the agent's model sees every batch from
+    /// the first frame on; apps loaded later keep attaching to the same
+    /// session. Dropping the returned [`crate::dev::AttachHandle`] stops the
+    /// server and unregisters the view.
+    #[cfg(feature = "dev")]
+    pub fn serve_attach(
+        self: &Rc<Self>,
+        addr: std::net::SocketAddr,
+        token: impl Into<String>,
+    ) -> std::io::Result<crate::dev::AttachHandle> {
+        crate::dev::serve_attach(self, addr, token.into())
+    }
+
+    /// Development: registers this view on an existing loopback
+    /// [`crate::dev::AttachServer`] under `name` (empty: the machine's device
+    /// name), driving it without activating or foregrounding its window.
+    ///
+    /// Use this in multi-window embedding hosts so several views share one
+    /// loopback port and token. Call before [`AppView::load`] so the model sees
+    /// every batch from the first frame on. Dropping the returned
+    /// [`crate::dev::AttachSession`] unregisters this view without stopping the
+    /// server.
+    #[cfg(feature = "dev")]
+    pub fn attach_to(
+        self: &Rc<Self>,
+        server: &Arc<crate::dev::AttachServer>,
+        name: impl Into<String>,
+    ) -> std::io::Result<crate::dev::AttachSession> {
+        crate::dev::attach_to(self, server, name.into())
+    }
+
     /// The embedding app's locale, which stands in for the user's: what
     /// `Intl` formats for by default and what `locale()` (`nsh/device`) and
     /// Rust components' `locale()` read, at once and for every app loaded

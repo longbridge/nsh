@@ -119,6 +119,12 @@
   engines serve, serialized as `HostProfile` is, so no model of it is kept in Swift or Java. Rust desktop apps use the platform
   crate itself: `nsh_platform_linux::AppView` (a GTK widget), `nsh_platform_macos::AppView` (an `NSView`) or
   `nsh_platform_windows::AppView` (a child window of the app's `HWND`, run by the app's message loop; `windows.md`).
+  Under the `dev` feature, embedded desktop views can serve the loopback `/attach` protocol directly without a `nsh dev`
+  server: `AppView::serve_attach(addr, token)` starts a loopback `nsh_dev::AttachServer` and registers the view, and
+  `AppView::attach_to(&server, name)` registers additional views on the same server (for multi-window embedding hosts).
+  Call before `AppView::load` so the agent's model sees every batch from the first frame on; dropping the returned handle
+  or session unregisters the view and detaches its model. Attached steps drive the view in-process without activating or
+  foregrounding the host window (`tooling.md` "Attached sessions").
   Rust in an Android app embeds with `nsh::AppView` (`nsh-platform-android` `view.rs`), which makes an `NshView` and
   hands its `SurfaceOptions` to the `Host` that view creates (`Native.create`'s `making`). Its device test is
   `python3 crates/nsh-platform-android/tests/app-view/run.py`.

@@ -3133,9 +3133,9 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         let p = popup_screen_point(surface, hwnd, at);
         theme_menus(crate::system::dark(surface));
         // The window must be in front for the menu to close when clicking
-        // elsewhere; a background app's stays behind (the test agent closes
-        // its menus itself).
-        if !crate::window::in_background() {
+        // elsewhere; a background or inactive attached app's stays behind (the
+        // test agent closes its menus itself).
+        if !surface.suppress_activation(hwnd) {
             let _ = SetForegroundWindow(hwnd);
         }
         #[cfg(feature = "dev")]
