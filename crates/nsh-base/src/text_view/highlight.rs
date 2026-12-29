@@ -636,6 +636,19 @@ mod syntect_highlighter {
         }
 
         #[test]
+        fn json_keys_are_told_from_string_values() {
+            let json = r#"{"name": "value", "a\nb": {"in": ["item", {"deep": "end"}]}, "n": 1}"#;
+            let tokens = check("json", json);
+            for key in [r#""name""#, r#""a\nb""#, r#""in""#, r#""deep""#, r#""n""#] {
+                assert_eq!(token_of(&tokens, json, key), Some(Token::Attr), "{key}");
+            }
+            for value in [r#""value""#, r#""item""#, r#""end""#] {
+                assert_eq!(token_of(&tokens, json, value), Some(Token::String), "{value}");
+            }
+            assert_eq!(token_of(&tokens, json, "1"), Some(Token::Number));
+        }
+
+        #[test]
         fn typescript_and_rust_keywords_are_colored() {
             let ts = "// 注释 ✓\nexport async function load(id: number): Promise<string> {\n  const s = \"héllo\";\n  return s;\n}";
             let tokens = check("ts", ts);
