@@ -22,8 +22,7 @@ use resvg::usvg::roxmltree::{Document, Node, NodeId};
 
 use super::{
     Error, MAX_DEPTH, MAX_STEPS, MAX_TEXT_CHARS, href, layers,
-    limits::is_known,
-    nesting::style_text,
+    limits::{is_known, style_text},
     references::{ResourceKind, Span, attribute, filter_iris, func_iri, is_read, layout_cost},
 };
 
@@ -66,7 +65,7 @@ pub(super) fn check_text(doc: &Document<'_>) -> Result<bool, Error> {
 /// The most that usvg may convert again without keeping the result, as
 /// [`Expansion::again`] measures it: a few seconds. usvg caches most resources,
 /// but not one that turns out to draw nothing, which this does not know.
-const MAX_REPEATED: u64 = 16 << 20;
+pub(super) const MAX_REPEATED: u64 = 16 << 20;
 
 /// What a rendered subtree expands to: its text, and the elements usvg
 /// creates for it (a `<use>` copies its target).
@@ -1230,6 +1229,7 @@ fn vertex_bound(node: Node<'_, '_>) -> u32 {
     match node.tag_name().name() {
         "path" => vertices("d"),
         "polyline" | "polygon" => vertices("points"),
+        "line" => 2,
         _ if is_shape(node) => 8,
         _ => 0,
     }

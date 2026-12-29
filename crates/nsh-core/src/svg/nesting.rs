@@ -7,10 +7,10 @@
 //!
 //! The bound is an upper one whatever a reference looks like. It does not read
 //! references as usvg does, where a difference would hide one: any `#` in a
-//! value or a stylesheet with a `url` counts as a reference to every element
-//! whose `id` starts alike ([`key`]). It takes time linear in the document,
-//! but for reading a stylesheet's rules ([`Nesting::by_class`]), which is
-//! limited.
+//! value with a `url`, or after a parenthesis in a stylesheet with one, counts
+//! as a reference to every element whose `id` starts alike ([`key`]). It takes
+//! time linear in the document, but for reading a stylesheet's rules
+//! ([`Nesting::by_class`]), which is limited.
 
 use std::{
     borrow::Cow,
@@ -19,6 +19,8 @@ use std::{
 };
 
 use roxmltree::{Document, Node, NodeId};
+
+use super::limits::{self, has_word, style_text};
 
 /// The levels a reference takes, for the calls that convert and draw what it
 /// refers to: more than a nested element's.
@@ -125,25 +127,21 @@ fn references(text: &str) -> impl Iterator<Item = &str> {
     text.match_indices('#').map(|(at, _)| key(&text[at + 1..]))
 }
 
+/// The keys of what the `url()`s in `text` may refer to, which leaves out the
+/// colors of a stylesheet. usvg takes white space and a quote before the `#`.
+fn url_references(text: &str) -> impl Iterator<Item = &str> {
+    let is_url = |&(at, _): &(usize, &str)| {
+        let before = text[..at].trim_end_matches(|c: char| c.is_whitespace() || "'\"".contains(c));
+        before.ends_with('(')
+    };
+    let found = text.match_indices('#').filter(is_url);
+    found.map(|(at, _)| key(&text[at + 1..]))
+}
+
 /// Whether `text` holds what every reference but an `href` starts with. A
 /// filter's may have a space before the parenthesis.
 fn has_url(text: &str) -> bool {
     text.contains("url")
-}
-
-/// Whether `text` holds `word`, in any case.
-fn has_word(text: &str, word: &str) -> bool {
-    let (text, word) = (text.as_bytes(), word.as_bytes());
-    let is_first = |byte: &u8| byte.eq_ignore_ascii_case(&word[0]);
-    let mut rest = text;
-    while let Some(at) = rest.iter().position(is_first) {
-        let found = rest[at..].get(..word.len());
-        if found.is_some_and(|found| found.eq_ignore_ascii_case(word)) {
-            return true;
-        }
-        rest = &rest[at + 1..];
-    }
-    false
 }
 
 /// Whether `text` holds a paint that a marker takes from the shape it is on.
@@ -181,7 +179,6 @@ fn is_plain_gradient(node: Node<'_, '_>) -> bool {
 /// What the document's stylesheets hold.
 #[derive(Default)]
 pub(super) struct Sheets<'a> {
-    /// Their texts.
     texts: Vec<Cow<'a, str>>,
     /// The levels of the longest selector, which simplecss reads and matches
     /// recursively.
@@ -201,18 +198,6 @@ impl<'a> Sheets<'a> {
         }
         sheets
     }
-}
-
-/// The text of a `<style>` as usvg reads it. A comment splits it into several
-/// nodes, and what an element in it holds is left out.
-pub(super) fn style_text<'a>(style: Node<'a, '_>) -> Cow<'a, str> {
-    let mut texts = style.children().filter(Node::is_text);
-    let first = texts.next().and_then(|text| text.text());
-    let mut text = Cow::Borrowed(first.unwrap_or_default());
-    for more in texts.filter_map(|text| text.text()) {
-        text.to_mut().push_str(more);
-    }
-    text
 }
 
 /// The first place from `at` that is not in a chunk of bytes without any that
@@ -236,6 +221,18 @@ pub(super) fn skip<const N: usize>(
     at
 }
 
+/// The bytes that [`selector_levels`] looks at.
+static COUNTED: [bool; 256] = {
+    let mut counted = [false; 256];
+    let bytes = b",{}>+ \t\n\r\x0c*[(";
+    let mut at = 0;
+    while at < bytes.len() {
+        counted[bytes[at] as usize] = true;
+        at += 1;
+    }
+    counted
+};
+
 /// An upper bound on the levels of the longest selector in `sheet`: a comment
 /// takes a call to skip, a combinator one to match. It is not read as
 /// simplecss does, whose reading takes the stack this bounds.
@@ -243,34 +240,23 @@ fn selector_levels(sheet: &str) -> u64 {
     let (mut comments, mut gaps, mut combinators) = (0u64, 0, 0);
     let (mut longest, mut selector) = (0u64, 0);
     let bytes = sheet.as_bytes();
-    // The text of a font in a sheet has none of what is counted but a `+`.
-    let is_counted = |byte: u8| {
-        let is_letter = (byte | 0x20).wrapping_sub(b'a') < 26;
-        !(is_letter | (byte.wrapping_sub(b'/') < 11))
-    };
-    let mut at = 0;
-    while let Some(byte) = bytes.get(at) {
+    for (at, byte) in bytes.iter().enumerate() {
+        // Nearly all are none of these.
+        if !COUNTED[usize::from(*byte)] {
+            continue;
+        }
         match byte {
             b',' | b'{' | b'}' => selector = 0,
             b'>' | b'+' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' => {
                 combinators += 1;
                 selector += 1;
                 longest = selector.max(longest);
-                if *byte == b'+' {
-                    at = skip::<16>(bytes, at + 1, is_counted);
-                    continue;
-                }
             }
             b'*' if bytes[..at].ends_with(b"/") => comments += 1,
             b'[' => gaps += 1,
-            b'(' => {
-                gaps += u64::from(bytes[..at].ends_with(b"lang"));
-                at = skip::<16>(bytes, at + 1, is_counted);
-                continue;
-            }
+            b'(' if bytes[..at].ends_with(b"lang") => gaps += 1,
             _ => {}
         }
-        at += 1;
     }
     // A selector ends at a `,` or a `{`, but for those in a comment, in the
     // string of an attribute selector or in a `:lang()`.
@@ -442,7 +428,7 @@ impl<'a> Graph<'a> {
             inherit |= has_word(text, "inherit") && OWN.iter().any(|name| has_word(text, name));
             self.context |= is_context(text);
             if rules.is_none() && has_url(text) {
-                for key in references(text) {
+                for key in url_references(text) {
                     let key = self.key(key)?;
                     self.anywhere.insert(key);
                 }
@@ -542,6 +528,12 @@ impl<'a> Graph<'a> {
 
     /// Adds the elements referred to, after the references.
     fn add_elements(&mut self, doc: &Document<'_>) -> Option<()> {
+        if let [root] = &mut *self.vertices {
+            // Nothing is referred to.
+            let deepest = limits::levels(doc).map(|(_, level)| level).max();
+            root.levels = u64::from(deepest.unwrap_or(0)) + 1;
+            return Some(());
+        }
         // By XML node: its level, and the vertex of the element it is in.
         let mut nodes: Vec<(u64, usize)> = Vec::new();
         // Parents come before what is in them.

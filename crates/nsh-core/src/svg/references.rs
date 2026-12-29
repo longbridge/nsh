@@ -8,14 +8,15 @@
 //! only what is drawn, when it is drawn: a document can define much that it
 //! never uses.
 
-use std::{borrow::Cow, collections::HashMap, ops::Range};
+use std::{borrow::Cow, cell::Cell, collections::HashMap, ops::Range};
 
 use resvg::usvg::roxmltree::{Attribute, Document, NS_XML_URI, Node, NodeId};
 
 use super::{
     Expansion, MAX_DEPTH, SVG_NS, XLINK_NS, href,
-    limits::is_known,
-    nesting::{skip, style_text},
+    limits::{is_known, style_text},
+    matching::Sheets,
+    nesting::skip,
 };
 
 /// The resource elements whose content usvg lays out away from where it is
@@ -131,6 +132,8 @@ pub(super) struct Resource<'a, 'input> {
     pub(super) counted: bool,
     /// What converting it once more takes, once it is `counted`.
     pub(super) again: u64,
+    /// Whether a rule of a stylesheet names it.
+    is_styled: bool,
     /// Whether `cached` and `href` are read.
     is_read: bool,
     /// See [`ResourceKind::cached`].
@@ -152,8 +155,14 @@ pub(super) struct Link {
 pub(super) enum Styled {
     /// No resource.
     Nothing,
-    /// These resources, for elements that no resource draws.
-    Drawn(Vec<SheetName>),
+    /// These resources, each once, but a filter as often as each rule does: a
+    /// value can list one again and again.
+    Drawn {
+        names: Vec<SheetName>,
+        /// The most of them that one element leads to, each drawn by the one
+        /// before: 1 if a stylesheet names none for what a resource draws.
+        levels: u64,
+    },
     /// Any resource, for any element.
     Unknown,
 }
@@ -164,6 +173,8 @@ pub(super) struct SheetName {
     /// The place in the stylesheet, after the `#`.
     at: usize,
     pub(super) resource: u32,
+    /// The number of the rule, among those of all sheets.
+    pub(super) rule: u32,
 }
 
 /// The values a child that says `inherit` gets, those usvg keeps, by
@@ -327,8 +338,6 @@ pub(super) struct References<'a, 'input> {
     pub(super) resources: Vec<Resource<'a, 'input>>,
     has_markers: bool,
     has_patterns: bool,
-    /// The `<style>` elements.
-    pub(super) styles: Vec<NodeId>,
     /// Whether what was read may miss a reference that usvg finds.
     pub(super) unsure: bool,
     /// Whether an element inherits a clip path, a mask or a filter.
@@ -365,7 +374,8 @@ pub(super) struct References<'a, 'input> {
 }
 
 impl<'a, 'input> References<'a, 'input> {
-    pub(super) fn of(doc: &'a Document<'input>) -> Self {
+    /// Adds the elements to `sheets` too, which reads them at once.
+    pub(super) fn of(doc: &'a Document<'input>, sheets: &mut Sheets<'a, 'input>) -> Self {
         let mut this = Self {
             doc,
             ids: Vec::new(),
@@ -374,7 +384,6 @@ impl<'a, 'input> References<'a, 'input> {
             resources: Vec::new(),
             has_markers: false,
             has_patterns: false,
-            styles: Vec::new(),
             unsure: false,
             inherits: false,
             has_uses: false,
@@ -392,8 +401,8 @@ impl<'a, 'input> References<'a, 'input> {
             links: Vec::new(),
         };
         for node in doc.descendants() {
-            if node.tag_name().name() == "style" {
-                this.styles.push(node.id());
+            if node.is_element() {
+                sheets.add(node);
             }
             if node.attributes().any(|attribute| attribute.name() == "id") {
                 this.add_ids(node);
@@ -429,6 +438,7 @@ impl<'a, 'input> References<'a, 'input> {
                     id: first as u32,
                     counted: false,
                     again: 0,
+                    is_styled: false,
                     is_read: false,
                     cached: false,
                     href: None,
@@ -517,16 +527,17 @@ impl<'a, 'input> References<'a, 'input> {
     }
 
     /// What the stylesheets may name.
-    pub(super) fn styled(&mut self) -> Styled {
+    pub(super) fn styled(&mut self, styles: &[Node<'_, '_>]) -> Styled {
         // Most sheets are small, so a list that is not made takes less than
         // reading one: `names` holds what a sheet names, and what is left of
         // the sheets before it.
-        let mut classes = Vec::new();
-        let mut names = Vec::new();
-        for style in 0..self.styles.len() {
-            let Some(style) = self.doc.get_node(self.styles[style]) else {
-                continue;
-            };
+        let mut keys = Keys {
+            has_classes: self.has_classes(),
+            ..Keys::default()
+        };
+        let mut names: Vec<SheetName> = Vec::new();
+        let mut rule = 0;
+        for &style in styles {
             let text = style_text(style);
             let mut kept = names.len();
             if !self.sheet_names(&text, &mut names) {
@@ -538,6 +549,7 @@ impl<'a, 'input> References<'a, 'input> {
             }
             let is_read = each_rule(&text, |selectors, declarations| {
                 let mut is_styled = false;
+                rule += 1;
                 while let Some(&name) = names.get(next)
                     && name.at < declarations.end
                 {
@@ -547,22 +559,17 @@ impl<'a, 'input> References<'a, 'input> {
                         continue;
                     }
                     is_styled = true;
-                    // Others are for each piece of text, or several in one value.
-                    let kind = self.resources[name.resource as usize].kind;
-                    if matches!(kind, ResourceKind::Pattern | ResourceKind::Filter) {
-                        return false;
+                    let of = &mut self.resources[name.resource as usize];
+                    let is_known = std::mem::replace(&mut of.is_styled, true);
+                    if !is_known || of.kind == ResourceKind::Filter {
+                        names[kept] = SheetName { rule, ..name };
+                        kept += 1;
                     }
-                    names[kept] = name;
-                    kept += 1;
                 }
                 !is_styled
                     || match &text {
-                        Cow::Borrowed(text) => {
-                            add_classes(&text[selectors], &mut classes, |name| name.into())
-                        }
-                        Cow::Owned(text) => add_classes(&text[selectors], &mut classes, |name| {
-                            name.to_owned().into()
-                        }),
+                        Cow::Borrowed(text) => keys.add(&text[selectors], |key| key.into()),
+                        Cow::Owned(text) => keys.add(&text[selectors], |key| key.to_owned().into()),
                     }
             });
             if !is_read {
@@ -576,13 +583,13 @@ impl<'a, 'input> References<'a, 'input> {
         if names.is_empty() {
             return Styled::Nothing;
         }
-        classes.sort_unstable();
-        names.sort_unstable_by_key(|name| name.resource);
-        names.dedup_by_key(|name| name.resource);
-        if self.are_classless(&classes) {
-            Styled::Drawn(names)
-        } else {
-            Styled::Unknown
+        match self.styled_resources(&mut keys, &names) {
+            // usvg may draw one in itself again, but not a third time.
+            Some(styled) => Styled::Drawn {
+                names,
+                levels: 2 * styled + 1,
+            },
+            None => Styled::Unknown,
         }
     }
 
@@ -591,42 +598,31 @@ impl<'a, 'input> References<'a, 'input> {
     /// looked for. It is not read as CSS: what looks like a value counts
     /// anywhere.
     fn sheet_names(&mut self, text: &str, names: &mut Vec<SheetName>) -> bool {
-        if !text.contains("url") && !text.contains("inherit") {
-            return true;
-        }
         let bytes = text.as_bytes();
-        let is_sign = |byte| (byte == b'#') | (byte == b':');
+        let is_hash = |byte| byte == b'#';
         let mut at = 0;
-        while at < bytes.len() {
-            let near = &bytes[at..bytes.len().min(at + 32)];
-            let Some(next) = near.iter().position(|&byte| is_sign(byte)) else {
-                // A font in the sheet has neither in all its text.
-                at = skip::<64>(bytes, at + near.len(), is_sign);
-                continue;
+        loop {
+            // A font in the sheet has none in all its text.
+            at = skip::<16>(bytes, at, is_hash);
+            let Some(next) = bytes[at..].iter().position(|&byte| is_hash(byte)) else {
+                break;
             };
             at += next + 1;
-            if bytes[at - 1] == b'#' {
-                match mention(text, at) {
-                    Mention::None => {}
-                    Mention::Id(id) => {
-                        names.extend(self.last(id).map(|resource| SheetName { at, resource }));
+            match mention(text, at) {
+                Mention::None => {}
+                Mention::Id(id) => {
+                    if let Some(resource) = self.last(id) {
+                        names.push(SheetName {
+                            at,
+                            resource,
+                            rule: 0,
+                        });
                     }
-                    Mention::Long => return false,
                 }
-                continue;
-            }
-            // simplecss leaves out spaces of any kind here. There may be a comment
-            // on both sides.
-            let value = text[at..].trim_start();
-            if value.starts_with("inherit") || value.starts_with('/') {
-                let name = bytes[..at - 1].trim_ascii_end();
-                let own: [&[u8]; 4] = [b"clip-path", b"mask", b"filter", b"/"];
-                if own.iter().any(|own| name.ends_with(own)) {
-                    return false;
-                }
+                Mention::Long => return false,
             }
         }
-        true
+        !may_inherit(text)
     }
 
     /// The resource that has the id `id`, whatever it is.
@@ -637,31 +633,85 @@ impl<'a, 'input> References<'a, 'input> {
         self.ids[last as usize].resource.checked_sub(1)
     }
 
-    /// Whether no resource draws an element that has one of the sorted `classes`
-    /// or inherits from one.
-    fn are_classless(&mut self, classes: &[Cow<'_, str>]) -> bool {
-        let mut left = self.doc.descendants().len();
-        let mut is_classless = |node: Node<'_, '_>| {
+    /// Whether an element that a resource draws may have a class, or one around it.
+    fn has_classes(&self) -> bool {
+        // For a time linear in the document, as resources can be nested.
+        let mut left = self.doc.descendants().len() + 256;
+        let mut may_have = |node: Node<'_, '_>| {
             left = left.saturating_sub(1);
-            let mut attributes = node.attributes().filter(|a| a.name() == "class");
-            left > 0
-                && attributes.all(|attribute| {
-                    // A copy has all of its classes read again.
-                    left = left.saturating_sub(attribute.value().len() / 64);
-                    let mut names = attribute.value().split_ascii_whitespace();
-                    names.all(|name| classes.binary_search_by(|of| (**of).cmp(name)).is_err())
-                })
+            left == 0
+                || node.tag_name().name() == "use"
+                || node.attributes().any(|a| a.name() == "class")
         };
+        let mut around = None;
+        self.resources.iter().any(|resource| {
+            // Most resources are next to each other.
+            let parent = resource.node.parent();
+            let is_same = std::mem::replace(&mut around, parent) == parent;
+            !is_same && parent.is_some_and(|parent| parent.ancestors().any(&mut may_have))
+                || resource.node.descendants().any(&mut may_have)
+        })
+    }
+
+    /// How many resources draw an element that has one of the `keys`. `None` if
+    /// that is not all there is to it: such an element inherits one of `names`
+    /// or passes it on, or is a resource itself. Also `None` for what is not
+    /// looked into: an `<feImage>`, a `<use>` of a `<use>`, and more elements than
+    /// take a time linear in the document.
+    fn styled_resources(&mut self, keys: &mut Keys<'_>, names: &[SheetName]) -> Option<u64> {
+        // Those around a resource pass these on to what it holds.
+        let is_inherited = names.iter().any(|name| {
+            let kind = self.resources[name.resource as usize].kind;
+            matches!(kind, ResourceKind::Marker | ResourceKind::Pattern)
+        });
+        // For a time linear in the document. A small one may look at more.
+        let left = Cell::new(self.doc.descendants().len() + 256);
+        let mut is_unstyled = |node: Node<'_, '_>| {
+            let tag = node.tag_name().name();
+            let attributes = node.attributes();
+            // A copy has all of these read again.
+            let take = |read: usize| left.set(left.get().saturating_sub(read));
+            take(1 + tag.len() / 64 + attributes.len() / 16);
+            !(keys.has_tags && keys.has(tag, ""))
+                && attributes
+                    .into_iter()
+                    .all(|attribute| match attribute.name() {
+                        "class" => {
+                            take(attribute.value().len() / 64);
+                            let mut names = attribute.value().split_ascii_whitespace();
+                            names.all(|name| !keys.has(".", name))
+                        }
+                        "id" => {
+                            take(attribute.value().len() / 64);
+                            !(keys.has_ids && keys.has("#", attribute.value()))
+                        }
+                        _ => true,
+                    })
+        };
+        let mut around = None;
+        let mut styled = 0;
         for index in 0..self.resources.len() {
             let resource = self.resources[index].node;
-            // A marker is inherited from those around.
-            if self.has_markers && !resource.ancestors().skip(1).all(&mut is_classless) {
-                return false;
+            // Most resources are next to each other.
+            let parent = resource.parent();
+            if is_inherited
+                && parent != around
+                && !(resource.ancestors().skip(1)).all(|node| left.get() > 0 && is_unstyled(node))
+            {
+                return None;
             }
+            around = parent;
+            let mut is_styled = false;
             for node in resource.descendants() {
                 let tag = node.tag_name().name();
-                if tag == "feImage" || !is_classless(node) {
-                    return false;
+                if !is_unstyled(node) {
+                    if is_inherited || ResourceKind::of(tag).is_some() {
+                        return None;
+                    }
+                    is_styled = true;
+                }
+                if tag == "feImage" || left.get() == 0 {
+                    return None;
                 }
                 if tag != "use" {
                     continue;
@@ -671,14 +721,19 @@ impl<'a, 'input> References<'a, 'input> {
                     continue;
                 };
                 for node in target.descendants() {
+                    is_styled |= !is_unstyled(node);
                     let tag = node.tag_name().name();
-                    if matches!(tag, "use" | "feImage") || !is_classless(node) {
-                        return false;
+                    if matches!(tag, "use" | "feImage") || left.get() == 0 {
+                        return None;
                     }
                 }
+                if is_styled && is_inherited {
+                    return None;
+                }
             }
+            styled += u64::from(is_styled);
         }
-        true
+        Some(styled)
     }
 
     /// Whether an element around `node`, where that is written, names a marker
@@ -731,7 +786,12 @@ impl<'a, 'input> References<'a, 'input> {
 
     fn names_paint(&mut self, node: Node<'a, 'input>) -> bool {
         node.attributes().any(|attribute| {
-            let (name, value) = (attribute.name(), attribute.value());
+            let name = attribute.name();
+            // `fill`, `marker`, `stroke` and `style`: most others do not start so.
+            if !name.starts_with(['f', 'm', 's']) {
+                return false;
+            }
+            let value = attribute.value();
             if name == "style" {
                 return value.contains("url");
             }
@@ -752,6 +812,14 @@ impl<'a, 'input> References<'a, 'input> {
         self.resources.is_empty()
             && self.doc.descendants().len() <= MAX_DEPTH as usize
             && !self.doc.descendants().any(has_more)
+    }
+
+    /// Whether a resource has an id that takes quotes to name. Such documents are
+    /// too rare to refuse one without [`exact`](super::exact).
+    pub(super) fn has_odd_ids(&self) -> bool {
+        let is_odd = |c: char| c.is_whitespace() || matches!(c, ')' | '\'' | '"');
+        let mut ids = self.resources.iter().map(|of| self.ids[of.id as usize].id);
+        ids.any(|id| id.contains(is_odd))
     }
 
     /// Whether what was read has every reference that usvg finds.
@@ -788,6 +856,15 @@ impl<'a, 'input> References<'a, 'input> {
             resource.href = linked;
         }
         &self.resources[index]
+    }
+
+    /// The element that a `<use>` of `id` copies.
+    pub(super) fn first(&mut self, id: &str) -> Option<Node<'a, 'input>> {
+        let missed = self.missed;
+        let first = self.named(id).first;
+        // Few ids take less to go through again than to make the table.
+        self.missed = missed;
+        self.target(first.checked_sub(1)?)
     }
 
     /// The element a [`Target::Id`] is.
@@ -1160,6 +1237,32 @@ pub(super) fn filter_iris(value: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Whether what looks like a value in the stylesheet `text` may be `inherit`,
+/// for a clip path, a mask or a filter.
+fn may_inherit(text: &str) -> bool {
+    // Few have the word, and this is several bytes at a time.
+    let bytes = text.as_bytes();
+    let has_word = bytes.windows(33).step_by(32).any(|near| {
+        let pairs = near.iter().zip(&near[1..]);
+        0 != pairs.fold(0, |found, (&first, &second)| {
+            found | u8::from((first == b'n') & (second == b'h'))
+        })
+    });
+    let rest = &bytes[bytes.len().saturating_sub(1) / 32 * 32..];
+    if !has_word && !rest.windows(2).any(|pair| pair == b"nh") {
+        return false;
+    }
+    text.match_indices(':').any(|(at, _)| {
+        // simplecss leaves out spaces of any kind here. There may be a comment
+        // on both sides.
+        let value = text[at + 1..].trim_start();
+        let name = bytes[..at].trim_ascii_end();
+        let own: [&[u8]; 4] = [b"clip-path", b"mask", b"filter", b"/"];
+        (value.starts_with("inherit") || value.starts_with('/'))
+            && own.iter().any(|own| name.ends_with(own))
+    })
+}
+
 /// What a `#` in a stylesheet starts.
 enum Mention<'a> {
     None,
@@ -1175,6 +1278,16 @@ const MAX_MENTION: usize = 256;
 /// What the `#` before `at` starts. A `url` is before it, which it is not where
 /// most are, before a color.
 fn mention(text: &str, at: usize) -> Mention<'_> {
+    let bytes = text.as_bytes();
+    if bytes[..at - 1].ends_with(b"url(") {
+        let after = &bytes[at..bytes.len().min(at + MAX_MENTION)];
+        let end = after.iter().position(|byte| matches!(byte, b' ' | b')'));
+        return match end {
+            Some(end) => Mention::Id(&text[at..at + end]),
+            None if after.len() < MAX_MENTION => Mention::None,
+            None => Mention::Long,
+        };
+    }
     let before = text[..at - 1].trim_ascii_end();
     let (before, quote) = match before.as_bytes().last() {
         Some(b'(') => (before, None),
@@ -1200,8 +1313,8 @@ fn mention(text: &str, at: usize) -> Mention<'_> {
 
 /// Calls `f` with where the selectors and the declarations of each rule are in a
 /// stylesheet, without those in an at-rule, which simplecss skips. `false` if it
-/// is one that may be read in another way, with a comment, an escape, a brace in
-/// a string or in parentheses, or if `f` is.
+/// is one that may be read in another way, with a sign in a comment, an escape, a
+/// brace in a string or in parentheses, or if `f` is.
 fn each_rule(sheet: &str, mut f: impl FnMut(Range<usize>, Range<usize>) -> bool) -> bool {
     let bytes = sheet.as_bytes();
     let mut quote = None;
@@ -1212,27 +1325,29 @@ fn each_rule(sheet: &str, mut f: impl FnMut(Range<usize>, Range<usize>) -> bool)
         let is_bracket = (byte == b'(') | (byte == b')') | (byte == b'{') | (byte == b'}');
         is_quote | is_bracket | (byte == b'*') | (byte == b'@') | (byte == b'\\')
     };
+    let is_sign_at = |byte: &u8| IS_SIGN[usize::from(*byte)];
     // Where the selectors begin, and the declarations.
     let (mut start, mut open) = (0, None);
+    // Where the last comment ends.
+    let mut comment = 0;
     let mut at = 0;
-    while let Some(next) = bytes[at..].iter().position(|&byte| is_sign(byte)) {
+    while at < bytes.len() {
+        let near = &bytes[at..bytes.len().min(at + 32)];
+        let Some(next) = near.iter().position(is_sign_at) else {
+            at = skip::<64>(bytes, at + near.len(), is_sign);
+            continue;
+        };
         at += next + 1;
         let byte = bytes[at - 1];
         match byte {
             b'\\' => return false,
-            b'\'' | b'"' if quote.is_none() => {
-                quote = Some(byte);
-                at = skip::<32>(bytes, at, is_sign);
-            }
+            b'\'' | b'"' if quote.is_none() => quote = Some(byte),
             _ if quote == Some(byte) => quote = None,
             b'{' | b'}' if quote.is_some() || parentheses != 0 => return false,
             // A string in the parentheses of a function is none to simplecss.
             b')' if quote.is_some() && parentheses != 0 => return false,
             _ if quote.is_some() => {}
-            b'(' => {
-                parentheses += 1;
-                at = skip::<32>(bytes, at, is_sign);
-            }
+            b'(' => parentheses += 1,
             b')' => parentheses -= 1,
             b'{' if open.is_none() => open = Some(at),
             b'}' => {
@@ -1253,7 +1368,21 @@ fn each_rule(sheet: &str, mut f: impl FnMut(Range<usize>, Range<usize>) -> bool)
                 start = at;
             }
             b'{' => return false,
-            b'*' if bytes[..at - 1].ends_with(b"/") => return false,
+            // The `/` is not the end of the comment before.
+            b'*' if at >= comment + 2 && bytes[at - 2] == b'/' => {
+                // simplecss may take a comment for the end of a declaration, but
+                // reads the same braces in either case if this has none.
+                let next = bytes[at..].iter().position(|&byte| is_sign(byte));
+                let end = next.map_or(0, |next| at + next + 1);
+                if parentheses != 0 || end < 1 || bytes.get(end - 1..=end) != Some(b"*/") {
+                    return false;
+                }
+                if open.is_none() && bytes[start..at - 2].trim_ascii().is_empty() {
+                    start = end + 1;
+                }
+                at = end + 1;
+                comment = at;
+            }
             _ => {}
         }
     }
@@ -1285,20 +1414,113 @@ fn end_of_at_rule(rule: &[u8]) -> Option<usize> {
     None
 }
 
-/// Adds the classes that `selectors` are for, unless they are for anything else.
-fn add_classes<'a, 'b>(
-    selectors: &'b str,
-    classes: &mut Vec<Cow<'a, str>>,
-    name: impl Fn(&'b str) -> Cow<'a, str>,
-) -> bool {
-    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
-    selectors.split(',').all(|selector| {
-        let class = selector.trim_ascii().strip_prefix('.');
-        let class = class.filter(|class| class.bytes().all(is_name));
-        classes.extend(class.map(&name));
-        class.is_some()
-    })
+/// What the selectors of rules want of the elements they are for: a class as
+/// `.a`, an id as `#a` or a tag, the last in each. A selector may want more, so
+/// others can have that too.
+#[derive(Default)]
+struct Keys<'a> {
+    keys: Vec<Cow<'a, str>>,
+    /// Whether a class matters: there is no key for one otherwise.
+    has_classes: bool,
+    is_sorted: bool,
+    has_ids: bool,
+    has_tags: bool,
 }
+
+impl<'a> Keys<'a> {
+    /// Adds the key of each of the `selectors`. `false` if one has none, or a sign
+    /// that is not read here.
+    fn add<'b>(&mut self, selectors: &'b str, key: impl Fn(&'b str) -> Cow<'a, str>) -> bool {
+        self.is_sorted = false;
+        let bytes = selectors.as_bytes();
+        // Where the last key is, and whether a name after a space starts one.
+        let (mut start, mut end, mut starts) = (0, 0, true);
+        for at in 0..=bytes.len() {
+            match SELECTOR[usize::from(*bytes.get(at).unwrap_or(&b','))] {
+                Sign::Name => {
+                    if starts {
+                        (start, starts) = (at, false);
+                    }
+                    end = at + 1;
+                }
+                // Another combinator than a space has to have a name after it.
+                Sign::Space => starts = true,
+                Sign::Combinator => (start, end, starts) = (at, 0, true),
+                Sign::Key => (start, end, starts) = (at, 0, false),
+                Sign::Comma => {
+                    let Some(last) = selectors.get(start..end) else {
+                        return false;
+                    };
+                    if last.is_empty() {
+                        return false;
+                    }
+                    let is_class = last.as_bytes()[0] == b'.';
+                    if !is_class || self.has_classes {
+                        self.has_ids |= last.as_bytes()[0] == b'#';
+                        self.has_tags |= !last.starts_with(['#', '.']);
+                        self.keys.push(key(last));
+                    }
+                    (start, end, starts) = (at + 1, 0, true);
+                }
+                Sign::Other => return false,
+            }
+        }
+        true
+    }
+
+    /// Whether `sign` and `name` are one.
+    fn has(&mut self, sign: &str, name: &str) -> bool {
+        if self.keys.is_empty() {
+            return false;
+        }
+        if !std::mem::replace(&mut self.is_sorted, true) {
+            self.keys.sort_unstable();
+        }
+        let compare = |key: &Cow<'_, str>| key.bytes().cmp(sign.bytes().chain(name.bytes()));
+        self.keys.binary_search_by(compare).is_ok()
+    }
+}
+
+/// What a byte is in a selector.
+#[derive(Clone, Copy)]
+enum Sign {
+    Name,
+    Space,
+    Combinator,
+    /// What a class or an id starts with.
+    Key,
+    Comma,
+    Other,
+}
+
+const SELECTOR: [Sign; 256] = {
+    let mut signs = [Sign::Other; 256];
+    let mut byte = 0;
+    while byte < signs.len() {
+        signs[byte] = match byte as u8 {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => Sign::Name,
+            b' ' | b'\t' | b'\n' | b'\r' | b'\x0C' => Sign::Space,
+            b'>' | b'+' => Sign::Combinator,
+            b'.' | b'#' => Sign::Key,
+            b',' => Sign::Comma,
+            _ => Sign::Other,
+        };
+        byte += 1;
+    }
+    signs
+};
+
+/// The bytes that [`each_rule`] looks at.
+const IS_SIGN: [bool; 256] = {
+    let mut signs = [false; 256];
+    let mut at = 0;
+    let all = b"\"'(){}*@\\";
+    while at < all.len() {
+        signs[all[at] as usize] = true;
+        at += 1;
+    }
+    signs
+};
 
 /// What laying out a text of `chars` characters once more takes, as so many
 /// elements: more for each character of a long one.
@@ -1318,7 +1540,8 @@ mod tests {
     fn read<T>(body: &str, f: impl for<'a> FnOnce(&mut References<'a, '_>) -> T) -> T {
         let text = format!("{OPEN}{body}</svg>");
         let doc = xml(&text).unwrap();
-        let mut references = References::of(&doc);
+        let mut sheets = Sheets::default();
+        let mut references = References::of(&doc, &mut sheets);
         for node in doc.descendants().filter(Node::is_element) {
             references.element(node, node.tag_name().name(), false);
         }
@@ -1568,23 +1791,38 @@ mod tests {
             ),
             // A comment splits the text of a sheet.
             (&[".x{fill:red}<!-- -->.y{mask:url(#a)}"], Some("a")),
-            (&[".x{mask:url(#b)}", ".y{fill:url(#p)}"], None),
-            (&[".x{mask:url(#b)}", "g{mask:url(#a)}"], None),
-            (&[".x{mask:url(#b)}", ".in{mask:url(#a)}"], None),
+            (&[".x{mask:url(#b)}", ".y{fill:url(#p)}"], Some("b p")),
+            (&[".x{mask:url(#b)}", "g{mask:url(#a)}"], Some("a b")),
+            (&[".x{mask:url(#b)}", "g path{mask:url(#a)}"], Some("a b *")),
+            (&[".x{mask:url(#b)}", "*{mask:url(#a)}"], None),
+            (&[".x{mask:url(#b)}", ".in{mask:url(#a)}"], Some("a b *")),
+            (&[".x{fill:url(#p)}", ".in{mask:url(#a)}"], None),
         ] {
             let sheets: String = sheets
                 .iter()
                 .map(|sheet| format!("<style>{sheet}</style>"))
                 .collect();
             let body = format!(r#"{resources}<mask id="d"><path class="in"/></mask>{sheets}"#);
-            let named = read(&body, |references| match references.styled() {
-                Styled::Nothing => Some(String::new()),
-                Styled::Drawn(names) => {
-                    let node = |name: &SheetName| references.resources[name.resource as usize].node;
-                    let ids = names.iter().filter_map(|name| node(name).attribute("id"));
-                    Some(ids.collect::<Vec<_>>().join(" "))
+            let named = read(&body, |references| {
+                let nodes = references.doc.descendants();
+                let styles: Vec<_> = nodes
+                    .filter(|node| node.tag_name().name() == "style")
+                    .collect();
+                match references.styled(&styles) {
+                    Styled::Nothing => Some(String::new()),
+                    Styled::Drawn { names, levels } => {
+                        let resource = |name: &SheetName| name.resource as usize;
+                        let nodes = names
+                            .iter()
+                            .map(|it| references.resources[resource(it)].node);
+                        let ids: std::collections::BTreeSet<_> =
+                            nodes.filter_map(|node| node.attribute("id")).collect();
+                        // With a `*` if they may be in one another.
+                        let nested = (levels == 3).then_some("*");
+                        Some(ids.into_iter().chain(nested).collect::<Vec<_>>().join(" "))
+                    }
+                    Styled::Unknown => None,
                 }
-                Styled::Unknown => None,
             });
             assert_eq!(named.as_deref(), expected, "{sheets}");
         }
@@ -1639,6 +1877,9 @@ mod tests {
             (".a{b:c(}.d{e:f)}", None),
             (".a{b:c)}.d{e:(f}", None),
             (".a{b:c}/*}*/.d{e:f}", None),
+            ("/**/.a{b:c}/**//**/.d{e:f}", Some(".a|b:c .d|e:f")),
+            ("/**/**/.a{b:c}", Some("**/.a|b:c")),
+            (".a{b:c/**/**/}", Some(".a|b:c/**/**/")),
             (".a{b:c\\}.d{e:f}}", None),
             (".a{b:'}.d{e:f'}", None),
             (".a{b:c}}.d{e:f}", None),
@@ -1733,7 +1974,7 @@ mod tests {
                 "</g>".repeat(500)
             );
             assert_eq!(
-                check_text(&xml(&doc).unwrap()),
+                check_text(&xml(&doc).unwrap(), None),
                 Err(Error::TooManyNodes),
                 "{}",
                 &content[..20]
@@ -1746,6 +1987,9 @@ mod tests {
             "</g>".repeat(500),
             images.replace("feImage", "tref"),
         );
-        assert_eq!(check_text(&xml(&doc).unwrap()), Err(Error::TooManyNodes));
+        assert_eq!(
+            check_text(&xml(&doc).unwrap(), None),
+            Err(Error::TooManyNodes)
+        );
     }
 }

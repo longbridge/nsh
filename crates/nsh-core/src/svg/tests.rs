@@ -758,7 +758,7 @@ fn svg_safety_text_reference_fan_out_is_bounded() {
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><rect id="g0" width="1" height="1"/>{groups}</defs><use href="#g8"/></svg>"##
     );
     let tree = xml(&doc).unwrap();
-    assert_eq!(check_text(&tree), Err(Error::TooManyNodes));
+    assert_eq!(check_text(&tree, None), Err(Error::TooManyNodes));
     assert_eq!(size(doc.as_bytes()), Err(Error::TooManyNodes));
 }
 
@@ -1068,7 +1068,7 @@ fn svg_safety_text_only_in_a_clip_path_asks_for_fonts() {
     // load the font database; otherwise the clip path comes out empty.
     let doc = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><clipPath id="c"><text x="0" y="9">SALE</text></clipPath></defs><rect width="10" height="10" clip-path="url(#c)"/></svg>"#;
     let tree = xml(doc).unwrap();
-    assert_eq!(check_text(&tree), Ok(true));
+    assert_eq!(check_text(&tree, None), Ok(true));
 }
 
 #[test]
@@ -1507,7 +1507,10 @@ fn svg_safety_references_in_a_document_are_limited() {
     let docs = [
         format!(r#"{OPEN}<g id="a" a="url({hashes}"/></svg>"#),
         format!(r#"{OPEN}<g id="a" a="url({distinct}"/></svg>"#),
-        format!("{OPEN}<style>a{{b:url{distinct}}}</style></svg>"),
+        format!(
+            "{OPEN}<style>a{{b:{}}}</style></svg>",
+            distinct.replace('#', "url(#")
+        ),
         format!(r##"{OPEN}{}</svg>"##, r##"<use href="#a"/>"##.repeat(many)),
         format!(
             r##"{OPEN}<g mask="url(#a)"/>{}</svg>"##,
@@ -1538,6 +1541,41 @@ fn svg_safety_references_in_a_document_are_limited() {
         .collect();
     for content in [format!(r#"<path id="p"/>{point}"#), clips] {
         assert!(!is_deep(&format!("{OPEN}{content}</svg>")));
+    }
+}
+
+/// The colors of a stylesheet are no references, but a `#` may follow what usvg
+/// skips after the parenthesis of one.
+#[test]
+fn svg_safety_references_of_a_stylesheet_are_followed() {
+    let doc = |value: &str| {
+        format!(
+            r##"{OPEN}<style>a{{fill:#abc;mask:{value}}}</style><mask id="m">{}</mask></svg>"##,
+            "<g>".repeat(30) + &"</g>".repeat(30)
+        )
+    };
+    let none = nesting(&doc("none")).levels;
+    assert_eq!(nesting(&doc("url(m);stroke:#m")).levels, none);
+    for value in ["url(#m)", "url( '#m')", "url(\n\"\t#m\")", "url(  #m  )"] {
+        assert!(nesting(&doc(value)).levels > none, "{value}");
+    }
+}
+
+#[test]
+fn a_word_is_found_wherever_it_starts() {
+    // Its first letters come before it, and it is read some bytes at once.
+    for before in 0..70 {
+        let text = format!("{}print inh in", "x".repeat(before));
+        assert!(!limits::has_word(&text, "inherit"), "{before}");
+        assert!(limits::has_word(&(text + "Herit"), "inherit"), "{before}");
+    }
+}
+
+#[test]
+fn the_colons_of_a_long_text_are_counted() {
+    for length in [0, 1, 63, 64, 65, 1_000] {
+        assert_eq!(limits::colons(&":".repeat(length)), length as u64);
+        assert_eq!(limits::colons(&"é:".repeat(length)), length as u64);
     }
 }
 
@@ -1921,7 +1959,7 @@ fn svg_safety_whitespace_is_not_a_visited_node() {
     let doc =
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">{paths}</svg>"#);
     let tree = xml(&doc).unwrap();
-    assert_eq!(check_text(&tree), Ok(false));
+    assert_eq!(check_text(&tree, None), Ok(false));
 }
 
 const OPEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">"#;
@@ -1933,7 +1971,7 @@ fn obb_clip(text: &str) -> String {
 }
 
 fn check(doc: &str) -> Result<bool, Error> {
-    check_text(&xml(doc).unwrap())
+    check_text(&xml(doc).unwrap(), None)
 }
 
 #[test]
@@ -2579,6 +2617,78 @@ fn svg_safety_text_counts_what_stylesheets_name() {
         r#"{OPEN}{mask}<style>.k{{mask:url(#m)}}</style>{rects}<rect class="k" width="5" height="5"/></svg>"#
     );
     assert_eq!(check(&doc), Ok(true));
+}
+
+#[test]
+fn svg_safety_text_of_a_class_is_counted_for_each_element() {
+    // usvg lays this text out for each element that has the class, up to 65
+    // times 1000 characters here.
+    let mask = format!(
+        r#"<mask id="m"><text y="9">{}</text></mask>"#,
+        "a".repeat(1000)
+    );
+    let classes = |class: &str, times: usize| {
+        format!(r#"<rect class="{class}" width="5" height="5"/>"#).repeat(times)
+    };
+    // The others have a rule that names no resource.
+    let doc = |times| {
+        let sheet = "<style>.k{mask:url(#m)}.l{fill:red}</style>";
+        let rects = classes("k", times) + &classes("l", 100);
+        format!("{OPEN}{sheet}{mask}{rects}</svg>")
+    };
+    assert_eq!(check(&doc(65)), Ok(true));
+    assert_eq!(check(&doc(66)), Err(Error::TooMuchText));
+    // The elements in a clip path that a class names have a class themselves.
+    let doc = |outer, inner| {
+        let sheet = "<style>.k{mask:url(#m)}.c{clip-path:url(#c)}</style>";
+        let clip = format!(
+            r#"<clipPath id="c" clipPathUnits="objectBoundingBox">{}</clipPath>"#,
+            classes("k", inner)
+        );
+        format!("{OPEN}{sheet}{mask}{clip}{}</svg>", classes("c", outer))
+    };
+    assert_eq!(check(&doc(5, 13)), Ok(true));
+    assert_eq!(check(&doc(6, 11)), Err(Error::TooMuchText));
+}
+
+#[test]
+fn svg_safety_filters_a_stylesheet_lists_are_counted() {
+    // usvg converts each of the list, also one that it has again.
+    let doc = |times: usize| {
+        let list = "url(#f) ".repeat(times);
+        let floods = "<feFlood/>".repeat(1000);
+        let rects = r#"<rect class="k" width="5" height="5"/>"#.repeat(100);
+        format!(
+            r#"{OPEN}<style>.k{{filter:{list}}}.l{{filter:url(#f)}}</style><filter id="f">{floods}</filter>{rects}</svg>"#
+        )
+    };
+    assert_eq!(check(&doc(5)), Ok(false));
+    assert_eq!(check(&doc(5000)), Err(Error::TooManyNodes));
+}
+
+#[test]
+fn svg_safety_stylesheets_are_looked_up_in_linear_time() {
+    // Each of these took minutes, or would.
+    let start = std::time::Instant::now();
+    let masks: String = (0..5000).map(|n| format!(r#"<mask id="m{n}">"#)).collect();
+    let nested = format!(
+        "{OPEN}<style>.x{{mask:url(#m0)}}</style>{masks}{}{}</svg>",
+        "<a/>".repeat(500_000),
+        "</mask>".repeat(5000)
+    );
+    let long = "A".repeat(500_000);
+    let uses: String = (0..50_000)
+        .map(|n| format!(r##"<mask id="m{n}"><use href="#t"/></mask>"##))
+        .collect();
+    let tags =
+        format!(r#"{OPEN}<style>{long}b{{mask:url(#m0)}}</style><{long} id="t"/>{uses}</svg>"#);
+    for doc in [nested, tags] {
+        let doc = xml(&doc).unwrap();
+        let mut sheets = matching::Sheets::default();
+        let mut references = References::of(&doc, &mut sheets);
+        references.styled(&sheets.styles);
+    }
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
 }
 
 #[test]
