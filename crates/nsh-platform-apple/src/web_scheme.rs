@@ -20,12 +20,9 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
-    ffi::c_void,
-    ptr::NonNull,
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use nsh_core::web_resource::{
     WebResource, WebResourceCancel, WebResourceRequest, WebUrlScheme, reader_origin,
@@ -37,7 +34,7 @@ use objc2::{
     runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol},
 };
 use objc2_foundation::{
-    NSData, NSDictionary, NSError, NSHTTPURLResponse, NSString, NSURL, NSURLErrorDomain,
+    NSDictionary, NSError, NSHTTPURLResponse, NSString, NSURL, NSURLErrorDomain,
     NSURLErrorFileDoesNotExist, NSURLRequest, ns_string,
 };
 
@@ -219,34 +216,13 @@ fn finish(task_key: usize, id: u64, answer: Option<WebResource>) {
         fail(task);
         return;
     };
-    let data = shared_data(resource.bytes);
+    let data = crate::shared_data::shared_data(resource.bytes);
     // SAFETY: WebKit's documented API on a task it has not stopped
     // (`TASKS` keeps only those), answered once (taken out of `TASKS`).
     unsafe {
         let _: () = msg_send![task, didReceiveResponse: &*response];
         let _: () = msg_send![task, didReceiveData: &*data];
         let _: () = msg_send![task, didFinish];
-    }
-}
-
-/// `bytes` as `NSData` without copying them: the data keeps them until it
-/// is freed.
-fn shared_data(bytes: std::sync::Arc<[u8]>) -> Retained<NSData> {
-    let pointer = NonNull::from(&*bytes).cast::<c_void>();
-    let length = bytes.len();
-    let release = RcBlock::new(move |_: NonNull<c_void>, _: usize| {
-        let _ = &bytes;
-    });
-    // SAFETY: `pointer` and `length` are `bytes`', which the deallocator
-    // block keeps alive (and unchanged: an `Arc<[u8]>` is immutable) until
-    // the data no longer needs them.
-    unsafe {
-        NSData::initWithBytesNoCopy_length_deallocator(
-            NSData::alloc(),
-            pointer,
-            length,
-            Some(&release),
-        )
     }
 }
 
