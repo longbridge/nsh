@@ -1648,7 +1648,7 @@ impl<M: TextEngine> Core<M> {
             let Some(l) = self.nodes[a as usize].layout else {
                 continue;
             };
-            let attached_box = self.rounded_layout(l);
+            let attached_box = self.attachment_layout(l);
             let size = attached_box.size;
             let (x, y) = match points.get(i).copied().flatten() {
                 Some(p) => (

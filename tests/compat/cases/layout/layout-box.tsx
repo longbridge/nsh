@@ -78,6 +78,7 @@ function App() {
         <Box id="margin-negative-a" />
         <Box id="margin-negative-b" style={{ marginLeft: -20, marginVertical: -5 }} />
       </Frame>
+      {/* The theme uses an 8 point step: mx-2 adds 16 points on each side. */}
       <Frame id="margin-inline" style={{ alignItems: "flex-start" }}>
         <Text testID="margin-inline-line" style={{ height: 32 }}>
           <View class="flex-row mx-2 max-w-[240px]">

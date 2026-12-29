@@ -727,7 +727,7 @@ impl<M: TextEngine> Core<M> {
                 // An attachment, laid out by `update_attachments`.
                 _ => {
                     if let Some(l) = child.layout {
-                        let box_layout = self.rounded_layout(l);
+                        let box_layout = self.attachment_layout(l);
                         let in_line = parts.in_line.next().expect("attachment of the text");
                         debug_assert_eq!(in_line.key, c);
                         if in_line.baseline.is_some() {
@@ -949,6 +949,19 @@ impl<M: TextEngine> Core<M> {
         None
     }
 
+    /// Snap the margins to the same grid as the view inside the placeholder.
+    pub(super) fn attachment_layout(&self, layout: LayoutId) -> taffy::Layout {
+        let mut placed = self.rounded_layout(layout);
+        let ratio = self.frame_ratio().width;
+        // Two half-pixel margins together take one pixel, not two.
+        let raw = self.layout.unrounded_layout(layout);
+        let left = raw.location.x;
+        let right = left + raw.size.width;
+        placed.margin.left = span(left - raw.margin.left, left, ratio);
+        placed.margin.right = span(right, right + raw.margin.right, ratio);
+        placed
+    }
+
     /// Lays out `keys`, the attachments of text block `key` (each a layout
     /// root in the block's width, [`attachment_space`]), and keeps their
     /// native views inside the block's. Returns true if a view needs placing even
@@ -985,7 +998,7 @@ impl<M: TextEngine> Core<M> {
                 let before = self.layout.unrounded_layout(layout).margin;
                 self.layout_attachment(a, layout, width);
                 let after = self.layout.unrounded_layout(layout).margin;
-                needs_placement |= before.left != after.left;
+                needs_placement |= (before.left, before.right) != (after.left, after.right);
                 // A text sized by its attachment may have room to grow. Its
                 // old width would take a new margin out of the view itself.
                 if before.horizontal_axis_sum() != after.horizontal_axis_sum()
@@ -1062,7 +1075,7 @@ impl<M: TextEngine> Core<M> {
             let Some(layout) = self.nodes[a as usize].layout else {
                 continue;
             };
-            let placed = |l: &taffy::Layout| (l.location, l.size, l.margin.horizontal_axis_sum());
+            let placed = |l: &taffy::Layout| (l.location, l.size, (l.margin.left, l.margin.right));
             let before = placed(self.layout.unrounded_layout(layout));
             let shares = self.layout_attachment(a, layout, Some(width));
             let now = placed(self.layout.unrounded_layout(layout));
@@ -1135,6 +1148,11 @@ impl<M: TextEngine> Core<M> {
     fn layout_attachment_box(&mut self, layout: LayoutId, width: Option<f32>, held: bool) {
         use taffy::{MaybeResolve, ResolveOrZero};
 
+        if self.layout.displays_none(layout) {
+            self.layout_root(layout, attachment_space(width));
+            self.layout.set_unrounded(layout, taffy::Layout::default());
+            return;
+        }
         let style = self.layout.style(layout);
         let max_w = style
             .max_size

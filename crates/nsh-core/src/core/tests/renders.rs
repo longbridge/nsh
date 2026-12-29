@@ -682,8 +682,7 @@ fn core_with_view_in_text(chip: &[(&str, StyleValue<'_>)]) -> Core<FakeEngine> {
 }
 
 /// A view in a paragraph is as wide as it is rounded to where its margin
-/// puts it, which another width of the paragraph changes: so is its room in
-/// the text.
+/// puts it. Its room in the text also includes the rounded margin.
 #[test]
 fn a_view_in_a_paragraph_is_rounded_where_its_margin_puts_it() {
     let mut c = core_with_view_in_text(&[
@@ -700,9 +699,16 @@ fn a_view_in_a_paragraph_is_rounded_where_its_margin_puts_it() {
             MountItem::Text { text, .. } => text.attachments.first(),
             _ => None,
         });
-        widths.push((frame.size.width.0, room.map(|r| r.width.0)));
+        widths.push((
+            frame.origin.x.0,
+            frame.size.width.0,
+            room.map(|r| r.width.0),
+        ));
     }
-    assert_eq!(widths, [(100.0, Some(100.0)), (101.0, Some(101.0))]);
+    assert_eq!(
+        widths,
+        [(32.0, 100.0, Some(132.0)), (32.0, 101.0, Some(133.0))]
+    );
 }
 
 /// A view in a paragraph whose padding is a share of the paragraph's width
