@@ -588,8 +588,9 @@ fn margin(view: &NshView) -> [f64; 4] {
         let s = view.state();
         (s.frame.size.width.0, s.frame.size.height.0)
     };
-    let rest = sides(drawn(view, false), w, h);
-    let [left, top, right, bottom] = drawn(view, true);
+    let drawn = drawn(view);
+    let rest = sides(drawn.rest, w, h);
+    let [left, top, right, bottom] = drawn.moved;
     let moved = [-left, -top, right - w, bottom - h];
     std::array::from_fn(|i| rest[i].max((moved[i].max(0.0) as f64).ceil()))
 }
@@ -597,16 +598,36 @@ fn margin(view: &NshView) -> [f64; 4] {
 /// The room past each side of a `w` × `h` frame for what draws over
 /// `drawn` (`[left, top, right, bottom]` in the frame's coordinates), and
 /// for motion.
-fn sides(drawn: [f32; 4], w: f32, h: f32) -> [f64; 4] {
+fn sides(drawn: Area, w: f32, h: f32) -> [f64; 4] {
     let [left, top, right, bottom] = drawn;
     [-left, -top, right - w, bottom - h].map(|past| (past.max(0.0) as f64 + MOTION_ROOM).ceil())
 }
 
-/// What `view` and its shown views draw, `[left, top, right, bottom]` in
-/// its own coordinates: their frames, out by their shadows and outlines,
-/// where the transforms of the views in it put them when `moved`.
-fn drawn(view: &NshView, moved: bool) -> [f32; 4] {
-    let (mut area, clips) = {
+/// `[left, top, right, bottom]` in a view's coordinates.
+type Area = [f32; 4];
+
+/// `a` and `b` in one.
+fn union(a: Area, b: Area) -> Area {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+/// What a view and its shown views draw: their frames, out by their shadows
+/// and outlines.
+struct Drawn {
+    /// With every view at its frame.
+    rest: Area,
+    /// Where the transforms of the views in it put them.
+    moved: Area,
+}
+
+/// Measures what `view` draws, both ways in one walk of its views.
+fn drawn(view: &NshView) -> Drawn {
+    let (area, clips) = {
         let s = view.state();
         let (w, h) = (s.frame.size.width.0, s.frame.size.height.0);
         let mut area = [0.0, 0.0, w, h];
@@ -633,8 +654,12 @@ fn drawn(view: &NshView, moved: bool) -> [f32; 4] {
         }
         (area, s.clips())
     };
+    let mut all = Drawn {
+        rest: area,
+        moved: area,
+    };
     if clips {
-        return area;
+        return all;
     }
     for child in view.child_views() {
         let (origin, transform) = {
@@ -642,27 +667,23 @@ fn drawn(view: &NshView, moved: bool) -> [f32; 4] {
             if s.style().hidden {
                 continue;
             }
-            (s.frame.origin, moved.then(|| s.transform()).flatten())
+            (s.frame.origin, s.transform())
         };
-        let mut inner = drawn(&child, moved);
-        if let Some(m) = transform {
-            inner = mapped(&m, inner);
-        }
-        let [l, t, r, b] = inner;
-        let (x, y) = (origin.x.0, origin.y.0);
-        area = [
-            area[0].min(x + l),
-            area[1].min(y + t),
-            area[2].max(x + r),
-            area[3].max(y + b),
-        ];
+        let inner = drawn(&child);
+        let at = |[left, top, right, bottom]: Area| {
+            let (x, y) = (origin.x.0, origin.y.0);
+            [left + x, top + y, right + x, bottom + y]
+        };
+        let moved = transform.map_or(inner.moved, |m| mapped(&m, inner.moved));
+        all.rest = union(all.rest, at(inner.rest));
+        all.moved = union(all.moved, at(moved));
     }
-    area
+    all
 }
 
 /// The bounds of `area` through `m` (row vectors); `area` as it is through
 /// a perspective.
-fn mapped(m: &nsh_core::Matrix, area: [f32; 4]) -> [f32; 4] {
+fn mapped(m: &nsh_core::Matrix, area: Area) -> Area {
     let m = &m.0;
     if m[3] != 0.0 || m[7] != 0.0 {
         return area;
@@ -1607,6 +1628,90 @@ mod tests {
             sides([0.0, 0.0, 200.0, 100.0], 200.0, 100.0),
             [MOTION_ROOM; 4]
         );
+    }
+
+    /// A view `id` at `frame` (`x`, `y`, width, height) in `parent`.
+    fn place_in(parent: &NshView, id: NodeId, [x, y, w, h]: [f32; 4]) -> NshView {
+        use nsh_core::geometry::{bounds, point, px, size};
+        // SAFETY: detached views, on this thread alone.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let view = NshView::mounted(mtm, id, nsh_core::ViewKind::View);
+        view.state_mut().frame = bounds(point(px(x), px(y)), size(px(w), px(h)));
+        view.insert_before(parent, None);
+        view
+    }
+
+    /// An overlay of 200 × 100 with nothing in it.
+    fn overlay() -> NshView {
+        // SAFETY: detached views, on this thread alone.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let root = NshView::mounted(mtm, 1, nsh_core::ViewKind::View);
+        place_in(&root, 2, [30.0, 40.0, 200.0, 100.0])
+    }
+
+    /// One walk measures both what the views draw at their frames, which
+    /// gets room for motion too, and where transforms put them.
+    #[test]
+    fn a_popups_room_covers_its_shadows_and_what_a_transform_moves() {
+        use nsh_core::{Points, TransformKind};
+        let overlay = overlay();
+        let card = place_in(&overlay, 3, [0.0, 0.0, 200.0, 100.0]);
+        card.state_mut().style_box_mut().effects = Some(std::sync::Arc::new(nsh_core::Effects {
+            box_shadows: vec![nsh_core::BoxShadow {
+                offset_x: Points(0.0),
+                offset_y: Points(12.0),
+                blur: Points(32.0),
+                spread: Points(0.0),
+                color: nsh_core::Color::rgba(0, 0, 0, 128),
+                inset: false,
+            }],
+            ..Default::default()
+        }));
+        let still = [60.0, 48.0, 60.0, 72.0];
+        assert_eq!(margin(&overlay), still);
+        // A row a transform takes 90 points past the left edge, 10 inside it
+        // at its frame; one in it goes 15 further.
+        let row = place_in(&card, 4, [10.0, 10.0, 50.0, 20.0]);
+        let moved = |view: &NshView, kind, by| {
+            let mut state = view.state_mut();
+            let transform = &mut state.style_box_mut().transform;
+            *transform = nsh_core::Transform::IDENTITY;
+            transform.push(kind, by).expect("room for a transform");
+        };
+        moved(&row, TransformKind::TranslateX, -100.0);
+        assert_eq!(margin(&overlay), [90.0, 48.0, 60.0, 72.0]);
+        let icon = place_in(&row, 5, [0.0, 0.0, 20.0, 20.0]);
+        moved(&icon, TransformKind::TranslateX, -15.0);
+        assert_eq!(margin(&overlay), [105.0, 48.0, 60.0, 72.0]);
+        // Hidden, or cut off by the card, neither counts.
+        row.state_mut().style_box_mut().hidden = true;
+        assert_eq!(margin(&overlay), still);
+        row.state_mut().style_box_mut().hidden = false;
+        card.state_mut().style_box_mut().overflow_hidden = true;
+        assert_eq!(margin(&overlay), still);
+    }
+
+    /// What measuring an open menu of many rows adds to every batch.
+    #[test]
+    #[ignore = "a benchmark: run in release with --ignored --nocapture"]
+    fn bench_measuring_a_long_menu() {
+        for rows in [20, 200, 1000] {
+            let overlay = overlay();
+            for i in 0..rows {
+                let row = place_in(&overlay, 10 + i * 3, [0.0, i as f32 * 20.0, 200.0, 20.0]);
+                place_in(&row, 11 + i * 3, [20.0, 2.0, 150.0, 16.0]);
+                place_in(&row, 12 + i * 3, [2.0, 2.0, 16.0, 16.0]);
+            }
+            let mut times: Vec<_> = (0..200)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    std::hint::black_box(margin(&overlay));
+                    started.elapsed()
+                })
+                .collect();
+            times.sort();
+            println!("{rows} rows: {:?}", times[times.len() / 2]);
+        }
     }
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {

@@ -740,6 +740,9 @@ mod imp {
         /// notifications keep ancestor counts in sync on attach, reparent and
         /// detach.
         pub(crate) tracked_parent: glib::WeakRef<super::NshView>,
+        /// Its popup's room was measured with it as it is now
+        /// ([`super::NshView::unmeasure`]).
+        pub(crate) measured: Cell<bool>,
         /// Cached screen-order children for `AccessibleImpl` traversal.
         pub(crate) reading_order: RefCell<Option<ReadingOrderCache>>,
     }
@@ -755,6 +758,7 @@ mod imp {
                 last_size: Cell::new((0, 0)),
                 scrolls: Cell::new(0),
                 tracked_parent: glib::WeakRef::new(),
+                measured: Cell::new(false),
                 reading_order: RefCell::new(None),
             }
         }
@@ -1295,7 +1299,22 @@ impl NshView {
     /// [`NshView::moved`] afterwards.
     pub(crate) fn state_mut(&self) -> RefMut<'_, ViewState> {
         bump_reading_order_epoch();
+        self.unmeasure();
         self.imp().state.borrow_mut()
+    }
+
+    /// What it draws past its frame may change: the popup it is in, if one
+    /// measured it, measures its room again (`crate::popup`). The mark goes
+    /// up to the overlay as GTK's own `queue_draw` does, to the first view
+    /// that has lost it already, so a view in no popup only reads its own.
+    pub(crate) fn unmeasure(&self) {
+        if !self.imp().measured.replace(false) {
+            return;
+        }
+        let mut above = self.parent_view();
+        while let Some(view) = above.filter(|view| view.imp().measured.replace(false)) {
+            above = view.parent_view();
+        }
     }
 
     /// Node id.
@@ -1571,9 +1590,11 @@ impl NshView {
         }
         let count = self.imp().scrolls.get();
         if let Some(old) = old_parent {
+            old.unmeasure();
             old.track_scrolls(count, false);
         }
         if let Some(new) = &new_parent {
+            new.unmeasure();
             new.track_scrolls(count, true);
         }
         self.imp().tracked_parent.set(new_parent.as_ref());

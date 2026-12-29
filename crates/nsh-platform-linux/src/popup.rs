@@ -88,15 +88,24 @@ popover.nsh-popup > arrow { min-width: 0; min-height: 0; }";
 /// in motion (a submenu's row scaled as it shows), beyond its own shadows.
 const MOTION_ROOM: f32 = 12.0;
 
+/// A popup's room is a multiple of this (points): each new one resizes its
+/// surface and adds a rule to the display's styles ([`shadow_class`]), which
+/// a view moving by a transform would otherwise ask for at every point.
+const ROOM_STEP: f32 = 16.0;
+
 thread_local! {
     /// Every open popup of this thread: input on a popup surface finds its
     /// root view through it ([`root_point`]).
     static OPEN: RefCell<Vec<Rc<Popup>>> = const { RefCell::new(Vec::new()) };
     /// [`POPUP_CSS`] was given to the display.
     static STYLED: Cell<bool> = const { Cell::new(false) };
-    /// The shadow rooms a style was given to the display for
-    /// ([`shadow_class`]).
-    static SHADOWS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+    /// The style sheet of the popups' shadow rooms, once the display has it,
+    /// and the rooms it has a rule for ([`shadow_class`]).
+    static SHADOWS: RefCell<(Option<gtk::CssProvider>, Vec<i32>)> =
+        const { RefCell::new((None, Vec::new())) };
+    /// How many views were measured for their popups' room ([`drawn`]).
+    #[cfg(test)]
+    static MEASURED: Cell<usize> = const { Cell::new(0) };
     /// The root views whose popups the compositor did not place
     /// ([`mark_frame`]).
     static REFUSED: RefCell<Vec<Rc<Refused>>> = const { RefCell::new(Vec::new()) };
@@ -543,6 +552,8 @@ fn open(surface: &Rc<Surface>, root_id: NodeId, root: &NshView, view: &NshView) 
     });
     OPEN.with_borrow_mut(|o| o.push(popup.clone()));
     watch_focus(surface, root);
+    // An earlier popup of the overlay may have measured it.
+    view.unmeasure();
     place(&popup);
     // Else once the window shows ([`wait`]).
     if surface.popups.ready(root) && !present(&popover) {
@@ -582,13 +593,19 @@ fn place(popup: &Popup) {
     };
     let frame = s.frame;
     drop(s);
-    let (mx, my) = margin(&view);
-    // The drawing follows the frame wherever the core put it.
-    if popup.margin.replace((mx, my)) != (mx, my) {
-        shadow_class(&popup.popover, mx as i32);
+    // Only once something in it changed: this runs after every batch. The
+    // room never shrinks while the popup is open.
+    if !view.imp().measured.get() {
+        let old = popup.margin.get();
+        let m = margin(&view).max(old.0);
+        // The same on both axes: the popover's shadow (`shadow_class`) is.
+        if popup.margin.replace((m, m)) != (m, m) {
+            shadow_class(&popup.popover, m as i32);
+        }
     }
-    // The painter is the frame; the shadow round it is the popover's
-    // ([`shadow_class`]), which the painter draws in past its own edges.
+    // The drawing follows the frame wherever the core put it: the painter is
+    // the frame; the shadow round it is the popover's ([`shadow_class`]),
+    // which the painter draws in past its own edges.
     popup
         .painter
         .set_offset(-frame.origin.x.0, -frame.origin.y.0);
@@ -758,44 +775,58 @@ fn mirror(
     (side, f)
 }
 
-/// The room around overlay `view`'s frame its popup has on each axis: what
-/// it and its views draw past that frame (their shadows and outlines), the
-/// same on both sides so a flipped popup keeps its gap, and room for
-/// motion, or more when a transform moves them further (a drag preview
-/// centred on the pointer is half its width out).
-fn margin(view: &NshView) -> (f32, f32) {
+/// The room around overlay `view`'s frame its popup has: what it and its
+/// views draw past that frame (their shadows and outlines), the same on every
+/// side so a flipped popup keeps its gap, and room for motion, or more when a
+/// transform moves them further (a drag preview centred on the pointer is
+/// half its width out), in steps ([`ROOM_STEP`]).
+fn margin(view: &NshView) -> f32 {
     let (w, h) = {
         let s = view.state();
         (s.frame.size.width.0, s.frame.size.height.0)
     };
-    let reach = |moved: bool| {
-        let r = drawn(view, moved);
-        (-r.x())
-            .max(-r.y())
-            .max(r.x() + r.width() - w)
-            .max(r.y() + r.height() - h)
-            .max(0.0)
+    let reach = |[left, top, right, bottom]: Area| {
+        (-left).max(-top).max(right - w).max(bottom - h).max(0.0)
     };
-    // The same on both axes: the popover's shadow (`shadow_class`) is.
-    let m = (reach(false) + MOTION_ROOM).max(reach(true)).ceil();
-    (m, m)
+    let drawn = drawn(view);
+    let room = (reach(drawn.rest) + MOTION_ROOM).max(reach(drawn.moved));
+    (room / ROOM_STEP).ceil() * ROOM_STEP
 }
 
-/// What `view` and its shown views draw, in its own coordinates: their
-/// frames, out by their shadows and outlines, where the transforms of the
-/// views in it put them when `moved`.
-fn drawn(view: &NshView, moved: bool) -> graphene::Rect {
-    let (mut area, clips) = {
+/// `[left, top, right, bottom]` in a view's coordinates.
+type Area = [f32; 4];
+
+/// `a` and `b` in one.
+fn union(a: Area, b: Area) -> Area {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+/// What a view and its shown views draw: their frames, out by their shadows
+/// and outlines.
+struct Drawn {
+    /// With every view at its frame.
+    rest: Area,
+    /// Where the transforms of the views in it put them.
+    moved: Area,
+}
+
+/// Measures what `view` draws, both ways in one walk of its views, and marks
+/// those it looked at ([`NshView::unmeasure`]).
+fn drawn(view: &NshView) -> Drawn {
+    #[cfg(test)]
+    MEASURED.set(MEASURED.get() + 1);
+    view.imp().measured.set(true);
+    let (area, clips) = {
         let s = view.state();
         let (w, h) = (s.frame.size.width.0, s.frame.size.height.0);
-        let mut area = graphene::Rect::new(0.0, 0.0, w, h);
+        let mut area = [0.0, 0.0, w, h];
         let mut out = |x: f32, y: f32, by: f32| {
-            area = area.union(&graphene::Rect::new(
-                x - by,
-                y - by,
-                w + by * 2.0,
-                h + by * 2.0,
-            ));
+            area = union(area, [x - by, y - by, x + w + by, y + h + by]);
         };
         let outline = s.style.outline;
         if outline.is_visible() {
@@ -809,24 +840,47 @@ fn drawn(view: &NshView, moved: bool) -> graphene::Rect {
         }
         (area, s.clips())
     };
+    let mut all = Drawn {
+        rest: area,
+        moved: area,
+    };
     if clips {
-        return area;
+        return all;
     }
     for child in view.child_views() {
         let (origin, transform) = {
             let s = child.state();
             if s.style.hidden {
+                // Measured as nothing, until it shows.
+                child.imp().measured.set(true);
                 continue;
             }
-            (s.frame.origin, moved.then(|| s.transform()).flatten())
+            (s.frame.origin, s.transform())
         };
-        let mut inner = drawn(&child, moved);
-        if let Some(t) = transform {
-            inner = t.transform_bounds(&inner);
-        }
-        area = area.union(&inner.offset_r(origin.x.0, origin.y.0));
+        let inner = drawn(&child);
+        let at = |[left, top, right, bottom]: Area| {
+            let (x, y) = (origin.x.0, origin.y.0);
+            [left + x, top + y, right + x, bottom + y]
+        };
+        all.rest = union(all.rest, at(inner.rest));
+        all.moved = union(
+            all.moved,
+            at(match transform {
+                Some(t) => {
+                    let [left, top, right, bottom] = inner.moved;
+                    let r = t.transform_bounds(&graphene::Rect::new(
+                        left,
+                        top,
+                        right - left,
+                        bottom - top,
+                    ));
+                    [r.x(), r.y(), r.x() + r.width(), r.y() + r.height()]
+                }
+                None => inner.moved,
+            }),
+        );
     }
-    area
+    all
 }
 
 /// Tells GTK, and through it the compositor, that the room `m` round a
@@ -847,26 +901,34 @@ fn shadow_class(popover: &gtk::Popover, m: i32) {
             popover.remove_css_class(&class);
         }
     }
-    let class = format!("nsh-popup-shadow-{m}");
-    let new = SHADOWS.with_borrow_mut(|s| {
-        let new = !s.contains(&m);
-        if new {
-            s.push(m);
+    // One sheet for every room, a few as they come in steps ([`ROOM_STEP`]),
+    // kept for the next popup of the same room.
+    SHADOWS.with_borrow_mut(|(provider, rooms)| {
+        if rooms.contains(&m) {
+            return;
         }
-        new
+        rooms.push(m);
+        let rules: String = rooms
+            .iter()
+            .map(|m| {
+                format!(
+                    "popover.nsh-popup-shadow-{m} > contents {{ box-shadow: 0 0 0 {m}px transparent; }}\n"
+                )
+            })
+            .collect();
+        provider
+            .get_or_insert_with(|| {
+                let provider = gtk::CssProvider::new();
+                gtk::style_context_add_provider_for_display(
+                    &popover.display(),
+                    &provider,
+                    POPUP_PRIORITY + 1,
+                );
+                provider
+            })
+            .load_from_string(&rules);
     });
-    if new {
-        let provider = gtk::CssProvider::new();
-        provider.load_from_string(&format!(
-            "popover.{class} > contents {{ box-shadow: 0 0 0 {m}px transparent; }}"
-        ));
-        gtk::style_context_add_provider_for_display(
-            &popover.display(),
-            &provider,
-            POPUP_PRIORITY + 1,
-        );
-    }
-    popover.add_css_class(&class);
+    popover.add_css_class(&format!("nsh-popup-shadow-{m}"));
 }
 
 /// The compositor placed `popup`: where its overlay went (the side it
@@ -1280,6 +1342,168 @@ mod tests {
         );
         let popup = popups_of(&surface.root).pop().expect("the popup");
         (surface, window, popup.popover.clone())
+    }
+
+    /// The style of a view moved `x` points by a transform.
+    fn moved_by(x: f32) -> MountItem {
+        let mut style = Box::<nsh_core::ViewStyle>::default();
+        style
+            .transform
+            .push(nsh_core::TransformKind::TranslateX, x)
+            .expect("room for a transform");
+        MountItem::ViewStyle { id: 1000, style }
+    }
+
+    /// The items of a view `id` of `frame` in `parent`.
+    fn add(id: NodeId, parent: NodeId, frame: Bounds<Points>) -> [MountItem; 3] {
+        [
+            MountItem::Create {
+                id,
+                kind: nsh_core::ViewKind::View,
+            },
+            MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+            MountItem::Frame { id, frame },
+        ]
+    }
+
+    /// A menu of `rows` rows (nodes from 1000), each of a label and an icon,
+    /// in the popup of [`with_popup`], and view 3 beside it in the window.
+    fn fill(surface: &Rc<Surface>, rows: u32) {
+        let mut items = Vec::from(add(3, ROOT_ID, gtk_test::frame(0.0, 100.0, 50.0, 20.0)));
+        for row in 0..rows {
+            let id = 1000 + row * 3;
+            let y = row as f32 * 20.0;
+            items.extend(add(id, 2, gtk_test::frame(0.0, y, 80.0, 20.0)));
+            items.extend(add(id + 1, id, gtk_test::frame(20.0, 2.0, 50.0, 16.0)));
+            items.extend(add(id + 2, id, gtk_test::frame(2.0, 2.0, 16.0, 16.0)));
+        }
+        gtk_test::apply(surface, &items);
+    }
+
+    /// Every batch places the open popups: one that changed nothing in a
+    /// popup looks at none of its views.
+    #[test]
+    fn a_popup_is_measured_again_only_once_something_in_it_changed() {
+        gtk_test::run(|| {
+            let (surface, window, _) = with_popup();
+            fill(&surface, 10);
+            let popup = popups_of(&surface.root).pop().expect("the popup");
+            let measured = |items: &[MountItem]| {
+                gtk_test::apply(&surface, items);
+                MEASURED.set(0);
+                place(&popup);
+                MEASURED.get()
+            };
+            let hidden = |id: NodeId, hidden: bool| {
+                let mut style = Box::<nsh_core::ViewStyle>::default();
+                style.hidden = hidden;
+                MountItem::ViewStyle { id, style }
+            };
+            let all = 1 + 10 * 3;
+            assert_eq!(measured(&[]), all, "filled");
+            assert_eq!(measured(&[]), 0, "nothing changed");
+            let frame = |id, x| MountItem::Frame {
+                id,
+                frame: gtk_test::frame(x, 100.0, 50.0, 20.0),
+            };
+            assert_eq!(measured(&[frame(3, 5.0)]), 0, "a view beside it moved");
+            // A frame, a style, a view more and one less, deep in it.
+            assert_eq!(measured(&[frame(1001, 5.0)]), all, "a frame");
+            assert_eq!(measured(&[moved_by(3.0)]), all, "a transform");
+            assert_eq!(measured(&[hidden(1003, true)]), all - 3, "a row hid");
+            assert_eq!(measured(&[]), 0);
+            assert_eq!(measured(&[hidden(1003, false)]), all, "it shows again");
+            assert_eq!(
+                measured(&add(5000, 1001, gtk_test::frame(0.0, 0.0, 9.0, 9.0))),
+                all + 1,
+                "a view more"
+            );
+            assert_eq!(measured(&[MountItem::Remove { id: 5000 }]), all, "it left");
+            assert_eq!(measured(&[]), 0);
+            window.destroy();
+        });
+    }
+
+    /// A view a transform moves on (a drag preview) takes the popup's room
+    /// with it in steps, which never go back while it is open, and all rooms
+    /// are rules of one style sheet.
+    #[test]
+    fn a_popups_room_grows_in_steps() {
+        gtk_test::run(|| {
+            let (surface, window, _) = with_popup();
+            fill(&surface, 1);
+            let popup = popups_of(&surface.root).pop().expect("the popup");
+            let room = |x: f32| {
+                gtk_test::apply(&surface, &[moved_by(x)]);
+                place(&popup);
+                let (mx, my) = popup.margin.get();
+                assert_eq!(mx, my);
+                mx
+            };
+            assert_eq!(room(0.0), ROOM_STEP, "the room for motion alone");
+            let mut rooms: Vec<f32> = (0..=200).map(|x| room(x as f32)).collect();
+            assert!(rooms.iter().zip(0..).all(|(room, x)| *room >= x as f32));
+            assert!(rooms.is_sorted());
+            rooms.dedup();
+            assert_eq!(rooms.len(), 13, "{rooms:?}");
+            assert_eq!(room(0.0), 208.0, "kept while it is open");
+            let sheet = || SHADOWS.with_borrow(|(sheet, rooms)| (sheet.clone(), rooms.len()));
+            let before = sheet();
+            assert!(before.0.is_some());
+            for x in 0..=200 {
+                room(x as f32);
+            }
+            assert_eq!(sheet(), before, "no rule twice, and one sheet");
+            // The contents are as far in as the room says.
+            assert!(popup.popover.has_css_class("nsh-popup-shadow-208"));
+            assert!(wait_until(|| {
+                let at = popup
+                    .painter
+                    .compute_point(&popup.popover, &graphene::Point::zero());
+                at.is_some_and(|at| at.x() == 208.0 && at.y() == 208.0)
+            }));
+            window.destroy();
+        });
+    }
+
+    /// What an open menu of many rows adds to a batch ([`sync`]): one that
+    /// changed a view beside it, and one that changed a row.
+    #[test]
+    #[ignore = "a benchmark: run in release with --ignored --nocapture"]
+    fn bench_batches_beside_and_in_a_long_menu() {
+        gtk_test::run(|| {
+            for rows in [20, 200, 1000] {
+                let (surface, window, _) = with_popup();
+                fill(&surface, rows);
+                let time = |change: &dyn Fn(u32) -> MountItem| {
+                    let mut times: Vec<_> = (0..400)
+                        .map(|i| {
+                            gtk_test::apply(&surface, &[change(i)]);
+                            let popup = popups_of(&surface.root).pop().expect("the popup");
+                            let started = std::time::Instant::now();
+                            place(&popup);
+                            started.elapsed()
+                        })
+                        .collect();
+                    times.sort();
+                    times[times.len() / 2]
+                };
+                let beside = time(&|i| MountItem::Frame {
+                    id: 3,
+                    frame: gtk_test::frame((i % 2) as f32, 100.0, 50.0, 20.0),
+                });
+                let within = time(&|i| MountItem::Frame {
+                    id: 1001,
+                    frame: gtk_test::frame(20.0 + (i % 2) as f32, 2.0, 50.0, 16.0),
+                });
+                println!("{rows} rows: a batch beside it {beside:?}, one in it {within:?}");
+                window.destroy();
+            }
+        });
     }
 
     /// GTK maps a popover in its window's own map, waiting there for the
