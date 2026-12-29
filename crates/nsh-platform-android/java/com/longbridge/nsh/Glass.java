@@ -182,8 +182,8 @@ final class Glass implements View.OnAttachStateChangeListener {
             + "float3 lift(float3 col, float3 k) {\n"
             + "  return clamp(col * k.x + (k.y - k.z * dot(col, LUMA)), 0.0, 1.0);\n"
             + "}\n"
-            // A gray tint reaches past white (`GlassTint`). Held, the glass brightens with its tint, dark
-            // glass most.
+            // A gray tint reaches past white, to the 1.078 fitted to iOS. Held, the glass brightens with
+            // its tint, dark glass most.
             + "float3 body(float3 col, float2 pt) {\n"
             + "  col = lift(col, CLEAR);\n"
             + "  float3 layer = tintDark + tintLight * dot(col, LUMA) + tintThrough * col;\n"
