@@ -4461,6 +4461,9 @@ impl NshView {
                         b.removeFromSuperlayer();
                     });
                     self.ivars().box_paint.take();
+                    // The box drew what changed since: its view's layer has
+                    // the background from before it was a leaf.
+                    crate::decor::apply_after_leaf(self);
                 }
                 return;
             }
@@ -7084,6 +7087,37 @@ mod tests {
         assert!(text.ivars().content.borrow().is_none());
         text.recycle(&mut spare, 0);
         assert!(spare.is_empty(), "no more than the limit");
+    }
+
+    #[test]
+    fn a_leaf_that_is_a_view_again_shows_the_background_it_got_meanwhile() {
+        // SAFETY: the views are in no window, and this test alone uses them.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let shown = |v: &NshView| {
+            let color = v.ns().layer().and_then(|l| l.backgroundColor());
+            color.expect("a background")
+        };
+        let background = |v: &NshView, color: nsh_core::Color| {
+            v.state_mut().style_box_mut().background_color = color;
+        };
+        let parent = NshView::new(mtm, 1, ViewKind::View);
+        // Made with a layer, as one that heard a press once.
+        let cell = NshView::new(mtm, 2, ViewKind::View);
+        background(&cell, nsh_core::Color::rgba(255, 0, 0, 255));
+        cell.restyle();
+        let red = shown(&cell);
+        cell.insert_before(&parent, None);
+        assert!(cell.is_leaf_layer());
+        background(&cell, nsh_core::Color::rgba(0, 0, 255, 255));
+        assert!(cell.apply_leaf_bg(), "its box alone is painted");
+
+        parent.materialize_leaves();
+        assert!(!cell.is_leaf_layer());
+        let other = NshView::new(mtm, 3, ViewKind::View);
+        background(&other, nsh_core::Color::rgba(0, 0, 255, 255));
+        other.restyle();
+        assert!(shown(&cell) == shown(&other));
+        assert!(shown(&cell) != red);
     }
 
     #[test]
