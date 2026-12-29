@@ -393,6 +393,12 @@ Things that were found the hard way. Read the section of the area you change bef
   (`reloadInputViews`), which `input.rs` does when one changes, after an IME composition (`keyboard_traits_changed`).
   A sink's spelling underlines and inline predictions (iOS 17) are off: UIKit would draw them at the sink, apart from
   the editor's text.
+- **WebKit scrolls a page for the keyboard before the app has answered it**: it makes room below the page and moves
+  all of it up to show the focused field, also in a `WKWebView` that does not scroll. In a web view the app then ends
+  above the keyboard the page would slide up and back. `web.rs` (`KeyboardEdge`) puts it back while the keyboard's
+  move is unanswered and remembers where WebKit wanted it; once the app's batch is applied (`keyboard_settled`), a page
+  the keyboard still covers goes there along with the keyboard, and the others stay. `tests/web_view` checks both
+  (`nsh test --target ios`; touches made in process do not reach a page, so the test focuses the field from the app).
 - **UIKit anchors the keyboard's autocorrection prompt to the input's `firstRectForRange:`**: on iOS 26 a highlight over
   the word it will correct (`UIKeyboardImpl`'s `autocorrectPromptRectsForInput:`, drawn in the text effects window). A
   sink's own layout is a point wide, a glyph to a line, so the prompt showed lines above the editor's caret: a sink

@@ -18,11 +18,11 @@ use nsh_core::{
 use nsh_engine::EngineControl;
 use nsh_platform_apple::{web_download, web_frame};
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
-    rc::{Allocated, Retained},
+    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
+    rc::{Allocated, Retained, Weak},
     runtime::{AnyClass, AnyObject, Bool},
 };
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSObject, NSObjectProtocol, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, ns_string,
 };
@@ -69,8 +69,8 @@ pub(crate) struct WebIvars {
     /// The page of a URL scheme the web view serves that the app itself
     /// opened last, if it did: its pages may link to each other.
     app_page: RefCell<AppPage>,
-    /// The web view's `scrollable`.
-    scrollable: Cell<bool>,
+    /// Where the surface's keyboard is, for a page that is not `scrollable`.
+    keyboard: Rc<KeyboardEdge>,
     navigation: Cell<Option<usize>>,
     /// Only these navigations may report an expected policy interruption.
     downloading: RefCell<FxHashSet<usize>>,
@@ -87,7 +87,8 @@ define_class!(
     unsafe impl NSObjectProtocol for WebHandler {}
 
     impl WebHandler {
-        /// Its scroll view's delegate method.
+        /// The delegate method of its scroll view, while the page is not
+        /// `scrollable` ([`WebHost::hold_page`]).
         #[unsafe(method(scrollViewDidScroll:))]
         fn did_scroll(&self, scroll: &UIScrollView) {
             self.keep_in_page(scroll);
@@ -293,6 +294,7 @@ define_class!(
 );
 
 impl WebHandler {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         mtm: MainThreadMarker,
         id: NodeId,
@@ -301,6 +303,7 @@ impl WebHandler {
         limits: Rc<web_download::WebLimits>,
         download: Rc<web_download::Transport>,
         evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
+        keyboard: Rc<KeyboardEdge>,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(WebIvars {
             id,
@@ -311,7 +314,7 @@ impl WebHandler {
             defer_downloads: Cell::new(false),
             limits,
             app_page: RefCell::default(),
-            scrollable: Cell::new(true),
+            keyboard,
             navigation: Cell::default(),
             downloading: RefCell::default(),
             evaluations,
@@ -321,24 +324,24 @@ impl WebHandler {
     }
 
     /// WebKit makes room below the page for the keyboard and scrolls all of
-    /// it to reveal the focused field, also where the user cannot scroll and
-    /// the app has already ended the view above the keyboard: a page that is
-    /// not `scrollable` stays within its own content.
+    /// it to reveal the focused field, before the app has answered the
+    /// keyboard: a page that is not `scrollable` would slide up and back in a
+    /// web view the app ends above the keyboard. It stays within its own
+    /// content, unless the keyboard covers the web view once the app has
+    /// answered: there the field would stay hidden, and the user could not
+    /// scroll to it ([`KeyboardEdge::settled`]).
     fn keep_in_page(&self, scroll: &UIScrollView) {
-        if self.ivars().scrollable.get() {
+        let keyboard = &self.ivars().keyboard;
+        if keyboard.covers(scroll) {
             return;
         }
-        let (offset, inset) = (scroll.contentOffset(), scroll.adjustedContentInset());
-        let (content, view) = (scroll.contentSize(), scroll.bounds().size);
-        let within = |at: f64, start: f64, content: f64, view: f64| {
-            at.min((content - view).max(-start)).max(-start)
-        };
-        let kept = CGPoint::new(
-            within(offset.x, inset.left, content.width, view.width),
-            within(offset.y, inset.top, content.height, view.height),
-        );
+        let (offset, kept) = (scroll.contentOffset(), in_page(scroll));
         if kept == offset {
             return;
+        }
+        // As far as the room for the keyboard goes: not a page that shrank.
+        if offset.y > kept.y + 0.5 && offset.y <= furthest(scroll) + 0.5 {
+            keyboard.hold(scroll, offset);
         }
         scroll.setContentOffset(kept);
         // WebKit scrolls within the keyboard's animation, which is added to
@@ -531,6 +534,66 @@ fn js_string(s: &str) -> String {
     out
 }
 
+/// The keyboard over a surface, as its web views have to know it: one for
+/// all of them, which the mounter keeps up to date.
+#[derive(Default)]
+pub(crate) struct KeyboardEdge {
+    /// Its top, in window coordinates, once the app has answered its last
+    /// move; none while no keyboard shows.
+    top: Cell<Option<CGFloat>>,
+    /// The pages WebKit scrolled for it that stayed where they were
+    /// ([`WebHandler::keep_in_page`]), and where to.
+    held: RefCell<Vec<(Weak<UIScrollView>, CGPoint)>>,
+}
+
+impl KeyboardEdge {
+    /// Whether it covers the end of `scroll`, a page's.
+    fn covers(&self, scroll: &UIScrollView) -> bool {
+        let Some(top) = self.top.get() else {
+            return false;
+        };
+        let frame = scroll.convertRect_toView(scroll.bounds(), None);
+        // To within a rounded point.
+        frame.origin.y + frame.size.height > top + 0.5
+    }
+
+    fn hold(&self, scroll: &UIScrollView, to: CGPoint) {
+        let mut held = self.held.borrow_mut();
+        held.retain(|(s, _)| s.load().is_some_and(|s| !std::ptr::eq(&*s, scroll)));
+        held.push((Weak::from_retained(&scroll.retain()), to));
+    }
+
+    /// The keyboard is at `top` (none: it hides) and the app has answered it:
+    /// the pages it still covers go where WebKit scrolled them, through
+    /// `scroll_to`, along with the keyboard.
+    pub(crate) fn settled(&self, top: Option<CGFloat>, scroll_to: impl Fn(&UIScrollView, CGPoint)) {
+        self.top.set(top);
+        for (scroll, to) in self.held.take() {
+            if let Some(scroll) = scroll.load().filter(|scroll| self.covers(scroll)) {
+                scroll_to(&scroll, to);
+            }
+        }
+    }
+}
+
+/// How far down `scroll` goes, with the room below its content.
+fn furthest(scroll: &UIScrollView) -> CGFloat {
+    scroll.contentSize().height + scroll.adjustedContentInset().bottom - scroll.bounds().size.height
+}
+
+/// Where `scroll` is, or the nearest place that shows its content alone.
+fn in_page(scroll: &UIScrollView) -> CGPoint {
+    let (offset, inset) = (scroll.contentOffset(), scroll.adjustedContentInset());
+    let (content, view) = (scroll.contentSize(), scroll.bounds().size);
+    let within = |at: CGFloat, start: CGFloat, content: CGFloat, view: CGFloat| {
+        at.min((content - view).max(-start)).max(-start)
+    };
+    CGPoint::new(
+        within(offset.x, inset.left, content.width, view.width),
+        within(offset.y, inset.top, content.height, view.height),
+    )
+}
+
 /// A web view: a `NshView` placed by the core, holding the WKWebView.
 pub(crate) struct WebHost {
     pub(crate) view: Retained<NshView>,
@@ -547,6 +610,8 @@ pub(crate) struct WebHost {
     props: WebProps,
     /// The view's background, the page's until it paints.
     background: Cell<Color>,
+    /// Whether the page is held within its content ([`Self::hold_page`]).
+    holds_page: Cell<bool>,
     /// The `WKWebView`'s own background, kept while an opaque one of the
     /// view replaces it.
     own_background: RefCell<Option<Option<Retained<UIColor>>>>,
@@ -558,6 +623,7 @@ impl WebHost {
         id: NodeId,
         control: EngineControl,
         access: std::sync::Arc<nsh_engine::Access>,
+        keyboard: Rc<KeyboardEdge>,
     ) -> Self {
         let view = NshView::new(mtm);
         let evaluations = {
@@ -595,6 +661,7 @@ impl WebHost {
             limits,
             download,
             evaluations.clone(),
+            keyboard,
         );
         Self {
             view,
@@ -609,7 +676,38 @@ impl WebHost {
                 ..WebProps::default()
             },
             background: Cell::new(Color::default()),
+            holds_page: Cell::new(false),
             own_background: RefCell::new(None),
+        }
+    }
+
+    /// Watches where the page scrolls while it is not `scrollable`, to keep
+    /// it there ([`WebHandler::keep_in_page`]); a scrollable page has nobody
+    /// to call as it scrolls.
+    fn hold_page(&self, hold: bool) {
+        let Some(web) = &self.web else { return };
+        if self.holds_page.replace(hold) == hold {
+            return;
+        }
+        let handler = &*self.handler;
+        // SAFETY: WebKit's documented scroll view and UIKit's and
+        // Foundation's methods on it; the handler observes it exactly while
+        // `holds_page`, which `drop` ends too.
+        unsafe {
+            let scroll: Retained<AnyObject> = msg_send![web, scrollView];
+            let key = ns_string!("contentSize");
+            let _: () = msg_send![&scroll, setDelegate: hold.then_some(handler)];
+            if hold {
+                let _: () = msg_send![
+                    &scroll,
+                    addObserver: handler,
+                    forKeyPath: key,
+                    options: 0usize,
+                    context: std::ptr::null_mut::<c_void>()
+                ];
+            } else {
+                let _: () = msg_send![&scroll, removeObserver: handler, forKeyPath: key];
+            }
         }
     }
 
@@ -622,9 +720,14 @@ impl WebHost {
 
     /// `ref.focus()`: hands the page the hardware keyboard, whose keys go to
     /// what the page itself focused. Not again where it has it: WebKit's
-    /// inner view is then the first responder.
+    /// inner view is then the first responder. A web view needs no
+    /// `focusable` for that; `focusable={false}` and `disabled`, its own or
+    /// of a view around it, keep the keyboard out, as on the other platforms.
     pub(crate) fn focus(&self) {
         let Some(web) = &self.web else { return };
+        if !self.view.takes_page_focus() {
+            return;
+        }
         // SAFETY: a `WKWebView` is a `UIView`.
         let ui: &UIView = unsafe { &*(Retained::as_ptr(web) as *const UIView) };
         if !holds_first_responder(ui) {
@@ -733,15 +836,6 @@ impl WebHost {
             let Some(web) = web else { return };
             let _: () = msg_send![&web, setNavigationDelegate: &**handler];
             let _: () = msg_send![&web, setUIDelegate: &**handler];
-            let scroll: Retained<AnyObject> = msg_send![&web, scrollView];
-            let _: () = msg_send![&scroll, setDelegate: &**handler];
-            let _: () = msg_send![
-                &scroll,
-                addObserver: &**handler,
-                forKeyPath: &*NSString::from_str("contentSize"),
-                options: 0usize,
-                context: std::ptr::null_mut::<c_void>()
-            ];
             // Safari's Web Inspector reaches the page in development hosts
             // only, never in packaged apps (iOS 16.4 on; earlier systems
             // have no switch).
@@ -811,7 +905,7 @@ impl WebHost {
             let _: () = msg_send![web, setCustomUserAgent: ua.as_deref()];
             let scroll: Retained<AnyObject> = msg_send![web, scrollView];
             let _: () = msg_send![&scroll, setScrollEnabled: Bool::new(p.scrollable)];
-            self.handler.ivars().scrollable.set(p.scrollable);
+            self.hold_page(!p.scrollable);
             let _: () = msg_send![web, setAllowsBackForwardNavigationGestures: Bool::new(p.back_forward_gestures)];
             let config: Retained<AnyObject> = msg_send![web, configuration];
             let prefs: Retained<AnyObject> = msg_send![&config, defaultWebpagePreferences];
@@ -952,6 +1046,7 @@ fn holds_first_responder(view: &UIView) -> bool {
 
 impl Drop for WebHost {
     fn drop(&mut self) {
+        self.hold_page(false);
         // A transfer still writing keeps the transport (and its events)
         // alive until WebKit confirms it stopped, so the core can clean its
         // staging directory afterwards.
@@ -962,13 +1057,6 @@ impl Drop for WebHost {
         unsafe {
             let _: () = msg_send![web, setNavigationDelegate: std::ptr::null::<AnyObject>()];
             let _: () = msg_send![web, setUIDelegate: std::ptr::null::<AnyObject>()];
-            let scroll: Retained<AnyObject> = msg_send![web, scrollView];
-            let _: () = msg_send![&scroll, setDelegate: std::ptr::null::<AnyObject>()];
-            let _: () = msg_send![
-                &scroll,
-                removeObserver: &*self.handler,
-                forKeyPath: &*NSString::from_str("contentSize")
-            ];
             let config: Retained<AnyObject> = msg_send![web, configuration];
             let content: Retained<AnyObject> = msg_send![&config, userContentController];
             let _: () =

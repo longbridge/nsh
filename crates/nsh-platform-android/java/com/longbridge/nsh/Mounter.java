@@ -5544,8 +5544,9 @@ final class Mounter {
         // A field not shown yet waits on its own and reports that wait
         // (`inputFocusWaits`), so a newer request or a blur ends it.
         if (v instanceof InputBox) ((InputBox) v).focus();
-        else if (v instanceof WebBox) ((WebBox) v).focusPage();
-        else focusManaged(id);
+        else if (v instanceof WebBox) {
+            if (Focusable.page(focusProps.get(id, -1), keyEnabled(id)) && !disabled(v)) ((WebBox) v).focusPage();
+        } else focusManaged(id);
     }
 
     /**

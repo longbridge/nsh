@@ -135,7 +135,7 @@ web_view("https://example.com").on_download_pending(|event: &WebDownloadPending|
 | `stopLoading()` | `stop_loading()` | 停止加载。 |
 | `injectJavaScript(script)` | `inject_java_script(script)` | 在页面中执行 JavaScript。 |
 | `postMessage(data)` | `post_message(data)` | 向页面发送一个字符串，页面会在 `window` 上收到 `message` 事件。 |
-| `focus()` / `blur()` | `focus()` / `blur()` | iOS 与 Android 上把实体键盘交给页面，或收回：按键送给页面自己聚焦着的元素。没接实体键盘时，页面里聚焦着输入框会弹出软键盘。 |
+| `focus()` / `blur()` | `focus()` / `blur()` | iOS 与 Android 上把实体键盘交给页面，或收回：按键送给页面自己聚焦着的元素。没接实体键盘时，页面里聚焦着输入框会弹出软键盘。设了 `focusable={false}`，或位于禁用视图中的 web view 不会拿到键盘（[指南](../docs/web-view-and-video.md#把键盘交给页面)）。 |
 | `load({ src, headers })` | `load(WebLoad::new(src, headers)?)` | 加载 `src`，只给页面自身的请求带上 `headers`（如 `Authorization`），子资源和之后的导航不带（[指南](../docs/web-view-and-video.md#已登录的页面请求头)）。 |
 
 ## 通信

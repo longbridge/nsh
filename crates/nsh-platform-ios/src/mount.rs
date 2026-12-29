@@ -924,6 +924,8 @@ pub(crate) struct Mounter {
     /// what reads its height) may still come: the content moves once it
     /// came ([`Mounter::keyboard_settled`]).
     keyboard_pending: bool,
+    /// Where the keyboard is, for the pages of web views.
+    web_keyboard: Rc<crate::web::KeyboardEdge>,
     /// Animates the frames, insertions and removals of the current batch.
     layout_animation: Option<LayoutAnimation>,
     /// How the content of a view follows its next frame
@@ -1160,6 +1162,7 @@ impl Mounter {
             avoiding: None,
             panned: None,
             keyboard_pending: false,
+            web_keyboard: Rc::default(),
             layout_animation: None,
             frame_content: None,
             carried: Vec::new(),
@@ -1808,6 +1811,7 @@ impl Mounter {
                         id,
                         self.control.clone(),
                         self.access.clone(),
+                        self.web_keyboard.clone(),
                     ))),
                     ViewKind::Native => Native::Component(Box::new(
                         crate::component::ComponentHost::new(NshView::new(self.mtm)),
@@ -3486,6 +3490,7 @@ impl Mounter {
             // Hiding: what moved up comes back down with the keyboard.
             self.avoid_keyboard(&motion);
             self.pan_for_keyboard(&motion);
+            self.scroll_pages(&motion);
         } else {
             // Showing: the app may make room for the keyboard itself, in
             // the batch it answers with ([`Mounter::keyboard_settled`]). A
@@ -3507,7 +3512,28 @@ impl Mounter {
             let motion = self.keyboard_motion.clone();
             self.avoid_keyboard(&motion);
             self.pan_for_keyboard(&motion);
+            self.scroll_pages(&motion);
         }
+    }
+
+    /// The pages of web views that the keyboard covers, which do not scroll
+    /// for the user, show their focused field.
+    fn scroll_pages(&self, motion: &KeyboardMotion) {
+        let top = (self.keyboard > 0.0).then(|| self.keyboard_top()).flatten();
+        self.web_keyboard.settled(top, |page, to| {
+            let target = page.retain();
+            let block = block2::RcBlock::new(move || target.setContentOffset(to));
+            motion.aligned(page, || {
+                UIView::animateWithDuration_delay_options_animations_completion(
+                    motion.duration,
+                    0.0,
+                    motion.options(),
+                    &block,
+                    None,
+                    self.mtm,
+                )
+            });
+        });
     }
 
     /// Where the keyboard's top is, in window coordinates.

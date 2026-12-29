@@ -166,7 +166,7 @@ lifecycle. Applications can compose a save-path picker with `accept` where the p
 | `stopLoading()` | `stop_loading()` | Stops loading. |
 | `injectJavaScript(script)` | `inject_java_script(script)` | Runs JavaScript in the page. |
 | `postMessage(data)` | `post_message(data)` | Sends a string to the page, which receives a `message` event on `window`. |
-| `focus()` / `blur()` | `focus()` / `blur()` | On iOS and Android, gives the page the hardware keyboard, or takes it back: its keys go to what the page itself has focused. With no hardware keyboard, a field focused in the page may bring up the software keyboard. |
+| `focus()` / `blur()` | `focus()` / `blur()` | On iOS and Android, gives the page the hardware keyboard, or takes it back: its keys go to what the page itself has focused. With no hardware keyboard, a field focused in the page may bring up the software keyboard. A web view with `focusable={false}`, or in a disabled view, does not take it ([guide](../docs/web-view-and-video.md#giving-a-page-the-keyboard)). |
 | `load({ src, headers })` | `load(WebLoad::new(src, headers)?)` | Loads `src` with `headers` (e.g. `Authorization`) on the page's own request only, not its subresources or later navigations ([guide](../docs/web-view-and-video.md#signed-in-pages-request-headers)). |
 
 ## Messaging
