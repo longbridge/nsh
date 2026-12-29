@@ -9904,19 +9904,14 @@ class Player {
     return /(auto|scroll|hidden|clip)/.test(`${st.overflow}${st.overflowX}${st.overflowY}`);
   }
 
-  /** Window pixels per layout pixel of `el` along each axis: its CSS zoom and
-   * the scales of the transforms on it and around it, a running animation's
-   * included. `r` is its window rectangle, `width` and `height` are its client
-   * size. Reads `offsetWidth` only where a border or a scale tells the two
-   * apart. It rounds to whole pixels, so a difference under one is no scale. */
-  barScale(el, r, width, height) {
-    const z = this.cssZoom(el);
-    const along = (drawn, inner, outer) => {
-      if (Math.abs(drawn / z - inner) < 1) return z;
-      const size = el[outer];
-      return drawn > 0 && size > 0 && Math.abs(drawn / z - size) >= 1 ? drawn / size : z;
-    };
-    return [along(r.width, width, "offsetWidth"), along(r.height, height, "offsetHeight")];
+  /** Window pixels per layout pixel along one axis of a scroll view with a
+   * bar: its CSS zoom `z`, and the scales of the transforms on it and around
+   * it, a running animation's included. `drawn` is its window rectangle's size
+   * and `client` its client size, which is all of it: its border is an overlay
+   * and the bar takes the place of the browser's scrollbar. `client` is in
+   * whole pixels, so a difference under one is no scale. */
+  barScale(z, drawn, client) {
+    return drawn > 0 && client > 0 && Math.abs(drawn / z - client) >= 1 ? drawn / client : z;
   }
 
   /** The part of `el` the scroll views and clips around it leave in sight,
@@ -9924,23 +9919,30 @@ class Player {
    * keeps its bar on that part's bottom. Returns `null` when no ancestor
    * clips `el` (avoiding layout reads on unnested scroll views). */
   barVisible(el) {
-    let clippers = null;
+    let r = null;
+    let x, y, sx, sy, top, left, bottom, right;
     for (let p = el.parentElement; p; p = p.parentElement) {
-      if (this.isClipping(p)) (clippers ??= []).push(p);
+      if (this.isClipping(p)) {
+        if (!r) {
+          r = el.getBoundingClientRect();
+          x = r.left;
+          y = r.top;
+          top = left = 0;
+          bottom = el.clientHeight;
+          right = el.clientWidth;
+          const z = this.cssZoom(el);
+          sx = this.barScale(z, r.width, right);
+          sy = this.barScale(z, r.height, bottom);
+        }
+        const pr = p.getBoundingClientRect();
+        top = Math.max(top, (pr.top - y) / sy);
+        left = Math.max(left, (pr.left - x) / sx);
+        bottom = Math.min(bottom, (pr.bottom - y) / sy);
+        right = Math.min(right, (pr.right - x) / sx);
+      }
       if (p === this.root) break;
     }
-    if (!clippers) return null;
-    const r = el.getBoundingClientRect();
-    let top = 0, left = 0, bottom = el.clientHeight, right = el.clientWidth;
-    const [sx, sy] = this.barScale(el, r, right, bottom);
-    for (const p of clippers) {
-      const pr = p.getBoundingClientRect();
-      top = Math.max(top, (pr.top - r.top) / sy);
-      left = Math.max(left, (pr.left - r.left) / sx);
-      bottom = Math.min(bottom, (pr.bottom - r.top) / sy);
-      right = Math.min(right, (pr.right - r.left) / sx);
-    }
-    return { top, left, bottom, right };
+    return r && { top, left, bottom, right };
   }
 
   /** The edge `el`'s bar runs along (its right, or a horizontal view's bottom),
