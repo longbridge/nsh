@@ -633,6 +633,9 @@ const KEYFRAMES = `
    across it takes no pointer events. The cell sticks inside it, at its left in either direction. */
 .nsh-track { position: absolute; z-index: 5; }
 .nsh-track > .nsh-v { position: sticky; margin-right: auto; }
+/* The track of a cell held at the viewport's bottom or right ends at the cell's place: the cell rests at its end. */
+.nsh-track-bottom, .nsh-track-right { display: flex; justify-content: flex-end; align-items: flex-start; }
+.nsh-track-bottom { flex-direction: column; }
 /* A scroll view's border stays on its edges as the content scrolls. It is the only box there with a height in the
    flow, the viewport's, so it adds nothing to scroll. */
 .nsh-scroll > .nsh-border { position: sticky; box-sizing: border-box; width: 100%; height: 100%; }
@@ -6290,11 +6293,15 @@ class Player {
       if (el._hoverIn && el._enteredAt === e.timeStamp) return;
       el._hoverIn = true;
       el._enteredAt = e.timeStamp;
-      if (el._events.has("onMouseEnter")) this.event(el._id, "onMouseEnter", this.mouseEvent(el, e, true));
+      if (!el._events.has("onMouseEnter")) return;
+      const mouse = this.mouseEvent(el, e, true);
+      el._brought = mouse.atRest && el._events.has("firstMove");
+      this.brought ||= el._brought;
+      this.event(el._id, "onMouseEnter", mouse);
     });
     el.addEventListener("pointerleave", (e) => {
       if (!el._hoverIn || withinView(el, e)) return;
-      el._hoverIn = false;
+      el._hoverIn = el._brought = false;
       if (el._events.has("onMouseLeave")) this.event(el._id, "onMouseLeave", this.mouseEvent(el, e, true));
     });
   }
@@ -6324,7 +6331,15 @@ class Player {
       pressure: e.pressure ?? (held ? 0.5 : 0),
       tiltX: e.tiltX || 0,
       tiltY: e.tiltY || 0,
+      atRest: this.atRest(e),
     };
+  }
+
+  /** Whether the mouse at `e` is where it last moved to, so the content came
+   * to it: the browser enters what a scroll or an update brings under it. A
+   * mouse that left the player moves to come back, also to the same place. */
+  atRest(e) {
+    return !this.hoverLeft && this.hover?.[0] === e.clientX && this.hover[1] === e.clientY;
   }
 
   op_ts([, id, states]) {
@@ -9700,6 +9715,7 @@ class Player {
         cell._frameAnimation = null;
         const track = document.createElement("div");
         track.className = "nsh-track";
+        track._held = "";
         track._list = el;
         if (range[2]) {
           // A built-in bar pins to the viewport in both axes: outside the
@@ -9773,6 +9789,8 @@ class Player {
       track.remove();
     }
     if (cell.style.margin) cell.style.margin = "";
+    // In a right-to-left view it would win over the frame's `left`.
+    if (cell.style.right) cell.style.right = "";
     this.placeFrame(cell);
     this.readingChanged(cell.parentNode);
   }
@@ -9826,17 +9844,12 @@ class Player {
     const t = cell._track.style;
     const s = cell.style;
     const travel = range[1] - range[0];
+    const held = travel < 0 ? (horizontal ? " nsh-track-right" : " nsh-track-bottom") : "";
+    if (cell._track._held !== held) cell._track.className = "nsh-track" + (cell._track._held = held);
     if (travel < 0) {
       // `bottom` / `right`: the track reaches from the containing block's
       // start to the cell's normal place, and the cell is held at the
       // viewport's end less its inset while that place is past it.
-      const lead = -travel;
-      cell._trackLead ??= document.createElement("div");
-      if (cell._trackLead.parentNode !== cell._track) {
-        cell._track.insertBefore(cell._trackLead, cell);
-      }
-      cell._trackLead.style.width = `${horizontal ? lead : 0}px`;
-      cell._trackLead.style.height = `${horizontal ? 0 : lead}px`;
       t.left = `${horizontal ? f[0] + travel : f[0]}px`;
       t.top = `${horizontal ? f[1] : f[1] + travel}px`;
       t.width = `${horizontal ? size - travel : 0}px`;
@@ -9847,6 +9860,8 @@ class Player {
           ? list.clientWidth
           : list.clientHeight;
       const inset = `${range[0] - (at + origin) - size + viewport}px`;
+      // The auto margin of a cell in a track would take the room before it.
+      s.margin = horizontal ? "0" : "";
       s.left = "auto";
       s.top = "auto";
       s.right = horizontal ? inset : "auto";
@@ -9855,7 +9870,6 @@ class Player {
       s.height = `${f[3]}px`;
       return;
     }
-    cell._trackLead?.remove();
     const content = list._content?.[horizontal ? 0 : 1] ?? 0;
     const length = size + Math.max(0, page ? travel : Math.min(travel, content - at - size));
     // A mirrored list's cells travel to the left, from the track's right.
@@ -15683,13 +15697,29 @@ class Player {
    * per view for the frame.
    */
   mouseMoved(e) {
-    if (e.pointerType !== "mouse" || !this.mouseTracked.size) return;
+    if (e.pointerType !== "mouse" || !(this.mouseTracked.size || this.brought)) return;
     const target = document.elementFromPoint(e.clientX, e.clientY);
     if (!target || !this.root.contains(target)) return;
+    if (this.brought && !this.atRest(e)) this.firstMove(e, target);
     for (const el of this.ancestors(this.viewOf(target))) {
       if (!el._events?.has("onMouseMove")) continue;
       const payload = this.mouseEvent(el, e);
       if (payload) this.event(el._id, "onMouseMove", payload);
+    }
+  }
+
+  /**
+   * The mouse's first move, over `target`, since the content brought views
+   * with a tooltip under it (`_brought`; `brought`: there is one): they hear it
+   * also when they do not listen to moves, for the tooltip waits for it
+   * (`MouseRest` on the desktops).
+   */
+  firstMove(e, target) {
+    this.brought = false;
+    for (const el of this.ancestors(this.viewOf(target))) {
+      if (!el._brought) continue;
+      el._brought = false;
+      if (!el._events.has("onMouseMove")) this.event(el._id, "onMouseMove", this.mouseEvent(el, e, true));
     }
   }
 
@@ -16002,12 +16032,14 @@ class Player {
         }
       }
       this.hover = [e.clientX, e.clientY];
+      this.hoverLeft = false;
       this.hoverButtons = e.buttons;
       // Reveal only a draggable thumb under the pointer.
       if (!this.desktopUI || e.buttons) return;
       const view = this.viewOf(e.target);
       if (view) for (const el of this.ancestors(view)) if (el._kind === "scroll") this.hoverBar(el, e);
     });
+    root.addEventListener("pointerleave", (e) => e.pointerType === "mouse" && (this.hoverLeft = true));
     root.addEventListener("focusin", () => (Player.active = this));
     window.addEventListener("keydown", (e) => this.keyDown(e));
     window.addEventListener("keyup", (e) => this.keyUp(e));
