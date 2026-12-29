@@ -788,40 +788,47 @@ mod tests {
     async fn pieces_of_an_unfinished_message_let_the_engine_run() {
         use std::{
             io::Write,
-            sync::atomic::{AtomicBool, Ordering::Relaxed},
+            sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
             task::Poll,
         };
+        /// More than one poll reads and the sockets buffer: a peer that sends
+        /// as much meanwhile is read without an end. In bytes, not time, so
+        /// that a busy machine does not look like it.
+        const HELD: usize = 32 * 1024 * 1024;
         // Text without an end: its reader hears of no frame.
         for piece in [&[0x00, 0x00][..], &[0x00, 0x01, b'a']] {
-            let over = Arc::new(AtomicBool::new(false));
-            let stop = Arc::new(AtomicBool::new(false));
-            let (ended, stopped) = (over.clone(), stop.clone());
+            let polls = Arc::new(AtomicUsize::new(0));
+            let held = Arc::new(AtomicBool::new(false));
+            let (poll, holds) = (polls.clone(), held.clone());
             let (commands, driver, server) = connected(move |mut peer| {
-                peer.set_write_timeout(Some(Duration::from_secs(1)))
-                    .unwrap();
                 peer.write_all(&[0x01, 0x00]).unwrap();
                 let burst = piece.repeat(16 * 1024);
-                let end = std::time::Instant::now() + Duration::from_secs(10);
-                while !stopped.load(Relaxed) && std::time::Instant::now() < end {
-                    if peer.write_all(&burst).is_err() {
+                let (mut during, mut sent) = (0, 0);
+                // Until the connection is dropped.
+                while peer.write_all(&burst).is_ok() {
+                    let now = poll.load(Relaxed);
+                    sent = if now == during { sent + burst.len() } else { 0 };
+                    during = now;
+                    if sent > HELD {
+                        holds.store(true, Relaxed);
                         break;
                     }
                 }
-                ended.store(true, Relaxed);
             })
             .await;
             // As the core polls tasks: without tokio's budget.
             let mut driver = Box::pin(tokio::task::unconstrained(driver));
-            let mut polls = 0;
             let mut turns = async |count: usize| {
                 for _ in 0..count {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                     std::future::poll_fn(|cx| {
-                        assert!(driver.as_mut().poll(cx).is_pending(), "{piece:?}: ended");
+                        polls.fetch_add(1, Relaxed);
+                        let polled = driver.as_mut().poll(cx);
+                        assert!(!held.load(Relaxed), "{piece:?}: a poll read all of it");
+                        assert!(polled.is_pending(), "{piece:?}: ended");
                         Poll::Ready(())
                     })
                     .await;
-                    polls += 1;
                 }
             };
             turns(20).await;
@@ -830,9 +837,6 @@ mod tests {
             let sent = commands.try_send(Command::Close(CloseStatus::abnormal(), reply));
             assert!(sent.is_ok());
             turns(20).await;
-            assert!(!over.load(Relaxed), "{piece:?}: held for all of the flood");
-            assert_eq!(polls, 40);
-            stop.store(true, Relaxed);
             drop(driver);
             server.join().unwrap();
         }

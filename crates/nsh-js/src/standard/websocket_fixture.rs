@@ -1,6 +1,10 @@
 //! Real loopback protocol regressions; no external network service or temp files.
 use std::{
     net::TcpListener,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
@@ -425,29 +429,40 @@ fn a_flood_of_pongs_cannot_hold_one_turn() {
 /// Pieces of a text without an end: the reader hears of no frame.
 const PIECES: [&[u8]; 2] = [&[0x00, 0x00], &[0x00, 0x01, b'a']];
 
+/// Sends the start of a message and `piece` after `piece` until the client is
+/// gone. Whether one of the client's `turns` read it without an end: more than
+/// a turn reads and the sockets buffer was sent meanwhile. In bytes, not time,
+/// so that a busy machine does not look like it.
+fn holds_a_turn(peer: &mut impl std::io::Write, piece: &[u8], turns: &AtomicUsize) -> bool {
+    const HELD: usize = 32 * 1024 * 1024;
+    peer.write_all(&[0x01, 0x00]).unwrap();
+    let burst = piece.repeat(16 * 1024);
+    let (mut during, mut sent) = (0, 0);
+    while peer.write_all(&burst).is_ok() {
+        let now = turns.load(Relaxed);
+        sent = if now == during { sent + burst.len() } else { 0 };
+        during = now;
+        if sent > HELD {
+            return true;
+        }
+    }
+    false
+}
+
 #[test]
 fn pieces_of_an_unfinished_message_cannot_hold_a_turn() {
-    use std::io::Write;
     // The app closes at once, or once its timers ran during the flood.
     // Without an end to it, only empty pieces last until closing gives up.
     for (piece, closing) in [(PIECES[0], false), (PIECES[1], false), (PIECES[0], true)] {
-        const FLOOD: Duration = Duration::from_secs(15);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let turns = Arc::new(AtomicUsize::new(0));
+        let turn = turns.clone();
         let server = std::thread::spawn(move || {
             let (tcp, _) = listener.accept().unwrap();
-            tcp.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
             let mut ws = tokio_tungstenite::tungstenite::accept(tcp).unwrap();
             let _ = ws.read();
-            ws.get_mut().write_all(&[0x01, 0x00]).unwrap();
-            let burst = piece.repeat(16 * 1024);
-            let end = Instant::now() + FLOOD;
-            while Instant::now() < end {
-                if ws.get_mut().write_all(&burst).is_err() {
-                    return false;
-                }
-            }
-            true
+            holds_a_turn(ws.get_mut(), piece, &turn)
         });
         let host = host(true);
         host.eval_source(&format!(
@@ -462,12 +477,13 @@ fn pieces_of_an_unfinished_message_cannot_hold_a_turn() {
         } else {
             "ticks >= 10"
         };
-        let end = Instant::now() + FLOOD + Duration::from_secs(5);
+        let end = Instant::now() + Duration::from_secs(60);
         while host
             .eval_source(&format!("if (!({done})) throw Error('pending');"))
             .is_err()
         {
             assert!(Instant::now() < end, "never: {done}");
+            turns.fetch_add(1, Relaxed);
             host.run_jobs();
             host.run_timers(nsh_core::time::now());
             std::thread::sleep(Duration::from_millis(1));
@@ -478,21 +494,21 @@ fn pieces_of_an_unfinished_message_cannot_hold_a_turn() {
         drop(host);
         assert!(
             !server.join().unwrap(),
-            "{piece:?}, closing {closing}: a turn lasted as long as the flood"
+            "{piece:?}, closing {closing}: a turn read all of it"
         );
     }
 }
 
 #[test]
 fn pieces_of_an_unfinished_message_cannot_hold_a_poll_over_tls() {
-    use std::{future::Future, io::Write, task::Context};
+    use std::{future::Future, task::Context};
 
     use futures_util::StreamExt;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig};
 
     use super::{READ_SHARE, ReadShare, handshake};
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     let certificate = CertificateDer::from_pem_slice(UNTRUSTED_CERTIFICATE.as_bytes()).unwrap();
     let key = PrivateKeyDer::from_pem_slice(UNTRUSTED_KEY.as_bytes()).unwrap();
     let mut roots = rustls::RootCertStore::empty();
@@ -510,21 +526,14 @@ fn pieces_of_an_unfinished_message_cannot_hold_a_poll_over_tls() {
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let poll = polls.clone();
     let server = std::thread::spawn(move || {
         let (tcp, _) = listener.accept().unwrap();
-        tcp.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
-        let tls = rustls::ServerConnection::new(std::sync::Arc::new(config)).unwrap();
+        let tls = rustls::ServerConnection::new(Arc::new(config)).unwrap();
         let mut ws =
             tokio_tungstenite::tungstenite::accept(rustls::StreamOwned::new(tls, tcp)).unwrap();
-        ws.get_mut().write_all(&[0x01, 0x00]).unwrap();
-        let burst = PIECES[0].repeat(16 * 1024);
-        let end = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < end {
-            if ws.get_mut().write_all(&burst).is_err() {
-                return false;
-            }
-        }
-        true
+        holds_a_turn(ws.get_mut(), PIECES[0], &poll)
     });
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -534,7 +543,7 @@ fn pieces_of_an_unfinished_message_cannot_hold_a_poll_over_tls() {
     let url = url::Url::parse(&format!("wss://{address}/")).unwrap();
     let share = ReadShare::new(READ_SHARE);
     let request = url.as_str().into_client_request().unwrap();
-    let tls = tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(client));
+    let tls = tokio_tungstenite::Connector::Rustls(Arc::new(client));
     let (mut socket, _) = runtime
         .block_on(share.run(handshake(
             &url,
@@ -548,6 +557,7 @@ fn pieces_of_an_unfinished_message_cannot_hold_a_poll_over_tls() {
     let mut reading = Box::pin(share.run(socket.next()));
     // QuickJS' scheduler polls without tokio's budget, as here.
     for _ in 0..20 {
+        polls.fetch_add(1, Relaxed);
         let polled = reading
             .as_mut()
             .poll(&mut Context::from_waker(std::task::Waker::noop()));
@@ -556,8 +566,5 @@ fn pieces_of_an_unfinished_message_cannot_hold_a_poll_over_tls() {
     }
     drop(reading);
     drop(socket);
-    assert!(
-        !server.join().unwrap(),
-        "a poll lasted as long as the flood"
-    );
+    assert!(!server.join().unwrap(), "a poll read all of it");
 }
