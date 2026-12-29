@@ -9338,7 +9338,7 @@ mod cjk_locale_shaping {
         assert_ne!(by_tag("ja"), by_tag("ko"));
     }
 
-    /// Only the CJK characters carry the language
+    /// Only the words with CJK characters carry the language
     /// (`core_text::language_ranges`): next to Latin text they keep their
     /// variants.
     #[test]
