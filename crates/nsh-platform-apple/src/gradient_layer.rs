@@ -1,16 +1,20 @@
 //! The colors of the gradient layers that draw `backgroundImage` and
 //! `maskImage` in the macOS and iOS backends.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, ffi::c_void, ptr::NonNull};
 
 use nsh_core::{
     Color, Gradient, Points, Size,
     geometry::{Percentage, Radians},
 };
 use objc2::{rc::Retained, runtime::AnyObject};
-use objc2_core_foundation::{CFRetained, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{
+    CFDictionary, CFRetained, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
+};
 use objc2_core_graphics::{
-    CGColor, CGColorRenderingIntent, CGColorSpace, CGImage, kCGColorSpaceSRGB,
+    CGBitmapInfo, CGColor, CGColorBufferFormat, CGColorConversionInfo, CGColorRenderingIntent,
+    CGColorSpace, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGImageComponentInfo,
+    kCGColorSpaceSRGB,
 };
 use objc2_foundation::{NSArray, NSNumber};
 use objc2_quartz_core::{CAGradientLayer, CALayer};
@@ -214,8 +218,7 @@ fn draw_picture(
 thread_local! {
     static PICTURES: RefCell<Pictures> = RefCell::new(Pictures {
         last: Generations::default(),
-        colors: Generations::default(),
-        space: screen_space(),
+        colors: SpaceColors::new(screen_space()),
     });
 }
 
@@ -227,26 +230,108 @@ type PictureKey = (Vec<(u32, u32)>, u32);
 /// gradient share one, as the rows of a list have it.
 struct Pictures {
     last: Generations<PictureKey, Option<CFRetained<CGImage>>, 8>,
-    /// The colors of stops as [`premultiplied`] in `space`.
-    colors: Generations<u32, [f32; 4], 256>,
-    /// That of every picture.
-    space: CFRetained<CGColorSpace>,
+    colors: SpaceColors,
 }
 
 impl Pictures {
     /// The picture of `stops` along a line of `pixels` pixels.
     fn get(&mut self, stops: &[Stop], pixels: u32) -> Option<CFRetained<CGImage>> {
-        let Pictures {
-            last,
-            colors,
-            space,
-        } = self;
+        let Pictures { last, colors } = self;
         let key = stops.iter().map(|(c, at)| (c.0, at.0.to_bits())).collect();
         last.get_or_insert_with((key, pixels), || {
-            let mut color = |c: Color| colors.get_or_insert_with(c.0, || premultiplied(c, space));
-            let stops: Vec<_> = stops.iter().map(|&(c, at)| (color(c), at)).collect();
-            rgba::premultiplied(pixels, 1, colors_along(&stops, pixels as usize), space)
+            let line = colors_along(&colors.premultiplied(stops), pixels as usize);
+            rgba::premultiplied(pixels, 1, line, &colors.space)
         })
+    }
+}
+
+/// The colors of stops in the color space of every picture.
+struct SpaceColors {
+    space: CFRetained<CGColorSpace>,
+    matching: Matching,
+}
+
+/// How a color gets from sRGB to another space.
+enum Matching {
+    /// That space is sRGB.
+    Same,
+    /// All stops in one call, at a tenth of the cost of one color after another.
+    AtOnce(ConvertData, CFRetained<CGColorConversionInfo>),
+    /// Before macOS 15, which has no such call: the last colors are kept.
+    OneByOne(Generations<u32, [f32; 4], 256>),
+}
+
+/// `CGColorConversionInfoConvertData`.
+type ConvertData = unsafe extern "C-unwind" fn(
+    &CGColorConversionInfo,
+    usize,
+    usize,
+    NonNull<c_void>,
+    CGColorBufferFormat,
+    NonNull<c_void>,
+    CGColorBufferFormat,
+    Option<&CFDictionary>,
+) -> bool;
+
+fn convert_data() -> Option<ConvertData> {
+    // SAFETY: `dlsym` with `RTLD_DEFAULT` and a NUL-terminated name only looks
+    // the symbol up, which is the function of this signature.
+    unsafe {
+        let name = c"CGColorConversionInfoConvertData";
+        std::mem::transmute(libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()))
+    }
+}
+
+impl SpaceColors {
+    fn new(space: CFRetained<CGColorSpace>) -> Self {
+        // SAFETY: a constant of Core Graphics.
+        let srgb = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
+        let matching = if srgb.as_ref() == Some(&space) {
+            Matching::Same
+        } else {
+            let info = || CGColorConversionInfo::new(srgb.as_deref(), Some(&space));
+            match convert_data().and_then(|convert| Some((convert, info()?))) {
+                Some((convert, info)) => Matching::AtOnce(convert, info),
+                None => Matching::OneByOne(Generations::default()),
+            }
+        };
+        SpaceColors { space, matching }
+    }
+
+    /// `stops` with their colors in the space, premultiplied, up to 255.
+    fn premultiplied(&mut self, stops: &[Stop]) -> Vec<([f32; 4], Percentage)> {
+        let mut colors: Vec<_> = (stops.iter())
+            .map(|(c, _)| <[f64; 4]>::from(c.to_f64()).map(|v| v as f32))
+            .collect();
+        match &mut self.matching {
+            Matching::Same => {}
+            Matching::AtOnce(convert, info) => {
+                let format = CGColorBufferFormat {
+                    version: 0,
+                    bitmapInfo: CGBitmapInfo(
+                        CGImageAlphaInfo::Last.0
+                            | CGImageByteOrderInfo::Order32Little.0
+                            | CGImageComponentInfo::Float.0,
+                    ),
+                    bitsPerComponent: 32,
+                    bitsPerPixel: 128,
+                    bytesPerRow: size_of_val(&colors[..]),
+                };
+                let from = colors.clone();
+                let [to, from] = [&colors, &from].map(|c| NonNull::from(&c[..]).cast());
+                // SAFETY: two rows of as many pixels in this format, and no
+                // options.
+                unsafe { convert(info, stops.len(), 1, to, format, from, format, None) };
+            }
+            Matching::OneByOne(last) => {
+                for (to, &(c, _)) in colors.iter_mut().zip(stops) {
+                    *to = last.get_or_insert_with(c.0, || matched(c, &self.space));
+                }
+            }
+        }
+        (colors.iter().zip(stops))
+            .map(|(&[r, g, b, a], &(_, at))| ([r * a, g * a, b * a, a].map(|v| v * 255.0), at))
+            .collect()
     }
 }
 
@@ -270,8 +355,8 @@ fn screen_space() -> CFRetained<CGColorSpace> {
     CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).expect("sRGB")
 }
 
-/// `color` in the RGB color space `space`, premultiplied, up to 255.
-fn premultiplied(color: Color, space: &CGColorSpace) -> [f32; 4] {
+/// `color` in the RGB color space `space`.
+fn matched(color: Color, space: &CGColorSpace) -> [f32; 4] {
     let intent = CGColorRenderingIntent::RenderingIntentDefault;
     let color = srgb(color);
     // SAFETY: there are no options.
@@ -281,8 +366,8 @@ fn premultiplied(color: Color, space: &CGColorSpace) -> [f32; 4] {
     .expect("a color in an RGB space");
     // SAFETY: a color in an RGB space has three components and its opacity,
     // which live as long as it does.
-    let [r, g, b, a] = unsafe { *CGColor::components(Some(&color)).cast::<[CGFloat; 4]>() };
-    [r * a, g * a, b * a, a].map(|v| (v * 255.0) as f32)
+    let components = unsafe { *CGColor::components(Some(&color)).cast::<[CGFloat; 4]>() };
+    components.map(|v| v as f32)
 }
 
 /// The layer in `g` with the picture of its line, if [`set_colors`] made one,
@@ -342,9 +427,18 @@ fn colors_along(stops: &[([f32; 4], Percentage)], pixels: usize) -> Vec<u8> {
                     let fixed = |v: f32| (v * 65536.0) as i32;
                     let start = color(at + 0.5).map(|v| fixed(v + 0.5));
                     let step = slope.map(fixed);
-                    for (i, out) in whole.iter_mut().enumerate() {
-                        *out =
-                            std::array::from_fn(|c| ((start[c] + step[c] * i as i32) >> 16) as u8);
+                    let mut at = start;
+                    // Four pixels at once, which the compiler makes vectors of.
+                    let (fours, rest) = whole.as_chunks_mut::<4>();
+                    for four in fours {
+                        let sums: [i32; 16] =
+                            std::array::from_fn(|i| at[i % 4] + step[i % 4] * (i / 4) as i32);
+                        let bytes = sums.map(|v| (v >> 16) as u8);
+                        *four = std::array::from_fn(|p| std::array::from_fn(|c| bytes[p * 4 + c]));
+                        at = std::array::from_fn(|c| at[c] + 4 * step[c]);
+                    }
+                    for (i, out) in rest.iter_mut().enumerate() {
+                        *out = std::array::from_fn(|c| ((at[c] + step[c] * i as i32) >> 16) as u8);
                     }
                 }
                 at = (end as usize) as f32;
@@ -399,9 +493,10 @@ mod tests {
 
     /// The bytes of the line of `stops` in sRGB.
     fn line(stops: &[Stop], pixels: usize) -> Vec<u8> {
-        let space = screen_space();
-        let stops: Vec<_> = (stops.iter().map(|&(c, at)| (premultiplied(c, &space), at))).collect();
-        colors_along(&stops, pixels)
+        colors_along(
+            &SpaceColors::new(screen_space()).premultiplied(stops),
+            pixels,
+        )
     }
 
     /// Whether `g` has colors, and how many layers in it.
@@ -465,10 +560,21 @@ mod tests {
         // SAFETY: a constant of Core Graphics.
         let p3 = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceDisplayP3 })).unwrap();
         let red = Color(0xff00_0080);
-        let bytes = |space: &CGColorSpace| premultiplied(red, space).map(f32::round);
-        assert_eq!(bytes(&screen_space()), [128.0, 0.0, 0.0, 128.0]);
-        // Red is 234, 51, 35 there.
-        assert_eq!(bytes(&p3), [117.0, 26.0, 18.0, 128.0]);
+        let stops = [(red, percentage(0.0)), (BLUE, percentage(1.0))];
+        let bytes = |colors: &mut SpaceColors| {
+            let [red, blue] = colors.premultiplied(&stops).try_into().unwrap();
+            [red.0, blue.0].map(|c| c.map(f32::round))
+        };
+        let mut colors = SpaceColors::new(screen_space());
+        assert!(matches!(colors.matching, Matching::Same));
+        let blue = [0.0, 0.0, 255.0, 255.0];
+        assert_eq!(bytes(&mut colors), [[128.0, 0.0, 0.0, 128.0], blue]);
+        // Red is 234, 51, 35 there, and blue 0, 0, 245.
+        let in_p3 = [[117.0, 26.0, 18.0, 128.0], [0.0, 0.0, 245.0, 255.0]];
+        let mut colors = SpaceColors::new(p3);
+        assert_eq!(bytes(&mut colors), in_p3);
+        colors.matching = Matching::OneByOne(Generations::default());
+        assert_eq!(bytes(&mut colors), in_p3);
     }
 
     /// Core Animation copies it once then.
