@@ -263,7 +263,7 @@ impl DevServer {
 
     /// [`DevServer::start`] answering other machines only when they bring
     /// `token`, from its first connection on: in the query of the URL they
-    /// connect to ([`crate::protocol::TOKEN_QUERY`]), or for the web host in
+    /// connect to ([`crate::protocol::HOST_TOKEN_QUERY`]), or for the web host in
     /// the cookie its page got by opening such a URL. This machine
     /// (connections from a loopback address) needs none. `token` is
     /// ASCII letters and digits, which a URL and a cookie carry as they are.

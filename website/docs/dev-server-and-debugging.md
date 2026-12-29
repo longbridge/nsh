@@ -42,7 +42,7 @@ nsh dev App.tsx --server-only       # server only
 | `--port <port>` | Dev server port, replacing the previous NSH session on it. Default: the port this app had last, replacing its previous session, else the first free one from 8790. |
 | `--release` | Serve release builds of TSX (minified, no debug info, no hot updates). |
 | `--trace` | Log the time of every commit on the host (TSX apps). |
-| `--allow-any-host` | Let every device on the network connect, without the app's token ([Devices on your network](#devices-on-your-network)). |
+| `--without-token` | Let every device on the network connect, without the app's token ([Devices on your network](#devices-on-your-network)). |
 
 What each target does:
 
@@ -100,7 +100,7 @@ nsh dev App.tsx --server-only
 | `--port <port>` | Dev server port. As for `nsh run`; with `--server-only`, the default is 8790, replacing the previous NSH session on it. |
 | `--host <ipv4>` | IPv4 address to bind. Defaults to `0.0.0.0` for `--server-only` and `--target ios`, `android` or `web`, and `127.0.0.1` for local targets. With `--target android`, only `127.0.0.1` and `0.0.0.0` are supported (`adb reverse` forwards to this machine's `127.0.0.1`). |
 | `--release` | Serve release builds. |
-| `--allow-any-host` | Let every device on the network connect, without the app's token ([Devices on your network](#devices-on-your-network)). |
+| `--without-token` | Let every device on the network connect, without the app's token ([Devices on your network](#devices-on-your-network)). |
 
 By default, `nsh dev --server-only` listens on every address of this computer (`0.0.0.0`), so phones and other machines on the network can
 connect. `nsh run` and `nsh dev` with a host on this computer (a window, the terminal, Catalyst) default to `127.0.0.1`;
@@ -131,7 +131,7 @@ it can read the app's source while the dev server runs, so keep it out of a publ
   no longer shows it.
 
 When a device connects without the token, the terminal prints a `warn` line with its address. Give that device the
-printed address. If its address cannot carry the token, `--allow-any-host` lets every device on the network in: anyone
+printed address. If its address cannot carry the token, `--without-token` lets every device on the network in: anyone
 there can then read the app's source and connect as one of its hosts, so use it only on a network you trust. The
 connection is plain `ws://` and `http://`: the token keeps other devices out, and does not encrypt what is sent.
 

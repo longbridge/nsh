@@ -2,7 +2,7 @@
 //! always, another one only with the app's token
 //! ([`crate::DevServer::start_with_host_token`]).
 //!
-//! A host brings the token in its URL's query ([`TOKEN_QUERY`]). A browser
+//! A host brings the token in its URL's query ([`HOST_TOKEN_QUERY`]). A browser
 //! brings it so once, when it opens the page, and in a cookie from then on.
 //! Hosts name assets by the server's address alone, so an asset also goes to
 //! an address a host is connected from.
@@ -21,7 +21,7 @@ use axum::{
 };
 
 use crate::{
-    protocol::TOKEN_QUERY,
+    protocol::HOST_TOKEN_QUERY,
     server::{same_token, wants_page},
 };
 
@@ -142,7 +142,7 @@ pub(crate) async fn admit(
         log::warn!(
             "dev server: refused {ip}, which did not bring this app's token: connect it with the \
              address `nsh dev --server-only` prints for devices on this network (it ends in \
-             ?{TOKEN_QUERY}=…), or run with --allow-any-host to let any device on the network in"
+             ?{HOST_TOKEN_QUERY}=…), or run with --without-token to let any device on the network in"
         );
     }
     (
@@ -187,7 +187,7 @@ fn cookie_name(port: u16) -> String {
 /// parameter of that name: another value is theirs.
 fn is_token(pair: &str, token: &str) -> bool {
     pair.split_once('=')
-        .is_some_and(|(name, value)| name == TOKEN_QUERY && same_token(token, value))
+        .is_some_and(|(name, value)| name == HOST_TOKEN_QUERY && same_token(token, value))
 }
 
 fn query_has_token(uri: &Uri, token: &str) -> bool {

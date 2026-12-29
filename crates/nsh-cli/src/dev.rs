@@ -15,7 +15,7 @@ use anyhow::Context as _;
 use notify::{RecursiveMode, Watcher};
 use nsh_dev::{
     ClientEvent, DevServer,
-    protocol::{HostPlatform, TOKEN_QUERY, WS_PATH},
+    protocol::{HOST_TOKEN_QUERY, HostPlatform, WS_PATH},
 };
 
 use crate::{build, logger, ui};
@@ -85,20 +85,20 @@ pub(crate) fn set_auto_reload(on: bool) {
     AUTO_RELOAD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// `--allow-any-host`: dev servers ask other machines for no token.
-static ALLOW_ANY_HOST: AtomicBool = AtomicBool::new(false);
+/// `--without-token`: dev servers ask other machines for no token.
+static WITHOUT_TOKEN: AtomicBool = AtomicBool::new(false);
 
 /// Makes dev servers started from now on answer any machine that reaches
 /// them.
-pub(crate) fn set_allow_any_host(on: bool) {
-    ALLOW_ANY_HOST.store(on, Ordering::Relaxed);
+pub(crate) fn set_without_token(on: bool) {
+    WITHOUT_TOKEN.store(on, Ordering::Relaxed);
 }
 
 /// The token hosts on other machines bring to `entry`'s server at `host`:
-/// `None` for one that only this machine reaches, or that `any_host` may
-/// connect to.
-fn host_token(entry: &Path, host: Ipv4Addr, any_host: bool) -> anyhow::Result<Option<String>> {
-    if host.is_loopback() || any_host {
+/// `None` for one that only this machine reaches, or that takes them
+/// `without_token`.
+fn host_token(entry: &Path, host: Ipv4Addr, without_token: bool) -> anyhow::Result<Option<String>> {
+    if host.is_loopback() || without_token {
         return Ok(None);
     }
     crate::dev_port::host_token(entry)
@@ -116,7 +116,7 @@ fn host_token(entry: &Path, host: Ipv4Addr, any_host: bool) -> anyhow::Result<Op
 /// arguments of a host's process are there for every user to read.
 fn with_token(url: String, addr: SocketAddr, token: Option<&str>) -> String {
     match token {
-        Some(token) if !addr.ip().is_loopback() => format!("{url}?{TOKEN_QUERY}={token}"),
+        Some(token) if !addr.ip().is_loopback() => format!("{url}?{HOST_TOKEN_QUERY}={token}"),
         _ => url,
     }
 }
@@ -174,8 +174,8 @@ impl DevSession {
         // What its `"watch"` leaves out of the watcher.
         let config = crate::package::read_config_or_default_on_parse_error(&entry)?;
         let watch_ignored = ignored_dirs(&config.watch.ignore, &app_dir);
-        let any_host = ALLOW_ANY_HOST.load(Ordering::Relaxed);
-        let host_token = host_token(&entry, listen.host, any_host)?;
+        let without_token = WITHOUT_TOKEN.load(Ordering::Relaxed);
+        let host_token = host_token(&entry, listen.host, without_token)?;
         let server = start_server(listen, &app_dir, host_token.as_deref(), devices.clone())?;
         server.serve_files(crate::build::crate_assets().map(|a| (a.path, a.source)));
         server.install_commands(install_commands(&app_dir));
@@ -1273,7 +1273,7 @@ mod tests {
         assert_eq!(session.loopback_url(), expected);
         // Nor does a host on this machine get the token, for `ps` to show.
         assert_eq!(session.local_url(), expected);
-        assert!(!session.web_url().contains(super::TOKEN_QUERY));
+        assert!(!session.web_url().contains(super::HOST_TOKEN_QUERY));
         // Devices keep their address: the next session has the same token.
         let token = session.host_token().expect("a token").to_owned();
         assert_ne!(session._attach.as_ref().expect("a token").token(), token);

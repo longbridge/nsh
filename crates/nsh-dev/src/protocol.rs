@@ -37,10 +37,10 @@ pub const WS_PATH: &str = "/ws";
 /// The query parameter that carries the app's token in the URL a host on
 /// another machine connects to (`ws://<address>/ws?token=<token>`): a server
 /// that needs one refuses the handshake without it.
-pub const TOKEN_QUERY: &str = "token";
+pub const HOST_TOKEN_QUERY: &str = "token";
 
 /// A dev server's `url` as a host shows or logs it: without the query, whose
-/// [`TOKEN_QUERY`] a screenshot or a recording would give away.
+/// [`HOST_TOKEN_QUERY`] a screenshot or a recording would give away.
 #[doc(hidden)]
 pub fn shown_url(url: &str) -> &str {
     url.split_once('?').map_or(url, |(address, _)| address)
@@ -1783,7 +1783,7 @@ mod tests {
     fn a_shown_url_has_no_token() {
         let shown = "ws://192.168.1.20:8790/ws";
         assert_eq!(shown_url(shown), shown);
-        assert_eq!(shown_url(&format!("{shown}?{TOKEN_QUERY}=ab")), shown);
+        assert_eq!(shown_url(&format!("{shown}?{HOST_TOKEN_QUERY}=ab")), shown);
     }
 
     #[test]
