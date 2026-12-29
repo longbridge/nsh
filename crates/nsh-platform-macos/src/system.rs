@@ -165,6 +165,9 @@ struct FocusBefore {
 /// Where an alert shows ([`show_dialog`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shows {
+    /// Nowhere yet: a sheet once the batch that raised it is applied
+    /// ([`show_sheet`]).
+    Opening,
     /// As a sheet of a window the user sees.
     Sheet,
     /// On its own, after the alert shown on its own now ([`run_alone`]).
@@ -1233,7 +1236,7 @@ fn end_dialogs(surface: &Surface, only: Option<u32>) {
                     log::warn!("macos: an alert stays up under another app-modal window");
                 }
             }
-            Shows::Waiting => {}
+            Shows::Opening | Shows::Waiting => {}
         }
     }
 }
@@ -1497,6 +1500,7 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     // The window the user is in (a window of the app's own when it has the
     // keyboard) while they see it; `None`: on its own, the app activated.
     let window = crate::window::panel_window(surface);
+    let id = dialog.id;
     SYSTEM.with(|s| {
         s.borrow_mut().dialogs.push(Shown {
             surface: Rc::downgrade(surface),
@@ -1505,21 +1509,63 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
             order,
             focus_before: focus_before(surface),
             shows: if window.is_some() {
-                Shows::Sheet
+                Shows::Opening
             } else {
                 Shows::Waiting
             },
         })
     });
     match window {
-        Some(window) => {
+        // Not now: a batch is applied in a transaction of Core Animation's
+        // (`surface::quiet`), and AppKit runs a sheet's opening animation
+        // before `beginSheetModalForWindow:` returns. Begun in the batch, no
+        // frame of the animation reached the screen: the alert showed only
+        // once it was over, some 270 ms late (#8700).
+        Some(_) => {
+            let surface = Rc::downgrade(surface);
+            crate::surface::after_batch(move || {
+                if let Some(surface) = surface.upgrade() {
+                    show_sheet(&surface, id);
+                }
+            });
+        }
+        None => schedule_alone(),
+    }
+}
+
+/// Begins the sheet of `surface`'s dialog `id`, unless it was answered or
+/// taken back since [`show_dialog`]; on its own if its window went out of
+/// sight meanwhile.
+fn show_sheet(surface: &Rc<Surface>, id: u32) {
+    let opening = |d: &Shown| {
+        d.shows == Shows::Opening
+            && d.answer.id == id
+            && d.surface.upgrade().is_some_and(|s| Rc::ptr_eq(&s, surface))
+    };
+    if !SYSTEM.with(|s| s.borrow().dialogs.iter().any(opening)) {
+        return;
+    }
+    let window = crate::window::panel_window(surface);
+    let alert = SYSTEM.with(|s| {
+        let mut s = s.borrow_mut();
+        let shown = s.dialogs.iter_mut().find(|d| opening(d))?;
+        shown.shows = if window.is_some() {
+            Shows::Sheet
+        } else {
+            Shows::Waiting
+        };
+        Some(shown.alert.clone())
+    });
+    match (alert, window) {
+        (Some(alert), Some(window)) => {
             let handler = {
                 let alert = alert.clone();
                 RcBlock::new(move |response: NSModalResponse| closed(&alert, response))
             };
             alert.beginSheetModalForWindow_completionHandler(&window, Some(&handler));
         }
-        None => schedule_alone(),
+        (Some(_), None) => schedule_alone(),
+        (None, _) => {}
     }
 }
 
@@ -1755,7 +1801,9 @@ pub(crate) fn answer_dialog(surface: &Rc<Surface>, button: Option<&str>) -> Resu
         None => None,
     };
     match (shows, pressed) {
-        (Shows::Waiting, pressed) => {
+        // As a click on it: a disabled button does nothing.
+        (Shows::Opening | Shows::Waiting, Some((button, _))) if !button.isEnabled() => {}
+        (Shows::Opening | Shows::Waiting, pressed) => {
             let response = pressed.map_or(objc2_app_kit::NSModalResponseCancel, |(_, n)| {
                 NSAlertFirstButtonReturn + n as NSModalResponse
             });
@@ -2146,7 +2194,7 @@ mod tests {
 
     #[test]
     fn alerts_on_their_own_show_one_at_a_time_oldest_first() {
-        use Shows::{Alone, Sheet, Waiting};
+        use Shows::{Alone, Opening, Sheet, Waiting};
         // The oldest waiting one shows; sheets are no turn of theirs.
         assert_eq!(next_alone([Sheet, Waiting, Waiting]), Some(1));
         assert_eq!(next_alone([Waiting, Sheet, Waiting]), Some(0));
@@ -2157,6 +2205,9 @@ mod tests {
         assert_eq!(next_alone([Sheet, Alone, Waiting, Waiting]), None);
         // Nothing to show.
         assert_eq!(next_alone([Sheet, Sheet]), None);
+        // One about to be a sheet is no turn of theirs either.
+        assert_eq!(next_alone([Opening, Waiting]), Some(1));
+        assert_eq!(next_alone([Opening]), None);
         assert_eq!(next_alone([]), None);
     }
 

@@ -1828,7 +1828,7 @@ fn is_real_dir(path: &Path) -> bool {
 /// which `nsh package --target windows`'s installer writes into the app's
 /// directory: an update that removed them would leave the app installed
 /// with no way to uninstall it, and its entry in Settings › Apps broken.
-fn installer_owned(name: &std::ffi::OsStr) -> bool {
+pub(crate) fn installer_owned(name: &std::ffi::OsStr) -> bool {
     let name = name.to_string_lossy().to_ascii_lowercase();
     let Some((stem, extension)) = name.rsplit_once('.') else {
         return false;
