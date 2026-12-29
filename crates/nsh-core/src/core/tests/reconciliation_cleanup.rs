@@ -1148,3 +1148,102 @@ fn bench_component_event_handlers_and_forget_released() {
         );
     }
 }
+
+/// The members of the group around, which each adds itself to.
+#[derive(Clone, Copy)]
+struct Members(Signal<Vec<u32>>);
+
+thread_local! {
+    /// How many members each [`Member`] left behind.
+    static LEFT: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Leaves the group around it in its cleanup.
+#[component]
+fn Member() -> impl IntoElement {
+    let Members(all) = use_context::<Members>().unwrap();
+    effect(move || untracked(|| all.update(|all| all.push(1))));
+    cleanup(move || {
+        all.update(|all| {
+            all.pop();
+        });
+        let left = untracked(|| all.with(|all| all.len()));
+        LEFT.with(|log| log.borrow_mut().push(left));
+    });
+    text("member")
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct GroupProps {
+    children: Children,
+}
+
+/// Has a signal its members write, and no cleanup of its own.
+#[component]
+fn Group(props: GroupProps) -> impl IntoElement {
+    let all = signal(Vec::new());
+    provide_context(Members(all));
+    view()
+        .child(text(move || format!("{}", all.with(|all| all.len()))))
+        .child(props.children)
+        .child(when(|| true, member))
+}
+
+/// Makes a member before the signal it writes.
+#[component]
+fn LateGroup() -> impl IntoElement {
+    let body = view().child(member()).child(when(|| true, member));
+    let all = signal(Vec::new());
+    provide_context(Members(all));
+    view()
+        .child(text(move || format!("{}", all.with(|all| all.len()))))
+        .child(body)
+}
+
+#[component]
+fn Groups() -> impl IntoElement {
+    let shown = signal(true);
+    view()
+        .on_press(move || shown.update(|shown| *shown = !*shown))
+        .child(when(shown, || {
+            group().child(member()).child(when(|| true, member))
+        }))
+        .child(when(shown, late_group))
+}
+
+/// Members leave their group by its signal as it goes, when a `when` stops
+/// showing it and when the app ends: its children, those in a `when` beside
+/// them, and those made before the signal.
+#[test]
+// The cleanup of the member in the `when` among the children still panics.
+// Once https://github.com/longbridge/nsh/pull/8751 fixes that, this test
+// fails until `should_panic` is removed.
+#[should_panic(expected = "left: [0, 1, 1, 2]")]
+fn members_of_a_group_that_goes_update_its_signal() {
+    let gone = || LEFT.with(|log| std::mem::take(&mut *log.borrow_mut()));
+    let mut c = core();
+    c.mount_root(&Root::of::<Groups>());
+    let batch = c.commit().unwrap();
+    let host = batch
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    // Three members in the one group, two in the other.
+    let mut toggle = || {
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+    };
+    toggle();
+    let mut left = gone();
+    left.sort_unstable();
+    assert_eq!(left, [0, 0, 1, 1, 2]);
+    toggle();
+    drop(c);
+    let mut left = gone();
+    left.sort_unstable();
+    assert_eq!(left, [0, 0, 1, 1, 2]);
+}

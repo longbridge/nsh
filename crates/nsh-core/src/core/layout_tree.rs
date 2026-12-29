@@ -1355,6 +1355,13 @@ impl<C> LayoutTree<C> {
             }
             let n = &mut view.tree.nodes[key(node)];
             n.flags &= !FLAG_QUEUED;
+            // Hidden since, with what is around it, by a layout after the
+            // change it was queued for: that layout stands. Dirtying its
+            // parent laid out the boundary around a hidden row again for
+            // each of the row's cells.
+            if n.last.is_none() {
+                continue;
+            }
             let parent = n.parent.get();
             // Moved or restyled since: no longer one on its own.
             if !view.tree.is_boundary(node) {
@@ -3847,8 +3854,8 @@ mod tests {
     use rustc_hash::FxHashSet;
     use taffy::{
         AlignItems, AvailableSpace, Dimension, Display, FlexDirection, GridPlacement,
-        JustifyContent, LengthPercentage, LengthPercentageAuto, Line, Overflow, Point, Rect, Size,
-        Style,
+        JustifyContent, LayoutInput, LayoutOutput, LengthPercentage, LengthPercentageAuto, Line,
+        Overflow, Point, Rect, Size, Style,
     };
 
     use super::{LayoutTree, SHARED_SETS, SHARED_WAYS, hash_taffy_style};
@@ -4191,6 +4198,65 @@ mod tests {
                 assert!(tree.set_style(node, styles[1].clone()));
                 assert!(Rc::ptr_eq(&tree.nodes[super::key(node)].style, &first));
             }
+        }
+    }
+
+    /// A row hidden after its cells changed (a table's, scrolled out of
+    /// its rows): the box around the rows is laid out once, not again for
+    /// each cell waiting to be.
+    #[test]
+    fn hiding_a_row_of_changed_cells_lays_out_the_box_around_it_once() {
+        let placed = |width: f32, height: f32, display| Style {
+            display,
+            position: taffy::Position::Absolute,
+            size: Size {
+                width: Dimension::length(width),
+                height: Dimension::length(height),
+            },
+            ..Style::DEFAULT
+        };
+        let mut tree = LayoutTree::<()>::with_capacity(0);
+        let root = tree.new_leaf(placed(100.0, 100.0, Display::Flex));
+        let rows = tree.new_leaf(placed(100.0, 100.0, Display::Flex));
+        tree.insert_child_at_index(root, 0, rows);
+        let mut cells = Vec::new();
+        for at in 0..4 {
+            let row = tree.new_leaf(placed(100.0, 20.0, Display::Flex));
+            tree.insert_child_at_index(rows, at, row);
+            for at in 0..5 {
+                let cell = tree.new_leaf(placed(20.0, 20.0, Display::Flex));
+                tree.insert_child_at_index(row, at, cell);
+                cells.push((row, cell));
+            }
+        }
+        let space = Size {
+            width: AvailableSpace::Definite(100.0),
+            height: AvailableSpace::Definite(100.0),
+        };
+        let measure = |_: LayoutInput, _, _: Option<&mut ()>, style: &Style, _| {
+            LayoutOutput::from_outer_size(Size {
+                width: style.size.width.into_raw().value(),
+                height: style.size.height.into_raw().value(),
+            })
+        };
+        tree.compute_layout_with_measure(root, space, measure);
+
+        let row = cells[0].0;
+        for &(_, cell) in cells.iter().filter(|(of, _)| *of == row) {
+            tree.mark_dirty(cell);
+        }
+        tree.set_style(row, placed(100.0, 20.0, Display::None));
+        let before = tree.computed;
+        tree.relayout_boundaries(measure);
+        // The box, and the row in it that is hidden now.
+        assert_eq!(tree.computed - before, 2);
+        assert_eq!(tree.unrounded_layout(cells[0].1).size, Size::zero());
+
+        tree.set_style(row, placed(100.0, 20.0, Display::Flex));
+        tree.relayout_boundaries(measure);
+        for &(_, cell) in &cells {
+            let size = tree.unrounded_layout(cell).size;
+            assert_eq!((size.width, size.height), (20.0, 20.0));
         }
     }
 

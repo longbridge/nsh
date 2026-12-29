@@ -229,12 +229,13 @@ pub(crate) fn package(
         && let Some(uses) = built.native_use.as_ref()
         && let Some(kit) = crate::runner_link::kit_for(&runner)
     {
-        let gates = crate::native_features::part_gates(
+        let mut gates = crate::native_features::part_gates(
             Some(uses),
             &config.features,
             Default::default(),
             crate::package::PackageTarget::Windows,
         );
+        gates.extend(crate::rust_app::extra_link_gates());
         if let Err(e) = crate::runner_link::ensure_linker(crate::runner_link::Os::Windows, &kit) {
             ui::warn(format!("could not add the runner's linker: {e:#}"));
         }

@@ -174,8 +174,8 @@ view()
 |---|---|---|---|
 | `width` | `DimensionValue` | `.w(…)`、`.w_full()`、`.size(…)` | 宽度。 |
 | `height` | `DimensionValue` | `.h(…)`、`.h_full()` | 高度。 |
-| `minWidth` | `LengthValue` | `.min_w(…)` | 最小宽度。 |
-| `minHeight` | `LengthValue` | `.min_h(…)` | 最小高度。 |
+| `minWidth` | `DimensionValue` | `.min_w(…)` | 最小宽度，默认为 0。`"auto"` 是 CSS 的自动最小尺寸：flex 子元素不会收缩到比内容的最小宽度更窄。 |
+| `minHeight` | `DimensionValue` | `.min_h(…)` | 最小高度，默认为 0。`"auto"` 的含义与 `minWidth` 相同。 |
 | `maxWidth` | `LengthValue` | `.max_w(…)`、`.max_w_full()` | 最大宽度。 |
 | `maxHeight` | `LengthValue` | `.max_h(…)`、`.max_h_full()` | 最大高度。 |
 | `aspectRatio` | `number \| "auto" \| "16 / 9"` | `.aspect_ratio(r)`、`.aspect_square()` | 宽高比（宽 ÷ 高），可以是数字（`1.5`）或 CSS 的比例（`"16 / 9"`），缺少的一边由另一边算出。`"auto"` 表示不设置。 |

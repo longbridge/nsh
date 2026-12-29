@@ -23,6 +23,10 @@ crypto = ["quickjs-jit-stdlib/crypto"]
 # it, and with no host transport, the constructor throws
 # ERR_FEATURE_UNAVAILABLE_ON_PLATFORM.
 websocket = ["dep:tokio-tungstenite", "dep:rustls", "dep:rustls-platform-verifier", "dep:futures-util"]
+# Route optional standard modules (`zlib`, `crypto`) through runtime-installed
+# hooks populated by Link Kit release runners (`nsh-*-app`) via linker aliases
+# so `runner_link` dead-strips unused standard modules without recompiling.
+link-gates = []
 
 [dependencies]
 rquickjs.workspace = true
