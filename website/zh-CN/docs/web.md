@@ -201,7 +201,7 @@ polyfill，现代浏览器因此不必多下载任何内容。
 
 ### 运行时大小
 
-打包时为每个应用链接一个专属的 `nsh.<digest>.wasm`：其中包含引擎，以及应用首屏导入的 `nsh/base` 组件、标准模块和着色器。应用其他页面导入的部分在首屏显示后于后台下载。应用的 crate [在 Rust 中调用浏览器 API](#在-rust-中使用浏览器-api) 时，它的 `nsh.<digest>.wasm` 包含整个运行时以及它自己的 crate。以下数据由 `nsh package --target web` 实测（MB 按 10^6 字节计）：
+打包时为每个应用链接一个专属的 `nsh.<digest>.wasm`：其中包含引擎，以及应用首屏导入的 `nsh/base` 组件、标准模块和着色器。应用其他页面导入的部分在首屏显示后于后台下载。应用的 crate [在 Rust 中调用浏览器 API](#在-rust-中使用浏览器-api) 时，它的运行时以同样的方式裁剪和拆分，并包含这些 crate。以下数据由 `nsh package --target web` 实测（MB 按 10^6 字节计）：
 
 | 应用 | 用到的功能 | `nsh.<digest>.wasm` | gzip | Brotli |
 |---|---|---|---|---|
@@ -621,7 +621,7 @@ fn show_title(title: &str) {
 
 下列内容由浏览器决定，Web 后端遵循它：
 
-- **其他网站的 Web 视图**：`WebView` 是一个 `<iframe>`。内联 HTML（`html`）功能完整：`onMessage`、`postMessage`、`injectJavaScript`、注入脚本和加载事件都可用（它在独立的源中运行，与所在页面隔离）。其他网站的页面只有 `postMessage` 和加载事件，事件中的 URL 是传入的那个：浏览器不向外层页面透露它的导航、标题、历史和错误，`userAgent` 也无法设置。
+- **其他网站的 Web 视图**：`WebView` 是一个 `<iframe>`。内联 HTML（`html`）功能完整：`onMessage`、`postMessage`、`injectJavaScript`、注入脚本和加载事件都可用（它在独立的源中运行，与所在页面隔离）。应用发出的消息会保留到 HTML 加载完（最多最近 1,000 条），并且只送到这份 HTML，不会送到它跳转去的其他网站。其他网站的页面只有 `postMessage` 和加载事件，事件中的 URL 是传入的那个：浏览器不向外层页面透露它的导航、标题、历史和错误，`userAgent` 也无法设置。
 - **自动播放的有声视频**：`Video` 是一个 `<video>`，支持全部属性和事件，但浏览器只在用户操作之后才允许有声视频开始播放（静音视频可以自动播放）。
 - **原生组件**：页面用 `player.registerComponent` 按名称注册（见[在网页上注册](./native-components.md#在网页上注册javascript)）；没有注册的名称视图保持为空，并在控制台给出警告。
 - **平台服务**：读取剪贴板（`Clipboard.readText`，`hasText` 也一样）需要安全上下文（HTTPS），并可能询问用户。图片不报告 `onProgress`。

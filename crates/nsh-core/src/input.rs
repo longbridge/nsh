@@ -11,6 +11,8 @@
 //! events, driving their scroll views and animations, timers. The
 //! Windows, GPUI, Linux and macOS backends use it.
 
+use std::cell::Cell;
+
 use crate::{
     AuxClickButton, Bounds, EdgeInsets, EventKind, EventMask, GestureValues, NodeId, PanActivation,
     Point, Points, ROOT_ID, Size, ViewKind,
@@ -993,20 +995,147 @@ pub fn hover_changes<'a, V: PartialEq>(
     impl Iterator<Item = &'a V> + 'a,
     impl Iterator<Item = &'a V> + 'a,
 ) {
-    (
-        old.iter().filter(move |v| !new.contains(v)),
-        new.iter().rev().filter(move |v| !old.contains(v)),
-    )
+    changes(changed(old, new))
+}
+
+/// `old` and `new` without the views both end with, which are around those
+/// that changed, and whether what is left shares any: mostly not, as a view
+/// has the same views around it in both.
+#[inline]
+fn changed<'a, V: PartialEq>(mut old: &'a [V], mut new: &'a [V]) -> (&'a [V], &'a [V], bool) {
+    while let ([inside_old @ .., a], [inside_new @ .., b]) = (old, new)
+        && a == b
+    {
+        (old, new) = (inside_old, inside_new);
+    }
+    // One view in each: they differ, or the loop had gone on.
+    let few = new.is_empty() || old.len() + new.len() <= 2;
+    let shared = !few && old.iter().any(|v| new.contains(v));
+    (old, new, shared)
+}
+
+/// [`hover_changes`] of two lists that were [`changed`].
+#[inline]
+fn changes<'a, V: PartialEq>(
+    (old, new, shared): (&'a [V], &'a [V], bool),
+) -> (
+    impl Iterator<Item = &'a V> + 'a,
+    impl Iterator<Item = &'a V> + 'a,
+) {
+    let left = old.iter().filter(move |v| !shared || !new.contains(v));
+    let entered = new.iter().rev();
+    let entered = entered.filter(move |v| !shared || !old.contains(v));
+    (left, entered)
+}
+
+/// Whether the mouse has moved since the content under it did
+/// ([`MouseEvent::at_rest`](crate::MouseEvent::at_rest)), and which views the
+/// content brought under it. Such a view with a tooltip hears the mouse's
+/// first move on it whether or not it listens to moves
+/// ([`EventMask::first_move`]): asking for it only then would mount events for
+/// every trigger a scroll takes through under the mouse. For the backends; it
+/// keeps no list of views, so neither a move nor a pick of the hovered views
+/// costs more with more of them.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct MouseRest {
+    last: Cell<LastMoved>,
+    /// The content brought views under it among so many of them, counted
+    /// from the innermost: what is around a view stays or came with it. None
+    /// after [`LastMoved::Mouse`].
+    brought: Cell<usize>,
+    /// So many, counted from the outermost, the mouse did not come to by its
+    /// own move.
+    kept: Cell<usize>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum LastMoved {
+    #[default]
+    Mouse,
+    Content,
+    /// The mouse, for the first time since the content brought views under it.
+    MouseFirst,
+}
+
+impl MouseRest {
+    /// The content moved, or an event tells of the mouse where it is already.
+    pub fn rest(&self) {
+        self.last.set(LastMoved::Content);
+    }
+
+    /// The mouse moved.
+    #[inline]
+    pub fn moved(&self) {
+        if self.is_at_rest() {
+            self.last.set(match self.brought.get() {
+                0 => LastMoved::Mouse,
+                _ => LastMoved::MouseFirst,
+            });
+        }
+    }
+
+    /// Whether the content moved last.
+    #[inline]
+    pub fn is_at_rest(&self) -> bool {
+        self.last.get() == LastMoved::Content
+    }
+
+    /// Whether the mouse's move is its first since the content brought views
+    /// under it ([`first_move`](Self::first_move)). Not while the mouse rests:
+    /// a modifier key is told as a move.
+    #[inline]
+    pub fn is_first_move(&self) -> bool {
+        self.last.get() == LastMoved::MouseFirst
+    }
+
+    /// The views under the mouse went from `old` to `new`: [`hover_changes`],
+    /// keeping which of them the content brought.
+    #[inline]
+    pub fn hover_changes<'a, V: PartialEq>(
+        &self,
+        old: &'a [V],
+        new: &'a [V],
+    ) -> (
+        impl Iterator<Item = &'a V> + use<'a, V>,
+        impl Iterator<Item = &'a V> + use<'a, V>,
+    ) {
+        let changed = changed(old, new);
+        if self.last.get() != LastMoved::Mouse {
+            let around = new.len() - changed.1.len();
+            // Views that are removed left `old` without a word: it may have
+            // fewer than were brought.
+            let stayed = old.len().saturating_sub(self.brought.get());
+            self.brought.set(new.len() - around.min(stayed));
+            let own = !self.is_at_rest() && !changed.2;
+            self.kept.set(match own {
+                true => around.min(self.kept.get()),
+                false => new.len(),
+            });
+        }
+        changes(changed)
+    }
+
+    /// Those of the views under the mouse (`hovered`) whose tooltip waits for
+    /// its first move ([`is_first_move`](Self::is_first_move)) and that do not
+    /// listen to moves; `events` gives what a view listens to.
+    pub fn first_move<V: Clone>(&self, hovered: &[V], events: impl Fn(&V) -> EventMask) -> Vec<V> {
+        self.last.set(LastMoved::Mouse);
+        let own = hovered.len().saturating_sub(self.kept.get());
+        let brought = hovered.iter().take(self.brought.take()).skip(own);
+        let hears = |view: &&V| {
+            let events = events(view);
+            events.first_move() && !events.contains(EventKind::MouseMove)
+        };
+        brought.filter(hears).cloned().collect()
+    }
 }
 
 /// Whether a file drag at `now` says anything after `last`, where its
 /// destination last heard it is, and keeps it as the last: systems repeat a
 /// drag's updates while it rests, and `onFileDragOver` tells moves and
 /// modifier key changes only. The button let go is the drop's to tell.
-pub fn file_drag_moved(
-    last: &std::cell::Cell<Option<crate::MouseEvent>>,
-    now: crate::MouseEvent,
-) -> bool {
+pub fn file_drag_moved(last: &Cell<Option<crate::MouseEvent>>, now: crate::MouseEvent) -> bool {
     last.replace(Some(now)).is_none_or(|last| {
         (last.position, last.page_position, last.modifiers)
             != (now.position, now.page_position, now.modifiers)
@@ -2528,6 +2657,78 @@ mod tests {
     }
 
     #[test]
+    fn a_view_the_content_brings_hears_the_mouses_first_move() {
+        // View 8 listens to moves as well, and 9 has no tooltip.
+        let events = |&id: &NodeId| {
+            let mut events = EventMask::default();
+            events.set(EventKind::MouseEnter, true);
+            events.set(EventKind::MouseMove, id == 8);
+            events.set_first_move(id != 9);
+            events
+        };
+        let rest = MouseRest::default();
+        let hover = |old: &[NodeId], new: &[NodeId]| {
+            let (left, entered) = rest.hover_changes(old, new);
+            let ids = (left.copied().collect(), entered.copied().collect());
+            let (left, entered) = hover_changes(old, new);
+            let plain: (Vec<_>, Vec<_>) = (left.copied().collect(), entered.copied().collect());
+            assert_eq!(ids, plain);
+        };
+        // The mouse came itself: only what the view listens to.
+        hover(&[], &[2]);
+        assert!(!rest.is_first_move());
+        // The content moved, and nothing changed under the mouse.
+        rest.rest();
+        hover(&[2], &[2]);
+        rest.moved();
+        assert!(!rest.is_first_move());
+        rest.rest();
+        hover(&[2], &[4, 3, 8, 9, 2]);
+        // A modifier key is told as a move where the mouse rests.
+        assert!(!rest.is_first_move());
+        // The content moved again before the mouse's move was told: 4 went.
+        rest.moved();
+        assert!(rest.is_first_move());
+        rest.rest();
+        hover(&[4, 3, 8, 9, 2], &[3, 8, 9, 2]);
+        rest.moved();
+        // The mouse's own move may take it to 4.
+        hover(&[3, 8, 9, 2], &[4, 3, 8, 9, 2]);
+        assert!(rest.is_first_move());
+        assert_eq!(rest.first_move(&[4, 3, 8, 9, 2], events), [3]);
+        assert!(!rest.is_first_move());
+        // The content moved, and brought no view that waits for it.
+        rest.rest();
+        hover(&[4, 3, 8, 9, 2], &[8, 9, 2]);
+        hover(&[8, 9, 2], &[9, 8, 9, 2]);
+        rest.moved();
+        assert!(rest.first_move(&[9, 8, 9, 2], events).is_empty());
+        // 5 is removed without a word, and 4 comes around the one that came:
+        // rather one too many than none.
+        rest.rest();
+        hover(&[2], &[5, 3, 2]);
+        hover(&[3, 2], &[3, 4, 2]);
+        rest.moved();
+        assert_eq!(rest.first_move(&[3, 4, 2], events), [3, 4, 2]);
+    }
+
+    #[test]
+    fn hover_changes_between_views_that_stay() {
+        // A view around the one under the mouse starts or stops to matter.
+        for (old, new, left, entered) in [
+            (&[1, 2, 3][..], &[1, 3][..], &[2][..], &[][..]),
+            (&[1, 3], &[1, 2, 3], &[], &[2]),
+            (&[1, 2], &[1, 2, 3], &[], &[3]),
+            (&[4, 1, 2], &[5, 1, 3], &[4, 2], &[3, 5]),
+            (&[3, 2, 1], &[3, 4, 5, 1], &[2], &[5, 4]),
+        ] {
+            let changes = hover_changes::<NodeId>(old, new);
+            assert_eq!(changes.0.copied().collect::<Vec<_>>(), left);
+            assert_eq!(changes.1.copied().collect::<Vec<_>>(), entered);
+        }
+    }
+
+    #[test]
     fn hit_areas() {
         let s = size(Points(10.0), Points(10.0));
         let slop = EdgeInsets::all(Points(5.0));
@@ -3108,7 +3309,7 @@ mod tests {
             crate::MouseEvent::new(position, position, modifiers, button)
         };
         let left = Some(crate::MouseButton::Left);
-        let last = std::cell::Cell::new(None);
+        let last = Cell::new(None);
         assert!(file_drag_moved(&last, at(1.0, false, left)));
         assert!(!file_drag_moved(&last, at(1.0, false, left)));
         assert!(file_drag_moved(&last, at(1.0, true, left)));

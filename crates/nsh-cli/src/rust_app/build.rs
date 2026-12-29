@@ -403,6 +403,19 @@ impl RustApp {
         self.host(platform, false, platform.triple())
     }
 
+    /// Whether a development host or the headless runner, `what` of the build
+    /// step, builds with `--release` when `asked` to ([`release_hosts`]), and
+    /// what the step then says it builds. A shared workspace's `dev` profile
+    /// is optimized as `release` already (`write_workspace_manifest`): one
+    /// build serves both.
+    pub(super) fn development_build(&self, asked: bool, what: String) -> (bool, String) {
+        if asked {
+            (!self.shared, format!("{what} (release build)"))
+        } else {
+            (false, what)
+        }
+    }
+
     /// The development host (`runner` false) or release runner for
     /// `platform` with the app's crates, built for `triple`.
     pub(super) fn host(
@@ -462,14 +475,10 @@ impl RustApp {
             )?;
         }
         let package = self.bin(name);
-        let asked = RELEASE_HOSTS.load(std::sync::atomic::Ordering::Relaxed);
-        // A shared workspace's development host is optimized as a release
-        // one already (`write_workspace_manifest`): one build serves both.
-        let release = runner || asked && !self.shared;
-        let what = if asked && !runner {
-            format!("{what} (release build)")
+        let (release, what) = if runner {
+            (true, what)
         } else {
-            what
+            self.development_build(release_hosts(), what)
         };
         let what = format!("{what}{}", crate::runtime::other_triple(platform, triple));
         let profile = runner.then_some(RUNNER_PROFILE);
@@ -651,9 +660,10 @@ impl RustApp {
         abis: &[String],
     ) -> anyhow::Result<PathBuf> {
         let sdk = crate::android::Sdk::find()?;
+        let optimized = dev && self.development_build(release_hosts(), String::new()).0;
         let out = self
             .workspace
-            .join(android_runtime_dir(rust, dev, development));
+            .join(android_runtime_dir(rust, dev, development, optimized));
         fs::create_dir_all(&out)?;
         install(&prebuilt.join("classes.dex"), &out.join("classes.dex"))?;
         // Only what the APK takes: each ABI is a build of its own,
@@ -685,11 +695,21 @@ impl RustApp {
             };
             let package = self.bin(if rust { "rust-android" } else { "android" });
             let artifact = format!("lib{}.so", self.android_lib(rust));
+            let what = match self.packages() {
+                // A TSX app's own library (`runner_only`) has no crates.
+                p if p.is_empty() => format!("libnsh.so for {abi}"),
+                p => format!("libnsh.so of {p} for {abi}"),
+            };
+            let (release, what) = if dev {
+                self.development_build(release_hosts(), what)
+            } else {
+                (true, what)
+            };
             let build = Build {
                 workspace: &self.workspace,
                 package: &package,
                 triple: Some(triple),
-                release: !dev,
+                release,
                 // A release library is a runner like the desktop ones: fat
                 // LTO over one codegen unit. `release` alone has neither, and
                 // made an app's library far larger than its desktop runner.
@@ -699,11 +719,7 @@ impl RustApp {
                 profile: android_lib_profile(dev, development),
                 extra: features,
                 artifact: &artifact,
-                what: &match self.packages() {
-                    // A TSX app's own library (`runner_only`) has no crates.
-                    p if p.is_empty() => format!("libnsh.so for {abi}"),
-                    p => format!("libnsh.so of {p} for {abi}"),
-                },
+                what: &what,
             };
             let mut cargo = sdk.ndk_cargo(triple)?;
             // The runner profile strips, but `symbols/<abi>` below keeps the
@@ -2500,9 +2516,19 @@ pub(super) const RUNNER_PROFILE: &str = "runner";
 /// The directory an Android runtime is written to: a Rust app's library
 /// (`rust`) has no development support, and a development session rebuilds
 /// it on every change, so it gets a directory of its own — `nsh run` and
-/// `nsh package` never invalidate each other's build.
-pub(super) fn android_runtime_dir(rust: bool, dev: bool, development: bool) -> &'static str {
+/// `nsh package` never invalidate each other's build. So does a development
+/// library built `optimized` (`--release`): an installed library is replaced
+/// only by a newer one ([`install_stripped`]), so in one directory a run
+/// without `--release` would keep the optimized one.
+pub(super) fn android_runtime_dir(
+    rust: bool,
+    dev: bool,
+    development: bool,
+    optimized: bool,
+) -> &'static str {
     match (rust, dev, development) {
+        (true, true, _) if optimized => "android-rust-dev-optimized",
+        (false, true, _) if optimized => "android-dev-optimized",
         // A debug build (`dev`) and a development session's plain-release one
         // never share a directory: alternating them would swap a debug library
         // and a release one in place, rebuilding both each time.

@@ -1944,6 +1944,11 @@ fn standard_windows_menu(bar: &NSMenu) -> Option<Retained<NSMenu>> {
 /// Until the core's labels arrive, the bundle's language labels it, so the
 /// first bar does not show in English before them (#3770).
 pub(crate) fn show_standard_menu(surface: &Surface) {
+    // If the app already installed its own menu bar (or the standard menu is
+    // already shown) before the deferred post-launch pass ran, leave it alone.
+    if surface.chrome.menu.borrow().is_some() || surface.chrome.standard_menu.borrow().is_some() {
+        return;
+    }
     if *surface.chrome.labels.borrow() == MenuLabels::default() {
         let localizations = objc2_foundation::NSBundle::mainBundle().preferredLocalizations();
         let first = localizations.firstObject().map(|l| l.to_string());

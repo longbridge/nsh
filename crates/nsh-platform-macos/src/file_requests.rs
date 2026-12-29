@@ -170,17 +170,28 @@ pub(crate) unsafe fn begin(
 unsafe fn present(surface: &Surface, panel: &AnyObject, handler: impl Fn(isize) + 'static) {
     let handler = RcBlock::new(handler);
     crate::panels::track(surface, panel);
-    // SAFETY: AppKit's documented NSSavePanel API, as the caller promises.
-    unsafe {
-        match crate::window::panel_window(surface) {
-            Some(window) => {
-                let _: () = msg_send![panel, beginSheetModalForWindow: &*window, completionHandler: &*handler];
-            }
-            None => {
-                let _: () = msg_send![panel, beginWithCompletionHandler: &*handler];
+    let key = surface.key();
+    let panel = panel.retain();
+    crate::surface::after_batch(move || {
+        // Closed with the app before it began: ended, as if cancelled
+        // (`NSModalResponseCancel`), for a handler that hears every end.
+        let surface = Surface::with_key(key).filter(|_| crate::panels::tracked(&panel));
+        let Some(surface) = surface else {
+            handler.call((0,));
+            return;
+        };
+        // SAFETY: AppKit's documented NSSavePanel API, as the caller promises.
+        unsafe {
+            match crate::window::panel_window(&surface) {
+                Some(window) => {
+                    let _: () = msg_send![&*panel, beginSheetModalForWindow: &*window, completionHandler: &*handler];
+                }
+                None => {
+                    let _: () = msg_send![&*panel, beginWithCompletionHandler: &*handler];
+                }
             }
         }
-    }
+    });
 }
 
 fn pick_paths(surface: &Rc<Surface>, id: u32, request: &OpenDialog) {

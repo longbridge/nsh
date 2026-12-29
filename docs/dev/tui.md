@@ -1158,7 +1158,8 @@ covering views. Removed text endpoints clear the selection through the shared mo
 ## Syntax highlighting
 
 The terminal runtime enables `nsh-base`'s built-in highlighting, as the desktop backends do.
-Editor, DiffView and TextView code blocks draw their language token colors at the terminal's color depth in both appearances.
+A token's color is a run's color like any other, so Editor, DiffView and TextView code blocks draw it as its meaning in both appearances:
+a saturated one is the terminal's accent of its hue, at every color depth. Tokens whose colors share a hue band look the same.
 
 ## Text fields
 
@@ -1276,7 +1277,7 @@ permit clipboard writes; `nsh test` uses memory and never writes to the machine'
 | Input-method composition | Terminal emulator composition, committed text delivered to the field |
 | Input accessories (`InputAccessoryView`) | Left unmounted, as on the desktops: no software keyboard to show them over |
 | Clipboard | OSC 52 writes, desktop reads when available and an in-process copy |
-| Syntax highlighting | The built-in Editor, DiffView and TextView token colors |
+| Syntax highlighting | The built-in Editor, DiffView and TextView tokens, their colors read as meanings like any text's |
 | Inline attachments, mentions and inline math | Measured child content placed in whole Cells, wrapping with the surrounding text |
 | Font size, family, line height and letter spacing | Terminal font, display width and one row per line; imported fonts load from adjacent `assets/` or the development server |
 | Blur, materials, filters, backdrop effects, 3D transforms and blend modes | Left out |
