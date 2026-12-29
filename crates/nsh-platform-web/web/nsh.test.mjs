@@ -1901,6 +1901,154 @@ test("a host reply for an app that was replaced is dropped", async () => {
   assert.deepEqual(sent, []);
 });
 
+/** The tabs the browser was asked for (`window.open`) and what the console warned of, until the test ends. */
+function browserTabs(t, { blocked = false } = {}) {
+  const tabs = [];
+  const warned = [];
+  const { window, console: { warn } } = globalThis;
+  globalThis.window = { open: (...args) => { tabs.push(args); return blocked ? null : {}; } };
+  console.warn = (...args) => warned.push(args);
+  t.after(() => {
+    console.warn = warn;
+    if (window === undefined) delete globalThis.window;
+    else globalThis.window = window;
+  });
+  return { tabs, warned };
+}
+
+/** An app on a page with `host`; `open` is its `openUrl`: the command, in a batch an engine call applies. */
+function openingApp(host) {
+  const { player, sent } = fakePlayer(host === undefined ? {} : { host });
+  Object.assign(player, { app: 1, views: new Map() });
+  const open = (url) => player.call(() => player.op_cmd(["cmd", 1, "openUrl", 7, url]));
+  return { player, sent, open };
+}
+
+const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test("a URL the page's host takes counts as opened, and the browser opens nothing", (t) => {
+  const { tabs } = browserTabs(t);
+  const host = {
+    routed: [],
+    openUrl(url) {
+      this.routed.push(url);
+      return true;
+    },
+  };
+  const { sent, open } = openingApp(host);
+  open("lb://quote/AAPL");
+  assert.deepEqual(host.routed, ["lb://quote/AAPL"]);
+  assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  assert.deepEqual(tabs, []);
+});
+
+test("a URL the page's host takes by a promise counts as opened once it resolves", async (t) => {
+  const { tabs } = browserTabs(t);
+  let answer;
+  const { sent, open } = openingApp({ openUrl: () => new Promise((resolve) => (answer = resolve)) });
+  open("lb://quote/AAPL");
+  await settled();
+  assert.deepEqual([sent, tabs], [[], []]);
+  answer(true);
+  await settled();
+  assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  assert.deepEqual(tabs, []);
+});
+
+test("a URL the page's host declines opens in the browser in the same task", (t) => {
+  const { tabs } = browserTabs(t);
+  // Only `true` takes a URL.
+  for (const answer of [false, undefined, null, 1, "yes", {}]) {
+    const { sent, open } = openingApp({ openUrl: () => answer });
+    open("https://example.com/a");
+    // Without an `await`: a browser refuses a tab long after the press.
+    assert.deepEqual(tabs.splice(0), [["https://example.com/a", "_blank"]]);
+    assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  }
+});
+
+test("a URL the page's host declines by a promise opens in the browser once it resolves", async (t) => {
+  const { tabs } = browserTabs(t, { blocked: true });
+  let answer;
+  const { sent, open } = openingApp({ openUrl: () => new Promise((resolve) => (answer = resolve)) });
+  open("https://example.com/a");
+  await settled();
+  assert.deepEqual([sent, tabs], [[], []]);
+  answer(false);
+  await settled();
+  assert.deepEqual(tabs, [["https://example.com/a", "_blank"]]);
+  // The browser's answer: it blocked the tab.
+  assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: false }]]);
+});
+
+test("a page's host that fails to open a URL is reported, and the browser opens it", async (t) => {
+  const { tabs, warned } = browserTabs(t);
+  const error = new Error("boom");
+  const throwing = openingApp({ openUrl() { throw error; } });
+  throwing.open("https://example.com/a");
+  assert.deepEqual(warned.splice(0), [["[nsh] host.openUrl:", error]]);
+  assert.deepEqual(tabs.splice(0), [["https://example.com/a", "_blank"]]);
+  assert.deepEqual(throwing.sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  const rejecting = openingApp({ openUrl: () => Promise.reject(error) });
+  rejecting.open("https://example.com/b");
+  await settled();
+  assert.deepEqual(warned, [["[nsh] host.openUrl:", error]]);
+  assert.deepEqual(tabs, [["https://example.com/b", "_blank"]]);
+  assert.deepEqual(rejecting.sent, [["onOpenUrl", { id: 7, opened: true }]]);
+});
+
+test("a URL of an app replaced while the page's host decides is neither answered nor opened", async (t) => {
+  const { tabs } = browserTabs(t);
+  for (const decide of [() => true, () => false, () => { throw new Error("late"); }]) {
+    // The page runs another app in its place, then answers: at once, or by a promise.
+    const replacing = openingApp({ openUrl() { replacing.player.app = 2; return decide(); } });
+    replacing.open("https://example.com/a");
+    const waiting = openingApp({ openUrl: () => settled().then(decide) });
+    waiting.open("https://example.com/b");
+    waiting.player.app = 2;
+    await settled();
+    assert.deepEqual([replacing.sent, waiting.sent, tabs], [[], [], []]);
+  }
+});
+
+test("the page's host is asked about a URL once the engine call that opened it finished", (t) => {
+  const { tabs } = browserTabs(t);
+  let running = false;
+  const asked = [];
+  const { player } = openingApp({ openUrl: () => { asked.push(running); } });
+  // The page may run another app then, which stops the engine.
+  player.call(() => {
+    running = true;
+    player.op_cmd(["cmd", 1, "openUrl", 7, "https://example.com/a"]);
+    running = false;
+  });
+  assert.deepEqual(asked, [false]);
+  assert.deepEqual(tabs, [["https://example.com/a", "_blank"]]);
+});
+
+test("a page that runs another app over a URL is not asked about the replaced app's next one", (t) => {
+  const { tabs } = browserTabs(t);
+  const asked = [];
+  const { player, sent } = openingApp({ openUrl(url) { asked.push(url); player.app = 2; return true; } });
+  // One batch opens both.
+  player.call(() => {
+    player.op_cmd(["cmd", 1, "openUrl", 7, "lb://quote/AAPL"]);
+    player.op_cmd(["cmd", 1, "openUrl", 8, "lb://quote/TSLA"]);
+  });
+  assert.deepEqual([asked, sent, tabs], [["lb://quote/AAPL"], [], []]);
+});
+
+test("a page whose host takes no URLs leaves them to the browser", (t) => {
+  const { tabs, warned } = browserTabs(t);
+  for (const host of [undefined, { call() {} }]) {
+    const { sent, open } = openingApp(host);
+    open("mailto:help@example.com");
+    assert.deepEqual(tabs.splice(0), [["mailto:help@example.com", "_blank"]]);
+    assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  }
+  assert.deepEqual(warned, []);
+});
+
 test("a clipboard read for a replaced app is dropped, but the current app's answers", async () => {
   const saved = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   let answer;

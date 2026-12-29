@@ -4182,6 +4182,9 @@ impl Mounter {
         s.style = style;
         s.styled = true;
         view.setHidden(s.style.hidden);
+        if let Native::Screen(screen) = &s.native {
+            screen.set_background(s.style.background_color);
+        }
         match transition {
             Some(t) => {
                 // Sublayers animate implicitly in the transaction; the
@@ -4472,9 +4475,10 @@ impl Mounter {
         view: &UIView,
         in_window: CGPoint,
     ) -> (nsh_core::Point<Points>, nsh_core::Point<Points>) {
-        let local = view.convertPoint_fromView(in_window, None);
+        let window = crate::touch::window_of(view);
+        let local = view.convertPoint_fromView(in_window, window.as_deref());
         let page = self.root_view_of(view).map_or(in_window, |root| {
-            root.convertPoint_fromView(in_window, None)
+            root.convertPoint_fromView(in_window, window.as_deref())
         });
         (
             point(Points(local.x as f32), Points(local.y as f32)),

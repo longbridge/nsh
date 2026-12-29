@@ -1829,6 +1829,13 @@ pub(crate) fn enter(surface: &Surface, id: NodeId) -> Option<InputRoot<'_>> {
     Some(InputRoot { surface, outer })
 }
 
+/// A synchronous message to the main HWND can interrupt an app window.
+/// Clear its input root for the duration of the main window's handling.
+pub(crate) fn enter_main(surface: &Surface) -> InputRoot<'_> {
+    let outer = surface.input_root.replace(None);
+    InputRoot { surface, outer }
+}
+
 /// Restores the surface's input root when dropped ([`enter`]).
 pub(crate) struct InputRoot<'a> {
     surface: &'a Surface,

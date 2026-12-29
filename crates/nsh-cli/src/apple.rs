@@ -1017,7 +1017,7 @@ pub(crate) fn write_localized_info(
                 .is_some_and(|language| !files.contains_key(language));
             let file = path.join("InfoPlist.strings");
             if stale && file.exists() {
-                std::fs::remove_file(&file)?;
+                crate::output_dir::remove_file(dir, &file)?;
                 // Only when empty: another file of the language stays.
                 let _ = std::fs::remove_dir(&path);
                 changed = true;
@@ -1031,8 +1031,7 @@ pub(crate) fn write_localized_info(
         if std::fs::read_to_string(&file).ok().as_deref() == Some(text.as_str()) {
             continue;
         }
-        std::fs::create_dir_all(file.parent().expect("a file in a directory"))?;
-        std::fs::write(&file, text)?;
+        crate::output_dir::write(dir, &file, text)?;
         changed = true;
     }
     Ok(changed)

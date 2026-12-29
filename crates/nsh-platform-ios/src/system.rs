@@ -608,14 +608,20 @@ fn turn_screen(was_own: bool, view: &UIView) {
 
 /// The controller to present over: the top one of `view`'s window.
 pub(crate) fn top_controller(view: &UIView) -> Option<Retained<UIViewController>> {
-    let mut top = view.window()?.rootViewController()?;
+    Some(top_presented(view.window()?.rootViewController()?))
+}
+
+/// The top one of `root` and what is presented over it, without what is
+/// leaving.
+pub(crate) fn top_presented(root: Retained<UIViewController>) -> Retained<UIViewController> {
+    let mut top = root;
     while let Some(next) = top.presentedViewController() {
         if next.isBeingDismissed() {
             break;
         }
         top = next;
     }
-    Some(top)
+    top
 }
 
 /// Reports one dialog's answer, once.
