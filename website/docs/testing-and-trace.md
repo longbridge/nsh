@@ -682,12 +682,15 @@ An app published to the web gets its host from its page: `nsh.json` `web.host`, 
 `createHost(player)` ([Web](./web.md#the-hosts-functions)). Headless runs load that module for each app a test opens,
 before the app starts, in a JavaScript context of its own (timers and `console`, nothing of the browser's, no
 imports): its `call` answers the app's [`host.call`](../modules/nsh.md#host), its `post` (or `call` without one)
-takes the app's `host.post`, its `player.hostEvent` reaches `host.on`, and `host.available()` is `true`. A `call` that throws, rejects or returns what is not JSON rejects the
+takes the app's `host.post`, its `openUrl` takes the [links the app opens](./web.md#links-the-app-opens), its
+`player.hostEvent` reaches `host.on`, and `host.available()` is `true`. A `call` that throws, rejects or returns what is not JSON rejects the
 app's call with its message, as on the page, and events sent before the app starts reach its top-level listeners
 once it does. `--web-host <module>` names another module. The app's `capabilities.host` must list what it calls, as on
 the page. A call's timeout and the host's own timers run on the app's time, so a manual clock moves them
-(`app.clock.runFor`). In a browser (`--target web`) the development page runs `nsh.json`'s `web.host` for each app as a
-published page does; on the other platforms (`--target`) the apps have no host: `host.available()` is `false`.
+(`app.clock.runFor`). A URL its `openUrl` takes counts as opened even when `app.failOpenUrls` matches it, and
+`app.openedUrls()` lists it too. In a browser (`--target web`) the development page runs `nsh.json`'s `web.host`
+for each app as a published page does. There the test takes the URLs the app opens, so the host's `openUrl` gets
+none. On the other platforms (`--target`) the apps have no host: `host.available()` is `false`.
 
 ```tsx
 // nsh.json: { "capabilities": { "host": ["echo"] }, "web": { "host": "./host.js" } }
