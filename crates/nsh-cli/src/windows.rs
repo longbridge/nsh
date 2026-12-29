@@ -1736,6 +1736,7 @@ mod tests {
     fn uninstalling_removes_the_links_and_file_types_of_this_installation() {
         let app = |file_types, schemes: &[&str]| InnoApp {
             name: "Links",
+            publisher: "Example",
             id: "com.example.o'hare app",
             version: "1.0.0",
             source: "Links",
@@ -1788,7 +1789,10 @@ mod tests {
         assert!(script.contains("RegDeleteKeyIfEmpty(HKEY_CURRENT_USER, Key);"));
 
         let script = inno_script(&app(serde_json::json!([]), &[]));
-        assert!(!script.contains("NshForget"));
+        // `NshForgetPath` is there for every app.
+        for forget in ["NshForget(", "NshForgetExtension("] {
+            assert!(!script.contains(forget), "{forget}\n{script}");
+        }
     }
 
     #[test]
@@ -1802,6 +1806,7 @@ mod tests {
     fn uninstalling_closes_the_app_before_it_removes_anything() {
         let script = inno_script(&InnoApp {
             name: "O'Hare",
+            publisher: "Example",
             id: "com.example.ohare",
             version: "1.0.0",
             source: "O'Hare",
