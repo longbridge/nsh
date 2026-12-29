@@ -1138,37 +1138,72 @@ pub struct ViewStyle {
 /// styles that look the same print the same (as `Pending`).
 impl std::fmt::Debug for ViewStyle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Enumerating the fields makes additions revisit this output.
+        let Self {
+            background_color,
+            border_radius,
+            corner_radius,
+            continuous_corners,
+            borders,
+            opacity,
+            overflow_hidden,
+            // Android native-component bookkeeping; not part of the style output.
+            overflow_visible: _,
+            transform,
+            tint_color,
+            accent_color,
+            elevation,
+            transform_origin,
+            object_position,
+            image_rendering,
+            backface_hidden,
+            effects,
+            blend_mode,
+            backdrop_material,
+            glass_effect,
+            glass_tint_color,
+            glass_interactive,
+            macos_backdrop,
+            windows_backdrop,
+            outline,
+            hidden,
+            cursor,
+            transition,
+            animation,
+            shows_label,
+            label_arrow_only,
+        } = self;
         f.debug_struct("ViewStyle")
-            .field("background_color", &self.background_color)
-            .field("border_radius", &self.border_radius)
-            .field("corner_radius", &self.corner_radius)
-            .field("continuous_corners", &self.continuous_corners)
-            .field("borders", &self.borders)
-            .field("opacity", &self.opacity)
-            .field("overflow_hidden", &self.overflow_hidden)
-            .field("transform", &self.transform)
-            .field("tint_color", &self.tint_color)
-            .field("accent_color", &self.accent_color)
-            .field("elevation", &self.elevation)
-            .field("transform_origin", &self.transform_origin)
-            .field("object_position", &self.object_position)
-            .field("image_rendering", &self.image_rendering)
-            .field("backface_hidden", &self.backface_hidden)
-            .field("effects", &self.effects)
-            .field("blend_mode", &self.blend_mode)
-            .field("backdrop_material", &self.backdrop_material)
-            .field("glass_effect", &self.glass_effect)
-            .field("glass_tint_color", &self.glass_tint_color)
-            .field("glass_interactive", &self.glass_interactive)
-            .field("macos_backdrop", &self.macos_backdrop)
-            .field("windows_backdrop", &self.windows_backdrop)
-            .field("outline", &self.outline)
-            .field("hidden", &self.hidden)
-            .field("cursor", &self.cursor)
-            .field("transition", &self.transition)
-            .field("animation", &self.animation)
-            .field("shows_label", &self.shows_label)
-            .field("label_arrow_only", &self.label_arrow_only)
+            .field("background_color", background_color)
+            .field("border_radius", border_radius)
+            .field("corner_radius", corner_radius)
+            .field("continuous_corners", continuous_corners)
+            .field("borders", borders)
+            .field("opacity", opacity)
+            .field("overflow_hidden", overflow_hidden)
+            .field("transform", transform)
+            .field("tint_color", tint_color)
+            .field("accent_color", accent_color)
+            .field("elevation", elevation)
+            .field("transform_origin", transform_origin)
+            .field("object_position", object_position)
+            .field("image_rendering", image_rendering)
+            .field("backface_hidden", backface_hidden)
+            .field("effects", effects)
+            .field("blend_mode", blend_mode)
+            .field("backdrop_material", backdrop_material)
+            .field("glass_effect", glass_effect)
+            .field("glass_tint_color", glass_tint_color)
+            .field("glass_interactive", glass_interactive)
+            .field("macos_backdrop", macos_backdrop)
+            .field("windows_backdrop", windows_backdrop)
+            .field("outline", outline)
+            .field("hidden", hidden)
+            .field("cursor", cursor)
+            .field("transition", transition)
+            .field("animation", animation)
+            .field("shows_label", shows_label)
+            .field("label_arrow_only", label_arrow_only)
             .finish()
     }
 }
@@ -6627,6 +6662,74 @@ mod tests {
         s.apply_value(StyleKey::Overflow, &PropertyValue::Default)
             .unwrap();
         assert!(!s.view.overflow_hidden && !s.view.overflow_visible);
+    }
+
+    #[test]
+    fn view_style_debug_prints_fields_without_overflow_visible_marker() {
+        use super::{Color, Points, ViewStyle};
+        let mut style = ViewStyle {
+            background_color: Color::BLACK,
+            border_radius: Points(4.0),
+            opacity: 0.5,
+            overflow_hidden: true,
+            hidden: true,
+            ..ViewStyle::DEFAULT
+        };
+        let debug = format!("{style:?}");
+        assert!(debug.starts_with(
+            "ViewStyle { background_color: Color(255), border_radius: 4pt, corner_radius: "
+        ));
+        assert!(debug.contains("opacity: 0.5, overflow_hidden: true, transform: []"));
+        assert!(debug.ends_with(
+            " hidden: true, cursor: Auto, transition: None, animation: None, shows_label: false, label_arrow_only: false }"
+        ));
+        let fields = [
+            "background_color",
+            "border_radius",
+            "corner_radius",
+            "continuous_corners",
+            "borders",
+            "opacity",
+            "overflow_hidden",
+            "transform",
+            "tint_color",
+            "accent_color",
+            "elevation",
+            "transform_origin",
+            "object_position",
+            "image_rendering",
+            "backface_hidden",
+            "effects",
+            "blend_mode",
+            "backdrop_material",
+            "glass_effect",
+            "glass_tint_color",
+            "glass_interactive",
+            "macos_backdrop",
+            "windows_backdrop",
+            "outline",
+            "hidden",
+            "cursor",
+            "transition",
+            "animation",
+            "shows_label",
+            "label_arrow_only",
+        ];
+        let first = format!("ViewStyle {{ {}: ", fields[0]);
+        assert!(debug.starts_with(&first), "{debug}");
+        let mut at = first.len();
+        for (i, field) in fields.iter().enumerate().skip(1) {
+            let key = format!(", {field}: ");
+            let next = debug[at..]
+                .find(&key)
+                .unwrap_or_else(|| panic!("missing {field} after {}", fields[i - 1]));
+            at += next + key.len();
+        }
+        assert!(debug.ends_with(" }"), "{debug}");
+        assert!(!debug.contains("overflow_visible"));
+
+        style.overflow_visible = true;
+        assert_eq!(format!("{style:?}"), debug);
     }
 
     #[test]
