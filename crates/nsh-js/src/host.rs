@@ -5058,26 +5058,27 @@ const report = (v) => text(String(v));
     /// same, however late the engine gets to the frame (#5377).
     #[test]
     fn animation_frames_get_the_frame_time_not_the_run_time() {
+        let clock = nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let _guard = clock.enter();
         let host = Host::new().unwrap();
         host.eval_source(
             r#"
             globalThis.times = [];
-            globalThis.before = performance.now();
             requestAnimationFrame((t) => times.push(t));
             requestAnimationFrame((t) => times.push(t));
             "#,
         )
         .unwrap();
-        let frame_began = nsh_core::time::now();
+        clock.advance_to(clock.now() + Duration::from_millis(16));
+        let frame_began = clock.now();
         // The engine thread is busy elsewhere before it handles the frame.
-        std::thread::sleep(Duration::from_millis(80));
+        clock.advance_to(clock.now() + Duration::from_millis(80));
         host.run_frame_at(frame_began);
         host.eval_source(&format!(
-            "{REPORT}const late = performance.now() - times[0];\n\
-             report(`${{times.length}} ${{times[0] === times[1]}} ${{times[0] >= before && times[0] <= before + 20}} ${{late >= 70}}`);"
+            "{REPORT}report(`${{times}} at ${{performance.now()}}`);"
         ))
         .unwrap();
-        assert_eq!(reported(&host), ["2 true true true"]);
+        assert_eq!(reported(&host), ["16,16 at 96"]);
     }
 
     #[test]
