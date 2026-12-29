@@ -384,8 +384,8 @@ fn open<'js>(
                             None => Ok(Some(socket.next().await)),
                         }
                     } => { let Some(incoming) = incoming? else { pong = None; continue; }; match incoming {
-                        Some(Ok(Message::Text(text))) => { delivered += 1; let text = rquickjs::String::from_str(task_cx.clone(), text.as_str()).map_err(|e| e.to_string())?; share.apart(|| emit(&callback, "message", text.into_value())).map_err(|e| e.to_string())?; },
-                        Some(Ok(Message::Binary(bytes))) => { delivered += 1; let buffer = rquickjs::ArrayBuffer::new_copy(task_cx.clone(), &bytes).map_err(|e| e.to_string())?; share.apart(|| emit(&callback, "message", buffer.into_value())).map_err(|e| e.to_string())?; },
+                        Some(Ok(Message::Text(text))) => { delivered += 1; share.handed(text.len()); let text = rquickjs::String::from_str(task_cx.clone(), text.as_str()).map_err(|e| e.to_string())?; emit(&callback, "message", text.into_value()).map_err(|e| e.to_string())?; },
+                        Some(Ok(Message::Binary(bytes))) => { delivered += 1; share.handed(bytes.len()); let buffer = rquickjs::ArrayBuffer::new_copy(task_cx.clone(), &bytes).map_err(|e| e.to_string())?; emit(&callback, "message", buffer.into_value()).map_err(|e| e.to_string())?; },
                         Some(Ok(Message::Close(frame))) => { let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.flush()).await; closed(&task_cx, &callback, frame, true).map_err(|e| e.to_string())?; return Ok(()); },
                         Some(Ok(Message::Ping(_))) => {
                             taken += 1;

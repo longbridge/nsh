@@ -14,7 +14,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -30,6 +30,12 @@ const READ: usize = 4096;
 /// next: 32 KiB or eight reads, whichever comes first ([`READ`]). TLS reads 4
 /// KiB at a time, so a look at each read is felt in ordinary messages.
 const UNTIMED: usize = 32 * 1024;
+
+/// The most a poll may have read that is in no message, for the time of the
+/// app's handlers not to count ([`ReadShare::handed`]). The start of the next
+/// message is not above it: the protocol reads up to 128 KiB ahead, and the
+/// stream goes on for [`UNTIMED`] until it looks.
+const LOOSE: usize = 192 * 1024;
 
 /// The time a task reads in one poll, known to the task
 /// ([`ReadShare::run`]) and to its stream ([`ReadShare::stream`]). `run`
@@ -47,10 +53,9 @@ pub struct ReadShare {
 struct Spent {
     /// A poll began that has not read yet.
     renewed: AtomicBool,
-    /// The stream looks at the clock in this poll.
-    timed: AtomicBool,
-    /// Nanoseconds of this poll that are not the socket's.
-    apart: AtomicU64,
+    /// The bytes of the messages handed over since the stream last looked at
+    /// the clock.
+    handed: AtomicUsize,
 }
 
 impl ReadShare {
@@ -71,7 +76,8 @@ impl ReadShare {
             time: self.time,
             spent: self.spent.clone(),
             read: 0,
-            since: None,
+            loose: 0,
+            clock: None,
         }
     }
 
@@ -88,19 +94,15 @@ impl ReadShare {
         })
     }
 
-    /// Calls `f`, whose time is not the socket's: the app's handler of a
-    /// message, which the task calls as it reads.
-    pub fn apart<T>(&self, f: impl FnOnce() -> T) -> T {
-        // A small message's poll does not look at the clock here either.
-        if self.spent.renewed.load(Relaxed) || !self.spent.timed.load(Relaxed) {
-            return f();
-        }
-        let start = Instant::now();
-        let output = f();
-        let took = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let apart = self.spent.apart.load(Relaxed).saturating_add(took);
-        self.spent.apart.store(apart, Relaxed);
-        output
+    /// Tells the stream that the app gets a message of `bytes`, whose handler
+    /// runs in this poll. Its time is not the socket's, and a clock around it
+    /// is felt in ordinary messages; so the stream leaves out all that passed
+    /// between two looks if there was a message. Not once more than [`LOOSE`]
+    /// is in none: a flood of pieces would hide behind a few short messages.
+    pub fn handed(&self, bytes: usize) {
+        // With the least a frame has around them, so an empty one counts too.
+        let handed = self.spent.handed.load(Relaxed) + bytes + 2;
+        self.spent.handed.store(handed, Relaxed);
     }
 }
 
@@ -113,8 +115,39 @@ pub struct SharedStream<S> {
     spent: Arc<Spent>,
     /// What this poll read since it last looked at the clock, or began.
     read: usize,
-    /// When this poll had read that many.
-    since: Option<Instant>,
+    /// The bytes this poll read that are in no message handed over, as of the
+    /// last look; and those it read since.
+    loose: usize,
+    /// Runs from when this poll had read [`UNTIMED`].
+    clock: Option<Clock>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Clock {
+    /// When the share began, later by the time that does not count.
+    since: Instant,
+    looked: Instant,
+}
+
+impl<S> SharedStream<S> {
+    /// Takes the messages handed over off `loose`. Whether there were any.
+    fn settle(&mut self) -> bool {
+        let handed = self.spent.handed.load(Relaxed);
+        self.spent.handed.store(0, Relaxed);
+        // The start of a message may be an earlier poll's.
+        self.loose = self.loose.saturating_sub(handed);
+        handed > 0
+    }
+
+    /// Looks at the clock, which shows `now`. Whether the share is used up.
+    fn over(&mut self, mut clock: Clock, now: Instant) -> bool {
+        if self.settle() && self.loose <= LOOSE {
+            clock.since += now - clock.looked;
+        }
+        clock.looked = now;
+        self.clock = Some(clock);
+        now - clock.since >= self.time
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for SharedStream<S> {
@@ -125,15 +158,15 @@ impl<S: AsyncRead + Unpin> AsyncRead for SharedStream<S> {
     ) -> Poll<Result<()>> {
         if self.spent.renewed.load(Relaxed) {
             self.spent.renewed.store(false, Relaxed);
-            self.spent.timed.store(false, Relaxed);
+            self.spent.handed.store(0, Relaxed);
             self.read = 0;
-            self.since = None;
+            self.loose = 0;
+            self.clock = None;
         }
         if self.read >= UNTIMED
-            && let Some(since) = self.since
+            && let Some(clock) = self.clock
         {
-            let apart = Duration::from_nanos(self.spent.apart.load(Relaxed));
-            if since.elapsed() >= self.time.saturating_add(apart) {
+            if self.over(clock, Instant::now()) {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
@@ -142,11 +175,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for SharedStream<S> {
         let before = buf.filled().len();
         let polled = Pin::new(&mut self.stream).poll_read(cx, buf);
         if polled.is_ready() {
-            self.read += (buf.filled().len() - before).max(READ);
-            if self.read >= UNTIMED && self.since.is_none() {
-                self.since = Some(Instant::now());
-                self.spent.apart.store(0, Relaxed);
-                self.spent.timed.store(true, Relaxed);
+            let bytes = buf.filled().len() - before;
+            self.loose += bytes;
+            self.read += bytes.max(READ);
+            if self.read >= UNTIMED && self.clock.is_none() {
+                let now = Instant::now();
+                self.clock = Some(Clock {
+                    since: now,
+                    looked: now,
+                });
+                self.settle();
             }
         }
         polled
@@ -303,23 +341,110 @@ mod tests {
         }
     }
 
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    /// A share of an hour, and its stream in a poll whose clock has just
+    /// started. The tests look at the clock themselves, at a time of theirs.
+    fn started() -> (ReadShare, SharedStream<Ready>, Instant) {
+        let share = ReadShare::new(60 * MINUTE);
+        let mut stream = share.stream(Ready::new(vec![0; 1024 * UNTIMED], UNTIMED));
+        read(&mut stream);
+        let start = stream.clock.unwrap().looked;
+        (share, stream, start)
+    }
+
+    /// Reads [`UNTIMED`] bytes without a look at the clock.
+    fn read(stream: &mut SharedStream<Ready>) {
+        stream.read = 0;
+        let mut buf = vec![0; UNTIMED];
+        let mut buf = ReadBuf::new(&mut buf);
+        let read = Pin::new(stream).poll_read(&mut Context::from_waker(Waker::noop()), &mut buf);
+        assert!(read.is_ready());
+        assert_eq!(buf.filled().len(), UNTIMED);
+    }
+
+    fn over(stream: &mut SharedStream<Ready>, now: Instant) -> bool {
+        stream.over(stream.clock.unwrap(), now)
+    }
+
     #[test]
     fn the_time_of_a_handler_is_not_the_sockets() {
-        use tokio::io::AsyncReadExt;
-        // Without a share the second read ends the poll, unless an hour of
-        // it was the handler's.
-        for (hours, polled) in [(0, 2), (1, 1)] {
-            let share = ReadShare::new(NONE);
-            let mut stream = share.stream(Ready::new(vec![0; 2 * UNTIMED], UNTIMED));
-            let (_, polls) = polls(share.run(async {
-                let mut buf = vec![0; UNTIMED];
-                stream.read_exact(&mut buf).await.unwrap();
-                let nanos = hours * 3600 * 1_000_000_000;
-                share.spent.apart.store(nanos, Relaxed);
-                stream.read_exact(&mut buf).await.unwrap();
-            }));
-            assert_eq!(polls, polled, "{hours} hours");
+        // An empty message has a handler too.
+        for (handed, used_up) in [(None, true), (Some(0), false), (Some(UNTIMED), false)] {
+            let (share, mut stream, start) = started();
+            if let Some(bytes) = handed {
+                share.handed(bytes);
+            }
+            assert_eq!(
+                over(&mut stream, start + 60 * MINUTE),
+                used_up,
+                "{handed:?}"
+            );
         }
+    }
+
+    #[test]
+    fn a_handler_leaves_out_the_time_since_the_last_look_only() {
+        let (share, mut stream, start) = started();
+        // 45 minutes are the socket's, and 75 the handler's.
+        assert!(!over(&mut stream, start + 45 * MINUTE));
+        share.handed(UNTIMED);
+        assert!(!over(&mut stream, start + 120 * MINUTE));
+        // The handler was taken into account once.
+        assert!(!over(&mut stream, start + 134 * MINUTE));
+        assert!(over(&mut stream, start + 135 * MINUTE));
+    }
+
+    #[test]
+    fn a_message_before_the_clock_starts_leaves_nothing_out() {
+        let share = ReadShare::new(60 * MINUTE);
+        let mut stream = share.stream(Ready::new(vec![0; UNTIMED], UNTIMED));
+        share.handed(UNTIMED);
+        read(&mut stream);
+        let start = stream.clock.unwrap().looked;
+        assert!(over(&mut stream, start + 60 * MINUTE));
+    }
+
+    #[test]
+    fn a_large_message_uses_the_share_until_it_is_whole() {
+        // Larger than `LOOSE`, and the start of the next one with it: as much
+        // as the protocol and the stream read ahead.
+        const READS: usize = 2 * LOOSE / UNTIMED;
+        const AHEAD: usize = 5;
+        for (whole, used_up) in [(false, true), (true, false)] {
+            let (share, mut stream, start) = started();
+            for _ in 1..READS + AHEAD {
+                read(&mut stream);
+            }
+            assert!(!over(&mut stream, start + 30 * MINUTE));
+            if whole {
+                share.handed(READS * UNTIMED);
+            }
+            assert_eq!(over(&mut stream, start + 90 * MINUTE), used_up, "{whole}");
+        }
+    }
+
+    #[test]
+    fn short_messages_do_not_hide_a_flood() {
+        // A message in every 32 KiB, whose handler takes two hours. After how
+        // many of them the share is used up:
+        let used_up = |first: usize, bytes: usize| {
+            let (share, mut stream, start) = started();
+            share.handed(first);
+            (1..100).find(|&reads| {
+                let used_up = over(&mut stream, start + reads * 120 * MINUTE);
+                read(&mut stream);
+                share.handed(bytes);
+                used_up
+            })
+        };
+        let most = (LOOSE / UNTIMED) as u32;
+        assert_eq!(used_up(0, 0), Some(most + 1));
+        // A message that began in an earlier poll is larger than what this one
+        // read. It hides that much, and nothing that comes later.
+        assert_eq!(used_up(8 * 1024 * 1024, 0), Some(most + 2));
+        // What is all messages goes on.
+        assert_eq!(used_up(0, UNTIMED - 4), None);
     }
 
     /// Ends the poll; the next one goes on.
@@ -336,21 +461,42 @@ mod tests {
     }
 
     #[test]
-    fn the_time_of_a_handler_is_its_own_polls() {
+    fn a_small_read_is_in_no_message_for_its_bytes_only() {
+        // For the clock it counts for more ([`READ`]).
+        let share = ReadShare::new(ENDLESS);
+        let mut stream = share.stream(Ready::new(vec![0; 100], 2));
+        for _ in 0..50 {
+            let mut buf = [0; 2];
+            let mut cx = Context::from_waker(Waker::noop());
+            let read = Pin::new(&mut stream).poll_read(&mut cx, &mut ReadBuf::new(&mut buf));
+            assert!(read.is_ready());
+        }
+        assert_eq!(stream.loose, 100);
+    }
+
+    #[test]
+    fn what_is_in_no_message_counts_for_its_own_poll() {
         use tokio::io::AsyncReadExt;
-        // An hour in the first poll does not let the second one go on: its
-        // second read is left to a third.
-        let share = ReadShare::new(NONE);
-        let mut stream = share.stream(Ready::new(vec![0; 3 * UNTIMED], UNTIMED));
-        let (_, polls) = polls(share.run(async {
-            let mut buf = vec![0; UNTIMED];
-            stream.read_exact(&mut buf).await.unwrap();
-            share.spent.apart.store(3600 * 1_000_000_000, Relaxed);
-            next_poll().await;
-            stream.read_exact(&mut buf).await.unwrap();
-            stream.read_exact(&mut buf).await.unwrap();
-        }));
-        assert_eq!(polls, 3);
+        // The first poll ends with half a message, or with a large one handed
+        // over after its last look. A connection has many such polls: neither
+        // counts for the next.
+        for handed in [None, Some(LOOSE)] {
+            let share = ReadShare::new(ENDLESS);
+            let mut stream = share.stream(Ready::new(vec![0; 4 * UNTIMED], UNTIMED));
+            let (_, polls) = polls(share.run(async {
+                let mut buf = vec![0; UNTIMED];
+                for _ in 0..3 {
+                    stream.read_exact(&mut buf).await.unwrap();
+                }
+                if let Some(bytes) = handed {
+                    share.handed(bytes);
+                }
+                next_poll().await;
+                stream.read_exact(&mut buf).await.unwrap();
+            }));
+            assert_eq!(polls, 2);
+            assert_eq!(stream.loose, UNTIMED, "{handed:?}");
+        }
     }
 
     #[test]
@@ -361,16 +507,16 @@ mod tests {
         let (_, polls) = polls(share.run(async {
             let mut buf = vec![0; UNTIMED];
             stream.read_exact(&mut buf).await.unwrap();
-            assert!(stream.since.is_some());
+            assert!(stream.clock.is_some());
             next_poll().await;
             // Later than the first poll's, also where the clock is coarse.
             let mut began = Instant::now();
-            while Some(began) <= stream.since {
+            while began <= stream.clock.unwrap().since {
                 began = Instant::now();
             }
             stream.read_exact(&mut buf).await.unwrap();
             assert!(
-                stream.since.unwrap() >= began,
+                stream.clock.unwrap().since >= began,
                 "the clock of the poll before"
             );
         }));
@@ -384,42 +530,17 @@ mod tests {
         // finds time left, as many again go without one.
         const READS: usize = UNTIMED / READ;
         for more in [0, 1] {
-            let share = ReadShare::new(NONE);
+            let share = ReadShare::new(ENDLESS);
             let mut stream = share.stream(Ready::new(vec![0; 64 * READS], 2));
             let (_, polls) = polls(share.run(async {
                 let mut buf = [0; 2];
                 for read in 0..2 * READS + more {
-                    // An hour is the handler's at the first look only.
-                    let hours = u64::from(read == READS);
-                    let nanos = hours * 3600 * 1_000_000_000;
-                    share.spent.apart.store(nanos, Relaxed);
+                    // Only the first look finds time left.
+                    stream.time = if read == READS { ENDLESS } else { NONE };
                     stream.read_exact(&mut buf).await.unwrap();
                 }
             }));
             assert_eq!(polls, 1 + more);
-        }
-    }
-
-    #[test]
-    fn a_handler_is_timed_only_while_the_clock_runs() {
-        let share = ReadShare::new(ENDLESS);
-        let mut stream = share.stream(Ready::new(vec![0; 2 * UNTIMED], usize::MAX));
-        let handled = || {
-            share.apart(|| std::thread::sleep(Duration::from_millis(2)));
-            Duration::from_nanos(share.spent.apart.load(Relaxed))
-        };
-        for size in [UNTIMED - 1, UNTIMED] {
-            let mut buf = vec![0; size];
-            let mut task = pin!(share.run(poll_fn(|cx| {
-                let read = Pin::new(&mut stream).poll_read(cx, &mut ReadBuf::new(&mut buf));
-                assert!(read.is_ready());
-                Poll::Ready(handled())
-            })));
-            let Poll::Ready(apart) = task.as_mut().poll(&mut Context::from_waker(Waker::noop()))
-            else {
-                unreachable!()
-            };
-            assert_eq!(apart >= Duration::from_millis(2), size == UNTIMED);
         }
     }
 

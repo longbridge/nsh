@@ -428,11 +428,12 @@ fn a_flood_of_pongs_cannot_hold_one_turn() {
 
 #[test]
 fn large_messages_go_on_after_a_share_of_reading() {
-    use tokio_tungstenite::tungstenite::{Message, accept};
-    // Each message is more than a poll reads before its clock starts, and
-    // more than a share passes before the next: a connection whose share is
-    // not renewed for each poll never reads again. However long it takes,
-    // one that is reads them all.
+    use std::io::Write;
+    // Each half of a message is more than a poll reads before its clock
+    // starts, and more than a share passes before the next: a connection whose
+    // share is not renewed for each poll never reads again. However long it
+    // takes, one that is reads them all. Between two messages would not do:
+    // that time may be a handler's.
     const MESSAGES: usize = 5;
     const SIZE: usize = 256 * 1024;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -440,12 +441,18 @@ fn large_messages_go_on_after_a_share_of_reading() {
     let server = std::thread::spawn(move || {
         let (tcp, _) = listener.accept().unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut ws = accept(tcp).unwrap();
+        let mut ws = tokio_tungstenite::tungstenite::accept(tcp).unwrap();
+        // One frame of text, its length in eight bytes.
+        let mut message = vec![0x81, 127];
+        message.extend((SIZE as u64).to_be_bytes());
+        message.resize(message.len() + SIZE, b'a');
         for _ in 0..MESSAGES {
             // The client asks for each.
             ws.read().unwrap();
-            std::thread::sleep(super::READ_SHARE * 2);
-            ws.send(Message::Text("a".repeat(SIZE).into())).unwrap();
+            for half in message.chunks(message.len().div_ceil(2)) {
+                std::thread::sleep(super::READ_SHARE * 2);
+                ws.get_mut().write_all(half).unwrap();
+            }
         }
         // Until the client is gone.
         let _ = ws.read();
@@ -462,6 +469,55 @@ fn large_messages_go_on_after_a_share_of_reading() {
         "if (sizes.some((size) => size !== {SIZE})) throw Error(JSON.stringify(sizes));"
     ))
     .unwrap();
+    drop(host);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_slow_handler_does_not_end_a_turns_reading() {
+    use tokio_tungstenite::tungstenite::{Message, accept};
+    // Each handler takes longer than a share, and each message is more than
+    // the protocol reads ahead, so the clock is looked at between any two.
+    // Were the handler's time the socket's, a poll would end after one or
+    // two. The peer may be slow at times, so one poll with many will do.
+    const SIZE: usize = 160 * 1024;
+    const MANY: usize = 6;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut ws = accept(tcp).unwrap();
+        let _ = ws.read();
+        let messages = [
+            Message::text("a".repeat(SIZE)),
+            Message::binary(vec![7; SIZE]),
+        ];
+        // Until the client is gone.
+        while messages.iter().all(|m| ws.send(m.clone()).is_ok()) {}
+    });
+    let host = host(true);
+    // A job the handler leaves runs once the poll it was called in is over.
+    host.eval_source(&format!(
+        "globalThis.most = 0; let count = 0; globalThis.socket = new WebSocket('ws://{address}/');
+        socket.onopen = () => {{ socket.send('go'); globalThis.wsDone = true; }};
+        socket.onmessage = () => {{
+            if (count++ === 0) Promise.resolve().then(() => {{ count = 0; }});
+            most = Math.max(most, count);
+            for (const end = Date.now() + {}; Date.now() < end;);
+        }};",
+        2 * super::READ_SHARE.as_millis()
+    ))
+    .unwrap();
+    finish(&host);
+    let end = Instant::now() + Duration::from_secs(60);
+    while host
+        .eval_source(&format!("if (most < {MANY}) throw Error('pending');"))
+        .is_err()
+    {
+        assert!(Instant::now() < end, "no poll went on after its handlers");
+        host.run_jobs();
+        std::thread::sleep(Duration::from_millis(1));
+    }
     drop(host);
     server.join().unwrap();
 }
