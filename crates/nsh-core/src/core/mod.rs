@@ -240,6 +240,9 @@ mod prop_bit {
     /// setting any prop writes: in [`super::ScrollState`] it would be one
     /// more cache line.
     pub(super) const OWN_SMOOTH_WHEEL: u8 = 2;
+    /// Not a prop's: a scale watch follows it or an element in it
+    /// ([`super::Core::note_scale_watched`]).
+    pub(super) const SCALE_WATCHED: u8 = 4;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each
@@ -1015,9 +1018,6 @@ struct Node {
     wants_fixed: bool,
     /// A view made an overlay by `position: fixed` (`overlay.rs` `fix_view`).
     fixed_view: bool,
-    /// A scale watch follows it or an element in it (`watch.rs`
-    /// `note_scale_watched`).
-    scale_watched: bool,
     /// The built-in bar of the scroll view it is in (`scrollbars.rs`): laid
     /// out on its own over the viewport, not one of the view's children
     /// for their classes.
@@ -1645,7 +1645,6 @@ impl Node {
             position_used: 0,
             wants_fixed: false,
             fixed_view: false,
-            scale_watched: false,
             decoration: false,
             ring_inside: false,
             class_pointer: crate::props::PointerEvents::Auto,

@@ -325,7 +325,7 @@ impl<M: TextEngine> Core<M> {
         self.nodes[parent as usize].children[pos] = new_key;
         self.nodes[new_key as usize].parent = parent;
         // Made in this round: what watches its scale has not looked yet.
-        debug_assert!(!self.nodes[new_key as usize].scale_watched);
+        debug_assert!(self.nodes[new_key as usize].prop_bits & prop_bit::SCALE_WATCHED == 0);
         // The placeholder's key is freed below: what the parent settled of
         // its children's positions names the row now.
         self.child_replaced_in_place(parent, old_key, new_key);
@@ -567,7 +567,7 @@ impl<M: TextEngine> Core<M> {
             self.set_hidden_in_text(child, false);
         }
         self.nodes[child as usize].parent = parent;
-        if self.nodes[child as usize].scale_watched {
+        if self.nodes[child as usize].prop_bits & prop_bit::SCALE_WATCHED != 0 {
             self.scale_watched_linked(child);
         }
         self.group_readers_linked(child, true);
@@ -921,7 +921,7 @@ impl<M: TextEngine> Core<M> {
         let was_inline = self.nodes[key as usize].inline;
         self.group_readers_linked(key, false);
         self.nodes[key as usize].parent = NO_KEY;
-        if self.nodes[key as usize].scale_watched {
+        if self.nodes[key as usize].prop_bits & prop_bit::SCALE_WATCHED != 0 {
             self.scales_changed();
         }
         if child_overlays > 0 {

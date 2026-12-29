@@ -9,7 +9,7 @@ use std::{cell::Cell, rc::Rc};
 
 use rustc_hash::FxHashSet;
 
-use super::{Core, Key, NO_KEY};
+use super::{Core, Key, NO_KEY, prop_bit};
 use crate::{
     Measurement, NodeId, TextEngine,
     element::{
@@ -107,10 +107,10 @@ impl<M: TextEngine> Core<M> {
     /// element there. Everything around a noted node is noted already. A
     /// note stays when the watch ends: a later move then looks once more
     /// than it has to.
-    fn note_scale_watched(&mut self, mut key: Key) {
-        while key != NO_KEY && !self.nodes[key as usize].scale_watched {
+    pub(super) fn note_scale_watched(&mut self, mut key: Key) {
+        while key != NO_KEY && self.nodes[key as usize].prop_bits & prop_bit::SCALE_WATCHED == 0 {
             let node = &mut self.nodes[key as usize];
-            node.scale_watched = true;
+            node.prop_bits |= prop_bit::SCALE_WATCHED;
             key = node.parent;
         }
     }
