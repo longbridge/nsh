@@ -661,8 +661,10 @@ fn inno_script(app: &InnoApp<'_>) -> String {
         "  Start := 1;\n",
         "  while Start <= Length(Kept) do\n  begin\n",
         "    Size := Pos(';', Copy(Kept, Start, Length(Kept)));\n",
-        "    Folder := NshExpand(Copy(Kept, Start, Size - 1));\n",
-        "    if (CompareText(Copy(AddBackslash(Folder), 1, Length(App)), App) = 0) and not DirExists(Folder) then\n",
+        "    Folder := RemoveQuotes(NshExpand(Copy(Kept, Start, Size - 1)));\n",
+        // A variable may stand for several folders: never the app's alone.
+        "    if (CompareText(Copy(AddBackslash(Folder), 1, Length(App)), App) = 0) and (Pos(';', Folder) = 0)\n",
+        "      and not DirExists(Folder) then\n",
         "      Delete(Kept, Start, Size)\n",
         "    else\n      Start := Start + Size;\n",
         "  end;\n",
