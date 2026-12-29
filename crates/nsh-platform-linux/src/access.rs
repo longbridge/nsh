@@ -114,8 +114,8 @@ pub(crate) fn end_batch(surface: &Surface, views: &FxHashMap<NodeId, NshView>) {
         rel.changed.drain().collect::<Vec<_>>()
     };
     let accessible = |view: &NshView| -> gtk::Accessible {
-        crate::text_input::editor(view)
-            .map_or_else(|| view.clone().upcast(), |editor| editor.upcast())
+        crate::text_input::text_box(view)
+            .map_or_else(|| view.clone().upcast(), |text_box| text_box.upcast())
     };
     for id in changed {
         if let Some(view) = views.get(&id) {
@@ -684,15 +684,15 @@ fn update(view: &NshView) -> bool {
         set_role(view, spec.role);
     }
     if view.kind() == ViewKind::Input {
-        // The editor is the text box assistive technologies read and
-        // focus; the view around it only hides it.
+        // Assistive technologies read and focus the text box in it; the
+        // view only hides that.
         apply(
             view.upcast_ref(),
             old.map(host_spec).as_ref(),
             &host_spec(&spec),
         );
-        if let Some(editor) = crate::text_input::editor(view) {
-            apply(editor.upcast_ref(), old, &spec);
+        if let Some(text_box) = crate::text_input::text_box(view) {
+            apply(text_box.upcast_ref(), old, &spec);
         }
     } else {
         apply(view.upcast_ref(), old, &spec);
@@ -711,7 +711,7 @@ fn update(view: &NshView) -> bool {
 }
 
 /// What an input's view keeps of `spec`: its role and whether it is
-/// hidden; the rest is on its editor.
+/// hidden; the rest is on its text box.
 fn host_spec(spec: &Spec) -> Spec {
     Spec {
         role: spec.role,
@@ -729,14 +729,14 @@ fn host_spec(spec: &Spec) -> Spec {
     }
 }
 
-/// An input's editor was replaced (single line to several, or back):
-/// gives the new one everything the old one had.
-pub(crate) fn editor_replaced(surface: &Surface, view: &NshView, editor: &gtk::Widget) {
+/// An input's editor was replaced, and with it its text box: gives the new
+/// one everything the old one had.
+pub(crate) fn editor_replaced(surface: &Surface, view: &NshView, text_box: &gtk::Widget) {
     let spec = view.state().access.spec.clone();
     if let Some(spec) = spec {
-        apply(editor.upcast_ref(), None, &spec);
+        apply(text_box.upcast_ref(), None, &spec);
     }
-    // GTK exposes an input through its editor, as source or target.
+    // GTK exposes an input through its text box, as source or target.
     let id = view.id();
     let mut rel = surface.relations.borrow_mut();
     if rel.controllers.contains(&id) {
@@ -1007,7 +1007,7 @@ fn spec_for(
 /// The GTK role of a view of `kind`, with press handlers or not.
 fn role_for(a: &Accessibility, kind: ViewKind, pressable: bool) -> Gtk {
     match a.role {
-        // The editor inside is the text box (`text_input::new_editor`).
+        // A widget inside is the text box (`text_input::text_box`).
         Role::None | Role::Textbox if kind == ViewKind::Input => Gtk::Generic,
         Role::None => match kind {
             ViewKind::Text => Gtk::Label,
@@ -1395,7 +1395,7 @@ mod tests {
     fn LabelledInput() -> impl nsh_core::element::IntoElement {
         use nsh_core::prelude::*;
 
-        nsh_core::element::input()
+        let email = nsh_core::element::input()
             .test_id("activation")
             .label("Email")
             .hint("Work address")
@@ -1404,7 +1404,14 @@ mod tests {
                 ..Default::default()
             })
             .w(px(200.0))
-            .h(px(40.0))
+            .h(px(40.0));
+        let password = nsh_core::element::input()
+            .label("Password")
+            .default_value("secret")
+            .masked(true)
+            .w(px(200.0))
+            .h(px(40.0));
+        view().child(email).child(password)
     }
 
     /// An input is read as its editor: a text box with the input's name

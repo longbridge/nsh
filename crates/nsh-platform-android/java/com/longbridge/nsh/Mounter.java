@@ -4984,9 +4984,14 @@ final class Mounter {
         if (scroll.id == shrinking && focused != null) host.post(this::revealFocused);
     }
 
+    /** What is revealed for the keyboard, a field or its caret, keeps from it, in px. */
+    int revealMargin() {
+        return px(12);
+    }
+
     private void revealFocused() {
         if (focused == null) return;
-        int margin = px(12);
+        int margin = revealMargin();
         ScrollBox scroll = scrollAround(focused);
         if (scroll != null) {
             // With the keyboard: along its curve, from when it started.
