@@ -2066,6 +2066,43 @@ fn a_scroll_past_the_end_of_a_list_that_waits_for_a_row_stays_in_its_content() {
     assert_eq!((platform.offset, platform.content), (4600.0, 5068.0));
 }
 
+/// Most rows go away as the viewport grows, and the new last row was never
+/// measured: the platform clamps the list back to its rows, which show.
+#[test]
+fn rows_going_away_as_the_viewport_grows_leave_the_list_at_its_end() {
+    for follow_end in [None, Some(px(40.0))] {
+        for reports in [false, true] {
+            let mut c = bottom_aligned_list(follow_end, 4600.0);
+            let mut platform = ClampingScroll {
+                viewport: 400.0,
+                content: 5000.0,
+                offset: 4600.0,
+                ..ClampingScroll::of(2)
+            };
+            apply(
+                &mut c,
+                vec![
+                    style_op(2, &[("height", StyleValue::Number(468.0))]),
+                    Op::SetProp {
+                        id: 2,
+                        prop: Prop::Count(30),
+                    },
+                ],
+            );
+            platform.apply(&c.commit().expect("the viewport grew"));
+            if reports {
+                c.set_scroll_offset(2, point(px(0.0), px(platform.offset)), platform.applied);
+                c.commit().iter().for_each(|b| platform.apply(b));
+            }
+            assert_eq!(
+                (platform.offset, platform.content),
+                (1032.0, 1500.0),
+                "follow_end {follow_end:?}, reports {reports}"
+            );
+        }
+    }
+}
+
 /// The same move leaves alone a reader whose place the grown viewport
 /// still has room for, and a list a finger holds.
 #[test]

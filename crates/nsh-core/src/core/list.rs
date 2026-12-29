@@ -2718,8 +2718,12 @@ impl ListState {
     /// ends; when its viewport grew meanwhile by more than the row's
     /// estimate, a platform would clamp the offset first, and that scroll
     /// count it twice.
+    ///
+    /// Not when rows went away until the content ends above the offset: no
+    /// row would show there, so the last one would never be measured.
     pub(super) fn hold_end(&mut self) {
-        self.held = if self.grew && !self.user_owns_scroll() {
+        let shows_rows = self.offset < self.content_len();
+        self.held = if self.grew && shows_rows && !self.user_owns_scroll() {
             (self.offset - self.end_offset()).max(0.0)
         } else {
             0.0
