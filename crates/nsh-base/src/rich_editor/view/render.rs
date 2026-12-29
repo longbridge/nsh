@@ -3216,10 +3216,23 @@ fn sink_anchor(rv: &Rv) -> Point<Points> {
 /// caret (where the input method's candidates open), invisible. It lies
 /// over the scroll view, not in it: the platforms scroll a focused field
 /// into view, which the editor does itself for its caret.
+/// While the text scrolls it stays where it is ([`Scrolling`]).
+///
+/// [`Scrolling`]: crate::sink_place::Scrolling
 fn sink(rv: Rv) -> impl IntoElement {
     let at = {
+        let held_rv = rv.clone();
+        let held = move || {
+            let key = (
+                held_rv.sel_rev.get(),
+                held_rv.layout_rev.get(),
+                held_rv.viewport.get(),
+            );
+            held_rv.composition.with(Option::is_none).then_some(key)
+        };
+        let scrolling = rv.scrolling.clone();
         let rv = rv.clone();
-        computed(move || {
+        scrolling.hold(held, move || {
             rv.sel_rev.get();
             rv.layout_rev.get();
             let anchor = sink_anchor(&rv);
