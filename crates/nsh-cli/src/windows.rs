@@ -240,7 +240,7 @@ pub(crate) fn package(
             ui::warn(format!("could not add the runner's linker: {e:#}"));
         }
         fs::create_dir_all(options.out)?;
-        let linked = options.out.join("nsh-windows-app.linked.exe");
+        let linked = crate::runner_link::output(options.out, "nsh-windows-app.linked.exe")?;
         let step = ui::Step::start("linking the runner with the parts the app imports");
         match crate::runner_link::link(crate::runner_link::Os::Windows, &kit, &gates, &linked) {
             Ok(left_out) => {
@@ -329,7 +329,7 @@ pub(crate) fn package(
     set_resources(exe, &embedded)
         .with_context(|| format!("embed the icon and version in {}", exe.display()))?;
     let archive = &paths.zip;
-    zip_dir(dir, &paths.zip_root, archive)
+    zip_dir(dir, &paths.zip_root, options.out, archive)
         .with_context(|| format!("create {}", archive.display()))?;
     crate::updater::copy_archive(config, name, &update_platform(), archive, options.out)?;
     step.done(format!(
@@ -418,7 +418,7 @@ fn installer(
         arch,
         removes: uninstall_removes(config, id),
     })?;
-    fs::write(script_path, script).with_context(|| format!("write {}", script_path.display()))?;
+    crate::output_dir::write(out, script_path, script)?;
     let Some(iscc) = find_iscc() else {
         ui::warn(format!(
             "wrote {} but not the installer: install Inno Setup 6 (https://jrsoftware.org/isinfo.php, or `winget install JRSoftware.InnoSetup`) and package again, or run ISCC.exe on it",
@@ -427,6 +427,7 @@ fn installer(
         return Ok(());
     };
     let setup = &paths.installer;
+    crate::output_dir::check(out, setup)?;
     let step = ui::Step::start(format!("compiling {}", ui::path(setup)));
     let output = Command::new(&iscc)
         .arg("/Q")
@@ -1124,12 +1125,16 @@ fn resource_types(bytes: &[u8]) -> Option<Vec<u16>> {
         .collect()
 }
 
-/// Zips `dir` into `archive`, its entries under `<root>/`.
-fn zip_dir(dir: &Path, root: &str, archive: &Path) -> anyhow::Result<()> {
+/// Zips `dir` into `archive` in the output directory `out`, its entries
+/// under `<root>/`.
+fn zip_dir(dir: &Path, root: &str, out: &Path, archive: &Path) -> anyhow::Result<()> {
+    crate::output_dir::write_with(out, archive, |file| zip_into(dir, root, file))
+}
+
+fn zip_into(dir: &Path, root: &str, archive: &mut fs::File) -> anyhow::Result<()> {
     use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-    let _ = fs::remove_file(archive);
-    let mut zip = ZipWriter::new(fs::File::create(archive)?);
+    let mut zip = ZipWriter::new(archive);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut pending = vec![(dir.to_path_buf(), root.to_owned())];
     while let Some((dir, prefix)) = pending.pop() {
@@ -1882,7 +1887,7 @@ mod tests {
         fs::write(app.join("Demo.exe"), b"binary").unwrap();
         fs::write(app.join("nsh/bundle.nshc"), b"code").unwrap();
         let archive = dir.join("Demo.zip");
-        zip_dir(&app, "Demo", &archive).unwrap();
+        zip_dir(&app, "Demo", &dir, &archive).unwrap();
         let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
         let mut names: Vec<String> = zip
             .file_names()

@@ -255,7 +255,7 @@ Builds the app. For a Rust app (`nsh.json` `"root"`), it builds and describes th
 
 | Flag | Default | Description |
 |---|---|---|
-| `-o, --out <OUT>` | `.nsh/out` | Output directory. |
+| `-o, --out <OUT>` | `.nsh/out` | Output directory. The default is a real directory inside the project: to write through a symbolic link, name it here. NSH writes to no symbolic link below it. |
 | `--release` | | Minify and strip debug info. |
 | `--split` | | Put what `import()` loads into chunk files of its own, downloaded when first imported (web apps, see [Split bundles](./web.md#split-bundles)). Without it, the bundle holds the whole app. |
 
@@ -281,7 +281,7 @@ Builds an installable app in release mode. A Rust app (`nsh.json` `"root"`) is p
 | Flag | Description |
 |---|---|
 | `--target <TARGET>` | Required. `ios`: iOS devices, a signed `.ipa` (or an unsigned `.app` without `--sign`). `ios-simulator`: an ad hoc signed `.app`. `android`: a signed `.apk`. `macos`: a signed `.app` and its update archive (an unsigned `.app` without `--sign`; `--sign -` signs it ad hoc) ([macOS](./macos.md#packaging)). `linux`: a directory `<Name>/` (the executable, `nsh/`, a `.desktop` file) and `<Name>.tar.gz` ([Linux](./linux.md#packaging)). `windows`: a directory `<Name>\` (`<Name>.exe`, `nsh\`), `<Name>.zip`, an Inno Setup script `<Name>.iss` and, with Inno Setup installed, the installer `<Name>-setup.exe` ([Windows](./windows.md#packaging)). `web`: a directory `<Name>/`, a static site (`index.html` and files named by their content) ([Web](./web.md#publish-an-app)). `tui`: a directory `<Name>/` (the terminal executable, `nsh/`) and `<Name>.tar.gz`, for this machine ([TUI](./tui.md#packaging)). Any other name packages for the platform of that name built outside NSH ([External targets](#external-targets)). |
-| `-o, --out <OUT>` | Output directory (default `.nsh/out`, a real directory inside the project: to package through a symbolic link, name it here). |
+| `-o, --out <OUT>` | Output directory (default `.nsh/out`, a real directory inside the project: to package through a symbolic link, name it here). NSH writes to no symbolic link below it. |
 | `--name <NAME>` | Display name. |
 | `--id <ID>` | Bundle identifier, e.g. `com.example.app`. |
 | `--app-version <VERSION>` | Version, e.g. `1.2.0`. |

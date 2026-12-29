@@ -238,7 +238,7 @@ nsh package --target android --keystore release.jks --key-alias upload
 nsh package --target web              # static site
 ```
 
-- Output goes to `.nsh/out/`, or `-o`.
+- Output goes to `.nsh/out/`, or `-o`. A symbolic link below the output directory is an error; `-o` itself may name one.
 - `nsh.json` gives `name`, `id` (required), `version`, `build`, `icon`. Flags override them: `--name`, `--id`, `--app-version`, `--build`, `--icon`. What NSH cannot read (unknown keys, values of an unknown form) is warned of and left out. A `com.example.` id warns.
 - `--run` installs and launches; `web` serves the site. Not for `--target ios`.
 - macOS and iOS packages are signed only with `--sign`. Without it, `--target macos` leaves the `.app` unsigned, writes its `macos.entitlements` (and each extension's) next to it as `.entitlements` files, and makes no update archive: sign the app, then archive it. `--sign -` signs it ad hoc; a certificate adds Hardened Runtime and a secure timestamp. Either is verified with `codesign --verify --deep --strict`.

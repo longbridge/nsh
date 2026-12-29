@@ -179,9 +179,9 @@ enum Command {
         /// whose `nsh.json` `"entry"` is the entry (default: its `App.tsx`).
         #[arg(default_value = ".")]
         entry: PathBuf,
-        /// Output directory.
-        #[arg(short, long, default_value = ".nsh/out")]
-        out: PathBuf,
+        /// Output directory (default: `.nsh/out`).
+        #[arg(short, long)]
+        out: Option<PathBuf>,
         /// Minify and strip debug info.
         #[arg(long)]
         release: bool,
@@ -1747,6 +1747,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             split,
         } => {
             check::advise(&entry);
+            let out = output_dir::of(out, Path::new(""))?;
             build::build(&entry, &out, release, split)
         }
         Command::Check {
@@ -2420,14 +2421,12 @@ mod command_tests {
     #[test]
     fn generated_outputs_default_to_the_project_cache() {
         let cli = Cli::try_parse_from(["nsh", "build"]).unwrap();
-        assert!(
-            matches!(cli.command, Command::Build { out, .. } if out == std::path::Path::new(".nsh/out"))
-        );
+        assert!(matches!(cli.command, Command::Build { out: None, .. }));
         let cli = Cli::try_parse_from(["nsh", "package", "--target", "web"]).unwrap();
         assert!(matches!(cli.command, Command::Package(args) if args.out.is_none()));
         let cli = Cli::try_parse_from(["nsh", "build", "--out", "custom"]).unwrap();
         assert!(
-            matches!(cli.command, Command::Build { out, .. } if out == std::path::Path::new("custom"))
+            matches!(cli.command, Command::Build { out: Some(out), .. } if out == std::path::Path::new("custom"))
         );
     }
 

@@ -103,7 +103,8 @@ are part of the command's contract (`website/docs/cli.md`): add codes, never ren
 NSH-generated declarations, runner workspaces, tests and default build/package outputs live under `.nsh/`.
 Default bundles and packages are `.nsh/out/`; `--out` still overrides that location. Cargo keeps its normal
 `target/` cache and existing `CARGO_TARGET_DIR` behavior. NSH does not add Cargo configuration to relocate it.
-Packaging removes earlier output only through `nsh-cli`'s `output_dir.rs`, which stays inside the output directory.
+`nsh build`, `nsh package` and `nsh publish` write to the output directory and remove earlier output only through
+`nsh-cli`'s `output_dir.rs`, which stays inside it; check a file another program writes there with `output_dir::check`.
 Existing directories are never deleted automatically. Follow the CoC project constraint in `AGENTS.md`.
 
 ## Output

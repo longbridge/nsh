@@ -197,9 +197,8 @@ pub(crate) fn add_config(
     // The release archives' names have it (`platform_archive_name`).
     crate::package::check_file_version(version(config))?;
     runtime.manifest_id = manifest_id.filter(|m| *m != id).map(str::to_owned);
-    fs::create_dir_all(out)?;
     let source = out.join(format!(".{CONFIG_ASSET}"));
-    fs::write(&source, serde_json::to_vec(&runtime)?)?;
+    crate::output_dir::write(out, &source, serde_json::to_vec(&runtime)?)?;
     built.assets.push(crate::build::Asset {
         path: CONFIG_ASSET.to_owned(),
         source,
@@ -335,7 +334,8 @@ pub(crate) fn copy_archive(
         platform,
         extension,
     ));
-    fs::copy(archive, &release).with_context(|| format!("copy {}", archive.display()))?;
+    crate::output_dir::copy(archive, out, &release)
+        .with_context(|| format!("copy {}", archive.display()))?;
     ui::done(format!("update archive {}", ui::path(&release)));
     Ok(())
 }
@@ -367,6 +367,7 @@ pub(crate) fn archive_macos_app(
         first,
         "tar.gz",
     ));
+    crate::output_dir::check(out, &release)?;
     let output = Command::new("tar")
         .env("COPYFILE_DISABLE", "1")
         .arg("-czf")
@@ -391,7 +392,8 @@ pub(crate) fn archive_macos_app(
             platform,
             "tar.gz",
         ));
-        fs::copy(&release, &copy).with_context(|| format!("copy {}", release.display()))?;
+        crate::output_dir::copy(&release, out, &copy)
+            .with_context(|| format!("copy {}", release.display()))?;
         ui::done(format!("update archive {}", ui::path(&copy)));
     }
     Ok(())
