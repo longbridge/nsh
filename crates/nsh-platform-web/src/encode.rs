@@ -682,8 +682,9 @@ fn bezier(e: [f32; 4]) -> String {
 /// (`placeInset`).
 pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
     let mut css = String::new();
-    if !s.background_color.is_transparent() {
-        let _ = write!(css, "background-color:{};", css_color(s.background_color));
+    let bg_color = (!s.background_color.is_transparent()).then(|| css_color(s.background_color));
+    if let Some(bg) = &bg_color {
+        let _ = write!(css, "background-color:{bg};");
     }
     let radii: [f32; 4] = s
         .corner_radius
@@ -731,10 +732,14 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
                 css_color(b.color)
             ));
         }
-        if !effects.background_images.is_empty() {
+        let bg_images = if effects.background_images.is_empty() {
+            None
+        } else {
             let images: Vec<String> = effects.background_images.iter().map(gradient).collect();
-            let _ = write!(css, "background-image:{};", images.join(","));
-        }
+            let joined = images.join(",");
+            let _ = write!(css, "background-image:{joined};");
+            Some(joined)
+        };
         if effects.background_clip_text {
             // `-webkit-` for WebKit, which still needs the prefix.
             css.push_str("background-clip:text;-webkit-background-clip:text;");
@@ -745,6 +750,20 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
         if !effects.backdrop_filters.is_empty() {
             let f = filters(&effects.backdrop_filters);
             let _ = write!(css, "backdrop-filter:{f};-webkit-backdrop-filter:{f};");
+            // Preserves the view's own fill above the opaque `Canvas` backing
+            // painted under `prefers-reduced-transparency: reduce` (`nsh.js`).
+            match (&bg_images, &bg_color) {
+                (Some(images), Some(bg)) => {
+                    let _ = write!(css, "--nsh-rt-bg:{images},linear-gradient({bg},{bg});");
+                }
+                (Some(images), None) => {
+                    let _ = write!(css, "--nsh-rt-bg:{images};");
+                }
+                (None, Some(bg)) => {
+                    let _ = write!(css, "--nsh-rt-bg:linear-gradient({bg},{bg});");
+                }
+                (None, None) => {}
+            }
         }
         if !effects.mask_images.is_empty() {
             let images: Vec<String> = effects.mask_images.iter().map(gradient).collect();
@@ -3118,6 +3137,44 @@ mod tests {
         assert!(
             css.contains("backdrop-filter:blur(8px) saturate(1.5);"),
             "{css}"
+        );
+        // No background color or image: reduced-transparency backing uses plain Canvas.
+        assert!(!css.contains("--nsh-rt-bg:"), "{css}");
+    }
+
+    #[test]
+    fn backdrop_filtered_views_record_fill_for_reduced_transparency_backing() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set(
+                "backgroundColor",
+                nsh_core::StyleValue::Str("rgba(255, 255, 255, 0.6)"),
+            )
+            .unwrap();
+        let (plain_css, _) = view_css(&style.view);
+        assert!(!plain_css.contains("--nsh-rt-bg:"), "{plain_css}");
+
+        style
+            .set("backdropFilter", nsh_core::StyleValue::Str("blur(12px)"))
+            .unwrap();
+        let (blur_css, _) = view_css(&style.view);
+        let bg = css_color(style.view.background_color);
+        assert!(
+            blur_css.contains(&format!("--nsh-rt-bg:linear-gradient({bg},{bg});")),
+            "{blur_css}"
+        );
+
+        style
+            .set(
+                "backgroundImage",
+                nsh_core::StyleValue::Str("linear-gradient(to bottom, #ffffff80, #00000040)"),
+            )
+            .unwrap();
+        let (grad_css, _) = view_css(&style.view);
+        assert!(
+            grad_css.contains("--nsh-rt-bg:linear-gradient(")
+                && grad_css.contains(&format!(",linear-gradient({bg},{bg});")),
+            "{grad_css}"
         );
     }
 

@@ -634,8 +634,13 @@ const KEYFRAMES = `
 /* Chromium drops the backdrop filters (or their masks) inside a view that clips with \`corner-shape\` corners
    (placeCorners): such a view with a backdrop-filtered view inside clips with circular corners of the radius. */
 .nsh-curve-clip:has(.nsh-backdrop) { corner-shape: round !important; border-radius: var(--nsh-round) !important; }
+/* Under Reduce Transparency, removing backdrop-filter alone would let sharp
+   content bleed through translucent panels. Paint the view's own fill above an
+   opaque Canvas backing, clipped to its corners and matching light/dark mode. */
 @media (prefers-reduced-transparency: reduce) {
-  .nsh-backdrop { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+  .nsh-backdrop { -webkit-backdrop-filter: none !important; backdrop-filter: none !important;
+    color-scheme: light; background-color: Canvas !important; background-image: var(--nsh-rt-bg, none) !important; }
+  .nsh-dark .nsh-backdrop { color-scheme: dark; }
 }
 /* A sticky list cell's range of travel (op_sticky): it lifts the cell above the other cells, and with no breadth
    across it takes no pointer events. The cell sticks inside it, at its left in either direction. */

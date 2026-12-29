@@ -15621,7 +15621,7 @@ test("base and focus view rules initialize outline to 0 solid transparent", () =
 test("backdrop-filtered views toggle nsh-backdrop for reduced-transparency CSS regardless of corner-shape support", () => {
   assert.match(
     source,
-    /@media \(prefers-reduced-transparency: reduce\) \{\s*\.nsh-backdrop \{ -webkit-backdrop-filter: none !important; backdrop-filter: none !important; \}\s*\}/,
+    /@media \(prefers-reduced-transparency: reduce\) \{\s*\.nsh-backdrop \{ -webkit-backdrop-filter: none !important; backdrop-filter: none !important;\s*color-scheme: light; background-color: Canvas !important; background-image: var\(--nsh-rt-bg, none\) !important; \}\s*\.nsh-dark \.nsh-backdrop \{ color-scheme: dark; \}\s*\}/,
   );
   const { player } = fakePlayer();
   const names = new Set();
