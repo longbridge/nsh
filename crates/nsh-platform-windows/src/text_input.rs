@@ -9728,6 +9728,11 @@ mod tests {
     /// one Text falls back to (RichEdit itself gives Chinese in a field whose
     /// face has it another one).
     fn assert_bound(input: &InputState, after: &str) {
+        assert_formats(input, after, true);
+    }
+
+    /// [`assert_bound`], or the faces alone.
+    fn assert_formats(input: &InputState, after: &str, languages: bool) {
         let (_, resolved) = input.resolve_font();
         let config = input.config.borrow();
         let units = input.units();
@@ -9755,8 +9760,9 @@ mod tests {
             let now = now.expect("a format");
             let has = now.face.to_string();
             let face = if resolved.has_cjk() { &has } else { face };
+            let has_lcid = if languages { now.lcid } else { lcid };
             assert_eq!(
-                (has.as_str(), now.lcid),
+                (has.as_str(), has_lcid),
                 (face, lcid),
                 "unit {at} of {:?} in {} after {after}",
                 input.text(),
@@ -9849,15 +9855,25 @@ mod tests {
                     "{family} {locale}: a key formats at most its character: {set:?}"
                 );
 
-                // The same through an input method, whose letters RichEdit
-                // keeps in English in a Russian app, whatever is set.
+                // The same through an input method. Without a composition the
+                // field does not learn where the text went and sets no
+                // language: it has the one RichEdit gave it, which depends on
+                // RichEdit's version. The faces are right all the same.
                 input.send(EM_SETSEL, usize::MAX >> 1, -1);
-                let by_input_method = ["pin", "拼", "音", "yin"];
-                for text in by_input_method.into_iter().filter(|_| locale != "ru") {
+                let lcid = locale_to_lcid(cfg.locale).expect("an LCID");
+                for text in ["pin", "拼", "音", "yin"] {
+                    let start = input.units().len() as u32;
                     insert_as_input_method(text);
                     process(surface, &view, &input);
-                    assert_bound(&input, text);
-                    typed("l");
+                    assert_formats(&input, text, false);
+                    // For the checks of all of the text below.
+                    let end = input.units().len() as u32;
+                    input.with_editor(|e| e.set_range_lcid(start, end, lcid));
+                    // Letters right after Chinese get another language than
+                    // a Chinese app's here, too.
+                    if text != "音" {
+                        typed("l");
+                    }
                 }
 
                 // A paste of both, and its undo and redo, a replaced selection.
