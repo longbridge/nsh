@@ -679,7 +679,6 @@ function scroller() {
   p.wasm = {
     nsh_scroll_ended: () => -1,
     nsh_scroll: () => -1,
-    nsh_scroll_unmoved: () => -1,
     nsh_key_scroll: (id, kind, amount) => (p.keyScrolls.push([id, kind, amount]), -1),
   };
   const el = new Node({
@@ -766,23 +765,6 @@ test('a command the ends of the content hold in place reports where the view is'
   p.views.delete(1);
   runFrames(1);
   assert.equal(reports.length, 3);
-});
-
-test('an animated command to where the view is tells the engine alone', () => {
-  const { p } = scroller();
-  const reports = [];
-  p.wasm.nsh_scroll = () => assert.fail('nothing scrolled');
-  p.wasm.nsh_scroll_unmoved = (...report) => (reports.push(report), -1);
-  p.op_cmd(['cmd', 1, 'scrollTo', 0, 40, true]);
-  runFrames();
-  assert.deepEqual(reports, []);
-  // Within a pixel's rounding.
-  p.op_cmd(['cmd', 1, 'scrollTo', 0, 40.4, true]);
-  assert.deepEqual(reports, [[1, 0, 40, 2]]);
-  runFrames();
-  // An instant one is not waited for.
-  p.op_cmd(['cmd', 1, 'scrollTo', 0, 40, false]);
-  assert.equal(reports.length, 1);
 });
 
 test('scroll keys tell the engine, End as End', (t) => {

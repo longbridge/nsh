@@ -701,6 +701,13 @@ impl<M: TextEngine> Core<M> {
             self.commands.push((id, command));
         }
 
+        // Before new rows are bound: a row that changed is not measured yet.
+        let node = &mut self.nodes[key as usize];
+        if let (Some(list), Some(scroll)) = (&mut node.list, &node.scroll) {
+            let (x, y) = scroll.offset;
+            list.land_in_place(if horizontal { x } else { y }, anchor);
+        }
+
         // The components' own lists bind in the core, at once (their first
         // window's overscan a round of this commit later, within the cap
         // their viewport's rows set); the runtime's pace their overscan.

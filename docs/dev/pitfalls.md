@@ -171,10 +171,6 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Scroll reports can predate the core's own scrolls**: each report carries how many `ScrollBy` / list `ScrollTo` the view
   has applied (`EngineControl::scroll(.., applied)`), and the core adds the ones still pending; otherwise a stale offset
   moves the window (and fires `onLoadMore`) backwards.
-  A list stays pinned to an animated scroll's target until its report. UIKit, Android's scroll views and browsers tell
-  only of an offset that changed, so their backends report one to where the list is already themselves
-  (`EngineControl::scroll_unmoved`). The app does not hear of it: two views that scroll each other in `onScroll` would
-  never stop.
 - **Unbound list cells still show their last item**: the core moves them out of sight (never with a NaN frame: cells that
   were never placed are skipped; UIKit throws on NaN geometry). Out of sight is not out of reach: the backends'
   accessibility trees go by props, not frames, and a browser keeps such a cell in its accessibility tree, as a Tab

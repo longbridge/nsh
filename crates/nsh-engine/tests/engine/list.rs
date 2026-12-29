@@ -1633,211 +1633,6 @@ mount(App);
     );
 }
 
-/// A platform that tells only of offsets that change says so of an animated
-/// scroll to where the list is: the list lets go of the scroll's target, and
-/// follows its end as its viewport shrinks. The app hears nothing of it.
-#[test]
-fn a_list_follows_its_end_after_an_animated_scroll_that_moved_nothing() {
-    use nsh_core::{Command, EventKind, EventPayload, geometry::point};
-
-    let mut app = Paced::start(
-        r#"
-import { List, Text, View, mount, signal } from "nsh";
-const rows = Array.from({ length: 40 }, (_, i) => i);
-const log = signal("");
-const bar = signal(false);
-let list;
-function App() {
-  return <View style={{ flex: 1 }}>
-    <Text>{log()}</Text>
-    <View testID="show" onPress={() => list.scrollToIndex({ index: 39, viewOffset: 350, animated: true })} />
-    <View testID="bar" onPress={() => bar.set(true)} />
-    <List ref={r => (list = r)} testID="list" each={rows} estimatedItemSize={50} alignment="bottom"
-          style={{ height: bar() ? 332 : 400 }} onScroll={e => log.update(s => s + e.offset.y + " ")}
-          maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }}>
-      {() => <View style={{ height: 50 }} />}
-    </List>
-  </View>;
-}
-mount(App);
-"#,
-    );
-    let control = app.engine.control();
-    let id = |app: &Paced, name: &str| {
-        app.items
-            .iter()
-            .find_map(|item| match item {
-                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
-                    Some(*id)
-                }
-                _ => None,
-            })
-            .unwrap()
-    };
-    // The platform: it applies the scrolls it is sent and reports as UIKit,
-    // Android and browsers do.
-    let (mut read, mut offset, mut applied) = (0, 0.0_f32, 0);
-    let mut unmoved = 0;
-    let mut platform = |app: &mut Paced, height: f32| {
-        for _ in 0..20 {
-            app.settle(|_, _| {});
-            let list = id(app, "list");
-            let sent = read;
-            read = app.items.len();
-            for item in &app.items[sent..] {
-                let (to, animated) = match item {
-                    MountItem::ScrollBy { id, dy, .. } if *id == list => (offset + dy.0, false),
-                    MountItem::Command {
-                        id,
-                        command: Command::ScrollTo { y, animated, .. },
-                    } if *id == list => (y.0, *animated),
-                    _ => continue,
-                };
-                applied += 1;
-                let to = to.clamp(0.0, 2000.0 - height);
-                let at = point(px(0.0), px(to));
-                if to != offset {
-                    offset = to;
-                    control.scroll(list, at, applied);
-                } else if animated {
-                    unmoved += 1;
-                    control.scroll_unmoved(list, at, applied);
-                }
-            }
-            if read == app.items.len() && sent == read {
-                break;
-            }
-        }
-        (offset, unmoved)
-    };
-    let press = |app: &Paced, name: &str| {
-        app.engine
-            .control()
-            .dispatch_event(id(app, name), EventKind::Press, EventPayload::None);
-    };
-    assert_eq!(platform(&mut app, 400.0), (1600.0, 0));
-    let heard = app.texts.values().cloned().collect::<Vec<_>>();
-    press(&app, "show");
-    assert_eq!(platform(&mut app, 400.0), (1600.0, 1));
-    assert_eq!(app.texts.values().cloned().collect::<Vec<_>>(), heard);
-    press(&app, "bar");
-    assert_eq!(platform(&mut app, 332.0).0, 1668.0);
-}
-
-/// A report that an animated scroll moved nothing says nothing of the one
-/// sent after it: the list does not take itself to be where that one goes,
-/// and ask for more rows, before it is there.
-#[test]
-fn a_list_does_not_run_ahead_of_a_scroll_sent_after_one_that_moved_nothing() {
-    use nsh_core::{Command, EventKind, EventPayload, geometry::point};
-
-    let mut app = Paced::start(
-        r#"
-import { List, Text, View, mount, signal } from "nsh";
-const rows = Array.from({ length: 200 }, (_, i) => i);
-const log = signal("");
-let list;
-function App() {
-  return <View style={{ flex: 1 }}>
-    <Text>{log()}</Text>
-    <View testID="both" onPress={() => {
-      list.scrollToIndex({ index: 0, animated: true });
-      list.scrollToEnd({ animated: true });
-    }} />
-    <List ref={r => (list = r)} testID="list" each={rows} estimatedItemSize={50} style={{ height: 400 }}
-          onLoadMore={() => log.update(s => s + "more ")}>
-      {() => <View style={{ height: 50 }} />}
-    </List>
-  </View>;
-}
-mount(App);
-"#,
-    );
-    app.settle(|_, _| {});
-    let id = |app: &Paced, name: &str| {
-        app.items
-            .iter()
-            .find_map(|item| match item {
-                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
-                    Some(*id)
-                }
-                _ => None,
-            })
-            .unwrap()
-    };
-    let (list, both) = (id(&app, "list"), id(&app, "both"));
-    let control = app.engine.control();
-    let sent = app.items.len();
-    control.dispatch_event(both, EventKind::Press, EventPayload::None);
-    app.settle(|_, _| {});
-    let scrolls: Vec<f32> = app.items[sent..]
-        .iter()
-        .filter_map(|item| match item {
-            MountItem::Command {
-                id,
-                command:
-                    Command::ScrollTo {
-                        y, animated: true, ..
-                    },
-            } if *id == list => Some(y.0),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(scrolls, [0.0, 9600.0]);
-    let texts = |app: &Paced| app.texts.values().cloned().collect::<Vec<_>>();
-    let before = texts(&app);
-    control.scroll_unmoved(list, point(px(0.0), px(0.0)), 1);
-    app.settle(|_, _| {});
-    assert_eq!(texts(&app), before);
-    control.scroll(list, point(px(0.0), px(9600.0)), 2);
-    app.settle(|_, _| {});
-    assert_ne!(texts(&app), before);
-}
-
-/// A component that takes an offset as reached when it asks for it hears
-/// where the platform stopped, though that is where the view was before.
-#[test]
-fn a_report_of_the_same_offset_runs_on_scroll() {
-    use nsh_core::geometry::point;
-
-    let mut app = Paced::start(
-        r#"
-import { Scroll, Text, View, mount, signal } from "nsh";
-const log = signal("");
-function App() {
-  return <View style={{ flex: 1 }}>
-    <Text>{log()}</Text>
-    <Scroll testID="view" style={{ height: 100 }} onScroll={e => log.update(s => s + "at:" + e.offset.y + " ")}>
-      <View style={{ height: 1000 }} />
-    </Scroll>
-  </View>;
-}
-mount(App);
-"#,
-    );
-    app.settle(|_, _| {});
-    let view = app
-        .items
-        .iter()
-        .find_map(|item| match item {
-            MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some("view") => {
-                Some(*id)
-            }
-            _ => None,
-        })
-        .unwrap();
-    let control = app.engine.control();
-    for _ in 0..2 {
-        control.scroll(view, point(px(0.0), px(900.0)), u32::MAX);
-        app.settle(|_, _| {});
-    }
-    assert!(
-        app.texts.values().any(|s| s.trim() == "at:900 at:900"),
-        "{:?}",
-        app.texts
-    );
-}
-
 /// A `<List>` growing in small increments reports committed measured content
 /// sizes through `onContentSizeChange({ size })` without scrolling, skips
 /// transient `estimatedItemSize` values while new visible rows bind, and
@@ -1942,4 +1737,119 @@ mount(App);
     assert_eq!(last_text(&after_noop, "bumps:").as_deref(), Some("bumps:1"));
     assert_eq!(last_text(&after_noop, "sizes:"), None);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// UIKit, Android and browsers tell only of offsets that change. An animated
+/// scroll to where the list rests keeps no target it would wait for: the list
+/// follows its end as its viewport shrinks.
+#[test]
+fn a_list_follows_its_end_after_an_animated_scroll_that_moved_nothing() {
+    assert_eq!(end_after_scroll_in_place(&["show"]), (1600.0, 1668.0));
+}
+
+/// The same for a row added in the same update: the list goes to its new end
+/// by itself too, and the animation has nothing left to move.
+#[test]
+fn a_list_follows_its_end_after_an_animated_scroll_to_a_row_just_added() {
+    assert_eq!(end_after_scroll_in_place(&["add"]), (1650.0, 1718.0));
+    // The second time the platform has an anchoring scroll behind it that
+    // was past its end, and did not report it either.
+    let twice = end_after_scroll_in_place(&["add", "add"]);
+    assert_eq!(twice, (1700.0, 1768.0));
+}
+
+/// Where a list at its end is after `buttons` scroll it to where it is, and
+/// after its viewport shrinks by 68.
+fn end_after_scroll_in_place(buttons: &[&str]) -> (f32, f32) {
+    use nsh_core::{Command, EventKind, EventPayload, geometry::point};
+
+    let mut app = Paced::start(
+        r#"
+import { List, Text, View, mount, signal } from "nsh";
+const rows = signal(Array.from({ length: 40 }, (_, i) => i));
+const log = signal("");
+const bar = signal(false);
+let list;
+function App() {
+  return <View style={{ flex: 1 }}>
+    <Text>{log()}</Text>
+    <View testID="show" onPress={() => list.scrollToIndex({ index: 39, viewOffset: 350, animated: true })} />
+    <View testID="bar" onPress={() => bar.set(true)} />
+    <View testID="add" onPress={() => {
+      const index = rows().length;
+      rows.update(r => [...r, index]);
+      list.scrollToIndex({ index, viewOffset: 350, animated: true });
+    }} />
+    <List ref={r => (list = r)} testID="list" each={rows()} estimatedItemSize={50} alignment="bottom"
+          style={{ height: bar() ? 332 : 400 }} onScroll={e => log.update(s => s + e.offset.y + " ")}
+          maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }}>
+      {() => <View style={{ height: 50 }} />}
+    </List>
+  </View>;
+}
+mount(App);
+"#,
+    );
+    let control = app.engine.control();
+    let id = |app: &Paced, name: &str| {
+        app.items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    // The platform: it applies the scrolls it is sent and reports as UIKit,
+    // Android and browsers do.
+    let (mut read, mut offset, mut applied) = (0, 0.0_f32, 0);
+    let mut platform = |app: &mut Paced, content: f32, height: f32| {
+        for _ in 0..20 {
+            app.settle(|_, _| {});
+            let list = id(app, "list");
+            let sent = read;
+            read = app.items.len();
+            for item in &app.items[sent..] {
+                let to = match item {
+                    MountItem::ScrollBy { id, dy, .. } if *id == list => offset + dy.0,
+                    MountItem::Command {
+                        id,
+                        command: Command::ScrollTo { y, .. },
+                    } if *id == list => y.0,
+                    _ => continue,
+                };
+                applied += 1;
+                let to = to.clamp(0.0, content - height);
+                let at = point(px(0.0), px(to));
+                if to != offset {
+                    offset = to;
+                    control.scroll(list, at, applied);
+                }
+            }
+            if read == app.items.len() && sent == read {
+                break;
+            }
+        }
+        offset
+    };
+    let press = |app: &Paced, name: &str| {
+        app.engine
+            .control()
+            .dispatch_event(id(app, name), EventKind::Press, EventPayload::None);
+    };
+    assert_eq!(platform(&mut app, 2000.0, 400.0), 1600.0);
+    let heard = app.texts.values().cloned().collect::<Vec<_>>();
+    let (mut content, mut there) = (2000.0, 0.0);
+    for button in buttons {
+        press(&app, button);
+        content += if *button == "add" { 50.0 } else { 0.0 };
+        there = platform(&mut app, content, 400.0);
+    }
+    if content == 2000.0 {
+        assert_eq!(app.texts.values().cloned().collect::<Vec<_>>(), heard);
+    }
+    press(&app, "bar");
+    (there, platform(&mut app, content, 332.0))
 }

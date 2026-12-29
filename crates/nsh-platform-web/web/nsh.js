@@ -17512,15 +17512,6 @@ class Player {
       this.mirrorMoved(el);
       return;
     }
-    // Nor does one follow an animation to where it is, but for a pixel's
-    // rounding. Told as soon as the engine listens: a viewport that changes
-    // before that would send a list back.
-    if (this.scrolledTo(el, x, y, 1)) {
-      this.call((w) => {
-        if (this.view(el._id) !== el) return;
-        return w.nsh_scroll_unmoved(el._id, this.offsetX(el), el.scrollTop - (el._pull ?? 0), el._applied);
-      });
-    }
     // The animation below ends the scroll it takes over, so the glide
     // only stops.
     this.cancelGlide(el);
@@ -17595,12 +17586,11 @@ class Player {
     if (reached) this.ownEnd(el);
   }
 
-  /** Whether `el` is within `slack` px of where a scroll to (`x`, `y`)
-   * leaves it: browsers clamp the offsets of scrolls. A fractional
-   * destination they round away from lands elsewhere, and ends on the
-   * fallback below. */
-  scrolledTo(el, x, y, slack = 0) {
-    const at = (to, pos, max) => Math.abs(Math.min(Math.max(to, 0), max) - pos) <= slack;
+  /** Whether `el` is where a scroll to (`x`, `y`) leaves it: browsers
+   * clamp the offsets of scrolls. A fractional destination they round
+   * away from lands elsewhere, and ends on the fallback below. */
+  scrolledTo(el, x, y) {
+    const at = (to, pos, max) => Math.min(Math.max(to, 0), max) === pos;
     return at(x, el.scrollLeft, el.scrollWidth - el.clientWidth) && at(y, el.scrollTop, el.scrollHeight - el.clientHeight);
   }
 

@@ -1,8 +1,8 @@
 // UIKit, Android and browsers tell of a scroll only when it moves something.
-// The core waits for the report of every scroll it asks for: one that moves
-// nothing must be reported too, or the list goes back to where it was sent
-// once its viewport changes. Run this directory with `nsh test --target ios`,
-// and with `android` and `web`.
+// The core follows the target of an animated scroll until it lands: where the
+// list is there already it must not wait for a report, or the list goes back
+// to that target once its viewport changes. Run this directory with
+// `nsh test --target ios`, and with `android` and `web`.
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 
@@ -33,5 +33,19 @@ test("a list follows its end after a scroll that moved nothing", async () => {
   await app.press("text:Add");
   await app.waitFor("text:Row 41");
   await app.wait(800);
+  expect(aboveEnd(app, "Row 41")).toBe(0);
+});
+
+test("a list follows its end after a scroll to a row just added", async () => {
+  const app = await open("./App.tsx");
+  await app.waitFor("text:Row 40");
+  await app.wait(500);
+  await app.press("text:Send");
+  await app.waitFor("text:Row 41");
+  await app.wait(800);
+  expect(aboveEnd(app, "Row 41")).toBe(0);
+  await app.press("text:Bar");
+  await app.wait(800);
+  expect(height(app)).toBe(332);
   expect(aboveEnd(app, "Row 41")).toBe(0);
 });

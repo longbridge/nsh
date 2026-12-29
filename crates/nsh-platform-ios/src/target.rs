@@ -808,25 +808,14 @@ impl EventTarget {
     }
 
     /// Counts a scroll the core asked for, before applying it (UIKit
-    /// reports the new offset synchronously). Returns how many it makes.
-    pub(crate) fn scroll_applied(&self, id: NodeId) -> u32 {
-        let mut applied = self.ivars().scrolls_applied.borrow_mut();
-        let applied = applied.entry(id).or_default();
-        *applied += 1;
-        *applied
-    }
-
-    /// Applies a scroll the core asked for. UIKit tells its delegate nothing
-    /// of one that moves nothing (`EngineControl::scroll_unmoved`).
-    pub(crate) fn scroll_to(&self, scroll: &UIScrollView, offset: CGPoint, animated: bool) {
-        let id = scroll.tag() as NodeId;
-        let applied = self.scroll_applied(id);
-        let at = scroll.contentOffset();
-        if animated && (at.x - offset.x).abs() < 1.0 && (at.y - offset.y).abs() < 1.0 {
-            let at = point(px(at.x as f32), px(at.y as f32));
-            self.ivars().control.scroll_unmoved(id, at, applied);
-        }
-        self.set_offset(scroll, offset, animated);
+    /// reports the new offset synchronously).
+    pub(crate) fn scroll_applied(&self, id: NodeId) {
+        *self
+            .ivars()
+            .scrolls_applied
+            .borrow_mut()
+            .entry(id)
+            .or_default() += 1;
     }
 
     /// Scrolls `scroll` to `offset`. The end of an animation this replaces
