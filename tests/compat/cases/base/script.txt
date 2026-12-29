@@ -5864,6 +5864,7 @@ expect Text: More Inside
 expect Closed: detailsSummary,detailsContent
 expect Insert: details,horizontalRule,paragraph folds=1
 expect Without: threw
+expect Markdown: eq=true open=true closed=false head=true/true
 covers [nsh/base] Details
 covers [nsh/base] createRichEditor
 covers [nsh/base] StarterKit

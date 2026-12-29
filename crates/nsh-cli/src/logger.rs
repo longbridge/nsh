@@ -10,7 +10,7 @@
 //! `nsh::fps`) are for verbose runs; the CLI says what happens in its steps.
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
-use nsh_dev::protocol::LogLevel;
+use nsh_dev::{protocol::LogLevel, terminal};
 
 use crate::ui;
 
@@ -59,6 +59,9 @@ pub(crate) fn device(device: &Device<'_>, level: LogLevel, target: &str, message
 }
 
 fn show(level: Level, target: &str, message: &str, device: Option<&Device<'_>>) {
+    // Lines quote what other processes sent (a request's path, a host's
+    // invalid message, an app's texts).
+    let (target, message) = (&*terminal::message(target), &*terminal::message(message));
     if ui::verbose() {
         let source = match device {
             Some(device) => format!("{} {target}", device.name),

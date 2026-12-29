@@ -116,6 +116,11 @@ runs within a case reuse its Player. Request gates and explicit fixture events c
 than fixed delays. Assertions cover public promise outcomes, cleanup and a usable replacement, independently
 of garbage-collection timing or whether a detached realm resumes its JavaScript continuation.
 
+The suite also imports every module whole and looks for each name of `crates/nsh-platform-web/tests/native-exports.txt`,
+what the modules export on the native hosts: a name the browser runtime does not serve is `undefined` in a published
+app, which stops at its first use. A test of `nsh-js` keeps that list, so an export added there fails it until the
+name is listed, and fails here until the browser runtime serves it.
+
 Chromium's `--suite interaction` checks every state style (`hoverStyle` / `activeStyle` under real mouse input,
 `focusStyle` / `focusWithinStyle` under Tab), a list's `contentClass`, a scroll view's `contentStyle` /
 `contentClass` (children inserted before and after its content container is made), platform props and tooltips.
@@ -1029,10 +1034,14 @@ browsers' touches into what phones report:
   `.nsh-bar` at the view's top left (it stays put as the content scrolls, in step with the compositor) shows while
   the view scrolls or the mouse reaches its draggable thumb and fades 700 ms after.   The thumb runs along the part of the view the scroll views and clips around it leave in sight, so a horizontal
   scroll view taller than the vertical one it is in (an `Editor`'s lines) keeps its bar at the bottom of the
-  viewport; unnested views skip ancestor layout reads (`_clips` tracked on style/create), and nested updates walk
-  only live scroll views (`scrolls`) with reads batched before writes. That part is measured in the view's own layout
-  pixels (`barScale`), so a bar placed while a transform scales the view (a dialog zooming in) is on its edge once
-  the animation ends. A built-in bar is translated to that same visible part.
+  viewport. `barVisible` finds that part without reading layout: it adds up the core's frames, the offsets scrolled to
+  and the transforms the app gives. Each counts at the value it goes to; what a transition, a page push or a dialog's
+  zoom shows on the way does not, so a bar placed meanwhile is on its edge once the motion ends. A built-in bar is
+  translated to that same part: at each step of a scroll around it, at the end of a batch that changed the frame, the
+  transform or the clipping of its scroll view or of a view around it (`placeBuiltInBars`), and for a bound transform,
+  which is written each frame, once it has stopped (`settleBars`). A view around bars knows which ones (`_overBar`, up
+  to `BARS_NAMED`), so a row that moves places its own; only around more are the scroll views with a bar walked
+  (`barred`).
   Hovering content leaves its visibility and fade timer unchanged. Views along one axis with `scrollbar`, and
   horizontal ones always, have one. A mouse press within 12 px of the edge on the thumb, faded or not, drags it
   (`grabBar`: `onScrollDragStart` / `EndDrag`, snapping off while it is held, a snapping view then settles on the
@@ -1357,8 +1366,8 @@ list isolates that z-index (`nsh-sticky`): as natively, a sticky cell never cove
 bar the content scrolls under. The next sticky cell's track starts where it pushes the cell out, the last one's ends
 with the content, and a cell no longer sticky goes back to its frame (a cell with the focus in it keeps it both ways:
 `placeFocused`, which also puts the offsets back where Chromium's `moveBefore` scrolled to the focus). A `bottom` / `right` sticky cell's track instead
-runs from its containing block's start to its place, led by a spacer to that place, and the cell sticks with
-`bottom` / `right`; its range travels backwards (`placeTrack`). Entering a track cancels any frame
+runs from its containing block's start to its place, the cell rests at its end (`nsh-track-bottom`, `nsh-track-right`)
+and sticks with `bottom` / `right`; its range travels backwards (`placeTrack`). Entering a track cancels any frame
 animation already running on the cell, so its content coordinates cannot override the sticky insets. The cells of a
 list in the scroll view's viewport (`viewport="parent"`) are in that list: their tracks go there, the list isolates
 their z-index, and their insets add where the list is in the scroll view's content (`trackOrigin`, the frames

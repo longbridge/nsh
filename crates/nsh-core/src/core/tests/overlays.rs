@@ -4737,6 +4737,35 @@ fn a_cut_text_shows_all_of_itself_under_the_pointer() {
 }
 
 #[test]
+fn a_cut_text_that_comes_under_the_pointer_waits_for_a_move_but_not_a_drag() {
+    use crate::{MouseButton, MouseEvent};
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mouse = |at_rest, pressed_button| {
+        EventPayload::Mouse(MouseEvent {
+            at_rest,
+            pressed_button,
+            ..Default::default()
+        })
+    };
+    for (held, shown) in [(None, 1), (Some(MouseButton::Left), 0)] {
+        let mut c = clamped("truncate", 60.0, crate::platform::Idiom::Desktop);
+        // The platforms tell it no press, only that the move is a drag.
+        for (kind, event) in [
+            (EventKind::MouseEnter, mouse(true, None)),
+            (EventKind::MouseMove, mouse(false, held)),
+            (EventKind::MouseMove, mouse(false, None)),
+        ] {
+            c.component_event(2, kind, &event);
+            clock.advance_to(crate::time::now() + std::time::Duration::from_secs(2));
+            c.run_component_tasks();
+            c.commit();
+        }
+        assert_eq!(c.overlay_state.shown, shown, "{held:?}");
+    }
+}
+
+#[test]
 fn only_a_text_that_can_be_cut_hears_the_pointer_for_it() {
     use crate::platform::Idiom::{Desktop, Terminal};
     for (class, idiom, hears) in [
