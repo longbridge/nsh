@@ -863,7 +863,9 @@ Things that were found the hard way. Read the section of the area you change bef
   (`Box.childDrawsIn`, what the corners' test already asks), and a box records again when a child it left out
   comes to draw there (`Box.recheckPieces`, and `drawsInCulledCorner` for the corners it left unclipped, where it
   used to record again on any change inside), and after any layout under it, since a change there can come from a
-  view whose invalidation reports nothing.
+  view whose invalidation reports nothing. For the same reason moving an empty box draws no frame
+  (`View.setFrame` invalidates its own bounds): `Box.changedEmpty` invalidates the parent of one that has children, or
+  a drag preview whose content lies outside its 0 × 0 overlay stood still under the finger.
 - **Android, a canvas's curves on every frame**: Skia's GPU backend fills a curve, and strokes most paths, from a
   coverage mask it rasterizes on the CPU (on the hwuiTask threads) and uploads as a texture, and keeps that mask only
   for the path it was made from: the key is the path's generation (`fAllowPathMaskCaching`; Android ignores the
@@ -1068,6 +1070,11 @@ Things that were found the hard way. Read the section of the area you change bef
   brought back the ones a host had hidden. The dialog hides the navigation bar where the app's window does
   (`SystemUi.matchNavigationBar`), and the status bar too until the app sets its own (`Mounter.dialogBarHidden`).
   `tests/dialog-bars/run.py` checks both on a device or emulator.
+- **Android, the status bar an app leaves**: it is set on the host activity's window, so an app that stopped left it
+  there. `HostStatusBar` keeps the host's own from before the first app that sets one, by window, and gives it back with
+  the last. An app that replaces another keeps the old one until its first batch (`Mounter.settleLeft`): given back as
+  the old app stops, it would flash on every reload. `tests/host-status-bar/run.py` checks this on a device or emulator,
+  above and below API 30.
 - **Android, inputs**: `EditText` reconfiguration (input type, filters, single line) sets the same text again and fires
   `afterTextChanged`: only text that differs from the last known one counts as an edit, or JS values are rejected as stale.
   Soft keyboards edit through the input connection (`KeyConnection`: composing text, commits, deletes), hardware keys arrive
@@ -1086,6 +1093,34 @@ Things that were found the hard way. Read the section of the area you change bef
   layouts of Gboard delete with `deleteSurroundingText`, and the input runs empty: with `setText`, the held Delete
   stopped at each 128 bytes and at the start of each textblock. Others send `KEYCODE_DEL`, which the engine takes, and
   the input still holds the text deleted: with `setText`, it stopped after one character.
+- **Android, multiline input `lineHeight`**: `EditText` does not take `lineHeight` on its own, and bare
+  `setLineSpacing` / `setLineHeight` put all extra space below each line (no top half-leading, no space on the last
+  line, and no shrinking below the font's height). Conversely, a single `LineHeightSpan` across the whole `Editable`
+  reflows every paragraph on every keystroke (`WrapTogetherSpan`), while per-paragraph spans cause O(P) span-watcher
+  callbacks and quadratic pastes. `AndroidTextEngine::round_input_line_height` therefore snaps a multiline input's
+  explicit `lineHeight` to whole device pixels (in both `Core::input_text` measurement and `MountItem::Input`,
+  re-rounded on `fonts_changed` / `remount` when density or `ui_scale` changes), and `InputBox` rounds its paint text
+  size to whole pixels like `TextLayouts` (`AbsoluteSizeSpan`) so natural metrics and baselines agree across all
+  densities (such as `2.625`, where `15 * 2.625 = 39.375` otherwise gives 47 px vs `TextLayouts`'s 46 px). `InputBox`
+  then picks the cheapest exact path:
+  - **API 35+ loose (`lineHeight >= natural`)**: `TextView.setMinimumFontMetrics` (invalidating any existing
+    `DynamicLayout` via `setBreakStrategy`, since `setMinimumFontMetrics` only calls `requestLayout()`). Needs zero
+    `LineHeightSpan`s and reaches empty fields, placeholders, and trailing `\n` lines natively at `main` speed.
+  - **API 28–34, and tight (`lineHeight < natural`) on API 35+**: `TextView.setLineSpacing(extra, 1f)` with constant
+    vertical padding `(extra / 2, extra - extra / 2)`. For a tight height both are negative: the padding takes away
+    what the first line has too much above it and the last one, which gets no spacing, below it. Needs zero spans,
+    puts every line's baseline and total height (`pad + layout`) on the exact `TextLayouts` grid, keeps the empty
+    caret, placeholder, and trailing `\n` caret aligned with zero jump, and matches `main` speed (AOSP API 28+
+    excludes `spacingAdd` from drawn carets and selection highlights; `reportCaret` subtracts `lineSpacingExtra` on
+    non-last lines), so a caret in tight lines is as tall as the font. Trade-off of a loose height on API 28–34 only:
+    `TextView.onDraw` clips scrolled content by `extra / 2` top/bottom and `getOffsetForPosition` line boundaries sit
+    `extra / 2` below visual midpoints.
+  - **API 26–27 and direct fractional callers**: chunked `LineHeightSpan`s (~8 paragraphs / 1,024 chars per chunk,
+    splitting past 16 paragraphs / 2,048 chars, coalescing short typed zones into the preceding chunk so typing 400
+    lines stays ~51 spans, clamping off-grid reflows back toward the fractional grid, pre-attaching interior chunks in
+    `LineHeightPasteFilter`, and stripping external `LineHeightSpan`s whenever `lineHeight > 0`). Single-line fields
+    keep natural metrics (`#480`, `#1929`). On API 26–27 a trailing `\n` or an empty field still keeps the font's
+    natural height on its 0-character line (`tests/input-line-height/run.py`).
 - **Android, input selection after attachment**: a navigation screen can be measured while detached. `TextView` then
   caches disabled cursor controllers because its root has no window parameters; attachment alone does not refresh
   them, and another `requestLayout` may reuse the text layout. `InputBox` reapplies the current break strategy on
@@ -1171,6 +1206,15 @@ Things that were found the hard way. Read the section of the area you change bef
   `safeAreaInsets`), so embedded views below a toolbar get no top inset. Overlays use the same overlap (`topInset()`).
   A parent can move the view without laying it out again (a pager), which reports nothing: a view out of its window is
   measured at the nearest place inside it (`WindowGaps`), where a page comes to rest, not where it is.
+- **Android, a floating keyboard has an inset**: a keyboard dragged off the bottom edge (Gboard's floating mode) stays
+  visible to `WindowInsets.isVisible(ime())`, and `getInsets(ime())` keeps the height of the navigation bar its own
+  window has at the bottom. Taken as a keyboard, it hid what the app hides for one and padded pages by the bar again.
+  `SafeInsets.keyboard` counts only an inset past the system bars, so its height is 0, as an undocked keyboard's is on
+  iPadOS, where the keyboard's bar is no taller than the system's: Android 15 tablets, and phones with three buttons.
+  **Still open**: on an Android 15 phone with gesture navigation the keyboard's bar is 48 dp and the system's 24 dp, so
+  a floating keyboard still reports 48 dp there and lifts a composer. The public insets do not say whose bar it is or
+  that the keyboard floats, and a fixed limit would hide a docked keyboard's toolbar of that height. Android 16 gives
+  a floating keyboard no inset on the same phone.
 - **Android, dev assets come over plain HTTP**, which apps block by default (API 28+): the dev host APK allows cleartext
   only to `127.0.0.1` via `android:networkSecurityConfig` (`res/xml/nsh_dev_network_security.xml`) unless `nsh.json` sets
   `android.usesCleartextTraffic` to `true`, which emits `android:usesCleartextTraffic="true"` instead; `nsh-dev.aar` sets
@@ -1224,6 +1268,11 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Android, native views draw unclipped**: boxes do not clip their children, so a view whose `onDraw` calls
   `Canvas.drawColor` fills the window, not its own bounds. A `WebView` does until its page first paints: `WebBox.Page` clips
   its canvas itself.
+- **Android's WebView finishes a page that failed too**: `onPageFinished` comes after `onReceivedError`, for the error page
+  it shows. A page refused for its certificate gets no `onReceivedError` at all, only `onReceivedSslError` (which a
+  page's images and frames call as well, without saying whose the URL is) and `onPageFinished` with the refused URL over
+  an empty page. `WebBox` reports `onError` for both and no `onLoad`; `tests/webview-load-failure/run.py` checks it on a
+  device or emulator.
 - **A web view answers every frame of a page**: script message handlers and Android's JavaScript interfaces reach
   `<iframe>`s too, also where the script using them is injected into the page only. Check `WKFrameInfo.isMainFrame`
   (`nsh-platform-apple`'s `web_frame.rs`), or have the page's script use a secret no page can read (`bridge`: the
