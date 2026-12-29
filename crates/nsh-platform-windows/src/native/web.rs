@@ -2790,10 +2790,18 @@ impl WebItem {
             self.focused.set(false);
             return;
         };
+        let suppress = self
+            .surface
+            .upgrade()
+            .map_or_else(crate::window::in_background, |s| {
+                s.suppress_activation(hwnd)
+            });
         // SAFETY: plain calls on this thread's window.
         unsafe {
             let focus = GetFocus();
-            if focus != hwnd && (focus.is_invalid() || IsChild(hwnd, focus).as_bool()) {
+            if focus != hwnd
+                && ((focus.is_invalid() && !suppress) || IsChild(hwnd, focus).as_bool())
+            {
                 let _ = SetFocus(Some(hwnd));
             }
         }

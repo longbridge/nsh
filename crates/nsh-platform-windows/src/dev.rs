@@ -29,6 +29,7 @@ use std::{
 };
 
 use nsh_core::Color;
+pub use nsh_dev::AttachServer;
 use nsh_dev::{
     DevClient, DevEvent, HostInfo,
     protocol::{BundleFormat, HostPlatform},
@@ -74,6 +75,164 @@ thread_local! {
 }
 
 static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
+
+/// A view's registration on an [`AttachServer`] ([`AppView::attach_to`]).
+///
+/// Dropping it unregisters the view from the server, stops its agent worker
+/// thread, and detaches its model from the surface (leaving any newer session
+/// untouched).
+pub struct AttachSession {
+    surface_key: u64,
+    ui: crate::window::UiThread,
+    model: Arc<nsh_testing::agent::Model>,
+    registration: Option<nsh_dev::AttachRegistration>,
+}
+
+impl AttachSession {
+    /// The host id this view is listed under on its [`AttachServer`].
+    pub fn id(&self) -> u64 {
+        self.registration
+            .as_ref()
+            .expect("AttachRegistration live until Drop")
+            .id()
+    }
+}
+
+impl Drop for AttachSession {
+    fn drop(&mut self) {
+        // Unregister first so the server stops sending steps and closes the
+        // worker channel before the model detaches.
+        self.registration.take();
+        let key = self.surface_key;
+        let model = self.model.clone();
+        if self.ui.is_current() {
+            if let Some(surface) = crate::surface::Surface::by_key(key) {
+                surface.clear_test_model(&model);
+            }
+        } else {
+            self.ui.invoke(move || {
+                if let Some(surface) = crate::surface::Surface::by_key(key) {
+                    surface.clear_test_model(&model);
+                }
+            });
+        }
+    }
+}
+
+/// A loopback [`AttachServer`] serving an [`AppView`] ([`AppView::serve_attach`]).
+///
+/// Dropping it stops the server and unregisters the view.
+pub struct AttachHandle {
+    session: AttachSession,
+    server: Arc<AttachServer>,
+}
+
+impl AttachHandle {
+    /// The loopback address the attach server listens on.
+    pub fn local_addr(&self) -> std::net::SocketAddr {
+        self.server.local_addr()
+    }
+
+    /// The host id this view is listed under on [`Self::server`].
+    pub fn id(&self) -> u64 {
+        self.session.id()
+    }
+
+    /// The underlying [`AttachServer`], so additional views can register on the
+    /// same port with [`AppView::attach_to`].
+    pub fn server(&self) -> &Arc<AttachServer> {
+        &self.server
+    }
+}
+
+impl Drop for AttachHandle {
+    fn drop(&mut self) {
+        self.server.stop();
+    }
+}
+
+/// Registers `view` on `server` under `name` (defaulting to the machine's
+/// device name when empty), driving it without activating its window.
+pub(crate) fn attach_to(
+    view: &Rc<AppView>,
+    server: &Arc<AttachServer>,
+    name: String,
+) -> std::io::Result<AttachSession> {
+    let surface = view.surface();
+    let key_of_surface = surface.key();
+    let ui = surface.ui_thread();
+    let model = Arc::new(nsh_testing::agent::Model::default());
+    let native = Box::new(crate::agent::WindowsNative::background(key_of_surface, ui))
+        as Box<dyn nsh_testing::agent::Native>;
+    let (tx, rx) = std::sync::mpsc::channel::<(
+        nsh_dev::protocol::TestStep,
+        std::sync::mpsc::Sender<nsh_dev::protocol::StepOutcome>,
+    )>();
+    let agent_model = model.clone();
+    std::thread::Builder::new()
+        .name("nsh-attach-agent".into())
+        .spawn(move || {
+            let agent = nsh_testing::agent::Agent::new(agent_model, native);
+            while let Ok((step, reply)) = rx.recv() {
+                let _ = reply.send(agent.take(step));
+            }
+        })?;
+    surface.set_test_model(Some(model.clone()), false);
+    let device = if name.trim().is_empty() {
+        device_name(std::env::var("COMPUTERNAME").ok().as_deref())
+    } else {
+        name
+    };
+    let registration =
+        server.register(device, Some(HostPlatform::Windows), move |step, timeout| {
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+            if tx.send((step, reply_tx)).is_err() {
+                return nsh_dev::protocol::StepOutcome::Failed {
+                    message: "the host is gone".into(),
+                };
+            }
+            match reply_rx.recv_timeout(timeout) {
+                Ok(outcome) => outcome,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    nsh_dev::protocol::StepOutcome::Failed {
+                        message: format!(
+                            "the host did not take the step in {} s",
+                            timeout.as_secs()
+                        ),
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    nsh_dev::protocol::StepOutcome::Failed {
+                        message: "the host is gone".into(),
+                    }
+                }
+            }
+        });
+    Ok(AttachSession {
+        surface_key: key_of_surface,
+        ui,
+        model,
+        registration: Some(registration),
+    })
+}
+
+/// Starts a loopback [`AttachServer`] at `addr` requiring `token` and registers
+/// `view` on it.
+pub(crate) fn serve_attach(
+    view: &Rc<AppView>,
+    addr: std::net::SocketAddr,
+    token: String,
+) -> std::io::Result<AttachHandle> {
+    let server = AttachServer::start(addr, token)?;
+    let name = device_name(std::env::var("COMPUTERNAME").ok().as_deref());
+    match attach_to(view, &server, name) {
+        Ok(session) => Ok(AttachHandle { session, server }),
+        Err(err) => {
+            server.stop();
+            Err(err)
+        }
+    }
+}
 
 /// A connection to a dev server, loading its bundles into one view.
 /// Dropping it (with its [`AppView`]) stops the client.
@@ -211,8 +370,15 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
                 surface.set_test_model(Some(model), testing);
             }
         });
-        Box::new(crate::agent::WindowsNative::new(key_of_surface, thread))
-            as Box<dyn nsh_testing::agent::Native>
+        if testing {
+            Box::new(crate::agent::WindowsNative::new(key_of_surface, thread))
+                as Box<dyn nsh_testing::agent::Native>
+        } else {
+            Box::new(crate::agent::WindowsNative::background(
+                key_of_surface,
+                thread,
+            )) as Box<dyn nsh_testing::agent::Native>
+        }
     };
     let tester = nsh_testing::agent::Tester::with_attach(
         move |model| keep_model(model, true),
@@ -2087,5 +2253,447 @@ mod tests {
             native_index(&root, &status).expect("status hosted"),
         );
         assert!(ei < pi && pi < si, "expected error < prompt < status");
+    }
+
+    #[nsh_core::prelude::component]
+    fn AttachTestApp() -> impl nsh_core::prelude::IntoElement {
+        use nsh_base::input;
+        use nsh_core::prelude::*;
+        let count = signal(0u32);
+        let draft = signal(String::new());
+        let focused = signal(false);
+        view()
+            .flex_1()
+            .p_4()
+            .gap_3()
+            .bg(rgb(0x2563eb))
+            .child(text(move || format!("Count: {}", count.get())).text_color(WHITE))
+            .child(
+                view()
+                    .test_id("inc")
+                    .focusable(true)
+                    .px_4()
+                    .py_2()
+                    .bg(WHITE)
+                    .on_press(move || count.set(count.get() + 1))
+                    .child(text("Increment")),
+            )
+            .child(
+                input()
+                    .test_id("name")
+                    .value(move || draft.get())
+                    .on_change(move |value: &str| draft.set(value.to_owned()))
+                    .placeholder("Type here")
+                    .h(px(40.0))
+                    .bg(WHITE),
+            )
+            .child(text(move || format!("Typed: {}", draft.get())).text_color(WHITE))
+            .child(
+                view()
+                    .test_id("focus-target")
+                    .focusable(true)
+                    .px_4()
+                    .py_2()
+                    .bg(WHITE)
+                    .on_press(|| {})
+                    .on_focus(move || focused.set(true))
+                    .child(text(move || {
+                        if focused.get() {
+                            "Focused: yes"
+                        } else {
+                            "Focused: no"
+                        }
+                    })),
+            )
+    }
+
+    fn decode_base64(input: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(input.len() * 3 / 4);
+        let mut buf: u32 = 0;
+        let mut bits: u32 = 0;
+        for b in input.bytes() {
+            let val = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+                other => panic!("unexpected base64 byte {other}"),
+            };
+            buf = (buf << 6) | u32::from(val);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buf >> bits) as u8);
+            }
+        }
+        out
+    }
+
+    fn pump_while_inactive<T: Send + 'static>(
+        forbidden: &[windows::Win32::Foundation::HWND],
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        use std::time::{Duration, Instant};
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::{GetActiveWindow, GetFocus},
+            WindowsAndMessaging::{
+                DispatchMessageW, GetForegroundWindow, MSG, PM_REMOVE, PeekMessageW,
+                TranslateMessage,
+            },
+        };
+        let handle = std::thread::spawn(work);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut msg = MSG::default();
+        while !handle.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for attach test worker"
+            );
+            // SAFETY: pumps this test UI thread's own message queue and reads
+            // thread/foreground focus state.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                assert!(
+                    GetActiveWindow().is_invalid(),
+                    "attach step activated a window on the UI thread"
+                );
+                assert!(
+                    GetFocus().is_invalid(),
+                    "attach step gave Win32 keyboard focus to a window on the UI thread"
+                );
+                let fg = GetForegroundWindow();
+                for &hwnd in forbidden {
+                    assert_ne!(fg, hwnd, "attach step stole foreground focus to {hwnd:?}");
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        handle.join().expect("attach worker panicked")
+    }
+
+    fn assert_png_has_blue_pixels(png: &[u8]) {
+        let img = image::load_from_memory(png)
+            .expect("screenshot should decode as PNG")
+            .to_rgba8();
+        assert!(img.width() >= 100 && img.height() >= 100);
+        let blue = img
+            .pixels()
+            .filter(|p| p[0] < 80 && p[1] > 60 && p[2] > 180)
+            .count();
+        assert!(
+            blue > 500,
+            "expected rendered blue background pixels in {}x{} PNG, found {blue}",
+            img.width(),
+            img.height()
+        );
+    }
+
+    #[test]
+    fn serve_attach_drives_top_level_view_without_activating() {
+        use nsh_dev::{Attachment, protocol::TestStep};
+        use std::time::Duration;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, SW_SHOWNOACTIVATE, ShowWindow,
+        };
+
+        std::thread::spawn(|| {
+            let view = AppView::new(
+                None,
+                crate::AppOptions {
+                    size: (480, 320),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let handle = view
+                .serve_attach("127.0.0.1:0".parse().unwrap(), "top-level-secret")
+                .unwrap();
+            assert!(view.surface().attached());
+            view.load(App::Rust(nsh_core::element::Root::new::<AttachTestApp>(
+                || (),
+            )));
+            // Show without activating so the window stays behind whatever the
+            // user is working in (and never activates on this thread).
+            // SAFETY: plain call on this test thread's window.
+            unsafe {
+                let _ = ShowWindow(view.hwnd(), SW_SHOWNOACTIVATE);
+            }
+
+            let addr = handle.local_addr();
+            let host_id = handle.id();
+            let png = pump_while_inactive(&[view.hwnd()], move || {
+                let (conn, hosts) = Attachment::connect(addr, "top-level-secret").unwrap();
+                assert_eq!(hosts.len(), 1);
+                assert_eq!(hosts[0].id, host_id);
+                assert_eq!(hosts[0].platform, Some(HostPlatform::Windows));
+                assert!(hosts[0].steps);
+
+                let t = Duration::from_secs(10);
+                conn.step(
+                    host_id,
+                    TestStep::WaitFor {
+                        selector: "text:Count: 0".into(),
+                        timeout_ms: 5_000,
+                        gone: false,
+                    },
+                    t,
+                )
+                .unwrap();
+                conn.step(
+                    host_id,
+                    TestStep::Press {
+                        selector: "id:inc".into(),
+                    },
+                    t,
+                )
+                .unwrap();
+                conn.step(
+                    host_id,
+                    TestStep::WaitFor {
+                        selector: "text:Count: 1".into(),
+                        timeout_ms: 5_000,
+                        gone: false,
+                    },
+                    t,
+                )
+                .unwrap();
+                conn.step(
+                    host_id,
+                    TestStep::Type {
+                        selector: "id:name".into(),
+                        text: "hello".into(),
+                    },
+                    t,
+                )
+                .unwrap();
+                conn.step(
+                    host_id,
+                    TestStep::WaitFor {
+                        selector: "text:Typed: hello".into(),
+                        timeout_ms: 5_000,
+                        gone: false,
+                    },
+                    t,
+                )
+                .unwrap();
+                conn.step(
+                    host_id,
+                    TestStep::Press {
+                        selector: "id:focus-target".into(),
+                    },
+                    t,
+                )
+                .unwrap();
+                conn.step(
+                    host_id,
+                    TestStep::WaitFor {
+                        selector: "text:Focused: yes".into(),
+                        timeout_ms: 5_000,
+                        gone: false,
+                    },
+                    t,
+                )
+                .unwrap();
+                conn.step(host_id, TestStep::PressKey { keys: "Tab".into() }, t)
+                    .unwrap();
+                let shot = conn.step(host_id, TestStep::Screenshot, t).unwrap();
+                decode_base64(shot.as_str().expect("base64 PNG string"))
+            });
+            assert_png_has_blue_pixels(&png);
+
+            drop(handle);
+            assert!(!view.surface().attached());
+            view.stop();
+            // SAFETY: destroying the test's own window on this thread.
+            let _ = unsafe { DestroyWindow(view.hwnd()) };
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn attach_to_drives_embedded_child_view_without_activating_and_screenshots() {
+        use nsh_dev::{Attachment, protocol::TestStep};
+        use std::time::Duration;
+        use windows::{
+            Win32::{
+                Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+                UI::WindowsAndMessaging::{
+                    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
+                    MoveWindow, RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow, WINDOW_EX_STYLE,
+                    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+                },
+            },
+            core::w,
+        };
+
+        unsafe extern "system" fn host_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            // SAFETY: default Win32 window procedure for the test host window.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        std::thread::spawn(|| {
+            let class = w!("NshAttachTestHostParent");
+            // SAFETY: registering a minimal Win32 host window class and
+            // creating a top-level parent window on this thread.
+            let parent = unsafe {
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(host_wnd_proc),
+                    hInstance: crate::window::instance(),
+                    lpszClassName: class,
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class,
+                    w!("Host"),
+                    WS_OVERLAPPEDWINDOW,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    500,
+                    360,
+                    None,
+                    None,
+                    Some(crate::window::instance()),
+                    None,
+                )
+                .unwrap();
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                hwnd
+            };
+
+            let mut client = RECT::default();
+            // SAFETY: querying the parent window's client rect on this thread.
+            unsafe { GetClientRect(parent, &mut client) }.unwrap();
+            let (cw, ch) = (client.right - client.left, client.bottom - client.top);
+
+            let view = AppView::new(
+                Some(parent),
+                crate::AppOptions {
+                    size: (cw, ch),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            // SAFETY: sizing the embedded child view to fill its host parent.
+            unsafe {
+                let _ = MoveWindow(view.hwnd(), 0, 0, cw, ch, true);
+            }
+
+            let server =
+                AttachServer::start("127.0.0.1:0".parse().unwrap(), "embedded-secret").unwrap();
+            let session = view.attach_to(&server, "embedded-main").unwrap();
+            assert!(view.surface().attached());
+            view.load(App::Rust(nsh_core::element::Root::new::<AttachTestApp>(
+                || (),
+            )));
+
+            let addr = server.local_addr();
+            let host_id = session.id();
+            let png = pump_while_inactive(&[parent, view.hwnd()], move || {
+                let (conn, hosts) = Attachment::connect(addr, "embedded-secret").unwrap();
+                assert_eq!(hosts.len(), 1);
+                assert_eq!(hosts[0].id, host_id);
+                assert_eq!(hosts[0].device, "embedded-main");
+                assert_eq!(hosts[0].platform, Some(HostPlatform::Windows));
+                assert!(hosts[0].steps);
+
+                let t = Duration::from_secs(10);
+                conn.step(
+                    host_id,
+                    TestStep::WaitFor {
+                        selector: "text:Count: 0".into(),
+                        timeout_ms: 5_000,
+                        gone: false,
+                    },
+                    t,
+                )
+                .unwrap();
+                conn.step(
+                    host_id,
+                    TestStep::Press {
+                        selector: "id:inc".into(),
+                    },
+                    t,
+                )
+                .unwrap();
+                conn.step(
+                    host_id,
+                    TestStep::WaitFor {
+                        selector: "text:Count: 1".into(),
+                        timeout_ms: 5_000,
+                        gone: false,
+                    },
+                    t,
+                )
+                .unwrap();
+                conn.step(
+                    host_id,
+                    TestStep::Type {
+                        selector: "id:name".into(),
+                        text: "embedded".into(),
+                    },
+                    t,
+                )
+                .unwrap();
+                conn.step(
+                    host_id,
+                    TestStep::WaitFor {
+                        selector: "text:Typed: embedded".into(),
+                        timeout_ms: 5_000,
+                        gone: false,
+                    },
+                    t,
+                )
+                .unwrap();
+                conn.step(
+                    host_id,
+                    TestStep::Press {
+                        selector: "id:focus-target".into(),
+                    },
+                    t,
+                )
+                .unwrap();
+                conn.step(
+                    host_id,
+                    TestStep::WaitFor {
+                        selector: "text:Focused: yes".into(),
+                        timeout_ms: 5_000,
+                        gone: false,
+                    },
+                    t,
+                )
+                .unwrap();
+                let shot = conn.step(host_id, TestStep::Screenshot, t).unwrap();
+                decode_base64(shot.as_str().expect("base64 PNG string"))
+            });
+            assert_png_has_blue_pixels(&png);
+
+            drop(session);
+            assert!(!view.surface().attached());
+            let (_, hosts_after) = Attachment::connect(addr, "embedded-secret").unwrap();
+            assert!(hosts_after.is_empty());
+
+            server.stop();
+            view.stop();
+            // SAFETY: destroying the test's own windows on this thread.
+            unsafe {
+                let _ = DestroyWindow(view.hwnd());
+                let _ = DestroyWindow(parent);
+            }
+        })
+        .join()
+        .unwrap();
     }
 }

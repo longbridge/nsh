@@ -2155,3 +2155,153 @@ fn a_held_patch_whose_bundle_fails_to_compile_does_not_replay_an_older_bundle() 
         "stale bundle 2 must not be delivered after patches reached v3"
     );
 }
+
+#[test]
+fn attach_server_serves_multiple_hosts_and_unregisters_on_drop() {
+    use nsh_dev::{
+        AttachServer, Attachment,
+        protocol::{HostPlatform, StepOutcome, TestStep},
+    };
+
+    let server = AttachServer::start("127.0.0.1:0".parse().unwrap(), "embed-secret").unwrap();
+    let addr = server.local_addr();
+
+    let first = server.register("main", Some(HostPlatform::Windows), |step, _| match step {
+        TestStep::Texts { .. } => StepOutcome::Done {
+            value: serde_json::json!(["main"]),
+        },
+        other => StepOutcome::Failed {
+            message: format!("cannot {other:?}"),
+        },
+    });
+    let second = server.register(
+        "inspector",
+        Some(HostPlatform::MacOs),
+        |step, _| match step {
+            TestStep::Texts { .. } => StepOutcome::Done {
+                value: serde_json::json!(["inspector"]),
+            },
+            _ => StepOutcome::Failed {
+                message: "nope".into(),
+            },
+        },
+    );
+
+    let (attached, hosts) = Attachment::connect(addr, "embed-secret").unwrap();
+    assert_eq!(hosts.len(), 2);
+    assert_eq!(
+        (
+            hosts[0].id,
+            hosts[0].device.as_str(),
+            hosts[0].platform,
+            hosts[0].steps
+        ),
+        (first.id(), "main", Some(HostPlatform::Windows), true)
+    );
+    assert_eq!(
+        (
+            hosts[1].id,
+            hosts[1].device.as_str(),
+            hosts[1].platform,
+            hosts[1].steps
+        ),
+        (second.id(), "inspector", Some(HostPlatform::MacOs), true)
+    );
+    assert_eq!(
+        attached.step(first.id(), TestStep::Texts { selector: None }, TIMEOUT),
+        Ok(serde_json::json!(["main"]))
+    );
+    assert_eq!(
+        attached.step(second.id(), TestStep::Texts { selector: None }, TIMEOUT),
+        Ok(serde_json::json!(["inspector"]))
+    );
+    assert_eq!(
+        attached.step(first.id(), TestStep::Back, TIMEOUT),
+        Err("cannot Back".into())
+    );
+    // An attached session never quits the embedded host.
+    assert_eq!(
+        attached.step(first.id(), TestStep::Quit, TIMEOUT),
+        Err("an attached session leaves the app running: it does not quit it".into())
+    );
+
+    // Dropping a registration removes that host cleanly.
+    let dropped_id = second.id();
+    drop(second);
+    assert_eq!(
+        attached.step(dropped_id, TestStep::Texts { selector: None }, TIMEOUT),
+        Err("the host left, or takes no steps".into())
+    );
+    let (_, remaining) = Attachment::connect(addr, "embed-secret").unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, first.id());
+    drop(attached);
+    drop(first);
+    server.stop();
+}
+
+#[test]
+fn attach_server_enforces_loopback_origin_host_path_and_token() {
+    use nsh_dev::{AttachServer, Attachment, protocol::ATTACH_PATH};
+    use tungstenite::client::IntoClientRequest;
+
+    // Non-loopback bind and empty token are refused at start.
+    assert_eq!(
+        AttachServer::start("0.0.0.0:0".parse().unwrap(), "secret")
+            .err()
+            .map(|e| e.kind()),
+        Some(std::io::ErrorKind::InvalidInput)
+    );
+    assert_eq!(
+        AttachServer::start("127.0.0.1:0".parse().unwrap(), "")
+            .err()
+            .map(|e| e.kind()),
+        Some(std::io::ErrorKind::InvalidInput)
+    );
+
+    let server = AttachServer::start("127.0.0.1:0".parse().unwrap(), "secret").unwrap();
+    let addr = server.local_addr();
+
+    // Browser pages (sending Origin) are refused.
+    let mut request = format!("ws://{addr}{ATTACH_PATH}")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("Origin", format!("http://{addr}").parse().unwrap());
+    match tungstenite::connect(request) {
+        Err(tungstenite::Error::Http(response)) => assert_eq!(response.status(), 403),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+
+    // DNS-rebound Host headers are refused.
+    let mut request = format!("ws://{addr}{ATTACH_PATH}")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("Host", "rebound.example".parse().unwrap());
+    match tungstenite::connect(request) {
+        Err(tungstenite::Error::Http(response)) => assert_eq!(response.status(), 403),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+
+    // Wrong path returns 404.
+    let request = format!("ws://{addr}/other").into_client_request().unwrap();
+    match tungstenite::connect(request) {
+        Err(tungstenite::Error::Http(response)) => assert_eq!(response.status(), 404),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+
+    // Wrong token, same-length wrong token, and empty token are refused.
+    for bad in ["guess", "secreT", ""] {
+        assert_eq!(
+            Attachment::connect(addr, bad).err().as_deref(),
+            Some("the session's token differs: it was replaced or restarted"),
+            "{bad:?}"
+        );
+    }
+
+    // Valid token succeeds.
+    assert!(Attachment::connect(addr, "secret").is_ok());
+}

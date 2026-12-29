@@ -916,16 +916,22 @@ running app with the platform's own input. `app` is that app, at once: nothing w
 - `--target`, `--trace`, `--fps`, `--display`, `--foreground` and `--headless` set up an app a test opens, and don't go with
   `--attach`.
 
-The macOS, Linux, Windows, GPUI, iOS and Android development hosts take attached steps. The other hosts (the
-terminal and the browser) say that they take none.
+The macOS, Linux, Windows, GPUI, iOS and Android development hosts take attached steps. On macOS, Linux and Windows,
+attached steps drive the running window without activating or foregrounding it while you work in another application.
+The other hosts (the terminal and the browser) say that they take none.
 
-Only this machine can drive a session. The dev server takes attached steps on loopback only, refuses any web page
-(even its own), and asks for a token that the session writes to a file only your user can read. Other machines on
-the network, other users of this machine and pages open in a browser cannot drive your app.
+Apps that embed `AppView` directly in Rust (`nsh-platform-windows`, `nsh-platform-macos`, `nsh-platform-linux`, built
+with the `dev` feature) can expose the same loopback attach protocol without a `nsh dev` server via
+`AppView::serve_attach(addr, token)` or a shared `dev::AttachServer` with `AppView::attach_to(&server, name)`, driven
+by `nsh_dev::Attachment::connect(addr, token)`. Call before `AppView::load` so the model sees every batch from the first
+frame on.
 
-Attaching is for development only. Only the hosts of `nsh run` and `nsh dev` connect to a dev server and keep the
-model the steps need; a packaged app (`nsh package`) and an app in its release build have neither, and nothing can
-attach to them.
+Only this machine can drive a session. The dev server (and an embedded `AttachServer`) takes attached steps on loopback
+only, refuses any web page (even its own), and requires a token. Other machines on the network, other users of this
+machine and pages open in a browser cannot drive your app.
+
+Attaching is for development only. Only hosts built with the `dev` feature keep the model the steps need; a packaged app
+(`nsh package`) and an app in its release build have neither, and nothing can attach to them.
 
 The examples have tests to start from: `examples/gallery-rs` for a Rust app (`cargo test`, one module per demo, and
 `App.test.tsx`), `examples/rust-exports` for an app with a Rust crate, `examples/counter` and `examples/gallery/tests`

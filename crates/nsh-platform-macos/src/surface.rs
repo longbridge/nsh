@@ -1519,6 +1519,20 @@ impl Surface {
         *self.test_model.borrow_mut() = model;
     }
 
+    /// Clears the test model if `model` is still installed on this surface,
+    /// leaving a newer session untouched.
+    #[cfg(feature = "dev")]
+    pub(crate) fn clear_test_model(&self, model: &std::sync::Arc<nsh_testing::agent::Model>) {
+        let mut current = self.test_model.borrow_mut();
+        if current
+            .as_ref()
+            .is_some_and(|installed| std::sync::Arc::ptr_eq(installed, model))
+        {
+            *current = None;
+            self.testing.set(false);
+        }
+    }
+
     /// Whether mounted view `id` is effectively visible in the live tree.
     /// The walk happens only when animation frame demand is recomputed;
     /// borrow-blocked trees stay conservatively visible.

@@ -78,6 +78,9 @@ pub(crate) struct WindowsNative {
     missed: AtomicBool,
     /// The last primary press, which the next one may follow.
     last_click: Mutex<Option<Click>>,
+    /// When true (an attached session), clicks do not bring the window to the
+    /// foreground when another app is active.
+    background: bool,
 }
 
 /// A primary press: where and when, and its place in a run of clicks.
@@ -97,6 +100,14 @@ fn unanswered() -> String {
 
 impl WindowsNative {
     pub(crate) fn new(key: u64, ui: UiThread) -> Self {
+        Self::with_background(key, ui, false)
+    }
+
+    pub(crate) fn background(key: u64, ui: UiThread) -> Self {
+        Self::with_background(key, ui, true)
+    }
+
+    fn with_background(key: u64, ui: UiThread, background: bool) -> Self {
         WindowsNative {
             key,
             target: Arc::new(AtomicU64::new(ROOT_ID as u64)),
@@ -104,6 +115,7 @@ impl WindowsNative {
             late: AtomicBool::new(false),
             missed: AtomicBool::new(false),
             last_click: Mutex::new(None),
+            background,
         }
     }
 
@@ -183,8 +195,14 @@ impl WindowsNative {
         &self,
         f: impl FnOnce(&Rc<Surface>) -> R + Send + 'static,
     ) -> Option<R> {
+        let target = self.target.clone();
+        let background = self.background;
         self.on_main(move |s| {
-            let _root = focused_window_id(s).and_then(|id| crate::app_window::enter(s, id));
+            let target = background
+                .then(|| target.load(Ordering::Relaxed) as NodeId)
+                .filter(|&id| id != ROOT_ID && crate::app_window::is_window(s, id));
+            let _root = focused_window_id_with_target(s, target)
+                .and_then(|id| crate::app_window::enter(s, id));
             f(s)
         })
     }
@@ -220,12 +238,18 @@ impl WindowsNative {
             self.forget_click();
             1
         };
+        let background = self.background;
         self.in_target(move |s| {
             // A press in a window activates it, as a click does. In the same
             // turn of the UI thread as the press: what the app shows for the
             // focus it gets (a batch applied between the two) must not move
-            // the view from under the point found before.
-            activate(s, target);
+            // the view from under the point found before. An attached session
+            // leaves the foreground window alone unless the thread already runs
+            // in background mode (where `activate` only updates the virtual
+            // key window).
+            if !background || crate::window::in_background() {
+                activate(s, target);
+            }
             // A real pointer arrives before it presses (hover state).
             synth::pointer(s, PointerKind::Move, x, y, 0, 0);
             synth::pointer_clicks(s, PointerKind::Down, x, y, button, 1 << button, clicks);
@@ -728,7 +752,12 @@ impl Native for WindowsNative {
 /// else — when another app has the foreground (e.g. `nsh test --attach`) or a
 /// background host has no key window — the focused field's window (keeping a
 /// root field on `ROOT_ID`) or a visible focusable app window.
+#[cfg(test)]
 fn focused_window_id(surface: &Rc<Surface>) -> Option<NodeId> {
+    focused_window_id_with_target(surface, None)
+}
+
+fn focused_window_id_with_target(surface: &Rc<Surface>, target: Option<NodeId>) -> Option<NodeId> {
     let active = crate::window::foreground();
     if crate::window::surface_of(active).is_some_and(|w| Rc::ptr_eq(&w, surface)) {
         return crate::window::app_window_root(active);
@@ -736,6 +765,9 @@ fn focused_window_id(surface: &Rc<Surface>) -> Option<NodeId> {
     if let Some(view) = crate::text_input::focused(surface) {
         let id = crate::app_window::window_of(surface, &view);
         return (id != ROOT_ID).then_some(id);
+    }
+    if let Some(id) = target {
+        return Some(id);
     }
     crate::app_window::activation_target(surface, surface.hwnd())
         .and_then(crate::window::app_window_root)

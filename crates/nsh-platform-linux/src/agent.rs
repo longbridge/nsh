@@ -47,31 +47,45 @@ pub(crate) struct LinuxNative {
     key: u64,
     /// The window pointer input goes to (its root node; `target_window`).
     target: Arc<AtomicU32>,
+    /// When true (an attached session), steps do not present/focus the window
+    /// or send XTest focus changes.
+    background: bool,
 }
 
 impl LinuxNative {
     pub(crate) fn new(key: u64) -> Self {
+        Self::with_background(key, false)
+    }
+
+    pub(crate) fn background(key: u64) -> Self {
+        Self::with_background(key, true)
+    }
+
+    fn with_background(key: u64, background: bool) -> Self {
         LinuxNative {
             key,
             target: Arc::new(AtomicU32::new(ROOT_ID)),
+            background,
         }
     }
 
     /// `f` on the main thread with pointer input aimed at the target
     /// window (points in its content); `press` activates it first, as a
-    /// real press in a window does.
+    /// real press in a window does, unless running in non-activating attach
+    /// mode.
     fn sim<R: Send + 'static>(
         &self,
         press: bool,
         f: impl FnOnce(&Rc<Surface>) -> R + Send + 'static,
     ) -> Option<R> {
         let target = self.target.load(Ordering::Relaxed);
+        let background = self.background;
         self.on_main(move |s| {
             let root = (target != ROOT_ID)
                 .then(|| crate::window::root_view(s, target))
                 .flatten();
             crate::input::set_event_root(s, root);
-            if press {
+            if press && (!background || crate::window::in_background()) {
                 crate::window::activate_for_press(s, target);
             }
             f(s)
@@ -191,6 +205,9 @@ impl LinuxNative {
     /// `None` where there is no XTest (Wayland), and the agent keeps to the
     /// widgets' signals; else what `f` says (false: it typed nothing).
     fn real_keys(&self, f: impl FnOnce(&Xtest) -> bool + Send + 'static) -> Option<bool> {
+        if self.background {
+            return None;
+        }
         // The focus first, handled before the keys come: GTK drops a key
         // that comes with the window's focus-in.
         let moved = self

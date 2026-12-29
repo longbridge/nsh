@@ -1162,12 +1162,19 @@ pub(crate) fn request(hwnd: HWND, request: &WindowRequest) -> bool {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
             WindowRequest::Focus => {
+                #[cfg(feature = "dev")]
+                let suppress = crate::window::surface_of(hwnd).is_some_and(|s| s.attached())
+                    && !crate::window::thread_has_active_window();
+                #[cfg(not(feature = "dev"))]
+                let suppress = false;
                 if IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    if !suppress {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    }
                 } else if !IsWindowVisible(hwnd).as_bool() {
                     crate::window::show(hwnd);
                 }
-                if crate::window::shell(hwnd).is_none_or(|s| s.attrs().focusable) {
+                if !suppress && crate::window::shell(hwnd).is_none_or(|s| s.attrs().focusable) {
                     crate::window::set_foreground(hwnd);
                 }
             }
