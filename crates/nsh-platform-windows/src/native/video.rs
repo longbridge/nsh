@@ -290,12 +290,9 @@ impl VideoItem {
         }
     }
 
-    /// Whether the video has already loaded or produced a first frame that
-    /// supersedes any poster.
+    /// Whether the video has produced a first frame that supersedes any poster.
     fn poster_replaced(&self) -> bool {
-        self.status.loaded.get()
-            || self.status.first_frame.get()
-            || self.frame.borrow().as_ref().is_some_and(|f| f.filled)
+        self.status.first_frame.get() || self.frame.borrow().as_ref().is_some_and(|f| f.filled)
     }
 
     /// Applies the completed result of poster request `(serial, poster_serial)`
@@ -3280,7 +3277,9 @@ mod tests {
         assert!(!surface.has_damage());
         assert_eq!(view.changes(), changes_before);
 
-        // 4. LOADEDMETADATA setting status.loaded also rejects a late poster load.
+        // 4. LOADEDMETADATA alone (no first frame yet, e.g. audio-only media or
+        //    slow network decode) keeps accepting in-flight posters and poster
+        //    updates until FIRSTFRAMEREADY arrives.
         item.open(surface, None, None);
         let _ = install_fake_engine(&item, 10.0);
         let mut captured = None;
@@ -3296,12 +3295,49 @@ mod tests {
             0,
         );
         assert!(item.status.loaded.get());
+        assert!(!item.status.first_frame.get());
         let _ = surface.take_damage();
         let changes_before = view.changes();
         done_before_loaded(Ok(solid_poster(80, 40, [0, 0, 255, 255], 1.0)));
+        assert_eq!(
+            item.poster.borrow().as_ref().map(|p| p.frame.size()),
+            Some((80, 40))
+        );
+        assert!(surface.has_damage());
+        assert!(view.changes() > changes_before);
+
+        // Changing poster between LOADEDMETADATA and FIRSTFRAMEREADY works and
+        // still ignores stale loads.
+        let mut captured_mid_a = None;
+        item.show_poster_with(surface, Some("mid-a.png"), |_, _, _, done| {
+            captured_mid_a = Some(done);
+        });
+        let done_mid_a = captured_mid_a.expect("mid-a poster load");
+        let mut captured_mid_b = None;
+        item.show_poster_with(surface, Some("mid-b.png"), |_, _, _, done| {
+            captured_mid_b = Some(done);
+        });
+        let done_mid_b = captured_mid_b.expect("mid-b poster load");
+        done_mid_b(Ok(solid_poster(40, 80, [255, 0, 0, 255], 1.0)));
+        assert_eq!(
+            item.poster.borrow().as_ref().map(|p| p.frame.size()),
+            Some((40, 80))
+        );
+        done_mid_a(Ok(solid_poster(80, 40, [0, 255, 0, 255], 1.0)));
+        assert_eq!(
+            item.poster.borrow().as_ref().map(|p| p.frame.size()),
+            Some((40, 80))
+        );
+
+        // Once FIRSTFRAMEREADY arrives afterwards, the poster is cleared.
+        item.notified(
+            surface,
+            item.serial.get(),
+            MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY.0 as u32,
+            0,
+            0,
+        );
         assert!(item.poster.borrow().is_none());
-        assert!(!surface.has_damage());
-        assert_eq!(view.changes(), changes_before);
 
         item.close();
         // SAFETY: test app host window.
