@@ -1618,10 +1618,6 @@ pub(super) struct Components {
     /// The parents nodes left, or came to from outside the tree, since: for
     /// the watches that follow their elements' placement.
     pub(super) relinked: Vec<NodeId>,
-    /// Subtrees that may carry a placement container across the tree boundary.
-    pub(super) placement_roots: Vec<NodeId>,
-    /// The way down from those to the containers in them.
-    pub(super) placement_marks: super::placement::PlacementMarks,
     /// [`Watches::counts`](crate::element::watch::Watches::counts), read for
     /// each node that comes or goes.
     pub(super) placement_counts: Rc<crate::element::watch::PlacementCounts>,
@@ -1904,8 +1900,6 @@ impl Default for Components {
             flipping: false,
             moved: Vec::new(),
             relinked: Vec::new(),
-            placement_roots: Vec::new(),
-            placement_marks: Default::default(),
             placement_counts,
             lists: FxHashMap::default(),
             environment: Environment::default(),

@@ -47,3 +47,33 @@ test("a toolbar whose first button went takes the focus on the next", async () =
   await app.press("id:focus");
   await app.waitFor("Focused: second");
 });
+
+test("a menu opened again on its way out goes on from the item the key asked for", async () => {
+  for (const [keys, name] of [
+    [["up"], "last"],
+    [["up", "up"], "middle"],
+    [["down"], "first"],
+    [["down", "down"], "middle"],
+  ] as const) {
+    const app = await open("./Reopened.tsx", { platform: "macos", clock: {} });
+    await app.keyboard.press("tab");
+    await app.keyboard.press("up");
+    await app.waitFor("item last");
+    await app.keyboard.press("escape");
+    // Still there, fading out.
+    await app.clock!.runFor(50);
+    for (const key of keys) await app.keyboard.press(key);
+    await app.keyboard.press("enter");
+    await app.waitFor(`Picked: ${name}`);
+  }
+});
+
+test("items made anew in an open menu take no focus once the keys moved on", async () => {
+  const app = await open("./Refreshed.tsx", { platform: "macos" });
+  await app.keyboard.press("tab");
+  for (const key of ["down", "down", "enter"]) await app.keyboard.press(key);
+  await app.waitFor("Picks: middle");
+  // None of the new items has the focus: the keys start from the first.
+  for (const key of ["down", "enter"]) await app.keyboard.press(key);
+  await app.waitFor("Picks: middle first");
+});

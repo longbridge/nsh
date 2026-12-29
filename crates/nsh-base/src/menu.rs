@@ -459,6 +459,37 @@ enum Keyed {
     At(u32, usize),
 }
 
+impl Keyed {
+    /// The level it focuses an item of.
+    fn level(self) -> u32 {
+        match self {
+            Self::First | Self::Last => 0,
+            Self::Submenu(level) | Self::At(level, _) => level,
+        }
+    }
+}
+
+/// Where the keys last moved the focus.
+#[derive(Default)]
+struct Cursor {
+    /// The item they moved it to, until it has it: the keys pressed before
+    /// then go on from it, not from the item the platform still has focused.
+    item: Cell<Option<u64>>,
+    /// What the key that opened a level asked for, until the focus moves on
+    /// or the level's new items come.
+    asked: Cell<Option<Reopened>>,
+}
+
+/// What a key that opened a level asked for ([`Items::ask`]).
+#[derive(Clone, Copy)]
+struct Reopened {
+    how: Keyed,
+    /// The newest item then: one after it came with the opening.
+    last: u64,
+    /// The item from before the opening that got the focus.
+    focused: Option<u64>,
+}
+
 /// What a submenu trigger's keys do while it has the keyboard focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SubmenuKey {
@@ -926,10 +957,8 @@ struct Items {
     pointed: Rc<Cell<Option<u64>>>,
     /// Each open level's scroll view and its offset ([`items_scroll`]).
     scrolls: Rc<RefCell<Vec<LevelScroll>>>,
-    /// The item the keys last moved the focus to, until it has it: the
-    /// keys pressed before then go on from it, not from the item the
-    /// platform still has focused.
-    cursor: Rc<Cell<Option<u64>>>,
+    /// Where the keys last moved the focus.
+    cursor: Rc<Cursor>,
     /// Key moves under way that measure first (a reveal, a page): the
     /// keys pressed meanwhile wait in `queued`, so each acts on where the
     /// one before it left the menu, as the desktops' menus take keys typed
@@ -1009,18 +1038,22 @@ impl Items {
                 let Some(items) = me.borrow().clone() else {
                     return false;
                 };
-                {
+                let same = {
+                    let list = items.list.borrow();
+                    order.iter().enumerate().all(|(at, &i)| at == i)
+                        && list.iter().zip(away).all(|(e, &away)| e.away == away)
+                };
+                if !same {
                     let mut list = items.list.borrow_mut();
-                    let same = order.iter().enumerate().all(|(at, &i)| at == i)
-                        && list.iter().zip(away).all(|(e, &away)| e.away == away);
-                    if same {
-                        return false;
-                    }
                     for (entry, &away) in list.iter_mut().zip(away) {
                         entry.away = away;
                     }
                     let mut taken: Vec<Option<Entry>> = list.drain(..).map(Some).collect();
                     list.extend(order.iter().filter_map(|&i| taken[i].take()));
+                }
+                items.ask_again();
+                if same && items.keyed.get().is_none() {
+                    return false;
                 }
                 items.focus_pending();
                 true
@@ -1035,7 +1068,7 @@ impl Items {
             pending: Rc::new(RefCell::new(None)),
             pointed: Rc::new(Cell::new(None)),
             scrolls: Rc::new(RefCell::new(Vec::new())),
-            cursor: Rc::new(Cell::new(None)),
+            cursor: Rc::default(),
             busy: Rc::new(Cell::new(0)),
             queued: Rc::new(RefCell::new(VecDeque::new())),
             selects: Rc::new(RefCell::new(Vec::new())),
@@ -1051,17 +1084,63 @@ impl Items {
     /// not call its change handler).
     fn focus_pending(&self) {
         if let Some(how) = self.keyed.get() {
-            let (level, start, dir) = match how {
-                Keyed::First => (0, Start::Outside, Dir::Forward),
-                Keyed::Last => (0, Start::Outside, Dir::Backward),
-                Keyed::Submenu(level) => (level, Start::Outside, Dir::Forward),
-                Keyed::At(level, place) => (level, Start::On(place), Dir::Forward),
+            let level = how.level();
+            let (start, dir) = match how {
+                Keyed::First | Keyed::Submenu(_) => (Start::Outside, Dir::Forward),
+                Keyed::Last => (Start::Outside, Dir::Backward),
+                Keyed::At(_, place) => (Start::On(place), Dir::Forward),
             };
+            let asked = self.cursor.asked.get();
             if self.walk_from(level, start, dir, usize::MAX) {
                 self.keyed.replace(None);
+                // Not a list's row, which goes as its list scrolls too.
+                let list = self.list.borrow();
+                let focused = self.cursor.item.get().filter(|&key| {
+                    asked.is_some_and(|a| key <= a.last) && list.iter().any(|e| e.key == key)
+                });
+                let asked = asked.filter(|_| focused.is_some());
+                self.cursor
+                    .asked
+                    .set(asked.map(|a| Reopened { focused, ..a }));
             }
         }
         self.reveal_pending();
+    }
+
+    /// Focuses what `how` names at the end of this round, or once its items
+    /// are there. The order watch does, which knows by then which items are
+    /// in the tree: no layout comes for those still there.
+    fn ask(&self, how: Keyed) {
+        self.cursor.asked.set(Some(Reopened {
+            how,
+            last: self.next.get(),
+            focused: None,
+        }));
+        self.order.invalidate();
+    }
+
+    /// Asks once more when the items of a level opened again come. A popup
+    /// on its way out keeps the children the app gave it, and JS reads them
+    /// again only once it is open again (`lazy`): by then the key that
+    /// opened it has focused one of the old items, which goes with its focus.
+    fn ask_again(&self) {
+        let Some(Reopened {
+            how,
+            last,
+            focused: Some(focused),
+        }) = self.cursor.asked.get()
+        else {
+            return;
+        };
+        let level = how.level();
+        let list = self.list.borrow();
+        let mut there = list.iter().filter(|e| !e.away && e.level == level);
+        if there.clone().any(|e| e.key > last) {
+            self.cursor.asked.set(None);
+            if there.all(|e| e.key != focused) {
+                self.keyed.replace(Some(how));
+            }
+        }
     }
 
     /// The row the keys moved to while its list had not made it: focused
@@ -1095,7 +1174,7 @@ impl Items {
         self.pending.replace(None);
         match budget {
             Err((key, node)) => {
-                self.cursor.set(Some(key));
+                self.cursor.item.set(Some(key));
                 node.focus();
             }
             Ok(budget) => {
@@ -1131,6 +1210,7 @@ impl Items {
     fn walk_from(&self, level: u32, from: Start, dir: Dir, budget: usize) -> bool {
         // The keys move on: the item the pointer is on is no longer theirs.
         self.pointed.set(None);
+        self.cursor.asked.set(None);
         let walk = self.walk(level);
         let n = walk.len;
         if n == 0 {
@@ -1154,7 +1234,7 @@ impl Items {
                         Some((rows, index)) => rows.bring(index, dir),
                         None => self.reveal(level, node),
                     }
-                    self.cursor.set(Some(key));
+                    self.cursor.item.set(Some(key));
                     node.focus();
                     return true;
                 }
@@ -1311,8 +1391,7 @@ impl Items {
     fn focus_keyed(&self, how: Keyed) {
         self.pending.replace(None);
         self.keyed.replace(Some(how));
-        self.order.invalidate();
-        self.focus_pending();
+        self.ask(how);
     }
 
     /// Adds an item of submenu `level` (the item of a [`MenuList`]'s
@@ -1428,7 +1507,7 @@ impl Items {
     /// under a still pointer, which hears no leave): a gone item is no
     /// start, or the keys would go nowhere until the pointer moved.
     fn moved_to(&self) -> Option<u64> {
-        [self.pointed.get(), self.cursor.get()]
+        [self.pointed.get(), self.cursor.item.get()]
             .into_iter()
             .flatten()
             .find(|&key| self.level_of(key).is_some())
@@ -1447,12 +1526,12 @@ impl Items {
     /// moves over the item first to take the keys' place ([`Self::point`]).
     fn press_ahead(&self, key: u64, press: &PressEvent) -> bool {
         let typed = press.clicks == 0 && self.focused.get_untracked() == Some(key);
-        let ahead = self.cursor.get().is_some_and(|c| c != key);
+        let ahead = self.cursor.item.get().is_some_and(|c| c != key);
         if !typed || (self.busy.get() == 0 && !ahead) {
             return false;
         }
         self.in_turn(move |items| {
-            let to = items.cursor.get().unwrap_or(key);
+            let to = items.cursor.item.get().unwrap_or(key);
             let select = items
                 .selects
                 .borrow()
@@ -1483,8 +1562,9 @@ impl Items {
     /// on to the end of the list.
     fn point(&self, key: u64, node: ElementRef) {
         self.pending.replace(None);
-        self.cursor.set(None);
+        self.cursor.item.set(None);
         self.keyed.replace(None);
+        self.cursor.asked.set(None);
         self.pointed.set(Some(key));
         if self.focused.get_untracked() != Some(key) {
             node.focus_in_place();
@@ -1700,11 +1780,12 @@ impl Items {
         effect(move || {
             if focused.get() {
                 // The focus the keys moved here has come.
-                if cursor.get() == Some(key) {
-                    untracked(|| cursor.set(None));
+                if cursor.item.get() == Some(key) {
+                    untracked(|| cursor.item.set(None));
                 }
                 untracked(|| current.set(Some(key)));
             } else if current.get_untracked() == Some(key) {
+                cursor.asked.set(None);
                 untracked(|| current.set(None));
             }
         });
@@ -2129,10 +2210,12 @@ fn surface(
         // Opened by a pointer, the focus goes back where it was instead.
         crate::popup::note_focus_origin(move || open.get(), trigger);
         let tabbed = tabbed.clone();
+        let cursor = items.cursor.clone();
         crate::popup::focus_back_on_close(
             surface_ref,
             move || open.get(),
             move |inside| {
+                cursor.asked.set(None);
                 // A Tab moves the focus on from the trigger wherever the
                 // focus was: in the menu, or outside it in a menu a
                 // pointer opened that the focus never entered.
@@ -2193,8 +2276,11 @@ fn surface(
     if !sheet {
         let items = items.clone();
         effect(move || {
-            if open.get() && keyed.get().is_some() && presence.mounted_untracked() {
-                untracked(|| items.focus_pending());
+            if open.get()
+                && let Some(how) = keyed.get()
+                && presence.mounted_untracked()
+            {
+                items.ask(how);
             }
         });
     }

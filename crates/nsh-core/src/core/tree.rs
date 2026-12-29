@@ -324,10 +324,8 @@ impl<M: TextEngine> Core<M> {
         self.invalidate_column(parent);
         self.selected_texts_changed(parent);
         self.nodes[parent as usize].children[pos] = new_key;
-        let new = &mut self.nodes[new_key as usize];
-        new.parent = parent;
-        let marked = new.positional.has(Positional::PLACEMENT);
-        self.note_arrival(parent, new_key, marked);
+        self.nodes[new_key as usize].parent = parent;
+        self.note_arrival(parent);
         // The placeholder's key is freed below: what the parent settled of
         // its children's positions names the row now.
         self.child_replaced_in_place(parent, old_key, new_key);
@@ -525,9 +523,6 @@ impl<M: TextEngine> Core<M> {
                 .is_some_and(|r| r.held);
         self.list_motion.taken_from = None;
         if old_parent != NO_KEY {
-            if old_parent != parent {
-                self.unlink_placement(child);
-            }
             self.unlink_inner(
                 child,
                 !parent_created,
@@ -568,11 +563,9 @@ impl<M: TextEngine> Core<M> {
             // where it goes (in a text, its block decides again).
             self.set_hidden_in_text(child, false);
         }
-        let node = &mut self.nodes[child as usize];
-        node.parent = parent;
-        if from != parent {
-            let marked = node.positional.has(Positional::PLACEMENT);
-            self.note_arrival(parent, child, marked);
+        self.nodes[child as usize].parent = parent;
+        if from == NO_KEY {
+            self.note_arrival(parent);
         }
         self.group_readers_linked(child, true);
         if child_kind == Kind::Overlay {
@@ -1286,14 +1279,15 @@ impl<M: TextEngine> Core<M> {
             self.status_bar_nodes.retain(|&k| k != key);
         }
         self.orientation_pages.retain(|&(k, _)| k != key);
-        let marked = node.positional.has(Positional::PLACEMENT);
-        if marked {
-            self.components.placement_marks.remove(key);
-            if self.components.placement_counts.watches.get() > 0 {
-                // The elements inside live on by themselves, if they do.
-                let watches = self.components.executor.watches.borrow();
-                watches.dirty_contained(id, None);
-            }
+        if node.positional.has(Positional::PLACEMENT)
+            && self.components.placement_counts.watches.get() > 0
+        {
+            // The elements inside live on by themselves, if they do.
+            self.components
+                .executor
+                .watches
+                .borrow()
+                .dirty_contained(id);
         }
         // Children are released by their own ops (the whole subtree became
         // unreachable in JS); orphan them so they never point at a dead key.
@@ -1302,9 +1296,6 @@ impl<M: TextEngine> Core<M> {
                 && child.parent == key
             {
                 child.parent = NO_KEY;
-                if marked && child.positional.has(Positional::PLACEMENT) {
-                    self.components.placement_roots.push(child.id);
-                }
             }
         }
         if node.states & crate::tailwind::state::FOCUS_WITHIN != 0 {
