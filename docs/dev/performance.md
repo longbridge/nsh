@@ -85,6 +85,13 @@ scenes (`proc_pid_rusage` `RUSAGE_INFO_V4`, medians of 3 runs per animation scen
 348 ms; animation `frame_p95 = 0.58 ms`, `gap_p95 = 8.33 ms`, `over_pct = 0`; scroll `frame_p95 = 1.69 ms`,
 `gap_p95 = 8.34 ms`, `over_pct = 0`).
 
+RichEditor logical caret steps (`nsh-base` `rich_editor/view/controller.rs`, 2026-12-29, Apple M5, against
+`eb705aec5`). Near the end of 65,520 bytes of repeated `demo 中 👩‍💻 `, a single boundary lookup took
+34.97 µs before and 20.31 µs after keeping the converted UTF-16 position (release, median of 21 paired
+runs of 100 alternating left and right lookups). The headless debug `nsh test --trace` commit following
+a key took 290 µs before and 307 µs after (77 arrows per build at the end of 2,048 repetitions, zero ops,
+six mount items and 23 nodes each). The commit timer excludes the preceding key dispatch.
+
 RichEditor tables with a vertical merge (`nsh-base` `rich_editor/tables/map.rs`, 2026-12-26, Linux x86-64,
 Intel Xeon Platinum 8573C, release, against `9253387c7`). In `bench_table_map_rowspans` one cell spans the first
 two rows. The width pass now visits each cell once. Times are per `TableMap::compute`, ten maps per run, medians
