@@ -316,6 +316,11 @@ returns the document with its attribute defaults filled in. `nodes`, `marks` and
 maps to the starter schema's names (`paragraph`, `heading`, `blockquote`, `codeBlock`, `bulletList`,
 `orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`).
 
+Markdown beside Chinese, Japanese and Korean characters reads as in [`TextView`](./text-view.md#the-document):
+`**注意：**请看` is bold up to the colon and stays bold when you export and reimport it, and
+`https://example.com。下一句` links `https://example.com`. Strikethrough takes two tildes (`~~gone~~`). A single one is
+text, as in `1~3天`.
+
 Bold and italic can start together and end at different points. After you export and reimport
 `**_Note_: save**` as Markdown, the whole phrase stays bold and only `Note` stays italic.
 

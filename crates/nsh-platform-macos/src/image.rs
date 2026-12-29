@@ -163,7 +163,9 @@ fn context(surface: &Surface, uri: &str) -> Context {
 /// Has the core loader download with `NSURLSession` ([`UrlSession`]), for
 /// every load of the process (the engine's `svg()` too).
 pub(crate) fn install_transport() {
-    nsh_core::image::loader::set_transport(transport(NSURLSession::sharedSession));
+    nsh_core::image::loader::set_transport(transport(
+        nsh_platform_apple::http_store::shared_session,
+    ));
 }
 
 /// Downloads images in the session `session` returns, with its cookies.

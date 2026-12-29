@@ -167,6 +167,10 @@ describe("the cart", () => {
 启动它，并在它完成渲染且空闲后 resolve。使用 `--target` 时，应用按测试给出的每个选项运行；目标平台无法满足的选项会让
 `open` 以 `ERR_NSH_TEST_UNSUPPORTED` reject，并在消息中指出该选项（见[在真实平台上运行](#在真实平台上运行)）。
 
+headless 运行时，每个应用在系统临时目录中都有自己的数据目录：启动时为空，应用关闭时删除。应用在 `process.dataDir` 和
+`${dataDir}` 下读写的是真实文件；`<Image>` 可以使用其中由 `capabilities.fs.read` 授权的文件（headless 运行只检查授权，
+不加载图片）；应用运行的程序没有指定 `cwd` 时也从这里启动。`platform: "web"` 没有数据目录，与浏览器中一样。
+
 | 选项 | 默认值 | 说明 |
 |---|---|---|
 | `storage` | 空 | `Storage` 初始保存的内容：`{ todos: "[]" }`。 |
@@ -522,7 +526,7 @@ resolve 之后才到，用 `waitFor` 等待它显示的内容。
 |---|---|
 | `ERR_NSH_TEST_NOT_FOUND` | 屏幕上没有视图匹配选择器，或者打开的菜单没有这一项。 |
 | `ERR_NSH_TEST_DISABLED` | 选择器指向的视图已禁用（用户不能滚动的滚动视图、已禁用的菜单项）。 |
-| `ERR_NSH_TEST_COVERED` | `press` 指向的视图上面盖着另一个视图，手指按在那里会按到它（盖住按钮的浮层、滚到底栏下面的行、盖住视图的选区编辑菜单）。视图按 transform 绘制的位置计算，动画中的取当前值：移出屏幕的遮罩不会盖住任何东西。上层视图的[点击区域扩展](./touch-and-gestures.md#点击区域hitslop)同样会盖住下面的视图。输入框被打开的对话框盖住时，`type`、`clear`、`paste` 和 `submit` 也会以它失败。 |
+| `ERR_NSH_TEST_COVERED` | `press` 指向的视图上面盖着另一个视图，手指按在那里会按到它（盖住按钮的浮层、滚到底栏下面的行、盖住视图的选区编辑菜单）。视图按 transform 绘制的位置计算，动画中的取当前值：移出屏幕的遮罩不会盖住任何东西。上层视图的[点击区域扩展](./touch-and-gestures.md#点击区域hitslop)同样会盖住下面的视图。输入框被打开的对话框盖住时，`type`、`clear`、`paste` 和 `submit` 也会以它失败。iOS 的 sheet 停在 `largestUndimmedDetent` 或更低的一档时，只盖住它下面的视图。 |
 | `ETIMEDOUT` | `waitFor` 或 `waitUntil` 超时，或者应用在 `open` 之后没有渲染任何内容。 |
 | `ERR_NSH_TEST_NO_BACK` | `back()` 没有可以返回的地方。 |
 | `ERR_NSH_TEST_UNSUPPORTED` | 使用 `--target` 时，`open` 收到了目标平台无法满足的选项：iOS 和 Android 上的 `width` 或 `height`、桌面或 web 上的手机 `platform`、iOS 或 Android 上的桌面平台或另一种手机的 `platform`、`host.handlers`、`modules`、`urlScheme`、`reservedRegions`。消息会指出是哪一个。不使用 `--target web` 时的 `forward()` 也是如此；使用 `--target` 时，测试用 `clock` 打开的应用还开着时，测试里的 `performance.now()` 也是如此。 |
