@@ -2124,6 +2124,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         }
         MountItem::Keymap(_)
         | MountItem::ProjectStates { .. }
+        | MountItem::Directions(_)
         | MountItem::Overflow { .. }
         | MountItem::AnimationBindings { .. }
         | MountItem::Animation(_) => {}
