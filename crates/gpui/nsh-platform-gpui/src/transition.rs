@@ -150,11 +150,6 @@ pub(crate) fn deleted(view: &NshView) {
     view.state_mut().live = None;
 }
 
-/// The frame a running layout animation of `view` is heading to, if any.
-pub(crate) fn frame_target(view: &NshView) -> Option<Bounds<Points>> {
-    view.state().live.as_ref()?.frame_target()
-}
-
 /// `view`'s frame changed from `old` (the new one is in its state).
 pub(crate) fn frame_changed(
     surface: &Rc<Surface>,

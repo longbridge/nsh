@@ -808,11 +808,12 @@ impl Surface {
     fn apply(self: &Rc<Self>, batch: &MountBatch) {
         let now = self.clock();
         let was_suppressed = self.anim.borrow().animating() && !self.anim_wants_frames();
-        let has_anim_ops = batch
-            .items
-            .iter()
-            .any(|item| matches!(item, MountItem::Animation(_)));
-        if was_suppressed && has_anim_ops {
+        let has_anim_ops = was_suppressed
+            && batch
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::Animation(_)));
+        if has_anim_ops {
             self.anim.borrow_mut().tick(now);
         }
         crate::access::prepare(batch);

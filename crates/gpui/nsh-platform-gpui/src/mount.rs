@@ -11,7 +11,10 @@ use nsh_core::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::{surface::Surface, view::NshView};
+use crate::{
+    surface::Surface,
+    view::{NshView, Placed},
+};
 
 /// Every live view of a surface by node id (the root included).
 ///
@@ -81,6 +84,8 @@ pub(crate) struct Mounter {
     /// Children queued for bulk removal from the same parent during consecutive
     /// `Remove` / `Delete` items, flushed in one $O(N)$ pass per parent.
     pending_unparents: DetachBatch<usize, NshView, NshView>,
+    /// Whose views the last `Frame` items placed.
+    placed: Placed,
 }
 
 /// The batch moves `view`: bars of scroll views in it are placed again once
@@ -105,6 +110,7 @@ impl Mounter {
             stale_values: Vec::new(),
             dirty_sticky: FxHashSet::default(),
             pending_unparents: DetachBatch::new(),
+            placed: Placed::default(),
         }
     }
 
@@ -141,6 +147,7 @@ impl Mounter {
                 }
             }
         }
+        self.placed = Placed::default();
         self.layout_animation = None;
         self.frame_content = None;
         self.carried.clear();
@@ -166,6 +173,9 @@ impl Mounter {
             .flush_before(item, |_, parent, children| {
                 parent.unparent_children(&children)
             });
+        if !matches!(item, MountItem::Frame { .. }) {
+            self.placed = Placed::default();
+        }
         match item {
             MountItem::Create { id, kind } => {
                 let view = NshView::new(*id, *kind);
@@ -271,10 +281,18 @@ impl Mounter {
                     return;
                 }
                 let mut frame = *frame;
-                if view.kind() == ViewKind::Modal {
+                // Compared with where a running layout animation is headed,
+                // not with the in-between frame it shows: a frame set back
+                // to the shown one must still stop the animation.
+                let (kind, old, live, target) = {
+                    let s = view.state();
+                    let target = s.live.as_ref().and_then(|l| l.frame_target());
+                    (s.kind, s.frame, s.live.is_some(), target)
+                };
+                let from = target.unwrap_or(old);
+                if kind == ViewKind::Modal {
                     // Where a modal sits is the platform's (a sheet is a
                     // card inside the window): the core only sizes it.
-                    let old = view.state().frame;
                     (frame.origin.x.0, frame.origin.y.0) = (old.origin.x.0, old.origin.y.0);
                 }
                 let start = frame;
@@ -282,11 +300,7 @@ impl Mounter {
                     frame = carried.shown(start);
                 }
                 let frame = &frame;
-                // Compared with where a running layout animation is headed,
-                // not with the in-between frame it shows: a frame set back
-                // to the shown one must still stop the animation.
-                let target = crate::transition::frame_target(view);
-                if carried.is_none() && target.unwrap_or(view.state().frame) == *frame {
+                if carried.is_none() && from == *frame {
                     // It goes on with the move it took over, its content
                     // following as the batch says.
                     if let Some((_, resize, size)) = content {
@@ -294,26 +308,33 @@ impl Mounter {
                     }
                     return;
                 }
-                let old = std::mem::replace(&mut view.state_mut().frame, *frame);
-                if view.scroll_count() > 0
-                    && (carried.is_some() || view.state().moves_bars(target.unwrap_or(old), *frame))
-                {
+                let moves_bars = {
+                    let mut s = view.state_mut();
+                    s.frame = *frame;
+                    view.scroll_count() > 0 && (carried.is_some() || s.moves_bars(from, *frame))
+                };
+                view.moved_beside(&mut self.placed);
+                // Not the rows of a list that go on along it: a look at each
+                // bar costs more than all the rest here. One at the edge of
+                // the viewport is placed as the list scrolls.
+                if moves_bars && (carried.is_some() || !self.placed.along(view, from, *frame)) {
                     bars_moved(surface, view);
                 }
-                view.moved();
-                crate::transition::frame_changed(
-                    surface,
-                    view,
-                    old,
-                    self.layout_animation.as_ref(),
-                );
+                if live || self.layout_animation.is_some() {
+                    crate::transition::frame_changed(
+                        surface,
+                        view,
+                        old,
+                        self.layout_animation.as_ref(),
+                    );
+                }
                 if let Some(carried) = carried {
                     crate::transition::resume_frame(surface, view, carried, start);
                 }
                 if let Some((_, resize, size)) = content {
                     crate::transition::follow_content(view, resize, size);
                 }
-                match view.kind() {
+                match kind {
                     ViewKind::Stack => crate::navigation::stack_resized(surface, view),
                     ViewKind::Canvas => view.changed(),
                     ViewKind::WebView | ViewKind::Video | ViewKind::Native => {

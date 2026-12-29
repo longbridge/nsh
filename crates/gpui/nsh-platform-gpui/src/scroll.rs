@@ -308,9 +308,14 @@ fn bar_is_off(view: &NshView) -> bool {
 /// The batch moved views that hold scroll views ([`MovedBars`]): the bars
 /// under them go to the edge of what is in sight of their views now.
 pub(crate) fn pin_moved_bars(surface: &Surface) {
-    let moved = surface.moved_bars.borrow_mut().take();
-    pin_bars_under(surface, &moved);
-    surface.moved_bars.borrow_mut().placed(moved);
+    let mut bars = surface.moved_bars.borrow_mut();
+    let moved = bars.take();
+    if !moved.is_empty() {
+        drop(bars);
+        pin_bars_under(surface, &moved);
+        bars = surface.moved_bars.borrow_mut();
+    }
+    bars.placed(moved);
 }
 
 /// A bound value moves a view around a scroll view: the bars are placed once

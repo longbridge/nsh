@@ -307,8 +307,8 @@ impl ViewState {
         extra: Option<nsh_core::transition::Extra>,
     ) -> Option<Mat4> {
         let t = &style.transform;
-        let animated = self.anim.transform.iter().any(Option::is_some);
-        if extra.is_none() && (t.ops().is_empty() || (!animated && t.is_identity())) {
+        let animated = || self.anim.transform.iter().any(Option::is_some);
+        if extra.is_none() && (t.ops().is_empty() || (!animated() && t.is_identity())) {
             return None;
         }
         let (w, h) = (size.width.0, size.height.0);
@@ -407,20 +407,27 @@ impl ViewState {
         self.scale_content(m)
     }
 
-    /// [`ViewState::child_matrix`] once what moves the child or this view
-    /// ends: `Err` with the move of a child that is only placed.
-    fn resting_child(&self, child: &ViewState) -> Result<Mat4, (f32, f32)> {
-        let (f, shift, own) = child.resting_place();
-        let (x, y) = self.child_origin_in(self.resting_frame().size, f, shift);
+    /// [`ViewState::child_matrix`], or at `rest` the one once what moves the
+    /// child or this view ends: `Err` with the move of a child that is only
+    /// placed.
+    fn child_place(&self, child: &ViewState, rest: bool) -> Result<Mat4, (f32, f32)> {
+        let (f, shift, own) = if rest {
+            child.resting_place()
+        } else {
+            (child.frame, child.shift, child.transform())
+        };
+        let (x, y) = self.child_origin_in(self.size_at(rest), f, shift);
         let z = self.child_scale();
-        if z == 1.0 && own.is_none() {
+        let scales = !rest && self.live.is_some();
+        if z == 1.0 && own.is_none() && !scales {
             return Err((x, y));
         }
         let local = Mat4::new().translate(x, y).scale(z, z);
-        Ok(match own {
+        let m = match own {
             Some(t) => Mat4::mul(&t, &local),
             None => local,
-        })
+        };
+        Ok(if scales { self.scale_content(m) } else { m })
     }
 
     /// `m`, a child's transform into its coordinates, then the scale a
@@ -463,6 +470,36 @@ pub(crate) fn a11y_epoch() -> u64 {
 /// Bumps [`a11y_epoch`].
 pub(crate) fn bump_a11y_epoch() {
     A11Y_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
+}
+
+/// The parent of the views a batch placed last ([`NshView::moved_beside`]).
+#[derive(Default)]
+pub(crate) struct Placed {
+    /// Its address, 0 for none.
+    parent: usize,
+    /// [`NshView::scrolls_across`] of its views, once asked.
+    scrolls: Option<Option<bool>>,
+}
+
+impl Placed {
+    /// Whether `view`, just placed, only went on along the scroll view it is a
+    /// row of, `from` one frame `to` another.
+    pub(crate) fn along(
+        &mut self,
+        view: &NshView,
+        from: Bounds<Points>,
+        to: Bounds<Points>,
+    ) -> bool {
+        let across = *self.scrolls.get_or_insert_with(|| view.scrolls_across());
+        across.is_some_and(|across| {
+            from.size == to.size
+                && if across {
+                    from.origin.y == to.origin.y
+                } else {
+                    from.origin.x == to.origin.x
+                }
+        })
+    }
 }
 
 /// The view of one node (a cheap, reference-counted handle).
@@ -546,15 +583,13 @@ impl NshView {
     /// one).
     pub(crate) fn changed(&self) {
         bump_a11y_epoch();
-        let mut node = self.0.clone();
-        loop {
-            let parent = node.parent.borrow().upgrade();
-            match parent {
-                Some(p) => node = p,
-                None => break,
-            }
+        let above = |node: &Node| node.parent.borrow().upgrade();
+        let mut root = above(&self.0);
+        while let Some(parent) = root.as_deref().and_then(above) {
+            root = Some(parent);
         }
-        let invalidate = node.invalidate.borrow().clone();
+        let root = root.as_ref().unwrap_or(&self.0);
+        let invalidate = root.invalidate.borrow().clone();
         if let Some(f) = invalidate {
             f();
         }
@@ -563,6 +598,33 @@ impl NshView {
     /// Its frame, transform or shift changed.
     pub(crate) fn moved(&self) {
         self.changed();
+    }
+
+    /// [`NshView::moved`] of one of the views a batch places one after the
+    /// other: those of one parent, as the rows of a list, ask for a frame once.
+    pub(crate) fn moved_beside(&self, last: &mut Placed) {
+        let parent = {
+            let parent = self.0.parent.borrow();
+            let inside = parent.strong_count() > 0;
+            if inside { parent.as_ptr() as usize } else { 0 }
+        };
+        if parent != 0 && parent == last.parent {
+            bump_a11y_epoch();
+        } else {
+            self.changed();
+            *last = Placed {
+                parent,
+                scrolls: None,
+            };
+        }
+    }
+
+    /// Whether the scroll view it is a row of, itself or its content the
+    /// parent, scrolls across (`Some(true)`) or down; `None` for no row.
+    fn scrolls_across(&self) -> Option<bool> {
+        let across = |v: &NshView| v.state().scroll.as_ref().map(|s| s.horizontal);
+        let parent = self.parent_view()?;
+        across(&parent).or_else(|| across(&parent.parent_view()?))
     }
 
     /// True when it is in a tree with a surface (its root draws).
@@ -841,13 +903,10 @@ impl NshView {
         let mut turned: Option<Mat4> = None;
         let mut view = self.clone();
         while let Some(parent) = view.parent_view() {
-            let local = {
+            let (local, clip) = {
                 let (p, c) = (parent.state(), view.state());
-                if rest {
-                    p.resting_child(&c)
-                } else {
-                    Ok(p.child_matrix(&c))
-                }
+                let clip = p.clips_at(rest).then(|| p.size_at(rest));
+                (p.child_place(&c, rest), clip)
             };
             match (local, &mut turned) {
                 (Err((x, y)), None) => at = (at.0 + x, at.1 + y),
@@ -857,10 +916,6 @@ impl NshView {
                     *m = Some(Mat4::mul(&inner, &local));
                 }
             }
-            let clip = {
-                let p = parent.state();
-                p.clips_at(rest).then(|| p.size_at(rest))
-            };
             if let Some(clip) = clip {
                 let (w, h) = (clip.width.0, clip.height.0);
                 let (mut min, mut max) = ((-at.0, -at.1), (w - at.0, h - at.1));
