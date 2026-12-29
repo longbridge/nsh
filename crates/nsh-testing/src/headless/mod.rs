@@ -1583,6 +1583,10 @@ impl Headless {
         for (id, states) in self.screen.take_restated() {
             self.engine.control().set_states(id, states);
         }
+        if let Some(mut finger) = self.finger.take() {
+            self.finger_batch_applied(&mut finger);
+            self.finger = Some(finger);
+        }
         self.focus_calls(batch, focused);
         self.modals_presented(before);
         self.modals_closed();
@@ -1909,11 +1913,13 @@ impl Headless {
 
     /// Applies the batches that came, without waiting.
     fn drain(&mut self) -> bool {
-        self.tick_held_press();
         let mut applied = false;
         while let Ok(batch) = self.batches.try_recv() {
             self.apply(&batch);
             applied = true;
+        }
+        if !self.exited && self.errors.is_empty() && self.seen.is_empty() {
+            self.tick_held_press();
         }
         self.animator.tick(&mut self.screen);
         self.report_finished();
@@ -1937,10 +1943,28 @@ impl Headless {
 
     fn pump_framing(&mut self, deadline: Instant, may_frame: bool) -> Pumped {
         loop {
-            self.tick_held_press();
             if self.exited {
                 return Pumped::Exited;
             }
+            if !self.seen.is_empty() {
+                return Pumped::Error;
+            }
+            if let Ok(error) = self.errors.try_recv() {
+                self.seen.push(error);
+                return Pumped::Error;
+            }
+            // Apply one queued batch before firing any due held long press so
+            // a removal or responder batch cancels it first while preserving
+            // per-batch observation in `wait_until` and `next_change`.
+            if let Ok(batch) = self.batches.try_recv() {
+                self.apply(&batch);
+                return if self.exited {
+                    Pumped::Exited
+                } else {
+                    Pumped::Batch
+                };
+            }
+            self.tick_held_press();
             // Its closed channels would wake the wait at once until the
             // deadline: the caller's check fails with why.
             if self.engine_stopped() {
@@ -2788,7 +2812,18 @@ impl Headless {
             // its end. The step fails at its check.
             return Pumped::Error;
         }
-        if self.drain() {
+        let applied = self.drain();
+        if let Ok(error) = self.errors.try_recv() {
+            self.seen.push(error);
+            return Pumped::Error;
+        }
+        if !self.seen.is_empty() {
+            return Pumped::Error;
+        }
+        if self.exited {
+            return Pumped::Exited;
+        }
+        if applied {
             return Pumped::Batch;
         }
         crossbeam_channel::select_biased! {

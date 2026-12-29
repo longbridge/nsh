@@ -120,6 +120,12 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Clears the synthetic held-press target window when a held drag ends without
+/// posting an explicit release event (for example after its window closed).
+pub(crate) fn clear_pressed() {
+    PRESSED.set(None);
+}
+
 /// The window a mouse event of `kind` at `at` (a point of `window`'s, from
 /// the bottom left) goes to, and the point there, as the window server
 /// delivers it. A press (and a move) lands where the pointer is: over an
