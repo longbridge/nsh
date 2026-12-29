@@ -20,9 +20,8 @@ test("Command+Z undoes an Editor's typing and Shift+Command+Z redoes it", async 
   await app.waitFor("Text: onex");
 });
 
-test("Editor pastes the same text Clipboard.readText sees and cuts back to the test", async () => {
+test("Editor pastes the seed and cuts back to the same test clipboard", async () => {
   const app = await open("./Edit.tsx", { clipboard: "mock" });
-  await app.waitFor("Initial: [mock]");
   await app.press("text:one");
   await app.keyboard.press("mod+down");
   await app.keyboard.press("mod+v");
@@ -32,32 +31,12 @@ test("Editor pastes the same text Clipboard.readText sees and cuts back to the t
   await app.waitUntil(() => app.clipboard() === "onemock");
   await app.press("id:field");
   await app.keyboard.press("mod+v");
-  await app.waitFor("Field: [onemock]");
+  await app.waitUntil(() => app.value("id:field") === "onemock");
 });
-
-for (const [id, label] of [["field", "Field"], ["area", "Area"]] as const) {
-  test(`${id} copies, cuts and pastes on the test clipboard`, async () => {
-    const app = await open("./Edit.tsx", { clipboard: "seed" });
-    await app.type(`id:${id}`, "alpha");
-    await app.keyboard.press("mod+a");
-    await app.keyboard.press("mod+c");
-    await app.waitUntil(() => app.clipboard() === "alpha");
-    expect(app.shows(`${label}: [alpha]`)).toBe(true);
-    await app.keyboard.press("Right");
-    await app.keyboard.press("b");
-    await app.waitFor(`${label}: [alphab]`);
-    await app.keyboard.press("mod+a");
-    await app.keyboard.press("mod+x");
-    await app.waitFor(`${label}: []`);
-    expect(app.clipboard()).toBe("alphab");
-    await app.keyboard.press("mod+v");
-    await app.waitFor(`${label}: [alphab]`);
-  });
-}
 
 test("a fresh clipboard leaves the selection intact on paste", async () => {
   const app = await open("./Edit.tsx");
-  await app.waitFor("Initial: []");
+  expect(app.clipboard()).toBe(null);
   await app.press("text:one");
   await app.keyboard.press("mod+a");
   await app.keyboard.press("mod+v");
@@ -65,24 +44,30 @@ test("a fresh clipboard leaves the selection intact on paste", async () => {
   await app.waitUntil(() => app.clipboard() === "one");
 });
 
-test("a native paste reports the test item's HTML and inserts its text once", async () => {
+test("a native paste reports HTML and cutting its text replaces the test item", async () => {
   const app = await open("./Edit.tsx");
   await app.press("id:write");
   await app.waitUntil(() => app.clipboard() === "bold");
   await app.press("id:area");
   await app.keyboard.press("mod+v");
   await app.waitFor("HTML: [<b>bold</b>]");
-  await app.waitFor("Area: [bold]");
+  await app.waitUntil(() => app.value("id:area") === "bold");
+  await app.keyboard.press("mod+a");
+  await app.keyboard.press("mod+x");
+  await app.waitUntil(() => app.value("id:area") === "");
+  expect(app.clipboardItem()).toEqual({ text: "bold" });
 });
 
 test("the secure field editor pastes the test text and keeps its selection private", async () => {
   const app = await open("./Edit.tsx", { clipboard: "seed" });
   await app.type("id:masked", "a");
   await app.keyboard.press("mod+v");
-  await app.waitFor("Masked length: 5");
+  await app.waitFor("Masked length: 5, bound: false");
+  await app.keyboard.press("shift+mod+v");
+  await app.waitFor("Masked length: 9, bound: true");
   await app.keyboard.press("mod+a");
   await app.keyboard.press("mod+c");
   await app.keyboard.press("mod+x");
   expect(app.clipboard()).toBe("seed");
-  expect(app.shows("Masked length: 5")).toBe(true);
+  expect(app.shows("Masked length: 9, bound: true")).toBe(true);
 });

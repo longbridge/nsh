@@ -720,12 +720,8 @@ fn hide_status(ui: &RefCell<DevUi>) {
 }
 
 fn error_clipboard(key: u64) -> Option<Arc<dyn nsh_core::clipboard::ClipboardBackend>> {
-    session(key)?
-        .borrow()
-        .view
-        .upgrade()?
-        .surface()
-        .test_clipboard()
+    let view = session(key)?.borrow().view.upgrade()?;
+    view.surface().test_clipboard()
 }
 
 define_class!(

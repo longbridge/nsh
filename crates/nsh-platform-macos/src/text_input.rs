@@ -2798,18 +2798,21 @@ fn copy_input(text_view: &NSTextView, surface: Option<Rc<Surface>>, cut: bool) -
 fn native_paste(text_view: &NSTextView, cx: Option<Ctx>, plain: bool) -> bool {
     let Some(cx) = cx else { return true };
     if let Some(clipboard) = cx.surface.upgrade().and_then(|s| s.test_clipboard()) {
-        if text_view.isEditable() {
-            paste_clipboard(&cx, &*clipboard, plain);
-        }
+        paste_clipboard(text_view, &cx, &*clipboard, plain);
         return false;
     }
     cx.pasting(&NSPasteboard::generalPasteboard())
 }
 
-fn paste_clipboard(cx: &Ctx, clipboard: &dyn nsh_core::clipboard::ClipboardBackend, plain: bool) {
-    let Some((surface, view, input)) = cx.get() else {
+fn paste_clipboard(
+    text_view: &NSTextView,
+    cx: &Ctx,
+    clipboard: &dyn nsh_core::clipboard::ClipboardBackend,
+    plain: bool,
+) {
+    if !text_view.isEditable() {
         return;
-    };
+    }
     let mut paste = nsh_core::PasteEvent::default();
     if let Some(item) = clipboard.item() {
         paste.text = item.text;
@@ -2824,46 +2827,30 @@ fn paste_clipboard(cx: &Ctx, clipboard: &dyn nsh_core::clipboard::ClipboardBacke
     } else {
         return;
     }
-    let insert = input.config.borrow().paste_behavior == nsh_core::PasteBehavior::Insert;
-    let (id, listens) = {
-        let state = view.state();
-        (state.id, state.events.contains(EventKind::Paste))
-    };
-    if listens {
-        let text = (insert && !paste.text.is_empty()).then(|| paste.text.clone());
-        surface.event(id, EventKind::Paste, EventPayload::Paste(Box::new(paste)));
-        if let Some(text) = text {
-            insert_text(&view, &text);
-        }
-    } else if insert && !paste.text.is_empty() {
-        insert_text(&view, &paste.text);
+    if !paste.is_empty() {
+        paste_from(text_view, cx, &paste);
     }
 }
 
-/// Secure fields use AppKit's private field editor, outside define_text_view!.
-/// Never export a password. Paste uses the same test item as ordinary fields.
+/// AppKit owns the password editor, so its actions bypass our NSTextView
+/// overrides. Keep Copy and Cut private and only insert the test's text.
 #[cfg(feature = "dev")]
-pub(crate) fn secure_clipboard_key(window: &objc2_app_kit::NSWindow, key: &str) -> bool {
-    let Some(responder) = window.firstResponder() else {
-        return false;
-    };
+pub(crate) fn secure_clipboard(responder: &NSResponder, paste: bool) -> bool {
     let Some(editor) = responder.downcast_ref::<NSTextView>() else {
-        return false;
+        return responder.downcast_ref::<SecureField>().is_some();
     };
-    if !secure_editor(editor) {
-        return false;
-    }
     let Some(delegate) = editor.delegate() else {
         return false;
     };
-    let Some(cx) = field_ctx_of(ProtocolObject::as_ref(&*delegate)) else {
+    let object: &AnyObject = ProtocolObject::as_ref(&*delegate);
+    let Some(field) = object.downcast_ref::<SecureField>() else {
         return false;
     };
-    let Some(clipboard) = cx.surface.upgrade().and_then(|s| s.test_clipboard()) else {
-        return false;
-    };
-    if key.eq_ignore_ascii_case("v") && editor.isEditable() {
-        paste_clipboard(&cx, &*clipboard, true);
+    if paste
+        && let Some(cx) = field.ivars().get()
+        && let Some(clipboard) = cx.surface.upgrade().and_then(|s| s.test_clipboard())
+    {
+        paste_clipboard(editor, cx, &*clipboard, true);
     }
     true
 }
@@ -2887,7 +2874,7 @@ pub(crate) fn test_paste(
     window: &objc2_app_kit::NSWindow,
     content: &nsh_core::PasteEvent,
 ) -> Result<(), String> {
-    with_focused(window, |text_view, cx| paste_from(text_view, &cx, content))?
+    with_focused(window, |text_view, cx| paste_from(text_view, &cx, content))
 }
 
 /// Runs `f` with the text view that edits the focused input and its
@@ -2960,13 +2947,8 @@ pub(crate) fn test_compose(window: &objc2_app_kit::NSWindow, text: &str) -> Resu
     })
 }
 
-/// [`test_paste`]'s paste into `text_view`, the editor of `cx`.
-#[cfg(feature = "dev")]
-fn paste_from(
-    text_view: &NSTextView,
-    cx: &Ctx,
-    content: &nsh_core::PasteEvent,
-) -> Result<(), String> {
+/// Both explicit test pastes and clipboard actions use this private pasteboard.
+fn paste_from(text_view: &NSTextView, cx: &Ctx, content: &nsh_core::PasteEvent) {
     use objc2_app_kit::{NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting};
     let board = NSPasteboard::pasteboardWithUniqueName();
     board.clearContents();
@@ -3019,7 +3001,6 @@ fn paste_from(
     }
     // SAFETY: NSPasteboard's method; the test's pasteboard is not used again.
     let _: () = unsafe { msg_send![&board, releaseGlobally] };
-    Ok(())
 }
 
 fn area_ctx(area: &TextArea) -> Option<Ctx> {
@@ -6961,10 +6942,14 @@ pub(crate) fn paste(view: &NshView) {
     let Some(editor) = input.editor.borrow().editing() else {
         return;
     };
-    if let Some(clipboard) = input.cx.surface.upgrade().and_then(|s| s.test_clipboard()) {
-        if editor.isEditable() {
-            paste_clipboard(&input.cx, &*clipboard, false);
-        }
+    #[cfg(feature = "dev")]
+    if input
+        .cx
+        .surface
+        .upgrade()
+        .is_some_and(|s| s.test_clipboard().is_some())
+        && secure_clipboard(&editor, true)
+    {
         return;
     }
     // SAFETY: NSText's action method, with no sender.

@@ -181,6 +181,30 @@ fn press(surface: &Rc<Surface>, event: &NSEvent) -> bool {
 /// whether the mounted capture rules consumed it (then no default, menu or
 /// text follows). Called by the monitor and by `NshView::keyDown:`.
 pub(crate) fn key_down(surface: &Surface, event: &NSEvent) -> bool {
+    if capture_key_down(surface, event) {
+        return true;
+    }
+    // A password field keeps the default only after bindings and key capture.
+    #[cfg(feature = "dev")]
+    if event
+        .modifierFlags()
+        .contains(NSEventModifierFlags::Command)
+        && surface.test_clipboard().is_some()
+        && let Some(stroke) = crate::keymap::keystroke(event)
+        && let nsh_core::keymap::Key::Char(key @ ('c' | 'x' | 'v')) = stroke.key
+        && !stroke.modifiers.ctrl
+        && ((!stroke.modifiers.shift && !stroke.modifiers.alt)
+            || (key == 'v' && stroke.modifiers.shift))
+        && let Some(window) = event.window(surface.mtm)
+        && crate::window::root_in(surface, &window).is_some()
+        && let Some(responder) = crate::popup::focus_window(&window).firstResponder()
+    {
+        return crate::text_input::secure_clipboard(&responder, key == 'v');
+    }
+    false
+}
+
+fn capture_key_down(surface: &Surface, event: &NSEvent) -> bool {
     reconcile(surface, event.modifierFlags(), None);
     let Some(view) = focused(surface, event).or_else(|| passing_field(surface, event)) else {
         return false;
