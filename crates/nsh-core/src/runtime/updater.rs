@@ -854,8 +854,8 @@ mod native {
     )]
     struct Archive {
         path: PathBuf,
-        /// Its SHA-256: the release's, or the one a patch makes. `None`: the
-        /// source named none, and there is nothing to check it against.
+        /// Its SHA-256: the release's, or the one a patch makes. Without one
+        /// it does not install.
         sha256: Option<String>,
         /// Its size, when the manifest says it (not for what a patch makes).
         size: Option<u64>,
@@ -2788,11 +2788,12 @@ mod native {
         installation: &nsh_updater::install::Installation,
         archive: &Archive,
     ) -> Result<nsh_updater::install::Staged, String> {
-        match &archive.sha256 {
-            Some(sha256) => installation.stage_verified(&archive.path, sha256, archive.size),
-            None => installation.stage(&archive.path),
-        }
-        .map_err(|e| e.to_string())
+        let Some(sha256) = &archive.sha256 else {
+            return Err("downloaded update has no SHA-256 digest".into());
+        };
+        installation
+            .stage_verified(&archive.path, sha256, archive.size)
+            .map_err(|e| e.to_string())
     }
 
     /// Whether `err` is a cleanly rolled-back Windows lock held solely by this
@@ -3349,7 +3350,7 @@ mod native {
                     host: Arc::new(Channels(Default::default())),
                     available,
                     dir: dir.0.clone(),
-                    archive: RefCell::new(Some(unnamed(archive))),
+                    archive: RefCell::new(Some(named(archive))),
                     installation: installation.clone(),
                 })
             };
@@ -3373,18 +3374,43 @@ mod native {
             assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
         }
 
-        /// An archive whose source names no hash.
+        /// The archive at `path` as a source names it that knows its hash.
         #[cfg(any(
             all(target_os = "linux", not(target_env = "ohos")),
             target_os = "macos",
             windows
         ))]
-        fn unnamed(path: PathBuf) -> Archive {
+        fn named(path: PathBuf) -> Archive {
+            let sha256 = nsh_updater::sha256(&std::fs::read(&path).unwrap());
             Archive {
                 path,
-                sha256: None,
+                sha256: Some(sha256),
                 size: None,
             }
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn an_archive_without_a_hash_does_not_install() {
+            let dir = TempDir::new("no-hash");
+            let root = dir.0.join("Pal");
+            let exe = root.join("Pal.exe");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(&exe, b"1.0.0").unwrap();
+            let path = dir.0.join("v2.zip");
+            write_stored_zip(&path, &[("Pal/Pal.exe", b"2.0.0", 0o100755)]);
+            let installation = nsh_updater::install::Installation::directory(&root, &exe).unwrap();
+
+            let mut archive = named(path);
+            assert!(stage(&installation, &archive).is_ok());
+            archive.sha256 = None;
+            let err = stage(&installation, &archive).unwrap_err();
+            assert!(err.contains("SHA-256"), "{err}");
+            assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
         }
 
         /// Serves the files of a release by their URLs.
@@ -3575,7 +3601,7 @@ mod native {
                 host: Arc::new(Channels(Default::default())),
                 available,
                 dir: dir.0.clone(),
-                archive: RefCell::new(Some(unnamed(archive_v2.clone()))),
+                archive: RefCell::new(Some(named(archive_v2.clone()))),
                 installation,
             }));
 
@@ -3691,7 +3717,7 @@ mod native {
                     host: Arc::new(Channels(Default::default())),
                     available,
                     dir: dir.0.clone(),
-                    archive: RefCell::new(Some(unnamed(archive))),
+                    archive: RefCell::new(Some(named(archive))),
                     installation: installation.clone(),
                 })
             };
