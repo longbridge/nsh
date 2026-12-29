@@ -431,7 +431,7 @@ pub(crate) fn ensure_linker(os: Os, kit: &Path) -> anyhow::Result<()> {
     if linker.is_file() {
         return Ok(());
     }
-    crate::component::ensure(&root, component, &linker)
+    crate::component::ensure_optional(&root, component, &linker)
 }
 
 /// The linker: the kit's own, else a shared distribution linker (iOS reuses

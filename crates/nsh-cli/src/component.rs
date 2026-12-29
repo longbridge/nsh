@@ -280,6 +280,34 @@ pub(crate) fn ensure(root: &Path, name: &str, missing: &Path) -> anyhow::Result<
     Ok(())
 }
 
+/// [`ensure`] for a component whose command does without it (what makes a
+/// package smaller): an error rather than an update of nsh or, offline, a
+/// download. A release that has another build's is asked once per nsh, not
+/// for each package.
+pub(crate) fn ensure_optional(root: &Path, name: &str, missing: &Path) -> anyhow::Result<()> {
+    let component = Component::named(name)?;
+    if component.current(root) && missing.exists() {
+        return Ok(());
+    }
+    if crate::rust_app::is_offline() {
+        bail!("the component `{name}` of this nsh is not installed, and this build is offline");
+    }
+    let refused = component.record(root).with_extension("other-build");
+    if fs::read_to_string(&refused).is_ok_and(|by| by == env!("NSH_GIT_SHA")) {
+        bail!("the release's `{name}` was built by another nsh: run `nsh upgrade`");
+    }
+    ui::note(format!(
+        "{} is not installed for this nsh: adding it (`nsh component add {name}`)",
+        component.what
+    ));
+    let added = add(root, component);
+    if added.as_ref().is_err_and(|e| e.is::<OtherBuild>()) {
+        let _ = fs::create_dir_all(root.join("components"));
+        let _ = fs::write(&refused, env!("NSH_GIT_SHA"));
+    }
+    added
+}
+
 /// The components installed in the distribution at `root`.
 pub(crate) fn installed(root: &Path) -> Vec<&'static str> {
     COMPONENTS
@@ -585,6 +613,21 @@ mod tests {
         assert!(!in_runtime(&root, &root.join("bin")));
         assert!(!in_runtime(&root, &root.join("runtime-other")));
         assert!(!in_runtime(&root, &root.join("runtime/missing")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Without a download: this test has no network to ask.
+    #[test]
+    fn a_component_of_another_build_is_asked_for_once() {
+        let root = temp("refused");
+        let kits = root.join("runtime/android/release/link");
+        let refused = root.join("components/android-link-kit.other-build");
+        fs::create_dir_all(root.join("components")).unwrap();
+        fs::write(&refused, env!("NSH_GIT_SHA")).unwrap();
+        let error = ensure_optional(&root, "android-link-kit", &kits).unwrap_err();
+        assert!(error.to_string().contains("nsh upgrade"), "{error:#}");
+        // Neither installed nor an earlier release's.
+        assert!(installed(&root).is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 

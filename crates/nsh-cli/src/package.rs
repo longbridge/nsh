@@ -3367,10 +3367,9 @@ fn link_android_libraries(
     abis: &[String],
 ) -> Option<PathBuf> {
     use crate::runner_link::{self, Os};
-    if options.development || crate::rust_app::current().is_some() {
+    if options.development {
         return None;
     }
-    let uses = built.native_use.as_ref()?;
     let nsh_dir = nsh_bundler::app_dir::config_dir_of(options.entry).join(".nsh/android");
     // No library of an earlier package, of other ABIs or parts, nor symbols
     // that are not this package's.
@@ -3387,13 +3386,10 @@ fn link_android_libraries(
             "could not remove an earlier package's library: {e:#}"
         ));
     }
-    if !runner_link::links_android() {
-        ui::warn(
-            "this machine has no linker for Android, so the app has the prebuilt library, with every part: \
-             install the NDK or Rust for a smaller package",
-        );
+    if crate::rust_app::current().is_some() {
         return None;
     }
+    let uses = built.native_use.as_ref()?;
     let kits = match runtime::android_link_kits(prebuilt) {
         Ok(kits) => kits?,
         Err(e) => {

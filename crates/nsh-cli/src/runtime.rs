@@ -330,10 +330,18 @@ fn prebuilt_android(dev: bool, abis: &[String], dex_only: bool) -> anyhow::Resul
 /// yet; `None` for a runtime made without them.
 pub(crate) fn android_link_kits(prebuilt: &Path) -> anyhow::Result<Option<PathBuf>> {
     let kits = prebuilt.join("link");
-    let in_distribution = env::var_os("NSH_RUNTIME").is_none()
-        && crate::component::distribution_of(prebuilt).is_some();
-    if in_distribution && !(kits.is_dir() && distribution_current("android-link-kit")) {
-        add_component("android-link-kit", &kits)?;
+    let distribution = match env::var_os("NSH_RUNTIME") {
+        Some(_) => None,
+        None => crate::component::distribution_of(prebuilt),
+    };
+    if let Some(root) = distribution
+        && !(kits.is_dir() && distribution_current("android-link-kit"))
+    {
+        // No download of what this machine could not link.
+        if !crate::runner_link::links_android() {
+            bail!("this machine has no linker for Android: install the NDK or Rust");
+        }
+        crate::component::ensure_optional(&root, "android-link-kit", &kits)?;
     }
     Ok(kits.is_dir().then_some(kits))
 }

@@ -231,14 +231,14 @@ pub(crate) fn build(
         None => root().join("target/android").join(variant),
     };
     if !dex_only {
+        let kits = out.join("link");
+        // `nsh package` would link an app from a kit of older sources.
+        if !link_kits && kits.exists() {
+            fs::remove_dir_all(&kits)?;
+        }
         for abi in abis {
             let triple = triple(abi)?;
-            let kit = out.join("link").join(abi);
-            // `nsh package` would link an app from a kit of older sources.
-            if !link_kits && kit.exists() {
-                fs::remove_dir_all(&kit)?;
-            }
-            let kit = link_kits.then_some(kit);
+            let kit = link_kits.then(|| kits.join(abi));
             let so = match &kit {
                 Some(kit) => cargo_lib_with_kit(&sdk, triple, abi, kit)?,
                 None => cargo_lib(&sdk, triple, abi, release, dev, runtime)?,
@@ -593,15 +593,12 @@ fn cargo_lib_with_kit(sdk: &Sdk, triple: &str, abi: &str, kit: &Path) -> anyhow:
     let library = built.join("libnsh.so");
     let link_args = built.join("libnsh.link-args.txt");
     // Only rustc prints the link's arguments, and Cargo runs it again for new
-    // arguments, not for a file that is gone. A build with nothing to do
-    // leaves them, and the objects they name, as the last one wrote them.
-    let stamp = built.join("libnsh.link-kit-stamp");
-    if !(link_args.exists() && stamp.exists()) {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-        fs::create_dir_all(&built)?;
-        fs::write(&stamp, now.as_nanos().to_string())?;
+    // arguments, not for a library or a file that is gone: these are new each
+    // time, so the library, its objects and the file are of one build.
+    let build = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    if link_args.exists() {
+        fs::remove_file(&link_args)?;
     }
-    let stamp = fs::read_to_string(&stamp)?;
     let mut cmd = ndk_cargo(sdk, triple, "rustc");
     // `--config` wins over the release workflow's `CARGO_PROFILE_RELEASE_*`.
     cmd.args(["--release", "-p", "nsh-platform-android", "--lib"])
@@ -611,7 +608,7 @@ fn cargo_lib_with_kit(sdk: &Sdk, triple: &str, abi: &str, kit: &Path) -> anyhow:
         .args(["--config", "profile.release.codegen-units=1"])
         .args(["--", "-C", "save-temps", "--print"])
         .arg(format!("link-args={}", link_args.display()))
-        .args(["--cfg", &format!("nsh_link_kit=\"{stamp}\"")]);
+        .args(["--cfg", &format!("nsh_link_kit=\"{}\"", build.as_nanos())]);
     term::cargo(&mut cmd, &format!("libnsh.so for {abi}"))?;
     let step = term::Step::start(format!("making the link kit for {abi}"));
     term::run(
@@ -620,11 +617,7 @@ fn cargo_lib_with_kit(sdk: &Sdk, triple: &str, abi: &str, kit: &Path) -> anyhow:
             .arg(&link_args)
             .arg(sdk.toolchain().join("bin/llvm-ar"))
             .arg(kit),
-    )
-    .inspect_err(|_| {
-        // An object they name may be gone: the next build makes them again.
-        let _ = fs::remove_file(&link_args);
-    })?;
+    )?;
     step.done(format!("made the link kit for {abi}"));
     Ok(library)
 }
