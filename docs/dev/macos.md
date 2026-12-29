@@ -1310,23 +1310,31 @@ Move and Link operations are refused, including at `prepareForDragOperation:`.
 
 ## Fast paths, startup, and memory
 
-- **ASCII text fast path & glyph-stamp rasterizer (`text/ascii.rs`, `text/raster.rs`)**: single-line printable-ASCII
-  labels and simple-word (`[A-Za-z0-9 ]`) natural-line-height paragraphs calibrate per-character advances, pair
-  kerning/tracking deltas, baseline, and line step lazily from CoreText once per `FontKey` (rejecting ligatures such as
-  `fi`/`fl` to fall back cleanly to CoreText). Off-thread rasterization blits tight-cropped CoreGraphics-rendered BGRA
-  glyph stamps (`AsciiStampAtlas`, 4 quarter-pixel horizontal phases, thread-local atlas cache, vectorized
-  `copy_nonoverlapping` for disjoint glyphs) directly into locked IOSurfaces without creating `CGBitmapContext` or
-  calling `CTLineDraw`. `CoreTextEngine::prepare_batch` uses GCD `DispatchQueue::apply_f` instead of per-frame
-  `std::thread::scope` OS thread spawning.
-- **IOSurface pool sizing (`text/raster.rs`)**: `Atlas::pack` reuses pooled surfaces via `Pool::take_fit` (up to `1.25×`
-  height headroom) rather than exact height matching, and `POOL_BYTES` is capped at 16 MiB so animating grids and
-  resized/zoomed paragraphs keep bounded IOSurface memory.
-- **Leaf layers, ViewStyle fast paths, and lazy accessibility (`view.rs`, `mount.rs`, `access.rs`)**: `NshView::place()`
-  skips `-[NSView setFrame:]` and non-leaf layout work for leaf layers (recording geometry in `Ivars::ns_frame`, read by
-  `view_frame()` including `access::frame`, and syncing `NSView::setFrame:` if a leaf is materialized back into the view
-  hierarchy). `MountItem::ViewStyle` fast-paths transform/opacity-only and leaf background-only updates,
-  `NshView::sharpen()` short-circuits when quantized `raster_zoom` is unchanged across unscaled leaves, and
-  `access::text_changed` defers `AccessState`/`Spec` creation while no AX client has queried and no live regions exist.
+- **ASCII text fast path, glyph-stamp rasterizer & parallel CoreText (`text/ascii.rs`, `text.rs`, `text/raster.rs`)**:
+  single-line printable-ASCII labels and simple-word (`[A-Za-z0-9 ]`) natural-line-height paragraphs calibrate
+  per-character advances, pair kerning/tracking deltas, baseline, and line step lazily from CoreText once per `FontKey`
+  (rejecting ligatures such as `fi`/`fl` to fall back cleanly to CoreText). Off-thread rasterization blits
+  tight-cropped CoreGraphics-rendered BGRA glyph stamps (`AsciiStampAtlas`, 4 quarter-pixel horizontal phases,
+  thread-local atlas cache, inline 64/32-bit copy for short disjoint scanlines) directly into locked IOSurfaces without
+  creating `CGBitmapContext` or calling `CTLineDraw`, parallelizing large ASCII batches (`>= 384` items) and heavy
+  non-ASCII paragraphs (by pixel area) across warm GCD threads. `CoreTextEngine::prepare_batch_for_widths` uses GCD
+  `DispatchQueue::apply_f` (up to 8 threads) to shape and pre-measure non-ASCII/long paragraphs at known layout widths
+  in parallel so `CoreTextEngine::measure()` hits the cached `CTFrame` in O(1).
+- **IOSurface pool sizing & off-screen culling (`text/raster.rs`)**: `Atlas::pack` reuses pooled surfaces via
+  `Pool::take_fit` (up to `1.25×` height headroom) rather than exact height matching, `POOL_BYTES` is capped at 24 MiB
+  (fitting triple-buffered Retina atlases without kernel allocation thrashing while keeping bounded memory), and
+  `State::off_screen` returns early when `clips` is empty.
+- **Leaf layers, ViewStyle/Text fast paths, display-link grace, and lazy accessibility (`view.rs`, `mount.rs`,
+  `text.rs`, `surface.rs`, `access.rs`)**: `NshView::place()` skips `-[NSView setFrame:]` and non-leaf layout work for
+  leaf layers (recording geometry in `Ivars::ns_frame`, read by `view_frame()` including `access::frame`, and syncing
+  `NSView::setFrame:` if a leaf is materialized back into the view hierarchy). `MountItem::ViewStyle` fast-paths
+  transform/opacity-only and leaf background-only updates; `text::set` mutates non-selectable `DrawnText` in place
+  without heap churn or redundant `view.restyle()`; `MountItem::Text` gates `transition::text_changed` on
+  `live`/`transition`; `NshView::{redraw,content_layer,moved}` skip canvas/decor/container work for leaf texts;
+  `NshView::sharpen()` short-circuits when quantized `raster_zoom` is unchanged across unscaled leaves; `Surface` keeps
+  `CADisplayLink` unpaused for 2 ticks (`js_frame_grace`) after dispatching `js_frame` so active `next_frame`/`rAF`
+  loops do not reset ProMotion cadence every frame; and `access::text_changed` defers `AccessState`/`Spec` creation
+  while no AX client has queried and no live regions exist.
 - **Deferred startup & pure-Rust binary size (`app.rs`, `chrome.rs`)**: standalone `run_app` defers `register_services`
   and `show_standard_menu` (when the app has not installed a custom menu) to a post-launch main-queue turn in
   `applicationDidFinishLaunching:`. When `#[cfg(not(feature = "js"))]`, `ui_sets()` defaults to `Vec::new()` because

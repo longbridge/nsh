@@ -705,18 +705,34 @@ unsafe impl Sync for CoreTextEngine {}
 /// The most threads [`TextEngine::prepare_batch`] prepares texts on: past
 /// a few, the locks on the caches and CoreText's own locks take back what
 /// another thread gives.
-const PREPARE_THREADS: usize = 4;
+const PREPARE_THREADS: usize = 8;
 /// The fewest texts a batch has before [`TextEngine::prepare_batch`] uses
 /// threads at all, and the fewest a thread is given: below these a thread
 /// costs more than it saves.
 const PREPARE_BATCH_MIN: usize = 32;
 const PREPARE_MIN_PER_THREAD: usize = 8;
 
-/// Prepares `texts` one after another on this thread.
-fn prepare_each(engine: &CoreTextEngine, texts: &[PrepareRequest<'_>]) -> Vec<Prepared> {
+/// Prepares `texts` one after another on this thread, optionally pre-measuring
+/// non-ASCII paragraphs at hinted widths so `measure()` and `layout()` hit the
+/// cached `CTFrame` without serial line breaking on the engine thread.
+fn prepare_each(
+    engine: &CoreTextEngine,
+    texts: &[PrepareRequest<'_>],
+    widths: Option<&[Option<Points>]>,
+) -> Vec<Prepared> {
     texts
         .iter()
-        .map(|t| engine.prepare_with(t.text, t.alignments, t.options))
+        .enumerate()
+        .map(|(i, t)| {
+            let prepared = engine.prepare_with(t.text, t.alignments, t.options);
+            if let Some(Some(w)) = widths.and_then(|ws| ws.get(i))
+                && prepared.as_ascii().is_none()
+                && prepared.as_core().max_lines == 0
+            {
+                let _ = engine.measure(&prepared, Some(*w));
+            }
+            prepared
+        })
         .collect()
 }
 
@@ -726,6 +742,77 @@ const WHOLE: CFRange = CFRange {
 };
 
 impl CoreTextEngine {
+    /// Shared parallel batch preparation across GCD's warm worker pool.
+    fn prepare_batch_impl(
+        &self,
+        texts: &[PrepareRequest<'_>],
+        widths: Option<&[Option<Points>]>,
+    ) -> Vec<Prepared> {
+        // Fast ASCII labels take ~100ns each; skip waking GCD threads when the
+        // batch consists mostly of short single-span ASCII texts. Conversely,
+        // even a small batch (2-12 items) of long or multi-script/emoji
+        // paragraphs spends ~1-2ms each in CoreText shaping and line breaking,
+        // so spreading across GCD's warm thread pool cuts latency dramatically.
+        let mut non_ascii_count = 0usize;
+        let mut non_ascii_bytes = 0usize;
+        for t in texts {
+            if t.text.spans.len() != 1 || t.text.text.len() > 256 || !t.text.text.is_ascii() {
+                non_ascii_count += 1;
+                non_ascii_bytes += t.text.text.len();
+            }
+        }
+        let count_threads = if non_ascii_count >= PREPARE_BATCH_MIN {
+            texts.len() / PREPARE_MIN_PER_THREAD
+        } else {
+            1
+        };
+        let heavy_threads = if texts.len() >= 2 && non_ascii_bytes >= 512 {
+            (non_ascii_bytes / 256).min(texts.len())
+        } else {
+            1
+        };
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(PREPARE_THREADS)
+            .min(count_threads.max(heavy_threads))
+            .max(1);
+        if threads <= 1 {
+            return prepare_each(self, texts, None);
+        }
+        // Dispatch across GCD's warm worker pool instead of spawning fresh OS
+        // threads per frame. Each slice runs inside its own autorelease pool.
+        let len = texts.len();
+        let parts: Vec<Mutex<Vec<Prepared>>> = (0..threads).map(|_| Mutex::default()).collect();
+        let work = |i: usize| {
+            let start = i * len / threads;
+            let end = (i + 1) * len / threads;
+            let chunk = &texts[start..end];
+            let w_chunk = widths.map(|ws| &ws[start..end]);
+            let part = objc2::rc::autoreleasepool(|_| prepare_each(self, chunk, w_chunk));
+            *parts[i].lock().unwrap_or_else(|e| e.into_inner()) = part;
+        };
+        let work_ref: &(dyn Fn(usize) + Sync) = &work;
+        unsafe extern "C-unwind" fn run(context: *mut std::ffi::c_void, i: usize) {
+            // SAFETY: `context` points to `work_ref`, live until `apply_f` returns.
+            let work = unsafe { &*context.cast::<&(dyn Fn(usize) + Sync)>() };
+            work(i);
+        }
+        // SAFETY: `apply_f` completes all `threads` invocations before returning.
+        unsafe {
+            dispatch2::DispatchQueue::apply_f(
+                threads,
+                None,
+                (&raw const work_ref).cast_mut().cast(),
+                run,
+            );
+        }
+        let mut prepared = Vec::with_capacity(len);
+        for part in parts {
+            prepared.extend(part.into_inner().unwrap_or_else(|e| e.into_inner()));
+        }
+        prepared
+    }
+
     /// An engine laying texts out for the screen `scale` follows.
     pub(crate) fn on_screen(scale: DeviceScale) -> Self {
         Self {
@@ -1988,53 +2075,15 @@ impl TextEngine for CoreTextEngine {
     /// drained as it ends, so what AppKit autoreleases there (a font it makes)
     /// does not outlive it.
     fn prepare_batch(&self, texts: &[PrepareRequest<'_>]) -> Vec<Prepared> {
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(PREPARE_THREADS)
-            .min(texts.len() / PREPARE_MIN_PER_THREAD);
-        if texts.len() < PREPARE_BATCH_MIN || threads <= 1 {
-            return prepare_each(self, texts);
-        }
-        // Fast ASCII labels take ~100ns each; skip waking GCD threads when the
-        // batch consists mostly of short single-span ASCII texts.
-        let non_ascii_est = texts
-            .iter()
-            .filter(|t| {
-                t.text.spans.len() != 1 || t.text.text.len() > 256 || !t.text.text.is_ascii()
-            })
-            .count();
-        if non_ascii_est < PREPARE_BATCH_MIN {
-            return prepare_each(self, texts);
-        }
-        // Dispatch across GCD's warm worker pool instead of spawning fresh OS
-        // threads per frame. Each slice runs inside its own autorelease pool.
-        let len = texts.len();
-        let parts: Vec<Mutex<Vec<Prepared>>> = (0..threads).map(|_| Mutex::default()).collect();
-        let work = |i: usize| {
-            let chunk = &texts[i * len / threads..(i + 1) * len / threads];
-            let part = objc2::rc::autoreleasepool(|_| prepare_each(self, chunk));
-            *parts[i].lock().unwrap_or_else(|e| e.into_inner()) = part;
-        };
-        let work_ref: &(dyn Fn(usize) + Sync) = &work;
-        unsafe extern "C-unwind" fn run(context: *mut std::ffi::c_void, i: usize) {
-            // SAFETY: `context` points to `work_ref`, live until `apply_f` returns.
-            let work = unsafe { &*context.cast::<&(dyn Fn(usize) + Sync)>() };
-            work(i);
-        }
-        // SAFETY: `apply_f` completes all `threads` invocations before returning.
-        unsafe {
-            dispatch2::DispatchQueue::apply_f(
-                threads,
-                None,
-                (&raw const work_ref).cast_mut().cast(),
-                run,
-            );
-        }
-        let mut prepared = Vec::with_capacity(len);
-        for part in parts {
-            prepared.extend(part.into_inner().unwrap_or_else(|e| e.into_inner()));
-        }
-        prepared
+        self.prepare_batch_impl(texts, None)
+    }
+
+    fn prepare_batch_for_widths(
+        &self,
+        texts: &[PrepareRequest<'_>],
+        widths: &[Option<Points>],
+    ) -> Vec<Prepared> {
+        self.prepare_batch_impl(texts, Some(widths))
     }
 
     fn prepare(&self, text: &AttributedText) -> Prepared {
@@ -2070,6 +2119,12 @@ impl TextEngine for CoreTextEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let width = max_width.map_or(CGFloat::MAX, |w| w.0 as CGFloat);
+        if prepared.max_lines == 0
+            && let Some(m) = &typesetting.measured
+            && m.width == width.min(MEASURE_WIDTH)
+        {
+            return Size::new(Points(m.size.width as f32), Points(m.size.height as f32));
+        }
         let whole = prepared.frame_of_label(width);
         let last = (prepared.max_lines > 0 && whole.is_none())
             .then(|| prepared.last_line(prepared.max_lines, width));
@@ -2803,6 +2858,25 @@ pub(crate) fn set(
     content: nsh_core::Bounds<nsh_core::Points>,
     raster: Option<raster::Raster>,
 ) {
+    {
+        let mut state = view.state_mut();
+        if let Some(drawn) = state.text.as_deref_mut()
+            && !drawn.text.is_selectable()
+            && !text.is_selectable()
+            && drawn.selection.is_none()
+            && !drawn.has_selection_layer()
+            && drawn.area_range.get().is_none()
+        {
+            // Fast path: updating an already-drawn non-selectable text in place
+            // avoids freeing/reallocating `Box<DrawnText>` and running a no-op
+            // `view.restyle()` / `decor::apply()` on every cell per frame.
+            drawn.text = text.clone();
+            drawn.layout = layout.clone();
+            drawn.content = content;
+            drawn.raster.set(raster);
+            return;
+        }
+    }
     let mut old = view.state_mut().text.take();
     let was = old.as_ref().is_some_and(|o| o.text.is_selectable());
     let cut = old.as_ref().is_some_and(|o| o.cut.get());

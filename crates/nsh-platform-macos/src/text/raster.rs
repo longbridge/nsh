@@ -332,6 +332,9 @@ impl State {
     /// [`OFFSCREEN_MARGIN`]) of some clipping ancestor. Returns `false`
     /// conservatively whenever geometry is incomplete, zoomed, or transformed.
     fn off_screen(&self, id: NodeId) -> bool {
+        if self.clips.is_empty() {
+            return false;
+        }
         let Some(&frame) = self.frames.get(&id) else {
             return false;
         };
@@ -887,14 +890,40 @@ fn paint_all(
                 .is_some_and(|l| l.ascii_fast().is_some())
     });
     let effective_per_thread = if all_ascii {
-        per_thread.max(1024)
+        per_thread.max(384)
     } else {
         per_thread
+    };
+    let count_threads = targets.len().div_ceil(effective_per_thread);
+    // Large non-ASCII paragraphs (CJK/bidi/emoji) spend ~0.5-1.5ms each in
+    // CoreText/CoreGraphics, so even a small batch (e.g. 4-12 paragraphs)
+    // benefits strongly from spreading across warm GCD threads.
+    let area_threads = if !all_ascii && targets.len() >= 2 && per_thread <= PER_THREAD {
+        let heavy_pixels: usize = targets
+            .iter()
+            .filter(|t| {
+                t.job.text.shadow.is_some()
+                    || t.job.text.has_backgrounds()
+                    || !t
+                        .job
+                        .layout
+                        .downcast::<CoreTextLayout>()
+                        .is_some_and(|l| l.ascii_fast().is_some())
+            })
+            .map(|t| t.job.pixels(scale).map_or(0, |(w, h)| w * h))
+            .sum();
+        if heavy_pixels >= 200_000 {
+            (heavy_pixels / 100_000).min(targets.len())
+        } else {
+            1
+        }
+    } else {
+        1
     };
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(MAX_THREADS)
-        .min(targets.len().div_ceil(effective_per_thread))
+        .min(count_threads.max(area_threads))
         .max(1);
     let mut rasters = FxHashMap::default();
     if threads == 1 {
@@ -1524,8 +1553,9 @@ static POOL: Pool = Pool::new();
 const POOL_PER_SIZE: usize = 64;
 
 /// At most this many bytes of surfaces are kept to be reused; past it, the
-/// least recently used free ones are let go.
-const POOL_BYTES: usize = 16 << 20;
+/// least recently used free ones are let go. Fits triple-buffered full-width
+/// Retina atlases without kernel surface thrashing while bounding idle footprint.
+const POOL_BYTES: usize = 24 << 20;
 
 /// How long no batch comes before the pool marks the surfaces nothing shows
 /// volatile: time for the main thread to apply the last batch and for the

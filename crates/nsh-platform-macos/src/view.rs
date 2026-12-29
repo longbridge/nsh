@@ -4045,7 +4045,7 @@ impl NshView {
     /// Draws its content (text, canvas) again, if it draws any.
     pub(crate) fn redraw(&self) {
         // A canvas shown as tiles has no content layer.
-        if crate::canvas::tiles::update(self, true) {
+        if self.kind() == ViewKind::Canvas && crate::canvas::tiles::update(self, true) {
             self.clear_content_layers();
             return;
         }
@@ -4211,7 +4211,9 @@ impl NshView {
                     layer.setContentsScale(self.content_scale(bounds.size));
                 }
             }
-            self.clip_content(&layer);
+            if self.kind() != ViewKind::Text {
+                self.clip_content(&layer);
+            }
             return Some((layer, frame_changed));
         }
         let host = self.with_body(NSView::layer)?;
@@ -4913,8 +4915,10 @@ impl NshView {
         // Where it was shows anew to a backdrop over it.
         crate::shader::ui_changing(self);
         self.place();
-        crate::decor::apply(self);
-        self.scale_content();
+        if !self.is_leaf_layer() {
+            crate::decor::apply(self);
+            self.scale_content();
+        }
         crate::shader::ui_changed(self);
     }
 

@@ -1803,6 +1803,19 @@ pub trait TextEngine {
             .collect()
     }
 
+    /// Prepares several texts and optionally pre-measures each at a hinted
+    /// maximum width (`widths[i]`), letting parallel engines run both shaping
+    /// and line breaking across worker threads before layout.
+    #[doc(hidden)]
+    fn prepare_batch_for_widths(
+        &self,
+        texts: &[PrepareRequest<'_>],
+        widths: &[Option<Points>],
+    ) -> Vec<Self::Prepared> {
+        let _ = widths;
+        self.prepare_batch(texts)
+    }
+
     /// Whether a layout prepares the texts it has never laid out all at
     /// once with [`Self::prepare_batch`] before measuring, rather than each
     /// on its first measurement. Worth it where preparing (shaping) is the
@@ -1996,6 +2009,14 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
 
     fn prepare_batch(&self, texts: &[PrepareRequest<'_>]) -> Vec<Self::Prepared> {
         (**self).prepare_batch(texts)
+    }
+
+    fn prepare_batch_for_widths(
+        &self,
+        texts: &[PrepareRequest<'_>],
+        widths: &[Option<Points>],
+    ) -> Vec<Self::Prepared> {
+        (**self).prepare_batch_for_widths(texts, widths)
     }
 
     fn prepares_in_batches(&self) -> bool {

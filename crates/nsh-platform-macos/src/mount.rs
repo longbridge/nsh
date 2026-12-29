@@ -1145,7 +1145,14 @@ impl Mounter {
             } => {
                 let raster = self.rasters.take(*id, text, layout);
                 if let Some(view) = self.get(*id) {
-                    let old = view.state().text.as_ref().map(|t| t.text.clone());
+                    let old = {
+                        let s = view.state();
+                        let needs_transition = s.live.is_some()
+                            || s.style.as_deref().is_some_and(|st| st.transition.is_some());
+                        needs_transition
+                            .then(|| s.text.as_ref().map(|t| t.text.clone()))
+                            .flatten()
+                    };
                     let damage = crate::text::damage(view, text, layout, *content);
                     // A text that draws the same keeps its picture.
                     let raster = raster.filter(|_| damage != Damage::None);

@@ -1225,7 +1225,9 @@ unsafe fn blit_glyph(
 
     if x_disjoint && y_disjoint {
         // Fast path (~95% of glyphs): destination is guaranteed zero-cleared.
-        // Vectorized row copy with zero IOSurface reads and zero branches.
+        // Inline 64-bit/32-bit copy avoids PLT `_platform_memmove` overhead on
+        // narrow glyph scanlines (typically 6-16 px) while keeping vectorized
+        // stores for wider glyphs.
         for dy in clip_y0..clip_y1 {
             let sy = (dy - dy0) as usize;
             let src_start = sy * src_stride + src_x0;
@@ -1236,7 +1238,21 @@ unsafe fn blit_glyph(
             unsafe {
                 let src_ptr = stamp.pixels.as_ptr().add(src_start);
                 let dst_ptr = base.add(dst_row_byte).cast::<u32>();
-                std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, copy_w);
+                if copy_w <= 32 {
+                    let mut i = 0;
+                    while i + 2 <= copy_w {
+                        dst_ptr
+                            .add(i)
+                            .cast::<u64>()
+                            .write_unaligned(src_ptr.add(i).cast::<u64>().read_unaligned());
+                        i += 2;
+                    }
+                    if i < copy_w {
+                        dst_ptr.add(i).write(src_ptr.add(i).read());
+                    }
+                } else {
+                    std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, copy_w);
+                }
             }
         }
     } else {
