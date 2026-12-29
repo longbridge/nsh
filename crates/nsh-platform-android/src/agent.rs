@@ -315,7 +315,7 @@ impl Native for AndroidNative {
                 return Ok(None);
             }
             let mut out = [0.0; 4];
-            env.get_float_array_region(&JFloatArray::from(array), 0, &mut out)?;
+            env.get_float_array_region(JFloatArray::from(array), 0, &mut out)?;
             Ok(Some(out))
         })?;
         Some(Bounds::new(
