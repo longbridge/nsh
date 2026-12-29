@@ -202,9 +202,13 @@ pub(crate) fn register(app_id: &str, name: &str, schemes: &[String], mime_types:
                 .collect();
             // The user's directory comes before the system's: where no default
             // is set, the app would open what another one opens now, just
-            // because it started. So that one is set as the default first.
-            for kind in &types.all {
-                keep_default(kind, &file);
+            // because it started. So that one is set as the default first, for
+            // the types a system entry brings into this copy, too.
+            let kinds = value(&text, "MimeType").unwrap_or_default();
+            for kind in kinds.split(';').map(str::trim_ascii) {
+                if !kind.is_empty() {
+                    keep_default(kind, &file);
+                }
             }
             if let Err(e) = write_atomically(&dir, &path, &text) {
                 log::warn!("nsh: cannot register the app's URL schemes: {e}");
@@ -1206,9 +1210,10 @@ mod tests {
             register("com.example.app", "App", &schemes, &mime_types);
             return;
         }
-        // Registers the app beside another one, with `tools` on the `PATH`.
-        // Gives what they wrote down, and the defaults GIO set.
-        let run = |tools: &[(&str, &str)]| {
+        // Registers the app beside another one, with `tools` on the `PATH`
+        // and, when `packaged`, a system entry that lacks most of its types.
+        // Gives what the tools wrote down, and the defaults GIO set.
+        let run = |tools: &[(&str, &str)], packaged: bool| {
             let dir = std::env::temp_dir().join(format!(
                 "nsh-links-other-{}-{}",
                 std::process::id(),
@@ -1224,9 +1229,22 @@ mod tests {
             .unwrap();
             std::fs::write(
                 apps.join("mimeinfo.cache"),
-                "[MIME Cache]\nx-scheme-handler/shared=other.desktop;\ntext/x-shared=other.desktop;\n",
+                "[MIME Cache]\nx-scheme-handler/shared=other.desktop;\ntext/x-shared=other.desktop;\n\
+                 text/x-packaged=other.desktop;com.example.app.desktop;\n",
             )
             .unwrap();
+            if packaged {
+                let exe = nsh_core::restart::program_path().unwrap();
+                std::fs::write(
+                    apps.join("com.example.app.desktop"),
+                    format!(
+                        "[Desktop Entry]\nType=Application\nName=App\nExec={} %U\n\
+                         MimeType=text/x-packaged;\n",
+                        exec_arg(&exe.to_string_lossy())
+                    ),
+                )
+                .unwrap();
+            }
             for (tool, script) in tools {
                 let path = bin.join(tool);
                 std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
@@ -1256,7 +1274,7 @@ mod tests {
             "xdg-mime",
             "case $1$3 in query*shared) echo other.desktop;; default*) echo $* >> $LOG;; esac",
         );
-        let [log, _] = run(&[cache, xdg_mime]);
+        let [log, _] = run(&[cache, xdg_mime], false);
         assert_eq!(
             log.lines().collect::<Vec<_>>(),
             [
@@ -1267,9 +1285,13 @@ mod tests {
             ]
         );
         // xdg-utils is not installed.
-        let [log, defaults] = run(&[cache]);
+        let [log, defaults] = run(&[cache], true);
         assert_eq!(log, "cache\n");
-        for kind in ["x-scheme-handler/shared", "text/x-shared"] {
+        for kind in [
+            "x-scheme-handler/shared",
+            "text/x-shared",
+            "text/x-packaged",
+        ] {
             assert!(
                 defaults.contains(&format!("\n{kind}=other.desktop")),
                 "{defaults}"
