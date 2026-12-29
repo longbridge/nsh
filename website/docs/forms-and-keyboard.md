@@ -337,7 +337,7 @@ The return key type (`.return_key_type(ReturnKeyType::Next)`, TSX `returnKeyType
 | `SubmitBehavior::Submit` | `"submit"` | fires the submit event; the input keeps focus | |
 | `SubmitBehavior::Newline` | `"newline"` | inserts a line break (multiline inputs only) | multiline inputs |
 
-A multiline input with `"submit"` or `"blurAndSubmit"` sends on return, as chat composers do, and still wraps its lines; on a hardware keyboard (desktops, a Mac, a tablet's keyboard) Shift+Return or Option / Alt+Return inserts a line break. A return that commits an input method's composition (Chinese or Japanese input, say) only commits it and never submits.
+A multiline input with `"submit"` or `"blurAndSubmit"` sends on return, as chat composers do, and still wraps its lines; on a hardware keyboard (desktops, a Mac, a tablet's keyboard) Shift+Return or Option / Alt+Return inserts a line break. On Android, the on-screen keyboard's action key sends, and a line break the keyboard types (Shift and return, in keyboards that have it) is inserted. A return that commits an input method's composition (Chinese or Japanese input, say) only commits it and never submits.
 
 To move to the next field, keep refs to the inputs (`element_ref()` and `.element_ref(&r)` in Rust, `ref` in TSX) and call `focus()`:
 

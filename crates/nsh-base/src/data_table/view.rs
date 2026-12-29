@@ -959,7 +959,9 @@ fn region_width<E: Element>(el: E, dt: Dt, which: Region) -> E {
 /// rows would be read. The host reads a row group that takes no pointer as
 /// the content of the scroll view over it, and lets touch exploration
 /// through to its rows; the hit layer's box is then no element, a button
-/// without a name over all of them.
+/// without a name over all of them. The views the rows are placed from get a
+/// size for it: while a view in a cell sets `pointerEvents`, they are views
+/// of the platform's own, and services find nothing in one without an area.
 fn rows_read_in_scroll() -> bool {
     os() == Os::Android
 }
@@ -1125,12 +1127,14 @@ fn region(dt: Dt, which: Region, w: Windows, custom: bool) -> impl IntoElement {
                 // cell's frame would be sent again at each scroll frame.
                 view()
                     .absolute()
-                    // The rows in view start in their chunk: at its size, the
-                    // origin meets the region wherever the table is scrolled,
-                    // and is not sized again as rows come and go.
-                    .when(voice_over(), move |v| {
-                        origin_width(v, size_dt.clone(), which, w)
-                            .h(move || Length::from(px(ROW_CHUNK as f32 * height_dt.row_height())))
+                    // The rows in view start in their chunk and may end in the
+                    // next: at the size of both, the origin holds them wherever
+                    // the table is scrolled, and is not sized again as rows
+                    // come and go.
+                    .when(voice_over() || rows_read_in_scroll(), move |v| {
+                        origin_width(v, size_dt.clone(), which, w).h(move || {
+                            Length::from(px(2.0 * ROW_CHUNK as f32 * height_dt.row_height()))
+                        })
                     })
                     .top(move || {
                         let g = content_dt.geo();
