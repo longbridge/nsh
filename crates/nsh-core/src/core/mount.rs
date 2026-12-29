@@ -913,6 +913,11 @@ impl<M: TextEngine> Core<M> {
                         .paragraph
                         .font_multiplier(&self.font_scaling, style.font_size);
                     config.style = scaled(style, multiplier);
+                    if config.multiline && config.style.line_height.0 > 0.0 {
+                        config.style.line_height = self
+                            .text_engine
+                            .round_input_line_height(config.style.line_height);
+                    }
                     config.align = directed_align(
                         node.text_style.text_align.unwrap_or_default(),
                         node.rtl && !node.text_style.text_align_physical,

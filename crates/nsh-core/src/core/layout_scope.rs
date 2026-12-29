@@ -18,11 +18,13 @@
 //! move its children. A view that gained or lost a child in that commit
 //! does not carry the change into its content: its children moved because
 //! of that (a list that updates under a header that collapses), not
-//! because of the scoped node. Nor do those of a view put back into the tree
-//! with what is in it (a reveal's content, out while the region was closed):
-//! the frames they have are from before they left, and what changed since is
-//! not this change's doing (#8703). Insertions and removals are not scoped: a
-//! scoped animation animates frames only (its `update`). A commit that also
+//! because of the scoped node. A list's cell that takes another row in that
+//! commit (`list_motion.rs`) appears at its place. So does a view put back
+//! into the tree with what is in it (a reveal's content, out while the
+//! region was closed): the frames they have are from before they left, and
+//! what changed since is not this change's doing (#8703). Insertions and
+//! removals are not scoped: a scoped animation animates frames only (its
+//! `update`). A commit that also
 //! animates its whole layout (a layout animation at the root) animates
 //! every frame with that one.
 //!
@@ -181,6 +183,9 @@ impl<M: TextEngine> Core<M> {
             for item in items {
                 if let MountItem::Frame { id, .. } = item {
                     let wanted = self.key(id).ok().and_then(|key| {
+                        if self.within(key, NO_KEY, self.list_motion.appeared()) {
+                            return None;
+                        }
                         scopes
                             .iter()
                             .find(|s| self.moves(s, key, &resized, &put_back))

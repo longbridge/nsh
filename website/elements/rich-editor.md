@@ -331,6 +331,9 @@ Bold, italic and strikethrough can start or end at a soft break.
 If you remove bold from the second line of a paragraph, RichEditor writes the closing `**` before the break.
 The first line stays bold when you import the Markdown again.
 
+RichEditor keeps blank lines within a paragraph when you export and reimport Markdown.
+For example, `**Plan&#10;&#10;Next**` stays one bold paragraph with a blank line between the words.
+
 Bold, italic and strikethrough keep the punctuation you select. For example, if you make
 `(file)` bold in `open(file)now`, both parentheses stay bold when you export and reimport Markdown.
 `open` and `now` stay plain.
