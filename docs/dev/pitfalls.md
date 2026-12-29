@@ -1094,8 +1094,11 @@ Things that were found the hard way. Read the section of the area you change bef
   `lineHeight` and height updated by `onContentSizeChange` ([reproduction](https://github.com/longbridge/nsh/issues/409));
   hot reload can hide the failure. Also check removal/reattachment, editing and the native selection menu.
 - **Android, keyboard avoidance**: the keyboard's height becomes bottom padding of the scroll around the focused input, and
-  `ScrollBox.reveal` scrolls it into view; `requestRectangleOnScreen` cannot, as ScrollView ignores its padding when it decides
-  whether a rectangle is visible. `NshView` is a scroll container (`setScrollContainer(true)`) so that windows without a soft
+  `ScrollBox.reveal` scrolls it into view (its caret, where the input is taller than what the keyboard leaves). ScrollView
+  ignores its padding when it decides whether a rectangle is visible, so `requestRectangleOnScreen`, with which TextView
+  shows its caret as it moves, would leave it under the keyboard: `VScroll` overrides
+  `computeScrollDeltaToGetChildRectOnScreen` to count the padding. TextView asks as the text changes, before the app makes
+  a growing input taller, so `InputBox` asks again at the new size. `NshView` is a scroll container (`setScrollContainer(true)`) so that windows without a soft
   input mode resize instead of panning: the system picks the mode at the first layout, before the app's content is mounted,
   and a mode set from code afterwards is overridden. Windows that ask for `adjustPan` are left to the system.
 - **Android, the keyboard's height below Android 11**: the system has no inset of the keyboard's own there. The bottom

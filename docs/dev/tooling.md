@@ -530,12 +530,17 @@ views that report it:
   display frame (or the longest `pause`) per tick and the app's time between steps (`Headless.touch_at`, a `wait`).
   Native agents reject it for now.
   On a real target `TestStep::DragAndHold` / `Drop` reach `Native::drag_and_hold` / `drop_at`
-  (Linux and Windows with default timing, iOS and Android). `DragOptions.hold` is total milliseconds before movement,
-  100 by default; optional `TestStep::hold_ms` keeps old messages unchanged when omitted. Rust callers pass
+  (Linux and Windows with default timing; macOS, iOS and Android with custom timing too). `DragOptions.hold` is total
+  milliseconds before movement, 100 by default;
+  optional `TestStep::hold_ms` keeps old messages unchanged when omitted. Rust callers pass
   `nsh_testing::DragOptions` (`hold: Option<Duration>`) to `Headless::drag` / `drag_and_hold` and `Native::drag` /
-  `drag_and_hold`. Headless, iOS and Android honour custom timing; the other agents with the step refuse it
-  (`agent::refuse_custom_drag`) before putting a new pointer down. The headless hold advances display frames and dispatches the
-  press's long-press deadline from the original down. iOS keeps its synthesized finger down until `drop_at`,
+  `drag_and_hold`. Headless, macOS, iOS and Android honour custom timing; other agents refuse custom timing
+  (`agent::refuse_custom_drag`) before putting a new pointer down, and targets without `dragAndHold` reject with
+  `ERR_NSH_TEST_UNSUPPORTED` (`Native::drop_at`'s default uses the same code). The headless hold advances display
+  frames and dispatches the
+  press's long-press deadline from the original down; stationary zero-displacement holds stay on pointer down without
+  sending a synthetic move. Headless adds release rest only to a moved drag, never to a stationary hold.
+  iOS keeps its synthesized finger down until `drop_at`,
   which lifts it at rest, as a finger held still does: a gesture it moved ends with no speed left. On iOS a drag that
   starts at the screen's edge comes in over it, so screen edge pans and the system back swipe see it as a real one.
   The agent owns the held endpoint, and a following drag or close releases it.
@@ -1462,8 +1467,9 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
   `nsh.lock` and the app crate's `[dependencies]` (`cargo_toml.rs`), restoring them on error. `platform_program`
   builds a platform nshm's `nsh-platform-<name>` from a copy in the app's `.nsh/platforms/<name>` (so Cargo writes
   nothing into the shared installation), as a workspace of its own (`own_workspace`: a Rust app's `Cargo.toml` is a
-  workspace root above the copy, and a published crate's manifest has no `[workspace]`); `platforms::dispatch` tries
-  it before `PATH`.
+  workspace root above the copy, and a published crate's manifest has no `[workspace]`). The program's path is the
+  one Cargo's build messages report, wherever `CARGO_TARGET_DIR` or its configuration put it.
+  `platforms::dispatch` tries it before `PATH`.
 - `"targets"` (an app's entries only; `manifest.rs` refuses them in an nshm's, `check_targets` on a TSX nshm) lists
   the `platform.os` names a Rust nshm is linked for. Resolution and `nsh.lock` ignore it. `main.rs` passes the
   command's target (`run::Target::os`, `PackageTarget::asset_target`, this machine's for a headless `nsh test`,

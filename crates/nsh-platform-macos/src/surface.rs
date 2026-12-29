@@ -455,6 +455,9 @@ pub(crate) struct Surface {
     /// test --target`), or a development session's (`nsh test --attach`).
     #[cfg(feature = "dev")]
     test_model: RefCell<Option<std::sync::Arc<nsh_testing::agent::Model>>>,
+    /// Shared with Core so native edit actions see the test's writes and vice versa.
+    #[cfg(feature = "dev")]
+    test_clipboard: RefCell<Option<std::sync::Arc<dyn nsh_core::clipboard::ClipboardBackend>>>,
     /// Whether a test drives the app (`nsh test --target`), not only an
     /// attached session's steps ([`Surface::testing`]).
     #[cfg(feature = "dev")]
@@ -662,6 +665,8 @@ impl Surface {
             #[cfg(feature = "dev")]
             test_model: RefCell::default(),
             #[cfg(feature = "dev")]
+            test_clipboard: RefCell::default(),
+            #[cfg(feature = "dev")]
             testing: Cell::new(false),
             #[cfg(feature = "dev")]
             held_by: Cell::new(0.0),
@@ -783,6 +788,7 @@ impl Surface {
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.test_model.borrow() {
             model.set_up_engine(&mut config);
+            self.test_clipboard.replace(config.clipboard.clone());
         }
         let (tx, rx) = crossbeam_channel::unbounded();
         self.raster_scrolls
@@ -1515,6 +1521,16 @@ impl Surface {
             || self.native.hosted_content_loading()
     }
 
+    /// Only a configured test session owns a private clipboard.
+    pub(crate) fn test_clipboard(
+        &self,
+    ) -> Option<std::sync::Arc<dyn nsh_core::clipboard::ClipboardBackend>> {
+        #[cfg(feature = "dev")]
+        return self.test_clipboard.borrow().clone();
+        #[cfg(not(feature = "dev"))]
+        None
+    }
+
     /// Keeps the model the agent's steps see of the app
     /// ([`nsh_testing::agent::Model`]): every batch applied and every error
     /// go to it from now on. `testing`: a test drives the app (`nsh test
@@ -1526,6 +1542,7 @@ impl Surface {
         model: Option<std::sync::Arc<nsh_testing::agent::Model>>,
         testing: bool,
     ) {
+        self.test_clipboard.replace(None);
         self.testing.set(testing && model.is_some());
         *self.test_model.borrow_mut() = model;
     }
