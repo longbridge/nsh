@@ -404,6 +404,7 @@ native!(
             });
             removed
         };
+        hold_while_observed(cx, this)?;
         if let Some(s) = signal {
             // Aborting the signal removes only this registration; if it was
             // already removed (explicitly or via `once`), a later re-addition
@@ -414,6 +415,7 @@ native!(
             let remove = js::closure(cx, captures, move |cx, c, _| {
                 if !removed.get() {
                     target(cx, c[0].raw())?.remove(&kind, c[1].raw(), capture);
+                    hold_while_observed(cx, c[0].raw())?;
                 }
                 Ok(V::undefined())
             })?;
@@ -436,6 +438,7 @@ native!(
             return Ok(V::undefined());
         }
         target(cx, this)?.remove(&kind, callback, capture);
+        hold_while_observed(cx, this)?;
         Ok(V::undefined())
     }
 );
@@ -575,6 +578,8 @@ pub(crate) struct Signal {
     sources: Vec<V>,
     /// `WeakRef`s of the signals made from this one.
     dependents: Vec<V>,
+    /// Those of them with something to run on abort: kept alive for it.
+    held: Vec<V>,
 }
 
 trace!(Signal {
@@ -582,7 +587,8 @@ trace!(Signal {
     reason,
     algorithms,
     sources,
-    dependents
+    dependents,
+    held
 });
 
 impl Object for Signal {
@@ -615,6 +621,50 @@ pub(crate) fn reason(cx: Ctx, s: Raw) -> R<V> {
     Ok(signal(cx, s)?.reason.clone_ref())
 }
 
+/// Keeps `v`, if it is an `AbortSignal.any` signal, alive through its sources
+/// while it has an `abort` listener or algorithm (DOM Standard, garbage
+/// collection of AbortSignal). Called when either may have changed.
+fn hold_while_observed(cx: Ctx, v: Raw) -> R<()> {
+    if !is_signal(cx, v) {
+        return Ok(());
+    }
+    let (observed, sources) = {
+        let sig = signal(cx, v)?;
+        if !sig.dependent || sig.aborted {
+            return Ok(());
+        }
+        let observed =
+            !sig.algorithms.is_empty() || sig.target.listeners.iter().any(|l| l.kind == "abort");
+        let sources: Vec<V> = sig.sources.iter().map(V::clone_ref).collect();
+        (observed, sources)
+    };
+    for source in sources {
+        if observed {
+            let mut src = signal(cx, source.raw())?;
+            if !src.held.iter().any(|h| js::same(h.raw(), v)) {
+                src.held.push(V::dup(cx, v));
+            }
+        } else {
+            release(cx, source.raw(), v)?;
+        }
+    }
+    Ok(())
+}
+
+/// Stops signal `source` keeping `dependent` alive.
+fn release(cx: Ctx, source: Raw, dependent: Raw) -> R<()> {
+    let released = {
+        let mut src = signal(cx, source)?;
+        src.held
+            .iter()
+            .position(|h| js::same(h.raw(), dependent))
+            .map(|i| src.held.swap_remove(i))
+    };
+    // Freed after the borrow (a finalizer may run).
+    drop(released);
+    Ok(())
+}
+
 /// Runs `f` when signal `s` aborts; its id, to remove it.
 pub(crate) fn add_algorithm(cx: Ctx, s: Raw, f: V) -> R<u32> {
     let mut sig = signal(cx, s)?;
@@ -624,6 +674,8 @@ pub(crate) fn add_algorithm(cx: Ctx, s: Raw, f: V) -> R<u32> {
     sig.next_algorithm += 1;
     let id = sig.next_algorithm;
     sig.algorithms.push((id, f));
+    drop(sig);
+    hold_while_observed(cx, s)?;
     Ok(id)
 }
 
@@ -638,7 +690,7 @@ pub(crate) fn remove_algorithm(cx: Ctx, s: Raw, id: u32) -> R<()> {
     };
     // Freed after the borrow (a finalizer may run).
     drop(removed);
-    Ok(())
+    hold_while_observed(cx, s)
 }
 
 fn default_reason(cx: Ctx) -> R<V> {
@@ -652,14 +704,17 @@ pub(crate) fn abort(cx: Ctx, s: Raw, reason: Raw) -> R<()> {
     } else {
         V::dup(cx, reason)
     };
-    let weak = {
+    let (weak, held) = {
         let mut sig = signal(cx, s)?;
         if sig.aborted {
             return Ok(());
         }
         sig.aborted = true;
         sig.reason = reason.clone_ref();
-        std::mem::take(&mut sig.dependents)
+        (
+            std::mem::take(&mut sig.dependents),
+            std::mem::take(&mut sig.held),
+        )
     };
     let mut dependents = Vec::new();
     for w in weak {
@@ -671,10 +726,17 @@ pub(crate) fn abort(cx: Ctx, s: Raw, reason: Raw) -> R<()> {
         if dep.dependent && !dep.aborted {
             dep.aborted = true;
             dep.reason = reason.clone_ref();
+            let sources: Vec<V> = dep.sources.iter().map(V::clone_ref).collect();
             drop(dep);
+            // It aborts once: its other sources need not keep it.
+            for source in sources {
+                release(cx, source.raw(), d.raw())?;
+            }
             dependents.push(d);
         }
     }
+    // Every held dependent is in `dependents` by now.
+    drop(held);
     run_abort_steps(cx, s)?;
     for d in dependents {
         run_abort_steps(cx, d.raw())?;
@@ -726,6 +788,7 @@ native!(
 native!(
     fn signal_set_onabort(cx, this, args) {
         target(cx, this)?.set_handler(cx, "abort", args.get(0));
+        hold_while_observed(cx, this)?;
         Ok(V::undefined())
     }
 );
