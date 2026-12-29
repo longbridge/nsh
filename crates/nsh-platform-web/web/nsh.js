@@ -12071,7 +12071,8 @@ class Player {
     this.earlierEntries = earlierEntries(history.state);
     // A press or key of the user's is a navigation of its own: its pages
     // get new entries, as the browser drops the forward ones for them.
-    for (const type of ["pointerdown", "keydown"]) {
+    // (`click`: a screen reader's press has neither of the others.)
+    for (const type of ["pointerdown", "keydown", "click"]) {
       window.addEventListener(type, () => (this.earlierEntries = null), { capture: true, once: true });
     }
     // Entries are this page load's: those of an earlier load (a reload
@@ -12260,6 +12261,8 @@ class Player {
    * Pages deeper than the earlier load's are pushed after it. Returns the
    * depth the entries now have. An app whose first pages are its root only
    * (a wide layout) keeps the entry as its first, in a session of its own.
+   * With fewer pages than the entry had, `syncHistory` takes the entry over
+   * as deep as it was and goes back from it.
    */
   takeEarlierEntries(depth, earlier) {
     const have = this.historyDepth;
@@ -12275,6 +12278,15 @@ class Player {
     history.replaceState(this.historyState(at), "");
     this.historyDepth = at;
     return at;
+  }
+
+  /** Whether the entry the earlier load's root had, under its current one,
+   * has the address shown (the Navigation API tells; `false` without it). */
+  earlierRootHere(earlier) {
+    const index = earlier.depth ? earlier.depths.lastIndexOf(0) : earlier.index;
+    const at = navigationIndex();
+    if (index < 0 || at == null) return false;
+    return globalThis.navigation.entries?.()[at - (earlier.index - index)]?.url === location.href;
   }
 
   /** A new run starts at the app's first entry. */
@@ -12567,12 +12579,36 @@ class Player {
     const depth = this.backDepth();
     let have = this.historyDepth;
     // Entries pushed now would go after the entry a waiting step leaves
-    // (`stepHistory`): they are written once its traversal lands.
-    if (this.owedTo != null && depth > have) return;
-    // The first pages shown on an earlier load's entry take its entries.
+    // (`stepHistory`), or the one a step back from an earlier load's entry
+    // does: they are written once its traversal lands.
+    if (!this.ignoredPops) this.leavingEarlier = false;
+    if ((this.owedTo != null || this.leavingEarlier) && depth > have) return;
     const earlierLoad = this.earlierEntries;
-    this.earlierEntries = null;
-    if (depth > have) have = this.takeEarlierEntries(depth, earlierLoad);
+    if (earlierLoad && !depth && (this.pageUrl == null || this.pageUrl === location.href)) {
+      // The app's root at the entry's own address: all it shows (a wide
+      // layout), or its pages are still to come.
+      earlierLoad.rootShown = true;
+    } else if (earlierLoad) {
+      // The first pages shown on an earlier load's entry take its entries,
+      // and so does the root at an address of its own, whose pages are
+      // still to come (one pushed goes after the entry). Pages that come
+      // over the root with no address (a dialog) leave the root's when they
+      // go: they take the entries only over a root of that address.
+      this.earlierEntries = null;
+      const fewer = depth < earlierLoad.depth && (depth > 0 || !this.pageUrlPush);
+      if ((fewer || depth) && (!earlierLoad.rootShown || this.pageUrl != null || this.earlierRootHere(earlierLoad))) {
+        have = this.takeEarlierEntries(fewer ? earlierLoad.depth : depth, earlierLoad);
+        if (depth < have) {
+          this.leavingEarlier = true;
+          // The entry gone back to is the page's shown, at the address the
+          // page loaded unless the app set another.
+          if (this.pageUrl == null) {
+            this.pageUrl = location.href;
+            this.pageUrlDepth = depth;
+          }
+        }
+      }
+    }
     const held = depth > have && this.heldIndex === this.historyIndex && this.holdsBack();
     const earlier = this.writeEarlierUrls(depth, have, held);
     if (held) this.liftHeldEntry();

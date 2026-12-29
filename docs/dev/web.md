@@ -1199,7 +1199,14 @@ browsers' touches into what phones report:
   is under it. Escape stays with it until it is gone.
   Entries carry the page load's id (`nshSession`): a reload keeps the earlier load's entries,
   which going back passes over (`history.back()` again) as if the app had been left from its first page. A reload, or a
-  return to the site from another document, keeps the browser's forward history. In an
+  return to the site from another document, keeps the browser's forward history: the first pages the app shows take the
+  earlier entries over (`takeEarlierEntries`). When they are fewer than the entry had (a dialog that does not open
+  again), or the app sets its root's address before it pushes its pages, the player goes back to the entry as deep as
+  what is shown, with the address shown, instead of leaving the earlier ones under new ones (`syncHistory`); pages that
+  come before it lands wait for it (`leavingEarlier`). A root alone at the entry's own address (a wide layout) keeps
+  the entry. Pages that come over it later take the earlier entries when they set an address, or when the root's entry
+  among them has the address shown (`earlierRootHere`, by the Navigation API; without it they get new entries). A press
+  or key before the pages show makes them a navigation of the user's, with new entries. In an
   iframe (the website's demos) the app pushes nothing: each entry would be one of the embedding page's history.
   Only shown stacks count, for the entries and for what going back acts on (`stackShown`: in the tree, visible, and
   laid out with a size, since `display: none`, a tab not selected, is laid out by the core at zero size, which
