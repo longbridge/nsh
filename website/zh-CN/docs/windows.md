@@ -49,6 +49,8 @@ dist\nsh\runtime\windows\nsh-windows-host --bundle build\bundle.nshc --window-si
 
 `--window-size` 是窗口的尺寸，单位为点（`<宽>x<高>`；TSX 应用）。
 
+`nsh test --target windows` 在 Win32 窗口中运行 TSX 应用的测试，有副显示器时窗口开在副显示器上（主屏留给你用；`--display <n>` 可以另选，其中 `1` 是主显示器）：测试打开的每个应用都有自己的窗口，尺寸就是测试要求的尺寸，显示器比窗口小时也一样；步骤用系统的输入在选择器指向的视图上点击、输入和滚动（[测试](./testing-and-trace.md#在真实平台上运行)）。应用在后台运行：窗口照常显示，键盘留在你正在输入的应用里（`--foreground` 让它们成为当前活跃的应用）。直接启动 `nsh-windows-host` 时，`--display <n|secondary>` 和 `--keep-window-size` 提供同样的显示器放置和尺寸保持行为。
+
 ### 性能监视器
 
 `--fps`（`nsh run App.tsx --target windows --fps`、`nsh test --target windows --fps`、宿主的 `--fps`、Rust 应用在

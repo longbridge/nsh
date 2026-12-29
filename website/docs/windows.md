@@ -55,6 +55,14 @@ dist\nsh\runtime\windows\nsh-windows-host --bundle build\bundle.nshc --window-si
 
 `--window-size` is the window's size in points (`<width>x<height>`; TSX apps).
 
+`nsh test --target windows` runs a TSX app's tests in Win32 windows, on a secondary display when there is one (the main
+screen stays yours; `--display <n>` picks another, where `1` is the primary display): each app a test opens gets a window
+of its own, at the size the test asks for even on a display smaller than it, and the steps click, type and scroll with
+the system's input at the views their selectors name ([Testing](./testing-and-trace.md#on-a-real-platform)). The apps run
+in the background: their windows show while the keyboard stays with the app you type in (`--foreground` lets them become
+the active app). When starting `nsh-windows-host` directly, `--display <n|secondary>` and `--keep-window-size` apply the
+same display placement and size preservation.
+
 ### Performance monitor
 
 `--fps` (`nsh run App.tsx --target windows --fps`, `nsh test --target windows --fps`, the host's `--fps`,

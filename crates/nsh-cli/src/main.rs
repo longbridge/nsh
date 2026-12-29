@@ -309,12 +309,12 @@ enum Command {
         /// the host's bundle id (a wildcard profile signs any).
         #[arg(long)]
         profile: Vec<PathBuf>,
-        /// With `--target macos` or `gpui`: the display the apps' windows
-        /// open on, centered: 1 is the primary display (on macOS the one with
-        /// the menu bar), 2 the next, and so on; the main one when there is
-        /// no such display. Default: the first display besides the primary
-        /// one (not a mirror of it), so that a run keeps off the screen in
-        /// use; the primary one when there is no other.
+        /// With `--target macos`, `windows` or `gpui`: the display the apps'
+        /// windows open on, centered: 1 is the primary display (on macOS the
+        /// one with the menu bar), 2 the next, and so on; the primary one when
+        /// there is no such display. Default: the first display besides the
+        /// primary one (not a mirror of it), so that a run keeps off the screen
+        /// in use; the primary one when there is no other.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
         display: Option<u32>,
         /// With `--target macos`, `windows`, `gpui` or `linux`: lets the apps
