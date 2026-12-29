@@ -1950,7 +1950,10 @@ mod tests {
         assert!(script.contains("RegDeleteKeyIfEmpty(HKEY_CURRENT_USER, Key);"));
 
         let script = inno_script(&app(serde_json::json!([]), &[])).unwrap();
-        assert!(!script.contains("NshForget"));
+        // `NshForgetPath` is there for every app.
+        for forget in ["NshForget(", "NshForgetExtension("] {
+            assert!(!script.contains(forget), "{forget}\n{script}");
+        }
     }
 
     #[test]
