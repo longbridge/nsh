@@ -967,6 +967,13 @@ anywhere in it: there is nothing inside to join, and `details` cannot lose its s
 content, so the whole block goes. A paragraph takes its place, joined into the textblock before
 when there is one, which takes the caret.
 
+With `Details` enabled, Markdown import and export preserve collapsible blocks as `<details>` or
+`<details open>` with a single-line `<summary>` HTML element and a Markdown body, which `TextView`
+also renders. Toggling a fold in the view leaves the document's `open` attribute unchanged, so
+`getMarkdown()` exports its initial open state. Inline formatting and escaped characters in the
+summary are kept, and raw line endings are written as `&#13;` and `&#10;`. Unclosed `<details>`
+tags, stray `</details>` tags, and documents in schemas without `Details` remain literal text.
+
 ## Tables
 
 `TableKit` brings Tiptap's tables: `RichTable` (Tiptap's `Table`), `RichTableRow`, `RichTableHeader` and
