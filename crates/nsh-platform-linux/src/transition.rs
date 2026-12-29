@@ -1473,7 +1473,6 @@ mod tests {
                 }
                 assert!(!has_parent(&panel), "{round}");
                 assert!(surface.removals.left.borrow().is_empty(), "{round}");
-
             }
         });
     }
