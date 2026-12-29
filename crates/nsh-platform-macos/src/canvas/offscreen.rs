@@ -1,5 +1,5 @@
 //! `Command::RenderCanvas` (`OffscreenCanvas`'s `convertToBlob`): a drawing
-//! replayed as a canvas view's is ([`CanvasState::paint`]), into a bitmap
+//! replayed as a canvas view's is ([`Replay`]), into a bitmap
 //! context of its own off the main thread, and encoded with ImageIO. The
 //! images it names load first, on the main thread, through the shared
 //! loader; the image goes to the engine as one root
@@ -15,15 +15,12 @@ use nsh_core::{
         render::{ImageFormat, RenderFailure},
     },
 };
-use nsh_platform_apple::{
-    canvas_depth::{offscreen_depth, rasterized},
-    canvas_image::encode,
-};
-use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
+use nsh_platform_apple::{canvas_colors::DrawingColors, canvas_depth, canvas_image::encode};
+use objc2_core_foundation::{CFRetained, CGFloat};
 use objc2_core_graphics::{CGContext, CGImage};
 use rustc_hash::FxHashMap;
 
-use super::CanvasState;
+use super::{CanvasState, Replay};
 use crate::surface::Surface;
 
 type Images = FxHashMap<Arc<str>, Option<crate::image::CanvasBitmap>>;
@@ -121,28 +118,25 @@ impl Job {
     fn paint(self) -> Result<CFRetained<CGImage>, RenderFailure> {
         let (pw, ph) = (self.width as usize, self.height as usize);
         let scale = CGFloat::from(self.scale);
-        // Off the main thread, as the tiles of a panned canvas.
-        let depth = offscreen_depth(&self.drawing.ops, pw, ph);
+        let ops = &self.drawing.ops;
         let canvas = CanvasState {
-            drawing: Some(self.drawing),
+            colors: Arc::new(DrawingColors::new(ops)),
             images: self.images,
             ..CanvasState::default()
         };
-        rasterized(depth, pw, ph, |cx| {
+        // Off the main thread, as the tiles of a panned canvas.
+        canvas_depth::offscreen(ops, (pw, ph), self.scale, |cx, depth, wanted| {
             // As a flipped view over a window's: y down, points.
             CGContext::translate_ctm(Some(cx), 0.0, ph as CGFloat);
             CGContext::scale_ctm(Some(cx), scale, -scale);
             // The bitmap's base space (its pixels, y up) from the view's.
             let base = CGContext::ctm(Some(cx));
-            let size = CGSize::new(pw as CGFloat / scale, ph as CGFloat / scale);
-            canvas.paint(
-                cx,
-                CGRect::new(CGPoint::ZERO, size),
-                size,
-                scale,
-                false,
-                base,
-            );
+            let mut replay = Replay::new(cx, &canvas, base).off_main(depth);
+            for (i, op) in ops.iter().enumerate() {
+                if !op.paints() || wanted(i) {
+                    replay.op(op);
+                }
+            }
         })
     }
 }
@@ -154,8 +148,12 @@ mod tests {
         canvas::{CanvasOp, Num, Paint},
     };
     use nsh_platform_apple::canvas_image::bitmap_context;
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
-    use super::*;
+    use super::{
+        super::tiles::tests::{Look, Random, image_pixels, scatter},
+        *,
+    };
 
     fn job(ops: Vec<CanvasOp>, (width, height): (u32, u32), scale: f32) -> Job {
         Job {
@@ -244,6 +242,121 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// `job`'s drawing painted in floats whole, or in bands with every paint
+    /// in each.
+    fn unculled(job: &Job, bands: bool) -> Vec<u8> {
+        let (w, h) = (job.width as usize, job.height as usize);
+        let ops = &job.drawing.ops;
+        let canvas = CanvasState::default();
+        let paint = |cx: &CGContext, depth| {
+            let scale = CGFloat::from(job.scale);
+            CGContext::translate_ctm(Some(cx), 0.0, h as CGFloat);
+            CGContext::scale_ctm(Some(cx), scale, -scale);
+            let base = CGContext::ctm(Some(cx));
+            let mut replay = Replay::new(cx, &canvas, base).off_main(depth);
+            ops.iter().for_each(|op| replay.op(op));
+        };
+        let image = if bands {
+            canvas_depth::offscreen(ops, (w, h), job.scale, |cx, depth, _| paint(cx, depth))
+        } else {
+            let depth = canvas_depth::Depth::Float;
+            canvas_depth::rasterized(depth, w, h, |cx| paint(cx, depth))
+        };
+        image_pixels(&image.unwrap())
+    }
+
+    #[test]
+    fn a_large_canvas_painted_in_bands_is_the_one_painted_whole() {
+        // More rounds: `NSH_TILE_ROUNDS=200`.
+        let rounds = std::env::var("NSH_TILE_ROUNDS").map_or(4, |v| v.parse().unwrap());
+        let mut r = Random(0xd1b5_4a32_d192_ed03);
+        for round in 0..rounds {
+            let look = [Look::Translucent, Look::Blended][round % 2];
+            // 2 to 4 bands.
+            let scale = [2.0, 1.5, 2.5][round % 3];
+            let mut drawing = (*scatter(&mut r, 400, look)).clone();
+            let (x, y) = (r.within(-40.0, 40.0), r.within(-40.0, 40.0));
+            drawing.ops[1] = CanvasOp::Translate(Num::Const(x), Num::Const(y));
+            // Turned too: what a paint reaches is not its own rectangle.
+            drawing.ops[2] = CanvasOp::Rotate(Num::Const([0.0, 0.3, -0.2][r.below(3)]));
+            let size = ((900.0 * scale) as u32, (700.0 * scale) as u32);
+            let job = |d: &Drawing| job(d.ops.clone(), size, scale);
+            // Each on a new thread, without shadows cached by the last.
+            let run = |f: &(dyn Fn() -> Vec<u8> + Sync)| {
+                std::thread::scope(|s| s.spawn(f).join().unwrap())
+            };
+            let bands = run(&|| image_pixels(&job(&drawing).paint().unwrap()));
+            let all = run(&|| unculled(&job(&drawing), true));
+            assert!(
+                bands == all,
+                "round {round}: a paint is missing from a band"
+            );
+
+            // Core Graphics flattens a curve cut by a bitmap's edge a little
+            // differently: a few pixels of it are some levels off.
+            let whole = run(&|| unculled(&job(&drawing), false));
+            let off = bands.iter().zip(&whole).map(|(a, b)| a.abs_diff(*b));
+            let (one, more) = off.clone().fold((0usize, 0usize), |(one, more), d| {
+                (one + usize::from(d == 1), more + usize::from(d > 1))
+            });
+            let most = off.max().unwrap();
+            let n = whole.len();
+            println!(
+                "round {round}: {look:?}, scale {scale}: of {n} bytes {one} off by 1, {more} by more, most {most}"
+            );
+            assert!(more * 1000 < n && most <= 32);
+        }
+    }
+
+    #[test]
+    fn what_lighter_adds_up_stops_at_one_before_the_next_paint() {
+        use nsh_core::canvas::Composite;
+        let c = Num::Const;
+        let all = [c(0.0), c(0.0), c(20.0), c(20.0)];
+        // White twice, then half black over it: gray, not white.
+        let ops = vec![
+            CanvasOp::Save,
+            CanvasOp::Composite(Composite::Lighter),
+            CanvasOp::FillStyle(Paint::Color(Color(0xffff_ffff))),
+            CanvasOp::FillRect(all),
+            CanvasOp::FillRect(all),
+            CanvasOp::Restore,
+            CanvasOp::FillStyle(Paint::Color(Color(0x0000_0080))),
+            CanvasOp::FillRect(all),
+        ];
+        let image = job(ops, (20, 20), 1.0).paint().unwrap();
+        let [b, g, r, a] = pixel(&image, 10, 10);
+        assert_eq!(a, 255);
+        assert!(
+            [b, g, r].iter().all(|c| (126..=128).contains(c)),
+            "{b} {g} {r}"
+        );
+    }
+
+    #[test]
+    fn a_save_left_open_does_not_shift_the_next_band() {
+        use nsh_core::canvas::{FillRule, PathOp};
+        let c = Num::Const;
+        let whole = [c(0.0), c(0.0), c(2048.0), c(1536.0)];
+        // A clip within a `save` that never ends, then a square in the last
+        // of three bands.
+        let ops = vec![
+            CanvasOp::Save,
+            CanvasOp::BeginPath,
+            CanvasOp::Path(PathOp::Rect(whole)),
+            CanvasOp::Clip(None, FillRule::NonZero),
+            CanvasOp::FillStyle(Paint::Color(Color(0xff00_0080))),
+            CanvasOp::FillRect([c(100.0), c(1400.0), c(50.0), c(50.0)]),
+        ];
+        let image = job(ops, (2048, 1536), 1.0).paint().unwrap();
+        let pixels = image_pixels(&image);
+        let alpha = |x: usize, y: usize| pixels[(y * 2048 + x) * 4 + 3];
+        assert_eq!([alpha(120, 1399), alpha(120, 1400)], [0, 0x80]);
+        assert_eq!([alpha(120, 1449), alpha(120, 1450)], [0x80, 0]);
+        let painted = pixels.iter().skip(3).step_by(4).filter(|a| **a != 0);
+        assert_eq!(painted.count(), 50 * 50);
     }
 
     #[test]

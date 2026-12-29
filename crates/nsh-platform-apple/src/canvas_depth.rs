@@ -24,9 +24,13 @@
 //! the process's, and the main thread paints meanwhile. Opaque drawings keep
 //! the 8-bit bitmap, which is faster for images.
 //!
-//! Some drawings need 8 bits all the same: blend modes that come out
-//! differently in floats, and offscreen canvases so large that a float
-//! bitmap would take too much memory. Background threads paint those one at
+//! A float bitmap takes twice the memory of the 8-bit one it becomes, so an
+//! offscreen canvas is painted a band of rows at a time into a small one
+//! ([`offscreen`]). `lighter` adds up past 1 there, where 8 bits stop: the
+//! replay cuts that off before it paints in another mode ([`Sums`]).
+//!
+//! Other blend modes come out differently in floats and need 8 bits, as does
+//! a drawing that would cut too often. Background threads paint those one at
 //! a time ([`Depth::ByteInTurn`]), which keeps them from each other but not
 //! from other threads that paint translucent colors into 8 bits meanwhile,
 //! as the main thread does: colors of either can still go wrong. With one
@@ -35,24 +39,40 @@
 //! A canvas that keeps changing paints its tiles at once all the same and
 //! corrects them when it rests (macOS, `canvas/tiles.rs`).
 
-use std::sync::{Mutex, PoisonError};
+use std::{
+    cell::Cell,
+    ops::Range,
+    sync::{Mutex, PoisonError},
+};
 
-use nsh_core::canvas::{CanvasOp, Composite, Num, Paint, render::RenderFailure};
-use objc2_core_foundation::CFRetained;
+use nsh_core::{
+    canvas::{
+        CanvasOp, Composite, Num, Paint,
+        render::RenderFailure,
+        tiles::{PaintIndex, PanZoom},
+    },
+    geometry::{Bounds, Point, Points, size},
+};
+use objc2_core_foundation::{CFRetained, CGFloat};
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow,
-    CGBitmapContextGetData, CGBitmapContextGetHeight, CGBitmapContextGetWidth, CGColorSpace,
-    CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGImageComponentInfo,
-    kCGColorSpaceSRGB,
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBitsPerComponent,
+    CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGBitmapContextGetHeight,
+    CGBitmapContextGetWidth, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo,
+    CGImageByteOrderInfo, CGImageComponentInfo, kCGColorSpaceSRGB,
 };
 
 use crate::canvas_image::{bitmap_context, too_large};
 
-/// The most pixels an offscreen canvas's float bitmap has (16 Mi, such as
-/// 4096 × 4096). It takes 8 bytes a pixel beside the 8-bit image it is
-/// converted to: 128 MiB here, but 512 MiB for the largest image allowed
-/// (`nsh_core::canvas::render`), which a phone may not have.
-const MAX_FLOAT_PIXELS: usize = 16 * 1024 * 1024;
+/// About how many pixels of an offscreen canvas are painted in floats at a
+/// time ([`offscreen`]): 8 MiB of them.
+const BAND_PIXELS: usize = 1024 * 1024;
+
+/// The most times a tile is cut ([`Sums`]), or all of an offscreen canvas's
+/// bands; a drawing that would take more is painted in 8 bits, in turn. A
+/// cut goes over the whole bitmap (8 µs for a tile), whatever little was
+/// painted before it, and every tile replays all paints in `lighter`: this
+/// many add 2 ms to a tile.
+const MAX_CUTS: usize = 256;
 
 /// Held while a [`Depth::ByteInTurn`] bitmap is painted.
 static TURN: Mutex<()> = Mutex::new(());
@@ -65,8 +85,7 @@ pub enum Depth {
     /// 16-bit floats, converted when done.
     Float,
     /// 8 bits a channel, one bitmap at a time in the process: it paints
-    /// what is not safe there, but would not look the same from floats or
-    /// would take too much memory.
+    /// what is not safe there, but would not look the same from floats.
     ByteInTurn,
 }
 
@@ -76,7 +95,13 @@ pub enum Depth {
 /// a blend mode decides for the whole drawing, and so does a value read
 /// from a slot. Every part of a drawing is then rasterized alike.
 pub fn depth(ops: &[CanvasOp]) -> Depth {
+    limited(ops, MAX_CUTS)
+}
+
+/// [`depth`], for a bitmap of floats that may be cut `max_cuts` times.
+fn limited(ops: &[CanvasOp], max_cuts: usize) -> Depth {
     let mut depth = Depth::Byte;
+    let mut lighter = false;
     for op in ops {
         let float = match op {
             CanvasOp::FillStyle(p) | CanvasOp::StrokeStyle(p) => match p {
@@ -90,16 +115,17 @@ pub fn depth(ops: &[CanvasOp]) -> Depth {
             CanvasOp::GlobalAlpha(a) => !matches!(a, Num::Const(a) if *a >= 1.0),
             CanvasOp::Composite(mode) => match mode {
                 Composite::SourceOver | Composite::Copy => false,
-                // Sums past 1, which 8 bits cut at each paint, or formulas
-                // Core Graphics computes differently in floats.
-                Composite::Lighter
-                | Composite::ColorDodge
+                // Core Graphics computes these differently in floats.
+                Composite::ColorDodge
                 | Composite::ColorBurn
                 | Composite::Hue
                 | Composite::Saturation
                 | Composite::Color
                 | Composite::Luminosity => return Depth::ByteInTurn,
-                _ => true,
+                mode => {
+                    lighter |= *mode == Composite::Lighter;
+                    true
+                }
             },
             _ => false,
         };
@@ -107,15 +133,93 @@ pub fn depth(ops: &[CanvasOp]) -> Depth {
             depth = Depth::Float;
         }
     }
+    if lighter && cuts(ops) > max_cuts {
+        return Depth::ByteInTurn;
+    }
     depth
 }
 
-/// [`depth`] for an offscreen canvas of `width` × `height` pixels: a large
-/// one is not painted in floats.
-pub fn offscreen_depth(ops: &[CanvasOp], width: usize, height: usize) -> Depth {
-    match depth(ops) {
-        Depth::Float if width.saturating_mul(height) > MAX_FLOAT_PIXELS => Depth::ByteInTurn,
-        depth => depth,
+/// How often a replay of `ops` paints in another mode after `lighter`. One
+/// that skips paints out of its area does so no more often.
+fn cuts(ops: &[CanvasOp]) -> usize {
+    let (mut mode, mut stack) = (Composite::SourceOver, Vec::new());
+    let (mut added, mut cuts) = (false, 0);
+    for op in ops {
+        match op {
+            CanvasOp::Save => stack.push(mode),
+            CanvasOp::Restore => mode = stack.pop().unwrap_or(mode),
+            CanvasOp::Composite(m) => mode = *m,
+            op if op.paints() => {
+                let adds = adds(op, mode);
+                cuts += usize::from(added && !adds);
+                added = adds;
+            }
+            _ => {}
+        }
+    }
+    cuts
+}
+
+/// Whether `op`, a paint, adds to what is there under `mode`.
+fn adds(op: &CanvasOp, mode: Composite) -> bool {
+    mode == Composite::Lighter && !matches!(op, CanvasOp::ClearRect(_))
+}
+
+/// Keeps what `lighter` adds up within 0 to 1 while a drawing is replayed
+/// into a float bitmap, as an 8-bit one does by itself. Adding only grows a
+/// channel, so stopping at 1 once, after the last of several paints, gives
+/// what stopping at each would; a paint in another mode must see it stopped
+/// ([`Sums::before`]).
+#[derive(Debug)]
+pub struct Sums {
+    float: bool,
+    added: Cell<bool>,
+}
+
+impl Sums {
+    /// For a replay into a bitmap of `depth` ([`rasterized`],
+    /// [`offscreen`]), or, with `None`, into any other context.
+    pub fn new(depth: Option<Depth>) -> Self {
+        Sums {
+            float: depth == Some(Depth::Float),
+            added: Cell::new(false),
+        }
+    }
+
+    /// The replay into `cx` is about to do `op`, under blend mode `mode`.
+    pub fn before(&self, cx: &CGContext, op: &CanvasOp, mode: Composite) {
+        if !self.float || !op.paints() {
+            return;
+        }
+        let adds = adds(op, mode);
+        if self.added.replace(adds) && !adds {
+            cut(cx);
+        }
+    }
+}
+
+/// Cuts the channels of `float` ([`float_context`]) to 0 to 1.
+fn cut(float: &CGContext) {
+    let f = Some(float);
+    let data = CGBitmapContextGetData(f);
+    if data.is_null() || CGBitmapContextGetBitsPerComponent(f) != 16 {
+        debug_assert!(false, "not a float bitmap");
+        return;
+    }
+    CGContext::flush(f);
+    let (width, height) = (CGBitmapContextGetWidth(f), CGBitmapContextGetHeight(f));
+    let row = CGBitmapContextGetBytesPerRow(f);
+    for y in 0..height {
+        // SAFETY: the bitmap holds `height` rows of `row` bytes, at least
+        // `width` pixels of four half floats, while its context lives; it
+        // is only touched here now, and Core Graphics aligns it to more
+        // than a half float.
+        let channels = unsafe {
+            std::slice::from_raw_parts_mut(data.cast::<u8>().add(y * row).cast::<u16>(), width * 4)
+        };
+        for channel in channels {
+            *channel = within_one(*channel);
+        }
     }
 }
 
@@ -132,7 +236,9 @@ pub fn rasterized(
     if depth == Depth::Float {
         let cx = float_context(width, height)?;
         paint(&cx);
-        return narrowed(&cx);
+        let bytes = bitmap_context(width, height)?;
+        narrow(&cx, 0..height, &bytes, 0)?;
+        return image(&bytes);
     }
     let cx = bitmap_context(width, height)?;
     let turn =
@@ -141,11 +247,111 @@ pub fn rasterized(
     // Core Graphics may put paints off until then.
     CGContext::flush(Some(&cx));
     drop(turn);
-    CGBitmapContextCreateImage(Some(&cx)).ok_or_else(|| "the bitmap has no image".into())
+    image(&cx)
 }
 
+fn image(bytes: &CGContext) -> Result<CFRetained<CGImage>, RenderFailure> {
+    CGBitmapContextCreateImage(Some(bytes)).ok_or_else(|| "the bitmap has no image".into())
+}
+
+/// The image of an offscreen canvas of `width` × `height` pixels, `scale`
+/// to a point, on which `ops` are drawn (no slots in them have a value).
+///
+/// `paint` replays them into the context, whose base space is the whole
+/// canvas's (its pixels, y up), and is told how it is painted ([`Sums`])
+/// and which paints to leave out: those whose index the function says no
+/// to. It is called once, or for floats once for every band of rows, each
+/// into a small bitmap of its own, one after the other.
+pub fn offscreen(
+    ops: &[CanvasOp],
+    (width, height): (usize, usize),
+    scale: f32,
+    paint: impl FnMut(&CGContext, Depth, &dyn Fn(usize) -> bool),
+) -> Result<CFRetained<CGImage>, RenderFailure> {
+    let rows = (BAND_PIXELS / width.max(1)).max(1);
+    in_bands(ops, (width, height), scale, rows, paint)
+}
+
+/// [`offscreen`], floats `rows` rows at a time.
+fn in_bands(
+    ops: &[CanvasOp],
+    (width, height): (usize, usize),
+    scale: f32,
+    rows: usize,
+    mut paint: impl FnMut(&CGContext, Depth, &dyn Fn(usize) -> bool),
+) -> Result<CFRetained<CGImage>, RenderFailure> {
+    // Each band is cut as often as the drawing takes it.
+    let depth = limited(ops, MAX_CUTS / height.div_ceil(rows).max(1));
+    if depth != Depth::Float || height <= rows {
+        return rasterized(depth, width, height, |cx| paint(cx, depth, &|_| true));
+    }
+    let bytes = bitmap_context(width, height)?;
+    let margin = margin(ops, scale);
+    let tall = rows.saturating_add(margin.saturating_mul(2)).min(height);
+    // Where each paint may paint, as if the drawing were panned by nothing
+    // at its first operation; that one is not indexed, and always painted.
+    let still = PanZoom {
+        index: 0,
+        x: Num::Const(0.0),
+        y: Num::Const(0.0),
+        zoom: None,
+    };
+    let index = PaintIndex::build(ops, &still, |_| 0.0);
+    let mut wanted = vec![false; ops.len()];
+    let mut top = 0;
+    while top < height {
+        let band = top..(top + rows).min(height);
+        // The bitmap's first row in the canvas.
+        let first = top.saturating_sub(margin).min(height - tall);
+        // Grown by a pixel for anti-aliasing.
+        let points = |pixels: f32| Points(pixels / scale);
+        let area = Bounds::new(
+            Point::new(points(-1.0), points(first as f32 - 1.0)),
+            size(points(width as f32 + 2.0), points(tall as f32 + 2.0)),
+        );
+        wanted.fill(false);
+        for i in index.paints_in(area) {
+            wanted[i] = true;
+        }
+        // A new one: a drawing may leave states saved and clips set.
+        let cx = float_context(width, tall)?;
+        // Rows are stored top first, and y goes up.
+        let below = height - first - tall;
+        CGContext::translate_ctm(Some(&cx), 0.0, -(below as CGFloat));
+        paint(&cx, depth, &|i| i == 0 || wanted[i]);
+        let within = band.start - first..band.end - first;
+        narrow(&cx, within, &bytes, band.start)?;
+        top = band.end;
+    }
+    image(&bytes)
+}
+
+/// How many rows a band is painted past its own on either side. Culling
+/// does not depend on it: Core Graphics flattens a curve cut by a bitmap's
+/// edge a little differently, and the farther away the edge is, the less of
+/// that shows. As far as half the widest line and the farthest shadow of
+/// `ops` reach, transforms aside, and at least [`MIN_MARGIN`].
+fn margin(ops: &[CanvasOp], scale: f32) -> usize {
+    let (mut line, mut blur, mut offset) = (0f32, 0f32, 0f32);
+    for op in ops {
+        match op {
+            CanvasOp::LineWidth(Num::Const(w)) => line = line.max(*w),
+            CanvasOp::ShadowBlur(b) => blur = blur.max(b.0),
+            CanvasOp::ShadowOffset(o) => offset = offset.max(o.y.0.abs()),
+            _ => {}
+        }
+    }
+    let reach = (line / 2.0).max(blur + offset) * scale;
+    // Not finite or huge: a cast stops at the bounds.
+    (reach.ceil() as usize).clamp(MIN_MARGIN, MAX_MARGIN)
+}
+
+/// The bounds of [`margin`].
+const MIN_MARGIN: usize = 16;
+const MAX_MARGIN: usize = 128;
+
 /// A transparent bitmap context as [`bitmap_context`]'s, with 16-bit float
-/// channels, to be converted by [`narrowed`].
+/// channels, to be converted by [`narrow`].
 fn float_context(width: usize, height: usize) -> Result<CFRetained<CGContext>, RenderFailure> {
     // SAFETY: an extern static Core Graphics defines, read once.
     let name = unsafe { kCGColorSpaceSRGB };
@@ -172,27 +378,34 @@ fn float_context(width: usize, height: usize) -> Result<CFRetained<CGContext>, R
     .ok_or_else(|| too_large(width, height))
 }
 
-/// What was painted into `float` ([`float_context`]) as an image with
-/// [`bitmap_context`]'s 8-bit pixels.
-fn narrowed(float: &CGContext) -> Result<CFRetained<CGImage>, RenderFailure> {
-    let f = Some(float);
-    let (width, height) = (CGBitmapContextGetWidth(f), CGBitmapContextGetHeight(f));
-    let bytes = bitmap_context(width, height)?;
-    let b = Some(&*bytes);
+/// Converts rows `rows` of `float` ([`float_context`]) into `bytes`
+/// ([`bitmap_context`], as wide), from its row `at` on.
+fn narrow(
+    float: &CGContext,
+    rows: Range<usize>,
+    bytes: &CGContext,
+    at: usize,
+) -> Result<(), RenderFailure> {
+    let (f, b) = (Some(float), Some(bytes));
     CGContext::flush(f);
     let (from, to) = (CGBitmapContextGetData(f), CGBitmapContextGetData(b));
     if from.is_null() || to.is_null() {
         return Err("a bitmap has no pixels".into());
     }
+    let width = CGBitmapContextGetWidth(f);
+    assert_eq!(width, CGBitmapContextGetWidth(b));
+    assert!(rows.end <= CGBitmapContextGetHeight(f));
+    assert!(at + rows.len() <= CGBitmapContextGetHeight(b));
     let (from_row, to_row) = (
         CGBitmapContextGetBytesPerRow(f),
         CGBitmapContextGetBytesPerRow(b),
     );
-    for y in 0..height {
-        // SAFETY: each bitmap holds `height` rows of its bytes per row, at
-        // least `width` pixels of four half floats and of four bytes, while
-        // its context lives; both are only touched here now, and Core
-        // Graphics aligns them to more than a half float.
+    for (i, y) in rows.enumerate() {
+        // SAFETY: each bitmap holds its height (checked above) in rows of
+        // its bytes per row, at least `width` pixels of four half floats
+        // and of four bytes, while its context lives; both are only
+        // touched here now, and Core Graphics aligns them to more than a
+        // half float.
         let (from, to) = unsafe {
             (
                 std::slice::from_raw_parts(
@@ -200,14 +413,14 @@ fn narrowed(float: &CGContext) -> Result<CFRetained<CGImage>, RenderFailure> {
                     width,
                 ),
                 std::slice::from_raw_parts_mut(
-                    to.cast::<u8>().add(y * to_row).cast::<[u8; 4]>(),
+                    to.cast::<u8>().add((at + i) * to_row).cast::<[u8; 4]>(),
                     width,
                 ),
             )
         };
         narrow_row(from, to);
     }
-    CGBitmapContextCreateImage(b).ok_or_else(|| "the bitmap has no image".into())
+    Ok(())
 }
 
 /// Half-float `[r, g, b, a]` pixels as 8-bit `[b, g, r, a]` ones.
@@ -222,17 +435,24 @@ fn narrow_row(from: &[[u16; 4]], to: &mut [[u8; 4]]) {
 /// time.
 #[inline(always)]
 fn byte(half: u16) -> u8 {
-    // Ordered as integers from +0 to 1 (0x3c00); negative ones are negative.
-    let half = (half as i16).clamp(0, 0x3c00) as u32;
+    let half = u32::from(within_one(half));
     // The exponent and fraction in a float's place; the exponents' biases
     // differ by 112.
     let value = f32::from_bits(half << 13) * f32::from_bits((127 + 112) << 23);
     (value * 255.0 + 0.5) as u8
 }
 
+/// A half float (its bits) cut to 0 to 1.
+#[inline(always)]
+fn within_one(half: u16) -> u16 {
+    // Ordered as integers from +0 to 1 (0x3c00); negative ones are negative.
+    (half as i16).clamp(0, 0x3c00) as u16
+}
+
 #[cfg(test)]
 mod tests {
     use nsh_core::Color;
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
     use super::*;
 
@@ -248,7 +468,6 @@ mod tests {
 
     #[test]
     fn bitmaps_painted_at_once_are_those_of_one_thread() {
-        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
         // Enough translucent colors, and edges between pixels, for 8-bit
         // bitmaps to go wrong.
         let ops: Vec<_> = (0..64u32)
@@ -300,16 +519,142 @@ mod tests {
         });
     }
 
+    fn square(x: f32, y: f32, side: f32) -> CanvasOp {
+        CanvasOp::FillRect([x, y, side, side].map(Num::Const))
+    }
+
     #[test]
-    fn a_large_offscreen_canvas_is_not_painted_in_floats() {
-        let translucent = [fill(0x11223380)];
-        assert_eq!(offscreen_depth(&translucent, 4096, 4096), Depth::Float);
-        assert_eq!(offscreen_depth(&translucent, 4096, 4097), Depth::ByteInTurn);
-        // Nothing in an opaque one goes wrong at any size.
-        assert_eq!(
-            offscreen_depth(&[fill(0x112233ff)], 8192, 8192),
-            Depth::Byte
-        );
+    fn cuts_are_counted_where_the_mode_leaves_lighter() {
+        use CanvasOp::{Composite as Mode, Restore, Save};
+        let lighter = || Mode(Composite::Lighter);
+        let paint = || square(0.0, 0.0, 1.0);
+        let clear = CanvasOp::ClearRect([Num::Const(0.0); 4]);
+        for (ops, want) in [
+            (vec![lighter(), paint(), paint()], 0),
+            // The mode changes, and nothing is painted in it.
+            (
+                vec![lighter(), paint(), Mode(Composite::Xor), lighter(), paint()],
+                0,
+            ),
+            (vec![Save, lighter(), paint(), Restore, paint(), paint()], 1),
+            (
+                vec![
+                    lighter(),
+                    Save,
+                    Mode(Composite::Xor),
+                    paint(),
+                    Restore,
+                    paint(),
+                ],
+                0,
+            ),
+            (
+                vec![
+                    lighter(),
+                    paint(),
+                    Save,
+                    Mode(Composite::Xor),
+                    paint(),
+                    Restore,
+                    paint(),
+                ],
+                1,
+            ),
+            (vec![lighter(), paint(), clear.clone(), paint(), clear], 2),
+        ] {
+            assert_eq!(cuts(&ops), want, "{ops:?}");
+        }
+
+        // One paint added and one over it, again and again.
+        let turns = |n| {
+            let pair = [Save, lighter(), paint(), Restore, paint()];
+            std::iter::repeat_n(pair, n).flatten().collect::<Vec<_>>()
+        };
+        assert_eq!(depth(&turns(MAX_CUTS)), Depth::Float);
+        assert_eq!(depth(&turns(MAX_CUTS + 1)), Depth::ByteInTurn);
+        // Four bands are cut four times as often.
+        let depth_of = |ops: &[CanvasOp]| {
+            let mut used = None;
+            in_bands(ops, (8, 400), 1.0, 100, |_, depth, _| used = Some(depth)).unwrap();
+            used.unwrap()
+        };
+        assert_eq!(depth_of(&turns(MAX_CUTS / 4)), Depth::Float);
+        assert_eq!(depth_of(&turns(MAX_CUTS / 4 + 1)), Depth::ByteInTurn);
+    }
+
+    #[test]
+    fn lighter_stops_at_one_before_the_next_mode_paints() {
+        // Three times 60% white add up to 1; half black over that is half.
+        let modes = [Composite::Lighter; 3]
+            .into_iter()
+            .chain([Composite::SourceOver]);
+        let image = rasterized(Depth::Float, 4, 4, |cx| {
+            let sums = Sums::new(Some(Depth::Float));
+            for mode in modes {
+                let (color, blend) = match mode {
+                    Composite::Lighter => {
+                        (0xffff_ff99, objc2_core_graphics::CGBlendMode::PlusLighter)
+                    }
+                    _ => (0x0000_0080, objc2_core_graphics::CGBlendMode::Normal),
+                };
+                sums.before(cx, &square(0.0, 0.0, 4.0), mode);
+                let c = Some(cx);
+                CGContext::set_blend_mode(c, blend);
+                let cg = crate::canvas_colors::srgb(Color(color));
+                CGContext::set_fill_color_with_color(c, Some(&cg));
+                CGContext::fill_rect(c, CGRect::new(CGPoint::ZERO, CGSize::new(4.0, 4.0)));
+            }
+        });
+        let pixels = pixels(&image.unwrap());
+        assert_eq!(pixels[..4], [127, 127, 127, 255]);
+    }
+
+    #[test]
+    fn a_band_is_painted_with_what_reaches_it() {
+        // A translucent square every 100 rows, 10 of them.
+        let mut ops = vec![fill(0x1122_3380)];
+        ops.extend((0..10).map(|i| square(2.0, i as f32 * 100.0 + 20.0, 5.0)));
+        let calls = Cell::new(0);
+        let paint = |cx: &CGContext, depth: Depth, wanted: &dyn Fn(usize) -> bool| {
+            assert_eq!(depth, Depth::Float);
+            // Every band of 250 rows: its own squares, and those within the
+            // margin.
+            let some: Vec<_> = (1..=10).filter(|&i| wanted(i)).collect();
+            let want: &[usize] = [&[1, 2, 3][..], &[4, 5], &[6, 7, 8], &[8, 9, 10]][calls.get()];
+            assert_eq!(some, want, "band {}", calls.get());
+            calls.set(calls.get() + 1);
+            let c = Some(cx);
+            let cg = crate::canvas_colors::srgb(Color(0x1122_3380));
+            CGContext::set_fill_color_with_color(c, Some(&cg));
+            for i in some {
+                let y = 1000.0 - ((i - 1) as f64 * 100.0 + 25.0);
+                CGContext::fill_rect(c, CGRect::new(CGPoint::new(2.0, y), CGSize::new(5.0, 5.0)));
+            }
+        };
+        let image = in_bands(&ops, (8, 1000), 1.0, 250, paint).unwrap();
+        assert_eq!(calls.get(), 4);
+        let row = CGImage::bytes_per_row(Some(&image));
+        let pixels = pixels(&image);
+        for y in 0..1000 {
+            let inside = (20..25).contains(&(y % 100));
+            let alpha = pixels[y * row + 4 * 4 + 3];
+            assert_eq!(alpha, if inside { 0x80 } else { 0 }, "row {y}");
+        }
+    }
+
+    #[test]
+    fn a_band_reaches_past_wide_lines_and_shadows() {
+        use nsh_core::geometry::px;
+        assert_eq!(margin(&[], 2.0), 16);
+        let line = CanvasOp::LineWidth(Num::Const(50.0));
+        assert_eq!(margin(std::slice::from_ref(&line), 2.0), 50);
+        let shadow = [
+            line,
+            CanvasOp::ShadowBlur(px(24.0)),
+            CanvasOp::ShadowOffset(Point::new(px(90.0), px(-10.0))),
+        ];
+        assert_eq!(margin(&shadow, 2.0), 68);
+        assert_eq!(margin(&[CanvasOp::ShadowBlur(px(f32::MAX))], 2.0), 128);
     }
 
     #[test]
@@ -354,9 +699,11 @@ mod tests {
         paint(&bytes);
         let float = float_context(256, 1).unwrap();
         paint(&float);
+        let narrowed = bitmap_context(256, 1).unwrap();
+        narrow(&float, 0..1, &narrowed, 0).unwrap();
         assert_eq!(
-            pixels(&CGBitmapContextCreateImage(Some(&bytes)).unwrap()),
-            pixels(&narrowed(&float).unwrap()),
+            pixels(&image(&bytes).unwrap()),
+            pixels(&image(&narrowed).unwrap()),
         );
     }
 
@@ -385,12 +732,13 @@ mod tests {
             CanvasOp::ShadowColor(Color(0x11223340)),
             CanvasOp::Composite(Composite::Multiply),
             CanvasOp::Composite(Composite::DestinationOver),
+            CanvasOp::Composite(Composite::Lighter),
         ] {
             // Set within a `save` that ends counts too.
             let ops = [CanvasOp::Save, op.clone(), CanvasOp::Restore];
             assert_eq!(depth(&ops), Depth::Float, "{op:?}");
         }
-        for mode in [Composite::Lighter, Composite::Hue, Composite::ColorBurn] {
+        for mode in [Composite::Luminosity, Composite::Hue, Composite::ColorBurn] {
             let ops = [fill(0x11223380), CanvasOp::Composite(mode), fill(0x80)];
             assert_eq!(depth(&ops), Depth::ByteInTurn, "{mode:?}");
         }

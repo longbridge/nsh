@@ -54,7 +54,10 @@ use nsh_core::{
     },
     geometry::{Corners, Points, Radians, size},
 };
-use nsh_platform_apple::canvas_colors::{DrawingColors, draw_gradient, srgb};
+use nsh_platform_apple::{
+    canvas_colors::{DrawingColors, draw_gradient, srgb},
+    canvas_depth::{Depth, Sums},
+};
 use objc2_core_foundation::{CFRetained, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBlendMode, CGColor, CGContext, CGImage, CGLayer, CGLineCap, CGLineJoin, CGMutablePath,
@@ -771,7 +774,8 @@ impl CanvasState {
         asynchronous && self.painted.get().is_none()
     }
 
-    /// Replays `self` into an unshifted bitmap of `size` points (`offscreen`).
+    /// Replays `self` into an unshifted bitmap of `size` points.
+    #[cfg(test)]
     fn paint(
         &self,
         cx: &CGContext,
@@ -1069,6 +1073,8 @@ struct Replay<'a> {
     one_color: OnceCell<bool>,
     /// The view's space in the context's base space ([`draw`]).
     base: CGAffineTransform,
+    /// For a bitmap painted off the main thread.
+    sums: Sums,
 }
 
 /// What fills or strokes.
@@ -1225,7 +1231,14 @@ impl<'a> Replay<'a> {
             flattens: None,
             one_color: OnceCell::new(),
             base,
+            sums: Sums::new(None),
         }
+    }
+
+    /// Into a bitmap of `depth` ([`nsh_platform_apple::canvas_depth`]).
+    fn off_main(mut self, depth: Depth) -> Self {
+        self.sums = Sums::new(Some(depth));
+        self
     }
 
     fn cx(&self) -> Option<&'a CGContext> {
@@ -1248,6 +1261,7 @@ impl<'a> Replay<'a> {
     }
 
     fn op(&mut self, op: &CanvasOp) {
+        self.sums.before(self.c, op, self.state.composite);
         let c = self.cx();
         match op {
             CanvasOp::Save => self.stack.push((self.state.clone(), false)),

@@ -296,7 +296,7 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   The tile budget follows the view (`budget_for`: three times the visible tiles at the zoom's level, 64 to 512 MiB), so
   a Retina window's tiles are rasterized at the zoom's own level; only a view too large for the cap shows a coarser one.
   Core Graphics mixes up translucent colors painted into 8-bit bitmaps on several threads, so a drawing with anything
-  translucent is rasterized through float bitmaps, and one in a blend mode that needs 8 bits (`lighter`, `hue`, ...)
+  translucent is rasterized through float bitmaps, and one in a blend mode that needs 8 bits (`hue`, `color-burn`, ...)
   a tile at a time (`nsh-platform-apple` `canvas_depth.rs`, shared with offscreen canvases). While such a canvas
   gets new drawings faster than that, its tiles are rasterized at once and corrected when it rests (`tiles.rs` `Turns`).
   `NSH_CANVAS_TILES=0` turns tiles off; shorter drawings keep the `PAN_MARGIN` layer that moves with the pan.

@@ -479,7 +479,8 @@ impl Job {
             &caches.text,
             &s.colors,
             base,
-        );
+        )
+        .off_main(self.depth);
         // What comes before the pan only sets the state (`pan_zoom`).
         for op in &ops[..s.pz.index] {
             replay.op(op);
@@ -975,7 +976,7 @@ impl Drop for TileLayers {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{
         cell::Cell,
         sync::Arc,
@@ -1513,24 +1514,24 @@ mod tests {
     }
 
     /// Random numbers that are the same on every run (xorshift).
-    struct Random(u64);
+    pub(in crate::canvas) struct Random(pub(in crate::canvas) u64);
 
     impl Random {
-        fn below(&mut self, n: usize) -> usize {
+        pub(in crate::canvas) fn below(&mut self, n: usize) -> usize {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
             (self.0 >> 16) as usize % n
         }
 
-        fn within(&mut self, lo: f32, hi: f32) -> f32 {
+        pub(in crate::canvas) fn within(&mut self, lo: f32, hi: f32) -> f32 {
             lo + (hi - lo) * self.below(10_000) as f32 / 10_000.0
         }
     }
 
     /// How colors of a [`scatter`] show.
     #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Look {
+    pub(in crate::canvas) enum Look {
         Opaque,
         Translucent,
         /// Translucent, and in blend modes, with shadows and gradients.
@@ -1542,7 +1543,7 @@ mod tests {
     /// `n` random paints over 900 × 700 points, panned by slots 0 and 1 and
     /// zoomed by slot 2: fills, strokes and texts in random colors (dozens
     /// of translucent ones), under nested `save`s and clips.
-    fn scatter(r: &mut Random, n: usize, look: Look) -> Arc<Drawing> {
+    pub(in crate::canvas) fn scatter(r: &mut Random, n: usize, look: Look) -> Arc<Drawing> {
         use nsh_core::{
             canvas::{CanvasGradient, Composite, FillRule, GradientShape, PathOp},
             geometry::{Percentage, px},
@@ -1593,14 +1594,13 @@ mod tests {
                 if look == Look::InTurn && (i == 0 || r.below(6) == 0) {
                     ops.push(CanvasOp::Composite(
                         [
-                            Composite::Lighter,
                             Composite::ColorDodge,
                             Composite::ColorBurn,
                             Composite::Hue,
                             Composite::Saturation,
                             Composite::Color,
                             Composite::Luminosity,
-                        ][r.below(7)],
+                        ][r.below(6)],
                     ));
                 }
                 match r.below(12) {
@@ -1612,7 +1612,9 @@ mod tests {
                             Composite::Xor,
                             Composite::DestinationOver,
                             Composite::SourceAtop,
-                        ][r.below(6)],
+                            Composite::Lighter,
+                            Composite::Lighter,
+                        ][r.below(8)],
                     )),
                     1 => {
                         ops.push(CanvasOp::ShadowColor(color(r)));
@@ -1679,7 +1681,7 @@ mod tests {
     }
 
     /// The pixels of `image`, row by row.
-    fn image_pixels(image: &CGImage) -> Vec<u8> {
+    pub(in crate::canvas) fn image_pixels(image: &CGImage) -> Vec<u8> {
         let (w, h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
         let row = CGImage::bytes_per_row(Some(image));
         let data = objc2_core_graphics::CGDataProvider::data(
@@ -1870,7 +1872,7 @@ mod tests {
         let mut canvas = CanvasState::default();
         let start = Instant::now();
         let ms = |n: u64| start + Duration::from_millis(n);
-        canvas.set_drawing(blended(2000, Composite::Lighter));
+        canvas.set_drawing(blended(2000, Composite::Hue));
         canvas.set_args(&args(0.0, 0.0, 1.0), None);
         let tiles = drain(&mut canvas, start);
         assert!(tiles > max_jobs(), "{tiles} tiles");
@@ -1884,7 +1886,7 @@ mod tests {
         // other as when all of them are rasterized `max_jobs` at once.
         let mut whole = 0;
         for f in 1..=20 {
-            canvas.set_drawing(blended(2000, Composite::Lighter));
+            canvas.set_drawing(blended(2000, Composite::Hue));
             for _ in 0..tiles.div_ceil(max_jobs()) {
                 let frame = canvas.tile_frame(VIEW, SCALE, ms(f * 16)).unwrap();
                 for done in run_at_once(frame.jobs) {
@@ -1921,7 +1923,7 @@ mod tests {
         assert!(frame.jobs.is_empty() && frame.settle_in.is_none());
 
         // A drawing now and then is rasterized in turn from the start.
-        canvas.set_drawing(blended(2000, Composite::Lighter));
+        canvas.set_drawing(blended(2000, Composite::Hue));
         assert_eq!(drain(&mut canvas, rested), tiles);
         assert_eq!(turns(&canvas), (false, false, 0));
     }
@@ -1989,10 +1991,221 @@ mod tests {
     }
 
     #[test]
+    fn what_lighter_adds_up_in_a_tile_stops_at_one_before_the_next_paint() {
+        use nsh_core::canvas::Composite;
+        let c = Num::Const;
+        let all = [c(-500.0), c(-500.0), c(2000.0), c(2000.0)];
+        // White many times (short drawings get no tiles), then half black
+        // over it: gray, not white.
+        let mut ops = vec![
+            CanvasOp::Save,
+            CanvasOp::Translate(Num::Slot(0), Num::Slot(1)),
+            CanvasOp::Scale(Num::Slot(2), Num::Slot(2)),
+            CanvasOp::Save,
+            CanvasOp::Composite(Composite::Lighter),
+            CanvasOp::FillStyle(Paint::Color(Color(0xffff_ffff))),
+        ];
+        ops.extend((0..2000).map(|_| CanvasOp::FillRect(all)));
+        ops.extend([
+            CanvasOp::Restore,
+            CanvasOp::FillStyle(Paint::Color(Color(0x0000_0080))),
+            CanvasOp::FillRect(all),
+            CanvasOp::Restore,
+        ]);
+        let drawing = Arc::new(Drawing {
+            ops,
+            ..Drawing::default()
+        });
+        let mut canvas = CanvasState::default();
+        canvas.set_tiled(&drawing, nsh_core::canvas::tiles::pan_zoom(&drawing.ops, 1));
+        canvas.set_drawing(drawing);
+        canvas.set_args(&args(0.0, 0.0, 1.0), None);
+        let mut jobs = canvas.tile_frame(VIEW, SCALE, Instant::now()).unwrap().jobs;
+        let pixels = image_pixels(&jobs.remove(0).paint().unwrap());
+        let middle = (TILE_PX * TILE_PX / 2 + TILE_PX / 2) as usize * 4;
+        let [b, g, r, a] = pixels[middle..middle + 4] else {
+            unreachable!()
+        };
+        assert_eq!(a, 255);
+        assert!(
+            [b, g, r].iter().all(|c| (126..=128).contains(c)),
+            "{b} {g} {r}"
+        );
+    }
+
+    /// `n` paints of one kind of shape over a tile, some in `lighter` and
+    /// some in `other`, in translucent colors: with or without `lighter`,
+    /// from the same `r` the same paints otherwise.
+    fn glows(
+        r: &mut Random,
+        n: usize,
+        shape: usize,
+        lighter: bool,
+        other: nsh_core::canvas::Composite,
+    ) -> Arc<Drawing> {
+        use nsh_core::{
+            canvas::{Composite, FillRule, PathOp},
+            geometry::px,
+        };
+        let c = Num::Const;
+        let mut ops = vec![
+            CanvasOp::Save,
+            CanvasOp::Translate(Num::Slot(0), Num::Slot(1)),
+            CanvasOp::Scale(Num::Slot(2), Num::Slot(2)),
+        ];
+        for i in 0..n {
+            let (x, y) = (r.within(-10.0, 110.0), r.within(-10.0, 110.0));
+            let (w, h) = (r.within(4.0, 40.0), r.within(4.0, 40.0));
+            // Runs in one mode, of four paints on average.
+            let mode = if r.below(8) < 6 {
+                Composite::Lighter
+            } else {
+                other
+            };
+            let color = Color((r.below(1 << 24) as u32) << 8 | (8 + r.below(240) as u32));
+            let alpha = [1.0, 0.7, 0.4][r.below(3)];
+            let round = PathOp::RoundRect([c(x), c(y), c(w), c(h)], [c(3.0); 4]);
+            ops.push(CanvasOp::Save);
+            if r.below(4) == 0 {
+                ops.push(CanvasOp::BeginPath);
+                let wide = [c(x - 5.0), c(y - 5.0), c(w), c(h)];
+                ops.push(CanvasOp::Path(PathOp::RoundRect(wide, [c(9.0); 4])));
+                ops.push(CanvasOp::Clip(None, FillRule::NonZero));
+            }
+            ops.push(CanvasOp::Composite(match lighter {
+                true => mode,
+                false => Composite::SourceOver,
+            }));
+            ops.push(CanvasOp::GlobalAlpha(c(alpha)));
+            ops.push(CanvasOp::FillStyle(Paint::Color(color)));
+            ops.push(CanvasOp::StrokeStyle(Paint::Color(color)));
+            match shape {
+                0 => ops.push(CanvasOp::FillRect([c(x), c(y), c(w), c(h)])),
+                1 => ops.push(CanvasOp::FillText {
+                    text: format!("row_{i}").into(),
+                    x: c(x),
+                    y: c(y),
+                    max_width: None,
+                }),
+                2 => {
+                    ops.push(CanvasOp::BeginPath);
+                    ops.push(CanvasOp::Path(round));
+                    ops.push(CanvasOp::LineWidth(c(w / 8.0)));
+                    ops.push(CanvasOp::Stroke(None));
+                }
+                _ => {
+                    ops.push(CanvasOp::ShadowColor(color));
+                    ops.push(CanvasOp::ShadowBlur(px(h / 4.0)));
+                    ops.push(CanvasOp::ShadowOffset(Point::new(px(3.0), px(2.0))));
+                    ops.push(CanvasOp::BeginPath);
+                    ops.push(CanvasOp::Path(round));
+                    ops.push(CanvasOp::Fill(None, FillRule::NonZero));
+                }
+            }
+            ops.push(CanvasOp::Restore);
+        }
+        ops.push(CanvasOp::Restore);
+        Arc::new(Drawing {
+            ops,
+            ..Drawing::default()
+        })
+    }
+
+    /// `lighter` painted in floats is as close to 8 bits on one thread as
+    /// the same paints in `source-over` are: 8 bits round after each.
+    #[test]
+    #[ignore = "paints in 8 bits: run it alone"]
+    fn lighter_in_floats_is_as_close_to_8_bits_as_source_over() {
+        use nsh_core::canvas::Composite;
+        // The mean difference of a channel, how many in 10,000 are more
+        // than 3 and more than 10 levels off, and the most.
+        let compare = |drawing: Arc<Drawing>| {
+            let mut canvas = CanvasState::default();
+            assert_eq!(depth(&drawing.ops), Depth::Float);
+            canvas.set_tiled(&drawing, nsh_core::canvas::tiles::pan_zoom(&drawing.ops, 1));
+            canvas.set_drawing(drawing);
+            canvas.set_args(&args(0.0, 0.0, 1.0), None);
+            let now = Instant::now();
+            let mut job = canvas.tile_frame(VIEW, SCALE, now).unwrap().jobs.remove(0);
+            job.key = TileKey {
+                level: 0,
+                col: 0,
+                row: 0,
+            };
+            // Each on a thread without cached shadows (see `compare_tiles`).
+            let in_floats = Job {
+                canvas: job.canvas,
+                epoch: job.epoch,
+                current: job.current.clone(),
+                key: job.key,
+                pixel_ratio: job.pixel_ratio,
+                depth: Depth::Float,
+                snapshot: job.snapshot.clone(),
+                caches: Arc::default(),
+            };
+            job.depth = Depth::Byte;
+            let [floats, bytes] = [in_floats, job].map(|job| {
+                let pixels = std::thread::spawn(move || image_pixels(&job.paint().unwrap()));
+                pixels.join().unwrap()
+            });
+            let off = floats.iter().zip(&bytes).map(|(a, b)| a.abs_diff(*b));
+            let (mut sum, mut three, mut ten, mut most) = (0u64, 0u64, 0u64, 0);
+            for d in off {
+                sum += u64::from(d);
+                three += u64::from(d > 3);
+                ten += u64::from(d > 10);
+                most = most.max(d);
+            }
+            let n = floats.len() as f64;
+            [
+                sum as f64 / n,
+                three as f64 / n * 1e4,
+                ten as f64 / n * 1e4,
+                f64::from(most),
+            ]
+        };
+        let mut r = Random(0x2545_f491_4f6c_dd1d);
+        for (shape, name) in ["rectangles", "texts", "strokes", "shadows"]
+            .iter()
+            .enumerate()
+        {
+            for other in [
+                Composite::SourceOver,
+                Composite::Multiply,
+                Composite::Screen,
+                Composite::Xor,
+                Composite::DestinationOver,
+                Composite::SourceAtop,
+                Composite::Lighter,
+            ] {
+                let (mut a, mut b) = ([0f64; 4], [0f64; 4]);
+                const ROUNDS: usize = 12;
+                for _ in 0..ROUNDS {
+                    let seed = r.below(1 << 30) as u64 + 1;
+                    for (total, lighter) in [(&mut a, true), (&mut b, false)] {
+                        let d = compare(glows(&mut Random(seed), 400, shape, lighter, other));
+                        for i in 0..3 {
+                            total[i] += d[i] / ROUNDS as f64;
+                        }
+                        total[3] = total[3].max(d[3]);
+                    }
+                }
+                println!("{name:10} with {other:?}: lighter {a:.3?}, source-over {b:.3?}");
+                assert!(a[0] <= b[0], "{name} with {other:?}: on average");
+                assert!(a[2] == 0.0 && a[3] <= b[3] + 2.0, "{name} with {other:?}");
+            }
+        }
+    }
+
+    #[test]
     fn other_drawings_take_no_turns() {
         use nsh_core::canvas::Composite;
         let start = Instant::now();
-        for mode in [Composite::SourceOver, Composite::Multiply] {
+        for mode in [
+            Composite::SourceOver,
+            Composite::Multiply,
+            Composite::Lighter,
+        ] {
             let mut canvas = CanvasState::default();
             canvas.set_args(&args(0.0, 0.0, 1.0), None);
             for _ in 0..4 {
@@ -2014,7 +2227,7 @@ mod tests {
         let mut drawing = (*rects(2000)).clone();
         drawing
             .ops
-            .insert(3, CanvasOp::Composite(Composite::Lighter));
+            .insert(3, CanvasOp::Composite(Composite::ColorDodge));
         canvas.set_drawing(Arc::new(drawing.clone()));
         canvas.set_args(&args(0.0, 0.0, 1.0), None);
         let now = Instant::now();

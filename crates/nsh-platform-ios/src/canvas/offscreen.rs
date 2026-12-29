@@ -17,11 +17,7 @@ use nsh_core::{
     },
 };
 use nsh_engine::EngineControl;
-use nsh_platform_apple::{
-    canvas_colors::DrawingColors,
-    canvas_depth::{offscreen_depth, rasterized},
-    canvas_image::encode,
-};
+use nsh_platform_apple::{canvas_colors::DrawingColors, canvas_depth, canvas_image::encode};
 use objc2_core_foundation::{CFRetained, CGFloat};
 use objc2_core_graphics::{CGContext, CGImage};
 
@@ -176,15 +172,24 @@ impl Job {
         let scale = CGFloat::from(self.scale);
         let colors = DrawingColors::new(&self.drawing.ops);
         // Off the main thread, where some paints are not safe in 8 bits.
-        let depth = offscreen_depth(&self.drawing.ops, pw, ph);
-        rasterized(depth, pw, ph, |cx| {
+        let ops = &self.drawing.ops;
+        canvas_depth::offscreen(ops, (pw, ph), self.scale, |cx, depth, wanted| {
             // Core Graphics bitmaps are y up: flip to the canvas's space.
             CGContext::translate_ctm(Some(cx), 0.0, ph as CGFloat);
             CGContext::scale_ctm(Some(cx), scale, -scale);
             // The bitmap's base space (its pixels, y up) from the canvas's,
             // where shadows are cast.
             let base = CGContext::ctm(Some(cx));
-            super::paint(cx, &self.drawing, &[], &self.images, &colors, base);
+            super::paint_some(
+                cx,
+                &self.drawing,
+                &[],
+                &self.images,
+                &colors,
+                base,
+                Some(depth),
+                wanted,
+            );
         })
     }
 }
@@ -277,6 +282,31 @@ mod tests {
         // taken as pixels).
         assert_eq!(pixel(&image, 70, 1)[3], 0);
         assert_eq!(pixel(&image, 50, 45)[3], 0);
+    }
+
+    #[test]
+    fn what_lighter_adds_up_stops_at_one_before_the_next_paint() {
+        use nsh_core::canvas::Composite;
+        let c = Num::Const;
+        let all = [c(0.0), c(0.0), c(20.0), c(20.0)];
+        // White twice, then half black over it: gray, not white.
+        let ops = vec![
+            CanvasOp::Save,
+            CanvasOp::Composite(Composite::Lighter),
+            CanvasOp::FillStyle(Paint::Color(Color(0xffff_ffff))),
+            CanvasOp::FillRect(all),
+            CanvasOp::FillRect(all),
+            CanvasOp::Restore,
+            CanvasOp::FillStyle(Paint::Color(Color(0x0000_0080))),
+            CanvasOp::FillRect(all),
+        ];
+        let image = job(ops, (20, 20), 1.0).paint().unwrap();
+        let [b, g, r, a] = pixel(&image, 10, 10);
+        assert_eq!(a, 255);
+        assert!(
+            [b, g, r].iter().all(|c| (126..=128).contains(c)),
+            "{b} {g} {r}"
+        );
     }
 
     #[test]
