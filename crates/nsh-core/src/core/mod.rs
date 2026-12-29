@@ -34,6 +34,7 @@ mod overlay;
 mod pace;
 mod parent_viewport;
 mod phases;
+mod placement;
 mod props;
 mod relations;
 mod renders;
@@ -869,7 +870,8 @@ impl Positional {
     /// It only wraps its content: a view that passes its position on, or a
     /// render's placeholder.
     const WRAPS: Self = Self(Self::PASS.0 | Self::RENDER_PLACE.0);
-    /// A placement watch has recorded a container here or below.
+    /// A placement watch has recorded a container here or below
+    /// (`Components::placement_marks`).
     const PLACEMENT: Self = Self(128);
 
     fn has(self, flag: Self) -> bool {

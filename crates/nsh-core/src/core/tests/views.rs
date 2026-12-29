@@ -1370,6 +1370,30 @@ fn a_placement_watch_hears_items_return_after_their_container_is_released() {
     AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![false; 2])));
 }
 
+/// Every marked node is among the marked children of its parent, once, and
+/// nothing else is.
+fn assert_placement_marks(c: &Core<FakeEngine>) {
+    let marked = |key: u32| c.nodes[key as usize].positional.has(Positional::PLACEMENT);
+    for (key, node) in c.nodes.iter() {
+        let mut listed = Vec::new();
+        let mut child = c.components.placement_marks.get(key as u32).first;
+        while child != NO_KEY {
+            listed.push(child);
+            child = c.components.placement_marks.get(child).next;
+        }
+        listed.sort_unstable();
+        let mut children: Vec<u32> = (node.children.iter().copied())
+            .filter(|&child| c.own_child(key as u32, child) && marked(child))
+            .collect();
+        children.sort_unstable();
+        assert_eq!(listed, children, "under node {}", node.id);
+        assert!(listed.is_empty() || marked(key as u32), "node {}", node.id);
+    }
+    for &(container, _) in c.components.executor.watches.borrow().containers.iter() {
+        assert!(c.key(container).is_ok_and(marked), "container {container}");
+    }
+}
+
 /// A panel with a group of its own beside a group that stays.
 #[component]
 fn PanelBesideGroup() -> impl IntoElement {
@@ -1403,8 +1427,78 @@ fn a_placement_watch_hears_its_panel_while_groups_elsewhere_are_not_asked() {
         }
         c.commit().unwrap();
         AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![!shown; 2])));
+        assert_placement_marks(&c);
     }
     assert_eq!(LOOKS.with(Cell::get), looks);
+}
+
+/// Rows with a view each, and a group in those `GROUPED` shows.
+#[component]
+fn PanelOfRows() -> impl IntoElement {
+    let open = signal(true);
+    let grouped = signal(vec![1, 2]);
+    OPEN.with(|o| o.set(Some(open)));
+    GROUPED.with(|g| g.set(Some(grouped)));
+    flap().open(open).child(view().child(each(
+        signal((0..4).collect::<Vec<u32>>()),
+        |row| *row,
+        move |row, _| view().child(when(move || grouped.get().contains(&row.get()), row_group)),
+    )))
+}
+
+#[component]
+fn RowGroup() -> impl IntoElement {
+    let refs = [element_ref(), element_ref()];
+    let _ = crate::element::watch_placement(move || refs.to_vec(), |_, _| false);
+    view()
+        .child(view().element_ref(&refs[0]))
+        .child(view().element_ref(&refs[1]))
+}
+
+thread_local! {
+    static GROUPED: Cell<Option<Signal<Vec<u32>>>> = const { Cell::new(None) };
+}
+
+#[test]
+fn only_the_way_to_a_placement_watchs_container_stays_marked() {
+    let mut c = core();
+    c.mount_root(&Root::new::<PanelOfRows>(|| ()));
+    c.commit().unwrap();
+    let (open, grouped) = (
+        OPEN.with(Cell::get).unwrap(),
+        GROUPED.with(Cell::get).unwrap(),
+    );
+    let marked = |c: &Core<FakeEngine>| {
+        let nodes = c.nodes.iter();
+        nodes
+            .filter(|(_, node)| node.positional.has(Positional::PLACEMENT))
+            .count()
+    };
+    let set = |c: &mut Core<FakeEngine>, shown: bool, rows: Option<Vec<u32>>| {
+        {
+            let _entered = c.components.runtime.enter();
+            open.set(shown);
+            if let Some(rows) = rows {
+                grouped.set(rows);
+            }
+        }
+        c.commit();
+        assert_placement_marks(c);
+    };
+    let both = marked(&c);
+    // The group goes, and the panel is closed and opened: the marks that led
+    // to it go too.
+    set(&mut c, true, Some(vec![1]));
+    set(&mut c, false, None);
+    let one = marked(&c);
+    set(&mut c, true, None);
+    assert!(one < both, "{one} of {both}");
+    set(&mut c, true, Some(vec![]));
+    set(&mut c, false, None);
+    // The panel's place and the root, which did not move.
+    assert_eq!(marked(&c), 2);
+    set(&mut c, true, Some(vec![2, 3]));
+    assert_eq!(marked(&c), both);
 }
 
 #[test]

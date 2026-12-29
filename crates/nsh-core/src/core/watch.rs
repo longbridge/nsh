@@ -278,45 +278,107 @@ impl<M: TextEngine> Core<M> {
 
     /// Notes that node `key` leaves its parent, for the order watches that
     /// follow their elements out of the tree.
+    #[inline]
     pub(super) fn note_departure(&mut self, key: Key) {
-        let parent = self.nodes[key as usize].parent;
-        if parent != NO_KEY && self.components.executor.watches.borrow().placements > 0 {
-            let node = &self.nodes[key as usize];
-            if node.positional.has(Positional::PLACEMENT) {
-                self.components.placement_roots.push(node.id);
-            }
+        let node = &self.nodes[key as usize];
+        let parent = node.parent;
+        if parent == NO_KEY {
+            return;
+        }
+        if node.positional.has(Positional::PLACEMENT) {
+            let id = node.id;
+            self.unlink_placement(key);
+            self.components.placement_roots.push(id);
+        }
+        if self.components.placement_counts.watches.get() > 0 {
             self.note_relinked(parent);
         }
     }
 
-    /// Marks a container and what is above it. A marked subtree that moves
-    /// marks its new ancestors, so marked nodes lead to every container
-    /// (`dirty_moved_containers`); an old mark only costs an extra check.
-    fn mark_placement(&mut self, mut key: Key) {
+    /// Takes a marked node that leaves its parent out of the parent's marked
+    /// children ([`Self::lead_to_placement`]).
+    #[inline]
+    pub(super) fn unlink_placement(&mut self, key: Key) {
+        let node = &self.nodes[key as usize];
+        if node.positional.has(Positional::PLACEMENT) && node.parent != NO_KEY {
+            let marks = &mut self.components.placement_marks;
+            marks.unlink(node.parent, key);
+        }
+    }
+
+    /// Marks a container and what is above it, so that marked nodes lead to
+    /// it from wherever the tree changes ([`Self::dirty_moved_containers`]).
+    fn mark_placement(&mut self, container: Key) {
+        let node = &mut self.nodes[container as usize];
+        if !node.positional.has(Positional::PLACEMENT) {
+            node.positional |= Positional::PLACEMENT;
+            let parent = node.parent;
+            self.components.placement_marks.add(container, NO_KEY);
+            self.lead_to_placement(parent, container);
+        }
+    }
+
+    /// Puts marked node `below`, in no list, among the marked children of
+    /// its parent `key`, and marks that and what is above it.
+    fn lead_to_placement(&mut self, mut key: Key, mut below: Key) {
         while key != NO_KEY {
+            let marks = &mut self.components.placement_marks;
             let node = &mut self.nodes[key as usize];
             if node.positional.has(Positional::PLACEMENT) {
-                break;
+                marks.link(key, below);
+                return;
             }
             node.positional |= Positional::PLACEMENT;
-            key = node.parent;
+            marks.add(key, below);
+            below = std::mem::replace(&mut key, node.parent);
         }
     }
 
-    /// Notes that a node came into `parent` from another parent or from none:
-    /// what an order watch knows to be out of the tree may be back, or a
-    /// group may have moved out with it.
+    /// Takes the mark off `key`, which leads to no container any more, and
+    /// off what is above it as far as that led to none but through it.
+    fn unmark_placement(&mut self, watches: &Watches, mut key: Key) {
+        loop {
+            self.unlink_placement(key);
+            self.components.placement_marks.remove(key);
+            let node = &mut self.nodes[key as usize];
+            node.positional.remove(Positional::PLACEMENT);
+            key = node.parent;
+            if key == NO_KEY
+                || self.components.placement_marks.get(key).first != NO_KEY
+                || watches.is_container(self.nodes[key as usize].id)
+            {
+                return;
+            }
+        }
+    }
+
+    /// Notes that a node, `marked` or not ([`Positional::PLACEMENT`]), came
+    /// into `parent` from another parent or from none: what an order watch
+    /// knows to be out of the tree may be back, or a group may have moved
+    /// out with it.
     #[inline]
-    pub(super) fn note_arrival(&mut self, parent: Key, child: Key) {
-        let node = &self.nodes[child as usize];
-        if node.positional.has(Positional::PLACEMENT) {
-            self.components.placement_roots.push(node.id);
-            self.mark_placement(parent);
+    pub(super) fn note_arrival(&mut self, parent: Key, child: Key, marked: bool) {
+        if marked {
+            self.note_marked_arrival(parent, child);
         }
         // An item of a group that split can come back anywhere.
-        if self.components.executor.watches.borrow().uncontained > 0 {
+        if self.components.placement_counts.uncontained.get() > 0 {
             self.note_relinked(parent);
         }
+    }
+
+    #[cold]
+    fn note_marked_arrival(&mut self, parent: Key, child: Key) {
+        let id = self.nodes[child as usize].id;
+        self.components.placement_roots.push(id);
+        // A list it joins sets its place; one it starts takes it as it is.
+        if !self.nodes[parent as usize]
+            .positional
+            .has(Positional::PLACEMENT)
+        {
+            self.components.placement_marks.leave(child);
+        }
+        self.lead_to_placement(parent, child);
     }
 
     fn note_relinked(&mut self, parent: Key) {
@@ -382,29 +444,32 @@ impl<M: TextEngine> Core<M> {
                 .iter()
                 .map(ElementRef::node)
                 .collect();
-            let paths: Vec<Option<Vec<u32>>> = nodes
-                .iter()
-                .map(|node| node.and_then(|id| self.tree_path(id)))
-                .collect();
+            // Elements still below the container they shared are placed in
+            // it: what is above or beside it changes nothing about them.
+            let shared = container.and_then(|id| self.key(id).ok()).filter(|&at| {
+                let mut found = nodes.iter().flatten().peekable();
+                found.peek().is_some()
+                    && found.all(|&id| self.key(id).is_ok_and(|key| self.is_ancestor(at, key)))
+            });
+            let left = shared.is_some_and(|at| !self.in_tree(at));
+            let top = shared.unwrap_or(self.root);
+            let paths = if left {
+                vec![None; nodes.len()]
+            } else {
+                self.tree_paths(top, &nodes)
+            };
             let out: Vec<bool> = nodes
                 .iter()
                 .zip(&paths)
                 .map(|(node, path)| node.is_some() && path.is_none())
                 .collect();
-            // A group that left together still has a common container.
-            // If it split, an item may come back anywhere.
+            // A group that left together keeps its container. If it split,
+            // an item may come back anywhere.
             let followed_away = placement && out.contains(&true);
             let container = if followed_away {
-                container.filter(|&id| {
-                    self.key(id).is_ok_and(|group| {
-                        !self.in_tree(group)
-                            && nodes.iter().flatten().all(|&id| {
-                                self.key(id).is_ok_and(|key| self.is_ancestor(group, key))
-                            })
-                    })
-                })
+                container.filter(|_| left)
             } else {
-                self.common_ancestor(&paths)
+                self.common_ancestor(top, &paths)
             };
             watches
                 .borrow_mut()
@@ -456,33 +521,56 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Marks the placement watches whose container went out of the tree or
-    /// came back with one of `roots`. Only marked nodes lead to one, so
-    /// this costs what the roots hold, however many watches there are.
-    fn dirty_moved_containers(&self, watches: &Watches, roots: &[NodeId]) {
+    /// came back with one of `roots`. Marked nodes list their marked
+    /// children, so this costs what the roots hold for the watches, however
+    /// many watches or other views there are. A mark whose group has gone is
+    /// taken off on the way.
+    fn dirty_moved_containers(&mut self, watches: &Watches, roots: &[NodeId]) {
         // A root may be inside another, or have moved twice.
         let mut seen: FxHashSet<Key> = FxHashSet::default();
-        let mut marked = Vec::new();
         for &id in roots {
             let Ok(root) = self.key(id) else {
                 continue;
             };
-            if seen.contains(&root) {
+            if seen.contains(&root)
+                || !self.nodes[root as usize]
+                    .positional
+                    .has(Positional::PLACEMENT)
+            {
                 continue;
             }
             let in_tree = self.in_tree(root);
-            marked.push(root);
-            while let Some(key) = marked.pop() {
-                if roots.len() > 1 && !seen.insert(key) {
-                    continue;
+            let mut next = Some(root);
+            while let Some(key) = next {
+                let mut leads = true;
+                if roots.len() == 1 || seen.insert(key) {
+                    let id = self.nodes[key as usize].id;
+                    let holds = watches.dirty_contained(id, Some(in_tree));
+                    let first = self.components.placement_marks.get(key).first;
+                    if first != NO_KEY {
+                        next = Some(first);
+                        continue;
+                    }
+                    leads = holds;
                 }
-                let node = &self.nodes[key as usize];
-                watches.dirty_contained(node.id, Some(in_tree));
-                marked.extend(node.children.iter().filter(|&&c| {
-                    self.own_child(key, c)
-                        && self.nodes[c as usize].positional.has(Positional::PLACEMENT)
-                }));
+                next = self.marked_after(root, key);
+                if !leads {
+                    self.unmark_placement(watches, key);
+                }
             }
         }
+    }
+
+    /// The marked node below `root` to go to after `key` and all in it.
+    fn marked_after(&self, root: Key, mut key: Key) -> Option<Key> {
+        while key != root {
+            let next = self.components.placement_marks.get(key).next;
+            if next != NO_KEY {
+                return Some(next);
+            }
+            key = self.nodes[key as usize].parent;
+        }
+        None
     }
 
     /// Marks those of `orders` whose container is one of `parents` or above
@@ -494,7 +582,8 @@ impl<M: TextEngine> Core<M> {
         parents: &[NodeId],
         all: bool,
     ) {
-        let mut above: FxHashSet<Key> = FxHashSet::default();
+        // Room for most trees: growing it costs more than the walk.
+        let mut above: FxHashSet<Key> = FxHashSet::with_capacity_and_hasher(28, Default::default());
         for &id in parents {
             let Ok(mut key) = self.key(id) else {
                 continue;
@@ -519,10 +608,10 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The node the paths ([`Self::tree_path`]) of elements in the tree all
+    /// The node the paths ([`Self::tree_paths`]) of elements below `top` all
     /// go through last: their nearest common ancestor (an element itself,
-    /// when it is the only one); `None` when none is in the tree.
-    fn common_ancestor(&self, paths: &[Option<Vec<u32>>]) -> Option<NodeId> {
+    /// when it is the only one); `None` when none is below it.
+    fn common_ancestor(&self, top: Key, paths: &[Option<Vec<u32>>]) -> Option<NodeId> {
         let mut present = paths.iter().flatten();
         let first = present.next()?;
         let shared = present.fold(first.len(), |len, path| {
@@ -532,34 +621,55 @@ impl<M: TextEngine> Core<M> {
                 .take_while(|(a, b)| a == b)
                 .count()
         });
-        let mut key = self.root;
+        let mut key = top;
         for &at in &first[..shared] {
             key = *self.nodes[key as usize].children.get(at as usize)?;
         }
         Some(self.nodes[key as usize].id)
     }
 
-    /// The indices of node `id` and its ancestors among their parents'
-    /// children, from the root's down: what orders nodes as the tree does.
-    /// `None` when it is not in the root's tree.
-    fn tree_path(&self, id: NodeId) -> Option<Vec<u32>> {
-        let mut key: Key = self.key(id).ok()?;
+    /// For each of `nodes`, its index and its ancestors' among their parents'
+    /// children, from below `top` down: what orders nodes as the tree does.
+    /// `None` for one that is not `top` or below it.
+    fn tree_paths(&self, top: Key, nodes: &[Option<NodeId>]) -> Vec<Option<Vec<u32>>> {
+        let mut paths: Vec<Option<Vec<u32>>> = Vec::with_capacity(nodes.len());
+        let mut last_parent = NO_KEY;
+        for node in nodes {
+            let key = node.and_then(|id| self.key(id).ok());
+            let parent = key.map_or(NO_KEY, |key| self.nodes[key as usize].parent);
+            let path = key.and_then(|key| {
+                if parent == NO_KEY || parent != last_parent || key == top {
+                    return self.tree_path(top, key);
+                }
+                // A sibling of the last one takes the same way.
+                let mut path = paths.last()?.clone()?;
+                *path.last_mut()? = self.child_index(parent, key)?;
+                Some(path)
+            });
+            paths.push(path);
+            last_parent = parent;
+        }
+        paths
+    }
+
+    fn tree_path(&self, top: Key, mut key: Key) -> Option<Vec<u32>> {
         // Room for most trees: growing it costs more than the walk.
         let mut path = Vec::with_capacity(16);
-        while key != self.root {
+        while key != top {
             let parent = self.nodes[key as usize].parent;
             if parent == NO_KEY {
                 return None;
             }
-            let at = self.nodes[parent as usize]
-                .children
-                .iter()
-                .position(|&c| c == key)?;
-            path.push(at as u32);
+            path.push(self.child_index(parent, key)?);
             key = parent;
         }
         path.reverse();
         Some(path)
+    }
+
+    fn child_index(&self, parent: Key, key: Key) -> Option<u32> {
+        let children = &self.nodes[parent as usize].children;
+        children.iter().position(|&c| c == key).map(|at| at as u32)
     }
 
     /// Resolves the scroll watches' targets and runs those whose target
