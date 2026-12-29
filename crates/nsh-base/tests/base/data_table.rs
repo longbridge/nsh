@@ -1135,9 +1135,13 @@ fn what_a_drawn_cell_holds_leaves_with_its_row() {
     }
 }
 
-/// Cells with a button: which row's has the focus, which was pressed.
+/// Cells with a button: which row's has the focus (F6 gives it to row
+/// 12's), which was pressed.
 #[component]
 fn ButtonRows() -> impl IntoElement {
+    let target = element_ref();
+    let button = target;
+    on_key("f6", move |_| target.focus());
     let focused = signal(None);
     let opened = signal(Vec::new());
     view()
@@ -1151,6 +1155,11 @@ fn ButtonRows() -> impl IntoElement {
                 .render_cell(move |cell: &DataTableCell| {
                     let row = cell.row;
                     view()
+                        .focusable(true)
+                        .map(|v| match row {
+                            12 => v.element_ref(&button),
+                            _ => v,
+                        })
                         .on_focus(move || focused.set(Some(row)))
                         .on_press(move || opened.update(|rows| rows.push(row)))
                         .child(text(cell.text.clone()))
@@ -1168,12 +1177,7 @@ fn the_focus_in_a_drawn_cell_leaves_with_its_row() {
         app.wait_for("row0").unwrap();
         app.wheel("id:table", point(px(0.0), px(280.0))).unwrap();
         app.wait_for("row12").unwrap();
-        for _ in 0..40 {
-            if app.shows("Focused Some(12)") {
-                break;
-            }
-            app.press_key("tab").unwrap();
-        }
+        app.press_key("f6").unwrap();
         app.wait_for("Focused Some(12)").unwrap();
         app.press_key("enter").unwrap();
         app.wait_for("Opened [12]").unwrap();

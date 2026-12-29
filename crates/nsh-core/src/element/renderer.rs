@@ -480,8 +480,9 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
 /// load a listener was told of. Only views, texts and images known to hold
 /// nothing do not, so a prop or an event not named here makes them anew.
 /// The focus, a press and a touch are the core's to know (`Core::in_use`).
-/// Components and regions are not looked into: a component is made anew
-/// anyway.
+/// Components and regions are not looked into: they are made anew anyway.
+/// What is bound is read as it is now: one that lets text be selected
+/// later is turned off again by the next item's.
 fn holds_state(el: &ElNode) -> bool {
     let shows = |prop: &Prop| {
         matches!(
