@@ -252,9 +252,8 @@ fn svg_size_from_the_root_alone_is_that_of_the_whole_document() {
         let text = format!(
             r#"{prolog}<svg {ns} xmlns:xlink="{XLINK_NS}" {attributes}>{content}{filler}</svg>"#
         );
-        let doc = xml(&text).unwrap();
         assert_eq!(is_alone(&text), alone, "{text}");
-        let whole = parse(doc, &text).map(|tree| points(tree.size()));
+        let whole = parse(checked(&text).unwrap(), &text).map(|tree| points(tree.size()));
         assert_eq!(size(text.as_bytes()), whole, "{text}");
     }
     // Sooner converted than another document is parsed.
@@ -871,7 +870,7 @@ fn svg_safety_text_reference_fan_out_is_bounded() {
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><rect id="g0" width="1" height="1"/>{groups}</defs><use href="#g8"/></svg>"##
     );
     let tree = xml(&doc).unwrap();
-    assert_eq!(check_text(&tree), Err(Error::TooManyNodes));
+    assert_eq!(check_text(&tree, None), Err(Error::TooManyNodes));
     assert_eq!(size(doc.as_bytes()), Err(Error::TooManyNodes));
 }
 
@@ -1165,7 +1164,7 @@ fn svg_safety_text_only_in_a_clip_path_asks_for_fonts() {
     // load the font database; otherwise the clip path comes out empty.
     let doc = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><clipPath id="c"><text x="0" y="9">SALE</text></clipPath></defs><rect width="10" height="10" clip-path="url(#c)"/></svg>"#;
     let tree = xml(doc).unwrap();
-    assert_eq!(check_text(&tree), Ok(true));
+    assert_eq!(check_text(&tree, None), Ok(true));
 }
 
 #[test]
@@ -1604,7 +1603,10 @@ fn svg_safety_references_in_a_document_are_limited() {
     let docs = [
         format!(r#"{OPEN}<g id="a" a="url{hashes}"/></svg>"#),
         format!(r#"{OPEN}<g id="a" a="url{distinct}"/></svg>"#),
-        format!("{OPEN}<style>a{{b:url{distinct}}}</style></svg>"),
+        format!(
+            "{OPEN}<style>a{{b:{}}}</style></svg>",
+            distinct.replace('#', "url(#")
+        ),
         format!(r##"{OPEN}{}</svg>"##, r##"<use href="#a"/>"##.repeat(many)),
         format!(
             r##"{OPEN}<g mask="url(#a)"/>{}</svg>"##,
@@ -1635,6 +1637,41 @@ fn svg_safety_references_in_a_document_are_limited() {
         .collect();
     for content in [format!(r#"<path id="p"/>{point}"#), clips] {
         assert!(!is_deep(&format!("{OPEN}{content}</svg>")));
+    }
+}
+
+/// The colors of a stylesheet are no references, but a `#` may follow what usvg
+/// skips after the parenthesis of one.
+#[test]
+fn svg_safety_references_of_a_stylesheet_are_followed() {
+    let doc = |value: &str| {
+        format!(
+            r##"{OPEN}<style>a{{fill:#abc;mask:{value}}}</style><mask id="m">{}</mask></svg>"##,
+            "<g>".repeat(30) + &"</g>".repeat(30)
+        )
+    };
+    let none = nesting(&doc("none")).levels;
+    assert_eq!(nesting(&doc("url(m);stroke:#m")).levels, none);
+    for value in ["url(#m)", "url( '#m')", "url(\n\"\t#m\")", "url(  #m  )"] {
+        assert!(nesting(&doc(value)).levels > none, "{value}");
+    }
+}
+
+#[test]
+fn a_word_is_found_wherever_it_starts() {
+    // Its first letters come before it, and it is read some bytes at once.
+    for before in 0..70 {
+        let text = format!("{}print inh in", "x".repeat(before));
+        assert!(!limits::has_word(&text, "inherit"), "{before}");
+        assert!(limits::has_word(&(text + "Herit"), "inherit"), "{before}");
+    }
+}
+
+#[test]
+fn the_colons_of_a_long_text_are_counted() {
+    for length in [0, 1, 63, 64, 65, 1_000] {
+        assert_eq!(limits::colons(&":".repeat(length)), length as u64);
+        assert_eq!(limits::colons(&"é:".repeat(length)), length as u64);
     }
 }
 
@@ -2018,7 +2055,7 @@ fn svg_safety_whitespace_is_not_a_visited_node() {
     let doc =
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">{paths}</svg>"#);
     let tree = xml(&doc).unwrap();
-    assert_eq!(check_text(&tree), Ok(false));
+    assert_eq!(check_text(&tree, None), Ok(false));
 }
 
 const OPEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">"#;
@@ -2030,7 +2067,7 @@ fn obb_clip(text: &str) -> String {
 }
 
 fn check(doc: &str) -> Result<bool, Error> {
-    check_text(&xml(doc).unwrap())
+    check_text(&xml(doc).unwrap(), None)
 }
 
 #[test]

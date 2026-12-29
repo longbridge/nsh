@@ -2381,6 +2381,22 @@ test("browser DOM child insertion, reorder, and removal stay linear across the v
   } finally { f.close(); }
 });
 
+test("a child that is an object or a symbol shows nothing, as with the native JS host", { skip: !path }, async () => {
+  const f = await fixture();
+  const { dom, invoke } = f;
+  try {
+    const box = dom.rt.element("text");
+    const icon = { svg: "<svg/>" };
+    assert.deepEqual(invoke(308, [box, icon, [], null]), []);
+    const view = dom.rt.element("view");
+    const shown = invoke(308, [box, ["a", icon, 1, Symbol("s"), 2n, view, new Date(0)], [], null]);
+    assert.equal(shown.length, 4);
+    assert.equal(shown[3], view);
+    // An object in the place of a text takes it away.
+    assert.deepEqual(invoke(308, [box, [icon, view], shown, null]), [view]);
+  } finally { f.close(); }
+});
+
 test("browser DOM sibling list handles cross-parent moves, subtree moves, and releasing linked parents", { skip: !path }, async () => {
   const f = await fixture();
   const { dom, invoke, values } = f;

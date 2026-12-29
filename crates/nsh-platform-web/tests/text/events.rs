@@ -206,6 +206,16 @@ fn a_release_reports_its_button_but_not_one_it_cannot_name() {
 }
 
 #[test]
+fn a_mouse_the_content_came_to_is_at_rest() {
+    let at_rest = |value: serde_json::Value| match payload(EventKind::MouseEnter, value) {
+        Some(EventPayload::Mouse(event)) => event.at_rest,
+        other => panic!("{other:?}"),
+    };
+    assert!(at_rest(json!({ "atRest": true })));
+    assert!(!at_rest(json!({ "atRest": false })));
+}
+
+#[test]
 fn aux_click_reports_named_and_extra_buttons_and_rejects_left_or_invalid() {
     use nsh_core::AuxClickButton;
 

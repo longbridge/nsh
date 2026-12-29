@@ -32,25 +32,21 @@ pub(super) const MAX_NODES: usize = 250_000;
 ///
 /// Nor for one with little after the root's tag ([`MIN_CONTENT`]).
 pub(super) fn root_alone(doc: &Document<'_>, text: &str, nesting: Nesting) -> Option<String> {
+    if nesting.uses || nesting.cyclic || nesting.levels > MAX_INLINE_LEVELS {
+        return None;
+    }
     let root = doc.root_element();
     let start = root.range().start;
     let end = root.first_child()?.range().start;
     if text.len() - end < MIN_CONTENT.max(end.saturating_sub(start) / 4) {
         return None;
     }
-    let is_taken = !nesting.cyclic
-        && nesting.levels <= MAX_INLINE_LEVELS
-        && nesting.nodes <= MAX_NODES
-        && !nesting.uses;
-    if !is_taken {
-        return None;
-    }
-    let (mut view_box, mut sides, mut lengths) = (false, 0, 0);
+    let (mut view_box, mut sides, mut lengths) = (None, 0, 0);
     for attribute in root.attributes() {
-        let value = attribute.value();
         match attribute.name() {
-            "viewBox" => view_box = is_view_box(value),
+            "viewBox" => view_box = Some(attribute.value()),
             "width" | "height" => {
+                let value = attribute.value();
                 if value.contains("em") || value.contains("ex") {
                     return None;
                 }
@@ -64,7 +60,15 @@ pub(super) fn root_alone(doc: &Document<'_>, text: &str, nesting: Nesting) -> Op
             return None;
         }
     }
-    if !view_box && !(sides == 2 && lengths == 2) {
+    if view_box.is_none() && sides != 2 {
+        return None;
+    }
+    if !view_box.is_some_and(is_view_box) && lengths != 2 {
+        return None;
+    }
+    // The last node has the highest id. It is no deeper than the levels.
+    let last = doc.root().last_children().last()?;
+    if last.id().get_usize() >= MAX_NODES {
         return None;
     }
     // Text that an entity stands for has its place in the entity's

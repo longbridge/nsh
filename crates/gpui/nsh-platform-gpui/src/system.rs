@@ -866,15 +866,12 @@ mod os {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetDynamicTimeZoneInformation(info: *mut DynamicTimeZoneInformation) -> u32;
         fn GetUserPreferredUILanguages(
             flags: u32,
             count: *mut u32,
             names: *mut u16,
             len: *mut u32,
         ) -> i32;
-        fn LoadLibraryExW(name: *const u16, file: isize, flags: u32) -> isize;
-        fn GetProcAddress(module: isize, name: *const std::ffi::c_char) -> *mut c_void;
         fn GetUserDefaultLocaleName(name: *mut u16, len: i32) -> i32;
         fn GetLocaleInfoEx(name: *const u16, kind: u32, data: *mut u16, len: i32) -> i32;
         fn GetUserDefaultUILanguage() -> u16;
@@ -929,7 +926,7 @@ mod os {
             locale_settings: super::locale_settings(
                 regional_preferences(name.as_deref()),
                 preferred_languages(locale),
-                time_zone(),
+                TimeZone::windows().unwrap_or_default(),
             ),
             os_version: os_version(),
         }
@@ -1010,79 +1007,6 @@ mod os {
         let names = String::from_utf16_lossy(&names);
         nsh_engine::Languages::parse(names.split('\0'))
             .unwrap_or(nsh_engine::Languages::one(locale))
-    }
-
-    /// `DYNAMIC_TIME_ZONE_INFORMATION`.
-    #[repr(C)]
-    struct DynamicTimeZoneInformation {
-        bias: i32,
-        standard_name: [u16; 32],
-        standard_date: [u16; 8],
-        standard_bias: i32,
-        daylight_name: [u16; 32],
-        daylight_date: [u16; 8],
-        daylight_bias: i32,
-        key_name: [u16; 128],
-        dynamic_daylight_time_disabled: u8,
-    }
-
-    /// The setting's Windows zone by its IANA name (`W. Europe Standard
-    /// Time`: `Europe/Berlin`), from the ICU Windows ships, loaded at run
-    /// time so that apps start where it is missing (then `UTC`).
-    fn time_zone() -> TimeZone {
-        // SAFETY: zeroes are a valid value of the plain C structure the call
-        // fills.
-        let mut info: DynamicTimeZoneInformation = unsafe { std::mem::zeroed() };
-        // SAFETY: an out structure of the layout the call writes.
-        if unsafe { GetDynamicTimeZoneInformation(&mut info) } == u32::MAX {
-            return TimeZone::UTC;
-        }
-        let key = &info.key_name;
-        let len = key.iter().position(|&c| c == 0).unwrap_or(key.len());
-        iana_name(&key[..len])
-            .and_then(|name| TimeZone::parse(&name))
-            .unwrap_or_default()
-    }
-
-    fn iana_name(key: &[u16]) -> Option<String> {
-        type ToIana =
-            unsafe extern "C" fn(*const u16, i32, *const u8, *mut u16, i32, *mut i32) -> i32;
-        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
-        // Looked up once for the process, not once per thread that asks.
-        static TO_IANA: std::sync::OnceLock<Option<ToIana>> = std::sync::OnceLock::new();
-        let to_iana = (*TO_IANA.get_or_init(|| {
-            // SAFETY: system libraries by name, from System32 only; the
-            // function, if there, has the signature above (ICU's C API).
-            unsafe {
-                ["icu.dll", "icuin.dll"]
-                    .into_iter()
-                    .map(wide)
-                    .map(|name| LoadLibraryExW(name.as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32))
-                    .find(|module| *module != 0)
-                    .map(|icu| GetProcAddress(icu, c"ucal_getTimeZoneIDForWindowsID".as_ptr()))
-                    .filter(|proc| !proc.is_null())
-                    .map(|proc| std::mem::transmute::<*mut c_void, ToIana>(proc))
-            }
-        }))?;
-        let mut name = [0u16; 64];
-        let mut status = 0i32;
-        // SAFETY: `key` and `name` hold the lengths given; no region (ICU's
-        // default mapping, `001`).
-        let len = unsafe {
-            to_iana(
-                key.as_ptr(),
-                key.len() as i32,
-                std::ptr::null(),
-                name.as_mut_ptr(),
-                name.len() as i32,
-                &mut status,
-            )
-        };
-        // ICU's errors are positive codes, its warnings negative.
-        if status > 0 || len <= 0 {
-            return None;
-        }
-        String::from_utf16(name.get(..len as usize)?).ok()
     }
 
     fn wide(s: &str) -> Vec<u16> {
