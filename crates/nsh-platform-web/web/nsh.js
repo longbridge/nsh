@@ -6700,16 +6700,21 @@ class Player {
     set("aria-multiline", textbox && field.tagName === "TEXTAREA" ? "true" : null);
     set("aria-expanded", combobox && p.expanded != null ? String(p.expanded) : null);
     set("aria-haspopup", combobox && p.hasPopup && "listbox");
-    const [min, max, now, text] = p.value ?? [];
-    set("aria-valuemin", spinbutton ? min : null);
-    set("aria-valuemax", spinbutton ? max : null);
-    set("aria-valuenow", spinbutton ? now : null);
-    set("aria-valuetext", spinbutton ? text : null);
-    if (spinbutton) {
-      setAriaAttribute(el, "aria-valuemin", null);
-      setAriaAttribute(el, "aria-valuemax", null);
-      setAriaAttribute(el, "aria-valuenow", null);
-      setAriaAttribute(el, "aria-valuetext", null);
+    // Any other field has no range to write, nor one to clear.
+    if (spinbutton || field._ranged) {
+      const [min, max, now, text] = (spinbutton && p.value) || [];
+      set("aria-valuemin", min);
+      set("aria-valuemax", max);
+      set("aria-valuenow", now);
+      set("aria-valuetext", text);
+      if (!field._ranged) {
+        // The wrapper held the range until now, as it did the name.
+        setAriaAttribute(el, "aria-valuemin", null);
+        setAriaAttribute(el, "aria-valuemax", null);
+        setAriaAttribute(el, "aria-valuenow", null);
+        setAriaAttribute(el, "aria-valuetext", null);
+      }
+      field._ranged = spinbutton;
     }
     // A field made after the relations takes them (`linkRelations`).
     if (el._related) (this.relating ??= new Set()).add(el);
