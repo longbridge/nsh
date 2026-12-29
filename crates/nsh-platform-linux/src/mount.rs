@@ -51,10 +51,11 @@ pub(crate) struct Mounter {
     placed_in: Cell<Option<NodeId>>,
 }
 
-/// The batch moves `view`, which holds scroll views: their bars are placed
+/// The batch moves view `id`, which holds scroll views: their bars are placed
 /// again once it is applied ([`crate::scroll::pin_moved_bars`]).
-fn bars_moved(surface: &Surface, view: &NshView) {
-    surface.moved_bars.borrow_mut().moved(view.id());
+#[inline]
+fn bars_moved(surface: &Surface, id: NodeId) {
+    surface.moved_bars.borrow_mut().moved(id);
 }
 
 impl Mounter {
@@ -206,7 +207,7 @@ impl Mounter {
                         parent.moved();
                     }
                     if self.has_bars && child.scroll_count() > 0 {
-                        bars_moved(surface, child);
+                        bars_moved(surface, child.id());
                     }
                 }
                 crate::transition::inserted(surface, child, self.layout_animation.as_ref());
@@ -318,7 +319,7 @@ impl Mounter {
                         || from.origin != frame.origin
                         || view.state().size_moves_bars())
                 {
-                    bars_moved(surface, view);
+                    bars_moved(surface, *id);
                 }
                 let parent = if old.size.width.0 != frame.size.width.0
                     || old.size.height.0 != frame.size.height.0
@@ -391,7 +392,7 @@ impl Mounter {
                         || style.overflow_hidden != old.overflow_hidden
                         || sets_out())
                 {
-                    bars_moved(surface, view);
+                    bars_moved(surface, *id);
                 }
                 if placed {
                     view.moved();
@@ -459,7 +460,7 @@ impl Mounter {
                         *mirrored,
                     );
                     if self.has_bars {
-                        bars_moved(surface, view);
+                        bars_moved(surface, *id);
                     }
                 }
             }

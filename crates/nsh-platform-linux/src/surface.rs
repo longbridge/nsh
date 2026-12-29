@@ -1212,6 +1212,12 @@ impl Surface {
         let mut deferred: Option<(NodeId, usize, &MountItem)> = None;
         let mut dismiss_keyboard = false;
         for (idx, item) in batch.items.iter().enumerate() {
+            // Now and then in a long batch, while the CPU has the views that
+            // moved at hand: 3,000 later they are no longer in its cache. One
+            // that a later item moves again is placed again.
+            if idx % 128 == 127 {
+                crate::scroll::pin_moved_bars(self);
+            }
             self.anim.borrow_mut().apply(item);
             if let MountItem::Command {
                 id,

@@ -582,6 +582,7 @@ pub fn thumb_scroll(d: Points, range: Points, travel: Points) -> Points {
 
 /// The visible part's right and bottom edges in a view of `size`, or
 /// `None` when none of it is visible.
+#[inline]
 pub fn visible_edges(size: Size<Points>, visible: Bounds<Points>) -> Option<(Points, Points)> {
     let left = visible.origin.x.0.max(0.0);
     let top = visible.origin.y.0.max(0.0);
@@ -594,6 +595,7 @@ pub fn visible_edges(size: Size<Points>, visible: Bounds<Points>) -> Option<(Poi
 /// large as its scroll view) so its trailing edge sits on the visible part's
 /// bottom (`horizontal`) or right edge. Zero when unclipped or completely
 /// outside the visible region.
+#[inline]
 pub fn visible_bar_shift(
     size: Size<Points>,
     visible: Bounds<Points>,

@@ -603,8 +603,8 @@ impl ViewState {
 
     /// [`ViewState::place_in`] of a view that nothing moves or transforms, in
     /// one that does not zoom or mirror: most are.
-    #[inline]
-    fn plain_place_in(&self, parent: &ViewState, rest: bool) -> Option<(f32, f32)> {
+    #[inline(always)]
+    pub(crate) fn plain_place_in(&self, parent: &ViewState, rest: bool) -> Option<(f32, f32)> {
         if self.live.is_some() || !self.style.transform.ops().is_empty() {
             return None;
         }
