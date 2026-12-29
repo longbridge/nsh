@@ -440,6 +440,9 @@ memory (~28 MB for the Rust app) at a much higher CPU cost for animated content.
   drawing, so there a closed video's stream stays paused until the process exits (`closing_ends_gtk_egl`).
 - **`mixBlendMode` and `backdropFilter`** are not drawn: they need what lies behind the view, which a widget's snapshot
   does not have (the background color still draws). `borderCurve: "continuous"` draws circular corners.
+- **A window without a header** (`titleBar`'s `hidden` style) is round at every corner, with libadwaita's shadow: GTK's
+  own style rounds only the upper ones, for a header bar (`nsh-bare` in `system.rs`' sheet). It is square maximized,
+  tiled and in full screen, and a `transparent` one keeps the look the app draws.
 - **Input accessory views** belong over a software keyboard: never shown.
 - **`keyboardShouldPersistTaps`** is ignored: it decides what a tap does while the software keyboard is up, and there is
   none (the keyboard height is 0). On iOS with no software keyboard on screen (a hardware keyboard; Mac Catalyst
