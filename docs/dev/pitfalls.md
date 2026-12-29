@@ -1075,20 +1075,21 @@ Things that were found the hard way. Read the section of the area you change bef
   - **API 35+ loose (`lineHeight >= natural`)**: `TextView.setMinimumFontMetrics` (invalidating any existing
     `DynamicLayout` via `setBreakStrategy`, since `setMinimumFontMetrics` only calls `requestLayout()`). Needs zero
     `LineHeightSpan`s and reaches empty fields, placeholders, and trailing `\n` lines natively at `main` speed.
-  - **API 28–34 loose (`lineHeight >= natural`)**: `TextView.setLineSpacing(extra, 1f)` with constant vertical padding
-    `(extra / 2, extra - extra / 2)`. Needs zero spans, puts every line's baseline and total height (`pad + layout`)
-    on the exact `TextLayouts` grid, keeps the empty caret, placeholder, and trailing `\n` caret aligned with zero jump,
-    and matches `main` speed (AOSP API 28+ excludes `spacingAdd` from drawn carets and selection highlights;
-    `reportCaret` subtracts `lineSpacingExtra` on non-last lines). Trade-off on API 28–34 only: `TextView.onDraw`
-    clips scrolled content by `extra / 2` top/bottom and `getOffsetForPosition` line boundaries sit `extra / 2` below
-    visual midpoints.
-  - **API 26–27 loose, tight (`lineHeight < natural`), and direct fractional callers**: chunked `LineHeightSpan`s
-    (~8 paragraphs / 1,024 chars per chunk, splitting past 16 paragraphs / 2,048 chars, coalescing short typed zones
-    into the preceding chunk so typing 400 lines stays ~51 spans, clamping off-grid reflows back toward the fractional
-    grid, pre-attaching interior chunks in `LineHeightPasteFilter`, and stripping external `LineHeightSpan`s whenever
-    `lineHeight > 0`). Single-line fields keep natural metrics (`#480`, `#1929`). A tight `lineHeight < natural`
-    (all APIs) and trailing `\n` on API 26–27 still keep the font's natural height on 0-character empty lines
-    (`tests/input-line-height/run.py`).
+  - **API 28–34, and tight (`lineHeight < natural`) on API 35+**: `TextView.setLineSpacing(extra, 1f)` with constant
+    vertical padding `(extra / 2, extra - extra / 2)`. For a tight height both are negative: the padding takes away
+    what the first line has too much above it and the last one, which gets no spacing, below it. Needs zero spans,
+    puts every line's baseline and total height (`pad + layout`) on the exact `TextLayouts` grid, keeps the empty
+    caret, placeholder, and trailing `\n` caret aligned with zero jump, and matches `main` speed (AOSP API 28+
+    excludes `spacingAdd` from drawn carets and selection highlights; `reportCaret` subtracts `lineSpacingExtra` on
+    non-last lines), so a caret in tight lines is as tall as the font. Trade-off of a loose height on API 28–34 only:
+    `TextView.onDraw` clips scrolled content by `extra / 2` top/bottom and `getOffsetForPosition` line boundaries sit
+    `extra / 2` below visual midpoints.
+  - **API 26–27 and direct fractional callers**: chunked `LineHeightSpan`s (~8 paragraphs / 1,024 chars per chunk,
+    splitting past 16 paragraphs / 2,048 chars, coalescing short typed zones into the preceding chunk so typing 400
+    lines stays ~51 spans, clamping off-grid reflows back toward the fractional grid, pre-attaching interior chunks in
+    `LineHeightPasteFilter`, and stripping external `LineHeightSpan`s whenever `lineHeight > 0`). Single-line fields
+    keep natural metrics (`#480`, `#1929`). On API 26–27 a trailing `\n` or an empty field still keeps the font's
+    natural height on its 0-character line (`tests/input-line-height/run.py`).
 - **Android, input selection after attachment**: a navigation screen can be measured while detached. `TextView` then
   caches disabled cursor controllers because its root has no window parameters; attachment alone does not refresh
   them, and another `requestLayout` may reuse the text layout. `InputBox` reapplies the current break strategy on

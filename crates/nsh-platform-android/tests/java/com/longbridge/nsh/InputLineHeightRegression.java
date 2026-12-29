@@ -122,7 +122,7 @@ public final class InputLineHeightRegression extends Instrumentation {
 
         float whole20 = wholePxDp(20f, density);
         float whole24 = wholePxDp(24f, density);
-        for (float lh : new float[] {0f, whole20, 22.75f, whole24, 14f}) {
+        for (float lh : new float[] {0f, whole20, 22.75f, whole24, 14f, wholePxDp(14f, density)}) {
             for (String[] pair : cases) {
                 Layout core = coreLayout(pair[1], 15f, lh, density, widthPx);
                 InputBox box = freshBox(host, widthPx, tallPx);
@@ -194,7 +194,7 @@ public final class InputLineHeightRegression extends Instrumentation {
         int heightPx = Math.round(140 * density);
         float whole24 = wholePxDp(24f, density);
 
-        for (float lh : new float[] {whole24, 22.75f}) {
+        for (float lh : new float[] {whole24, 22.75f, wholePxDp(14f, density)}) {
             InputBox box = freshBox(host, widthPx, heightPx);
             configureWithCaret(box, 15f, true, true, "Hello", lh, 0xffff0000);
             layoutBox(box, widthPx, heightPx);
@@ -316,7 +316,7 @@ public final class InputLineHeightRegression extends Instrumentation {
         int heightPx = Math.round(220 * density);
         float whole24 = wholePxDp(24f, density);
 
-        for (float lh : new float[] {whole24, 22.75f}) {
+        for (float lh : new float[] {whole24, 22.75f, wholePxDp(14f, density)}) {
             Layout core = coreLayout("Hello\n", 15f, lh, density, widthPx);
             InputBox box = freshBox(host, widthPx, heightPx);
             configureWithCaret(box, 15f, true, true, "", lh, 0xffff0000);
@@ -351,6 +351,7 @@ public final class InputLineHeightRegression extends Instrumentation {
             box.edit.setSelection(0);
             int[] line0CaretInk = inkRows(box.edit, widthPx, heightPx, 0xffff0000);
 
+            int clippedAbove = Math.max(0, -box.edit.getPaddingTop());
             if (zeroJumpPath) {
                 check(Math.abs(trailBase - typedBase) <= 1,
                         "lh=" + lh + " trailing NL baseline jumped " + trailBase + " -> " + typedBase);
@@ -364,7 +365,8 @@ public final class InputLineHeightRegression extends Instrumentation {
                 if (Build.VERSION.SDK_INT >= 29 && line0CaretInk[0] >= 0 && line1CaretInk[0] >= 0) {
                     int h0 = line0CaretInk[1] - line0CaretInk[0];
                     int h1 = line1CaretInk[1] - line1CaretInk[0];
-                    check(Math.abs(h0 - h1) <= 1,
+                    // A tight first line's caret starts above the field, which clips it.
+                    check(Math.abs(h0 - h1) <= 1 + clippedAbove,
                             "lh=" + lh + " line0 caret height " + h0 + " != line1 caret height " + h1);
                 }
                 box.edit.setSelection(0, 5);
@@ -374,7 +376,7 @@ public final class InputLineHeightRegression extends Instrumentation {
                 if (sel0[0] >= 0 && sel1[0] >= 0) {
                     int sh0 = sel0[1] - sel0[0];
                     int sh1 = sel1[1] - sel1[0];
-                    check(Math.abs(sh0 - sh1) <= 1,
+                    check(Math.abs(sh0 - sh1) <= 1 + clippedAbove,
                             "lh=" + lh + " line0 selection height " + sh0 + " != line1 selection height " + sh1);
                 }
             }
@@ -495,7 +497,7 @@ public final class InputLineHeightRegression extends Instrumentation {
         int tallPx = Math.round(2000 * density);
         float whole24 = wholePxDp(24f, density);
 
-        for (float lh : new float[] {22.75f, 14f, whole24}) {
+        for (float lh : new float[] {22.75f, 14f, whole24, wholePxDp(14f, density)}) {
             StringBuilder sb = new StringBuilder();
             for (int i = 1; i <= 32; i++) {
                 if (i > 1) sb.append('\n');
@@ -1097,8 +1099,8 @@ public final class InputLineHeightRegression extends Instrumentation {
                 caretBox = mounted.get()[3], orderBox = mounted.get()[4];
 
         // 1. Focus caretBox ("x", lh=14) at (0, 0), wait for initial focus onCaretMove, then forward-delete (0, 1).
-        // Selection stays (0, 0) while line 0 reflows from tight 14dp to natural height; JS must receive both
-        // onChange("") and an updated onCaretMove with the larger natural line height.
+        // Selection stays (0, 0). With spans (API 26-27) line 0 reflows from tight 14dp to natural height, and JS must
+        // receive both onChange("") and an updated onCaretMove; from API 28 on the caret stays as it is.
         onMain(() -> {
             caretBox.edit.requestFocus();
             check(caretBox.edit.hasFocus(), "caretBox failed to take focus");
@@ -1125,7 +1127,7 @@ public final class InputLineHeightRegression extends Instrumentation {
                 String logStr = findLogText(host.surface);
                 if (logStr != null && logStr.length() > baseLen) {
                     String tail = logStr.substring(baseLen);
-                    if (tail.contains("|ch:0") && tail.contains("|cm:")) delTail.set(tail);
+                    if (tail.contains("|ch:0") && (Build.VERSION.SDK_INT >= 28 || tail.contains("|cm:"))) delTail.set(tail);
                 }
             });
             if (delTail.get() != null) break;
@@ -1134,12 +1136,12 @@ public final class InputLineHeightRegression extends Instrumentation {
         check(delTail.get() != null,
                 "timed out waiting for onChange + onCaretMove after forward-delete; log="
                         + beforeDel.get());
-        String rawAfterCm = delTail.get().substring(delTail.get().lastIndexOf("|cm:") + 4);
+        String rawAfterCm = !delTail.get().contains("|cm:") ? initialCm : delTail.get().substring(delTail.get().lastIndexOf("|cm:") + 4);
         int pipe = rawAfterCm.indexOf('|');
         String afterCm = pipe >= 0 ? rawAfterCm.substring(0, pipe) : rawAfterCm;
-        check(!afterCm.equals(initialCm),
-                "forward-delete onCaretMove height did not update from tight " + initialCm
-                        + "dp to natural; tail=" + delTail.get());
+        check(afterCm.equals(initialCm) == (Build.VERSION.SDK_INT >= 28),
+                "forward-delete onCaretMove height " + afterCm + " after tight " + initialCm
+                        + "dp; tail=" + delTail.get());
 
         // 1b. Verify afterTextChanged fires onChange strictly BEFORE onCaretMove when an edit does not touch the
         // selection: right-aligned orderBox ("ab") with caret at (0, 0) inserts "cccc" at offset 2, shifting the
@@ -1217,7 +1219,7 @@ public final class InputLineHeightRegression extends Instrumentation {
             caretBox.edit.requestFocus();
             check(caretBox.edit.hasFocus(), "caretBox failed to take focus");
             int empty24Y = 0, empty24H = 0;
-            for (float caretLh : new float[] {14f, 22.75f, whole24}) {
+            for (float caretLh : new float[] {14f, wholePxDp(14f, d), 22.75f, whole24}) {
                 configure(caretBox, 15f, true, true, "", caretLh);
                 caretBox.edit.setSelection(0);
                 layoutBox(caretBox, cw, ch);
@@ -1395,7 +1397,7 @@ public final class InputLineHeightRegression extends Instrumentation {
         check(Math.abs(core.getHeight() - totalH) <= tolPx,
                 label + ": height " + totalH + " != core " + core.getHeight());
         int padTop = box.edit.getTotalPaddingTop();
-        boolean spacingMode = box.edit.getLineSpacingExtra() > 0f;
+        boolean spacingMode = box.edit.getLineSpacingExtra() != 0f;
         for (int i = 0; i < core.getLineCount(); i++) {
             int visBase = padTop + edit.getLineBaseline(i);
             check(Math.abs(core.getLineBaseline(i) - visBase) <= tolPx,
@@ -1438,13 +1440,12 @@ public final class InputLineHeightRegression extends Instrumentation {
 
     /** Whether {@code box} should use API 28–34 zero-span {@code setLineSpacing} + constant padding mode. */
     private static boolean expectsLineSpacingMode(InputBox box, float lineHeightDp) {
-        if (Build.VERSION.SDK_INT < 28 || Build.VERSION.SDK_INT >= 35 || !box.multiline() || lineHeightDp <= 0f) {
-            return false;
-        }
+        if (Build.VERSION.SDK_INT < 28 || !box.multiline() || lineHeightDp <= 0f) return false;
         float px = lineHeightDp * box.mounter.density;
         Paint.FontMetricsInt fm = box.edit.getPaint().getFontMetricsInt();
         int natural = fm.descent - fm.ascent;
-        return natural > 0 && px >= natural - 1e-3f && Math.abs(px - Math.round(px)) < 1e-3f;
+        return natural > 0 && Math.abs(px - Math.round(px)) < 1e-3f
+                && (Build.VERSION.SDK_INT < 35 || px < natural - 1e-3f);
     }
 
     /** Whether {@code box} should use chunked {@link LineHeightSpan}s rather than zero-span native metrics/spacing. */
@@ -1454,11 +1455,7 @@ public final class InputLineHeightRegression extends Instrumentation {
         Paint.FontMetricsInt fm = box.edit.getPaint().getFontMetricsInt();
         int natural = fm.descent - fm.ascent;
         if (natural <= 0) return false;
-        if (Build.VERSION.SDK_INT >= 28 && px >= natural - 1e-3f
-                && Math.abs(px - Math.round(px)) < 1e-3f) {
-            return false;
-        }
-        return true;
+        return Build.VERSION.SDK_INT < 28 || Math.abs(px - Math.round(px)) >= 1e-3f;
     }
 
     /**

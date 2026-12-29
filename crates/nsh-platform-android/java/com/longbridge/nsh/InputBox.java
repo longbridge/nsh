@@ -93,7 +93,8 @@ final class InputBox extends FrameLayout implements Node {
     /** API 35+ {@code setMinimumFontMetrics} state last applied to {@link #edit}. */
     private boolean hasMinFm;
     private int minFmAscent, minFmDescent;
-    /** API 28–34 whole-pixel loose {@code setLineSpacing} extra (px) and constant vertical padding. */
+    /** {@code setLineSpacing} extra (px) and constant vertical padding of a whole-pixel line height: on API 28–34, and
+     * on API 35+ for a tight one, where they are negative. */
     private int lineSpacingExtra;
     private int spacingPadTop, spacingPadBottom;
     /** Top padding (px) applied while empty in span mode on API &lt; 35 loose line heights. */
@@ -841,9 +842,9 @@ final class InputBox extends FrameLayout implements Node {
         int line = layout.getLineForOffset(end);
         int lineTop = layout.getLineTop(line);
         int lineBottom = layout.getLineBottom(line);
-        // On API 28–34 whole-pixel loose lineHeight, setLineSpacing adds `lineSpacingExtra` to non-last lines'
-        // layout bottom while Editor draws the cursor without it.
-        if (lineSpacingExtra > 0 && line < layout.getLineCount() - 1) {
+        // setLineSpacing adds `lineSpacingExtra` (negative for a tight lineHeight) to non-last lines' layout bottom
+        // while Editor draws the cursor without it.
+        if (lineSpacingExtra != 0 && line < layout.getLineCount() - 1) {
             lineBottom -= lineSpacingExtra;
         }
         float d = mounter.density;
@@ -1452,16 +1453,16 @@ final class InputBox extends FrameLayout implements Node {
      * Applies (or clears) a multiline field's explicit {@code lineHeight} and its placeholder after the paint has its
      * final size, typeface and axes. Single-line fields always pass {@code 0}.
      *
-     * <p>Whole-pixel loose line heights (which {@code AndroidTextEngine} produces for all multiline inputs via
+     * <p>Whole-pixel line heights (which {@code AndroidTextEngine} produces for all multiline inputs via
      * {@code round_input_line_height}) need zero spans on API 28+:
      * <ul>
-     *   <li>API 35+ uses {@code TextView.setMinimumFontMetrics} (reaching empty fields and trailing {@code '\n'} lines
+     *   <li>API 35+ uses {@code TextView.setMinimumFontMetrics} for loose heights (reaching empty fields and trailing {@code '\n'} lines
      *       natively without padding or spans).
-     *   <li>API 28–34 uses {@code TextView.setLineSpacing(extra, 1f)} with constant vertical padding
+     *   <li>API 28–34, and tight heights on API 35+, use {@code TextView.setLineSpacing(extra, 1f)} with constant padding
      *       {@code (extra / 2, extra - extra / 2)}, placing the placeholder, empty caret, and trailing {@code '\n'}
      *       caret on the exact typed baseline with zero spans and zero jump.
      * </ul>
-     * API 26–27, tight line heights ({@code < natural}), and direct fractional callers fall back to chunked
+     * API 26–27 and direct fractional callers fall back to chunked
      * {@link LineHeight} spans (paired with a {@code floor} minimum on API 35+ or empty top padding on API &lt; 35).
      */
     private void applyLineHeight(float lineHeightDp, String placeholder) {
@@ -1481,24 +1482,20 @@ final class InputBox extends FrameLayout implements Node {
             if (natural > 0) {
                 int rounded = Math.round(nextPx);
                 boolean wholePx = Math.abs(nextPx - rounded) < 1e-3f;
-                if (Build.VERSION.SDK_INT >= 35) {
-                    if (nextPx >= natural - 1e-3f) {
-                        int minHeight = wholePx ? Math.max(natural, rounded) : (int) Math.floor(nextPx);
-                        if (minHeight > natural) {
-                            int extra = minHeight - natural;
-                            int top = extra / 2;
-                            nextHasMinFm = true;
-                            nextMinFmAscent = nextAscent - top;
-                            nextMinFmDescent = nextDescent + extra - top;
-                        }
-                        nextUsesSpans = !wholePx;
-                    } else {
-                        // Tight line height (< natural): setMinimumFontMetrics can only grow lines,
-                        // so chunked LineHeight spans shrink them instead.
-                        nextUsesSpans = true;
+                if (Build.VERSION.SDK_INT >= 35 && nextPx >= natural - 1e-3f) {
+                    int minHeight = wholePx ? Math.max(natural, rounded) : (int) Math.floor(nextPx);
+                    if (minHeight > natural) {
+                        int extra = minHeight - natural;
+                        int top = extra / 2;
+                        nextHasMinFm = true;
+                        nextMinFmAscent = nextAscent - top;
+                        nextMinFmDescent = nextDescent + extra - top;
                     }
-                } else if (Build.VERSION.SDK_INT >= 28 && wholePx && nextPx >= natural - 1e-3f) {
-                    int extra = Math.max(0, rounded - natural);
+                    nextUsesSpans = !wholePx;
+                } else if (Build.VERSION.SDK_INT >= 28 && wholePx) {
+                    // Negative for a tight height: the lines move closer, and negative padding takes what the first
+                    // line has too much above it and the last one, which gets no spacing, below it.
+                    int extra = rounded - natural;
                     nextLineSpacingExtra = extra;
                     nextSpacingPadTop = extra / 2;
                     nextSpacingPadBottom = extra - nextSpacingPadTop;
@@ -1612,7 +1609,7 @@ final class InputBox extends FrameLayout implements Node {
     private boolean syncEditPadding(android.widget.TextView view) {
         if (view == null) return false;
         int targetTop, targetBottom;
-        if (spacingPadTop > 0 || spacingPadBottom > 0) {
+        if (spacingPadTop != 0 || spacingPadBottom != 0) {
             targetTop = spacingPadTop;
             targetBottom = spacingPadBottom;
         } else if (emptyTopPad > 0) {
