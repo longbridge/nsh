@@ -333,6 +333,11 @@ RichEdit can report a selection change outside a window message, leaving it queu
 Before a right click, Shift+F10, the Menu key or UI Automation opens a field's context menu,
 NSH flushes the focused field's pending notifications in that window so `onContextMenu` sees the latest selection.
 
+Copy and Cut in an input or drawn alert field read the selected UTF-16 range through RichEdit's Text Object
+Model. NSH uses the story length to leave out the implicit final paragraph mark. If the range read fails
+or returns too little text, NSH takes the same slice from the full text. Cut deletes the selection only after
+the clipboard write succeeds.
+
 **App shortcuts** (`nsh`'s `keymap`, `keymap.rs`): `input::key` matches every key down against the mounted table
 (`Keymap::find`) right after the window's shortcuts (`Surface::shortcuts`: full screen, the dev host's reload) and
 the dialogs (`system::key`), and before the application menu's shortcuts (`chrome::shortcut`), the focused field,
@@ -783,7 +788,10 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   window never reaches these events.
 - **Accessibility** (UI Automation): an input's Text pattern uses RichEdit's
   displayed rows for point queries, visible ranges, bounding rectangles and
-  `TextUnit_Line`. Line movement and expansion query the current RichEdit
+  `TextUnit_Line`. Character movement and expansion follow the same clusters
+  as `nsh_core::text_edit`. The input caches their boundaries on first use
+  with its UTF-16 snapshot. Range offsets and `GetText` limits stay in UTF-16
+  units. Line movement and expansion query the current RichEdit
   layout by UTF-16 offset and row number, including rows outside the viewport.
   A caret or endpoint can reach the end of the text. A non-empty range stops
   on the last row with text. Paragraphs and fields without a matching native

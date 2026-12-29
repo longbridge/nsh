@@ -8872,6 +8872,82 @@ fn a_components_root_draws_as_any_shader_element() {
     }
 }
 
+#[test]
+fn shader_transition_skips_when_reduce_motion_is_enabled() {
+    for element in [shader_transition, screen_transition] {
+        ROOT_SHADER.set(element);
+        let mut c = core();
+        let root = crate::element::Root::new::<RootShader>(|| ());
+        c.mount_root(&root);
+        let batch = c.commit().unwrap();
+        let [(id, _)] = layers(&batch)[..] else {
+            panic!("expected one shader layer");
+        };
+        let value = ROOT_VALUE.get().unwrap();
+
+        c.set_class_environment(crate::tailwind::ClassEnvironment {
+            reduce_motion: true,
+            ..Default::default()
+        });
+        {
+            let _entered = c.components.runtime.enter();
+            value.set(1);
+        }
+        let runs_reduced = c.commit().is_some_and(|batch| {
+            batch
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::ShaderTransition { id: at, .. } if *at == id))
+        });
+        assert!(!runs_reduced, "reduce_motion should suppress transitions");
+
+        c.set_class_environment(crate::tailwind::ClassEnvironment {
+            reduce_motion: false,
+            ..Default::default()
+        });
+        {
+            let _entered = c.components.runtime.enter();
+            value.set(2);
+        }
+        let runs_normal = c.commit().is_some_and(|batch| {
+            batch.items.iter().any(|item| {
+                matches!(
+                    item,
+                    MountItem::ShaderTransition {
+                        id: at,
+                        reverse: false,
+                        ..
+                    } if *at == id
+                )
+            })
+        });
+        assert!(
+            runs_normal,
+            "transition should resume cleanly once reduce_motion is off"
+        );
+
+        // Changing back while reduce_motion is enabled must not emit a reversal either.
+        c.set_class_environment(crate::tailwind::ClassEnvironment {
+            reduce_motion: true,
+            ..Default::default()
+        });
+        {
+            let _entered = c.components.runtime.enter();
+            value.set(1);
+        }
+        let runs_reversal = c.commit().is_some_and(|batch| {
+            batch
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::ShaderTransition { id: at, .. } if *at == id))
+        });
+        assert!(
+            !runs_reversal,
+            "reduce_motion should suppress transition reversals too"
+        );
+    }
+}
+
 /// JS makes the host, and gives it a style: in the batch the component is
 /// made in, or in one sent before, where the host stays a view with the
 /// shader inside it.

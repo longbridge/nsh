@@ -79,7 +79,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use nsh_core::{
@@ -272,19 +272,81 @@ impl NativeLine {
     }
 }
 
-/// The native side of an input view ([`crate::view::ViewState::input`]),
-/// and the RichEdit control it hosts.
+/// A UI Automation document snapshot. Only character navigation needs the
+/// cluster boundaries. Keep them with the text, shared across ranges, so a
+/// reader stepping through a document only segments each revision once.
+#[derive(Default)]
+pub(crate) struct AccessibleText {
+    units: Vec<u16>,
+    continuations: OnceLock<Vec<u64>>,
+}
+
+impl AccessibleText {
+    pub(crate) fn new(units: Vec<u16>) -> Self {
+        Self {
+            units,
+            ..Self::default()
+        }
+    }
+
+    /// Set a bit at each UTF-16 offset inside a cluster. ASCII fields
+    /// need neither a conversion nor a bitmap.
+    pub(crate) fn starts_character(&self, at: usize) -> bool {
+        let bits = self.continuations.get_or_init(|| {
+            let mut bits = Vec::new();
+            if self.units.iter().all(|&u| u < 128) {
+                return bits;
+            }
+            // A lone surrogate becomes one replacement character, so even
+            // malformed UTF-16 retains its original offsets.
+            let text = String::from_utf16_lossy(&self.units);
+            let (mut byte, mut offset) = (0, 0);
+            while byte < text.len() {
+                let next = nsh_core::text_edit::next_cluster(&text, byte);
+                let end = offset + nsh_core::text_edit::utf16_len(&text[byte..next]);
+                if end > offset + 1 {
+                    bits.resize(end.div_ceil(64), 0);
+                    for i in offset + 1..end {
+                        bits[i / 64] |= 1u64 << (i % 64);
+                    }
+                }
+                byte = next;
+                offset = end;
+            }
+            bits
+        });
+        bits.get(at / 64)
+            .is_none_or(|word| word & (1u64 << (at % 64)) == 0)
+    }
+}
+
+impl std::ops::Deref for AccessibleText {
+    type Target = [u16];
+
+    fn deref(&self) -> &[u16] {
+        &self.units
+    }
+}
+
 /// Cached UTF-16 text for UI Automation (`ITextProvider` / `ITextRangeProvider`).
 #[derive(Default)]
 enum AccessibleUtf16Cache {
     #[default]
     Empty,
     /// Cached from an editor keyboard sink's `Arc<str>` document.
-    Editor { utf8: Arc<str>, utf16: Arc<[u16]> },
+    Editor {
+        utf8: Arc<str>,
+        utf16: Arc<AccessibleText>,
+    },
     /// Cached from RichEdit's own text at `Editor::text_revision()`.
-    Plain { revision: u64, utf16: Arc<[u16]> },
+    Plain {
+        revision: u64,
+        utf16: Arc<AccessibleText>,
+    },
 }
 
+/// The native side of an input view ([`crate::view::ViewState::input`]),
+/// and the RichEdit control it hosts.
 pub(crate) struct InputState {
     /// The surface's key ([`Surface::by_key`]): `focus()` and `blur()`
     /// come with the view only.
@@ -638,6 +700,17 @@ impl InputState {
 
     fn selection(&self) -> (u32, u32) {
         self.with_editor(Editor::selection).unwrap_or((0, 0))
+    }
+
+    /// Copy routing and menu enablement need only offsets, even when a
+    /// rich-text selection includes the implicit final paragraph mark.
+    fn selection_and_len(&self) -> ((u32, u32), u32) {
+        let len = self.text_len();
+        let selection = self
+            .with_editor(|e| e.try_selection(len))
+            .flatten()
+            .unwrap_or_default();
+        (selection, len as u32)
     }
 
     fn mark_undone_spelling(&self) {
@@ -2420,7 +2493,7 @@ pub(crate) fn scroll_accessible(
 /// Value patterns (`crate::access::uia`), avoiding a full document clone
 /// and UTF-8 → UTF-16 re-encode on every `ITextRangeProvider` call.
 /// Cached UTF-16 code units and clamped `(start, end)` selection for UIA.
-pub(crate) type AccessibleUtf16 = (Arc<[u16]>, (u32, u32));
+pub(crate) type AccessibleUtf16 = (Arc<AccessibleText>, (u32, u32));
 
 #[allow(dead_code)] // For `crate::access::uia`.
 pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
@@ -2434,7 +2507,7 @@ pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
                     Arc::clone(utf16)
                 }
                 _ => {
-                    let utf16: Arc<[u16]> = doc.encode_utf16().collect::<Vec<u16>>().into();
+                    let utf16 = Arc::new(AccessibleText::new(doc.encode_utf16().collect()));
                     *cache = AccessibleUtf16Cache::Editor {
                         utf8: doc,
                         utf16: Arc::clone(&utf16),
@@ -2447,7 +2520,7 @@ pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
         return Some((units, (a.min(len), b.min(len))));
     }
     if input.config.borrow().secure {
-        return Some((Arc::from([]), (0, 0)));
+        return Some((Arc::default(), (0, 0)));
     }
     let revision = input.with_editor(Editor::text_revision);
     let units = {
@@ -2461,7 +2534,7 @@ pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
                 Some(rev),
             ) if *cached == rev => Arc::clone(utf16),
             _ => {
-                let utf16: Arc<[u16]> = input.units().into();
+                let utf16 = Arc::new(AccessibleText::new(input.units()));
                 if let Some(rev) = revision {
                     *cache = AccessibleUtf16Cache::Plain {
                         revision: rev,
@@ -2475,7 +2548,12 @@ pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
         }
     };
     let len = units.len() as u32;
-    let (a, b) = input.selection();
+    // RichEdit needs the document length to omit its implicit final mark.
+    // Reuse the snapshot instead of fetching the full text for each step.
+    let (a, b) = input
+        .with_editor(|e| e.try_selection(units.len()))
+        .flatten()
+        .unwrap_or_default();
     Some((units, (a.min(len), b.min(len))))
 }
 
@@ -4968,8 +5046,7 @@ fn context_menu_items(
         let c = input.config.borrow();
         (c.editable, c.secure)
     };
-    let (start, end) = input.selection();
-    let len = input.units().len() as u32;
+    let ((start, end), len) = input.selection_and_len();
     let selected = start != end;
     let can_undo = input.send(EM_CANUNDO, 0, 0).0.0 != 0;
     let target = view.clone();
@@ -5145,7 +5222,7 @@ fn send_key(input: &InputState, vk: u16, modifiers: Modifiers) {
 /// field: it selects nothing itself, and a text or a selectable view of the
 /// surface selects something.
 fn copy_is_elsewhere(surface: &Surface, input: &InputState) -> bool {
-    let (start, end) = input.selection();
+    let ((start, end), _) = input.selection_and_len();
     start == end
         && (crate::text::has_selection(surface) || crate::selectable_view::has_selection(surface))
 }
@@ -5427,16 +5504,7 @@ fn selected_text(input: &InputState) -> Option<String> {
     if input.config.borrow().secure {
         return None;
     }
-    let (a, b) = input.selection();
-    let start = a.min(b) as usize;
-    let end = a.max(b) as usize;
-    if start >= end {
-        return None;
-    }
-    let units = input.units();
-    let start = start.min(units.len());
-    let end = end.min(units.len());
-    (start < end).then(|| String::from_utf16_lossy(&units[start..end]))
+    input.with_editor(Editor::selected_text).flatten()
 }
 
 fn write_clipboard_text(owner: HWND, text: &str) -> bool {
@@ -10089,6 +10157,23 @@ mod tests {
         blur(&view);
     }
     #[test]
+    fn accessible_characters_span_bitmap_words_and_keep_utf16_offsets() {
+        let mut units = vec![b'a' as u16; 63];
+        units.extend("👩🏽‍💻e\u{301}".encode_utf16());
+        units.extend([0xd800, b'z' as u16]);
+        let text = AccessibleText::new(units);
+        assert!(text.starts_character(63));
+        for at in 64..70 {
+            assert!(!text.starts_character(at));
+        }
+        assert!(text.starts_character(70));
+        assert!(!text.starts_character(71));
+        assert!(text.starts_character(72));
+        assert!(text.starts_character(73));
+        assert!(text.starts_character(74));
+    }
+
+    #[test]
     fn accessible_utf16_caches_and_invalidates() {
         let surface = Surface::new(Default::default());
         let view = NshView::new(7100, nsh_core::ViewKind::Input);
@@ -10103,7 +10188,14 @@ mod tests {
         value(&view, "hello\nworld", 0);
 
         let (u1, _) = accessible_utf16(&view).expect("plain utf16");
+        assert!(u1.continuations.get().is_none());
+        assert!(u1.starts_character(3));
+        let input = input_of(&view).unwrap();
+        input.with_editor(Editor::fail_next_get_text);
         let (u2, _) = accessible_utf16(&view).expect("cached plain utf16");
+        // Even reading the selection must leave the failure armed.
+        assert_eq!(input.with_editor(Editor::try_text_units), Some(None));
+        assert!(u2.continuations.get().unwrap().is_empty());
         assert!(Arc::ptr_eq(&u1, &u2));
         assert_eq!(String::from_utf16_lossy(&u1), "hello\nworld");
 
@@ -10111,6 +10203,7 @@ mod tests {
         value(&view, "updated", 0);
         let (u3, _) = accessible_utf16(&view).expect("updated plain utf16");
         assert!(!Arc::ptr_eq(&u1, &u3));
+        assert!(u3.continuations.get().is_none());
         assert_eq!(String::from_utf16_lossy(&u3), "updated");
 
         // Editor keyboard sink caches by Arc<str> pointer identity and ignores
@@ -11198,6 +11291,56 @@ mod tests {
         fn drop(&mut self) {
             TEST_CLIPBOARD.with(|slot| *slot.borrow_mut() = None);
         }
+    }
+
+    #[test]
+    fn copying_a_short_selection_does_not_read_the_document() {
+        let clip = TestClipboard::install();
+        let surface = Surface::new(Default::default());
+        let view = NshView::new(99, nsh_core::ViewKind::Input);
+        view.insert_before(&surface.root, None);
+        create(&surface, &view);
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                multiline: true,
+                ..Default::default()
+            },
+        );
+        set_focus(&surface, Some(&view));
+        let input = input_of(&view).unwrap();
+        let prefix = "abcdefghijklmnopqrs\r".repeat(3500);
+        let start = prefix.len() as u32;
+        input.with_editor(|e| {
+            assert!(e.try_set_text(&format!("{prefix}A😀\rBtail")));
+            assert!(e.set_selection_towards(start, start + 5, Some(true)));
+            e.fail_next_get_text();
+        });
+        let ctrl_c = KeyEvent {
+            vk: 0x43,
+            down: true,
+            repeat: false,
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        assert!(key(&surface, &ctrl_c));
+        assert_eq!(clip.text().as_deref(), Some("A😀\nB"));
+        let _ = context_menu_items(&surface, &view, &input);
+        assert!(
+            matches!(input.with_editor(Editor::try_text_units), Some(None)),
+            "Copy and its menu must leave the full-text read failure armed"
+        );
+        assert_eq!(input.selection(), (start, start + 5));
+        assert_eq!(input.with_editor(Editor::selects_backward), Some(true));
+        destroyed(&surface);
     }
 
     /// Regression for Windows windowless RichEdit OLE clipboard crashes:
