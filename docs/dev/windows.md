@@ -324,6 +324,10 @@ under non-Latin layouts (Cyrillic, Greek), so Ctrl+C is the same key on all of t
 `"Backspace"` for a deletion (in an empty field too) and `"Escape"`. Pasted text (Ctrl+V, UI Automation's
 `SetValue`) and undone edits report nothing.
 
+RichEdit can report a selection change outside a window message, leaving it queued on `NOTES_LATER`.
+Before a right click, Shift+F10, the Menu key or UI Automation opens a field's context menu,
+NSH flushes the focused field's pending notifications in that window so `onContextMenu` sees the latest selection.
+
 **App shortcuts** (`nsh`'s `keymap`, `keymap.rs`): `input::key` matches every key down against the mounted table
 (`Keymap::find`) right after the window's shortcuts (`Surface::shortcuts`: full screen, the dev host's reload) and
 the dialogs (`system::key`), and before the application menu's shortcuts (`chrome::shortcut`), the focused field,

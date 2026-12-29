@@ -2583,7 +2583,7 @@ pub(crate) fn secure_focused_in(surface: &Surface, window: NodeId) -> bool {
 
 /// Flushes pending RichEdit notifications (`NOTES_LATER`) on the focused field
 /// in `window` so deferred text, selection, or composition updates are emitted
-/// before a subsequent `KeyCommand`.
+/// before a subsequent `KeyCommand` or `ContextMenu`.
 pub(crate) fn flush_focused_in(surface: &Surface, window: NodeId) {
     if let Some(view) = focused_in(surface, window)
         && let Some(input) = input_of(&view)
@@ -9627,6 +9627,52 @@ mod tests {
             )]
         );
         stopped(&surface);
+    }
+
+    fn assert_selection_before_context_menu(open: impl FnOnce(&Rc<Surface>, &NshView) -> bool) {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let view = NshView::new(41, nsh_core::ViewKind::Input);
+        let frame = crate::geom::rect(0.0, 0.0, 200.0, 40.0);
+        surface.root.state_mut().frame = frame;
+        {
+            let mut state = view.state_mut();
+            state.frame = frame;
+            state.events.set(EventKind::SelectionChange, true);
+            state.events.set(EventKind::ContextMenu, true);
+        }
+        view.insert_before(&surface.root, None);
+        create(&surface, &view);
+        config(&surface, &view, &InputConfig::default());
+        focus(&view);
+        let input = input_of(&view).unwrap();
+        replace_selection(&input, "abc");
+        process(&surface, &view, &input);
+        surface.take_events();
+
+        input.send(EM_SETSEL, 0, 2);
+        assert!(input.with_editor(Editor::has_notes).unwrap());
+        assert!(open(&surface, &view));
+        let events: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .filter(|(id, _, _)| *id == view.id())
+            .map(|(_, kind, _)| kind)
+            .collect();
+        stopped(&surface);
+        assert_eq!(events, [EventKind::SelectionChange, EventKind::ContextMenu]);
+    }
+
+    #[test]
+    fn selection_change_precedes_mouse_context_menu() {
+        assert_selection_before_context_menu(|surface, _| {
+            crate::input::context_menu(surface, 10.0, 10.0, Default::default())
+        });
+    }
+
+    #[test]
+    fn selection_change_precedes_keyboard_context_menu() {
+        assert_selection_before_context_menu(crate::input::show_context_menu);
     }
 
     /// RichEdit notifications raised outside a window message (such as a TSF
