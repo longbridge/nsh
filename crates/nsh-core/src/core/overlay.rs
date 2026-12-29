@@ -3094,33 +3094,16 @@ impl<M: TextEngine> Core<M> {
                 },
             }),
             OverlayAnchor::Bounds(bounds) => Some(bounds),
-            OverlayAnchor::Node(id) => self.measure(id).map(|m| Bounds {
-                origin: m.page,
-                size: m.frame.size,
-            }),
+            OverlayAnchor::Node(id) => self.shown_bounds(id),
             OverlayAnchor::Content(id) => self.content_bounds(self.content_anchor(id)),
             OverlayAnchor::Beside { node, edges } => {
-                match (self.measure(node), self.measure(edges)) {
+                match (self.shown_bounds(node), self.shown_bounds(edges)) {
                     (Some(n), Some(e)) => Some(if config.placement.is_horizontal() {
-                        rect(
-                            e.page.x.0,
-                            n.page.y.0,
-                            e.frame.size.width.0,
-                            n.frame.size.height.0,
-                        )
+                        rect(e.origin.x.0, n.origin.y.0, e.size.width.0, n.size.height.0)
                     } else {
-                        rect(
-                            n.page.x.0,
-                            e.page.y.0,
-                            n.frame.size.width.0,
-                            e.frame.size.height.0,
-                        )
+                        rect(n.origin.x.0, e.origin.y.0, n.size.width.0, e.size.height.0)
                     }),
-                    (Some(n), None) => Some(Bounds {
-                        origin: n.page,
-                        size: n.frame.size,
-                    }),
-                    _ => None,
+                    (n, _) => n,
                 }
             }
         };
@@ -3751,37 +3734,41 @@ impl<M: TextEngine> Core<M> {
         size: Size<Points>,
     ) -> Option<Bounds<Points>> {
         let cover = config.cover?;
-        let inner = self.measure(cover)?;
+        let inner = self.key(cover).ok()?;
+        let (shown, _) = self.shown(inner)?;
         // Its frame in its parent: a scroll moves the parent's content,
         // not this; a row inserted before it does. Its size too: placed
         // while the overlay's own frame is out, the view still has its
         // former one (its frame comes out after), and the end of the
         // commit, which places the overlay again, must not keep that.
-        let place = inner.frame;
+        let place = self.nodes[inner as usize].frame;
         if let Some((at, kept, was)) = self.overlay(key)?.covered
             && kept == size
             && was == place
         {
             return Some(at);
         }
-        let id = self.nodes[key as usize].id;
-        let outer = self.measure(id)?;
+        let (outer, _) = self.shown(key)?;
         let at = Bounds {
-            origin: point(inner.page.x - outer.page.x, inner.page.y - outer.page.y),
-            size: inner.frame.size,
+            origin: point(
+                shown.origin.x - outer.origin.x,
+                shown.origin.y - outer.origin.y,
+            ),
+            size: shown.size,
         };
         self.overlay_mut(key)?.covered = Some((at, size, place));
         Some(at)
     }
 
-    /// The box around what view `id` draws in its root view: around its
+    /// The box around what view `id` draws in its root view, as large as
+    /// it shows there ([`Self::shown_bounds`]): around its
     /// children's frames, or its own while it has none (laid out ones only).
     /// Only along an axis its style leaves the size `auto` (a wrapper its
     /// parent stretches): along one it sets (a trigger 28 points tall with
     /// its label centered), its own box is what shows.
     fn content_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
-        let own = self.measure(id)?;
         let key = self.key(id).ok()?;
+        let (own, zoom) = self.shown(key)?;
         let mut out: Option<(f32, f32, f32, f32)> = None;
         let count = self.nodes[key as usize].children.len();
         for i in 0..count {
@@ -3793,11 +3780,11 @@ impl<M: TextEngine> Core<M> {
             if n.is_overlay() || n.layout.is_none() {
                 continue;
             }
-            let Some(m) = self.measure(n.id) else {
+            let Some((shown, _)) = self.shown(c) else {
                 continue;
             };
-            let (x0, y0) = (m.page.x.0, m.page.y.0);
-            let (x1, y1) = (x0 + m.frame.size.width.0, y0 + m.frame.size.height.0);
+            let (x0, y0) = (shown.origin.x.0, shown.origin.y.0);
+            let (x1, y1) = (shown.right().0, shown.bottom().0);
             out = Some(match out {
                 None => (x0, y0, x1, y1),
                 Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
@@ -3808,33 +3795,29 @@ impl<M: TextEngine> Core<M> {
             // around them (a trigger draws those too), within its frame.
             Some((x0, y0, x1, y1)) => {
                 let l = self.rounded_layout(self.nodes[key as usize].layout?);
-                let (left, top) = (own.page.x.0, own.page.y.0);
-                let (right, bottom) =
-                    (left + own.frame.size.width.0, top + own.frame.size.height.0);
+                let (left, top) = (own.origin.x.0, own.origin.y.0);
+                let (right, bottom) = (own.right().0, own.bottom().0);
                 let size = self.layout.style(self.nodes[key as usize].layout?).size;
                 let auto = taffy::Dimension::auto();
                 let (x0, x1) = if size.width == auto {
                     (
-                        (x0 - l.padding.left - l.border.left).max(left),
-                        (x1 + l.padding.right + l.border.right).min(right),
+                        (x0 - (l.padding.left + l.border.left) * zoom).max(left),
+                        (x1 + (l.padding.right + l.border.right) * zoom).min(right),
                     )
                 } else {
                     (left, right)
                 };
                 let (y0, y1) = if size.height == auto {
                     (
-                        (y0 - l.padding.top - l.border.top).max(top),
-                        (y1 + l.padding.bottom + l.border.bottom).min(bottom),
+                        (y0 - (l.padding.top + l.border.top) * zoom).max(top),
+                        (y1 + (l.padding.bottom + l.border.bottom) * zoom).min(bottom),
                     )
                 } else {
                     (top, bottom)
                 };
                 rect(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
             }
-            None => Bounds {
-                origin: own.page,
-                size: own.frame.size,
-            },
+            None => own,
         })
     }
 

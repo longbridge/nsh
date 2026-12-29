@@ -143,13 +143,14 @@ impl SheetState {
         })
     }
 
-    /// Whether what is behind it takes touches, on a screen `screen` tall: it
-    /// rests at its largest undimmed detent or at a lower one.
-    fn is_undimmed(&self, screen: Points) -> bool {
+    /// Whether a touch `y` below the top of a screen `screen` tall reaches
+    /// what is behind it: above the sheet, which rests at its largest
+    /// undimmed detent or at a lower one.
+    fn passes(&self, y: Points, screen: Points) -> bool {
         let height = |d| detent_height(d, screen);
         let most = self.undimmed.filter(|d| self.detents.contains(d));
         most.zip(self.resting(screen))
-            .is_some_and(|(most, at)| height(at) <= height(most))
+            .is_some_and(|(most, at)| height(at) <= height(most) && y.0 < screen.0 - height(at))
     }
 }
 
@@ -3572,16 +3573,12 @@ impl Screen {
     }
 
     /// The view of a dialog over `target` that takes a pointer at the middle
-    /// of what shows of it. An iOS sheet that leaves what is behind it usable
-    /// is no such dialog.
+    /// of what shows of it.
     pub(crate) fn dialog_over(&self, target: NodeId) -> Option<NodeId> {
         let at = self.visible_bounds_in_root(target)?.center();
         let hit = self.hit_pointer_for(target, at);
         let dialog = self.up_to(hit, |v| v.kind == Some(ViewKind::Modal))?;
-        let screen = self.viewport.map_or(Points(0.0), |size| size.height);
-        let sheet = self.nodes.get(&dialog)?.sheet.as_ref();
-        let is_undimmed = self.os == Some(Os::Ios) && sheet.is_some_and(|s| s.is_undimmed(screen));
-        (!is_undimmed && !self.is_inside(target, dialog)).then_some(hit)
+        (!self.is_inside(target, dialog)).then_some(hit)
     }
 
     /// `id` as a selector a test would write: its test id, else the first
@@ -3650,26 +3647,28 @@ impl Screen {
             .chain(target)
             .into_iter()
             .find(|&id| self.kind(id) == Some(ViewKind::InputAccessory));
-        self.hit_pointer_in(at, self.window_of(target), accessory)
-    }
-
-    fn hit_pointer_in(
-        &self,
-        at: Point<Points>,
-        window: NodeId,
-        accessory: Option<NodeId>,
-    ) -> NodeId {
+        let window = self.window_of(target);
         let order = self.attached();
         let attached: HashSet<NodeId> = order.iter().copied().collect();
         // The dialogs presented over this window first, the last one on
         // top: a dialog is over its window wherever its node is in the
         // tree, so the views around that node (a card that clips) take no
-        // part in where it is hit.
+        // part in where it is hit. An iOS sheet may leave what is behind it
+        // usable. It rests at the bottom of the screen, but its content is
+        // laid out from the top here, so only a target outside it is judged
+        // by where the sheet is.
+        let screen = self.viewport.map_or(Points(0.0), |size| size.height);
+        let passes = |dialog| {
+            let sheet = self.nodes.get(&dialog).and_then(|v| v.sheet.as_ref());
+            self.os == Some(Os::Ios)
+                && sheet.is_some_and(|s| s.passes(at.y, screen))
+                && !self.within(target, dialog)
+        };
         let dialogs = self
             .modals_among(&order)
             .into_iter()
             .rev()
-            .filter(|id| self.window_of(*id) == window);
+            .filter(|&id| self.window_of(id) == window && !passes(id));
         // The root is the platform's, at the root's origin.
         let local = |id: NodeId| match self.nodes.contains_key(&id) {
             true => self.local_point(id, at),
@@ -6630,7 +6629,7 @@ mod tests {
     /// What presses, selectors, Tab and a back each take for the top dialog.
     fn assert_top_dialog(screen: &Screen, modal: NodeId, close: NodeId) {
         let at = Point::new(Points(10.0), Points(10.0));
-        assert_eq!(screen.hit_pointer_in(at, ROOT, None), close);
+        assert_eq!(screen.hit_pointer_for(ROOT, at), close);
         let found = screen.resolve(&Selector::parse("text:Close").unwrap());
         assert_eq!(found.first(), Some(&close));
         assert_eq!(screen.focus_scope(ROOT), Some(modal));

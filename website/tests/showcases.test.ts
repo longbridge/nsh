@@ -235,4 +235,14 @@ describe('loadDirectory', () => {
       await rm(root, { recursive: true });
     }
   });
+
+  test('takes the install command out of a description', async () => {
+    const { splitInstall } = await import('../src/lib/directory');
+    expect(splitInstall('An nshm: install with nsh add github:a/nsh-flow. A canvas for apps.')).toEqual({ description: 'A canvas for apps.', install: 'nsh add github:a/nsh-flow' });
+    expect(splitInstall('Buttons for apps. An nshm: install with nsh add nsh-ui.')).toEqual({ description: 'Buttons for apps.', install: 'nsh add nsh-ui' });
+    for (const text of ['Buttons. An nshm: install with nsh add nsh-ui and use it from Rust.', 'An nshm of charts.']) {
+      expect(splitInstall(text)).toEqual({ description: text, install: null });
+    }
+    expect(splitInstall('An nshm: install with nsh add nsh-ui.').description).not.toBe('');
+  });
 });
