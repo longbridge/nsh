@@ -483,6 +483,9 @@ Tab 和键盘焦点仍按布局判断：即使把抽屉平移到窗口外，Tab 
 | `await app.openWithUrl(url)` | 系统把一个打开应用的链接交给应用，就像用户在应用运行时打开链接一样（`UrlScheme.on("open")`；应用未认领的 scheme 的链接会被丢弃，与设备上一致），然后等待应用安静下来。仅限 headless 运行。 |
 | `await app.failImages(url)` | 从此刻起，来源为 `url` 的图片都加载失败，正在加载的也包括在内：每张图片都像在设备上一样用 `onError` 报告失败，测试便可检查应用改为显示的内容（头像的首字母、占位图）。`url` 整体匹配，其中的 `*` 匹配任意内容（`"https://cdn.example.com/avatars/*"`），与 `network` 路由的写法相同；打包图片的来源是 `asset:/<path>`。然后等待应用安静下来。仅限 headless 运行。 |
 | `await app.failOpenUrls(url)` | 从此刻起，应用打开的、与 `url` 匹配的 URL 都打开失败：`openUrl` resolve 为 `{ opened: false }`，就像设备上没有能打开它们的应用，测试便可检查应用此时显示的内容。`url` 整体匹配，其中的 `*` 匹配任意内容（`"https://example.com/*"`），与 `network` 路由的写法相同；`app.openedUrls()` 仍会列出它们。然后等待应用安静下来。仅限 headless 运行。 |
+| `await app.onOpenDialog(paths)` | 从此刻起开启文件对话框、文件管理器和废纸篓，并用 `paths` 回答打开对话框（`FileDialog.openFile`、`openFiles`、`openFolder`、`openFolders` 以及 Rust 的 `file_dialog()`），直至被后续调用覆盖（`[]` 表示取消；单选对话框取第一项）。因为文件请求会在整个运行期间开启，调用它也会让保存对话框默认取消，并让 `openPath`、`revealPath`、`moveToTrash` 不由平台实际执行即返回成功；应用侧的校验（绝对路径、capabilities/授权以及经 `canonicalize` 的存在性检查）仍会照常执行。所有请求都会记录在 `app.fileRequests()` 中。然后等待应用安静下来。仅限 headless 运行。 |
+| `await app.onSaveDialog(path)` | 从此刻起开启文件对话框、文件管理器和废纸篓，并用 `path` 回答保存对话框（`FileDialog.saveFile` 以及 Rust 的 `file_dialog().save_file()`），直至被后续调用覆盖（`null` 或省略表示取消）。因为文件请求会在整个运行期间开启，调用它也会让打开对话框默认取消，并让 `openPath`、`revealPath`、`moveToTrash` 不由平台实际执行即返回成功；应用侧的校验（绝对路径、capabilities/授权以及经 `canonicalize` 的存在性检查）仍会照常执行。所有请求都会记录在 `app.fileRequests()` 中。然后等待应用安静下来。仅限 headless 运行。 |
+| `app.fileRequests()` | 应用发出的本地文件对话框和文件管理器请求（`FileDialog`、`openPath`、`revealPath`、`moveToTrash`），按顺序排列：只记录，不执行。`path` 为传给平台的解析后路径（TSX 调用会先经过 `canonicalize`）。仅限 headless 运行。 |
 | `await app.setViewport(width, height)` | 改变视口大小，就像旋转设备或调整窗口大小那样（`windowSize()`）。 |
 | `await app.setColorScheme(scheme)` | 像用户那样把系统外观切换为 `"light"` 或 `"dark"`。 |
 | `await app.setLifecycle(state)` | 把应用移到 `"background"`、`"inactive"` 或 `"active"`，就像用户离开应用、切换到另一个应用或窗口、再回来时系统所做的那样（`lifecycle()`）。仅限 headless 运行。 |
@@ -593,6 +596,7 @@ expect(app.shows("Tab 2")).toBe(false);
 - **应用在它的能力下运行**：`nsh.json` 的 `capabilities` 与设备上一样生效，没有声明的都会被拒绝。
 - **URL 只被记录**：应用打开的 URL 以“已打开”回报（测试用 `app.failOpenUrls` 让它失败的除外），`app.openedUrls()` 列出它们。
 - **选取会被回答**：用测试给的文件（`onPick`），否则视为取消，`Picker.pickImages` 和 `Picker.pickFiles` resolve 为 `[]`。
+- **文件对话框在回答前不可用**：在调用 `app.onOpenDialog(paths)` 或 `app.onSaveDialog(path)` 为本次运行开启之前，`FileDialog`、`openPath`、`revealPath` 和 `moveToTrash` 都会失败；开启后所有请求记录在 `app.fileRequests()` 中且不由平台执行（应用侧的路径、授权和存在性校验仍会运行）。
 - **原生模块运行在模拟实现上**：会访问设备的模块在无界面运行中提供一个模拟实现代替设备，由测试驱动（`app.fake`）。开启 `nsh-extra` 的 `speech` 时，`Speech.available()` resolve 为 `true`，会话立即开始，听到模拟实现的 `hear` 说的内容。开启它的 `share` 时，模拟实现的 `answer` 给出分享面板后，每次分享都按它的回答；在此之前 `Share.available()` resolve 为 `false`。模拟实现在整个进程内生效，所以启动带模拟实现模块的 `Headless` 应用的 Rust 测试在同一进程里轮流运行；用同一个 registry 的克隆启动的应用可以同时运行。
 - **声音交给假扬声器**：音效按 WAV 解码（时长取自文件头，其他字节以 `decode` 失败），播放器立即播放其源的一分钟，在 `endAudio()` 时播到结尾。
 - **模态窗口立即出现**：弹出时就会触发 `onShow`。
@@ -664,6 +668,7 @@ test("calls reach the page's host", async () => {
 - 选择器、等待和查询看到的应用模型与 headless 相同，由 host 绘制的内容建立，所以找到的是同样的视图；
 - 对话框是平台自己的：`app.dialogs()` 读取它们，回答对话框（`onDialog`，或测试没有回答时按它的取消按钮）会按下对应的按钮；
 - `Picker.pickImages` 和 `Picker.pickFiles` 交给测试自己的选取器，不会弹出系统选取框：`app.onPick` 回答选取（没有 handler 时取消），`app.picks()` 按顺序记录，与无界面运行一致；
+- `FileDialog` 在真实平台上会打开真实系统面板（不同于 `Picker`）：`app.onOpenDialog`、`app.onSaveDialog` 和 `app.fileRequests()` 仅限 headless 运行，`--target` 下会以 `ERR_NSH_TEST_UNSUPPORTED` 拒绝；
 - `app.screenshot(path)` 截取应用显示的窗口（测试指定的窗口，否则最前面的那个），`app.window(id).screenshot(path)` 截取应用的其他窗口。两者都会像普通步骤一样，先等应用静止、没有会自行结束的原生动画在运行（最多 2 秒），所以画面出现时开始的过渡会以结束状态被截下。在 macOS 上，两者随后还会等窗口里显示的图片（看不见的图片视图和画布除外）读取、解码、绘制并淡入完成，最多 5 秒：超时照常截图，并在日志里列出缺了哪些图片；加载失败的图片按应用当时的样子截下。
 
 ```sh

@@ -1930,3 +1930,54 @@ test("an imported helper outside the app gets a valid file URL", () => {
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 1);
 }
+
+/// Test module that invokes Rust `file_dialog()` directly.
+#[nsh_core::prelude::module]
+struct NativeDialog;
+
+#[nsh_core::prelude::module]
+impl NativeDialog {
+    /// Exercises Rust-side `file_dialog()` directly so tests confirm it uses the same headless stub as `nsh/desktop`.
+    pub(crate) async fn open_folder() -> Result<Option<String>, String> {
+        nsh_core::prelude::file_dialog()
+            .button_label("Open")
+            .open_folder()
+            .await
+            .map(|path| path.map(|p| p.display().to_string()))
+    }
+}
+
+fn native_dialog_registry() -> nsh_core::element::Registry {
+    let mut registry = nsh_core::element::Registry::ui_set("test/native-dialog");
+    registry.module::<NativeDialog>();
+    registry
+}
+
+#[test]
+fn on_open_dialog_and_on_save_dialog_stub_file_dialogs() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/file-dialog");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 2);
+}
+
+#[test]
+fn on_open_dialog_intercepts_rust_file_dialog() {
+    let sets = vec![nsh_base::registry(), native_dialog_registry()];
+    let run = TestRun {
+        ui_sets: sets.clone(),
+        compile: compiler(sets),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/file-dialog");
+    let results = run_file(&run, &dir.join("Native.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 1);
+}

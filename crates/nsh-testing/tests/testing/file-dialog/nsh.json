@@ -1,0 +1,6 @@
+{
+  "capabilities": {
+    "windows": true,
+    "picker": true
+  }
+}

@@ -1067,6 +1067,120 @@ pub struct PickFilter {
     pub extensions: Vec<String>,
 }
 
+/// A group of file types a file dialog offers, as a test reads it.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct FileFilter {
+    /// What the dialog shows for it.
+    pub name: String,
+    /// Normalized file extensions, lower case, without leading `.` or `*.`.
+    pub extensions: Vec<String>,
+}
+
+/// A local file dialog or file manager request the app made
+/// (`FileDialog`, `openPath`, `revealPath`, `moveToTrash`), as a test reads it.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct FileRequest {
+    /// What was asked for: `"openFile"`, `"openFiles"`, `"openFolder"`,
+    /// `"openFolders"`, `"saveFile"`, `"openPath"`, `"revealPath"`,
+    /// `"moveToTrash"` or `"unknown"` for an unrecognized future request.
+    pub kind: String,
+    /// The dialog's title, if set.
+    pub title: Option<String>,
+    /// The label of the dialog's confirm button, if set.
+    pub button_label: Option<String>,
+    /// The folder the dialog starts in, if set.
+    pub directory: Option<String>,
+    /// The suggested file name for a save dialog, if set.
+    pub file_name: Option<String>,
+    /// The normalized file types offered (`openFile`, `openFiles`, `saveFile`);
+    /// empty for folder dialogs and non-dialog requests.
+    pub filters: Vec<FileFilter>,
+    /// The target path sent to the platform for `openPath`, `revealPath` and
+    /// `moveToTrash` (canonicalized for TSX calls); `null` for dialogs.
+    pub path: Option<String>,
+}
+
+impl From<&nsh_core::file_dialog::FileRequest> for FileRequest {
+    fn from(request: &nsh_core::file_dialog::FileRequest) -> Self {
+        use nsh_core::file_dialog::{FileRequest as CoreRequest, OpenDialogKind};
+        let map_filters = |filters: &[nsh_core::file_dialog::FileFilter]| {
+            filters
+                .iter()
+                .map(|filter| FileFilter {
+                    name: filter.name.clone(),
+                    extensions: filter.extensions.clone(),
+                })
+                .collect()
+        };
+        let path_string = |p: &std::path::PathBuf| p.to_string_lossy().into_owned();
+        match request {
+            CoreRequest::OpenDialog(dialog) => {
+                let kind = match dialog.kind {
+                    OpenDialogKind::Files if dialog.multiple => "openFiles",
+                    OpenDialogKind::Files => "openFile",
+                    OpenDialogKind::Folders if dialog.multiple => "openFolders",
+                    OpenDialogKind::Folders => "openFolder",
+                    _ => "unknown",
+                };
+                FileRequest {
+                    kind: kind.into(),
+                    title: dialog.title.clone(),
+                    button_label: dialog.button_label.clone(),
+                    directory: dialog.directory.as_ref().map(path_string),
+                    file_name: None,
+                    filters: map_filters(&dialog.filters),
+                    path: None,
+                }
+            }
+            CoreRequest::SaveDialog(dialog) => FileRequest {
+                kind: "saveFile".into(),
+                title: dialog.title.clone(),
+                button_label: dialog.button_label.clone(),
+                directory: dialog.directory.as_ref().map(path_string),
+                file_name: dialog.file_name.clone(),
+                filters: map_filters(&dialog.filters),
+                path: None,
+            },
+            CoreRequest::OpenPath(path) => FileRequest {
+                kind: "openPath".into(),
+                title: None,
+                button_label: None,
+                directory: None,
+                file_name: None,
+                filters: Vec::new(),
+                path: Some(path_string(path)),
+            },
+            CoreRequest::RevealPath(path) => FileRequest {
+                kind: "revealPath".into(),
+                title: None,
+                button_label: None,
+                directory: None,
+                file_name: None,
+                filters: Vec::new(),
+                path: Some(path_string(path)),
+            },
+            CoreRequest::MoveToTrash(path) => FileRequest {
+                kind: "moveToTrash".into(),
+                title: None,
+                button_label: None,
+                directory: None,
+                file_name: None,
+                filters: Vec::new(),
+                path: Some(path_string(path)),
+            },
+            _ => FileRequest {
+                kind: "unknown".into(),
+                title: None,
+                button_label: None,
+                directory: None,
+                file_name: None,
+                filters: Vec::new(),
+                path: None,
+            },
+        }
+    }
+}
+
 impl From<&nsh_core::picker::Pick> for PickRequest {
     fn from(pick: &nsh_core::picker::Pick) -> Self {
         use nsh_core::picker::{Pick, PickFormat};
@@ -3470,6 +3584,13 @@ impl App {
         self.with(|app| app.opened_urls())
     }
 
+    /// The local file dialog and file manager requests the app made
+    /// (`FileDialog`, `openPath`, `revealPath`, `moveToTrash`), in order:
+    /// recorded, never carried out. Headless only.
+    pub fn file_requests(&self) -> Result<Vec<FileRequest>, JsError> {
+        self.with(|app| Ok(app.file_requests()?.iter().map(FileRequest::from).collect()))
+    }
+
     /// The requests the app made, in order.
     pub fn requests(&self) -> Result<Vec<StubRequest>, String> {
         let requests = self
@@ -3541,6 +3662,37 @@ impl App {
     /// quiet. Headless only.
     pub async fn fail_open_urls(this: Instance<Self>, url: String) -> Result<(), JsError> {
         step(&this, move |app| app.fail_open_urls(&url)).await
+    }
+
+    /// Enables file dialogs, the file manager and the trash from now on
+    /// (`Environment::file_requests = true`) and answers open dialogs
+    /// (`FileDialog.openFile`, `openFiles`, `openFolder`, `openFolders`, and
+    /// Rust's `file_dialog()`) with `paths` until replaced (`[]` cancels;
+    /// single-item dialogs take the first path). Because file requests are
+    /// enabled for the whole run, calling this also makes save dialogs cancel
+    /// by default and lets `openPath`, `revealPath` and `moveToTrash` succeed
+    /// without the platform carrying them out; app-side checks (absolute
+    /// path, capabilities/grants, and existence checks via canonicalization)
+    /// still run. Every request is recorded in `fileRequests()`. Then waits
+    /// until the app is quiet. Headless only.
+    pub async fn on_open_dialog(this: Instance<Self>, paths: Vec<String>) -> Result<(), JsError> {
+        let paths = paths.into_iter().map(std::path::PathBuf::from).collect();
+        step(&this, move |app| app.on_open_dialog(paths)).await
+    }
+
+    /// Enables file dialogs, the file manager and the trash from now on
+    /// (`Environment::file_requests = true`) and answers save dialogs
+    /// (`FileDialog.saveFile` and Rust's `file_dialog().save_file()`) with
+    /// `path` until replaced (`null` or omitted cancels). Because file
+    /// requests are enabled for the whole run, calling this also makes open
+    /// dialogs cancel by default and lets `openPath`, `revealPath` and
+    /// `moveToTrash` succeed without the platform carrying them out;
+    /// app-side checks (absolute path, capabilities/grants, and existence
+    /// checks via canonicalization) still run. Every request is recorded in
+    /// `fileRequests()`. Then waits until the app is quiet. Headless only.
+    pub async fn on_save_dialog(this: Instance<Self>, path: Option<String>) -> Result<(), JsError> {
+        let path = path.map(std::path::PathBuf::from);
+        step(&this, move |app| app.on_save_dialog(path)).await
     }
 
     /// Moves the app to `state`, as the system does when the user leaves it

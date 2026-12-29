@@ -766,7 +766,9 @@ if (path) {
 All five methods require `"picker": true` when the app declares capabilities (`ERR_ACCESS_DENIED` otherwise), reject
 with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the web, reject with a `TypeError` for a relative
 `directory`, and reject with a `RangeError` for a filter without extensions. For cross-platform photo and attachment
-picking (including mobile and web), use [`Picker`](./nsh.md#picker) in `nsh`.
+picking (including mobile and web), use [`Picker`](./nsh.md#picker) in `nsh`. In headless `nsh test` runs, answer dialogs
+with `app.onOpenDialog` and `app.onSaveDialog` and inspect requests with `app.fileRequests()` (see
+[Testing](../docs/testing-and-trace.md)).
 
 ### Local files
 

@@ -3,7 +3,7 @@
 //! whose test agent takes the same steps ([`crate::agent`]) through the
 //! dev server ([`Host`]).
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use nsh_core::{
     AlertDialogRequest, ResolvedTextStyle,
@@ -172,6 +172,16 @@ pub(crate) trait Driver: Send {
         let _ = url;
         Err(headless_only("failOpenUrls"))
     }
+    /// Answers open file and folder dialogs with `paths` (`onOpenDialog`).
+    fn on_open_dialog(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        let _ = paths;
+        Err(headless_only("onOpenDialog"))
+    }
+    /// Answers save file dialogs with `path` (`onSaveDialog`).
+    fn on_save_dialog(&mut self, path: Option<PathBuf>) -> Result<(), String> {
+        let _ = path;
+        Err(headless_only("onSaveDialog"))
+    }
     fn run_for(&mut self, time: Duration) -> Result<(), String>;
     fn fast_forward(&mut self, time: Duration) -> Result<(), String>;
     fn set_system_time(&mut self, at: std::time::SystemTime) -> Result<(), String>;
@@ -282,6 +292,11 @@ pub(crate) trait Driver: Send {
     /// The URLs the app opened, in order (`app.openedUrls`): recorded,
     /// never opened.
     fn opened_urls(&mut self) -> Result<Vec<String>, String>;
+    /// The local file dialog and file manager requests the app made, in
+    /// order (`app.fileRequests`): recorded, never carried out.
+    fn file_requests(&mut self) -> Result<Vec<nsh_core::file_dialog::FileRequest>, String> {
+        Err(headless_only("`fileRequests()`"))
+    }
     /// A picture of the app: PNG bytes, or UTF-8 Cell JSON on the terminal target.
     fn screenshot(&mut self) -> Result<Vec<u8>, String>;
     /// The app's storage's entries, as a host keeps them (a headless
@@ -457,6 +472,12 @@ impl Driver for Headless {
     fn fail_open_urls(&mut self, url: &str) -> Result<(), String> {
         Headless::fail_open_urls(self, url)
     }
+    fn on_open_dialog(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        Headless::on_open_dialog(self, paths)
+    }
+    fn on_save_dialog(&mut self, path: Option<PathBuf>) -> Result<(), String> {
+        Headless::on_save_dialog(self, path)
+    }
     fn open_with_url(&mut self, url: &str) -> Result<(), String> {
         Headless::open_with_url(self, url)
     }
@@ -617,6 +638,10 @@ impl Driver for Headless {
     fn opened_urls(&mut self) -> Result<Vec<String>, String> {
         self.catch_up();
         Ok(self.screen().opened_urls().to_vec())
+    }
+    fn file_requests(&mut self) -> Result<Vec<nsh_core::file_dialog::FileRequest>, String> {
+        self.catch_up();
+        Ok(self.screen().file_requests().to_vec())
     }
     fn screenshot(&mut self) -> Result<Vec<u8>, String> {
         Err(

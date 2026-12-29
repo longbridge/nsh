@@ -696,11 +696,11 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
 - the platform has no eyedropper (`Environment::screen_color` false) until a Rust test calls
   `Headless::on_screen_color(color)`: then `Command::PickScreenColor` is answered with `onScreenColor`, that color (or
   none, a cancel);
-- the platform has no file dialogs, file manager or trash (`Environment::file_requests` false: every request fails
-  at once) until a Rust test calls `Headless::on_open_dialog(paths)` or `Headless::on_save_dialog(path)`: then each
-  `Command::FileRequest` is recorded (`Screen::file_requests`), never carried out, and answered with `onFileRequest`:
-  the open dialog with those paths,
-  the save dialog with that path (none, a cancel), opening, revealing and trashing with success;
+- the platform has no file dialogs, file manager or trash (`Environment::file_requests` false: every request fails at once)
+  until a test calls `Headless::on_open_dialog(paths)` or `Headless::on_save_dialog(path)` (`app.onOpenDialog(paths)` or
+  `app.onSaveDialog(path)` in `nsh/test`): from then on each `Command::FileRequest` is recorded (`Screen::file_requests`,
+  `app.fileRequests()`), never carried out by the platform, and answered with `onFileRequest`: the open dialog with those
+  paths, the save dialog with that path (none, a cancel), and opening, revealing and trashing with success;
 - the embedding app is the test's (`EngineConfig::host`, `Headless::host`): `open`'s `host.params` are the launch
   parameters, `host.handlers` the channel's handlers (`module.rs` `host_setup`: a value answers at once, a function's
   calls go over a channel to `RouteServer`, which `serve` answers on the test file's VM while a step runs, as a route's

@@ -724,7 +724,7 @@ if (path) {
 }
 ```
 
-当应用声明了 `capabilities` 时，以上五个方法都需要 `"picker": true`（否则以 `ERR_ACCESS_DENIED` reject）；在 iOS、Android 和 Web 上以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` reject；`directory` 为相对路径时以 `TypeError` reject；过滤器没有扩展名时以 `RangeError` reject。需要跨平台（含移动端与 Web）选取相册图片或上传附件时，请使用 `nsh` 中的 [`Picker`](./nsh.md#picker)。
+当应用声明了 `capabilities` 时，以上五个方法都需要 `"picker": true`（否则以 `ERR_ACCESS_DENIED` reject）；在 iOS、Android 和 Web 上以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` reject；`directory` 为相对路径时以 `TypeError` reject；过滤器没有扩展名时以 `RangeError` reject。需要跨平台（含移动端与 Web）选取相册图片或上传附件时，请使用 `nsh` 中的 [`Picker`](./nsh.md#picker)。在 headless 的 `nsh test` 中，用 `app.onOpenDialog` 和 `app.onSaveDialog` 回答对话框，用 `app.fileRequests()` 检查请求（见[测试](../docs/testing-and-trace.md)）。
 
 ### 本地文件
 
