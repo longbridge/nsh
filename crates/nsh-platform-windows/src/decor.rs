@@ -45,6 +45,7 @@ pub(crate) fn clear_caches() {
 pub(crate) fn clear_thread_cache() {
     clear_caches();
     let _ = STROKES.try_with(|s| s.borrow_mut().take());
+    let _ = OUTLINE_REALIZATIONS.try_with(|c| c.borrow_mut().clear());
 }
 
 use std::{
@@ -70,10 +71,11 @@ use windows::{
             },
             D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_TARGET,
             D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
-            D2D1_DASH_STYLE_CUSTOM, D2D1_EXTEND_MODE_CLAMP, D2D1_IMAGE_BRUSH_PROPERTIES,
-            D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_MITER, D2D1_LINE_JOIN_ROUND,
-            D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-            ID2D1Brush, ID2D1CommandList, ID2D1DeviceContext, ID2D1Factory, ID2D1Geometry,
+            D2D1_DASH_STYLE_CUSTOM, D2D1_DEFAULT_FLATTENING_TOLERANCE, D2D1_EXTEND_MODE_CLAMP,
+            D2D1_IMAGE_BRUSH_PROPERTIES, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_MITER,
+            D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+            D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1Brush, ID2D1CommandList, ID2D1DeviceContext,
+            ID2D1DeviceContext1, ID2D1Factory, ID2D1Geometry, ID2D1GeometryRealization,
             ID2D1GeometrySink, ID2D1Image, ID2D1StrokeStyle,
         },
         Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1290,45 +1292,236 @@ fn draw_borders(cx: &mut DrawCx<'_>, b: &Borders, w: f32, h: f32, radii: CornerR
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum SolidOutlineStroke {
-    Rectangle(windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F),
-    Rounded(D2D1_ROUNDED_RECT),
-}
-
-/// Returns the native Direct2D stroke primitive for a uniform solid outline
-/// when the interior stays non-empty (`iw > 0 && ih > 0`) and rounded inner
-/// corners do not collapse past square (`radius + off >= 0`). Collapsed,
-/// unequal or continuous outlines fall back to the filled ring geometry so
-/// thin inset outlines stay inside the view bounds.
-fn solid_outline_stroke(
+/// Returns the middle-line rounded rectangle for a uniform circular solid
+/// outline when the interior stays non-empty (`iw > 0 && ih > 0`) and the
+/// inner corners stay round (`radius + off >= 0`). Square, collapsed, unequal,
+/// or continuous outlines return `None` so they stay on the cached ring
+/// geometry path.
+fn rounded_outline_stroke(
     w: f32,
     h: f32,
     width: f32,
     off: f32,
     radii: CornerRadii,
-) -> Option<SolidOutlineStroke> {
+) -> Option<D2D1_ROUNDED_RECT> {
     let radius = uniform_radius(radii)?;
+    if radius <= 0.0 || radius + off < 0.0 {
+        return None;
+    }
     let (iw, ih) = (w + 2.0 * off, h + 2.0 * off);
     if iw <= 0.0 || ih <= 0.0 {
         return None;
     }
     let d = off + width;
     let half = width / 2.0;
-    let line = rect_f(-d + half, -d + half, w + 2.0 * d - width, h + 2.0 * d - width);
-    if radius <= 0.0 {
-        return Some(SolidOutlineStroke::Rectangle(line));
+    let line = rect_f(
+        -d + half,
+        -d + half,
+        w + 2.0 * d - width,
+        h + 2.0 * d - width,
+    );
+    let inner_r = (radius + off).min(iw * 0.5).min(ih * 0.5);
+    let mid_r = inner_r + half;
+    Some(D2D1_ROUNDED_RECT {
+        rect: line,
+        radiusX: mid_r,
+        radiusY: mid_r,
+    })
+}
+
+const MAX_OUTLINE_REALIZATIONS: usize = 512;
+const MAX_OUTLINE_RECENT: usize = 1024;
+const OUTLINE_EVICT_PROBES: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct OutlineRealizationKey {
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+    radius: u32,
+    width: u32,
+    tolerance: u32,
+}
+
+impl OutlineRealizationKey {
+    fn new(rr: &D2D1_ROUNDED_RECT, width: f32, tolerance: f32) -> Self {
+        let bits = |v: f32| if v == 0.0 { 0 } else { v.to_bits() };
+        Self {
+            left: bits(rr.rect.left),
+            top: bits(rr.rect.top),
+            right: bits(rr.rect.right),
+            bottom: bits(rr.rect.bottom),
+            radius: bits(rr.radiusX),
+            width: bits(width),
+            tolerance: bits(tolerance),
+        }
     }
-    if radius + off >= 0.0 {
-        let inner_r = (radius + off).min(iw * 0.5).min(ih * 0.5);
-        let mid_r = inner_r + half;
-        return Some(SolidOutlineStroke::Rounded(D2D1_ROUNDED_RECT {
-            rect: line,
-            radiusX: mid_r,
-            radiusY: mid_r,
-        }));
+}
+
+struct OutlineRealizationEntry {
+    key: OutlineRealizationKey,
+    realization: ID2D1GeometryRealization,
+    used: bool,
+}
+
+struct OutlineRealizationCache {
+    generation: u64,
+    index: rustc_hash::FxHashMap<OutlineRealizationKey, usize>,
+    entries: Vec<OutlineRealizationEntry>,
+    recent: std::collections::VecDeque<OutlineRealizationKey>,
+    recent_set: rustc_hash::FxHashSet<OutlineRealizationKey>,
+    rng: u32,
+}
+
+impl OutlineRealizationCache {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            index: rustc_hash::FxHashMap::default(),
+            entries: Vec::new(),
+            recent: std::collections::VecDeque::new(),
+            recent_set: rustc_hash::FxHashSet::default(),
+            rng: 0x9e37_79b9,
+        }
     }
-    None
+
+    fn clear(&mut self) {
+        self.index.clear();
+        self.entries.clear();
+        self.recent.clear();
+        self.recent_set.clear();
+    }
+
+    fn sync_generation(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.clear();
+            self.generation = generation;
+        }
+    }
+
+    fn get(&mut self, generation: u64, key: &OutlineRealizationKey) -> Option<ID2D1GeometryRealization> {
+        self.sync_generation(generation);
+        let &slot = self.index.get(key)?;
+        let entry = &mut self.entries[slot];
+        entry.used = true;
+        Some(entry.realization.clone())
+    }
+
+    /// Returns true if `key` was already seen recently (so building and caching
+    /// a realization is worthwhile); otherwise records `key` and returns false
+    /// so one-off animated sizes stay on `DrawRoundedRectangle`.
+    fn seen_before(&mut self, generation: u64, key: OutlineRealizationKey) -> bool {
+        self.sync_generation(generation);
+        if self.recent_set.contains(&key) {
+            return true;
+        }
+        if self.recent.len() == MAX_OUTLINE_RECENT
+            && let Some(old) = self.recent.pop_front()
+        {
+            self.recent_set.remove(&old);
+        }
+        self.recent.push_back(key);
+        self.recent_set.insert(key);
+        false
+    }
+
+    fn next_slot(&mut self) -> usize {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng = x;
+        (x as usize) % self.entries.len()
+    }
+
+    fn insert(
+        &mut self,
+        generation: u64,
+        key: OutlineRealizationKey,
+        realization: ID2D1GeometryRealization,
+    ) {
+        self.sync_generation(generation);
+        if let Some(&slot) = self.index.get(&key) {
+            self.entries[slot].realization = realization;
+            self.entries[slot].used = true;
+            return;
+        }
+        if self.entries.len() < MAX_OUTLINE_REALIZATIONS {
+            let slot = self.entries.len();
+            self.entries.push(OutlineRealizationEntry {
+                key,
+                realization,
+                used: false,
+            });
+            self.index.insert(key, slot);
+            return;
+        }
+        let mut victim = self.next_slot();
+        for _ in 0..OUTLINE_EVICT_PROBES {
+            if !self.entries[victim].used {
+                break;
+            }
+            self.entries[victim].used = false;
+            victim = self.next_slot();
+        }
+        let evicted = self.entries[victim].key;
+        self.index.remove(&evicted);
+        self.entries[victim] = OutlineRealizationEntry {
+            key,
+            realization,
+            used: false,
+        };
+        self.index.insert(key, victim);
+    }
+}
+
+thread_local! {
+    static OUTLINE_REALIZATIONS: RefCell<OutlineRealizationCache> =
+        RefCell::new(OutlineRealizationCache::new());
+}
+
+fn draw_rounded_outline_stroke(
+    cx: &DrawCx<'_>,
+    rr: &D2D1_ROUNDED_RECT,
+    width: f32,
+    color: Color,
+) {
+    if cx.transform.is_pure_translation()
+        && let Ok(dc1) = cx.dc.cast::<ID2D1DeviceContext1>()
+    {
+        let tolerance = D2D1_DEFAULT_FLATTENING_TOLERANCE / cx.scale.max(1.0);
+        let key = OutlineRealizationKey::new(rr, width, tolerance);
+        let generation = crate::gfx::generation();
+        if let Some(realization) =
+            OUTLINE_REALIZATIONS.with(|c| c.borrow_mut().get(generation, &key))
+        {
+            // SAFETY: COM call between BeginDraw and EndDraw.
+            unsafe { dc1.DrawGeometryRealization(&realization, cx.solid(color)) };
+            return;
+        }
+        if OUTLINE_REALIZATIONS.with(|c| c.borrow_mut().seen_before(generation, key)) {
+            let made = unsafe {
+                cx.gfx
+                    .factory
+                    .CreateRoundedRectangleGeometry(rr)
+                    .and_then(|geom| {
+                        dc1.CreateStrokedGeometryRealization(&geom, tolerance, width, None)
+                    })
+                    .ok()
+            };
+            if let Some(realization) = made {
+                OUTLINE_REALIZATIONS.with(|c| {
+                    c.borrow_mut().insert(generation, key, realization.clone());
+                });
+                // SAFETY: COM call between BeginDraw and EndDraw.
+                unsafe { dc1.DrawGeometryRealization(&realization, cx.solid(color)) };
+                return;
+            }
+        }
+    }
+    // SAFETY: COM call between BeginDraw and EndDraw.
+    unsafe { cx.dc.DrawRoundedRectangle(rr, cx.solid(color), width, None) };
 }
 
 /// The outline: outside the border box by its offset; rounded corners
@@ -1342,23 +1535,12 @@ fn draw_outline(cx: &mut DrawCx<'_>, o: &Outline, w: f32, h: f32, radii: CornerR
         return;
     }
     if o.style == BorderStyle::Solid {
-        // Stroking the middle line is exact while the interior stays non-empty
-        // and the inner corners stay round (or square), matching `draw_borders`
-        // and avoiding a thin ring path.
-        if let Some(stroke) = solid_outline_stroke(w, h, width, off, radii) {
-            match stroke {
-                SolidOutlineStroke::Rectangle(line) => {
-                    // SAFETY: COM calls between BeginDraw and EndDraw.
-                    unsafe { cx.dc.DrawRectangle(&line, cx.solid(o.color), width, None) };
-                }
-                SolidOutlineStroke::Rounded(rr) => {
-                    // SAFETY: COM calls between BeginDraw and EndDraw.
-                    unsafe {
-                        cx.dc
-                            .DrawRoundedRectangle(&rr, cx.solid(o.color), width, None)
-                    };
-                }
-            }
+        // Stroking the middle line avoids the uneven anti-aliasing of a thin
+        // two-contour rounded ring while caching realizations for repeated
+        // shapes. Square, collapsed, unequal, and continuous outlines stay on
+        // the cached ring path.
+        if let Some(rr) = rounded_outline_stroke(w, h, width, off, radii) {
+            draw_rounded_outline_stroke(cx, &rr, width, o.color);
             return;
         }
         let kind = GeometryKind::Outline {
@@ -2172,26 +2354,26 @@ mod tests {
     }
 
     #[test]
-    fn solid_outline_stroke_falls_back_when_interior_collapses() {
+    fn rounded_outline_stroke_keeps_ring_for_square_and_collapsed_shapes() {
         let square = CornerRadii::default();
         let round = CornerRadii::all(Points(8.0));
 
-        // Normal square and rounded outlines use native Direct2D strokes.
-        assert!(matches!(
-            solid_outline_stroke(100.0, 40.0, 2.0, -2.0, square),
-            Some(SolidOutlineStroke::Rectangle(_))
-        ));
-        assert!(matches!(
-            solid_outline_stroke(100.0, 40.0, 2.0, -2.0, round),
-            Some(SolidOutlineStroke::Rounded(_))
-        ));
+        // Square outlines stay on the cached ring geometry path.
+        assert!(rounded_outline_stroke(100.0, 40.0, 2.0, 0.0, square).is_none());
+        assert!(rounded_outline_stroke(100.0, 40.0, 2.0, -2.0, square).is_none());
+
+        // Normal rounded outlines use the stroked rounded-rectangle path.
+        let rr = rounded_outline_stroke(100.0, 40.0, 2.0, -2.0, round).unwrap();
+        assert_eq!(rr.radiusX, 7.0);
+        assert_eq!(rr.radiusY, 7.0);
 
         // A 1 pt divider with `outline-2 -outline-offset-2` has no remaining
-        // interior (`ih = 1 + 2 * -2 = -3 <= 0`); stroking a zero-height line
-        // would paint 2 pt tall (1 pt past the view), so it must keep the ring
-        // geometry path.
-        assert_eq!(solid_outline_stroke(100.0, 1.0, 2.0, -2.0, square), None);
-        assert_eq!(solid_outline_stroke(100.0, 1.0, 2.0, -2.0, round), None);
-        assert_eq!(solid_outline_stroke(1.0, 100.0, 2.0, -2.0, square), None);
+        // interior (`ih = 1 + 2 * -2 = -3 <= 0`); it must keep the ring
+        // geometry path so it cannot paint past the view bounds.
+        assert!(rounded_outline_stroke(100.0, 1.0, 2.0, -2.0, round).is_none());
+        assert!(rounded_outline_stroke(1.0, 100.0, 2.0, -2.0, round).is_none());
+        // Rounded corners collapsed past square (`radius + off < 0`) also keep
+        // the ring path.
+        assert!(rounded_outline_stroke(100.0, 40.0, 2.0, -10.0, round).is_none());
     }
 }

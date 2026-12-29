@@ -530,10 +530,11 @@ skip), while the parent whose shadow meets the damage reaches all three.
 
 A rounded box's `ID2D1Geometry` is made lazily (`decor::BoxShape`). Equal circular corners use
 `FillRoundedRectangle`. Unequal or continuous corners share the geometry cache with content clips.
-Solid border rings, and unequal, continuous or collapsed solid outline rings, share that bounded
-cache; uniform circular solid outlines with a non-empty interior stroke `DrawRectangle` or
-`DrawRoundedRectangle` directly. Cached ring keys include edge widths or outline width and offset,
-so movement and color changes reuse the path. Multi-fill backgrounds take one
+Solid border rings, and square, unequal, continuous or collapsed solid outline rings, share that
+bounded cache; uniform circular rounded solid outlines with a non-empty interior stroke
+`DrawRoundedRectangle` and cache stroked `ID2D1GeometryRealization` meshes on repeated pure
+translations. Cached ring keys include edge widths or outline width and offset, so movement and
+color changes reuse the path. Multi-fill backgrounds take one
 clip and draw square fills inside it. Continuous outlines use
 `nsh_core::shape::rounded_rect` for fills, clips, borders and shadows. The geometry and shadow keys
 include the curve, and shadow slices keep the full corner transition outside the stretched center.
