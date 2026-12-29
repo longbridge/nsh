@@ -1309,10 +1309,11 @@ fn make_effect(kind: Kind, func: Func, at: Option<&'static std::panic::Location<
 /// `cleanup(fn)`). It still reads and writes the signals and [`Stored`]
 /// values the owner made, which go after it, and reads its memos' last
 /// values. So it does those of another owner that goes at the same time, as
-/// the component around it, whichever goes first. Nothing follows such a write any more: no memo of the owner (so
-/// not the value of its [`linked_signal`]) and nothing outside it. With no
-/// owner it never runs; under an owner disposed while it ran
-/// ([`Owner::scope`]) it runs at once.
+/// the component around it, whichever goes first; not those of an owner that
+/// goes because a cleanup's write ran an effect again. Nothing follows such a
+/// write any more: no memo of the owner (so not the value of its
+/// [`linked_signal`]) and nothing outside it. With no owner it never runs;
+/// under an owner disposed while it ran ([`Owner::scope`]) it runs at once.
 pub fn cleanup(f: impl FnOnce() + 'static) {
     cleanup_boxed(Box::new(f));
 }

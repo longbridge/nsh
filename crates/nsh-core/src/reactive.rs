@@ -1607,12 +1607,14 @@ pub(crate) fn end_updates<H: Host>(h: H, wait: bool) {
 /// is a loop (the same order), so an effect that keeps changing what it
 /// reads ends in the runaway error, not in a stack overflow.
 fn complete_updates<H: Host>(h: H, wait: bool) {
-    run_queued_updates(h);
+    if g(h).holds {
+        return apart(h, || complete_updates(h, wait));
+    }
+    let mut graph = run_queued_updates(h);
     if wait {
         return;
     }
     loop {
-        let graph = g(h);
         let effects = graph.effects.take().unwrap_or_default();
         if effects.is_empty() {
             graph.recycle(Some(effects));
@@ -1625,23 +1627,49 @@ fn complete_updates<H: Host>(h: H, wait: bool) {
         graph.exec += 1;
         run_effects(h, &effects);
         g(h).recycle(Some(effects));
-        run_queued_updates(h);
+        graph = run_queued_updates(h);
     }
 }
 
-/// Runs the computations queued in the round, and ends it.
-fn run_queued_updates<H: Host>(h: H) {
+/// Runs the computations queued in the round, and ends it. Returns the graph,
+/// which the caller goes on with: to look it up again costs an empty batch
+/// more than all else here.
+fn run_queued_updates<'a, H: Host>(h: H) -> &'a mut Graph<H> {
     let mut i = 0;
-    while let Some(next) = g(h).updates.as_ref().and_then(|q| q.get(i).copied()) {
+    let mut graph = g(h);
+    while let Some(next) = graph.updates.as_ref().and_then(|q| q.get(i).copied()) {
         i += 1;
-        if !count_run(h) {
+        let runs = count_run(h);
+        if runs {
+            run_queued(h, next);
+        }
+        graph = g(h);
+        if !runs {
             break;
         }
-        run_queued(h, next);
     }
-    let graph = g(h);
     let q = graph.updates.take();
     graph.recycle(q);
+    graph
+}
+
+/// Runs `f`, which runs computations again, for a cleanup that wrote or read
+/// something: they do not go with the owner being cleaned around it. What
+/// one made before is freed before it runs, not once that owner is clean
+/// ([`Graph::holds`]). So is what they dispose, also an owner around the one
+/// being cleaned: the cleanups still to run there do not find its values.
+#[cold]
+#[inline(never)]
+fn apart<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
+    struct Again<H: Host>(H);
+    impl<H: Host> Drop for Again<H> {
+        fn drop(&mut self) {
+            g(self.0).holds = true;
+        }
+    }
+    g(h).holds = false;
+    let _again = Again(h);
+    f()
 }
 
 /// Counts a run; false (with an error) once a flush runs away.
@@ -1684,10 +1712,14 @@ fn run_queued<H: Host>(h: H, id: u32) {
     let Some(node) = graph.slot(id) else {
         return;
     };
+    // It was read, and so ran, before its turn.
+    if node.state == DirtyState::Clean {
+        return;
+    }
     let before = node.prerequisite;
     // Without one, as nearly always, `run_top` looks whether it is to run.
     if before != NO_SLOT {
-        if node.state == DirtyState::Clean || !node.is_live() || !node.is_computation() {
+        if !node.is_live() || !node.is_computation() {
             return;
         }
         let slot = SlotRef::new(id, node.generation);
@@ -2085,6 +2117,9 @@ pub fn read<H: Host>(h: H, id: u32) -> H::Value {
     };
     if n.is_live() {
         if n.kind == Kind::Memo && (n.state != DirtyState::Clean || n.failed) {
+            if graph.holds {
+                return apart(h, || read(h, id));
+            }
             let (slot, stale_or_failed, last) = (
                 SlotRef::new(id, n.generation),
                 n.state == DirtyState::Stale || n.failed,
@@ -2159,7 +2194,7 @@ fn clean_owner<H: Host>(h: H, id: u32) {
     // those too: it frees them. There are none with cleanups alone, as an
     // effect that runs again often has.
     let owns = !n.owned.is_empty() || n.accompanied;
-    let last = (owns && !graph.holds).then(|| Holding::new(h, graph));
+    let mut last = (owns && !graph.holds).then(|| Holding::new(h, graph));
     if owns {
         graph.holds |= n.cleans;
     }
@@ -2178,7 +2213,11 @@ fn clean_owner<H: Host>(h: H, id: u32) {
         if let Some(child) = n.owned.pop() {
             let cleans = n.cleans;
             let graph = g(h);
-            if cleans && last.is_some() {
+            if cleans && !graph.holds {
+                // A cleanup may have made the first one just now.
+                if last.is_none() {
+                    last = Some(Holding::new(h, graph));
+                }
                 graph.holds = true;
             }
             if dispose_owned(h, child, graph.holds) {
