@@ -17,6 +17,8 @@ mod fonts;
 mod frames;
 mod helpers;
 mod hot_focus;
+#[cfg(not(target_arch = "wasm32"))]
+mod icons;
 mod input;
 mod layout;
 mod layout_cache;

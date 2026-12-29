@@ -311,6 +311,10 @@ closes only that window, and closing the last one quits only when the app's quit
 
 ### Keyboard
 
+Windows input tools can send a Unicode character to the focused field or a view listening for `onTextInput`
+with `WM_UNICHAR`. Sending `UNICODE_NOCHAR` first checks support without inserting text. For `WM_CHAR`,
+both halves of a character such as 😀 must reach the same input in the same window.
+
 | Keys | Do |
 |---|---|
 | Return | In an `Input`, what `submitBehavior` says: submit (`onSubmit`), submit and leave the field, or a new line (multiline inputs) |
@@ -350,6 +354,8 @@ Different, or not supported:
   Paste, Delete, Select All), as on selectable text (Copy, Select All).
   In a multiline `Input`, screen readers using UI Automation can move by the lines shown on screen, including
   automatic wraps. Moving by paragraph still follows the line breaks in the text.
+  In a non-password `Input` or an alert's text field, a screen reader can also ask which end of a selection
+  holds the caret and whether the field has keyboard focus.
 - **Input accessory views** and the **status bar** (no desktop equivalent).
 
 ## See also

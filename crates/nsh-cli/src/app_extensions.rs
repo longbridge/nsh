@@ -259,7 +259,9 @@ pub(crate) fn embed(
             }
         }
         extension_info.insert("CFBundleIdentifier".to_owned(), id.clone().into());
-        plist::Value::Dictionary(extension_info).to_file_xml(bundle.join("Info.plist"))?;
+        crate::output_dir::ensure_links_stay_inside(&bundle)?;
+        let info = plist::Value::Dictionary(extension_info);
+        crate::output_dir::write_plist(app, &bundle.join("Info.plist"), &info)?;
         embedded.push(Embedded {
             index,
             bundle,
@@ -364,7 +366,9 @@ pub(crate) fn embed_macos(
                 extension_info.insert(key.to_owned(), value.clone());
             }
         }
-        plist::Value::Dictionary(extension_info).to_file_xml(bundle.join("Contents/Info.plist"))?;
+        crate::output_dir::ensure_links_stay_inside(&bundle)?;
+        let info = plist::Value::Dictionary(extension_info);
+        crate::output_dir::write_plist(app, &bundle.join("Contents/Info.plist"), &info)?;
         embedded.push(Embedded {
             index,
             bundle,
@@ -482,7 +486,8 @@ pub(crate) fn sign_macos(
                 }
             }
             let file = out.join(format!("{}.entitlements", extension.id));
-            plist::Value::Dictionary(entitlements.clone()).to_file_xml(&file)?;
+            let entitlements = plist::Value::Dictionary(entitlements.clone());
+            crate::output_dir::write_plist(out, &file, &entitlements)?;
             path = Some(file);
         }
         if let Some(identity) = identity {
@@ -500,7 +505,8 @@ pub(crate) fn sign_ad_hoc(embedded: &[Embedded], out: &Path) -> anyhow::Result<(
         let mut path = None;
         if !entitlements.is_empty() {
             let file = out.join(format!("{}.entitlements", extension.id));
-            plist::Value::Dictionary(entitlements.clone()).to_file_xml(&file)?;
+            let entitlements = plist::Value::Dictionary(entitlements.clone());
+            crate::output_dir::write_plist(out, &file, &entitlements)?;
             path = Some(file);
         }
         sign(extension, "-", path.as_deref())?;
@@ -520,15 +526,16 @@ pub(crate) fn sign_device(
 ) -> anyhow::Result<()> {
     for extension in embedded {
         let profile = Profile::choose(profiles, &extension.id, true)?;
-        fs::copy(
+        crate::output_dir::copy(
             &profile.path,
-            extension.bundle.join("embedded.mobileprovision"),
+            &extension.bundle,
+            &extension.bundle.join("embedded.mobileprovision"),
         )
         .with_context(|| format!("copy {}", profile.path.display()))?;
         let (requested, section) = &extension.entitlements;
         let entitlements = profile.entitlements(&extension.id, requested.clone(), section)?;
         let path = out.join(format!("{}.entitlements", extension.id));
-        entitlements.to_file_xml(&path)?;
+        crate::output_dir::write_plist(out, &path, &entitlements)?;
         sign(extension, identity, Some(&path))?;
     }
     Ok(())
@@ -889,6 +896,40 @@ mod tests {
         );
         assert!(ignored[1].starts_with("ios.extensions[1]: "), "{ignored:?}");
         assert_eq!(ignored[2], "unknown key `ios.extensions[2].entitlments`");
+    }
+
+    /// The copy keeps the extension's links, which name something else from
+    /// where it is: what is written to it afterwards stays in it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_embedded_extension_is_not_written_through_its_links() {
+        use std::os::unix::fs::symlink;
+        let dir = temp("embed-links");
+        let source = appex(&dir, "Widget", "com.example.app.Widget", "iPhoneOS");
+        let extensions = [AppExtension {
+            path: source.clone(),
+            ..AppExtension::default()
+        }];
+        let app = dir.join("a/b/Demo.app");
+        fs::create_dir_all(&app).unwrap();
+        // Beside the source, its own file; from the copy, another.
+        fs::rename(source.join("Info.plist"), dir.join("Info.plist")).unwrap();
+        symlink("../Info.plist", source.join("Info.plist")).unwrap();
+        fs::create_dir(app.join("PlugIns")).unwrap();
+        let other = app.join("PlugIns/Info.plist");
+        fs::write(&other, "keep").unwrap();
+        embed(&extensions, &app, &app_info(), false).unwrap_err();
+        assert_eq!(fs::read(&other).unwrap(), b"keep");
+
+        fs::remove_dir_all(app.join("PlugIns")).unwrap();
+        fs::remove_file(source.join("Info.plist")).unwrap();
+        fs::rename(dir.join("Info.plist"), source.join("Info.plist")).unwrap();
+        fs::write(dir.join("lib.dylib"), "keep").unwrap();
+        fs::create_dir(source.join("Frameworks")).unwrap();
+        symlink(dir.join("lib.dylib"), source.join("Frameworks/lib.dylib")).unwrap();
+        let error = embed(&extensions, &app, &app_info(), false).unwrap_err();
+        assert!(error.to_string().contains("is a symbolic link"), "{error}");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(target_os = "macos")]

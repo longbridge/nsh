@@ -103,8 +103,9 @@ are part of the command's contract (`website/docs/cli.md`): add codes, never ren
 NSH-generated declarations, runner workspaces, tests and default build/package outputs live under `.nsh/`.
 Default bundles and packages are `.nsh/out/`; `--out` still overrides that location. Cargo keeps its normal
 `target/` cache and existing `CARGO_TARGET_DIR` behavior. NSH does not add Cargo configuration to relocate it.
-Packaging removes earlier output only through `nsh-cli`'s `output_dir.rs`, which stays inside the output directory.
-Existing directories are never deleted automatically. Follow the CoC project constraint in `AGENTS.md`.
+`nsh build`, `nsh package`, `nsh publish` and `nsh update-manifest` write to the output directory and remove earlier
+output only through `nsh-cli`'s `output_dir.rs`, which stays inside it; check a file another program writes there with
+`output_dir::check`. Existing directories are never deleted automatically. Follow the CoC project constraint in `AGENTS.md`.
 
 ## Output
 
@@ -187,6 +188,10 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   `.attach` file in `dev-sessions/` (mode `0600` on Unix; the user's cache directory elsewhere) while it runs, and gives
   it to the server (`DevServer::set_attach_token`). The file goes when the session ends, unless a later session on the
   port wrote its own.
+- A server that listens on the network answers other machines only with the app's host token
+  (`crates/nsh-dev/src/host_token.rs`), which the CLI keeps per app and puts in the addresses it prints and gives to
+  devices (`dev::ws_url`). Hosts on this machine need none. A new route needs the token too, and a log line never has
+  it. `--without-token` turns the check off.
 - `dev::ignored_dirs` resolves relative `watch.ignore` entries from the directory containing `nsh.json`.
   Both the source and Rust watchers match paths such as `../shared` against canonical directories.
 - Imported source directories and theme files outside the entry directory are watched too, using the last
@@ -595,7 +600,9 @@ the engine run what the step sent (`EngineControl::flush`, again while the batch
 waits until the app is quiet for 100 ms and no native animation runs that ends by itself (2 s at most); on a manual
 clock it asks instead of waiting (below). On the system clock, once the quiet window has passed and a finite native
 animation still runs, `Headless::quiet_deadline` lets the driver sleep until the next animation frame, a batch or
-the wait's limit. This keeps the engine from being flushed repeatedly between frames. Native animations that loop forever (a
+the wait's limit. This keeps the engine from being flushed repeatedly between frames. When an animation ended
+meanwhile, `Headless::quiet` flushes the engine once more, so what the end sets off (a dialog unmounting after its
+exit) is applied before the step returns. Native animations that loop forever (a
 spinner: a loop without `iterations`, `Graph::is_finishing`) run in the background: their values move with the app's
 time, and no step or wait waits for them, as a browser's test runner does not wait for an infinite CSS animation. It fails, with the texts on screen (bounded to `nsh_testing::SCREEN_TEXT_LIMIT` characters of rendered output), when it cannot be taken, and when the app threw meanwhile
 (`MountSink::report`: an exception that escaped a callback, a bundle that did not load, a stopped VM; an asset's
@@ -681,7 +688,11 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
   driver hands the root's `Command::HostCall`s to it as their batches are applied (`Headless::on_host_call`); it
   answers each with a `Host` `{ type: "reply" }` event as `nsh.js` `hostCall` does (`ok: false` with the message on a throw, a rejection or
   a value that is not JSON); the root's `Command::HostPost`s go to its `post`, or its `call` without one, as `nsh.js`
-  `hostPost` does (`Headless::on_host_post`, the result and failures dropped); `player.hostEvent` sends `Host` `{ type: "event" }`; what it sends before the engine runs waits in
+  `hostPost` does (`Headless::on_host_post`, the result and failures dropped); its `openUrl` is asked about each
+  `Command::OpenUrl` as `nsh.js` `hostOpenUrl` does (`Headless::on_open_url`: the driver waits until the page was
+  asked, so what it answers at once reaches the app in the same step on either clock, and an answer that takes the
+  host's timers is waited for as a call's reply is);
+  `player.hostEvent` sends `Host` `{ type: "event" }`; what it sends before the engine runs waits in
   `page_host::Target` until `attach`, so the app's top-level `host.on` hears it, and the host goes with the app
   (its thread ends when the driver drops its calls). A module that does not load, exports no `createHost` or whose
   `createHost` returns no `call` fails the `open`. A call's timeout (`runtime/host.rs`) is the core's timer, on the
@@ -697,7 +708,8 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
   `open`); a change to the web's history in `nsh.js` changes it too;
 - URLs the app opens (`Command::OpenUrl`) are recorded (`Screen::opened_urls`), never opened, and answered with
   `onOpenUrl` `{ opened: true }`, as a device with an app for every scheme would (`app.openedUrls()`), but
-  `{ opened: false }` for those matching the globs of `Headless::fail_open_urls` (`app.failOpenUrls`);
+  `{ opened: false }` for those matching the globs of `Headless::fail_open_urls` (`app.failOpenUrls`), unless the
+  page's host takes them;
 - `Headless::work_counts` (`app.workCounts()`) asks the engine for its core's `WorkCounts` once the messages sent
   before are handled (`EngineControl::work_counts`): ops applied, commits and their mount items (`Core::commit`),
   layouts computed rather than taken from a cache (`LayoutTree::computed`) and texts the text engine measured
@@ -1051,7 +1063,8 @@ test plays the embedding app there too, through the view's own channel (`Model::
 `open`'s `host.params` arrive in the setup (`TestEnvironment::host_params`), `app.host.send` is
 `TestStep::HostSend` (the model's `send_host_event`, then the agent settles; the web's page answers
 `SceneQuery::HostSend`), and the channel's URL handler records each URL the app opens and takes it, so nothing
-opens (`TestStep::OpenedUrls`, `SceneQuery::OpenedUrls`). `host.handlers` and `modules` run headless only: the calls would
+opens and none reaches the `openUrl` of a web page's host (`TestStep::OpenedUrls`, `SceneQuery::OpenedUrls`).
+`host.handlers` and `modules` run headless only: the calls would
 need the test's functions over the dev server. `open` checks its options against the target before it starts a host
 (`run.rs`'s `check_launch`, against `TestRun::target`, a `HostTarget` the CLI makes: `test_host::host_target`), so
 no option is dropped: `width` / `height` where the app fills a device's screen (iOS, Android: `HostTarget::sized`

@@ -9,7 +9,7 @@ use std::{cell::Cell, sync::Arc};
 
 use windows::{
     Win32::{
-        Foundation::{E_INVALIDARG, E_OUTOFMEMORY},
+        Foundation::{E_INVALIDARG, E_OUTOFMEMORY, E_POINTER},
         System::{
             Com::SAFEARRAY,
             Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement},
@@ -154,7 +154,7 @@ fn move_by(unit: TextUnit, w: &[u16], mut i: usize, count: i32) -> (usize, i32) 
 }
 
 /// The Text pattern of an input view or drawn alert dialog text field.
-#[implement(ITextProvider)]
+#[implement(ITextProvider2)]
 pub(super) struct Text {
     pub(super) key: u64,
     pub(super) source: Source,
@@ -265,6 +265,37 @@ impl ITextProvider_Impl for Text_Impl {
 
     fn SupportedTextSelection(&self) -> Result<SupportedTextSelection> {
         Ok(SupportedTextSelection_Single)
+    }
+}
+
+impl ITextProvider2_Impl for Text_Impl {
+    fn RangeFromAnnotation(
+        &self,
+        _annotation: Ref<IRawElementProviderSimple>,
+    ) -> Result<ITextRangeProvider> {
+        // Inputs do not expose annotation elements.
+        Err(not_supported())
+    }
+
+    fn GetCaretRange(&self, is_active: *mut BOOL) -> Result<ITextRangeProvider> {
+        if is_active.is_null() {
+            return Err(E_POINTER.into());
+        }
+        let (at, active) = match self.source {
+            Source::View(id) => {
+                let t = target(self.key, id)?;
+                // Recheck the field: a client can keep this provider across
+                // a change to secure input or an editor keyboard sink.
+                crate::text_input::accessible_caret(&t.view).ok_or_else(not_supported)?
+            }
+            Source::DialogInput(serial) => {
+                let surface = surface_of(self.key)?;
+                crate::system::dialog_input_caret(&surface, serial).ok_or_else(not_available)?
+            }
+        };
+        // SAFETY: UIA supplies a writable BOOL, checked for null above.
+        unsafe { is_active.write(active.into()) };
+        Ok(range(self.key, self.source, at, at))
     }
 }
 
