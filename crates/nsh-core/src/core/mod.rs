@@ -841,6 +841,13 @@ impl SharedDefault for TextStyle {
 }
 
 impl<T: SharedDefault + Clone> Sparse<T> {
+    fn make_mut(&mut self) -> &mut T {
+        let rc = self
+            .0
+            .get_or_insert_with(|| Rc::new(T::shared_default().clone()));
+        Rc::make_mut(rc)
+    }
+
     fn set(&mut self, value: T) {
         // Mutate in place when uniquely owned; clear to `None` or replace
         // with a new `Rc` when shared with a cached resolved style.
@@ -1458,6 +1465,7 @@ impl Node {
         if self.overlay_watched & (overlay::watch::HINT | overlay::watch::CUT) != 0 {
             events.set(EventKind::MouseEnter, true);
             events.set(EventKind::MouseLeave, true);
+            events.set_first_move(true);
         }
         // A list that follows its end listens to the scroll lifecycle
         // itself (`ListState::scroll_lifecycle`), whether JS subscribed
