@@ -28,8 +28,10 @@ use crate::generations::Generations;
 /// long Chinese document has fewer.
 const MOST_GLYPHS: usize = 1024;
 
-/// A font, equal to every other one of its name, size, weight, axes and slant.
-/// Core Text makes the fonts a line falls back to again for each line.
+/// A font, equal to every other one of its name, size, weight, axes and slant:
+/// Core Text makes the fonts a line falls back to again for each line. It takes
+/// two that differ only in their features as equal, which pick other glyphs but
+/// draw each one alike.
 #[derive(PartialEq, Eq, Hash)]
 struct Face(CFRetained<CTFont>);
 
