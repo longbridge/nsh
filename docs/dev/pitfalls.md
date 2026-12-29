@@ -1257,6 +1257,11 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Android, native views draw unclipped**: boxes do not clip their children, so a view whose `onDraw` calls
   `Canvas.drawColor` fills the window, not its own bounds. A `WebView` does until its page first paints: `WebBox.Page` clips
   its canvas itself.
+- **Android's WebView finishes a page that failed too**: `onPageFinished` comes after `onReceivedError`, for the error page
+  it shows. A page refused for its certificate gets no `onReceivedError` at all, only `onReceivedSslError` (which a
+  page's images and frames call as well, without saying whose the URL is) and `onPageFinished` with the refused URL over
+  an empty page. `WebBox` reports `onError` for both and no `onLoad`; `tests/webview-load-failure/run.py` checks it on a
+  device or emulator.
 - **A web view answers every frame of a page**: script message handlers and Android's JavaScript interfaces reach
   `<iframe>`s too, also where the script using them is injected into the page only. Check `WKFrameInfo.isMainFrame`
   (`nsh-platform-apple`'s `web_frame.rs`), or have the page's script use a secret no page can read (`bridge`: the
