@@ -35,7 +35,8 @@ test("the keys of the actions with a handler reach the table, and the newest han
   });
   keymap.bind("mod+n", "demo::New", { context: "Editor" });
   keymap.bind("mod+s", null);
-  assert.deepEqual(calls, [[453, "mod+n", "demo::New", "Editor", true], [453, "mod+s", null, undefined, true]]);
+  // The last value: whether Rust has this app's action keymap yet.
+  assert.deepEqual(calls.filter(([op]) => op === 453), [[453, "mod+n", "demo::New", "Editor", true, false], [453, "mod+s", null, undefined, true, true]]);
   // No handler: no key of an action is sent.
   assert.deepEqual(tables, []);
   const seen = [];
@@ -55,11 +56,19 @@ test("the keys of the actions with a handler reach the table, and the newest han
   assert.equal(seen.length, 2);
 });
 
+test("an app without the action keymap still refuses a mistyped keystroke", () => {
+  // Rust's call does nothing there (`nsh_feature_keymap`).
+  const { keymap } = actionKeymap({ 450: text => { if (text === "mod+kk") throw new Error("no"); } });
+  assert.equal(keymap.bind("mod+k", "demo::New"), undefined);
+  assert.throws(() => keymap.bind("mod+kk", "demo::New"), { name: "TypeError", message: "keymap.bind: no" });
+  assert.throws(() => keymap.label("mod+kk"), { name: "TypeError", message: "keymap.label: no" });
+});
+
 test("load takes JSON text or the table, and a refused call changes nothing", () => {
   const { keymap, calls, tables } = actionKeymap({
-    452: json => { if (json === "[1]") throw new Error("keymap.load: no"); },
+    452: json => { if (json === "[1]") throw new Error("no"); },
     454: name => [name],
-    455: names => { if (names.includes("bad")) throw new Error("keymap.onAction: no"); return ["f3"]; },
+    455: names => { if (names.includes("bad")) throw new Error("no"); return ["f3"]; },
   });
   keymap.load('[{"bindings":{}}]');
   keymap.load([{ bindings: { f3: ["demo::Step", { amount: 10 }] } }]);

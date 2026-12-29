@@ -43,9 +43,6 @@ pub(super) struct Bindings {
     pub(super) posts: RefCell<Posts>,
     pub(super) system: RefCell<System>,
     pub(super) classes: RefCell<Vec<&'static ClassDef>>,
-    /// The action keymap (`keymap::Actions`), made on first use. Erased, so
-    /// that only the gate that makes it links it.
-    pub(super) actions: RefCell<Option<Box<dyn std::any::Any>>>,
     instances: RefCell<Instances<dyn ClassInstance>>,
     callbacks: RefCell<Callbacks<BrowserCallback>>,
     pending: RefCell<HashMap<u32, JsCall>>,
@@ -87,7 +84,6 @@ impl Bindings {
             posts: RefCell::new(Posts::new()),
             system: RefCell::default(),
             classes: RefCell::default(),
-            actions: RefCell::default(),
             instances: RefCell::default(),
             callbacks: RefCell::default(),
             pending: RefCell::default(),

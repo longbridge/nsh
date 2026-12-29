@@ -6001,24 +6001,31 @@
 	const ACTION_IDS = 4026531840;
 	function createKeymap(invoke, reactive, dom, platform, wake, hot) {
 		let next = 1, entries = [], handlers = [];
-		const call = (op, args) => {
+		let made = false;
+		const call = (name, op, args) => {
 			try {
 				const result = invoke(op, args);
 				wake();
 				return result;
 			} catch (error) {
-				throw new TypeError(error.message);
+				throw new TypeError(`keymap.${name}: ${error.message}`);
 			}
 		};
-		const actions = (op, a, b, c) => call(op, [
-			a,
-			b,
-			c,
-			!!platform.appleKeyboard
-		]);
+		const label = (name, text) => call(name, 450, [String(text), !!platform.appleKeyboard]);
+		const actions = (name, op, a, b, c) => {
+			const result = call(name, op, [
+				a,
+				b,
+				c,
+				!!platform.appleKeyboard,
+				made
+			]);
+			made = true;
+			return result;
+		};
 		const send = (list, named = handlers) => {
-			const keys = named.length ? actions(455, named.map((h) => h.name)) : [];
-			return call(451, [[...keys.map((text, i) => [text, ACTION_IDS + i]), ...list.map((e) => [
+			const keys = named.length ? actions("onAction", 455, named.map((h) => h.name)) : [];
+			return call("bind", 451, [[...keys.map((text, i) => [text, ACTION_IDS + i]), ...list.map((e) => [
 				e.text,
 				e.id,
 				e.when,
@@ -6034,7 +6041,7 @@
 		};
 		dom.rootProp("onKeyCommand", (id) => {
 			if (id >= ACTION_IDS) {
-				const [action, args, keystroke] = actions(456, id - ACTION_IDS) ?? [];
+				const [action, args, keystroke] = actions("onAction", 456, id - ACTION_IDS) ?? [];
 				handlers.findLast((h) => h.name === action)?.handler({
 					action,
 					args,
@@ -6047,12 +6054,13 @@
 		});
 		return {
 			label(text) {
-				return call(450, [String(text), !!platform.appleKeyboard]);
+				return label("label", text);
 			},
 			bind(first, handler, options) {
 				if ((first === null || typeof first !== "object") && (typeof handler === "string" || handler === null)) {
 					const context = options?.context;
-					actions(453, String(first), handler, context == null ? void 0 : String(context));
+					actions("bind", 453, String(first), handler, context == null ? void 0 : String(context));
+					label("bind", first);
 					if (handlers.length) send(entries);
 					return;
 				}
@@ -6098,11 +6106,11 @@
 				return unbind;
 			},
 			load(table) {
-				actions(452, typeof table === "string" ? table : String(JSON.stringify(table)));
+				actions("load", 452, typeof table === "string" ? table : String(JSON.stringify(table)));
 				if (handlers.length) send(entries);
 			},
 			keystrokesFor(name) {
-				return actions(454, String(name));
+				return actions("keystrokesFor", 454, String(name));
 			},
 			onAction(name, handler) {
 				if (typeof handler !== "function") throw new TypeError("keymap.onAction: the handler is not a function");

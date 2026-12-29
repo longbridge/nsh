@@ -4686,8 +4686,9 @@ mod tests {
         );
         // The parts (including the 16 core control families), the four
         // standard modules, shaders, the WOFF decoder, image header
-        // inspection (`imagesize`), audio, and media session.
-        let every = nsh_base::parts::ALL.len() + nsh_base::parts::CONTROL_PART_NAMES.len() + 9;
+        // inspection (`imagesize`), audio, media session, and the action
+        // keymap.
+        let every = nsh_base::parts::ALL.len() + nsh_base::parts::CONTROL_PART_NAMES.len() + 10;
         assert_eq!(gates(&[("nsh/base", None)]).len(), every);
         let mut computed = uses(&[]);
         computed.computed_import = true;
