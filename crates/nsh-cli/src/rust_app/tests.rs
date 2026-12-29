@@ -457,13 +457,15 @@ use super::{AppCrate, BuiltOnce, HACK_KEY, Link, Nsh, RootConfig, RustApp, binar
 
 /// An app's own `libnsh.so` links as nsh's prebuilt one does: the
 /// generated Android build script passes the same cdylib link arguments
-/// as `nsh-platform-android`'s, packed relocations among them.
+/// as `nsh-platform-android`'s, packed relocations among them. The gates of
+/// the link kit are the prebuilt library's alone.
 #[test]
 fn android_runtimes_link_as_nsh_s_own() {
     let link_args = |script: &str| -> Vec<String> {
         script
             .lines()
             .filter(|line| line.contains("cargo:rustc-link-arg-cdylib="))
+            .filter(|line| !line.contains("--defsym="))
             .map(|line| line.trim().to_owned())
             .collect()
     };

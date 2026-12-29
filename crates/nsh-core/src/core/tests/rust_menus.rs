@@ -172,6 +172,14 @@ fn menu_labels_follow_the_language_the_app_shows() {
     assert_eq!(labels.label(MenuRole::Copy), "コピー");
     assert_eq!(labels.edit_menu.as_deref(), Some("編集"));
 
+    // The other desktops have labels of their own for some roles.
+    for os in [Os::Windows, Os::Linux] {
+        env.os = os;
+        first.set_environment(env);
+        let labels = labels_in(&first.commit().unwrap()).unwrap();
+        assert_eq!(labels.label(MenuRole::Zoom), "最大化", "{os:?}");
+    }
+
     // Mobile platforms use the system's own menus.
     env.os = Os::Ios;
     first.set_environment(env);

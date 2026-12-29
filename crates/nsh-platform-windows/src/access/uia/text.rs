@@ -2,8 +2,8 @@
 //! text in UTF-16 units, as RichEdit counts them, so that screen readers
 //! read the character, word and line at the caret and the selection.
 //!
-//! Navigation uses logical lines. Geometry follows RichEdit's displayed
-//! rows, including soft wraps. A secure field exposes no text.
+//! Line navigation and geometry follow RichEdit's displayed rows, including
+//! soft wraps. Paragraphs follow hard breaks. A secure field exposes no text.
 
 use std::{cell::Cell, sync::Arc};
 
@@ -26,6 +26,7 @@ use super::{
 };
 
 mod geometry;
+mod lines;
 
 /// What backs a UIA Text pattern: a mounted `Input` view or an active drawn
 /// alert dialog's text field.
@@ -324,8 +325,10 @@ impl ITextRangeProvider_Impl for Range_Impl {
     }
 
     fn ExpandToEnclosingUnit(&self, unit: TextUnit) -> Result<()> {
-        let (_, w) = self.text()?;
-        let (s, e) = enclosing(unit, &w, self.start.get() as usize);
+        let (r, w) = self.text()?;
+        let at = self.start.get() as usize;
+        let (s, e) = lines::with_rows(unit, &r, &w, |rows| rows.enclosing(at))
+            .unwrap_or_else(|| enclosing(unit, &w, at));
         self.set(s, e);
         Ok(())
     }
@@ -453,12 +456,25 @@ impl ITextRangeProvider_Impl for Range_Impl {
     }
 
     fn Move(&self, unit: TextUnit, count: i32) -> Result<i32> {
-        let (_, w) = self.text()?;
+        let (r, w) = self.text()?;
         if count == 0 {
             return Ok(0);
         }
         let degenerate = self.start.get() == self.end.get();
         let start = self.start.get() as usize;
+        if let Some((s, e, moved)) = lines::with_rows(unit, &r, &w, |rows| {
+            if degenerate {
+                let (to, moved) = rows.move_endpoint(start, count)?;
+                Some((to, to, moved))
+            } else {
+                rows.move_range(start, count)
+            }
+        }) {
+            if moved != 0 {
+                self.set(s, e);
+            }
+            return Ok(moved);
+        }
         let from = if !degenerate && count < 0 {
             enclosing(unit, &w, start).0
         } else {
@@ -499,9 +515,10 @@ impl ITextRangeProvider_Impl for Range_Impl {
         unit: TextUnit,
         count: i32,
     ) -> Result<i32> {
-        let (_, w) = self.text()?;
+        let (r, w) = self.text()?;
         let at = endpoint(e, (self.start.get(), self.end.get())) as usize;
-        let (to, moved) = move_by(unit, &w, at, count);
+        let (to, moved) = lines::with_rows(unit, &r, &w, |rows| rows.move_endpoint(at, count))
+            .unwrap_or_else(|| move_by(unit, &w, at, count));
         self.place(e, to as u32);
         Ok(moved)
     }

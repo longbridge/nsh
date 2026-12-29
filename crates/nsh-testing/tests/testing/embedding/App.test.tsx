@@ -1,5 +1,8 @@
 import { expect, open, test } from "nsh/test";
 
+/** Resolves after `ms` of real time. */
+const later = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
 test("the launch parameters and the host's events reach the app", async () => {
   const app = await open("./App.tsx", { host: { params: { user: "Ada" } } });
   expect(app.shows("Hello, Ada")).toBe(true);
@@ -53,6 +56,75 @@ test("a press ends once the answers to the calls it made show", async () => {
     await app.press("Ask");
     expect(app.shows(`answer Ada ${i}`)).toBe(true);
   }
+});
+
+for (const clock of [undefined, {}]) {
+  test(`an event sent while waitFor waits reaches the app on ${clock ? "a manual" : "the system's"} clock`, async () => {
+    const app = await open("./App.tsx", { clock });
+    const sent = later(50).then(() => app.host.send("message", { text: "later" }));
+    await app.waitFor("message later", { timeout: 2000 });
+    await sent;
+  });
+}
+
+test("a step taken while waitFor waits brings what it waits for", async () => {
+  const app = await open("./App.tsx", { host: { handlers: { fixed: { name: "Grace" } } } });
+  await Promise.all([app.waitFor("answer Grace", { timeout: 2000 }), app.press("Ask the fixed")]);
+  await Promise.all([
+    app.waitFor("no message", { state: "gone", timeout: 2000 }),
+    app.host.send("message", { text: "hi" }),
+  ]);
+});
+
+test("a read while waitFor waits takes its turn", async () => {
+  const app = await open("./App.tsx");
+  const waited = app.waitFor("message hi", { timeout: 2000 });
+  // The wait is under way by then.
+  await later(50);
+  const started = Date.now();
+  expect(app.shows("no message")).toBe(true);
+  expect(Date.now() - started).toBeLessThan(1000);
+  await app.host.send("message", { text: "hi" });
+  await waited;
+});
+
+test("waitFor gives up after its timeout, whatever steps run meanwhile", async () => {
+  const app = await open("./App.tsx");
+  const started = Date.now();
+  const failed = app.waitFor("Nobody", { timeout: 1000 }).then(
+    () => null,
+    (e: Error & { code?: string }) => e,
+  );
+  await app.host.send("message", { text: "hi" });
+  const error = await failed;
+  const took = Date.now() - started;
+  expect(error!.message).toContain('`Nobody` showing never happened in 1000 ms; on screen: ["Hello, guest", "message hi"');
+  expect(error!.code).toBe("ETIMEDOUT");
+  expect(took).toBeGreaterThanOrEqual(990);
+  expect(took).toBeLessThan(2500);
+  await expect(() => app.waitFor("Hello, guest", { state: "gone", timeout: 100 })).rejects.toThrow(
+    '`Hello, guest` gone never happened in 100 ms; on screen: ["Hello, guest", "message hi"',
+  );
+});
+
+test("waitFor goes on while a handler holds its answer", async () => {
+  const app = await open("./App.tsx", {
+    clock: {},
+    host: {
+      handlers: {
+        // Answers once the app shows what comes 100 ms after it asked.
+        profile: async () => {
+          while (!app.shows("asked")) await later(5);
+          return { name: "Ada" };
+        },
+      },
+    },
+  });
+  await app.press("Ask later");
+  const started = Date.now();
+  await app.waitFor("answer Ada");
+  // In a moment: a wait that stood still for the answer would take 2 s.
+  expect(Date.now() - started).toBeLessThan(1500);
 });
 
 test("the URLs the app opens are recorded, not opened", async () => {
