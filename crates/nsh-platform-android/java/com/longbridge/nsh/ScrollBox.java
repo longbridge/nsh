@@ -1563,7 +1563,7 @@ final class ScrollBox extends FrameLayout implements Node {
         private boolean bounded;
         /** An animated scroll ({@link #scrollTo}), not a fling. */
         private boolean smooth;
-        /** The bounded curve's end and direction. */
+        /** The bounded curve's end and direction; no direction for an animated scroll. */
         private int max, dir;
 
         Glide(Context context) {
@@ -1600,6 +1600,8 @@ final class ScrollBox extends FrameLayout implements Node {
         void scrollTo(int from, int to) {
             bounded = true;
             smooth = true;
+            // It heads for its target, not for the end of the fling before it (absorb)
+            dir = 0;
             shift = 0;
             last = 0;
             curve.startScroll(from, 0, to - from, 0, SMOOTH_SCROLL_MS);
