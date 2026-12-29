@@ -28,32 +28,20 @@ use crate::generations::Generations;
 /// long Chinese document has fewer.
 const MOST_GLYPHS: usize = 1024;
 
-/// How far below the baseline each glyph of a font ends, measured once
-/// (negative: above it; negative infinity: it draws nothing).
-struct FontInk {
-    /// Its size, weight, axes and slant are its own: another size is another
-    /// font, whose optical size may draw its glyphs otherwise.
-    font: CFRetained<CTFont>,
-    /// By ASCII character, the bits of an `f32` (NaN: not measured, infinity:
-    /// not in the font). Read without a lock by every thread that prepares
-    /// texts; two that measure one character at once store the same.
-    ascii: [AtomicU32; 128],
-    glyphs: Mutex<FxHashMap<u16, f32>>,
-}
+/// A font, equal to every other one of its name, size, weight, axes and slant.
+/// Core Text makes the fonts a line falls back to again for each line.
+#[derive(PartialEq, Eq, Hash)]
+struct Face(CFRetained<CTFont>);
 
 // SAFETY: a `CTFont` is immutable, and CoreText allows any thread to use it.
-unsafe impl Send for FontInk {}
-// SAFETY: as above; the rest is atomic or behind a lock.
-unsafe impl Sync for FontInk {}
+unsafe impl Send for Face {}
+// SAFETY: as above.
+unsafe impl Sync for Face {}
 
-impl FontInk {
+impl Face {
     fn new(font: &CTFont) -> Self {
-        FontInk {
-            // SAFETY: a live font.
-            font: unsafe { CFRetained::retain(NonNull::from(font)) },
-            ascii: [const { AtomicU32::new(f32::NAN.to_bits()) }; 128],
-            glyphs: Mutex::default(),
-        }
+        // SAFETY: a live font.
+        Face(unsafe { CFRetained::retain(NonNull::from(font)) })
     }
 
     /// Measures `glyphs` into `inks`, as many.
@@ -63,9 +51,11 @@ impl FontInk {
         let Some(first) = glyphs.first() else {
             return;
         };
+        #[cfg(test)]
+        GLYPHS_MEASURED.with(|n| n.set(n.get() + glyphs.len()));
         // SAFETY: `glyphs.len()` glyphs, and room for as many boxes.
         unsafe {
-            self.font.bounding_rects_for_glyphs(
+            self.0.bounding_rects_for_glyphs(
                 CTFontOrientation::Horizontal,
                 NonNull::from(first),
                 boxes.as_mut_ptr(),
@@ -80,7 +70,27 @@ impl FontInk {
             };
         }
     }
+}
 
+/// How far below the baseline each glyph of a font ends, measured once
+/// (negative: above it; negative infinity: it draws nothing).
+struct GlyphInk {
+    face: Face,
+    /// Its glyphs are pictures (emoji).
+    pictures: bool,
+    glyphs: Mutex<FxHashMap<u16, f32>>,
+}
+
+/// The same by ASCII character, for a font texts are styled with.
+struct AsciiInk {
+    face: Face,
+    /// The bits of an `f32` (NaN: not measured, infinity: not in the font).
+    /// Read without a lock by every thread that prepares texts; two that
+    /// measure one character at once store the same.
+    ascii: [AtomicU32; 128],
+}
+
+impl AsciiInk {
     /// How far the ASCII character `c` of `text` reaches (infinity: the font
     /// lacks it). The first one asked for that was not measured has all of
     /// `text` measured.
@@ -110,13 +120,13 @@ impl FontInk {
         let (mut glyphs, mut inks) = ([0u16; 128], [0.0; 128]);
         // SAFETY: `n` characters, and room for as many glyphs.
         unsafe {
-            self.font.glyphs_for_characters(
+            self.face.0.glyphs_for_characters(
                 NonNull::from(&mut chars).cast(),
                 NonNull::from(&mut glyphs).cast(),
                 n as CFIndex,
             );
         }
-        self.measure(&glyphs[..n], &mut inks[..n]);
+        self.face.measure(&glyphs[..n], &mut inks[..n]);
         for i in 0..n {
             let ink = if glyphs[i] == 0 {
                 f32::INFINITY
@@ -133,7 +143,10 @@ impl FontInk {
 /// texts are prepared on several threads.
 #[derive(Default)]
 pub struct InkDescents {
-    fonts: Mutex<Generations<usize, Arc<FontInk>, 64>>,
+    /// By address: the engines keep their fonts, and an entry its own, so no
+    /// other one takes it.
+    ascii: Mutex<Generations<usize, Arc<AsciiInk>, 64>>,
+    glyphs: Mutex<Generations<Face, Arc<GlyphInk>, 64>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -141,16 +154,31 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl InkDescents {
-    fn font(&self, font: &CTFont) -> Arc<FontInk> {
-        // By address: the entry keeps the font, so no other one takes it.
-        lock(&self.fonts).get_or_insert_with(std::ptr::from_ref(font) as usize, || {
-            Arc::new(FontInk::new(font))
+    fn ascii(&self, font: &CTFont) -> Arc<AsciiInk> {
+        lock(&self.ascii).get_or_insert_with(std::ptr::from_ref(font) as usize, || {
+            Arc::new(AsciiInk {
+                face: Face::new(font),
+                ascii: [const { AtomicU32::new(f32::NAN.to_bits()) }; 128],
+            })
+        })
+    }
+
+    fn glyphs(&self, font: &CTFont) -> Arc<GlyphInk> {
+        lock(&self.glyphs).get_or_insert_with(Face::new(font), || {
+            // SAFETY: a valid font.
+            let traits = unsafe { font.symbolic_traits() };
+            Arc::new(GlyphInk {
+                face: Face::new(font),
+                pictures: traits.contains(CTFontSymbolicTraits::TraitColorGlyphs),
+                glyphs: Mutex::default(),
+            })
         })
     }
 
     /// Forgets every font.
     pub fn clear(&self) {
-        lock(&self.fonts).clear();
+        lock(&self.ascii).clear();
+        lock(&self.glyphs).clear();
     }
 
     /// How far down the glyphs of `line` end once drawn, if it has any to draw,
@@ -227,17 +255,9 @@ impl InkDescents {
                     indices = index_buffer.as_ptr();
                 }
                 let size = font.size();
-                // A picture (an emoji) drawn at another size blurs over its
-                // edge.
-                let edge = if font
-                    .symbolic_traits()
-                    .contains(CTFontSymbolicTraits::TraitColorGlyphs)
-                {
-                    1.0 / scale
-                } else {
-                    0.0
-                };
-                let font = self.font(&font);
+                let font = self.glyphs(&font);
+                // A picture drawn at another size blurs over its edge.
+                let edge = if font.pictures { 1.0 / scale } else { 0.0 };
                 let mut known = lock(&font.glyphs);
                 for k in 0..count as usize {
                     let baseline = drawn((*positions.add(k)).y);
@@ -247,7 +267,7 @@ impl InkDescents {
                     let glyph = *glyphs.add(k);
                     let ink = known.get(&glyph).copied().unwrap_or_else(|| {
                         let mut ink = [0.0];
-                        font.measure(&[glyph], &mut ink);
+                        font.face.measure(&[glyph], &mut ink);
                         if known.len() >= MOST_GLYPHS {
                             known.clear();
                         }
@@ -275,6 +295,8 @@ fn path_ink(line: &CTLine) -> Option<CGFloat> {
 thread_local! {
     /// How many lines had their glyphs read on this thread.
     static LINES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many glyphs were measured on it.
+    static GLYPHS_MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How far a Chinese or Japanese character reaches below the baseline
@@ -359,7 +381,7 @@ impl InkSpan<'_> {
             && style.font_variation_settings == Default::default()
             && style.font_weight <= HEAVIEST;
         let size = style.font_size.0;
-        let font = inks.font(&self.font);
+        let font = inks.ascii(&self.font);
         let mut most = f32::NEG_INFINITY;
         if self.text.is_ascii() {
             for c in self.text.bytes() {
@@ -869,24 +891,13 @@ mod tests {
         let font = system_font(16.0, 0.0);
         let content = "国家，中文";
         let own = line(content, &font, None);
+        GLYPHS_MEASURED.with(std::cell::Cell::take);
         let read = |known, of: &str| {
             let inks = InkDescents::default();
             let reach = Reach { past: 3.2, known };
             let of = attributed(of, &font, None, 0.0);
             let over = ink_overhang([(&*own, 2.0)], reach, &of, 16.0, 16.0, 2.0, &inks);
-            // SAFETY: a valid line of one run, in the font it fell back to.
-            let glyphs = unsafe {
-                let run = &*own.glyph_runs().value_at_index(0).cast::<CTRun>();
-                let attributes = run.attributes();
-                let attributes: &CFDictionary<CFString, CFType> = attributes.cast_unchecked();
-                let font = attributes.get(kCTFontAttributeName).expect("a font");
-                lock(
-                    &inks
-                        .font(&font.downcast::<CTFont>().expect("a CTFont"))
-                        .glyphs,
-                )
-                .len()
-            };
+            let glyphs = GLYPHS_MEASURED.with(std::cell::Cell::take);
             (glyphs, over)
         };
         let (all, over) = read(false, content);
@@ -895,6 +906,22 @@ mod tests {
         assert_eq!(read(true, content), (1, over));
         // Characters past the end of the string are not known.
         assert_eq!(read(true, ""), (5, over));
+    }
+
+    /// The glyphs of a font a line falls back to are measured once, though the
+    /// next line has that font as another object.
+    #[test]
+    fn fallback_fonts_glyphs_are_measured_once() {
+        let font = system_font(16.0, 0.0);
+        let inks = InkDescents::default();
+        for text in ["설정 중앙", "مرحبا عيج", "ผู้ใหญ่", "国家，"] {
+            GLYPHS_MEASURED.with(std::cell::Cell::take);
+            let first = inks.line(&line(text, &font, None), 0.0, 2.0, |_, _, _| false);
+            assert!(GLYPHS_MEASURED.with(std::cell::Cell::take) > 0, "{text}");
+            let again = inks.line(&line(text, &font, None), 0.0, 2.0, |_, _, _| false);
+            assert_eq!(GLYPHS_MEASURED.with(std::cell::Cell::take), 0, "{text}");
+            assert_eq!(first, again, "{text}");
+        }
     }
 
     /// Common text is within its fonts' descent; other scripts can pass it.
