@@ -165,7 +165,10 @@ test('a scaled view keeps its bars on its own edge', () => {
     const panel = { _id: 1, _clips: true, parentElement: null, getBoundingClientRect: rect(0, 240 + width - cut) };
     const el = {
       _id: 2, _clips: true, parentElement: panel, currentCSSZoom: zoom,
-      clientWidth: Math.round(width), clientHeight: 760, offsetWidth: Math.round(width), offsetHeight: 760,
+      clientWidth: Math.round(width), clientHeight: 760,
+      // The client size says it all: no more layout is read than without a scale.
+      get offsetWidth() { throw new Error('a nested bar must not read the offset size'); },
+      get offsetHeight() { throw new Error('a nested bar must not read the offset size'); },
       getBoundingClientRect: rect(240, width),
     };
     return { el, part: p.barVisible(el) };
@@ -182,7 +185,7 @@ test('a scaled view keeps its bars on its own edge', () => {
     near(part.right, 740);
     near(p.builtInBarShift(el, part)[0], -60);
   }
-  // A fractional width, which `offsetWidth` rounds, is not a scale.
+  // A fractional width, which `clientWidth` rounds, is not a scale.
   near(visible(1, { width: 800.4, cut: 60 }).part.right, 740.4);
 });
 
