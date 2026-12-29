@@ -15,6 +15,10 @@ function App() {
           <View testID="clearOnGray" style={{ width: 96, height: 56, borderRadius: 28, glassEffect: "clear" }} />
         </View>
       </View>
+      <View style={{ flexDirection: "row", gap: 16 }}>
+        <View testID="blueOnClear" style={{ width: 96, height: 56, borderRadius: 28, glassEffect: "clear", glassTintColor: "rgba(59, 130, 246, 0.5)" }} />
+        <View testID="whiteOnClear" style={{ width: 96, height: 56, borderRadius: 28, glassEffect: "clear", glassTintColor: "rgba(255, 255, 255, 0.5)" }} />
+      </View>
       <View style={{ padding: 20, backgroundColor: "#a0a0a0" }}>
         <View testID="swapped" style={{ width: 96, height: 56, borderRadius: 28, glassEffect: clear() ? "clear" : "regular" }} />
       </View>
