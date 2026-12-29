@@ -25,7 +25,7 @@ use nsh_core::{
     host_channel::ModuleFake,
     prelude::*,
 };
-use nsh_engine::{HostCall, HostChannel, HttpBody, HttpRequest};
+use nsh_engine::{HostCall, HostChannel, HttpRequest};
 
 use crate::{
     MemoryStorage,
@@ -1757,7 +1757,7 @@ impl From<nsh_dev::protocol::ViewLayout> for ViewLayout {
     }
 }
 
-/// A view's frame in the window's points (`app.layoutTree`).
+/// A view's frame in the root's points (`app.layoutTree`).
 #[derive(Debug, Clone, PartialEq, JsObject)]
 #[non_exhaustive]
 pub struct LayoutFrame {
@@ -2143,10 +2143,8 @@ impl From<&HttpRequest> for StubRequest {
             method: request.method.clone(),
             url: request.url.clone(),
             headers: Entries(request.headers.iter().cloned().collect()),
-            body: match &request.body {
-                HttpBody::Bytes(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
-                _ => None,
-            },
+            body: (request.body.as_bytes())
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
         }
     }
 }
@@ -2304,27 +2302,29 @@ impl RouteServer {
 
     /// Answers the app's call (or post) with its handler's function: what
     /// it returns resolves the call, what it throws rejects it (the app's
-    /// to handle, not the test's failure).
+    /// to handle, not the test's failure). An embedding app's error is a
+    /// message; a module's has properties, so a stand-in's crosses whole.
     fn answer_host(
         &self,
         index: usize,
         mut call: HostCall,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>>>> {
         let data = call.take_data();
-        let answer = match &self.host_handlers[index].1 {
-            HostFunction::Host(function) => function.call_async(data),
+        let (answer, stand_in) = match &self.host_handlers[index].1 {
+            HostFunction::Host(function) => (function.call_async_traced(data), false),
             HostFunction::Module(function) => {
                 let args = match data {
                     JsonValue::Array(args) => args,
                     other => vec![other],
                 };
-                function.call_async(FakeArgs(args))
+                (function.call_async_traced(FakeArgs(args)), true)
             }
         };
         Box::pin(async move {
             match answer.await {
                 Ok(value) => call.resolve(value),
-                Err(error) => call.reject(error.to_string()),
+                Err(error) if stand_in => call.throw(error),
+                Err(error) => call.reject(error.message),
             }
             Ok(())
         })
@@ -3220,7 +3220,7 @@ impl App {
     }
 
     /// The views on screen as a tree, for layout checks: each node has its
-    /// `type`, `testID` (absent without one), `frame` in the window's
+    /// `type`, `testID` (absent without one), `frame` in the root's
     /// points, `hidden`, `clipped` and the nodes inside it (`children`).
     /// Styles are not here: read them with `viewStyle` and `spanStyle`.
     pub fn layout_tree(&self) -> Result<Vec<LayoutTreeNode>, JsError> {

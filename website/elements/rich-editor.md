@@ -316,6 +316,11 @@ returns the document with its attribute defaults filled in. `nodes`, `marks` and
 maps to the starter schema's names (`paragraph`, `heading`, `blockquote`, `codeBlock`, `bulletList`,
 `orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`).
 
+Markdown beside Chinese, Japanese and Korean characters reads as in [`TextView`](./text-view.md#the-document):
+`**注意：**请看` is bold up to the colon and stays bold when you export and reimport it, and
+`https://example.com。下一句` links `https://example.com`. Strikethrough takes two tildes (`~~gone~~`). A single one is
+text, as in `1~3天`.
+
 Bold and italic can start together and end at different points. After you export and reimport
 `**_Note_: save**` as Markdown, the whole phrase stays bold and only `Note` stays italic.
 
@@ -325,6 +330,10 @@ For example, `**&#160;Plan**` becomes a nonbreaking space followed by `**Plan**`
 Bold, italic and strikethrough can start or end at a soft break.
 If you remove bold from the second line of a paragraph, RichEditor writes the closing `**` before the break.
 The first line stays bold when you import the Markdown again.
+
+Bold, italic and strikethrough keep the punctuation you select. For example, if you make
+`(file)` bold in `open(file)now`, both parentheses stay bold when you export and reimport Markdown.
+`open` and `now` stay plain.
 
 RichEditor displays `[https://example.org](/guide "Guide")` as `https://example.org`.
 The link points to `/guide` and has the title `Guide`.
@@ -382,7 +391,7 @@ at the selection (`isActive("heading", { level: 2 })`).
 | `wrapInList(name, attrs?)` | Wraps the selected blocks in a list |
 | `splitListItem(name)` / `sinkListItem(name)` / `liftListItem(name)` | Splits, indents or outdents list items |
 | `undo()` / `redo()` | Undoes or redoes a change (with `history()`) |
-| `selectAll()`, `setTextSelection(anchor, head?)`, `setNodeSelection(pos)` | Selects |
+| `selectAll()`, `setTextSelection(anchor, head?)`, `setNodeSelection(pos)` | Selects. `setTextSelection` keeps both ends inside the document's text |
 | `insertText(text)`, `insertContent(content, format?)` | Inserts text or content over the selection |
 | `setNodeAttribute(pos, attr, value)` | Sets an attribute of the node at a position, as one undoable change |
 | `command(name)` | A command without parameters by name: `"splitBlock"`, `"joinBackward"`, `"exitCode"`, `"newlineInCode"`, `"selectParentNode"`, … |
@@ -636,8 +645,8 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
   (ProseMirror's `handleKeyDown` returning `false`): the editor then moves the caret or deletes as if the key had not
   been captured. The answer comes a JS turn later, so a hand-back is dropped when the document or selection changed
   meanwhile (another key typed first).
-- `editor.setDecorations(key, decorations)`: inline attributes, node attributes and [components in the
-  text](#components-in-the-text), drawn without changing the document. They follow every change until set again.
+- `editor.setDecorations(key, decorations)`: style inline text or nodes, hide text or draw [components in the
+  text](#components-in-the-text) without changing the document. Decorations follow edits until you set them again.
   The attributes are `class` and, as in ProseMirror, `style`: CSS declarations (`"color: #f00; font-size: 20px"`) of the
   properties an element's `style` has, applied over the classes.
 - `filterTransaction(hook)` and `appendTransaction(hook)` see the transactions the app's own calls make (`run`,
@@ -646,6 +655,40 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
   before the transaction until they answered. To change it, return a transaction from `appendTransaction`: a call that
   changes the editor from inside either hook is refused (`run`, `insertContent`, `pasteText` and `pasteHTML` return
   `false`; `dispatch`, `setContent` and `setDecorations` throw). `on("revision", …)` hears every change, typing included.
+
+#### Hide text without deleting it
+
+Use an inline decoration to hide Markdown delimiters in plain text. The editor shows `Plan` without leaving
+gaps for the asterisks. `editor.getText()` still returns `**Plan**`.
+
+```tsx
+import { RichEditorPlugin, createRichEditor, starterKit } from "nsh/base";
+
+const editor = createRichEditor({
+  content: "**Plan**",
+  plugins: [starterKit(), new RichEditorPlugin("syntax")],
+});
+editor.setDecorations("syntax", [
+  { kind: "inline", from: 1, to: 3, attrs: { style: "display: none" } },
+  { kind: "inline", from: 7, to: 9, attrs: { style: "display: none" } },
+]);
+```
+
+Set `display: none` in `attrs.style`. `attrs.class` alone can't hide text. Inline leaf nodes such as
+images and mentions stay visible.
+
+The first paragraph's text starts at position 1. Each range starts at `from` and stops just before `to`.
+Count UTF-16 code units and keep both ends on character boundaries.
+Call `editor.setDecorations("syntax", [])` to show the delimiters again.
+
+Left and Right skip the hidden characters. In this example, pressing Right at the start moves past `P`.
+By default, text you type at either edge stays visible. With no selection, Backspace and Delete
+skip the delimiters and remove the visible character in that direction. At the start, Delete removes `P`,
+leaving `**lan**` in the document. Backspace just before `P` leaves both asterisks in place.
+
+Hidden delimiters at a paragraph boundary do not prevent Backspace or Delete from joining the paragraphs.
+Deleting by word with Ctrl+Backspace or Ctrl+Delete (Option instead of Ctrl on macOS) removes any hidden
+delimiters within the deleted range.
 
 #### Components in the text
 
@@ -923,6 +966,13 @@ A fold that holds nothing — an empty summary line and an empty body — is del
 anywhere in it: there is nothing inside to join, and `details` cannot lose its summary or its
 content, so the whole block goes. A paragraph takes its place, joined into the textblock before
 when there is one, which takes the caret.
+
+With `Details` enabled, Markdown import and export preserve collapsible blocks as `<details>` or
+`<details open>` with a single-line `<summary>` HTML element and a Markdown body, which `TextView`
+also renders. Toggling a fold in the view leaves the document's `open` attribute unchanged, so
+`getMarkdown()` exports its initial open state. Inline formatting and escaped characters in the
+summary are kept, and raw line endings are written as `&#13;` and `&#10;`. Unclosed `<details>`
+tags, stray `</details>` tags, and documents in schemas without `Details` remain literal text.
 
 ## Tables
 

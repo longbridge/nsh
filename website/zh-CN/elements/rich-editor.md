@@ -214,11 +214,15 @@ const editor = createRichEditor({ schema, doc: schema.parse("Hello") });
 
 `RichSchema` 读写文档：`parse(content, format?)`（默认纯文本，也可以是 `"markdown"`、`"html"` 或 JSON）、`parseMarkdown(markdown)`、`serialize(doc, format?)`（默认 Markdown，也可以是 `"text"`、`"html"`、`"json"`）以及 `check(doc)`，它返回填好属性默认值的文档。`nodes`、`marks` 和 `topNode` 列出它的类型。Markdown 对应起步 schema 的名称（`paragraph`、`heading`、`blockquote`、`codeBlock`、`bulletList`、`orderedList`、`listItem`、`bold`、`italic`、`code`、`link`、`strike`）。
 
+中日韩文字旁的 Markdown 与 [`TextView`](./text-view.md#文档内容) 的读法一致。`**注意：**请看` 会加粗到冒号为止，导出后再导入仍是粗体。`https://example.com。下一句` 只链接 `https://example.com`。删除线使用双波浪线（`~~旧价~~`）。单个波浪线按原样显示，例如 `1~3天`。
+
 粗体和斜体可以从同一处开始，在不同位置结束。例如，`**_重要_：请保存**` 导出为 Markdown 再导入后，整句仍为粗体，只有“重要”两个字同时为斜体。
 
 导出 Markdown 时，文字首尾的 Unicode 空格会移到粗体、斜体和删除线标记外。例如，`**&#160;计划**` 会导出为一个不换行空格，后面紧跟 `**计划**`。
 
 粗体、斜体和删除线可以从软换行处开始或结束。例如，取消同一段落中第二行的加粗后，RichEditor 会把结束标记 `**` 写在软换行之前。重新导入后，第一行仍是粗体。
+
+选中的标点也会保留粗体、斜体和删除线。例如，在 `点击“保存”继续` 中加粗 `“保存”`，导出 Markdown 再导入后，“保存”这两个字和两侧的引号仍是粗体，前后的文字保持原样。
 
 导入 `[https://example.org](/guide "Guide")` 时，链接显示 `https://example.org`，跳转地址是 `/guide`，标题是 `Guide`。
 链接文字或图片替代文字中的网址（例如 `https://example.org/file_name`）在导出 Markdown 再导入后保持原样。
@@ -260,7 +264,7 @@ RichEditor 会将链接文字、图片替代文字、地址和标题中的回车
 | `wrapInList(name, attrs?)` | 用列表包裹选中的块 |
 | `splitListItem(name)` / `sinkListItem(name)` / `liftListItem(name)` | 拆分、缩进或减少缩进列表项 |
 | `undo()` / `redo()` | 撤销或重做修改（需要 `history()`） |
-| `selectAll()`、`setTextSelection(anchor, head?)`、`setNodeSelection(pos)` | 选择 |
+| `selectAll()`、`setTextSelection(anchor, head?)`、`setNodeSelection(pos)` | 选择。`setTextSelection` 的两端超出文档时，取文字的开头或末尾 |
 | `insertText(text)`、`insertContent(content, format?)` | 在选区处插入文字或内容 |
 | `setNodeAttribute(pos, attr, value)` | 设置某位置节点的属性，作为一次可撤销的修改 |
 | `command(name)` | 按名称取无参数的命令：`"splitBlock"`、`"joinBackward"`、`"exitCode"`、`"newlineInCode"`、`"selectParentNode"`…… |
@@ -438,8 +442,36 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
 ```
 
 - `captureKeys(keys, handler)`：`capturing` 为 true 时，编辑器消费这些按键，并随即告诉 `handler` 按下的是哪一个；键盘响应与没有插件时一样快。handler 返回 `false` 时把按键交回（对应 ProseMirror 的 `handleKeyDown` 返回 `false`）：编辑器随后像没有捕获这个键一样移动光标或删除。返回值在下一个 JS 轮次才到，期间文档或选区变了（先输入了别的键），这次交回就会丢弃。
-- `editor.setDecorations(key, decorations)`：不改变文档就能绘制的行内属性、节点属性和[文字里的组件](#components-in-the-text)。它们随每次修改移动，直到再次设置。属性有 `class`，以及与 ProseMirror 一样的 `style`：写成 CSS 声明（`"color: #f00; font-size: 20px"`），可用元素 `style` 支持的属性，并覆盖类名。
+- `editor.setDecorations(key, decorations)`：给行内文字或节点设置样式、隐藏文字，或绘制[文字里的组件](#components-in-the-text)，都不改变文档。装饰会随编辑移动，直到再次设置。属性有 `class`，以及与 ProseMirror 一样的 `style`：写成 CSS 声明（`"color: #f00; font-size: 20px"`），可用元素 `style` 支持的属性，并覆盖类名。
 - `filterTransaction(hook)` 和 `appendTransaction(hook)` 在应用自己的调用（`run`、`dispatch`、`setContent`……）中看到这些调用产生的事务：`filterTransaction` 可以丢弃一个事务，`appendTransaction` 可以返回一个与之一起应用的事务。两者都可以读取编辑器（`editor.selection`、`editor.getJSON()`……），在它们返回之前，读到的是事务应用前的状态。要修改编辑器，请从 `appendTransaction` 返回事务：在这两个钩子里直接修改编辑器会被拒绝（`run`、`insertContent`、`pasteText` 和 `pasteHTML` 返回 `false`，`dispatch`、`setContent` 和 `setDecorations` 抛出错误）。`on("revision", …)` 收到每次修改，包括输入。
+
+#### 隐藏文字，保留原文
+
+用行内装饰可以隐藏纯文本里的 Markdown 标记。下面的编辑器只显示 `Plan`，星号不占空间。`editor.getText()` 仍然返回 `**Plan**`。
+
+```tsx
+import { RichEditorPlugin, createRichEditor, starterKit } from "nsh/base";
+
+const editor = createRichEditor({
+  content: "**Plan**",
+  plugins: [starterKit(), new RichEditorPlugin("syntax")],
+});
+editor.setDecorations("syntax", [
+  { kind: "inline", from: 1, to: 3, attrs: { style: "display: none" } },
+  { kind: "inline", from: 7, to: 9, attrs: { style: "display: none" } },
+]);
+```
+
+把 `display: none` 写在 `attrs.style` 里。只设置 `attrs.class` 无法隐藏文字。图片、提及等行内叶子节点仍然可见。
+
+第一段文字从位置 1 开始，隐藏范围包含 `from`，不包含 `to`。位置按 UTF-16 码元计数，范围的两端都要落在字符边界上。
+调用 `editor.setDecorations("syntax", [])` 即可重新显示星号。
+
+左右方向键会跳过隐藏的字符。在上例的开头按一次右方向键，光标就移到 `P` 后面。默认情况下，在隐藏范围两端输入的文字仍然可见。
+没有选区时，Backspace 和 Delete 会跳过标记，删除对应方向的可见字符。在开头按 Delete 会删掉 `P`，文档变成 `**lan**`；在 `P` 前按 Backspace 会保留前面的两个星号。
+
+即使段首或段尾有隐藏标记，按 Backspace 或 Delete 也能合并相邻段落，标记会保留。
+用 Ctrl+Backspace 或 Ctrl+Delete 按词删除时（macOS 上把 Ctrl 换成 Option），删除范围内的隐藏标记也会一起删掉。
 
 #### 文字里的组件
 
@@ -638,6 +670,8 @@ editor.run(insertContent({
 三个节点，和 Tiptap 的 Details 一样：`details` 里先是 `detailsSummary`（标题行，行内内容就地编辑，标记和撤销都和普通文本一样），再是 `detailsContent`（它收起的块，一个 `<div>`）。
 
 `open`（默认 `true`）是这个块第一次画出来时的状态：从文档里读（`<details open>`），之后的收合由视图自己记着。按标题行前面的三角开合；收合不是编辑，不是一步撤销、不会把文档标成改过，只读的编辑器也能开合。收起时内容不画，光标也就进不去——里面的光标会移到标题行末尾，想往里走的方向键停在标题行上。
+
+启用 `Details` 时，Markdown 导入和导出会保留折叠块：写成 `<details>` 或 `<details open>`，加上一行的 `<summary>` HTML 元素和 Markdown 正文，`TextView` 也会照常渲染。在视图中展开或收起不会改动文档的 `open` 属性，因此 `getMarkdown()` 导出的仍是初始展开状态。摘要中的行内格式和转义字符会保留，换行会写成 `&#13;` 和 `&#10;`。未闭合的 `<details>`、孤立的 `</details>`，以及未启用 `Details` 的 schema 会将其保留为普通文字。
 
 ## 表格
 

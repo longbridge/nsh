@@ -383,7 +383,7 @@ fn delete_item(on_select: impl Fn() + 'static) -> impl IntoElement {
 
 没有 `open` 时，菜单自己保存状态（`Menu` 的初始值为 `defaultOpen`）。有 `open` 时，状态由应用持有，并在 `onOpenChange({ open, reason })` 中修改它，原因为 `"triggerPress"`、`"select"`、`"pressOutside"`、`"backdropPress"`、`"cancel"`、`"contextMenu"` 或 `"longPress"`。
 
-以弹出层呈现时，在外部按压会关闭菜单。在桌面平台上这次按压会继续传给指针下的内容，辅助按键单击除外：在打开的菜单外面右键只会把它收起，和在各平台自己的菜单外面单击一样。`closeOnPressOutside={false}` 则让菜单保持打开：`onCancel` 仍会收到这次按压，在它外面右键时也会打开这次单击要的菜单（某一行的 `onContextMenu`、平台的菜单）。列表旁的筛选菜单在 `onCancel` 里自己关闭，右键单击某一行时就能一次关掉它并打开这一行的菜单：
+以弹出层呈现时，在外部按压会关闭菜单。在桌面平台上这次按压会继续传给指针下的内容，辅助按键单击除外：在打开的菜单外面右键只会把它收起，和在各平台自己的菜单外面单击一样。切换到另一个窗口或应用时，菜单也会关闭。`closeOnPressOutside={false}` 则让菜单保持打开：`onCancel` 仍会收到这次按压，在它外面右键时也会打开这次单击要的菜单（某一行的 `onContextMenu`、平台的菜单）。列表旁的筛选菜单在 `onCancel` 里自己关闭，右键单击某一行时就能一次关掉它并打开这一行的菜单：
 
 ```tsx
 const filterOpen = signal(false);
@@ -564,7 +564,7 @@ import { ContextMenu, MenuItem } from "nsh/base";
 />
 ```
 
-预览在手指按到触发器上时创建，按它自己的尺寸在看不见的地方排版，菜单弹出时以那一刻的样子作为图片显示；菜单关闭后移除。它创建时开始加载的数据可以在手指按住期间到达。排版完成之前，系统抬起触发器。与 `items` 一样，`preview` 只在 iOS 上使用。
+预览在手指按到触发器上时创建，按它自己的尺寸在看不见的地方排版，作为图片显示并在内容变化时重绘（频繁更新会节流）；运行中的动画在结束时呈现最终状态，而不是逐帧播放。菜单关闭后移除。它创建时开始加载的数据可以在手指按住期间或菜单打开后到达。排版完成之前，系统抬起触发器。与 `items` 一样，`preview` 只在 iOS 上使用。
 
 ## 属性
 

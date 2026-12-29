@@ -935,7 +935,10 @@ impl TextView {
     /// The innermost link under `point` (view coordinates) that goes
     /// somewhere (`AttributedText::link_hrefs`), where it goes, and the text
     /// it is of.
-    pub(crate) fn href_at(&self, point: CGPoint) -> Option<(TextLink, Arc<str>, Arc<AttributedText>)> {
+    pub(crate) fn href_at(
+        &self,
+        point: CGPoint,
+    ) -> Option<(TextLink, Arc<str>, Arc<AttributedText>)> {
         let text = self.ivars().text.borrow().clone()?;
         if text.link_hrefs.is_empty() {
             return None;

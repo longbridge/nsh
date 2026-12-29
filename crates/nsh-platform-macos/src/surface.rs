@@ -49,6 +49,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use block2::RcBlock;
 use crossbeam_channel::{Receiver, Sender};
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 use nsh_core::{EventKind, EventPayload, MountBatch, MountItem, NodeId, Points, ROOT_ID, Size};
@@ -60,7 +61,7 @@ use nsh_platform_apple::core_text::DeviceScale;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol};
+use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
 use objc2_quartz_core::{CADisplayLink, CATransaction};
 use rustc_hash::FxHashMap;
 
@@ -533,6 +534,9 @@ pub(crate) struct Surface {
     /// The surface fills the standalone runner's window ([`crate::run_app`]),
     /// not a view of a host app.
     pub(crate) standalone: Cell<bool>,
+    /// The app's windows keep the size they are opened at, whether or not
+    /// they fit on their display ([`crate::AppOptions::keep_size`]).
+    pub(crate) keep_size: Cell<bool>,
     /// The overlays shown beyond their windows, in panels of their own
     /// ([`crate::popup`]).
     pub(crate) popups: crate::popup::Popups,
@@ -677,6 +681,7 @@ impl Surface {
             resized: RefCell::default(),
             background: Cell::new(None),
             standalone: Cell::new(false),
+            keep_size: Cell::new(false),
             popups: Default::default(),
             transparent: Cell::new(false),
             on_error: RefCell::new(None),
@@ -2207,6 +2212,17 @@ pub(crate) fn quiet<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Runs `f` from the main run loop once the batch being applied is done, in
+/// the order asked. For what AppKit animates before its call returns (a
+/// sheet that opens): in the batch's transaction ([`quiet`]) no frame of it
+/// reaches the screen.
+pub(crate) fn after_batch(f: impl Fn() + 'static) {
+    // SAFETY: an immutable constant of Foundation.
+    let modes = NSArray::from_slice(&[unsafe { NSRunLoopCommonModes }]);
+    // SAFETY: the block runs on the main thread, where it was made.
+    unsafe { NSRunLoop::mainRunLoop().performInModes_block(&modes, &RcBlock::new(f)) };
+}
+
 /// How many milliseconds the timer that keeps deadline `at` waits
 /// ([`Surface::keep_deadline`]): until `late` after it. A deadline the last
 /// frame (at `last_tick`) did not move past is due already, and the frame
@@ -2900,6 +2916,44 @@ mod tests {
         surface.apply(&delete(10..=10));
         assert!(!surface.defers_batches());
         idle_frames(&surface);
+    }
+
+    #[test]
+    fn views_deleted_faster_than_frames_free_them_do_not_pile_up() {
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        // A chart built again every second in a window that does not show,
+        // with a frame a second: the system slows a hidden app down (#8563).
+        const COLUMNS: u32 = 200;
+        const EACH: u32 = COLUMNS * 3;
+        let start = surface.now();
+        let mut most = 0;
+        for second in 1..=40 {
+            let first = second * 1000;
+            for column in 0..COLUMNS {
+                let id = first + column * 3;
+                idle_view(&surface, id, nsh_core::ROOT_ID);
+                // The column still holds its bars when their turn comes.
+                idle_view(&surface, id + 1, id);
+                idle_view(&surface, id + 2, id);
+            }
+            surface.apply(&MountBatch {
+                items: (first..first + EACH)
+                    .map(|id| MountItem::Delete { id })
+                    .collect(),
+            });
+            surface.frame(start + f64::from(second), 1.0, false);
+            most = most.max(surface.mounter.borrow().waiting_to_be_freed());
+        }
+        // What eight seconds delete, until freeing is found to be behind.
+        assert!(
+            most <= 10 * EACH as usize,
+            "{most} deleted views waited to be freed, {EACH} deleted a second"
+        );
+        for frame in 1..=600 {
+            surface.frame(start + 40.0 + f64::from(frame) / 60.0, 1.0 / 60.0, true);
+        }
+        assert_eq!(surface.mounter.borrow().waiting_to_be_freed(), 0);
     }
 
     #[test]

@@ -333,6 +333,8 @@ pub(crate) struct Input {
     /// root node), else the main window. A batch or a modifier change picks
     /// again there, not in the main window.
     last_window: Cell<Option<NodeId>>,
+    /// Whether the content moved since the mouse did ([`rehover`]).
+    rest: input::MouseRest,
     /// The modifier keys and the mouse button last seen: the mouse events
     /// of views a batch moved under a still mouse carry them.
     modifiers: Cell<Modifiers>,
@@ -597,6 +599,8 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
         false
     };
     input.aux_clicks.borrow_mut().cancel_removed(&inside);
+    input.wheel_listener.borrow_mut().removed(inside);
+    input.pinch_listener.borrow_mut().removed(inside);
     if input
         .link_hovered
         .borrow()
@@ -1261,6 +1265,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
         }
         PointerKind::Move => {
             if mouse {
+                surface.input.rest.moved();
                 surface.input.last.set(Some((x, y)));
                 surface
                     .input
@@ -2111,7 +2116,9 @@ fn pick_in(view: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
 
 /// `view` and its ancestors, innermost first.
 fn chain(view: &NshView) -> Vec<NshView> {
-    let mut out = vec![view.clone()];
+    // Every move of the mouse asks: no growing for the first few.
+    let mut out = Vec::with_capacity(8);
+    out.push(view.clone());
     let mut current = view.parent_view();
     while let Some(v) = current {
         current = v.parent_view();
@@ -3235,12 +3242,13 @@ fn hover_link(
             && listens(&l)
         {
             let (lx, ly) = local(&view, x, y);
-            let event = nsh_core::MouseEvent::new(
+            let mut event = nsh_core::MouseEvent::new(
                 nsh_core::geometry::point(Points(lx), Points(ly)),
                 nsh_core::geometry::point(Points(x), Points(y)),
                 modifiers.core(),
                 button,
             );
+            event.at_rest = input.rest.is_at_rest();
             surface.event(l.node, kind, EventPayload::Mouse(event));
         }
     }
@@ -3258,6 +3266,15 @@ fn mouse_moved(
     modifiers: Modifiers,
     button: Option<nsh_core::MouseButton>,
 ) {
+    let input = &surface.input;
+    if input.rest.is_first_move() {
+        let brought = input
+            .rest
+            .first_move(&input.hovered.borrow(), |v| v.state().events);
+        for view in &brought {
+            tell_mouse(surface, view, EventKind::MouseMove, at, modifiers, button);
+        }
+    }
     if surface.input.mouse_tracked.borrow().is_empty() {
         return;
     }
@@ -3275,24 +3292,33 @@ fn mouse_event(
     surface: &Surface,
     view: &NshView,
     kind: EventKind,
+    at: (f32, f32),
+    modifiers: Modifiers,
+    button: Option<nsh_core::MouseButton>,
+) {
+    let listens = view.state().events.contains(kind);
+    if listens {
+        tell_mouse(surface, view, kind, at, modifiers, button);
+    }
+}
+
+fn tell_mouse(
+    surface: &Surface,
+    view: &NshView,
+    kind: EventKind,
     (x, y): (f32, f32),
     modifiers: Modifiers,
     button: Option<nsh_core::MouseButton>,
 ) {
-    let id = {
-        let s = view.state();
-        if !s.events.contains(kind) {
-            return;
-        }
-        s.id
-    };
     let (location_x, location_y) = local(view, x, y);
-    let event = nsh_core::MouseEvent::new(
+    let mut event = nsh_core::MouseEvent::new(
         nsh_core::geometry::point(Points(location_x), Points(location_y)),
         nsh_core::geometry::point(Points(x), Points(y)),
         modifiers.core(),
         button,
     );
+    event.at_rest = surface.input.rest.is_at_rest();
+    let id = view.state().id;
     surface.event(id, kind, EventPayload::Mouse(event));
 }
 
@@ -3454,8 +3480,13 @@ fn set_hovered(
     modifiers: Modifiers,
     button: Option<nsh_core::MouseButton>,
 ) {
-    let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
-    let (left, entered) = input::hover_changes(&old, &views);
+    let mut hovered = surface.input.hovered.borrow_mut();
+    if *hovered == views {
+        return;
+    }
+    let old = std::mem::replace(&mut *hovered, views.clone());
+    drop(hovered);
+    let (left, entered) = surface.input.rest.hover_changes(&old, &views);
     for v in left {
         set_state(surface, v, HOVERED, false);
         mouse_event(surface, v, EventKind::MouseLeave, at, modifiers, button);
@@ -3488,6 +3519,7 @@ pub(crate) fn modifiers_changed(surface: &Surface, modifiers: Modifiers) {
 /// batch or a scroll moved views under it (or away), as on macOS.
 pub(crate) fn rehover(surface: &Surface) {
     let input = &surface.input;
+    input.rest.rest();
     if input.hover_tracked.borrow().is_empty() && input.hovered.borrow().is_empty() {
         return;
     }
@@ -4848,6 +4880,10 @@ mod tests {
         events_changed(&surface, &v);
         rehover(&surface);
         assert_eq!(hovered_ids(&surface), vec![2]);
+        // It came to the mouse, which its events say until the mouse moves.
+        assert!(surface.input.rest.is_at_rest());
+        move_to(&surface, 21.0, 20.0);
+        assert!(!surface.input.rest.is_at_rest());
     }
 
     /// A surface with a 300 × 400 vertical scroll view over 2000 points.

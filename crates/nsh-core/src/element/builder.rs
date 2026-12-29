@@ -1303,8 +1303,11 @@ pub trait Element: IntoElement + Sized {
     /// view's place, not theirs among its children. For a view that only
     /// wraps its content, as the root an [`each`](super::each) row needs
     /// around a [`dynamic`](super::dynamic): the content then styles as
-    /// though it were the row. Off by default. Internal: only the base
-    /// components (`TextView`) use it; not part of the public API.
+    /// though it were the row. In a text its one child counts as the view
+    /// there: the child's `vertical_align` places it in the line, its
+    /// `copy_text` is what a copy has, and its percentages are of the
+    /// text's width. Off by default. Internal: only the base components
+    /// (`TextView`) use it; not part of the public API.
     #[doc(hidden)]
     fn __pass_position(mut self, pass: impl IntoReactive<bool>) -> Self {
         self.node().bind_attr(pass, |a, pass| {
@@ -2102,7 +2105,8 @@ pub trait Interactive: Element {
     /// A local file drag moved over this drop destination (an element with
     /// [`Interactive::on_file_drop`]), or a modifier key changed while it
     /// rests there: where, in it and in its root view, and with which
-    /// modifier keys, at most once per frame, on the desktops and the Web.
+    /// modifier keys, at most once per frame, on the desktops, Android and the
+    /// Web.
     /// The files are those [`Interactive::on_file_drag_enter`] told.
     fn on_file_drag_over<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
         self.on(

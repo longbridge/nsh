@@ -16,7 +16,7 @@ The web view and the video player embed the platform's own web engine and media 
 
 The frameworks behind them (WebKit, AVFoundation) are loaded the first time an app uses one, so apps that never show a web page or a video do not pay for them at launch.
 
-A video a page plays plays inside the web view on every target, an iPhone included, where WebKit otherwise hands the first frame to the system's full-screen player (`playsinline` on the page does not stop it). A page whose own control asks for the whole screen still gets it: on the Apple web views and on Android `element.requestFullscreen()` takes the display, as it does in the browser. On Android the system bars hide while the page has the screen, and Back leaves it, as the page's own exit does. On the web the page fills the screen where the browser lets a page do so (Safari on an iPhone does not).
+A video a page plays plays inside the web view on every target, an iPhone included, where WebKit otherwise hands the first frame to the system's full-screen player (`playsinline` on the page does not stop it). A page whose own control asks for the whole screen still gets it: on the Apple web views and on Android `element.requestFullscreen()` takes the display, as it does in the browser. On Android the system bars hide while the page has the screen, and Back leaves it, as the page's own exit does. On the web the page fills the screen where the browser lets a page do so (Safari on an iPhone does not), and leaves it when the app opens a dialog or an alert.
 
 On the web, a page's own "Copy" button works: `navigator.clipboard.writeText()` writes the clipboard after the user's click in the page, if the page has a secure context (HTTPS). NSH gives the page no right to read the clipboard. An app that itself runs in an `iframe` can pass on only what its host page allows it: `allow="fullscreen; clipboard-write"` on that frame.
 
@@ -83,7 +83,7 @@ In Rust each prop is a builder method in snake case (`injected_java_script`, `ja
 
 | Prop | Type | Default | Description |
 |---|---|---|---|
-| `src` | `string` | | The URL of the page to show. |
+| `src` | `string` | | The URL of the page to show, not a `javascript:` address (use `injectJavaScript`). |
 | `html` | `string` | | Inline HTML, shown instead of `src`. |
 | `baseUrl` | `string` | | What `html`'s relative URLs resolve against. It needs the same grant as a page there (`webview.hosts`, or a scheme the web view [serves](#pages-the-app-ships)); without it the HTML loads with no base URL and `onError` reports `ERR_ACCESS_DENIED`. |
 | `allowOrigin` | `string` | | One more origin this web view may show and navigate to besides `webview.hosts`, for an origin known only while the app runs (a server the user named): `scheme://host[:port]`, `http` or `https`, matched exactly (same scheme, host and port; never a subdomain). Needs `"runtimeOrigin": true` in [`capabilities.webview`](../docs/sandbox-and-capabilities.md#webview); another value is refused with a message. Set in the same render as `src`, it applies to it; changed later, from the next navigation. Other web views and the windows a page opens do not have it. |

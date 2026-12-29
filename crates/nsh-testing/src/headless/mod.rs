@@ -529,8 +529,12 @@ pub struct Headless {
     /// ([`Headless::start_at_page`]).
     history: Option<browser::History>,
     /// The app's turn to have its fakes installed, while its sets give
-    /// any; last, so it ends after the engine stopped.
+    /// any; after the engine, so it ends once that stopped.
     _fakes_turn: Option<FakesTurn>,
+    /// The app's data directory ([`Headless::keep_data_dir`]), removed
+    /// after the engine stopped too.
+    #[cfg(feature = "js")]
+    _data_dir: Option<crate::data_dir::DataDir>,
 }
 
 /// The fakes installed for the headless apps running in the process, and
@@ -718,6 +722,7 @@ impl Headless {
             stopped,
         } = launch(config, displays, text_engine, link)?;
         let mut screen = Screen::default();
+        screen.keep_images();
         screen.set_viewport(viewport);
         if let Some(bar) = system_bar {
             screen.set_system_bar(bar);
@@ -781,7 +786,15 @@ impl Headless {
             windows,
             history: None,
             _fakes_turn: fakes_turn,
+            #[cfg(feature = "js")]
+            _data_dir: None,
         })
+    }
+
+    /// Keeps `dir`, the one the app's config names, until the app closed.
+    #[cfg(feature = "js")]
+    pub(crate) fn keep_data_dir(&mut self, dir: crate::data_dir::DataDir) {
+        self._data_dir = Some(dir);
     }
 
     /// The app's clock (`EngineConfig::clock`).
@@ -1704,6 +1717,11 @@ impl Headless {
                 fields.push(("text", PayloadValue::Str(text)));
             }
             control.dispatch_event(ROOT_ID, EventKind::Clipboard, EventPayload::Map(fields));
+        }
+        for (id, has_only) in self.screen.take_clipboard_image_reads() {
+            let image = self.screen.clipboard_image();
+            let answer = nsh_core::platform::clipboard::kept_image_answer(id, image, has_only);
+            control.dispatch_event(ROOT_ID, EventKind::Clipboard, answer);
         }
         for id in self.screen.take_image_infos() {
             let fields = vec![
@@ -2843,13 +2861,16 @@ impl Headless {
     /// view is drawn over it at `at` (in the root) and takes the pointer.
     fn uncovered(&self, id: NodeId, selector: &str, at: Point<Points>) -> Result<(), String> {
         match self.screen.covering(id, at) {
-            Some(cover) => Err(format!(
-                "{}; {}",
-                failure::covered(selector, &self.screen.selector_of(cover)),
-                self.on_screen()
-            )),
+            Some(cover) => Err(self.covered_by(cover, selector)),
             None => Ok(()),
         }
+    }
+
+    /// The failure of a step on the view `selector` names, which view
+    /// `cover` is over.
+    fn covered_by(&self, cover: NodeId, selector: &str) -> String {
+        let covered = failure::covered(selector, &self.screen.selector_of(cover));
+        format!("{covered}; {}", self.on_screen())
     }
 
     /// Whether a view on screen shows the text `text`.
@@ -3370,16 +3391,12 @@ impl Headless {
         if self.screen.input(id).is_some_and(|i| !i.config.editable) {
             return Err(format!("the input `{selector}` is not editable"));
         }
-        if self.screen.focused() != Some(id) {
-            if let Some(old) = self.screen.focused() {
-                self.set_focused_state(old, false);
-                self.send(old, EventKind::Blur, EventPayload::None);
-            }
-            self.screen.set_focused(Some(id));
-            self.set_focused_state(id, true);
-            self.send(id, EventKind::Focus, EventPayload::None);
-            self.select_on_focus(id);
+        // Nobody can type in an input under a dialog. Other views may be over
+        // one that takes text: a terminal's rows lie over its input.
+        if let Some(cover) = self.screen.dialog_over(id) {
+            return Err(self.covered_by(cover, selector));
         }
+        self.move_focus(Some(id));
         Ok(id)
     }
 
@@ -4193,6 +4210,50 @@ mod tests {
                 .and_then(|item| item.html.as_deref()),
             None
         );
+    }
+
+    /// A 3×2 PNG's signature and header.
+    const COPIED: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAAA=";
+
+    /// Copies an image, and shows the size of the clipboard's.
+    #[component]
+    fn ImageCopier() -> impl IntoElement {
+        let pasted = signal(String::new());
+        let paste = move || {
+            spawn(async move {
+                let size = clipboard_image().await.map(|i| i.size.map(|side| side.0));
+                pasted.set(size.map_or("no image".into(), |s| format!("{}x{}", s.width, s.height)));
+            });
+        };
+        view()
+            .child(
+                view()
+                    .on_press(|| set_clipboard_image(COPIED))
+                    .child(text("Copy")),
+            )
+            .child(view().on_press(paste).child(text("Paste")))
+            .child(text(move || format!("Pasted {}", pasted.get())))
+    }
+
+    #[test]
+    fn the_clipboard_keeps_the_image_an_app_copies() {
+        let mut app =
+            Headless::start(EngineConfig::new(crate::windowed_root::<ImageCopier>())).unwrap();
+        app.first_render().unwrap();
+        app.set_clipboard(Some("hello".into()));
+        app.press("Paste").unwrap();
+        app.wait_for("Pasted no image").unwrap();
+        app.press("Copy").unwrap();
+        assert_eq!(app.screen().clipboard(), None);
+        assert_eq!(
+            app.screen().clipboard_image().map(|i| i.url.as_str()),
+            Some(COPIED)
+        );
+        app.press("Paste").unwrap();
+        app.wait_for("Pasted 3x2").unwrap();
+        // The user copies a text.
+        app.set_clipboard(Some("hello".into()));
+        assert!(app.screen().clipboard_image().is_none());
     }
 
     /// A pad under a 10-point strip. A press reports where it was in the
@@ -9071,6 +9132,132 @@ mod tests {
         );
         assert_eq!(pad_hears(root(), Os::MacOs, &["alt+j"], 0), "-j!");
         assert_eq!(pad_hears(root(), Os::Windows, &["alt+j"], 0), "+j! -j!");
+    }
+
+    fn text_input_keymap_scene(listens: bool) -> impl IntoElement {
+        let status = signal(String::from("idle"));
+        let typed = signal(String::from("none"));
+        let modal_open = signal(false);
+        on_key_with(
+            "f2",
+            KeyOptions {
+                when: When::NotEditing,
+                ..Default::default()
+            },
+            move |_| status.set("renamed".into()),
+        );
+        on_key_with(
+            "f3",
+            KeyOptions {
+                when: When::Always,
+                ..Default::default()
+            },
+            move |_| status.set("always".into()),
+        );
+        on_key_char(
+            KeyOptions {
+                when: When::NotEditing,
+                ..Default::default()
+            },
+            move |ch| typed.set(ch.to_owned()),
+        );
+        view()
+            .flex_1()
+            .child(
+                view()
+                    .test_id("items")
+                    .h(px(40.0))
+                    .focusable(true)
+                    .on_focus(move |_: &()| status.set("focused".into()))
+                    .when(listens, |v| {
+                        v.on_text_input(move |t: &str| status.set(t.to_owned()))
+                    })
+                    .child(text("Files")),
+            )
+            .child(
+                view()
+                    .test_id("open-modal")
+                    .h(px(30.0))
+                    .on_press(move |_: &()| modal_open.set(true))
+                    .child(text("Open")),
+            )
+            .child(dynamic(move || {
+                modal_open.get().then(|| {
+                    nsh_base::dialog()
+                        .auto_focus(false)
+                        .child(view().h(px(80.0)).child(text("Dialog")))
+                })
+            }))
+            .child(text(move || format!("status {}", status.get())))
+            .child(text(move || format!("typed {}", typed.get())))
+    }
+
+    #[component]
+    fn TextInputKeymapListener() -> impl IntoElement {
+        text_input_keymap_scene(true)
+    }
+
+    #[component]
+    fn PlainFocusableKeymapView() -> impl IntoElement {
+        text_input_keymap_scene(false)
+    }
+
+    /// A focused custom view listening with `onTextInput` counts as editing
+    /// for keymap matching (nsh#8521), matching the platform backends (nsh#7275).
+    #[test]
+    fn a_focused_text_input_listener_counts_as_editing_for_keymap() {
+        for os in [Os::Windows, Os::MacOs, Os::Linux, Os::Web] {
+            let mut app = start_as(
+                crate::windowed_root::<TextInputKeymapListener>(),
+                os,
+                Idiom::Desktop,
+            );
+            app.first_render().unwrap();
+            app.press_key("tab").unwrap();
+            app.wait_for("status focused").unwrap();
+
+            // `notEditing` stays inactive while the `onTextInput` view holds focus.
+            app.press_key("f2").unwrap();
+            assert!(
+                app.shows("status focused"),
+                "{os:?}: {:?}",
+                app.screen().texts()
+            );
+            assert!(!app.shows("status renamed"), "{os:?}");
+
+            // Typed-character `notEditing` bindings also treat it as editing.
+            app.press_char("q").unwrap();
+            assert!(
+                app.shows("typed none"),
+                "{os:?}: {:?}",
+                app.screen().texts()
+            );
+
+            // `always` bindings still fire outside IME composition.
+            app.press_key("f3").unwrap();
+            app.wait_for("status always").unwrap();
+
+            // Once a modal covers the focused listener, it leaves the focus
+            // scope so `notEditing` bindings fire again.
+            app.press("id:open-modal").unwrap();
+            app.wait_for("Dialog").unwrap();
+            app.press_key("f2").unwrap();
+            app.wait_for("status renamed").unwrap();
+
+            // Control: without `onTextInput`, `notEditing` fires on the focused view.
+            let mut plain = start_as(
+                crate::windowed_root::<PlainFocusableKeymapView>(),
+                os,
+                Idiom::Desktop,
+            );
+            plain.first_render().unwrap();
+            plain.press_key("tab").unwrap();
+            plain.wait_for("status focused").unwrap();
+            plain.press_key("f2").unwrap();
+            plain.wait_for("status renamed").unwrap();
+            plain.press_char("q").unwrap();
+            plain.wait_for("typed q").unwrap();
+        }
     }
 
     #[test]

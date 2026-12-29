@@ -2,9 +2,15 @@
 
 use super::*;
 
-/// Builds this command's development hosts optimized ([`RELEASE_HOSTS`]).
+/// Builds this command's development hosts and headless runner optimized
+/// ([`RELEASE_HOSTS`]).
 pub(crate) fn set_release_hosts() {
     RELEASE_HOSTS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this command builds them optimized ([`RELEASE_HOSTS`]).
+pub(super) fn release_hosts() -> bool {
+    RELEASE_HOSTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// What `nsh package` names and versions the app (`--id`, `--name`,
@@ -407,18 +413,18 @@ pub(crate) fn set_rust_kept_features(features: Vec<String>) {
 
 /// The cargo arguments that turn a Rust app's runner's (`rust-<platform>`)
 /// platform crate features on, on top of those the app's crates name
-/// (#3961): every feature [`rust_app_platform`] names for `nsh run`
-/// (`release` false), so development has every component, and for a
-/// package only those `code` says its Rust code may need
+/// (#3961): both `nsh run` (`release` false) and `nsh package` (`release`
+/// true) keep only what `code` says the app's Rust code may need
 /// ([`rust_code_features`]; Linux's `sound` when it may load one,
-/// [`rust_code_use`]) or `nsh.json` keeps ([`set_rust_kept_features`]), and
-/// Linux's and Windows' `webp`, since an image's format comes from data and the crates
-/// of an app written before the feature do not name it. An app whose crates name the platform crate with
-/// only a few features (the `nsh init` template, [`rust_template_platform`])
-/// thus packages only what it uses.
+/// [`rust_code_use`]) or `nsh.json` keeps ([`set_rust_kept_features`]), plus
+/// Linux's and Windows' `webp`, since an image's format comes from data.
+/// Trimming in development as well (matching [`rust_web_features`]) avoids
+/// compiling ~150k LOC of unused optional `nsh-base` parts, `wgpu`/`naga`,
+/// `syntect`/`onig_sys`, and `rustls` on cold `nsh run`, and keeps dev and
+/// release feature sets aligned.
 pub(super) fn rust_runner_features(
     platform: Platform,
-    release: bool,
+    _release: bool,
     code: impl FnOnce() -> (Vec<&'static str>, bool),
 ) -> Vec<String> {
     let krate = match platform {
@@ -431,23 +437,20 @@ pub(super) fn rust_runner_features(
         Platform::Tui | Platform::Gpui => return Vec::new(),
     };
     let all = rust_app_platform_features(krate);
-    let kept: Vec<&str> = if release {
-        let (used, sound) = code();
-        let kept = RUST_KEPT_FEATURES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        all.into_iter()
-            .filter(|f| {
-                used.contains(f)
-                    || *f == "sound" && sound
-                    || *f == "webp"
-                    || kept.iter().any(|k| k == f)
-            })
-            .collect()
-    } else {
-        all
-    };
+    let (used, sound) = code();
+    let kept = RUST_KEPT_FEATURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let kept: Vec<&str> = all
+        .into_iter()
+        .filter(|f| {
+            used.contains(f)
+                || *f == "sound" && sound
+                || *f == "webp"
+                || kept.iter().any(|k| k == f)
+        })
+        .collect();
     if kept.is_empty() {
         return Vec::new();
     }

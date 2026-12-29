@@ -11,13 +11,41 @@ use nsh_base::{
     TextViewPart, TextViewParts, TextViewStyles, TextViewTaskPressEvent, text_view,
 };
 use nsh_core::{
-    Color, MountItem, StyleKey,
+    Color, Command, MountItem, PayloadValue, StyleKey,
     element::Style,
     platform::{Idiom, Os},
     prelude::*,
 };
 use nsh_engine::EngineConfig;
 use nsh_testing::{DragOptions, Headless};
+
+/// Every level of heading, one with a link in it and one underlined.
+#[component]
+fn Headings() -> impl IntoElement {
+    text_view().markdown(
+        "# One\n\n## Two\n\n### [Three](https://nsh.dev)\n\n#### Four\n\n##### Five\n\n\
+         ###### Six\n\nUnder\n---\n",
+    )
+}
+
+#[test]
+fn headings_have_their_level() {
+    for idiom in [Idiom::Desktop, Idiom::Terminal] {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<Headings>());
+        config.environment.idiom = idiom;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("Under").unwrap();
+        let screen = app.screen();
+        let levels: Vec<_> = (0..screen.count("role:header").unwrap())
+            .map(|i| {
+                screen
+                    .accessibility_level(&format!("role:header >> nth={i}"))
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(levels, [1, 2, 3, 4, 5, 6, 2].map(Some), "{idiom:?}");
+    }
+}
 
 #[component]
 fn AnnotatedCode() -> impl IntoElement {
@@ -926,6 +954,254 @@ fn an_apps_inline_image_is_at_most_as_wide_as_the_text() {
     assert_eq!(small.size.height, px(40.0), "{small:?}");
 }
 
+/// An app's own images in lines of text: half as wide as it, also in a link,
+/// as wide as it in a shape of their own, and two icons.
+#[component]
+fn SharedInlineCustomImages() -> impl IntoElement {
+    view().w(px(300.0)).child(
+        text_view()
+            .markdown(concat!(
+                "Text ![Half](https://example.com/a.png)\n\n",
+                "Text [![Linked](https://example.com/b.png)](https://example.com)\n\n",
+                "Text ![Full](https://example.com/c.png)\n\n",
+                "Text ![Low](https://example.com/d.png) ![Middle](https://example.com/e.png)",
+            ))
+            .render_image(
+                |InContext(image, _): &InContext<
+                    nsh_base::text_view::Image,
+                    nsh_base::TextViewImageContext,
+                >| {
+                    let card = view().test_id(&format!("card:{}", image.alt));
+                    match image.alt.as_str() {
+                        "Full" => card.w_full().aspect_ratio(2.0),
+                        "Low" => card.size(px(10.0)),
+                        "Middle" => card.size(px(10.0)).align_middle(),
+                        _ => card.w(relative(0.5)).h(px(20.0)),
+                    }
+                },
+            ),
+    )
+}
+
+#[test]
+fn an_apps_inline_image_takes_its_share_and_its_place_in_the_line() {
+    // On a desktop the image in a link has the link's hint beside it.
+    let app = desktop::<SharedInlineCustomImages>();
+    let bounds = |alt: &str| bounds_of(&app, &format!("card:{alt}"));
+    for (alt, width, height) in [
+        ("Half", 150.0, 20.0),
+        ("Linked", 150.0, 20.0),
+        ("Full", 300.0, 150.0),
+    ] {
+        let size = bounds(alt).size;
+        assert_eq!(size, Size::new(px(width), px(height)), "{alt}");
+    }
+    // One stands on the line, the other on the middle of its letters.
+    let (low, middle) = (bounds("Low"), bounds("Middle"));
+    assert!(middle.origin.y > low.origin.y, "{middle:?} by {low:?}");
+}
+
+/// Several images and nothing else in a paragraph and in a table's cell.
+#[component]
+fn RowsOfImages() -> impl IntoElement {
+    view().w(px(300.0)).child(text_view().html(concat!(
+        "<p><img src='https://example.com/a.png' alt='A' width='21' height='21'>",
+        "<a href='https://example.com'><img src='https://example.com/b.png' alt='B' width='40' height='10'></a></p>",
+        "<p><img src='https://example.com/c.png' alt='C' width='140' height='20'>",
+        "<img src='https://example.com/d.png' alt='D' width='140' height='20'>",
+        "<img src='https://example.com/e.png' alt='E' width='140' height='20'></p>",
+        "<p><img src='https://example.com/f.png' alt='F' width='40%'>",
+        "<img src='https://example.com/g.png' alt='G' width='40%' height='30'></p>",
+        "<table><tr><td><img src='https://example.com/h.png' alt='H' width='20' height='20'>",
+        "<img src='https://example.com/i.png' alt='I' width='20' height='20'></td></tr></table>",
+        "<p><img src='https://example.com/j.png' alt='J' width='5%'>",
+        "<img src='https://example.com/k.png' alt='K' width='15' height='15'></p>",
+    )))
+}
+
+#[test]
+fn images_of_a_paragraph_stand_side_by_side_and_wrap() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<RowsOfImages>(),
+    ))
+    .unwrap();
+    let transforms = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let into = transforms.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::ViewStyle { id, style } = item {
+                into.lock().unwrap().insert(*id, style.transform);
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait_for("label:K").unwrap();
+    let nodes = app.screen().layout_nodes();
+    let bounds = |alt: &str| {
+        let id = app.screen().id(&format!("label:{alt}")).unwrap();
+        nodes.iter().find(|n| n.id == id).unwrap().bounds
+    };
+    let end = |b: Bounds<Points>| b.origin.x + b.size.width;
+    let bottom = |b: Bounds<Points>| b.origin.y + b.size.height;
+    // Side by side with their bottoms on the line, one of them in a link.
+    let (a, b) = (bounds("A"), bounds("B"));
+    assert_eq!((a.origin.x, b.origin.x), (px(0.0), end(a)), "{a:?} {b:?}");
+    assert_eq!(bottom(a), bottom(b), "{a:?} {b:?}");
+    // What does not fit wraps.
+    let (c, d, e) = (bounds("C"), bounds("D"), bounds("E"));
+    assert_eq!((d.origin.x, d.origin.y), (end(c), c.origin.y));
+    assert_eq!(e.origin.x, px(0.0), "{e:?}");
+    assert!(e.origin.y >= bottom(c), "{c:?} {e:?}");
+    // A percentage is of the text's width, and a height beside it counts.
+    let (f, g) = (bounds("F"), bounds("G"));
+    assert_eq!(f.size.width, px(120.0));
+    assert_eq!(g.size, Size::new(px(120.0), px(30.0)));
+    assert_eq!(g.origin.x, end(f));
+    let (h, i) = (bounds("H"), bounds("I"));
+    assert_eq!((i.origin.x, i.origin.y), (end(h), h.origin.y));
+    // One lower than the line is moved down for its height, however it asks
+    // for it.
+    let moved = |alt: &str| {
+        let id = app.screen().id(&format!("label:{alt}")).unwrap();
+        transforms.lock().unwrap()[&id]
+    };
+    assert_eq!(bounds("J").size, bounds("K").size);
+    assert_eq!(moved("J"), moved("K"));
+    assert_ne!(moved("J"), moved("F"));
+}
+
+/// The app's own images of a paragraph: two icons, and two as wide as the
+/// text.
+#[component]
+fn RowsOfCustomImages() -> impl IntoElement {
+    view().w(px(300.0)).child(
+        text_view()
+            .markdown(concat!(
+                "![A](https://example.com/a.png)![B](https://example.com/b.png)\n\n",
+                "![Wide](https://example.com/c.png)![Wider](https://example.com/d.png)",
+            ))
+            .render_image(
+                |InContext(image, _): &InContext<
+                    nsh_base::text_view::Image,
+                    nsh_base::TextViewImageContext,
+                >| {
+                    let card = view().test_id(&format!("card:{}", image.alt));
+                    match image.alt.starts_with("Wide") {
+                        true => card.w_full().h(px(40.0)),
+                        false => card.size(px(21.0)),
+                    }
+                },
+            ),
+    )
+}
+
+#[test]
+fn an_apps_images_of_a_paragraph_stand_side_by_side_where_they_fit() {
+    let app = desktop::<RowsOfCustomImages>();
+    let bounds = |alt: &str| bounds_of(&app, &format!("card:{alt}"));
+    let (a, b) = (bounds("A"), bounds("B"));
+    assert_eq!((b.origin.x, b.origin.y), (px(21.0), a.origin.y), "{a:?}");
+    let (wide, wider) = (bounds("Wide"), bounds("Wider"));
+    assert_eq!((wide.size.width, wider.size.width), (px(300.0), px(300.0)));
+    assert!(wider.origin.y > wide.origin.y, "{wide:?} {wider:?}");
+}
+
+/// Images that say no size, or only one side of it: in a line, and several
+/// in a paragraph. One that is a share of the text wide and says its height.
+/// And some with a side of zero, as emails have them for space and to count
+/// who reads them.
+#[component]
+fn UnsizedImages() -> impl IntoElement {
+    text_view().html(concat!(
+        "<p>Text <img src='https://example.com/a.png' alt='Line'></p>",
+        "<p>Text <img src='https://example.com/b.png' alt='Tall' height='30'></p>",
+        "<p><img src='https://example.com/c.png' alt='One'><img src='https://example.com/d.png' alt='Two'></p>",
+        "<p>Text <img src='https://example.com/wide.png' alt='Wide'></p>",
+        "<p>Text <img src='https://example.com/i.png' alt='Share' width='40%' height='200'></p>",
+        "<p>Text <img src='https://example.com/e.png' alt='Thin' width='0' height='10'>",
+        "<img src='https://example.com/f.png' alt='Flat' width='10' height='0'>",
+        "<img src='https://example.com/g.png' alt='None' width='0'></p>",
+        "<p><img src='https://example.com/h.png' alt='Alone' width='0' height='10'></p>",
+    ))
+}
+
+#[test]
+fn an_image_in_a_line_has_its_natural_size_at_most_the_texts_width() {
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(300.0), px(800.0)));
+    core.mount_root(&nsh_core::element::Root::of::<UnsizedImages>());
+    let mut sizes = std::collections::HashMap::new();
+    let mut labels = std::collections::HashMap::new();
+    // Each image asks for its natural size once it is there.
+    while let Some(batch) = core.commit() {
+        for item in batch.items {
+            match item {
+                MountItem::ViewProps { id, props } => {
+                    if let Some(label) = props.accessibility.label.as_deref() {
+                        labels.insert(label.to_owned(), id);
+                    }
+                }
+                MountItem::Frame { id, frame } => {
+                    sizes.insert(id, frame.size);
+                }
+                MountItem::Command {
+                    command: Command::ImageInfo { id, uri },
+                    ..
+                } => {
+                    let (width, height) = match uri.contains("wide") {
+                        true => (600.0, 200.0),
+                        false => (120.0, 60.0),
+                    };
+                    let size = EventPayload::Map(vec![
+                        ("id", PayloadValue::Number(f64::from(id))),
+                        ("width", PayloadValue::Number(width)),
+                        ("height", PayloadValue::Number(height)),
+                    ]);
+                    core.component_event(nsh_core::ROOT_ID, EventKind::ImageInfo, &size);
+                }
+                _ => {}
+            }
+        }
+        core.run_component_tasks();
+    }
+    for (alt, width, height) in [
+        ("Line", 120.0, 60.0),
+        ("Tall", 60.0, 30.0),
+        ("One", 120.0, 60.0),
+        ("Two", 120.0, 60.0),
+        ("Wide", 300.0, 100.0),
+        ("Share", 120.0, 200.0),
+        ("Thin", 0.0, 10.0),
+        ("Flat", 10.0, 0.0),
+        ("None", 0.0, 0.0),
+        ("Alone", 0.0, 0.0),
+    ] {
+        let size = sizes.get(&labels[alt]).copied().unwrap_or_default();
+        assert_eq!(size, Size::new(px(width), px(height)), "{alt}");
+    }
+}
+
+/// The sizes an image says place it in its line: a document full of icons
+/// does not wait for their layout to be laid out again.
+#[test]
+fn an_image_that_says_its_size_is_in_place_after_one_commit() {
+    #[component]
+    fn Icon() -> impl IntoElement {
+        text_view().html("<p>Text <img src='https://example.com/a.png' width='16' height='16'></p>")
+    }
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(300.0), px(800.0)));
+    core.mount_root(&nsh_core::element::Root::of::<Icon>());
+    assert!(core.commit().is_some());
+    let mut events = Vec::new();
+    core.take_events(&mut events);
+    for event in events {
+        if let nsh_core::element::JsEvent::Event(id, kind, payload) = event {
+            core.component_event(id, kind, &payload);
+        }
+    }
+    core.run_component_tasks();
+    assert!(core.commit().is_none());
+}
+
 /// A named control as mounted for the platform, including its press handler.
 fn image_control(
     batch: &nsh_core::MountBatch,
@@ -1522,7 +1798,7 @@ mod streaming {
         // every token rendered every item again.
         let (short, short_work, short_images) = run_steps_measured_with_caret(snapshots(60), true);
         let (long, long_work, long_images) = run_steps_measured_with_caret(snapshots(200), true);
-        assert_eq!(short, vec![2, 2, 2, 26, 34]);
+        assert_eq!(short, vec![2, 2, 2, 31, 34]);
         assert_eq!(short, long);
         assert_eq!(short_images, 0);
         assert_eq!(short_images, long_images);
@@ -1556,7 +1832,7 @@ mod streaming {
         // the image count proves settled rows are not rendered again.
         let (short, _, short_images) = run_steps_measured_with_caret(snapshots(40), true);
         let (long, _, long_images) = run_steps_measured_with_caret(snapshots(200), true);
-        assert_eq!(short, vec![2, 2, 2, 30, 13, 20]);
+        assert_eq!(short, vec![2, 2, 2, 34, 13, 24]);
         assert_eq!(short, long);
         assert_eq!(short_images, 0);
         assert_eq!(short_images, long_images);
@@ -4991,27 +5267,23 @@ fn static_markdown_cache_preserves_rendering_across_remounts() {
     app.wait_for("text:Item A2").unwrap();
 }
 
-// --- Mobile link context menus (iOS & Android) -------------------------------
+// --- The menu of links (`linkMenus`) -----------------------------------------
 
 #[derive(Default)]
-struct MobileLinkMenuSeen {
-    components: std::collections::HashMap<String, Vec<nsh_core::NodeId>>,
-    component_props:
-        std::collections::HashMap<(nsh_core::NodeId, String), Option<nsh_core::JsonValue>>,
-    events: std::collections::HashMap<nsh_core::NodeId, nsh_core::EventMask>,
-    hrefs: std::collections::HashMap<nsh_core::NodeId, Option<std::sync::Arc<str>>>,
-    link_menus:
-        std::collections::HashMap<nsh_core::NodeId, Option<std::sync::Arc<nsh_core::LinkMenu>>>,
-    labels: std::collections::HashMap<nsh_core::NodeId, Option<std::sync::Arc<str>>>,
+struct LinkMenuSeen {
+    /// The context menus' components mounted, in order.
+    menus: Vec<nsh_core::NodeId>,
+    props: std::collections::HashMap<(nsh_core::NodeId, String), Option<nsh_core::JsonValue>>,
+    hrefs: std::collections::HashMap<nsh_core::NodeId, std::sync::Arc<str>>,
     texts: std::collections::HashMap<nsh_core::NodeId, std::sync::Arc<nsh_core::AttributedText>>,
 }
 
-struct MobileApp {
+struct PhoneApp {
     app: Headless,
-    seen: Arc<Mutex<MobileLinkMenuSeen>>,
+    seen: Arc<Mutex<LinkMenuSeen>>,
 }
 
-fn start_mobile_text_view<C: Component>(os: Os) -> MobileApp
+fn phone<C: Component>(os: Os) -> PhoneApp
 where
     C::Props: Default,
 {
@@ -5022,44 +5294,37 @@ where
     config.environment.os = os;
     config.environment.idiom = Idiom::Phone;
     let mut app = Headless::start(config).expect("headless starts");
-    let seen = Arc::new(Mutex::new(MobileLinkMenuSeen::default()));
+    let seen = Arc::new(Mutex::new(LinkMenuSeen::default()));
     let into = seen.clone();
     app.observe(move |_, batch| {
         let mut seen = into.lock().unwrap();
         for item in &batch.items {
             match item {
-                MountItem::Component { id, name } => {
-                    seen.components
-                        .entry(name.to_string())
-                        .or_default()
-                        .push(*id);
+                MountItem::Component { id, name }
+                    if name.as_ref() == nsh_core::platform::CONTEXT_MENU_COMPONENT =>
+                {
+                    seen.menus.push(*id);
                 }
                 MountItem::ComponentProps { id, props } => {
                     for (name, value) in props {
-                        seen.component_props
-                            .insert((*id, name.to_string()), value.clone());
+                        seen.props.insert((*id, name.to_string()), value.clone());
                     }
                 }
-                MountItem::Events { id, events } => {
-                    seen.events.insert(*id, *events);
-                }
-                MountItem::ViewProps { id, props } => {
-                    seen.hrefs.insert(*id, props.href.clone());
-                    seen.link_menus.insert(*id, props.link_menu.clone());
-                    seen.labels.insert(*id, props.accessibility.label.clone());
-                }
+                MountItem::ViewProps { id, props } => match &props.href {
+                    Some(href) => {
+                        seen.hrefs.insert(*id, href.clone());
+                    }
+                    None => {
+                        seen.hrefs.remove(id);
+                    }
+                },
                 MountItem::Text { id, text, .. } => {
                     seen.texts.insert(*id, text.clone());
                 }
                 MountItem::Delete { id } => {
-                    for ids in seen.components.values_mut() {
-                        ids.retain(|node| node != id);
-                    }
-                    seen.component_props.retain(|(node, _), _| node != id);
-                    seen.events.remove(id);
+                    seen.menus.retain(|menu| menu != id);
+                    seen.props.retain(|(node, _), _| node != id);
                     seen.hrefs.remove(id);
-                    seen.link_menus.remove(id);
-                    seen.labels.remove(id);
                     seen.texts.remove(id);
                 }
                 _ => {}
@@ -5067,1060 +5332,379 @@ where
         }
     });
     app.first_render().unwrap();
-    MobileApp { app, seen }
+    PhoneApp { app, seen }
 }
 
-impl MobileApp {
-    fn live_menu_ids(&self) -> Vec<nsh_core::NodeId> {
-        self.seen
-            .lock()
-            .unwrap()
-            .components
-            .get(nsh_core::platform::CONTEXT_MENU_COMPONENT)
-            .cloned()
-            .unwrap_or_default()
+impl PhoneApp {
+    fn menus(&self) -> Vec<nsh_core::NodeId> {
+        self.seen.lock().unwrap().menus.clone()
     }
 
-    fn live_menu_count(&self) -> usize {
-        self.live_menu_ids().len()
+    /// The one menu of a `TextView`'s links mounted now.
+    fn link_menu(&self) -> Option<nsh_core::NodeId> {
+        let links: Vec<_> = self
+            .menus()
+            .into_iter()
+            .filter(|&id| self.prop(id, "links") == Some(serde_json::json!(true)))
+            .collect();
+        assert!(links.len() < 2, "one menu for all links");
+        links.first().copied()
     }
 
-    fn menu_id_at(&self, index: usize) -> nsh_core::NodeId {
-        self.seen.lock().unwrap().components[nsh_core::platform::CONTEXT_MENU_COMPONENT][index]
+    fn prop(&self, id: nsh_core::NodeId, name: &str) -> Option<nsh_core::JsonValue> {
+        let seen = self.seen.lock().unwrap();
+        seen.props.get(&(id, name.to_owned())).cloned().flatten()
     }
 
-    fn prop_of(&self, id: nsh_core::NodeId, name: &str) -> Option<nsh_core::JsonValue> {
-        self.seen
-            .lock()
-            .unwrap()
-            .component_props
-            .get(&(id, name.to_owned()))
-            .cloned()
-            .flatten()
-    }
-
-    fn select_ios_link_menu(&mut self, owner: u32, item: &str, url: &str) {
+    /// What the platform tells of the links' menu.
+    fn tell(&mut self, id: nsh_core::NodeId, name: &str, data: nsh_core::JsonValue) {
         self.app.engine().control().dispatch_event(
-            nsh_core::ROOT_ID,
-            EventKind::Menu,
-            EventPayload::Map(vec![
-                ("id", nsh_core::PayloadValue::Number(f64::from(owner))),
-                ("item", nsh_core::PayloadValue::Str(item.to_owned())),
-                ("url", nsh_core::PayloadValue::Str(url.to_owned())),
-            ]),
+            id,
+            EventKind::NativeEvent,
+            EventPayload::Native {
+                name: name.into(),
+                data,
+            },
         );
         self.app.settle();
     }
 
-    /// Finds the `LinkMenu` metadata on the inline link span containing `label`.
-    fn text_link_menu(&self, label: &str) -> Option<nsh_core::LinkMenu> {
+    /// The events the link span over `label` listens to.
+    fn span_events(&self, label: &str) -> nsh_core::EventMask {
         let seen = self.seen.lock().unwrap();
-        for text in seen.texts.values() {
-            let Some(pos) = text.text.find(label) else {
-                continue;
-            };
-            let pos = pos as u32;
-            if let Some((i, _)) = text
-                .links
-                .iter()
-                .enumerate()
-                .find(|(_, l)| l.start <= pos && pos < l.end)
-            {
-                let href = text.link_hrefs.iter().find(|h| h.link as usize == i)?;
-                if !href.has_menu {
-                    return None;
-                }
-                let mut menu = text.link_hrefs.menu()?.clone();
-                // The items this link shows, as the platform filters them.
-                menu.items = menu.items.map(|items| {
-                    items
-                        .iter()
-                        .filter(|item| nsh_base::text_view::link_menu_shows(item, &href.href))
-                        .cloned()
-                        .collect()
-                });
-                return Some(menu);
-            }
-        }
-        None
-    }
-
-    fn popup_labels(&self) -> Vec<String> {
-        labels(&self.app)
-    }
-
-    fn dismiss_popup(&mut self) {
-        self.app.close_menu().unwrap();
+        seen.texts
+            .values()
+            .find_map(|text| {
+                let at = text.text.find(label)? as u32;
+                let link = text.links.iter().find(|l| l.start <= at && at < l.end)?;
+                Some(link.events)
+            })
+            .unwrap_or_else(|| panic!("no link over {label}"))
     }
 }
 
+fn default_link_items() -> nsh_core::JsonValue {
+    serde_json::json!([
+        { "id": "openLink", "label": "Open Link" },
+        { "id": "copyLink", "label": "Copy Link" },
+    ])
+}
+
 #[component]
-fn MobileDefaultAndRecycle() -> impl IntoElement {
+fn LinksToHold() -> impl IntoElement {
     let md = signal(SharedString::from(
-        "Visit [secure docs](https://user:secret@example.com:8443/guide?token=1#top) or [mail](mailto:ada@example.com).",
+        "Visit [the docs](https://user:secret@example.com:8443/guide?token=1#top), [mail](mailto:ada@example.com) or [blank](<>).",
     ));
+    let own = signal(None::<Vec<nsh_base::MenuButtonItem>>);
+    let shown = signal(true);
     let heard = signal(Vec::<String>::new());
+    let button = |label: &'static str, press: Box<dyn Fn()>| {
+        view()
+            .on_press(move |_: &PressEvent| press())
+            .child(text(label))
+    };
     view()
-        .child(
+        .child(when(shown, move || {
             text_view()
                 .markdown(move || md.get())
                 .selectable(true)
                 .links(nsh_base::TextViewLinks::Open)
+                .link_menus(move || own.get())
                 .on_link_press(move |e: &TextViewLinkPressEvent| {
-                    let line = format!("press:{}", e.url);
-                    heard.update(|h| h.push(line));
+                    heard.update(|h| h.push(format!("press:{}", e.url)));
                 })
                 .on_context_menu_select(move |e: &TextViewContextMenuSelectEvent| {
                     let line = format!("select:{}:{}", e.id, e.url.as_deref().unwrap_or("-"));
                     heard.update(|h| h.push(line));
-                }),
-        )
-        .child(
-            view()
-                .on_press(move |_: &PressEvent| {
-                    md.set(SharedString::from(
-                        "Recycled row with [other](https://other.test/new).",
-                    ));
                 })
-                .child(text("recycle doc")),
-        )
+        }))
+        .child(button(
+            "other doc",
+            Box::new(move || md.set("Now [another](https://other.test/new).".into())),
+        ))
+        .child(button(
+            "no links",
+            Box::new(move || md.set("Nothing to hold.".into())),
+        ))
+        .child(button(
+            "own items",
+            Box::new(move || {
+                own.set(Some(vec![
+                    nsh_base::MenuButtonItem::new("copyLink", "Copy Address"),
+                    nsh_base::MenuButtonItem::submenu(
+                        "Share",
+                        [nsh_base::MenuButtonItem::new("chat", "In Chat")],
+                    ),
+                ]));
+            }),
+        ))
+        .child(button(
+            "no items",
+            Box::new(move || own.set(Some(Vec::new()))),
+        ))
+        .child(button("unmount", Box::new(move || shown.set(false))))
         .child(text(move || format!("Heard: {}", heard.get().join(" | "))))
 }
 
+const HELD_URL: &str = "https://user:secret@example.com:8443/guide?token=1#top";
+
 #[test]
-fn mobile_link_menu_android_default_actions_origin_and_stale_url_snapshot() {
-    let mut app = start_mobile_text_view::<MobileDefaultAndRecycle>(Os::Android);
-    app.app.wait_for("secure docs").unwrap();
-    assert_eq!(
-        app.live_menu_count(),
-        0,
-        "Android TextView must mount zero context-menu components"
+fn link_menus_on_android_open_the_context_menu_where_the_link_is_held() {
+    let mut app = phone::<LinksToHold>(Os::Android);
+    app.app.wait_for("the docs").unwrap();
+    assert!(app.menus().is_empty(), "no menu until a link is held");
+    assert!(app.span_events("the docs").contains(EventKind::LongPress));
+    assert!(
+        !app.span_events("the docs").contains(EventKind::Touch),
+        "outside a ContextMenu a link does not listen to touches"
     );
+    assert!(!app.span_events("blank").contains(EventKind::LongPress));
 
-    // Long press opens the native popup menu with origin-only header
-    // (credentials stripped), zero mounted context-menu components, and no onLinkPress.
-    app.app.long_press("secure docs").unwrap();
-    assert_eq!(app.live_menu_count(), 0);
+    app.app.long_press("the docs").unwrap();
+    let menu = app.link_menu().expect("the menu is up");
+    assert_eq!(app.prop(menu, "items"), Some(default_link_items()));
+    assert_eq!(app.prop(menu, "open"), Some(serde_json::json!(true)));
     assert_eq!(
-        app.popup_labels(),
-        vec![
-            "https://example.com:8443 > Open Link",
-            "https://example.com:8443 > Copy Link",
-        ]
+        app.prop(menu, "title"),
+        Some(serde_json::json!("https://example.com:8443")),
+        "where the link goes, without the credentials"
     );
-    app.app.wait_for("Heard: ").unwrap();
-    assert!(app.app.screen().opened_urls().is_empty());
+    assert!(app.prop(menu, "at").is_some());
 
-    // Copy Link copies the full URL and reports { id, url }.
+    // The menu is about the link that was held, whatever the document is now.
+    app.app.press("other doc").unwrap();
+    app.app.wait_for("another").unwrap();
+    assert_eq!(app.link_menu(), Some(menu), "a new document keeps it open");
+    app.tell(menu, "select", serde_json::json!("copyLink"));
+    assert_eq!(app.app.screen().clipboard(), Some(HELD_URL));
+    app.tell(menu, "close", nsh_core::JsonValue::Null);
+    assert!(app.menus().is_empty(), "gone once it closed");
     app.app
-        .choose_menu_item("https://example.com:8443 > Copy Link")
-        .unwrap();
-    assert!(app.popup_labels().is_empty());
-    assert_eq!(
-        app.app.screen().clipboard(),
-        Some("https://user:secret@example.com:8443/guide?token=1#top")
-    );
-    app.app
-        .wait_for("Heard: select:copyLink:https://user:secret@example.com:8443/guide?token=1#top")
+        .wait_for(&format!("Heard: select:copyLink:{HELD_URL}"))
         .unwrap();
 
-    // Non-authority URL (mailto:) omits the origin header.
-    app.app.long_press("mail").unwrap();
-    assert_eq!(app.live_menu_count(), 0);
-    assert_eq!(app.popup_labels(), vec!["Open Link", "Copy Link"]);
-    app.dismiss_popup();
+    app.app.long_press("another").unwrap();
+    let menu = app.link_menu().unwrap();
+    app.tell(menu, "select", serde_json::json!("openLink"));
+    app.tell(menu, "close", nsh_core::JsonValue::Null);
+    assert_eq!(app.app.screen().opened_urls(), ["https://other.test/new"]);
 
-    // Open on secure docs, replace the document while the menu is open, then choose Open Link:
-    // it must survive the recycle and act on the URL snapshotted at open time.
-    app.app.long_press("secure docs").unwrap();
-    assert_eq!(
-        app.popup_labels(),
-        vec![
-            "https://example.com:8443 > Open Link",
-            "https://example.com:8443 > Copy Link",
-        ]
-    );
-    app.app.press("recycle doc").unwrap();
-    app.app.wait_for("Recycled row with other.").unwrap();
-    app.app
-        .choose_menu_item("https://example.com:8443 > Open Link")
-        .unwrap();
-    assert_eq!(
-        app.app.screen().opened_urls(),
-        ["https://user:secret@example.com:8443/guide?token=1#top"]
-    );
-    app.app
-        .wait_for(
-            "Heard: select:copyLink:https://user:secret@example.com:8443/guide?token=1#top | press:https://user:secret@example.com:8443/guide?token=1#top | select:openLink:https://user:secret@example.com:8443/guide?token=1#top",
-        )
-        .unwrap();
+    app.app.long_press("another").unwrap();
+    app.app.press("unmount").unwrap();
+    app.app.settle();
+    assert!(app.menus().is_empty(), "the menu goes with its view");
 }
 
 #[test]
-fn mobile_link_menu_ios_default_actions_and_stale_url_snapshot() {
-    let mut app = start_mobile_text_view::<MobileDefaultAndRecycle>(Os::Ios);
-    app.app.wait_for("secure docs").unwrap();
+fn link_menus_on_ios_are_one_context_menu_for_all_links_of_the_view() {
+    let mut app = phone::<LinksToHold>(Os::Ios);
+    app.app.wait_for("the docs").unwrap();
+    let menu = app.link_menu().expect("made with the first link");
+    assert_eq!(app.prop(menu, "items"), Some(default_link_items()));
+    assert!(!app.span_events("the docs").contains(EventKind::LongPress));
 
-    assert_eq!(
-        app.live_menu_count(),
-        0,
-        "iOS TextView must mount zero context-menu components"
+    // The platform tells which link the menu was opened on.
+    app.tell(
+        menu,
+        "select",
+        serde_json::json!({ "id": "copyLink", "url": HELD_URL }),
     );
-    let secure_menu = app
-        .text_link_menu("secure docs")
-        .expect("default link menu metadata on iOS");
-    assert_eq!(
-        secure_menu.items, None,
-        "default menu must use the zero-allocation None fast path"
+    assert_eq!(app.app.screen().clipboard(), Some(HELD_URL));
+    // A document that has no links any more keeps a menu open.
+    app.app.press("no links").unwrap();
+    app.app.wait_for("Nothing to hold.").unwrap();
+    assert_eq!(app.link_menu(), Some(menu));
+    app.tell(
+        menu,
+        "select",
+        serde_json::json!({ "id": "openLink", "url": HELD_URL }),
     );
-    let mail_menu = app
-        .text_link_menu("mail")
-        .expect("mailto link menu metadata on iOS");
-    assert_eq!(mail_menu.owner, secure_menu.owner);
-    assert!(
-        !app.seen
-            .lock()
-            .unwrap()
-            .events
-            .values()
-            .any(|mask| mask.contains(EventKind::NativeEvent)),
-        "iOS TextView must not attach NativeEvent listeners on its root view"
-    );
-    // On iOS, root UIContextMenuInteraction owns link menus without attaching desktop onContextMenu.
-    assert!(
-        !app.seen
-            .lock()
-            .unwrap()
-            .events
-            .values()
-            .any(|mask| mask.contains(EventKind::ContextMenu)),
-        "iOS TextView must not attach secondary-click ContextMenu recognizers"
-    );
-
-    let original = "https://user:secret@example.com:8443/guide?token=1#top";
-    app.select_ios_link_menu(secure_menu.owner, "copyLink", original);
-    assert_eq!(app.app.screen().clipboard(), Some(original));
-
-    // Document changes while menu is open: selection event carries the snapshotted URL.
-    app.app.press("recycle doc").unwrap();
-    app.app.wait_for("Recycled row with other.").unwrap();
-    app.select_ios_link_menu(secure_menu.owner, "openLink", original);
-    assert_eq!(app.app.screen().opened_urls(), [original]);
+    assert_eq!(app.app.screen().opened_urls(), [HELD_URL]);
     app.app
         .wait_for(&format!(
-            "Heard: select:copyLink:{original} | press:{original} | select:openLink:{original}"
+            "Heard: select:copyLink:{HELD_URL} | press:{HELD_URL} | select:openLink:{HELD_URL}"
         ))
         .unwrap();
+    app.app.press("unmount").unwrap();
+    app.app.settle();
+    assert!(app.menus().is_empty());
+}
+
+#[test]
+fn link_menus_take_the_apps_items_and_none_on_every_platform() {
+    let own = serde_json::json!([
+        { "id": "copyLink", "label": "Copy Address" },
+        { "id": "", "label": "Share", "items": [{ "id": "chat", "label": "In Chat" }] },
+    ]);
+    for os in [Os::Ios, Os::Android] {
+        let mut app = phone::<LinksToHold>(os);
+        app.app.wait_for("the docs").unwrap();
+        app.app.press("own items").unwrap();
+        app.app.settle();
+        if os == Os::Android {
+            app.app.long_press("the docs").unwrap();
+        }
+        let menu = app.link_menu().unwrap();
+        assert_eq!(app.prop(menu, "items"), Some(own.clone()), "{os:?}");
+        let chosen = match os {
+            Os::Ios => serde_json::json!({ "id": "chat", "url": HELD_URL }),
+            _ => serde_json::json!("chat"),
+        };
+        app.tell(menu, "select", chosen);
+        app.app
+            .wait_for(&format!("Heard: select:chat:{HELD_URL}"))
+            .unwrap();
+        app.tell(menu, "close", nsh_core::JsonValue::Null);
+
+        app.app.press("no items").unwrap();
+        app.app.settle();
+        match os {
+            Os::Ios => assert_eq!(app.prop(menu, "items"), Some(serde_json::json!([]))),
+            _ => assert!(!app.span_events("the docs").contains(EventKind::LongPress)),
+        }
+    }
+
+    let mut app = desktop::<LinksToHold>();
+    app.wait_for("the docs").unwrap();
+    app.right_click("the docs").unwrap();
+    assert_eq!(labels(&app), ["Open Link", "Copy Link"]);
+    app.close_menu().unwrap();
+    app.press("own items").unwrap();
+    app.settle();
+    app.right_click("the docs").unwrap();
+    assert_eq!(labels(&app), ["Copy Address", "Share > In Chat"]);
+    app.choose_menu_item("Share > In Chat").unwrap();
+    app.wait_for(&format!("Heard: select:chat:{HELD_URL}"))
+        .unwrap();
+    app.press("no items").unwrap();
+    app.settle();
+    app.right_click("the docs").unwrap();
+    assert!(app.menu().is_none());
 }
 
 #[component]
-fn MobileFilteredMenu() -> impl IntoElement {
-    let empty = signal(false);
+fn LinkedImagesToHold() -> impl IntoElement {
     let heard = signal(Vec::<String>::new());
-    let menu = move || {
-        if empty.get() {
-            Vec::new()
-        } else {
-            let mut web_only = TextViewMenuItem::new("openWeb").with_label("Open Web");
-            web_only.link_schemes = Some(vec!["https".into()]);
-            let mut never = TextViewMenuItem::new("never").with_label("Never");
-            never.link_schemes = Some(Vec::new());
-            let mut copy_link =
-                TextViewMenuItem::new(TextViewMenuItem::COPY_LINK).with_label("Copy Web URL");
-            copy_link.link_schemes = Some(vec!["https".into()]);
-            vec![
-                copy_link,
-                TextViewMenuItem::new(TextViewMenuItem::COPY),
-                web_only,
-                never,
-            ]
-        }
-    };
     view()
         .child(
             text_view()
-                .markdown(
-                    "Not [ftp link](ftp://b.com), check [web link](https://example.com/a), [mail link](mailto:a@b.com), and [blank](<>).",
-                )
-                .selectable(true)
-                .context_menu(menu)
+                .markdown(concat!(
+                    "See [![inline logo](https://example.com/a.png)](https://example.com/inline) ",
+                    "and ![plain pic](https://example.com/plain.png).\n\n",
+                    "[![block logo](https://example.com/b.png)](https://example.com/block)",
+                ))
                 .on_context_menu_select(move |e: &TextViewContextMenuSelectEvent| {
                     let line = format!("{}:{}", e.id, e.url.as_deref().unwrap_or("-"));
                     heard.update(|h| h.push(line));
                 }),
         )
         .child(
-            view()
-                .on_press(move |_: &PressEvent| empty.set(true))
-                .child(text("clear items")),
-        )
-        .child(text(move || format!("Heard: {}", heard.get().join(", "))))
-}
-
-#[test]
-fn mobile_link_menu_custom_items_schemes_empty_and_selection_boundaries() {
-    // Android: only matching links listen to LongPress; copy is excluded; non-matching/blank/empty
-    // leave long press to native text selection; standalone TextView links attach zero Touch listeners.
-    let mut android = start_mobile_text_view::<MobileFilteredMenu>(Os::Android);
-    android.app.wait_for("web link").unwrap();
-    assert_eq!(android.live_menu_count(), 0);
-    {
-        let seen = android.seen.lock().unwrap();
-        let para = seen
-            .texts
-            .values()
-            .find(|t| t.text.contains("web link"))
-            .expect("paragraph text");
-        let link_events = |label: &str| {
-            let start = para.text.find(label).expect("label in text") as u32;
-            para.links
-                .iter()
-                .find(|l| l.start <= start && start < l.end)
-                .expect("link span")
-                .events
-        };
-        assert!(link_events("web link").contains(EventKind::LongPress));
-        assert!(
-            !link_events("web link").contains(EventKind::Touch),
-            "standalone TextView outside ContextMenu must not attach per-link Touch listeners"
-        );
-        assert!(
-            !link_events("mail link").contains(EventKind::LongPress),
-            "non-matching scheme link must leave long press to text selection"
-        );
-        assert!(
-            !link_events("blank").contains(EventKind::LongPress),
-            "blank href link must leave long press to text selection"
-        );
-        assert!(
-            !link_events("web link").contains(EventKind::ContextMenu),
-            "Android inline link spans must not attach unused ContextMenu listeners"
-        );
-        assert!(
-            !seen
-                .events
-                .values()
-                .any(|m| m.contains(EventKind::LongPress)),
-            "TextView root must not attach LongPress (plain text keeps native selection)"
-        );
-    }
-
-    android.app.long_press("web link").unwrap();
-    assert_eq!(android.live_menu_count(), 0);
-    assert_eq!(
-        android.popup_labels(),
-        vec![
-            "https://example.com > Copy Web URL",
-            "https://example.com > Open Web",
-        ]
-    );
-    android
-        .app
-        .choose_menu_item("https://example.com > Open Web")
-        .unwrap();
-    android
-        .app
-        .wait_for("Heard: openWeb:https://example.com/a")
-        .unwrap();
-
-    // Clearing contextMenu=[] removes LongPress from all links.
-    android.app.press("clear items").unwrap();
-    android.app.settle();
-    {
-        let seen = android.seen.lock().unwrap();
-        let para = seen
-            .texts
-            .values()
-            .find(|t| t.text.contains("web link"))
-            .expect("paragraph text");
-        assert!(
-            para.links
-                .iter()
-                .all(|l| !l.events.contains(EventKind::LongPress)),
-            "contextMenu=[] must remove LongPress from all links"
-        );
-    }
-
-    // iOS: filtered items attach directly to matching link spans only; copy & non-matching schemes
-    // are excluded; clearing contextMenu=[] resets the link menu to None.
-    let mut ios = start_mobile_text_view::<MobileFilteredMenu>(Os::Ios);
-    ios.app.wait_for("web link").unwrap();
-    assert_eq!(ios.live_menu_count(), 0);
-    let web_menu = ios
-        .text_link_menu("web link")
-        .expect("matching https link carries filtered menu");
-    let shown: Vec<_> = web_menu
-        .items
-        .iter()
-        .flat_map(|items| items.iter())
-        .map(|item| (&*item.id, &*item.label))
-        .collect();
-    assert_eq!(
-        shown,
-        [("copyLink", "Copy Web URL"), ("openWeb", "Open Web")]
-    );
-    for link in ["ftp link", "mail link"] {
-        assert_eq!(
-            ios.text_link_menu(link),
-            None,
-            "a non-matching link before or after one with a menu must carry none on iOS: {link}"
-        );
-    }
-    assert_eq!(
-        ios.text_link_menu("blank"),
-        None,
-        "blank href link must carry no link menu on iOS"
-    );
-    ios.app.press("clear items").unwrap();
-    ios.app.settle();
-    assert_eq!(ios.live_menu_count(), 0);
-    assert_eq!(
-        ios.text_link_menu("web link"),
-        None,
-        "clearing contextMenu=[] on iOS must clear the link menu"
-    );
-    assert!(
-        ios.seen.lock().unwrap().texts.values().any(|t| t
-            .link_hrefs
-            .iter()
-            .any(|h| &*h.href == "https://example.com/a")),
-        "a link that lost its menu must keep where it goes"
-    );
-}
-
-#[component]
-fn MobileBuiltinLinkedImages() -> impl IntoElement {
-    let md = concat!(
-        "See [![inline logo](https://example.com/a.png)](https://example.com/inline) ",
-        "and ![plain pic](https://example.com/plain.png).\n\n",
-        "<a href=\"https://example.com/block\"><img src=\"https://example.com/b.png\" alt=\"block logo\" width=\"64\" height=\"48\" /></a>"
-    );
-    let heard = signal(Vec::<String>::new());
-    view()
-        .child(
             text_view()
-                .markdown(md)
-                .on_link_press(move |e: &TextViewLinkPressEvent| {
-                    let line = format!("link:{}", e.url);
-                    heard.update(|h| h.push(line));
-                })
-                .on_image_press(move |img: &nsh_base::text_view::Image| {
-                    let line = format!("image:{}", img.alt);
-                    heard.update(|h| h.push(line));
-                })
-                .on_context_menu_select(move |e: &TextViewContextMenuSelectEvent| {
-                    let line = format!("menu:{}:{}", e.id, e.url.as_deref().unwrap_or("-"));
-                    heard.update(|h| h.push(line));
-                }),
-        )
-        .child(text(move || format!("Heard: {}", heard.get().join(", "))))
-}
-
-#[component]
-fn MobileCustomRenderLinkedImage() -> impl IntoElement {
-    let heard = signal(Vec::<String>::new());
-    view()
-        .child(
-            text_view()
-                .markdown(
-                    "[![custom logo](https://example.com/c.png)](https://custom.example/page)",
-                )
+                .markdown("[![drawn logo](https://example.com/c.png)](https://example.com/drawn)")
+                .link_menus(Some(Vec::new()))
                 .render_image(|ctx| {
                     view()
                         .w(px(64.0))
                         .h(px(48.0))
                         .child(text(ctx.0.alt.clone()))
-                })
-                .on_context_menu_select(move |e: &TextViewContextMenuSelectEvent| {
-                    let line = format!("menu:{}:{}", e.id, e.url.as_deref().unwrap_or("-"));
-                    heard.update(|h| h.push(line));
                 }),
         )
         .child(text(move || format!("Heard: {}", heard.get().join(", "))))
 }
 
 #[test]
-fn mobile_link_menu_linked_images_builtin_and_custom_render() {
-    // Android built-in linked images (inline + block) open the popup menu on long press; plain image does not.
-    let mut android = start_mobile_text_view::<MobileBuiltinLinkedImages>(Os::Android);
-    android.app.wait_for("inline logo").unwrap();
-    assert_eq!(android.live_menu_count(), 0);
-    android.app.long_press("inline logo").unwrap();
-    assert_eq!(
-        android.popup_labels(),
-        vec![
-            "https://example.com > Open Link",
-            "https://example.com > Copy Link",
-        ]
-    );
-    android
-        .app
-        .choose_menu_item("https://example.com > Copy Link")
-        .unwrap();
-    assert_eq!(
-        android.app.screen().clipboard(),
-        Some("https://example.com/inline")
-    );
-    android
-        .app
-        .wait_for("Heard: menu:copyLink:https://example.com/inline")
-        .unwrap();
-
-    android.app.long_press("block logo").unwrap();
-    android
-        .app
-        .choose_menu_item("https://example.com > Copy Link")
-        .unwrap();
-    assert_eq!(
-        android.app.screen().clipboard(),
-        Some("https://example.com/block")
-    );
-
-    android.app.long_press("plain pic").unwrap();
-    assert!(
-        android.popup_labels().is_empty(),
-        "plain unlinked image must not open a link context menu"
-    );
-
-    // Android custom renderImage wrapper opens the link menu on long press.
-    let mut android_custom = start_mobile_text_view::<MobileCustomRenderLinkedImage>(Os::Android);
-    android_custom.app.wait_for("custom logo").unwrap();
-    android_custom.app.long_press("custom logo").unwrap();
-    assert_eq!(
-        android_custom.popup_labels(),
-        vec![
-            "https://custom.example > Open Link",
-            "https://custom.example > Copy Link",
-        ]
-    );
-    android_custom
-        .app
-        .choose_menu_item("https://custom.example > Copy Link")
-        .unwrap();
-    assert_eq!(
-        android_custom.app.screen().clipboard(),
-        Some("https://custom.example/page")
-    );
-
-    // iOS built-in and custom linked images carry both href and LinkMenu; plain image carries neither.
-    let mut ios = start_mobile_text_view::<MobileBuiltinLinkedImages>(Os::Ios);
-    ios.app.wait_for("inline logo").unwrap();
-    assert_eq!(ios.live_menu_count(), 0);
-    {
-        let seen = ios.seen.lock().unwrap();
-        let node_of = |label_text: &str| {
-            seen.labels
-                .iter()
-                .find_map(|(id, label)| (label.as_deref() == Some(label_text)).then_some(*id))
-                .unwrap_or_else(|| panic!("missing node labeled {label_text}"))
-        };
-        for (label, expected_href) in [
-            ("inline logo", "https://example.com/inline"),
-            ("block logo", "https://example.com/block"),
-        ] {
-            let id = node_of(label);
-            assert_eq!(
-                seen.hrefs.get(&id).and_then(|h| h.as_deref()),
-                Some(expected_href)
-            );
-            assert!(
-                seen.link_menus.get(&id).and_then(|m| m.as_ref()).is_some(),
-                "{label} must carry LinkMenu metadata on iOS"
-            );
-        }
-        let plain = node_of("plain pic");
-        assert_eq!(seen.hrefs.get(&plain).and_then(|h| h.as_deref()), None);
-        assert_eq!(seen.link_menus.get(&plain).and_then(|m| m.as_ref()), None);
+fn link_menus_open_on_linked_images() {
+    let mut app = phone::<LinkedImagesToHold>(Os::Android);
+    app.app.wait_for("inline logo").unwrap();
+    for (label, url) in [
+        ("inline logo", "https://example.com/inline"),
+        ("block logo", "https://example.com/block"),
+    ] {
+        app.app.long_press(label).unwrap();
+        let menu = app.link_menu().expect("a linked image has the menu");
+        app.tell(menu, "select", serde_json::json!("copyLink"));
+        app.tell(menu, "close", nsh_core::JsonValue::Null);
+        assert_eq!(app.app.screen().clipboard(), Some(url));
     }
+    app.app.long_press("plain pic").unwrap();
+    app.app.long_press("drawn logo").unwrap();
+    assert!(app.menus().is_empty(), "no link, or a view without a menu");
 
-    let mut ios_custom = start_mobile_text_view::<MobileCustomRenderLinkedImage>(Os::Ios);
-    ios_custom.app.wait_for("custom logo").unwrap();
-    assert_eq!(ios_custom.live_menu_count(), 0);
-    {
-        let seen = ios_custom.seen.lock().unwrap();
-        let id = seen
-            .labels
-            .iter()
-            .find_map(|(id, label)| (label.as_deref() == Some("custom logo")).then_some(*id))
-            .expect("custom logo wrapper");
-        assert_eq!(
-            seen.hrefs.get(&id).and_then(|h| h.as_deref()),
-            Some("https://custom.example/page")
-        );
+    let mut app = phone::<LinkedImagesToHold>(Os::Ios);
+    app.app.wait_for("inline logo").unwrap();
+    assert!(app.link_menu().is_some());
+    let seen = app.seen.lock().unwrap();
+    let mut hrefs: Vec<_> = seen.hrefs.values().map(|href| &**href).collect();
+    hrefs.sort_unstable();
+    assert_eq!(
+        hrefs,
+        ["https://example.com/block", "https://example.com/inline"],
+        "the platform finds where a held image goes"
+    );
+}
+
+#[component]
+fn LinksInContextMenus() -> impl IntoElement {
+    use nsh_base::{MenuButtonItem, context_menu, menu_item};
+    let bubble = |header: &'static str, link: &'static str| {
+        view()
+            .flex_col()
+            .child(view().h(px(24.0)).child(text(header)))
+            .child(
+                text_view()
+                    .markdown(format!("See [{link}](https://example.com/a) now."))
+                    .selectable(true),
+            )
+    };
+    view()
+        .child(
+            context_menu()
+                .items(vec![MenuButtonItem::new("reply", "Reply")])
+                .trigger(bubble("System bubble", "system link")),
+        )
+        .child(
+            context_menu()
+                .trigger(bubble("Drawn bubble", "drawn link"))
+                .child(menu_item().h(px(32.0)).child(text("Drawn reply"))),
+        )
+}
+
+#[test]
+fn a_held_link_opens_its_own_menu_inside_a_context_menu() {
+    for os in [Os::Android, Os::Ios] {
+        let mut app = phone::<LinksInContextMenus>(os);
+        app.app.wait_for("system link").unwrap();
+        let links = |app: &PhoneApp| {
+            let is_link = |id: &nsh_core::NodeId| app.prop(*id, "links").is_some();
+            app.menus().into_iter().filter(is_link).count()
+        };
+        let outer = app
+            .menus()
+            .into_iter()
+            .find(|&id| app.prop(id, "links").is_none())
+            .expect("the bubble's system menu");
+        let closed = Some(serde_json::json!(false));
+        app.app.long_press("system link").unwrap();
+        assert_eq!(app.prop(outer, "open"), closed, "{os:?}");
+        app.app.long_press("drawn link").unwrap();
         assert!(
-            seen.link_menus.get(&id).and_then(|m| m.as_ref()).is_some(),
-            "custom renderImage wrapper must carry LinkMenu metadata on iOS"
+            !app.app.screen().texts().contains(&"Drawn reply"),
+            "{os:?}: the link takes the hold"
         );
+        assert_eq!(links(&app), 2, "{os:?}: each view has its links' menu");
+        app.app.long_press("Drawn bubble").unwrap();
+        app.app.wait_for("Drawn reply").unwrap();
     }
 }
 
 #[test]
-fn mobile_blocks_keep_first_and_last_pseudo_classes() {
-    for platform in [Os::Ios, Os::Android] {
-        let mut app = start_mobile_text_view::<PlacedParagraphs>(platform);
+fn blocks_on_phones_keep_first_and_last_pseudo_classes() {
+    for os in [Os::Ios, Os::Android] {
+        let mut app = phone::<PlacedParagraphs>(os);
         app.app.wait_for("Charlie").unwrap();
         let color = |selector: &str| app.app.screen().span_style(selector).unwrap().color;
-        assert_eq!(color("text:Alpha"), Color(0x00ff_00ff), "{platform:?}");
-        assert_eq!(color("text:Bravo"), Color(0xff00_00ff), "{platform:?}");
-        assert_eq!(color("text:Charlie"), Color(0x0000_ffff), "{platform:?}");
+        assert_eq!(color("text:Alpha"), Color(0x00ff_00ff), "{os:?}");
+        assert_eq!(color("text:Bravo"), Color(0xff00_00ff), "{os:?}");
+        assert_eq!(color("text:Charlie"), Color(0x0000_ffff), "{os:?}");
     }
-}
-
-#[component]
-fn BubbleWithSystemContextMenu() -> impl IntoElement {
-    use nsh_base::{MenuButtonItem, context_menu};
-    context_menu()
-        .items(vec![MenuButtonItem::new("reply", "Reply")])
-        .trigger(
-            view()
-                .flex_col()
-                .gap(px(4.0))
-                .child(view().h(px(24.0)).child(text("Bubble header")))
-                .child(
-                    text_view()
-                        .markdown(
-                            "See [the docs](https://example.com/a) now.\n\n<a href=\"https://example.com/pic\"><img src=\"https://example.com/p.png\" alt=\"bubble pic\" width=\"64\" height=\"48\" /></a>",
-                        )
-                        .selectable(true),
-                ),
-        )
-}
-
-#[component]
-fn BubbleWithDrawnContextMenu() -> impl IntoElement {
-    use nsh_base::{context_menu, menu_item};
-    context_menu()
-        .trigger(
-            view()
-                .flex_col()
-                .gap(px(4.0))
-                .child(view().h(px(24.0)).child(text("Bubble header")))
-                .child(
-                    text_view()
-                        .markdown(
-                            "See [the docs](https://example.com/a) now.\n\n<a href=\"https://example.com/pic\"><img src=\"https://example.com/p.png\" alt=\"bubble pic\" width=\"64\" height=\"48\" /></a>",
-                        )
-                        .selectable(true),
-                ),
-        )
-        .child(menu_item().test_id("reply-item").h(px(32.0)).child(text("Reply")))
-}
-
-#[component]
-fn BubbleWithDisabledLinkMenu() -> impl IntoElement {
-    use nsh_base::{MenuButtonItem, context_menu, menu_item};
-    let use_items = os() == Os::Android;
-    let trigger = view().flex_col().child(
-        text_view()
-            .markdown("See [the docs](https://example.com/a) now")
-            .context_menu(Vec::new()),
-    );
-    if use_items {
-        context_menu()
-            .items(vec![MenuButtonItem::new("reply", "Reply")])
-            .trigger(trigger)
-            .into_element()
-    } else {
-        context_menu()
-            .trigger(trigger)
-            .child(
-                menu_item()
-                    .test_id("reply-item")
-                    .h(px(32.0))
-                    .child(text("Reply")),
-            )
-            .into_element()
-    }
-}
-
-#[test]
-fn mobile_link_menu_inside_context_menu_with_and_without_items() {
-    // 1. Android + outer ContextMenu WITH items: holding a link (text or linked image) opens ONLY
-    // the link popup menu; holding non-link bubble content opens ONLY the bubble's ContextMenu.
-    let mut android_sys = start_mobile_text_view::<BubbleWithSystemContextMenu>(Os::Android);
-    android_sys.app.wait_for("the docs").unwrap();
-    assert_eq!(
-        android_sys.live_menu_count(),
-        1,
-        "only outer ContextMenu mounted"
-    );
-    let bubble_menu = android_sys.menu_id_at(0);
-    assert_eq!(
-        android_sys.prop_of(bubble_menu, "open"),
-        Some(serde_json::json!(false))
-    );
-
-    android_sys.app.long_press("the docs").unwrap();
-    assert_eq!(android_sys.live_menu_count(), 1);
-    assert_eq!(
-        android_sys.popup_labels(),
-        vec![
-            "https://example.com > Open Link",
-            "https://example.com > Copy Link",
-        ]
-    );
-    assert_eq!(
-        android_sys.prop_of(bubble_menu, "open"),
-        Some(serde_json::json!(false)),
-        "enclosing ContextMenu with items must not open when holding a link"
-    );
-    android_sys.dismiss_popup();
-
-    // Linked image inside ContextMenu with items: still opens ONLY the link popup menu.
-    android_sys.app.long_press("bubble pic").unwrap();
-    assert_eq!(android_sys.live_menu_count(), 1);
-    assert_eq!(
-        android_sys.popup_labels(),
-        vec![
-            "https://example.com > Open Link",
-            "https://example.com > Copy Link",
-        ]
-    );
-    assert_eq!(
-        android_sys.prop_of(bubble_menu, "open"),
-        Some(serde_json::json!(false)),
-        "enclosing ContextMenu with items must not open when holding a linked image"
-    );
-    android_sys.dismiss_popup();
-
-    // Holding non-link part of the bubble opens ONLY the bubble's ContextMenu.
-    android_sys.app.long_press("Bubble header").unwrap();
-    assert!(android_sys.popup_labels().is_empty());
-    assert_eq!(
-        android_sys.prop_of(bubble_menu, "open"),
-        Some(serde_json::json!(true)),
-        "holding non-link content in bubble must open the bubble ContextMenu"
-    );
-
-    // 2. Android + outer ContextMenu WITHOUT items (drawn menu): holding a link opens ONLY the link popup.
-    let mut android_drawn = start_mobile_text_view::<BubbleWithDrawnContextMenu>(Os::Android);
-    android_drawn.app.wait_for("the docs").unwrap();
-    assert_eq!(android_drawn.live_menu_count(), 0);
-    android_drawn.app.long_press("the docs").unwrap();
-    assert_eq!(android_drawn.live_menu_count(), 0);
-    assert_eq!(
-        android_drawn.popup_labels(),
-        vec![
-            "https://example.com > Open Link",
-            "https://example.com > Copy Link",
-        ]
-    );
-    assert!(
-        !android_drawn.app.screen().texts().contains(&"Reply"),
-        "drawn outer ContextMenu must not open when holding a link on Android"
-    );
-    android_drawn.dismiss_popup();
-
-    // Linked image inside drawn ContextMenu on Android.
-    android_drawn.app.long_press("bubble pic").unwrap();
-    assert_eq!(
-        android_drawn.popup_labels(),
-        vec![
-            "https://example.com > Open Link",
-            "https://example.com > Copy Link",
-        ]
-    );
-    assert!(!android_drawn.app.screen().texts().contains(&"Reply"));
-    android_drawn.dismiss_popup();
-
-    // Holding non-link part of bubble opens the drawn ContextMenu alone.
-    android_drawn.app.long_press("Bubble header").unwrap();
-    android_drawn.app.wait_for("Reply").unwrap();
-    assert!(android_drawn.popup_labels().is_empty());
-
-    // 3. iOS + outer ContextMenu WITHOUT items (drawn menu): link claims the hold so drawn menu stays closed.
-    let mut ios_drawn = start_mobile_text_view::<BubbleWithDrawnContextMenu>(Os::Ios);
-    ios_drawn.app.wait_for("the docs").unwrap();
-    assert_eq!(
-        ios_drawn.live_menu_count(),
-        0,
-        "iOS TextView mounts zero context-menu components even inside ContextMenu"
-    );
-    assert!(ios_drawn.text_link_menu("the docs").is_some());
-    ios_drawn.app.long_press("the docs").unwrap();
-    assert!(
-        !ios_drawn.app.screen().texts().contains(&"Reply"),
-        "drawn outer ContextMenu must not open when holding a link on iOS"
-    );
-    ios_drawn.app.long_press("bubble pic").unwrap();
-    assert!(
-        !ios_drawn.app.screen().texts().contains(&"Reply"),
-        "drawn outer ContextMenu must not open when holding a linked image on iOS"
-    );
-    ios_drawn.app.long_press("Bubble header").unwrap();
-    ios_drawn.app.wait_for("Reply").unwrap();
-
-    // 4. Disabled link menu (contextMenu=[]) inside ContextMenu yields back to the enclosing ContextMenu.
-    let mut android_empty = start_mobile_text_view::<BubbleWithDisabledLinkMenu>(Os::Android);
-    android_empty.app.wait_for("the docs").unwrap();
-    let outer_empty = android_empty.menu_id_at(0);
-    android_empty.app.long_press("the docs").unwrap();
-    assert!(android_empty.popup_labels().is_empty());
-    assert_eq!(
-        android_empty.prop_of(outer_empty, "open"),
-        Some(serde_json::json!(true))
-    );
-
-    let mut ios_empty = start_mobile_text_view::<BubbleWithDisabledLinkMenu>(Os::Ios);
-    ios_empty.app.wait_for("the docs").unwrap();
-    assert_eq!(ios_empty.live_menu_count(), 0);
-    assert_eq!(ios_empty.text_link_menu("the docs"), None);
-    ios_empty.app.long_press("the docs").unwrap();
-    ios_empty.app.wait_for("Reply").unwrap();
-}
-
-#[component]
-fn DynamicMobileLinkMenu() -> impl IntoElement {
-    let md = signal(SharedString::from("Plain message without any links."));
-    let https_only = signal(false);
-    let empty_menu = signal(false);
-    let show_tv = signal(true);
-    let heard = signal(Vec::<String>::new());
-    let menu = move || {
-        if empty_menu.get() {
-            Vec::new()
-        } else if https_only.get() {
-            let mut open = TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK);
-            open.link_schemes = Some(vec!["https".into()]);
-            vec![open]
-        } else {
-            vec![
-                TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK),
-                TextViewMenuItem::new(TextViewMenuItem::COPY_LINK),
-            ]
-        }
-    };
-    view()
-        .child(when(show_tv, move || {
-            text_view()
-                .markdown(move || md.get())
-                .context_menu(menu)
-                .on_context_menu_select(move |e: &TextViewContextMenuSelectEvent| {
-                    heard.update(|h| {
-                        h.push(format!("{}:{}", e.id, e.url.as_deref().unwrap_or("-")))
-                    });
-                })
-        }))
-        .child(
-            view()
-                .on_press(move |_: &PressEvent| {
-                    md.set(SharedString::from(
-                        "Read [the docs](https://example.com/a) now.",
-                    ));
-                })
-                .child(text("add https link")),
-        )
-        .child(
-            view()
-                .on_press(move |_: &PressEvent| {
-                    md.set(SharedString::from("Email [Ada](mailto:ada@example.com)."));
-                })
-                .child(text("set mail link")),
-        )
-        .child(
-            view()
-                .on_press(move |_: &PressEvent| {
-                    md.set(SharedString::from("Plain recycled row."));
-                })
-                .child(text("clear links")),
-        )
-        .child(
-            view()
-                .on_press(move |_: &PressEvent| https_only.set(true))
-                .child(text("filter https")),
-        )
-        .child(
-            view()
-                .on_press(move |_: &PressEvent| empty_menu.set(true))
-                .child(text("disable menu")),
-        )
-        .child(
-            view()
-                .on_press(move |_: &PressEvent| show_tv.set(false))
-                .child(text("unmount tv")),
-        )
-        .child(text(move || format!("Heard: {}", heard.get().join(", "))))
-}
-
-#[test]
-fn mobile_link_menu_mounts_zero_components_and_survives_open_recycle() {
-    // Android: zero context-menu components throughout; popup opens/closes cleanly.
-    let mut android = start_mobile_text_view::<DynamicMobileLinkMenu>(Os::Android);
-    android
-        .app
-        .wait_for("Plain message without any links.")
-        .unwrap();
-    assert_eq!(android.live_menu_count(), 0);
-    android.app.press("add https link").unwrap();
-    android.app.wait_for("the docs").unwrap();
-    assert_eq!(android.live_menu_count(), 0);
-    android.app.long_press("the docs").unwrap();
-    assert_eq!(android.live_menu_count(), 0);
-    assert_eq!(
-        android.popup_labels(),
-        vec![
-            "https://example.com > Open Link",
-            "https://example.com > Copy Link",
-        ]
-    );
-    android.dismiss_popup();
-    assert!(android.popup_labels().is_empty());
-
-    // iOS: zero context-menu components throughout; the link menu tracks scheme/menu changes;
-    // owning TextView root still receives select events after a link-free document recycle.
-    let mut ios = start_mobile_text_view::<DynamicMobileLinkMenu>(Os::Ios);
-    ios.app
-        .wait_for("Plain message without any links.")
-        .unwrap();
-    assert_eq!(ios.live_menu_count(), 0);
-
-    ios.app.press("set mail link").unwrap();
-    ios.app.wait_for("Ada").unwrap();
-    assert_eq!(ios.live_menu_count(), 0);
-    assert!(ios.text_link_menu("Ada").is_some());
-    ios.app.press("filter https").unwrap();
-    ios.app.settle();
-    assert_eq!(
-        ios.text_link_menu("Ada"),
-        None,
-        "mailto link with https-only linkSchemes must clear the link menu"
-    );
-
-    ios.app.press("add https link").unwrap();
-    ios.app.wait_for("the docs").unwrap();
-    assert_eq!(ios.live_menu_count(), 0);
-    let owner = ios
-        .text_link_menu("the docs")
-        .expect("matching https link carries LinkMenu")
-        .owner;
-
-    // Recycle document to link-free while menu is open: selection event still reaches owner.
-    ios.app.press("clear links").unwrap();
-    ios.app.wait_for("Plain recycled row.").unwrap();
-    assert_eq!(ios.live_menu_count(), 0);
-    ios.select_ios_link_menu(owner, "copyLink", "https://example.com/a");
-    assert_eq!(ios.app.screen().clipboard(), Some("https://example.com/a"));
-    ios.app
-        .wait_for("Heard: copyLink:https://example.com/a")
-        .unwrap();
-
-    // Unmounting the TextView cleans up its registered iOS link-menu handler.
-    ios.app.press("unmount tv").unwrap();
-    ios.app.settle();
-    ios.select_ios_link_menu(owner, "openLink", "https://example.com/after-unmount");
-    ios.app.settle();
-    assert!(
-        ios.app.screen().opened_urls().is_empty(),
-        "stale iOS link menu event after TextView unmount must not open a URL"
-    );
-    assert!(
-        ios.app
-            .screen()
-            .id("Heard: copyLink:https://example.com/a")
-            .is_ok(),
-        "stale iOS link menu event after TextView unmount must not fire select"
-    );
-}
-
-#[component]
-fn AnnotatedCodeLinkAndStandaloneLink() -> impl IntoElement {
-    use nsh_base::text_view::{Block, CodeBlock, Document, Inline};
-    let mismatch = signal(false);
-    let empty_menu = signal(false);
-    let doc = move || {
-        let mut code = CodeBlock::new(
-            None,
-            if mismatch.get() {
-                "plain fallback"
-            } else {
-                "visit docs"
-            },
-        );
-        code.content = vec![
-            Inline::text("visit "),
-            Inline::Link {
-                url: "https://example.com/code".into(),
-                title: None,
-                content: vec![Inline::text("docs")],
-            },
-        ];
-        Document::new(vec![Block::CodeBlock(code)])
-    };
-    let menu = move || {
-        if empty_menu.get() {
-            Vec::new()
-        } else {
-            vec![
-                TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK),
-                TextViewMenuItem::new(TextViewMenuItem::COPY_LINK),
-            ]
-        }
-    };
-    view()
-        .child(text_view().document(doc).context_menu(menu))
-        .child(
-            nsh_base::link()
-                .href("https://standalone.example")
-                .child(text("standalone")),
-        )
-        .child(
-            view()
-                .on_press(move |_: &PressEvent| mismatch.set(true))
-                .child(text("break annotation")),
-        )
-        .child(
-            view()
-                .on_press(move |_: &PressEvent| empty_menu.set(true))
-                .child(text("clear menu")),
-        )
-}
-
-#[test]
-fn mobile_link_menu_ios_annotated_code_block_and_standalone_link_isolation() {
-    let mut ios = start_mobile_text_view::<AnnotatedCodeLinkAndStandaloneLink>(Os::Ios);
-    ios.app.wait_for("docs").unwrap();
-    assert_eq!(ios.live_menu_count(), 0);
-    assert!(
-        ios.text_link_menu("docs").is_some(),
-        "annotated CodeBlock link must carry LinkMenu metadata on iOS"
-    );
-    // Standalone <Link> carries href but never LinkMenu, so root NshLinkMenu never hijacks it.
-    {
-        let seen = ios.seen.lock().unwrap();
-        let standalone = seen
-            .hrefs
-            .iter()
-            .find_map(|(id, href)| {
-                (href.as_deref() == Some("https://standalone.example")).then_some(*id)
-            })
-            .expect("standalone link node");
-        assert_eq!(
-            seen.hrefs.get(&standalone).and_then(|h| h.as_deref()),
-            Some("https://standalone.example")
-        );
-        assert_eq!(
-            seen.link_menus.get(&standalone).and_then(|m| m.as_ref()),
-            None,
-            "standalone <Link> outside TextView must never carry LinkMenu metadata"
-        );
-    }
-
-    ios.app.press("clear menu").unwrap();
-    ios.app.settle();
-    assert_eq!(
-        ios.text_link_menu("docs"),
-        None,
-        "clearing contextMenu=[] on annotated CodeBlock must clear the link menu"
-    );
-
-    let mut ios_fallback = start_mobile_text_view::<AnnotatedCodeLinkAndStandaloneLink>(Os::Ios);
-    ios_fallback.app.wait_for("docs").unwrap();
-    assert!(ios_fallback.text_link_menu("docs").is_some());
-    ios_fallback.app.press("break annotation").unwrap();
-    ios_fallback.app.wait_for("plain fallback").unwrap();
-    assert_eq!(
-        ios_fallback.text_link_menu("docs"),
-        None,
-        "mismatched CodeBlock annotation falling back to plain code must clear the link menu"
-    );
 }

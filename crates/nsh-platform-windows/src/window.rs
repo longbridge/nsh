@@ -389,24 +389,24 @@ pub(crate) fn create(
 
 /// Makes a window of the app's own ([`crate::app_window`]) showing dialog
 /// root `id` of `surface`, hidden, of `kind` with `attributes` (resolved:
-/// every field set), owned by `owner`; `composed`: its content is shown by
-/// a composition of its own, see-through where the app draws nothing (no
-/// redirection bitmap). [`crate::app_window`] sizes and places it. It is
-/// not counted as one of the app's top-level windows: the surface's window
-/// still ends the app.
+/// every field set), owned by `owner`; `unredirected`: without a redirection
+/// bitmap, so only what its composition draws shows of its client area and
+/// nothing GDI draws does. Windows ignores a later change of it.
+/// [`crate::app_window`] sizes and places it. It is not counted as one of the
+/// app's top-level windows: the surface's window still ends the app.
 pub(crate) fn create_app_window(
     surface: &Rc<Surface>,
     id: NodeId,
     kind: nsh_core::desktop::WindowKind,
     attributes: &nsh_core::desktop::WindowAttributes,
     owner: Option<HWND>,
-    composed: bool,
+    unredirected: bool,
 ) -> windows::core::Result<HWND> {
     register_classes();
     let shell = crate::shell::Shell::new(kind);
     shell.merge(attributes);
     let (style, mut ex) = crate::shell::styles(kind, &shell.attrs(), owner.is_some());
-    if composed {
+    if unredirected {
         ex |= WS_EX_NOREDIRECTIONBITMAP.0;
     }
     let data = Rc::new(WindowData {
@@ -841,9 +841,10 @@ thread_local! {
 /// ([`crate::AppOptions::background`], `nsh test`'s apps): its windows show
 /// without activating and nothing activates them (no `SetForegroundWindow`,
 /// no `SetFocus`, which activates the window it focuses), so the keyboard
-/// stays with the app the user works in. The window that would have the
-/// keyboard is kept here: the app sees it as focused (its state, its
-/// focused field's caret), and the test agent's keys go to it.
+/// stays with the app the user works in. Windows still activates a window the
+/// app maximizes or restores. The window that would have the keyboard is
+/// kept here: the app sees it as focused (its state, its focused field's
+/// caret), and the test agent's keys go to it.
 pub(crate) fn run_in_background() {
     BACKGROUND.set(true);
 }
@@ -1126,6 +1127,20 @@ pub(crate) fn fill(hwnd: HWND, color: nsh_core::Color) {
         }
         let _ = DeleteObject(brush.into());
     }
+}
+
+/// Clears the client area of a window whose frame is extended over it: GDI's
+/// black has no alpha, so the system backdrop shows there.
+pub(crate) fn fill_clear(hwnd: HWND) {
+    fill(hwnd, nsh_core::Color(0x0000_00ff));
+}
+
+/// Whether the window was made without a redirection bitmap: what GDI draws
+/// in it, its menu bar too, does not show.
+pub(crate) fn is_unredirected(hwnd: HWND) -> bool {
+    // SAFETY: a plain query on a handle.
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    ex & WS_EX_NOREDIRECTIONBITMAP.0 != 0
 }
 
 /// Asks for `WM_PAINT`.
@@ -4178,13 +4193,19 @@ mod tests {
     fn pump_for(ms: u64) {
         let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
         let mut msg = MSG::default();
-        while std::time::Instant::now() < until {
+        loop {
+            // Read before the queue: on a busy machine the sleep below can
+            // take the whole wait, and a timer due by then still has to run.
+            let last = std::time::Instant::now() >= until;
             // SAFETY: the test thread's own queue.
             unsafe {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+            }
+            if last {
+                break;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }

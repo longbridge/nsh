@@ -424,6 +424,7 @@ impl<M: TextEngine> Core<M> {
             || node.hidden_in_text
             || node.list.as_ref().is_some_and(|l| l.parent)
             || node.has_overlay_props()
+            || node.content_from_right()
             || node.rare().selection_margins != (Points::ZERO, Points::ZERO)
         {
             flags |= dirty::VIEW_PROPS;
@@ -879,10 +880,12 @@ impl<M: TextEngine> Core<M> {
                         .caret_color
                         .or(node.text_style.caret_color)
                         .or(class.and_then(|c| c.caret_color));
-                    config.style = scaled(
-                        self.inherited_text_style(key).inherit(&node.text_style),
-                        node.rare().paragraph.font_multiplier(self.font_scale),
-                    );
+                    let style = self.inherited_text_style(key).inherit(&node.text_style);
+                    let multiplier = node
+                        .rare()
+                        .paragraph
+                        .font_multiplier(&self.font_scaling, style.font_size);
+                    config.style = scaled(style, multiplier);
                     config.align = directed_align(
                         node.text_style.text_align.unwrap_or_default(),
                         node.rtl && !node.text_style.text_align_physical,

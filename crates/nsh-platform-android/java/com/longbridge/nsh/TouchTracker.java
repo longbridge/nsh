@@ -14,7 +14,8 @@ import java.util.ArrayList;
  * also shows the pressed style and ripple of views that have one but no
  * press handler, so they never take the click from the view around them
  * that handles it. A finger is tracked when the view under it, or one
- * around it, listens to touches.
+ * around it, listens to touches. The pan of a `panActivation` with an edge
+ * is decided here for the others too, so the scroll views inside wait for it.
  */
 final class TouchTracker {
     private static int nextId;
@@ -39,6 +40,8 @@ final class TouchTracker {
     private int gateId, gatePointer, gateState = 2;
     private float[] gateOffsets;
     private float gateX, gateY;
+    /** The scroll views inside an edge pan, along its axis, that wait for the gate to decide. */
+    private final ArrayList<ScrollBox> waiting = new ArrayList<>();
 
     private static final class Tracked {
         int pointer, id, target;
@@ -79,16 +82,25 @@ final class TouchTracker {
             case MotionEvent.ACTION_POINTER_DOWN: {
                 if (action == MotionEvent.ACTION_DOWN) {
                     tracked.clear();
-                    mounter.touchDown(e.getRawX(), e.getRawY());
+                    endGate();
+                    mounter.touchDown(e.getRawX(), e.getRawY(), e.getDownTime());
+                } else {
+                    // Two fingers may zoom or scroll what is under them: nothing waits for an edge pan then.
+                    if (tracked.isEmpty() && gateState == 0) endGate();
+                    stopWaiting();
                 }
-                if (mounter.touchListeners == 0) return observing;
                 int i = e.getActionIndex();
-                Tracked t = hit(e.getX(i), e.getY(i));
-                if (t == null) return observing;
+                Tracked t = mounter.touchListeners == 0 ? null : hit(e.getX(i), e.getY(i));
+                if (t == null) {
+                    if (action == MotionEvent.ACTION_DOWN && mounter.hasPanActivations()) {
+                        findGate(deepest(root, e.getX(), e.getY()), false, e);
+                    }
+                    return observing;
+                }
                 t.pointer = e.getPointerId(i);
                 t.id = nextId++;
                 tracked.add(t);
-                if (action == MotionEvent.ACTION_DOWN) findGate(t, e.getX(i), e.getY(i), e.getRawX(), e.getRawY());
+                if (action == MotionEvent.ACTION_DOWN) findGate(t.view, true, e);
                 update(e);
                 report(0, new int[] {t.id}, true, -1, e.getEventTime());
                 return true;
@@ -96,7 +108,12 @@ final class TouchTracker {
             case MotionEvent.ACTION_MOVE: {
                 mounter.touchMoved(e.getRawX(), e.getRawY(),
                         android.view.ViewConfiguration.get(root.getContext()).getScaledTouchSlop());
-                if (tracked.isEmpty()) return false;
+                if (tracked.isEmpty()) {
+                    // A view around took the touch: the pan can no longer start.
+                    if (gateState == 0 && gate instanceof Box && !((Box) gate).took(e.getDownTime())) endGate();
+                    decideGate(e);
+                    return false;
+                }
                 if (!update(e)) return false;
                 int[] all = new int[tracked.size()];
                 for (int i = 0; i < all.length; i++) all[i] = tracked.get(i).id;
@@ -117,7 +134,9 @@ final class TouchTracker {
                     tracked.remove(i);
                     break;
                 }
-                if (tracked.isEmpty()) endGate();
+                // Its finger lifted: an undecided gate is over, an activated one lasts until no finger is tracked.
+                boolean gone = pointer == gatePointer || e.findPointerIndex(gatePointer) < 0;
+                if (action == MotionEvent.ACTION_UP || gone && (gateState == 0 || tracked.isEmpty())) endGate();
                 return false;
             }
             case MotionEvent.ACTION_CANCEL:
@@ -227,7 +246,10 @@ final class TouchTracker {
     /** A native gesture took the touches: JS gets a cancel and no more of them. */
     void cancelAll() {
         cancelFeedback();
-        if (tracked.isEmpty()) return;
+        if (tracked.isEmpty()) {
+            endGate();
+            return;
+        }
         int[] all = new int[tracked.size()];
         for (int i = 0; i < all.length; i++) all[i] = tracked.get(i).id;
         // No event: the cancel is now (a native gesture took the touches).
@@ -236,21 +258,27 @@ final class TouchTracker {
         endGate();
     }
 
-    /** The view with a `panActivation` around the first finger's target, if any, that a finger going down at the
-     * screen point ({@code rawX}, {@code rawY}) may start. */
-    private void findGate(Tracked t, float x, float y, float rawX, float rawY) {
+    /**
+     * The view with a `panActivation` around {@code target}, the view under the first finger, that a finger going
+     * down as {@code e} says may start. Of a finger that is not {@code tracked}, only an edge pan: its own native pan
+     * decides any other (`Box.panStarts`), after the scroll views inside.
+     */
+    private void findGate(View target, boolean tracked, MotionEvent e) {
         endGate();
-        for (View v = t.view; v != null; ) {
-            if (v instanceof Node) {
+        for (View v = target; v != null; ) {
+            // Not the box that clips a shadowed view's children, which has the view's id: the pan is the view's own.
+            if (v instanceof Node && !(v instanceof Box && ((Box) v).contentWrapper)) {
                 float[] offsets = mounter.panActivation(((Node) v).nodeId());
-                if (offsets != null && startsAt(offsets, v, rawX, rawY, mounter.density)) {
+                if (offsets != null && (offsets[5] >= 0 ? followed(v, tracked) : tracked)
+                        && startsAt(offsets, v, e.getRawX(), e.getRawY(), mounter.density)) {
                     gate = v;
                     gateId = ((Node) v).nodeId();
                     gateOffsets = offsets;
-                    gatePointer = t.pointer;
-                    gateX = x;
-                    gateY = y;
+                    gatePointer = e.getPointerId(0);
+                    gateX = e.getX();
+                    gateY = e.getY();
                     gateState = 0;
+                    if (offsets[5] >= 0) waitInside(target);
                     return;
                 }
             }
@@ -258,6 +286,34 @@ final class TouchTracker {
             ViewParent p = v.getParent();
             v = p instanceof View ? (View) p : null;
         }
+    }
+
+    /**
+     * Whether a pan or a responder of {@code v} follows its `panActivation` (`nsh_core::input::gate_activation`):
+     * without one (a drawer with its pan off) the views inside keep the drags. No responder hears a finger that is
+     * not {@code tracked}.
+     */
+    private boolean followed(View v, boolean tracked) {
+        return tracked && mounter.wants(((Node) v).nodeId(), Native.TOUCH) || v instanceof Box && ((Box) v).pannable();
+    }
+
+    /**
+     * Makes the scroll views from {@code target} up to the gate that scroll along its axis wait: they start past the
+     * touch slop, before the pan's offset, and would take the drags from the edge.
+     */
+    private void waitInside(View target) {
+        boolean horizontal = axis(gateOffsets) == 1;
+        for (View v = target; v != gate; v = (View) v.getParent()) {
+            if (v instanceof ScrollBox && ((ScrollBox) v).scrollsAlong(horizontal)) {
+                ((ScrollBox) v).gateWaits = true;
+                waiting.add((ScrollBox) v);
+            }
+        }
+    }
+
+    private void stopWaiting() {
+        for (int i = 0; i < waiting.size(); i++) waiting.get(i).gateWaits = false;
+        waiting.clear();
     }
 
     /**
@@ -271,13 +327,39 @@ final class TouchTracker {
         float d = mounter.density;
         Boolean decision = decideActivation(gateOffsets, (e.getX(i) - gateX) / d, (e.getY(i) - gateY) / d);
         if (decision == null) return -1;
-        if (!decision) {
+        if (decision) for (int w = 0; w < waiting.size(); w++) waiting.get(w).comeToRest();
+        // They see this move: blocked if the pan activated, else free to scroll for the whole drag.
+        stopWaiting();
+        if (!decision || innerScrollTakes(e, i)) {
             gateState = 2;
             return -1;
         }
         gateState = 1;
         mounter.gateBlock(gate);
         return gateId;
+    }
+
+    /**
+     * Whether the drag about to activate the gate's pan stays with a scroll view inside it. A quick finger can pass
+     * the pan's offset in the same move as a scroll view's touch slop: one that can still move for the drag keeps it,
+     * as it does when a slower finger lets it start first. Not one across the pan's one axis (a vertical list in a
+     * sideways pan): it has only the drags the pan fails on. An edge pan has the drags from its edge ({@link #waitInside}).
+     */
+    private boolean innerScrollTakes(MotionEvent e, int pointer) {
+        if (gateOffsets[5] >= 0) return false;
+        float dx = e.getX(pointer) - gateX, dy = e.getY(pointer) - gateY;
+        int axis = axis(gateOffsets);
+        if (axis != 0 && (axis == 1) != (Math.abs(dx) > Math.abs(dy))) return false;
+        return Box.scrollTakes(gate, e.getDownTime(), dx, dy);
+    }
+
+    /** `PanActivation::axis`: the one axis the pan of a `panActivation` is for, 1 horizontal, 2 vertical; 0 either. */
+    static int axis(float[] a) {
+        int way = (int) a[4];
+        if (way >= 0) return way <= 1 ? 1 : 2;
+        boolean x = !Float.isNaN(a[0]) || !Float.isNaN(a[3]);
+        boolean y = !Float.isNaN(a[1]) || !Float.isNaN(a[2]);
+        return x == y ? 0 : x ? 1 : 2;
     }
 
     /**
@@ -341,6 +423,7 @@ final class TouchTracker {
     }
 
     private void endGate() {
+        stopWaiting();
         if (gateState == 1) mounter.gateRelease();
         gate = null;
         gateOffsets = null;

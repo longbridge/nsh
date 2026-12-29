@@ -520,6 +520,7 @@ impl<M: TextEngine> Core<M> {
                 .root
                 .as_ref()
                 .is_some_and(|r| r.held);
+        self.list_motion.taken_from = None;
         if old_parent != NO_KEY {
             self.unlink_inner(
                 child,
@@ -823,6 +824,9 @@ impl<M: TextEngine> Core<M> {
             self.nodes[key as usize].dirty &= !(dirty::SCREEN | dirty::SCREEN_ANIMATION);
         }
         self.note_departure(key);
+        if !self.lists.is_empty() {
+            self.note_taken_out(key);
+        }
         self.unlink_inner(key, emit_remove, false, true)
     }
 
@@ -938,10 +942,8 @@ impl<M: TextEngine> Core<M> {
         if !defer {
             self.queue_spacing(parent, NO_KEY, None);
         }
-        if self.pointer_none_classes > 0 && self.pointer_region(parent).is_some() {
-            // It no longer inherits the region's `none`.
-            self.pointer_pending.push(key);
-            self.pointer_events_moved(parent);
+        if self.pointer_none_classes > 0 {
+            self.pointer_events_left(parent, key);
         }
         self.groups_changed(key, parent);
         self.status_bars_moved |= !self.status_bar_nodes.is_empty();

@@ -259,6 +259,22 @@ pub(super) struct FrameGeometry {
     pub(super) selection_margins: (Points, Points),
 }
 
+/// The size [`rounded`] gives a layout root of `size` at `at`.
+pub(super) fn rounded_size(
+    at: taffy::Point<f32>,
+    size: taffy::Size<f32>,
+    ratio: taffy::Size<f32>,
+) -> taffy::Size<f32> {
+    let extent = |at, length, ratio: f32| {
+        let (start, end) = edges(at, length, ratio);
+        ((end - start) / f64::from(ratio)) as f32
+    };
+    taffy::Size {
+        width: extent(at.x, size.width, ratio.width),
+        height: extent(at.y, size.height, ratio.height),
+    }
+}
+
 /// `layout` rounded as Taffy's rounding pass (`taffy::round_layout`) rounds
 /// it, to device pixels of `ratio` pixels per point on each axis
 /// ([`round`]; on a grid surface a Cell is a pixel: [`terminal_layout::Grid::ratio`]),
@@ -658,13 +674,16 @@ pub(super) fn fitted<M: TextEngine>(
         return (Arc::new(t), prepared);
     }
     let own = prepared_of(engine, cache, cx);
+    // Rounding the edges of a box to device pixels can cost it almost a
+    // pixel. The limit below is measured, not rounded, and needs none.
+    let height_slack = Points(FIT_SLACK.0.max(1.0 / cache.pixel_ratio()));
     let (text, alignments, options) = (&cx.text, &cx.alignments, &cx.options);
     let mut prepare = |t: &AttributedText| {
         cache.prepares += 1;
         Rc::new(engine.prepare_with(t, alignments, options))
     };
     let in_box = |all: Size<Points>| {
-        all.height <= size.height + FIT_SLACK && all.width <= size.width + FIT_SLACK
+        all.height <= size.height + height_slack && all.width <= size.width + FIT_SLACK
     };
 
     // Without its limit, the text must be no taller than with it (nothing
