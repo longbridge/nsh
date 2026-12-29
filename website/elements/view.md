@@ -231,12 +231,9 @@ named after the file next to it, or `image-<n>` when there is none. Readable fil
 picture next to it, the drag drops its `uris` as above. A drag that promises files drops those files instead of its
 pictures.
 
-On Win32, a drag that carries a picture as image data (`PNG`, `image/png`, `JPEG`, `image/jpeg`, `image/gif`,
-`image/webp`, `CF_DIBV5` or `CF_DIB`) is taken too, either alone or beside an unreadable local file path.
-`onFileDragEnter` gives `uris: []` with the picture's MIME type without reading its bytes, and `onFileDrop` gives
-`uris: []` and the image in `files`, with `pagePosition`. Encoded images keep their type except BMP and TIFF, which
-become PNG; `CF_DIBV5` and `CF_DIB` become PNG as well. The image is named after the unreadable file next to it, or
-`image-1.<ext>` when there is none. When a drag carries readable local files, it drops their `uris` as above.
+On Win32, Native Shell accepts promised virtual files (`FileGroupDescriptorW` or `FileGroupDescriptor` with `FileContents`), such as mail attachments or entries dragged from an archive. Because these files are read only on release, `onFileDragEnter` gives empty `uris` and `mimeTypes`. `onFileDrop` delivers `uris: []`, the files in `files` (each with `file`, `name`, `type`, `size` and `status`), `mimeTypes`, `pagePosition` and `modifiers`. Directory entries are skipped, and files larger than the 512 MiB limit report `status: "tooLarge"` without reading their bytes.
+
+On Win32, Native Shell also accepts pictures dragged as image data (`PNG`, `image/png`, `JPEG`, `image/jpeg`, `image/gif`, `image/webp`, `CF_DIBV5` or `CF_DIB`), either alone or beside an unreadable local file path. `onFileDragEnter` gives `uris: []` with the picture's MIME type without reading its bytes, and `onFileDrop` gives `uris: []` and the image in `files`, with `pagePosition`. Encoded images keep their type except BMP and TIFF, which become PNG. `CF_DIBV5` and `CF_DIB` become PNG as well. The image is named after the unreadable file next to it, or `image-1.<ext>` when there is none. Readable local files take precedence over promised files and image data, and promised files take precedence over image data.
 
 On iOS (and iPadOS), a view with `onFileDrop` takes the files of a drag, such as images and documents dragged from Photos,
 Files, Safari or the app's own web views. The closest view
@@ -263,9 +260,8 @@ absolute `http:` and `https:` URLs with a host qualify as links. Native Shell ig
 image data) and a URL, it arrives as that file only. Separate items in the same drag each arrive in their own field, in
 the drag's order. macOS (AppKit), Linux (GTK), Windows (Win32) and the Web deliver links (`links` is empty on iOS,
 Android and the GPUI backend for now). On Win32, local `file:` links dragged from a browser arrive in `uris` alongside
-`CF_HDROP` drops, and pictures dragged as image data arrive in `files`. On Linux, an image dragged out of a browser
-arrives as its link; on Windows, an image offered only as promised file contents arrives as its link. On
-the Web and Windows, a drag carrying files delivers files only. Browsers also withhold drag data until the drop, so
+`CF_HDROP` drops. Promised virtual files and pictures dragged as image data arrive in `files`. On Linux, an image
+dragged out of a browser arrives as its link. On the Web and Windows, a drag carrying files delivers files only. Browsers also withhold drag data until the drop, so
 `onFileDragEnter` reports an empty `links` array on the Web.
 
 `onFileDragOver` tells where the drag is in the destination (`position`) and which modifier keys are held

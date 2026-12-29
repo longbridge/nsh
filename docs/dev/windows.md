@@ -906,19 +906,37 @@ ends when the last destination disappears or the surface stops.
 `DragEnter` reads and retains the `CF_HDROP` filename list (not file contents)
 for `onFileDragEnter`, keeping `QueryGetData` eligibility when `CF_HDROP` fails
 to render at entry and reporting no URL while `CF_HDROP` is offered (unless
-`CF_HDROP` yields no readable path and an inline image format is also offered).
-Moves between destinations reuse the retained offer. `onFileDragOver` and the
-drop's `modifiers` come from the callbacks' `grfKeyState` (`MK_ALT` shares its
-bit with the mouse messages' `MK_XBUTTON1`), the Windows key from
-`GetAsyncKeyState`. When `CF_HDROP` is not
-offered at entry, or yields no readable local file at drop, `DragEnter` and
-`Drop` check `UniformResourceLocatorW` (`CFSTR_INETURLW`, NUL-terminated
-UTF-16) with fallback to `UniformResourceLocator` (`CFSTR_INETURLA`,
-NUL-terminated ANSI), bounded to `MAX_URL_LEN` characters plus NUL. Local
-`file:` URLs (empty or `localhost` host only; remote UNC/SMB hosts are rejected)
-are canonicalized to absolute `file:` URIs and delivered in `uris` alongside
-`CF_HDROP` drags. When no readable local file is offered, encoded image formats
-(`PNG`, `image/png`, `JPEG`, `image/jpeg`, `image/gif`, `image/webp` over
+`CF_HDROP` yields no readable path and promised files or an inline image format
+are also offered). Moves between destinations reuse the retained offer.
+`onFileDragOver` and the drop's `modifiers` come from the callbacks'
+`grfKeyState` (`MK_ALT` shares its bit with the mouse messages' `MK_XBUTTON1`),
+the Windows key from `GetAsyncKeyState`. When `CF_HDROP` is not offered at
+entry, or yields no readable local file at drop, `DragEnter` and `Drop` check
+`UniformResourceLocatorW` (`CFSTR_INETURLW`, NUL-terminated UTF-16) with
+fallback to `UniformResourceLocator` (`CFSTR_INETURLA`, NUL-terminated ANSI),
+bounded to `MAX_URL_LEN` characters plus NUL. Local `file:` URLs (empty or
+`localhost` host only; remote UNC/SMB hosts are rejected) are canonicalized to
+absolute `file:` URIs and delivered in `uris` alongside `CF_HDROP` drags. When
+no readable local file is offered, OLE virtual/promised files advertised via
+`CFSTR_FILEDESCRIPTORW` (with `CFSTR_FILEDESCRIPTORA` fallback) and
+`CFSTR_FILECONTENTS` take precedence over inline images and web links:
+`DragEnter` probes descriptor and contents availability via `QueryGetData` only
+(checking `lindex` `0` and `-1` across `TYMED_ISTREAM`, `TYMED_HGLOBAL` and
+`TYMED_FILE`, never calling `GetData`), reporting empty `uris` and `mimeTypes`
+on entry. On `Drop`, all COM reads (`IDataObject::GetData`, `IStream::Read`,
+`GlobalLock`/`GlobalUnlock`, `ReleaseStgMedium`) run on the UI thread:
+descriptors are bounds-checked against `GlobalSize` with checked arithmetic and
+capped at `FilePickRequest::new(true, 0).limit`, directory entries
+(`FD_ATTRIBUTES` with `FILE_ATTRIBUTE_DIRECTORY`) are skipped, `cFileName` is
+sanitized to a safe basename, single-item (`cItems == 1`) requests fall back
+from `lindex = 0` to `-1`, `FD_FILESIZE` exceeding `MAX_PICKED_FILE_BYTES`
+records `PickedStatus::TooLarge` without requesting `CFSTR_FILECONTENTS`, and
+stream/`HGLOBAL`/`TYMED_FILE` reads enforce `MAX_PICKED_FILE_BYTES` without
+unbounded copies before delivering `EventPayload::FileContents` via
+`finish_files`. If promised files are corrupt, empty/all-directories, or all
+fail to read, the drop falls back to inline image data, then to unreadable local
+URIs or a valid web link. For inline images, encoded image formats (`PNG`,
+`image/png`, `JPEG`, `image/jpeg`, `image/gif`, `image/webp` over
 `TYMED_HGLOBAL` or `TYMED_ISTREAM`) and `CF_DIBV5` / `CF_DIB` (`TYMED_HGLOBAL`,
 converted to PNG via WIC off the UI thread) are accepted and delivered in
 `files` as `EventPayload::FileContents`, bounded to `MAX_PICKED_FILE_BYTES`;
@@ -927,19 +945,19 @@ availability (`QueryGetData`) for image formats without reading their data, and
 takes precedence over `http:`/`https:` web links filtered through
 `nsh_core::platform::web_link` (plain-text formats are ignored, and an
 unreadable or rejected URL does not accept the drag). When an inline image
-format cannot be decoded on drop, a valid web link on the same drag is used as
-a fallback. An unreadable single-file `CF_HDROP` or `file:` URL paired with
-inline image data names the dropped image after that file's stem; otherwise it
-is named `image-1.<ext>`. Normal drags with readable files and no image format
-do not probe disk. NSH does not read `FILEDESCRIPTOR`/`FILECONTENTS` on Windows.
-Enter and over callbacks convert screen pixels to client points and use
-retained view hit testing, stopping at a modal root. Eligible targets
-advertise Copy. Drop releases every storage medium with `ReleaseStgMedium`;
-local-only drags keep `EventPayload::FileDrop` / `EventPayload::FileDropAt`,
-while drags with links or image contents send `EventPayload::FileContents` (with
-`pagePosition` on drop). Leave, drop, disablement and deletion clear the active
-destination. Applications decide what to do with the URLs or image bytes;
-receiving a drop does not itself open or transfer a file.
+format cannot be decoded or converted to PNG on drop, unreadable local URIs or a
+valid web link on the same drag are preserved as fallbacks. An unreadable
+single-file `CF_HDROP` or `file:` URL paired with inline image data names the
+dropped image after that file's stem; otherwise it is named `image-1.<ext>`.
+Normal drags with readable files and no promised or image format do not probe
+disk. Enter and over callbacks convert screen pixels to client points and use
+retained view hit testing, stopping at a modal root. Eligible targets advertise
+Copy. Drop releases every storage medium with `ReleaseStgMedium`; local-only
+drags keep `EventPayload::FileDrop` / `EventPayload::FileDropAt`, while drags
+with promised files, links or image contents send `EventPayload::FileContents`
+(with `pagePosition` on drop). Leave, drop, disablement and deletion clear the
+active destination. Applications decide what to do with the URLs or dropped file
+bytes; receiving a drop does not itself open or transfer a file.
 
 This implementation still needs compilation and Explorer drag verification on
 Windows, including target switching, cancellation, modal isolation, directories
