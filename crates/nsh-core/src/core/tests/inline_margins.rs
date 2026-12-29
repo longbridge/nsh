@@ -202,22 +202,27 @@ fn vertical_margins_make_the_line_taller() {
 /// From right to left `ms-*` is the margin on the right.
 #[test]
 fn logical_margins_follow_the_direction() {
-    let at = |around: &str, margin: &str| {
-        let (_, batch) = paragraph(
+    let at = |direction: &str, margin: &str| {
+        let (mut c, mut batch) = paragraph(
             FakeEngine::default(),
-            around,
+            "",
             "",
             "ab",
             &format!("w-5 h-3 {margin}"),
             "",
         );
+        if direction == "rtl" {
+            let rtl = [("direction", StyleValue::Str("rtl"))];
+            apply(&mut c, vec![style_op(1000, &rtl)]);
+            batch.items.extend(settled(&mut c).items);
+        }
         (frame(&batch, VIEW).0, kept(&batch).0)
     };
-    let (ltr, _) = at("", "");
-    let (rtl, _) = at("[direction:rtl]", "");
-    assert_eq!(at("", "ms-2 me-4"), (ltr + 8.0, 44.0));
-    assert_eq!(at("[direction:rtl]", "ms-2 me-4"), (rtl + 16.0, 44.0));
-    assert_eq!(at("[direction:rtl]", "ml-2 mr-4"), (rtl + 8.0, 44.0));
+    let (ltr, _) = at("ltr", "");
+    let (rtl, _) = at("rtl", "");
+    assert_eq!(at("ltr", "ms-2 me-4"), (ltr + 8.0, 44.0));
+    assert_eq!(at("rtl", "ms-2 me-4"), (rtl + 16.0, 44.0));
+    assert_eq!(at("rtl", "ml-2 mr-4"), (rtl + 8.0, 44.0));
 }
 
 /// A margin that moves from one side to the other leaves the text as it is

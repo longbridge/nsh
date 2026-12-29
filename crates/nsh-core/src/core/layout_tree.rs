@@ -1608,9 +1608,20 @@ impl<C> LayoutTree<C> {
         Some(restyled)
     }
 
-    /// Whether the box of `node` has percentages of the width around it.
-    pub(crate) fn reads_width(&self, node: NodeId) -> bool {
-        self.nodes[key(node)].reads_parent.width
+    /// What laying out `node`, a view in a line of text, asks of it.
+    #[inline]
+    pub(crate) fn inline_box(&self, node: NodeId) -> InlineBox<'_> {
+        let n = &self.nodes[key(node)];
+        let margined = if n.holder {
+            &self.nodes[key(self.laid_out(node))]
+        } else {
+            n
+        };
+        InlineBox {
+            style: &n.style,
+            has_margin: margined.style.margin != Rect::zero(),
+            reads_width: n.reads_parent.width,
+        }
     }
 
     /// The margin of the box of `node`, a view in a line of text, in that
@@ -1642,6 +1653,7 @@ impl<C> LayoutTree<C> {
 
     /// Keeps `margin` ([`Self::inline_margin`]) as that of `node`'s last
     /// layout, in place of what laying it out as a root made of it.
+    #[inline(never)]
     pub(crate) fn set_inline_margin(&mut self, node: NodeId, margin: Rect<f32>) {
         let layout = *self.unrounded_layout(node);
         self.set_unrounded(node, Layout { margin, ..layout });
@@ -1727,6 +1739,16 @@ impl<C> LayoutTree<C> {
         n.measured = None;
         n.cache.clear_measures();
     }
+}
+
+/// A view in a line of text ([`LayoutTree::inline_box`]).
+pub(crate) struct InlineBox<'a> {
+    pub(crate) style: &'a Style,
+    /// Its box sets a margin. One that sets none has a zero one in its
+    /// layout too.
+    pub(crate) has_margin: bool,
+    /// It has percentages of the width around it.
+    pub(crate) reads_width: bool,
 }
 
 /// A node that is laid out with another style than its own, which is kept

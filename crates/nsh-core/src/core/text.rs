@@ -727,14 +727,15 @@ impl<M: TextEngine> Core<M> {
                 // An attachment, laid out by `update_attachments`.
                 _ => {
                     if let Some(l) = child.layout {
-                        let size = self.rounded_layout(l).size;
-                        let margin = self.layout.unrounded_layout(l).margin;
+                        let (size, margin) = self.attachment_box(l);
                         let in_line = parts.in_line.next().expect("attachment of the text");
                         debug_assert_eq!(in_line.key, c);
-                        if in_line.baseline.is_some() {
+                        if let Some(baseline) = in_line.baseline {
+                            // From the top of its margin box.
+                            let baseline = baseline + Points(margin.top);
                             parts
                                 .alignments
-                                .set_baseline(out.len_utf16(), in_line.baseline);
+                                .set_baseline(out.len_utf16(), Some(baseline));
                         }
                         let align = self.attachment_align(in_line);
                         if let Some(copy) = self.attachment_copy_text(in_line) {
@@ -837,8 +838,8 @@ impl<M: TextEngine> Core<M> {
     /// [`Core::update_attachments`], as CSS stands an `inline-block` or
     /// `inline-flex` box on the baseline of its first line box. One with
     /// no text in it (an image, a box), or whose engine knows no
-    /// baselines, stands on its bottom edge, as a replaced box. Both are of
-    /// its margin box, which is what its line keeps for it.
+    /// baselines, stands on its bottom edge, as a replaced box: that of its
+    /// margin box, which is what its line keeps for it.
     fn attachments_in_line(&mut self, attached: &[Key]) -> Vec<InLine> {
         let mut in_line = Vec::with_capacity(attached.len());
         for &key in attached {
@@ -849,10 +850,7 @@ impl<M: TextEngine> Core<M> {
             };
             let align = self.attachment_align(&a);
             if align == VerticalAlign::Baseline || is_baseline_shift(align) {
-                a.baseline = self.first_text_baseline(key, true).map(|baseline| {
-                    let layout = self.nodes[key as usize].layout.expect("laid out");
-                    baseline + Points(self.layout.unrounded_layout(layout).margin.top)
-                });
+                a.baseline = self.first_text_baseline(key, true);
             }
             in_line.push(a);
         }
@@ -1056,14 +1054,14 @@ impl<M: TextEngine> Core<M> {
             let Some(layout) = self.nodes[a as usize].layout else {
                 continue;
             };
-            let placed = |l: &taffy::Layout| (l.location, l.size, l.margin);
+            let placed = |l: &taffy::Layout| (l.location, l.size);
             let before = placed(self.layout.unrounded_layout(layout));
-            let shares = self.layout_attachment(a, layout, Some(width));
+            let laid = self.layout_attachment(a, layout, Some(width));
             let now = placed(self.layout.unrounded_layout(layout));
-            let size = |(at, size, _)| rounded_size(at, size, ratio);
-            if now != before && (now.2 != before.2 || size(now) != size(before)) {
+            let size = |(at, size)| rounded_size(at, size, ratio);
+            if laid.margins_changed || now != before && size(now) != size(before) {
                 resized = true;
-            } else if shares && self.layout.stale(layout) {
+            } else if laid.shares && self.layout.stale(layout) {
                 moved = true;
             } else {
                 // The same size lays its content out as before.
@@ -1089,18 +1087,25 @@ impl<M: TextEngine> Core<M> {
         let mut attached = Vec::new();
         self.attachments_of(key, &mut attached);
         let now = self.attachments_in_line(&attached);
-        let built = self.text_cx(layout).alignments.baselines();
-        !now.into_iter().filter_map(|a| a.baseline).eq(built)
+        let now: Vec<_> = now
+            .into_iter()
+            .filter_map(|a| {
+                let layout = self.nodes[a.key as usize].layout?;
+                let top = self.layout.unrounded_layout(layout).margin.top;
+                Some(a.baseline? + Points(top))
+            })
+            .collect();
+        !now.into_iter()
+            .eq(self.text_cx(layout).alignments.baselines())
     }
 
     /// Lays out attachment `key` in its text's content width `width`, which
     /// the percentages of the view it shows are of
     /// ([`Self::attachment_content`]): boxes that only wrap that one are as
     /// wide as it is, so of their width a percentage would be nothing.
-    /// Returns whether there are such percentages, of its own or of that view:
-    /// it can then keep its size in another width and still move its content,
-    /// as with a padding that is one.
-    fn layout_attachment(&mut self, key: Key, layout: LayoutId, width: Option<f32>) -> bool {
+    fn layout_attachment(&mut self, key: Key, layout: LayoutId, width: Option<f32>) -> LaidOut {
+        use taffy::MaybeResolve;
+
         let (mut held, mut restyled) = (false, None);
         if let Some(width) = width
             && let Some(content) = self.attachment_content(key)
@@ -1109,72 +1114,98 @@ impl<M: TextEngine> Core<M> {
             held = self.layout.has_percent_maximum(content);
             restyled = self.layout.fix_percentages(content, width);
         }
-        let margin = self.layout.inline_margin(layout, width, self.frame_ratio());
-        self.layout_attachment_box(layout, width, margin.horizontal_axis_sum(), held);
-        self.layout.set_inline_margin(layout, margin);
-        match restyled {
-            Some(restyled) => {
-                self.layout.restore_style(restyled);
-                true
-            }
-            None => self.layout.reads_width(layout),
-        }
-    }
-
-    /// Lays out the box of an attachment in its text's content width `width`
-    /// ([`attachment_space`]), of which its margins take `margin_x`. One
-    /// whose own width is auto shrinks to fit, as an `inline-block` does: its
-    /// max-content width when that fits in what is left, else all of that
-    /// (its content wraps), which a layout root with an auto width would
-    /// otherwise fill whatever its content. One that is `held` is
-    /// `width` at most also where its content does not wrap, as with a
-    /// maximum of 100% of its own.
-    fn layout_attachment_box(
-        &mut self,
-        layout: LayoutId,
-        width: Option<f32>,
-        margin_x: f32,
-        held: bool,
-    ) {
-        use taffy::{MaybeResolve, ResolveOrZero};
-
-        let style = self.layout.style(layout);
-        let max_w = style
+        // Looked up once: every text with views in it comes here.
+        let inline = self.layout.inline_box(layout);
+        let reads_width = inline.reads_width;
+        let max_w = inline
+            .style
             .max_size
             .width
             .maybe_resolve(width, |_, _| 0.0)
             .or(width.filter(|_| held))
             .map(|w| w.max(0.0));
-        if style.size.width.is_auto() && (width.is_some() || max_w.is_some()) {
-            self.layout_root(layout, attachment_space(None));
-            let laid_width = self.layout.unrounded_layout(layout).size.width;
-            let style = self.layout.style(layout);
-            let available_w = width.map(|w| (w - margin_x).max(0.0));
-            if let Some(max_w) = max_w {
-                let content_inset = if style.box_sizing == taffy::BoxSizing::ContentBox {
-                    (style.padding.resolve_or_zero(width, |_, _| 0.0)
-                        + style.border.resolve_or_zero(width, |_, _| 0.0))
-                    .horizontal_axis_sum()
-                } else {
-                    0.0
-                };
-                let min_w = style
-                    .min_size
-                    .width
-                    .maybe_resolve(width, |_, _| 0.0)
-                    .map(|w| w.max(0.0));
-                let upper = available_w.map_or(max_w, |w| max_w.min((w - content_inset).max(0.0)));
-                let cap = min_w.map_or(upper, |min| upper.max(min));
-                if laid_width >= cap + content_inset {
-                    self.layout_root_with_width(layout, cap, attachment_space(width));
-                    return;
-                }
+        let fits = inline.style.size.width.is_auto() && (width.is_some() || max_w.is_some());
+        // Few have margins.
+        let margins = inline.has_margin.then(|| {
+            let before = self.layout.unrounded_layout(layout).margin;
+            (before, self.inline_margin(layout, width))
+        });
+        let margin_x = margins.map_or(0.0, |(_, now)| now.horizontal_axis_sum());
+        if !fits || !self.fit_attachment_box(layout, width, margin_x, max_w) {
+            self.layout_root(layout, attachment_space(width));
+        }
+        if let Some((_, now)) = margins {
+            self.layout.set_inline_margin(layout, now);
+        }
+        let shares = match restyled {
+            Some(restyled) => {
+                self.layout.restore_style(restyled);
+                true
             }
-            if available_w.is_none_or(|w| laid_width <= w) {
-                return;
+            None => reads_width,
+        };
+        LaidOut {
+            shares,
+            margins_changed: margins.is_some_and(|(before, now)| before != now),
+        }
+    }
+
+    /// The size of the box of an attachment, rounded as [`Self::rounded_layout`]
+    /// does (it is a layout root), and its margins.
+    #[inline]
+    pub(super) fn attachment_box(&self, layout: LayoutId) -> (taffy::Size<f32>, taffy::Rect<f32>) {
+        debug_assert!(self.positioning_parent(layout).is_none());
+        let layout = self.layout.unrounded_layout(layout);
+        let size = rounded_size(layout.location, layout.size, self.frame_ratio());
+        (size, layout.margin)
+    }
+
+    /// [`LayoutTree::inline_margin`], apart from [`Self::layout_attachment`]:
+    /// few attachments have margins.
+    #[inline(never)]
+    fn inline_margin(&self, layout: LayoutId, width: Option<f32>) -> taffy::Rect<f32> {
+        self.layout.inline_margin(layout, width, self.frame_ratio())
+    }
+
+    /// Lays out the box of an attachment whose own width is auto to fit its
+    /// content, as an `inline-block` does: at its max-content width where that
+    /// fits in what its margins (`margin_x`) leave of its text's content width
+    /// `width` and in its maximum `max_w`. Returns false if it does not fit in
+    /// the former: its box then takes all of that, and its content wraps.
+    fn fit_attachment_box(
+        &mut self,
+        layout: LayoutId,
+        width: Option<f32>,
+        margin_x: f32,
+        max_w: Option<f32>,
+    ) -> bool {
+        use taffy::{MaybeResolve, ResolveOrZero};
+
+        self.layout_root(layout, attachment_space(None));
+        let laid_width = self.layout.unrounded_layout(layout).size.width;
+        let available_w = width.map(|w| (w - margin_x).max(0.0));
+        if let Some(max_w) = max_w {
+            let style = self.layout.style(layout);
+            let content_inset = if style.box_sizing == taffy::BoxSizing::ContentBox {
+                (style.padding.resolve_or_zero(width, |_, _| 0.0)
+                    + style.border.resolve_or_zero(width, |_, _| 0.0))
+                .horizontal_axis_sum()
+            } else {
+                0.0
+            };
+            let min_w = style
+                .min_size
+                .width
+                .maybe_resolve(width, |_, _| 0.0)
+                .map(|w| w.max(0.0));
+            let upper = available_w.map_or(max_w, |w| max_w.min((w - content_inset).max(0.0)));
+            let cap = min_w.map_or(upper, |min| upper.max(min));
+            if laid_width >= cap + content_inset {
+                self.layout_root_with_width(layout, cap, attachment_space(width));
+                return true;
             }
         }
-        self.layout_root(layout, attachment_space(width));
+        available_w.is_none_or(|w| laid_width <= w)
     }
 
     /// Text blocks whose attachments' content changed are built again.
