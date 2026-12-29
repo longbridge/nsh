@@ -925,9 +925,11 @@ were run for this change at the user's request.
 
 AppKit answers the quit Apple event of a cancelled exit with `userCanceledErr`
 (-128). A logout, restart or shutdown stops at that answer, and a script's
-`quit app` fails with it. When the app quits, `answer_quit_event` therefore
-suspends and resumes the event before the delegate returns, which sends the
-reply without an error. `tests/native/quit_answer.rs` checks the answers.
+`quit app` fails with it. `QuitEvent` therefore suspends the event until the
+app's answer is known, which an app that does not listen to quit requests gives
+at once. The event is resumed without an error as the app quits, and with -128
+when the app cancels the request. AppKit itself holds a system quit that the app
+answers later (below). `tests/native/quit_answer.rs` checks the answers.
 
 Apps can opt additional exit sources into their existing quit request listener
 with `Application.setQuitRequestOptions` (Rust: `set_quit_request_options` and
@@ -939,7 +941,8 @@ engine, including its bounded quit cleanup and storage writes, then replies true
 AppKit owns process termination for that approved system request, so hosts put
 cleanup in `on_app_quit` rather than after `run_app`, and an update waiting for
 the quit is installed from `applicationWillTerminate:`. Unanswered system requests
-are cancelled after 110 seconds, before AppKit's two-minute logout timeout.
+and quit events are cancelled after 110 seconds, before AppKit's two-minute
+logout timeout and AppleScript's equally long one.
 Removing the last listener or changing the options also cancels a pending request.
 `Surface::stop` cancels the outgoing engine's confirmation and restores the
 default policy, so a replacement engine starts with its own quit listener.
