@@ -3,7 +3,7 @@ use serde_json::json;
 use super::*;
 use crate::{
     Prop,
-    element::{Children, Event, Props, Registry, Slot},
+    element::{Children, Event, Props, Registry, Root, Slot},
     prelude::*,
 };
 
@@ -1533,6 +1533,274 @@ fn a_slots_props_go_live_to_the_apps_element() {
     assert_eq!(props_of(&c, 6).accessibility.state.expanded, Some(true));
 }
 
+/// Passes its trigger on to a disclosure, as a styled popover does to the
+/// one it is built on.
+#[component]
+fn PassedOn(props: DisclosureProps) -> impl IntoElement {
+    disclosure()
+        .disabled(props.disabled)
+        .trigger(props.trigger.place(|t| t))
+        .into_element()
+}
+
+thread_local! {
+    /// Presses [`PassedOnHeard`] heard.
+    static HEARD: Cell<u32> = const { Cell::new(0) };
+    /// Whether [`PassedOnHeard`] shows its trigger.
+    static PLACED: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+}
+
+/// [`PassedOn`], hearing the trigger's presses and describing it too,
+/// while [`PLACED`].
+#[component]
+fn PassedOnHeard(props: DisclosureProps) -> impl IntoElement {
+    let placed = signal(true);
+    PLACED.with(|p| p.set(Some(placed)));
+    view().child(when(
+        move || placed.get(),
+        move || {
+            disclosure().trigger(props.trigger.place(|t| {
+                t.role(crate::AccessibilityRole::Link)
+                    .accessibility_description("passed on")
+                    .on_press(|| HEARD.with(|h| h.set(h.get() + 1)))
+            }))
+        },
+    ))
+}
+
+/// Whether the disclosure's own part is on node `id`: its role, focus and
+/// presses.
+fn is_trigger(c: &Core<FakeEngine>, id: NodeId) -> bool {
+    let props = props_of(c, id);
+    let on = [
+        props.accessibility.role == crate::AccessibilityRole::Button,
+        props.accessibility.state.expanded.is_some(),
+        props.focusable == Some(true),
+    ];
+    assert!(
+        on.iter().all(|o| *o == on[0]),
+        "a part of it on {id}: {on:?}"
+    );
+    on[0]
+}
+
+/// The native parent of node `id`.
+fn native_parent(c: &Core<FakeEngine>, id: NodeId) -> NodeId {
+    let parent = c.nodes[c.key(id).unwrap() as usize].parent;
+    c.nodes[parent as usize].id
+}
+
+/// A plain view `id` of the app's.
+fn app_view(id: NodeId) -> Op {
+    Op::Create { id, tag: Tag::View }
+}
+
+/// A slot the app fills from TSX that its component passes on to another
+/// one's slot: what that one gives it goes to the app's element, through
+/// the holders of both, and follows it as the app changes what it passes.
+#[test]
+fn a_slot_passed_on_gives_its_props_to_the_apps_element() {
+    let mut c = mount_host::<PassedOn>();
+    apply(&mut c, fill_trigger());
+    c.commit().unwrap();
+    let holders = |c: &Core<FakeEngine>| [4, native_parent(c, 4)];
+    let on_holders = |c: &Core<FakeEngine>| holders(c).map(|h| is_trigger(c, h));
+    assert!(is_trigger(&c, 6));
+    assert_eq!(on_holders(&c), [false; 2]);
+    let trigger = props_of(&c, 6);
+    assert_eq!(trigger.accessibility.label.as_deref(), Some("Open"));
+    assert!(
+        trigger.accessibility.state.selected,
+        "the app's state stays"
+    );
+    for h in holders(&c) {
+        assert!(!events_of(&c, h).contains(EventKind::Press));
+    }
+
+    // Its presses reach the disclosure, and go on to JS.
+    for expanded in [true, false] {
+        assert!(!c.component_event(6, EventKind::Press, &EventPayload::None));
+        c.commit();
+        assert_eq!(props_of(&c, 6).accessibility.state.expanded, Some(expanded));
+    }
+
+    // Two elements: the holder around them takes it, until one is left.
+    let insert = |child| Op::Insert {
+        parent: 4,
+        child,
+        before: None,
+    };
+    let remove = |child| Op::Remove { parent: 4, child };
+    apply(&mut c, vec![app_view(8), insert(8)]);
+    c.commit();
+    assert!(!is_trigger(&c, 6) && !is_trigger(&c, 8));
+    assert_eq!(on_holders(&c), [false, true]);
+    let app = props_of(&c, 6);
+    assert_eq!(app.accessibility.label.as_deref(), Some("Open"));
+    assert_eq!(app.focusable, None);
+    assert!(events_of(&c, 6).contains(EventKind::Press), "JS's own");
+    apply(&mut c, vec![remove(6), Op::Release { id: 6 }]);
+    c.commit();
+    assert!(is_trigger(&c, 8));
+    assert_eq!(on_holders(&c), [false; 2]);
+    c.component_event(8, EventKind::Press, &EventPayload::None);
+    c.commit();
+    assert_eq!(props_of(&c, 8).accessibility.state.expanded, Some(true));
+
+    // The app stops passing it, then passes another.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 4,
+            },
+            Op::Release { id: 4 },
+        ],
+    );
+    c.commit();
+    assert!(!is_trigger(&c, 8));
+    assert!(!events_of(&c, 8).contains(EventKind::Press));
+    let again = fill_trigger();
+    apply(&mut c, again);
+    c.commit();
+    assert!(is_trigger(&c, 6));
+}
+
+/// The component passing a slot on may listen to it and describe it
+/// itself: the app's element takes both parts, the one's it is passed on
+/// to over the other's, and both hear its events.
+#[test]
+fn a_slot_passed_on_takes_the_props_of_every_component_it_goes_through() {
+    let mut c = mount_host::<PassedOnHeard>();
+    HEARD.with(|h| h.set(0));
+    apply(&mut c, fill_trigger());
+    c.commit().unwrap();
+    let describes = |c: &Core<FakeEngine>, id| {
+        let description = props_of(c, id).accessibility.description;
+        description.as_deref() == Some("passed on")
+    };
+    let press = |c: &mut Core<FakeEngine>, id| {
+        c.component_event(id, EventKind::Press, &EventPayload::None);
+        c.commit();
+    };
+    assert!(is_trigger(&c, 6), "over the other's role");
+    assert!(describes(&c, 6));
+    press(&mut c, 6);
+    assert_eq!(props_of(&c, 6).accessibility.state.expanded, Some(true));
+    assert_eq!(HEARD.with(Cell::get), 1);
+
+    // JS's own props still join them.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 6,
+            prop: Prop::Accessibility(crate::AccessibilityProp::Label(Some("Shut".into()))),
+        }],
+    );
+    c.commit();
+    let trigger = props_of(&c, 6);
+    assert_eq!(trigger.accessibility.label.as_deref(), Some("Shut"));
+    assert!(is_trigger(&c, 6) && describes(&c, 6));
+
+    // Another element in its place takes both.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 4,
+                child: 6,
+            },
+            app_view(8),
+            Op::Insert {
+                parent: 4,
+                child: 8,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert!(is_trigger(&c, 8) && describes(&c, 8));
+    assert!(!is_trigger(&c, 6) && !describes(&c, 6));
+    assert!(props_of(&c, 6).accessibility.state.selected);
+    press(&mut c, 8);
+    assert_eq!(HEARD.with(Cell::get), 2);
+    assert_eq!(props_of(&c, 8).accessibility.state.expanded, Some(false));
+
+    // The disclosure goes: the element is the app's alone, until it is
+    // placed again.
+    let placed = PLACED.with(Cell::get).expect("placed");
+    for on in [false, true] {
+        {
+            let _entered = c.components.runtime.enter();
+            placed.set(on);
+        }
+        c.commit();
+        assert_eq!((is_trigger(&c, 8), describes(&c, 8)), (on, on));
+        assert_eq!(events_of(&c, 8).contains(EventKind::Press), on);
+    }
+    press(&mut c, 8);
+    assert_eq!(HEARD.with(Cell::get), 3);
+    assert_eq!(props_of(&c, 8).accessibility.state.expanded, Some(true));
+}
+
+/// A Rust app's [`PassedOnHeard`], its trigger a view with a label and a
+/// listener of its own.
+#[component]
+fn FillsPassedOn() -> impl IntoElement {
+    view().child(
+        passed_on_heard().trigger(
+            view()
+                .label("Open")
+                .on_press(|| HEARD.with(|h| h.set(h.get() + 10)))
+                .child(text("go")),
+        ),
+    )
+}
+
+/// So it is for what a Rust app passes: both components and the app hear
+/// its element.
+#[test]
+fn a_fill_passed_on_takes_the_props_of_every_component_it_goes_through() {
+    let mut c = core();
+    HEARD.with(|h| h.set(0));
+    c.mount_root(&Root::new::<FillsPassedOn>(|| ()));
+    let batch = c.commit().unwrap();
+    let text = batch.items.iter().find_map(|i| match i {
+        MountItem::Text { id, text, .. } if text.text == "go" => Some(*id),
+        _ => None,
+    });
+    let trigger = native_parent(&c, text.expect("shown"));
+    let shows = |c: &Core<FakeEngine>, expanded| {
+        let props = props_of(c, trigger).accessibility;
+        assert!(is_trigger(c, trigger));
+        assert_eq!(props.description.as_deref(), Some("passed on"));
+        assert_eq!(props.label.as_deref(), Some("Open"));
+        assert_eq!(props.state.expanded, Some(expanded));
+    };
+    shows(&c, false);
+    c.component_event(trigger, EventKind::Press, &EventPayload::None);
+    c.commit();
+    shows(&c, true);
+    assert_eq!(HEARD.with(Cell::get), 11);
+
+    // Its disclosure goes: the element is the app's alone, until it is
+    // placed again.
+    let placed = PLACED.with(Cell::get).expect("placed");
+    for (on, heard) in [(false, 21), (true, 32)] {
+        {
+            let _entered = c.components.runtime.enter();
+            placed.set(on);
+        }
+        c.commit();
+        assert_eq!(is_trigger(&c, trigger), on);
+        c.component_event(trigger, EventKind::Press, &EventPayload::None);
+        c.commit();
+        assert_eq!(HEARD.with(Cell::get), heard);
+    }
+    shows(&c, true);
+}
+
 #[derive(Clone, Copy, PartialEq, Props)]
 struct UndescribedTriggerProps {
     trigger: crate::element::Prop<Option<Slot>>,
@@ -1673,8 +1941,8 @@ fn a_tsx_slots_element_anchors_overlays_by_its_own_box() {
     );
     c.commit().unwrap();
     assert_eq!(
-        c.components.adopted.get(&6),
-        Some(&4),
+        c.components.adopted.get(&6).map(|a| &a.holders[..]),
+        Some(&[4][..]),
         "the app's element takes the slot's ref"
     );
     let trigger = c.measure(6).expect("laid out");

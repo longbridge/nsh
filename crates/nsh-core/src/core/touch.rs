@@ -82,12 +82,7 @@ impl<M: TextEngine> Core<M> {
                     .path
                     .iter()
                     .copied()
-                    .flat_map(|id| {
-                        self.touch_hosts(id)
-                            .into_iter()
-                            .flatten()
-                            .map(move |host| (id, host))
-                    })
+                    .flat_map(|id| self.touch_hosts(id).into_iter().map(move |host| (id, host)))
                     .filter(|&(id, host)| self.hears_touches(id, host))
                     .collect();
                 let paths = &mut self.components.touch.paths;
@@ -135,7 +130,7 @@ impl<M: TextEngine> Core<M> {
         if let Some(id) = touch.activated {
             let responder = self.live_responder();
             let event = self.responder_event_now(about, touch);
-            for host in self.touch_hosts(id).into_iter().flatten() {
+            for host in self.touch_hosts(id) {
                 let target = (id, host);
                 if responder != Some(target)
                     && let Some(block) = self.claims(target, ClaimPhase::Pan, false, event)
@@ -183,28 +178,26 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The component's own root is inside the slot's listeners, even
-    /// though both occupy the same platform node.
-    fn touch_hosts(&self, id: NodeId) -> [Option<NodeId>; 2] {
+    /// The components that hear the touches of node `id`, innermost first:
+    /// a component's own root is inside the listeners of the slots it is in,
+    /// even though they occupy the same platform node.
+    fn touch_hosts(&self, id: NodeId) -> Vec<NodeId> {
         if self.is_host(id) {
             let own = self.base_of(id);
-            let slot = self.adopted_host(id).filter(|&host| host != own);
-            [Some(own), slot]
+            let slots = self.adopted_hosts(id).filter(|&host| host != own);
+            std::iter::once(own).chain(slots).collect()
         } else {
             // A slot's node: the component it is a slot of (a context
             // menu's trigger), then the one whose view made it, as its
             // other events go ([`Core::dispatch_event`]).
-            let slot = self
-                .components
-                .slot_hosts
-                .get(&id)
-                .copied()
-                .or_else(|| self.adopted_host(id));
-            let owner = self.host_of(id).filter(|&host| Some(host) != slot);
-            match slot {
-                Some(slot) => [Some(slot), owner],
-                None => [owner, None],
+            let mut hosts: Vec<NodeId> = match self.components.slot_hosts.get(&id) {
+                Some(&host) => vec![host],
+                None => self.adopted_hosts(id).collect(),
+            };
+            if let Some(owner) = self.host_of(id).filter(|host| !hosts.contains(host)) {
+                hosts.push(owner);
             }
+            hosts
         }
     }
 

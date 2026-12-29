@@ -1586,8 +1586,9 @@ pub(super) struct Components {
     /// must not take it away (as `Fill::placement_version` for fills).
     pub(super) slot_placements: FxHashMap<NodeId, u32>,
     pub(super) slot_placement_generation: u32,
-    /// The app's elements a slot's props go to -> their slot node.
-    pub(super) adopted: FxHashMap<NodeId, NodeId>,
+    /// The app's elements slots' props go to -> the slot nodes, and what
+    /// they combine with.
+    pub(super) adopted: FxHashMap<NodeId, super::slots::Adopted>,
     /// The nodes views wrap a slot's fill in (the place gives it more than
     /// itself): slot nodes as JS's are, their props going to the fill's one
     /// element ([`Core::reconcile_wrapper`]).
@@ -2963,8 +2964,10 @@ impl<M: TextEngine> Core<M> {
             Op::Remove { parent, child }
                 if self.is_host(parent) && self.components.slot_names.contains_key(&child) =>
             {
+                let outer = self.outer_holder(child);
                 self.unslot(child);
                 self.detach_id(child);
+                self.left_holder(outer);
                 Ok(None)
             }
             // A component's list gets a cell: the component wraps its rows.
@@ -3008,7 +3011,12 @@ impl<M: TextEngine> Core<M> {
                 Ok(None)
             }
             Op::Release { id } if self.components.slot_names.contains_key(&id) => {
+                let outer = self.outer_holder(id);
                 self.unslot(id);
+                if outer.is_some() {
+                    self.detach_id(id);
+                    self.left_holder(outer);
+                }
                 self.components.slot_names.remove(&id);
                 self.components.lists.remove(&id);
                 self.forget_list_count(id);
@@ -3588,6 +3596,14 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// A slot's node left `outer`, the holder of the slot it was passed on
+    /// to, if it was in one: that slot's props follow what is left.
+    fn left_holder(&mut self, outer: Option<NodeId>) {
+        if let Some(outer) = outer {
+            self.retarget_slot(outer, None);
+        }
+    }
+
     /// `componentSlot` on a view: it holds a slot's JSX.
     pub(super) fn set_slot_name(&mut self, id: NodeId, name: Arc<str>) {
         self.components.slot_names.insert(id, name);
@@ -4129,9 +4145,11 @@ impl<M: TextEngine> Core<M> {
             self.detach_id(child);
         }
         for &(_, node) in &inst.slots {
+            let outer = self.outer_holder(node);
             self.components.slot_placements.remove(&node);
             self.drop_slot_target(node);
             self.detach_id(node);
+            self.left_holder(outer);
         }
         self.spare_left_children(host, inst);
         self.release_regions(std::mem::take(&mut inst.regions), false);
@@ -8240,9 +8258,11 @@ impl<M: TextEngine> Core<M> {
                     && self.components.slot_placements.get(&e.id).copied()
                         != Some(e.filled_placement);
                 if !stale {
+                    let outer = self.outer_holder(e.id);
                     self.components.slot_placements.remove(&e.id);
                     self.drop_slot_target(e.id);
                     self.leave_released(e.id, deleted);
+                    self.left_holder(outer);
                 }
                 return;
             }
@@ -8432,11 +8452,13 @@ impl<M: TextEngine> Core<M> {
             }
         }
         for (_, node) in inst.slots {
+            let outer = self.outer_holder(node);
             self.components.slot_placements.remove(&node);
             self.drop_slot_target(node);
             self.components.slot_hosts.remove(&node);
             if !in_content(node) {
                 self.leave_released(node, deleted);
+                self.left_holder(outer);
             }
         }
         if let Some(root) = inst.root {
@@ -8834,9 +8856,9 @@ impl<M: TextEngine> Core<M> {
         }
         if self.is_host(id) {
             // The component whose view makes the host's node handles them,
-            // after the one whose slot's props it takes.
+            // after those whose slots' props it takes.
             let base = self.base_of(id);
-            if let Some(slot) = self.adopted_host(base) {
+            for slot in self.adopted_hosts(base).rev().collect::<Vec<_>>() {
                 self.handle(slot, base, kind, payload);
             }
             let own = self.handle(base, base, kind, payload);
@@ -8858,19 +8880,18 @@ impl<M: TextEngine> Core<M> {
         // A slot's node: the component it is a slot of handles its events,
         // then whoever made it: the component whose view has it, or JS (the
         // app's list of an `Items` prop has the app's handlers). So does the
-        // app's element that takes the slot's props, then JS.
-        let slot_of = self
-            .components
-            .slot_hosts
-            .get(&id)
-            .copied()
-            .or_else(|| self.adopted_host(id));
+        // app's element that takes the slot's props (those of every slot it
+        // was passed through, the outermost first), then JS.
+        let slots_of: Vec<NodeId> = match self.components.slot_hosts.get(&id) {
+            Some(&host) => vec![host],
+            None => self.adopted_hosts(id).rev().collect(),
+        };
         let owner = self.components.owners.get(&id).copied();
-        if let Some(host) = slot_of {
+        for &host in &slots_of {
             self.handle(host, id, kind, payload);
         }
         if let Some(host) = owner
-            && Some(host) != slot_of
+            && !slots_of.contains(&host)
         {
             self.handle(host, id, kind, payload);
         }
@@ -8882,7 +8903,7 @@ impl<M: TextEngine> Core<M> {
                 .key(id)
                 .ok()
                 .is_some_and(|key| !self.nodes[key as usize].events.contains(kind));
-        (slot_of.is_some() || owner.is_some()) && id % 2 == 1 || swallowed
+        (!slots_of.is_empty() || owner.is_some()) && id % 2 == 1 || swallowed
     }
 
     /// A scroll lifecycle event on a list that follows its end updates

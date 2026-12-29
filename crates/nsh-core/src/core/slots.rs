@@ -48,8 +48,15 @@
 //! [`Core::target_events`]). So a component's `on_focus` on its trigger
 //! hears the focus of the element a Rust app passes as it does a TSX
 //! app's.
+//!
+//! A component may pass a slot on to another one's (a styled popover its
+//! trigger to the one it is built on): the holder of the one is in the
+//! holder of the other, with the app's element in the innermost. Each that
+//! gives it more than styles has its part on that element ([`Adopted`]),
+//! the outer one's over the inner one's as a component's are over the
+//! app's, and all their listeners run, the outermost's first.
 
-use super::{Core, Kind, components::Instance};
+use super::{Core, Kind, NO_KEY, components::Instance};
 use crate::{
     EventKind, EventMask, NodeId, Op, Prop, TextEngine,
     element::{Attrs, ElNode, SharedString},
@@ -68,10 +75,16 @@ pub(super) struct SlotTarget {
     own: Attrs,
     /// The events the component listens to on it.
     events: EventMask,
-    /// JS's own props on `node` (the placing view's, on a fill's element)
-    /// that combine with the component's (none on the holder).
+}
+
+/// An app's element that takes the props of the slots it is in.
+pub(super) struct Adopted {
+    /// The holders whose part it takes, innermost first.
+    pub(super) holders: Vec<NodeId>,
+    /// JS's own props on it (the placing view's, on a fill's element) that
+    /// combine with the components'.
     js: Attrs,
-    /// The events JS (or the placing view) listens to on `node`.
+    /// The events JS (or the placing view) listens to on it.
     js_events: EventMask,
 }
 
@@ -130,7 +143,19 @@ pub(super) fn split(attrs: &Attrs) -> (Attrs, Attrs) {
     (holder, target)
 }
 
-/// The props of the app's element: the component's `own` over JS's `js`.
+/// The refs of a slot's element, which [`merged`] leaves out: each
+/// component's is on the target, beside the others'.
+fn refs(own: &Attrs) -> Attrs {
+    let mut refs = Attrs::default();
+    if own.element_ref().is_some() || own.component_ref().is_some() {
+        refs.set_element_ref(own.element_ref().cloned());
+        refs.set_component_ref(own.component_ref().cloned());
+    }
+    refs
+}
+
+/// The props of the app's element: the component's `own` over JS's `js`,
+/// without their refs ([`refs`]).
 pub(super) fn merged(js: &Attrs, own: &Attrs) -> Attrs {
     let mut props = own.props.clone();
     props.extend(
@@ -158,8 +183,6 @@ pub(super) fn merged(js: &Attrs, own: &Attrs) -> Attrs {
             hint: or.hint.clone().or_else(|| jr.hint.clone()),
             description: or.description.clone().or_else(|| jr.description.clone()),
             value: or.value.clone().or_else(|| jr.value.clone()),
-            element_ref: or.element_ref.clone(),
-            component_ref: or.component_ref.clone(),
             bound: or.bound.clone(),
             projected_states: or.projected_states | jr.projected_states,
             projected_data: data,
@@ -252,44 +275,92 @@ fn absorb(js: &mut Attrs, prop: &Prop) -> bool {
 }
 
 impl<M: TextEngine> Core<M> {
-    /// The node slot holder `holder`'s props go to: its one element (a
-    /// component's host by the id its view makes the node under), else
-    /// itself (no child, several, raw text, a slot or a render's holder; a
-    /// list's cells are its rows, never a target).
-    pub(super) fn slot_target_of(&self, holder: NodeId) -> NodeId {
-        let Ok(k) = self.key(holder) else {
-            return holder;
-        };
-        if self.nodes[k as usize].kind == Kind::List {
-            return holder;
-        }
-        let [child] = self.nodes[k as usize].children[..] else {
-            return holder;
-        };
-        let node = &self.nodes[child as usize];
-        let id = node.id;
-        if node.kind == Kind::RawText
-            || self.components.slot_hosts.contains_key(&id)
-            || self.components.fill_holders.contains(&id)
-            || self.is_render_holder(id)
-        {
-            return holder;
-        }
-        self.base_of(id)
+    /// Whether `id` holds what fills a slot: JS's holder in a host, or a
+    /// view's around a fill.
+    fn is_slot_holder(&self, id: NodeId) -> bool {
+        self.components.slot_hosts.contains_key(&id) || self.components.fill_holders.contains(&id)
     }
 
-    /// The component whose slot's props app element `id` has (a host's
-    /// by the id its view makes the node under).
-    pub(super) fn adopted_host(&self, id: NodeId) -> Option<NodeId> {
-        if self.components.adopted.is_empty() {
+    /// The slot holder holder `id` is in: its component passes the slot on
+    /// to another one's.
+    pub(super) fn outer_holder(&self, id: NodeId) -> Option<NodeId> {
+        let parent = self.nodes[self.key(id).ok()? as usize].parent;
+        if parent == NO_KEY {
             return None;
         }
-        let holder = self
-            .components
-            .adopted
-            .get(&id)
-            .or_else(|| self.components.adopted.get(&self.base_of(id)))?;
-        self.components.slot_targets.get(holder).map(|t| t.host)
+        Some(self.nodes[parent as usize].id).filter(|&p| self.is_slot_holder(p))
+    }
+
+    /// The node slot holder `holder`'s props go to: its one element (a
+    /// component's host by the id its view makes the node under), through
+    /// the holders of the slots it was passed on from, else itself (no
+    /// element, several, raw text or a render's holder; a list's cells are
+    /// its rows, never a target).
+    fn slot_target_of(&mut self, holder: NodeId) -> NodeId {
+        let mut at = holder;
+        loop {
+            let Ok(k) = self.key(at) else {
+                return holder;
+            };
+            self.flush_detached_node(k);
+            let node = &self.nodes[k as usize];
+            let [child] = node.children[..] else {
+                return holder;
+            };
+            let child = &self.nodes[child as usize];
+            if node.kind == Kind::List
+                || child.kind == Kind::RawText
+                || self.is_render_holder(child.id)
+            {
+                return holder;
+            }
+            if !self.is_slot_holder(child.id) {
+                return self.base_of(child.id);
+            }
+            at = child.id;
+        }
+    }
+
+    /// The components whose slots' props app element `id` has (a host's by
+    /// the id its view makes the node under), innermost first.
+    pub(super) fn adopted_hosts(&self, id: NodeId) -> impl DoubleEndedIterator<Item = NodeId> {
+        let adopted = &self.components.adopted;
+        let holders = if adopted.is_empty() {
+            None
+        } else {
+            adopted.get(&id).or_else(|| adopted.get(&self.base_of(id)))
+        };
+        holders
+            .map_or(&[][..], |a| &a.holders)
+            .iter()
+            .filter_map(|h| self.components.slot_targets.get(h).map(|t| t.host))
+    }
+
+    /// The attributes of a node whose own are `js`, with the parts of slot
+    /// `holders` (innermost first) over them.
+    fn with_slots(&self, js: &Attrs, holders: &[NodeId]) -> Attrs {
+        holders
+            .iter()
+            .filter_map(|h| self.components.slot_targets.get(h))
+            .fold(js.clone(), |attrs, target| merged(&attrs, &target.own))
+    }
+
+    /// What is applied to slot target `node`: the app's element with the
+    /// parts of the slots it is in, or a holder with its own.
+    fn target_attrs(&self, node: NodeId) -> Attrs {
+        match self.components.adopted.get(&node) {
+            Some(a) => self.with_slots(&a.js, &a.holders),
+            None => self.with_slots(&Attrs::default(), &[node]),
+        }
+    }
+
+    /// The events the components of the slots app element `id` is in listen
+    /// to on it.
+    fn slots_events(&self, id: NodeId) -> EventMask {
+        let holders = self.components.adopted.get(&id).map(|a| &a.holders);
+        (holders.into_iter().flatten())
+            .filter_map(|h| self.components.slot_targets.get(h))
+            .fold(EventMask::default(), |events, t| events | t.events)
     }
 
     /// A view's own attributes `new` (its last ones `old`) on its node
@@ -309,23 +380,19 @@ impl<M: TextEngine> Core<M> {
         if self.components.adopted.is_empty() {
             return false;
         }
-        let Some(target) = self
-            .components
-            .adopted
-            .get(&id)
-            .and_then(|holder| self.components.slot_targets.get_mut(holder))
-        else {
+        let Some(adopted) = self.components.adopted.get(&id) else {
             return false;
         };
         let (mut rest, mut side) = split(new);
         let (mut old_rest, old_side) = split(old);
-        let before = merged(&old_side, &target.own);
-        let after = merged(&side, &target.own);
-        // Its own refs go with the rest: the combination carries the
-        // component's.
+        let before = self.with_slots(&old_side, &adopted.holders);
+        let after = self.with_slots(&side, &adopted.holders);
+        // Its own refs go with the rest: the combination has none.
         side.set_element_ref(None);
         side.set_component_ref(None);
-        target.js = side;
+        if let Some(adopted) = self.components.adopted.get_mut(&id) {
+            adopted.js = side;
+        }
         rest.set_element_ref(new.element_ref().cloned());
         rest.set_component_ref(new.component_ref().cloned());
         old_rest.set_element_ref(old.element_ref().cloned());
@@ -343,44 +410,33 @@ impl<M: TextEngine> Core<M> {
     /// passed it (the box around its children would leave out what
     /// stretches it or its minimum size), else `id`.
     pub(super) fn content_anchor(&self, id: NodeId) -> NodeId {
-        if self.components.adopted.is_empty() {
+        if !self.components.adopted.contains_key(&id) {
             return id;
         }
-        self.components.adopted.get(&id).copied().unwrap_or(id)
+        self.outer_holder(id).unwrap_or(id)
     }
 
-    /// The events the component listens to on node `id` when it takes a
-    /// slot's props, its own listening to `mask` now (none when it takes
+    /// The events the components listen to on node `id` when it takes
+    /// slots' props, its own listening to `mask` now (none when it takes
     /// none).
     pub(super) fn target_events(&mut self, id: NodeId, mask: EventMask) -> EventMask {
         if self.components.adopted.is_empty() {
             return EventMask::default();
         }
-        let Some(target) = self
-            .components
-            .adopted
-            .get(&id)
-            .and_then(|holder| self.components.slot_targets.get_mut(holder))
-        else {
-            return EventMask::default();
-        };
-        target.js_events = mask;
-        target.events
+        if let Some(adopted) = self.components.adopted.get_mut(&id) {
+            adopted.js_events = mask;
+        }
+        self.slots_events(id)
     }
 
-    /// Whether the slot whose props component host `id` takes listens to
+    /// Whether a slot whose props component host `id` takes listens to
     /// `event` there, its own view and JS listening (`others`) or not.
     pub(super) fn target_listens(&mut self, id: NodeId, event: EventKind, others: bool) -> bool {
-        let Some(target) = self
-            .components
-            .adopted
-            .get(&id)
-            .and_then(|holder| self.components.slot_targets.get_mut(holder))
-        else {
+        let Some(adopted) = self.components.adopted.get_mut(&id) else {
             return false;
         };
-        target.js_events.set(event, others);
-        target.events.contains(event)
+        adopted.js_events.set(event, others);
+        self.slots_events(id).contains(event)
     }
 
     /// JS's own props of app element `id` that combine with a component's,
@@ -452,14 +508,18 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.ensure_slot_target(holder, host, inst);
-        let Some(target) = self.components.slot_targets.get_mut(&holder) else {
+        let Some(target) = self.components.slot_targets.get(&holder) else {
             return;
         };
-        let before = merged(&target.js, &target.own);
-        let after = merged(&target.js, &own);
-        target.own = own;
         let node = target.node;
+        let (before, before_refs) = (self.target_attrs(node), refs(&target.own));
+        let own_refs = refs(&own);
+        if let Some(target) = self.components.slot_targets.get_mut(&holder) {
+            target.own = own;
+        }
+        let after = self.target_attrs(node);
         self.apply_attrs(node, &after, &before);
+        self.apply_attrs(node, &own_refs, &before_refs);
     }
 
     /// Gives the slot's target the handlers and touch responder of the
@@ -485,8 +545,8 @@ impl<M: TextEngine> Core<M> {
         };
         let node = target.node;
         let old = target.events;
-        let js = target.js_events;
-        self.initialize_layout_listeners(host, node, el, old | js, inst);
+        let others = self.others_events(node, holder);
+        self.initialize_layout_listeners(host, node, el, old | others, inst);
         inst.handlers.remove(node);
         inst.handlers.remove(holder);
         inst.responders.remove(node);
@@ -505,14 +565,26 @@ impl<M: TextEngine> Core<M> {
             .get_mut(&holder)
             .unwrap()
             .events = mask;
-        self.listen_changes(node, old, mask, js);
+        self.listen_changes(node, old, mask, others);
         mask
     }
 
-    /// Sends the events that change on `node` as the component's go from
-    /// `old` to `new`, JS listening to `js`.
-    fn listen_changes(&mut self, node: NodeId, old: EventMask, new: EventMask, js: EventMask) {
-        let mut changed = (old.bits() ^ new.bits()) & !js.bits();
+    /// The events on slot target `node` whoever is not `holder`'s component
+    /// listens to: JS, and the components of the other slots it is in.
+    fn others_events(&self, node: NodeId, holder: NodeId) -> EventMask {
+        let Some(adopted) = self.components.adopted.get(&node) else {
+            return EventMask::default();
+        };
+        (adopted.holders.iter())
+            .filter(|&&h| h != holder)
+            .filter_map(|h| self.components.slot_targets.get(h))
+            .fold(adopted.js_events, |events, t| events | t.events)
+    }
+
+    /// Sends the events that change on `node` as a component's go from
+    /// `old` to `new`, others listening to `others`.
+    fn listen_changes(&mut self, node: NodeId, old: EventMask, new: EventMask, others: EventMask) {
+        let mut changed = (old.bits() ^ new.bits()) & !others.bits();
         while changed != 0 {
             let kind = EventKind::ALL[changed.trailing_zeros() as usize];
             changed &= changed - 1;
@@ -535,53 +607,36 @@ impl<M: TextEngine> Core<M> {
                 node: holder,
                 own: Attrs::default(),
                 events: EventMask::default(),
-                js: Attrs::default(),
-                js_events: EventMask::default(),
             });
-        self.retarget_slot(holder, inst);
+        self.retarget_one(holder, inst);
+    }
+
+    /// The content of slot `holder` changed: its props go to the element
+    /// that is its target now, and so do those of the holders it is in, whose
+    /// target is the same one. `inst` as in [`Self::apply_slot_attrs`].
+    pub(super) fn retarget_slot(&mut self, holder: NodeId, mut inst: Option<&mut Instance>) {
+        let mut at = Some(holder);
+        while let Some(holder) = at {
+            self.retarget_one(holder, inst.take());
+            at = self.outer_holder(holder);
+        }
     }
 
     /// Moves what the component gives slot `holder`'s target to the node
-    /// that is its target now (the holder's content changed): the node it
-    /// leaves gets JS's own props and listeners back, the one it joins
-    /// combines them with the component's. `inst` as in
-    /// [`Self::apply_slot_attrs`].
-    pub(super) fn retarget_slot(&mut self, holder: NodeId, inst: Option<&mut Instance>) {
-        if let Ok(k) = self.key(holder) {
-            self.flush_detached_node(k);
-        }
-        let Some(target) = self.components.slot_targets.get(&holder) else {
+    /// that is its target now: the node it leaves gets its other props and
+    /// listeners back, the one it joins combines them with the component's.
+    fn retarget_one(&mut self, holder: NodeId, inst: Option<&mut Instance>) {
+        if !self.components.slot_targets.contains_key(&holder) {
             return;
-        };
+        }
         let new = self.slot_target_of(holder);
-        if new == target.node {
+        let target = &self.components.slot_targets[&holder];
+        let (old, host) = (target.node, target.host);
+        if new == old {
             return;
         }
-        let old = target.node;
-        let host = target.host;
         self.leave_slot_target(holder);
-        let (js, js_events) = if new == holder {
-            (Attrs::default(), EventMask::default())
-        } else {
-            self.components.adopted.insert(new, holder);
-            self.js_side(new)
-        };
-        let target = self
-            .components
-            .slot_targets
-            .get_mut(&holder)
-            .expect("a slot's target");
-        target.node = new;
-        target.js = js;
-        target.js_events = js_events;
-        // The node has JS's own props: the component's join them.
-        let (applied, js, events) = (
-            merged(&target.js, &target.own),
-            target.js.clone(),
-            target.events,
-        );
-        self.apply_attrs(new, &applied, &js);
-        self.listen_changes(new, EventMask::default(), events, js_events);
+        self.join_slot_target(holder, new);
         // Its handlers follow it.
         let handlers = match inst {
             Some(inst) => Some(inst),
@@ -595,6 +650,50 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// The component's part of slot `holder`, on no node, goes on `node`:
+    /// the app's element, over the parts of the holders in it and under
+    /// those of the ones it is in, or `holder` itself.
+    fn join_slot_target(&mut self, holder: NodeId, node: NodeId) {
+        let before = if node == holder {
+            Attrs::default()
+        } else {
+            if !self.components.adopted.contains_key(&node) {
+                let (js, js_events) = self.js_side(node);
+                let adopted = Adopted {
+                    holders: Vec::new(),
+                    js,
+                    js_events,
+                };
+                self.components.adopted.insert(node, adopted);
+            }
+            let before = self.target_attrs(node);
+            let holders = &self.components.adopted[&node].holders;
+            let mut outer = self.outer_holder(holder);
+            let mut at = holders.len();
+            while let Some(o) = outer {
+                if let Some(i) = holders.iter().position(|&h| h == o) {
+                    at = i;
+                    break;
+                }
+                outer = self.outer_holder(o);
+            }
+            if let Some(adopted) = self.components.adopted.get_mut(&node) {
+                adopted.holders.insert(at, holder);
+            }
+            before
+        };
+        let Some(target) = self.components.slot_targets.get_mut(&holder) else {
+            return;
+        };
+        target.node = node;
+        let (events, refs) = (target.events, refs(&target.own));
+        let after = self.target_attrs(node);
+        self.apply_attrs(node, &after, &before);
+        self.apply_attrs(node, &refs, &Attrs::default());
+        let others = self.others_events(node, holder);
+        self.listen_changes(node, EventMask::default(), events, others);
+    }
+
     /// Host `host`'s view made its root a component (another one than
     /// `was`, the one it had): the node is now made under that component's
     /// id ([`Core::base_of`]). A slot whose props the host took by its old
@@ -605,35 +704,40 @@ impl<M: TextEngine> Core<M> {
         if self.components.adopted.is_empty() {
             return;
         }
-        let holder = [Some(host), was]
+        let holders = [Some(host), was]
             .into_iter()
             .flatten()
-            .find_map(|id| self.components.adopted.get(&id).copied());
-        if let Some(holder) = holder {
-            self.retarget_slot(holder, None);
+            .find_map(|id| self.components.adopted.get(&id))
+            .map(|a| a.holders.clone());
+        for holder in holders.into_iter().flatten() {
+            self.retarget_one(holder, None);
         }
     }
 
-    /// The component's part leaves `holder`'s target node: JS's own props
+    /// The component's part leaves `holder`'s target node: its other props
     /// and listeners come back to it (when it is still there). The record
     /// stays, on no node until it is given one.
     fn leave_slot_target(&mut self, holder: NodeId) {
         let Some(target) = self.components.slot_targets.get(&holder) else {
             return;
         };
-        let (node, js, js_events, events) = (
-            target.node,
-            target.js.clone(),
-            target.js_events,
-            target.events,
-        );
-        let applied = merged(&target.js, &target.own);
-        if node != holder {
-            self.components.adopted.remove(&node);
+        let (node, events, refs) = (target.node, target.events, refs(&target.own));
+        let before = self.target_attrs(node);
+        let others = self.others_events(node, holder);
+        let mut after = Attrs::default();
+        if let Some(adopted) = self.components.adopted.get_mut(&node) {
+            adopted.holders.retain(|&h| h != holder);
+            if adopted.holders.is_empty() {
+                after = std::mem::take(&mut adopted.js);
+                self.components.adopted.remove(&node);
+            } else {
+                after = self.target_attrs(node);
+            }
         }
         if self.key(node).is_ok() {
-            self.apply_attrs(node, &js, &applied);
-            self.listen_changes(node, events, EventMask::default(), js_events);
+            self.apply_attrs(node, &after, &before);
+            self.apply_attrs(node, &Attrs::default(), &refs);
+            self.listen_changes(node, events, EventMask::default(), others);
         }
     }
 
@@ -663,8 +767,8 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn js_slot_op(&mut self, op: Op) -> Option<Op> {
         match op {
             Op::SetProp { id, prop } => {
-                let holder = *self.components.adopted.get(&id)?;
-                let target = self.components.slot_targets.get_mut(&holder)?;
+                let before = self.target_attrs(id);
+                let adopted = self.components.adopted.get_mut(&id)?;
                 // `importantForAccessibility` sets whether it is an element
                 // (combined) and whether its subtree is hidden (JS's).
                 let (prop, hidden) = match prop {
@@ -674,11 +778,10 @@ impl<M: TextEngine> Core<M> {
                     ),
                     prop => (prop, None),
                 };
-                let before = merged(&target.js, &target.own);
-                if !absorb(&mut target.js, &prop) {
+                if !absorb(&mut adopted.js, &prop) {
                     return Some(Op::SetProp { id, prop });
                 }
-                let after = merged(&target.js, &target.own);
+                let after = self.target_attrs(id);
                 if let Some(hidden) = hidden {
                     let _ = self.apply_op(Op::SetProp {
                         id,
@@ -689,10 +792,9 @@ impl<M: TextEngine> Core<M> {
                 None
             }
             Op::Listen { id, event, enabled } => {
-                let holder = *self.components.adopted.get(&id)?;
-                let target = self.components.slot_targets.get_mut(&holder)?;
-                target.js_events.set(event, enabled);
-                let own = target.events.contains(event);
+                let adopted = self.components.adopted.get_mut(&id)?;
+                adopted.js_events.set(event, enabled);
+                let own = self.slots_events(id).contains(event);
                 Some(Op::Listen {
                     id,
                     event,
@@ -708,17 +810,18 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// App element `id` goes (a component's host as its component does):
-    /// the holder takes the component's part (it has no element now).
+    /// the holders take the components' parts (they have no element now).
     pub(super) fn target_released(&mut self, id: NodeId) {
-        if let Some(holder) = self.components.adopted.remove(&id)
-            && let Some(target) = self.components.slot_targets.get_mut(&holder)
-        {
+        let Some(adopted) = self.components.adopted.remove(&id) else {
+            return;
+        };
+        for holder in adopted.holders {
+            let Some(target) = self.components.slot_targets.get_mut(&holder) else {
+                continue;
+            };
             target.node = holder;
-            target.js = Attrs::default();
-            target.js_events = EventMask::default();
-            let (applied, events, host) = (target.own.clone(), target.events, target.host);
-            self.apply_attrs(holder, &applied, &Attrs::default());
-            self.listen_changes(holder, EventMask::default(), events, EventMask::default());
+            let host = target.host;
+            self.join_slot_target(holder, holder);
             if let Some(inst) = self.components.instances.get_mut(&host) {
                 inst.handlers.rename(id, holder);
                 inst.responders.rename(id, holder);
