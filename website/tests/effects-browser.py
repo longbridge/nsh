@@ -134,10 +134,19 @@ class Checks:
         # Not from within the call: the page may be loaded again.
         self.page.evaluate("(by) => void setTimeout(() => history.go(by))", by)
 
-    def arrive(self, by):
-        """Travels within the page, until the page knows: on a slow machine that takes longer than any fixed wait."""
-        self.page.evaluate("() => { self.told = false; addEventListener('popstate', () => (self.told = true), { once: true }); }")
-        self.travel(by)
+    def arrive(self, *ways):
+        """Travels within the page, until the page knows: on a slow machine that takes longer than any fixed wait. A second
+        way starts 60 ms after the page knows of the first: Chromium drops a Forward it is asked for while Back is pending."""
+        self.page.evaluate("""(ways) => {
+          self.told = false;
+          const go = () => history.go(ways.shift());
+          addEventListener('popstate', function tell() {
+            if (ways.length) return setTimeout(go, 60);
+            removeEventListener('popstate', tell);
+            self.told = true;
+          });
+          setTimeout(go);
+        }""", ways)
         self.page.wait_for_function("self.told")
 
     def release(self, path, comes=True):
@@ -265,9 +274,7 @@ class Checks:
         self.stands("twice Back while the next effect opens", "/effects")
         self.travel(2)
         self.stands("twice Forward", following_path)
-        self.travel(-1)
-        page.wait_for_timeout(60)
-        self.travel(1)
+        self.arrive(-1, 1)
         self.stands("Back and Forward at once", following_path)
         self.close()
 
@@ -470,12 +477,12 @@ class Checks:
             self.travel(-1)
             page.wait_for_timeout(1000)
             loop("  and after the way back", id, back=True)
-        self.travel(1)
+        self.arrive(1)
         page.wait_for_timeout(1200)
         self.travel(-1)
         page.wait_for_timeout(1000)
         loop("  after Forward and Back", id, back=True)
-        self.travel(1)
+        self.arrive(1)
         page.wait_for_timeout(1200)
         page.reload(wait_until="load")
         self.travel(-1)
