@@ -987,7 +987,9 @@ impl<M: TextEngine> Core<M> {
         }
         let (block_id, created, block_layout) = (block.id, block.created, block.layout);
         let hidden = created && self.displays_none(key);
-        let mut width = block_layout.and_then(|l| self.text_cx(l).attachment_width);
+        let mut width = block_layout
+            .map(|l| self.text_cx(l).attachment_width)
+            .filter(|w| !w.is_nan());
         let old = self.nodes[key as usize]
             .rare
             .as_deref_mut()
@@ -1021,11 +1023,20 @@ impl<M: TextEngine> Core<M> {
                     // What is around the text did not cut its views, and the
                     // width it got from what was in it is no limit to what is
                     // in it now: they are fitted again in the one it then has.
-                    self.text_cx(l).attachment_width = None;
+                    self.text_cx(l).attachment_width = f32::NAN;
                     width = None;
                     self.layout_attachment(a, layout, None);
                     // Also where the text comes out as it was.
                     unplaced |= created;
+                } else if let (Some(width), Some(l)) = (width, block_layout) {
+                    let had = self.text_cx(l).attached_width;
+                    let laid = self.layout.unrounded_layout(layout);
+                    if had < width && laid.size.width + laid.margin.horizontal_axis_sum() > had {
+                        // Wider than the text was: the room there is may be
+                        // less by now, and the text come out as it was.
+                        self.text_cx(l).attached_width = f32::NAN;
+                        unplaced |= created;
+                    }
                 }
             }
             if created && (dirty || new) {
@@ -1066,22 +1077,24 @@ impl<M: TextEngine> Core<M> {
             return false;
         };
         let cx = self.text_cx(l);
-        let last = cx.attachment_width.replace(width);
-        if last == Some(width) {
+        let last = cx.attachment_width;
+        let had = std::mem::replace(&mut cx.attached_width, width);
+        if had == width && !last.is_nan() {
             return false;
         }
         if !self.attachments_fitted.contains(&key) {
             self.attachments_fitted.push(key);
-        } else if last.is_some() {
+        } else if !last.is_nan() && !had.is_nan() {
             // Fitted once in this commit, the text took another width from
             // them: sized by its content, its attachments by its width (a
-            // cyclic percentage). That width is the one they settle in, or
-            // each later layout of the text would fit them again and widen
-            // it again. Not where a later round let them take their own widths
-            // again (`update_attachments`).
+            // cyclic percentage). They settle in it, or each later layout of
+            // the text would fit them again and widen it again. Not where a
+            // later round let them take their own widths again, or one of them
+            // got wider than the text (`update_attachments`).
+            self.text_cx(l).attachment_width = self.attachment_room(l, last, width);
             return false;
         }
-        let mut fit = true;
+        let (mut fit, mut shares) = (true, false);
         let attached = self.nodes[key as usize]
             .rare
             .as_deref_mut()
@@ -1099,6 +1112,7 @@ impl<M: TextEngine> Core<M> {
             let laid = self.layout_attachment(a, layout, Some(width));
             let now = placed(self.layout.unrounded_layout(layout));
             fit &= !self.is_squeezed(layout, &laid);
+            shares |= laid.shares;
             let size = |(at, size)| rounded_size(at, size, ratio);
             if laid.margins_changed || now != before && size(now) != size(before) {
                 resized = true;
@@ -1113,7 +1127,14 @@ impl<M: TextEngine> Core<M> {
             }
         }
         self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
-        self.text_cx(l).attachments_fit = fit;
+        // Cut, but as they were in more room: that is not what cuts them.
+        let room = if !fit && !resized && !shares {
+            self.attachment_room(l, last, width)
+        } else {
+            width
+        };
+        let cx = self.text_cx(l);
+        (cx.attachments_fit, cx.attachment_width) = (fit, room);
         resized = resized || moved && self.baselines_moved(key, l);
         if resized {
             // Mounted also where the text comes out equal, as when a view gives
@@ -1122,6 +1143,20 @@ impl<M: TextEngine> Core<M> {
             self.attachments_resized = true;
         }
         resized
+    }
+
+    /// The width to lay out the attachments of text `layout` in from now on,
+    /// which came out as they are in a content box `last` wide and leave it
+    /// `width`. Where a text sized by its content got narrower that is `last`:
+    /// what is around it may leave it as much for others. If it is less by
+    /// then, those that come out wider than the text are fitted again
+    /// ([`Self::update_attachments`]).
+    fn attachment_room(&self, layout: LayoutId, last: f32, width: f32) -> f32 {
+        if last > width && self.layout.width_from_content(layout) {
+            last
+        } else {
+            width
+        }
     }
 
     /// Whether an attachment of text block `key` stands on the line by another
