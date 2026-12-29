@@ -117,7 +117,7 @@ const FRAME_LOOK: Duration = Duration::from_millis(1);
 /// On a manual clock: how far a wait moves the clock between two looks. A
 /// display frame would cost a round trip every 16 ms of the app's time
 /// (ten seconds: 625 of them); animations still run on the way.
-const WAIT_STEP: Duration = Duration::from_millis(100);
+pub(crate) const WAIT_STEP: Duration = Duration::from_millis(100);
 
 struct ChannelSink {
     batches: Sender<MountBatch>,
@@ -2746,7 +2746,7 @@ impl Headless {
     pub fn wait_for_within(&mut self, selector: &str, timeout: Duration) -> Result<(), String> {
         Selector::parse(selector)?;
         self.step(format!("waitFor({selector})"));
-        self.wait_until(&format!("`{selector}` showing"), timeout, |s| {
+        self.wait_until(&failure::waited_for(selector, false), timeout, |s| {
             s.matches(selector) == Ok(true)
         })
     }
@@ -2756,9 +2756,57 @@ impl Headless {
     pub fn wait_for_gone(&mut self, selector: &str, timeout: Duration) -> Result<(), String> {
         Selector::parse(selector)?;
         self.step(format!("waitFor({selector}, gone)"));
-        self.wait_until(&format!("`{selector}` gone"), timeout, |s| {
+        self.wait_until(&failure::waited_for(selector, true), timeout, |s| {
             s.matches(selector) == Ok(false)
         })
+    }
+
+    /// One look of `nsh/test`'s `waitFor`: whether a view matches `selector`
+    /// (none does, with `gone`). It takes the batches that came since the
+    /// last one at a time, so it finds what shows for a single batch too.
+    #[cfg(feature = "js")]
+    pub(crate) fn look_for(&mut self, selector: &str, gone: bool) -> Result<bool, String> {
+        loop {
+            let shows = self.screen.matches(selector)?;
+            self.check()?;
+            if shows != gone {
+                return Ok(true);
+            }
+            let Ok(batch) = self.batches.try_recv() else {
+                break;
+            };
+            self.apply(&batch);
+        }
+        if self.exited {
+            let what = failure::waited_for(selector, gone);
+            return Err(format!(
+                "{what} never happened: the app left; {}",
+                self.on_screen()
+            ));
+        }
+        Ok(false)
+    }
+
+    /// The look `nsh/test`'s `waitFor` ends with once its `timeout` is over,
+    /// which fails as [`Headless::wait_for_within`] and
+    /// [`Headless::wait_for_gone`] do. Only this one reads the texts on
+    /// screen: a wait on a manual clock looks hundreds of times.
+    #[cfg(feature = "js")]
+    pub(crate) fn last_look_for(
+        &mut self,
+        selector: &str,
+        gone: bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        if self.look_for(selector, gone)? {
+            return Ok(());
+        }
+        let what = failure::waited_for(selector, gone);
+        Err(format!(
+            "{}; {}",
+            failure::never_happened(&what, timeout),
+            self.on_screen()
+        ))
     }
 
     /// Applies the next batch, or runs the native animations, for `timeout`
@@ -2790,7 +2838,7 @@ impl Headless {
                 .next_change(timeout.min(PAUSED_LOOK))
                 .map(|()| Duration::ZERO);
         }
-        // The wait looks at the app again only when a step brought
+        // `waitUntil` looks at the app again only when a step brought
         // something: a timer due ten seconds away must not cost 625 round
         // trips (nor 625 frames of 16 ms).
         let mut moved = Duration::ZERO;
@@ -10679,6 +10727,45 @@ mod tests {
         });
         stalled.recv_timeout(Duration::from_secs(5)).unwrap();
         release
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn a_look_of_a_wait_finds_what_each_batch_shows_and_that_the_app_left() {
+        let mut app = Headless::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        app.first_render().unwrap();
+        let add = app.screen().press_target("Add").unwrap().unwrap();
+        // Two presses, a batch each, before the wait looks.
+        for _ in 0..2 {
+            let control = app.engine().control();
+            control.dispatch_event(add, EventKind::Press, EventPayload::None);
+            assert!(app.flush(Instant::now() + Duration::from_secs(5)));
+        }
+        assert_eq!(app.look_for("Count: 1", false), Ok(true));
+        assert_eq!(app.look_for("Count: 1", true), Ok(true));
+        assert_eq!(app.look_for("Ada", false), Ok(false));
+        assert_eq!(app.look_for("Add", true), Ok(false));
+        let timeout = Duration::from_secs(5);
+        let on_screen = "on screen: [\"Count: 2\", \"Add\"]";
+        assert_eq!(app.last_look_for("Count: 2", false, timeout), Ok(()));
+        assert_eq!(
+            app.last_look_for("Ada", false, timeout),
+            Err(format!(
+                "`Ada` showing never happened in 5000 ms; {on_screen}"
+            ))
+        );
+        assert_eq!(
+            app.last_look_for("Add", true, timeout),
+            Err(format!("`Add` gone never happened in 5000 ms; {on_screen}"))
+        );
+        app.exited = true;
+        assert_eq!(app.look_for("Count: 2", false), Ok(true));
+        assert_eq!(
+            app.look_for("Ada", false),
+            Err(format!(
+                "`Ada` showing never happened: the app left; {on_screen}"
+            ))
+        );
     }
 
     #[test]
