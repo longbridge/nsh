@@ -93,9 +93,13 @@ final class InputBox extends FrameLayout implements Node {
     /** API 35+ {@code setMinimumFontMetrics} state last applied to {@link #edit}. */
     private boolean hasMinFm;
     private int minFmAscent, minFmDescent;
-    /** Top padding (px) applied while empty on API < 35 so the empty caret and placeholder match typed line 0. */
+    /** API 28–34 whole-pixel loose {@code setLineSpacing} extra (px) and constant vertical padding. */
+    private int lineSpacingExtra;
+    private int spacingPadTop, spacingPadBottom;
+    /** Top padding (px) applied while empty in span mode on API &lt; 35 loose line heights. */
     private int emptyTopPad;
-    private int appliedEmptyTopPad;
+    /** Vertical padding (px) last applied to {@link #edit}. */
+    private int appliedPadTop, appliedPadBottom;
     /** Placeholder last applied to the field (for avoiding redundant {@code setHint} calls). */
     private String lastPlaceholder;
     private boolean lastHintStyled;
@@ -289,9 +293,9 @@ final class InputBox extends FrameLayout implements Node {
             @Override
             protected void onSelectionChanged(int start, int end) {
                 super.onSelectionChanged(start, end);
-                // Keep empty-field padding in sync; if padding changed, setPadding requested a relayout and
+                // Keep vertical padding in sync; if padding changed, setPadding requested a relayout and
                 // onLayout / afterTextChanged will report the caret once mLayout matches the new padding.
-                boolean padChanged = syncEmptyPadding(this);
+                boolean padChanged = syncEditPadding(this);
                 if (!applying && mounter != null && mounter.wants(InputBox.this.id, Native.SELECTION_CHANGE)) {
                     mounter.eventMap(InputBox.this.id, Native.SELECTION_CHANGE, new String[] {"start", "end"},
                             new Object[] {(double) start, (double) end});
@@ -386,7 +390,7 @@ final class InputBox extends FrameLayout implements Node {
 
             @Override
             protected void onTextChanged(CharSequence text, int start, int before, int after) {
-                syncEmptyPadding(this);
+                syncEditPadding(this);
                 super.onTextChanged(text, start, before, after);
                 // The text's height is known once it is laid out again.
                 if (reportsScroll) post(InputBox.this::reportScroll);
@@ -413,7 +417,7 @@ final class InputBox extends FrameLayout implements Node {
             @Override
             public void onTextChanged(CharSequence s, int start, int before, int count) {
                 if (applying) return;
-                syncEmptyPadding(edit);
+                syncEditPadding(edit);
                 if (!usesLineHeightSpans) return;
                 editStart = start;
                 editAfter = count;
@@ -423,11 +427,8 @@ final class InputBox extends FrameLayout implements Node {
             @Override
             public void afterTextChanged(Editable s) {
                 if (applying) return;
-                syncEmptyPadding(edit);
+                syncEditPadding(edit);
                 if (usesLineHeightSpans) repairLineHeightSpans(s, editStart, editAfter, editTouchedNewline);
-                // Report caret updates for edits that keep selection unchanged (e.g. forward Delete emptying the
-                // field or reflowing line 0's height in place).
-                reportCaret(edit);
                 // Reconfiguring (filters, input type) sets the same text
                 // again: only real edits count.
                 String text = s.toString();
@@ -447,6 +448,9 @@ final class InputBox extends FrameLayout implements Node {
                 } finally {
                     watching = false;
                 }
+                // After CHANGE_TEXT so event order matches `main`: catches selection-preserving edits (e.g. forward
+                // Delete emptying a field under tight/fractional lineHeight) that reflow line 0 in place.
+                if (lineHeightPx > 0f) reportCaret(edit);
             }
         });
         edit.setOnEditorActionListener((v, action, event) -> {
@@ -626,9 +630,13 @@ final class InputBox extends FrameLayout implements Node {
         this.multiline = multiline;
         this.editable = editable;
         this.submit = submit;
-        edit.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontSizeDp * mounter.density);
+        // Round to whole pixels like TextLayouts (`AbsoluteSizeSpan(Math.round(size))`), so EditText's natural
+        // FontMetricsInt and pixel letter-spacing match the core's measurement on densities such as 2.625
+        // (15 * 2.625 = 39.375 -> 39 px).
+        float textSizePx = fontSizeDp > 0f ? Math.max(1f, Math.round(fontSizeDp * mounter.density)) : 0f;
+        edit.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx);
         edit.setTextColor(color);
-        edit.setLetterSpacing(TextLayouts.letterSpacing(letterSpacingDp, fontSizeDp));
+        edit.setLetterSpacing(TextLayouts.letterSpacing(letterSpacingDp * mounter.density, textSizePx));
         int horizontal = TextLayouts.horizontalGravity(align, rtl);
         edit.setGravity(horizontal | (multiline ? Gravity.TOP : Gravity.CENTER_VERTICAL));
         if (hasPlaceholderColor) edit.setHintTextColor(placeholderColor);
@@ -831,16 +839,23 @@ final class InputBox extends FrameLayout implements Node {
         int end = view.getSelectionEnd();
         if (layout == null || end < 0) return;
         int line = layout.getLineForOffset(end);
+        int lineTop = layout.getLineTop(line);
+        int lineBottom = layout.getLineBottom(line);
+        // On API 28–34 whole-pixel loose lineHeight, setLineSpacing adds `lineSpacingExtra` to non-last lines'
+        // layout bottom while Editor draws the cursor without it.
+        if (lineSpacingExtra > 0 && line < layout.getLineCount() - 1) {
+            lineBottom -= lineSpacingExtra;
+        }
         float d = mounter.density;
         // The EditText sits in the container's padding (the content box).
         float left = view.getLeft() + view.getTotalPaddingLeft() - view.getScrollX();
         float top = view.getTop() + view.getTotalPaddingTop() - view.getScrollY();
         float[] now = {
             (left + layout.getPrimaryHorizontal(end)) / d,
-            (top + layout.getLineTop(line)) / d,
+            (top + lineTop) / d,
             // The cursor drawable is 2dp wide (`caretColor`'s too).
             2,
-            (layout.getLineBottom(line) - layout.getLineTop(line)) / d,
+            (lineBottom - lineTop) / d,
         };
         if (java.util.Arrays.equals(now, caret)) return;
         System.arraycopy(now, 0, caret, 0, 4);
@@ -1266,7 +1281,7 @@ final class InputBox extends FrameLayout implements Node {
             Editable content = edit.getText();
             if (content != null) repairLineHeightSpans(content, 0, content.length(), true);
         }
-        syncEmptyPadding(edit);
+        syncEditPadding(edit);
         edit.setSelection(atEnd ? text.length() : Math.min(Math.max(selection, 0), text.length()));
         applying = false;
         reportCaret(edit);
@@ -1415,7 +1430,16 @@ final class InputBox extends FrameLayout implements Node {
                                                Paint.FontMetricsInt fm) {
         int current = fontDescent - fontAscent;
         if (heightPx <= 0f || current <= 0) return;
-        int height = TextLayouts.linePixels(heightPx, lineTop);
+        // Only the edited chunk is laid out again, so its top can be a few pixels off the grid. `linePixels` then falls
+        // back to the nearest height, which moves each next line further off: take the height that goes back to it.
+        int height;
+        if (heightPx < 1f) {
+            height = TextLayouts.linePixels(heightPx, lineTop);
+        } else {
+            int line = Math.round(lineTop / heightPx);
+            int toGrid = Math.round((line + 1) * heightPx) - lineTop;
+            height = Math.max((int) Math.floor(heightPx), Math.min((int) Math.ceil(heightPx), toGrid));
+        }
         int extra = height - current;
         int top = extra / 2;
         fm.ascent = fontAscent - top;
@@ -1428,11 +1452,17 @@ final class InputBox extends FrameLayout implements Node {
      * Applies (or clears) a multiline field's explicit {@code lineHeight} and its placeholder after the paint has its
      * final size, typeface and axes. Single-line fields always pass {@code 0}.
      *
-     * <p>On API 35+, loose line heights use {@code TextView.setMinimumFontMetrics} so empty fields and trailing empty
-     * lines after {@code '\n'} match the requested line height without spans; whole-pixel loose line heights need no
-     * {@link LineHeight} spans at all, while fractional loose line heights pair a {@code floor} minimum with chunked
-     * spans for exact {@link TextLayouts#linePixels} spacing. On API 26–34, empty loose fields receive top padding
-     * equal to line 0's top half-leading so the empty caret and placeholder sit on the typed baseline without jumping.
+     * <p>Whole-pixel loose line heights (which {@code AndroidTextEngine} produces for all multiline inputs via
+     * {@code round_input_line_height}) need zero spans on API 28+:
+     * <ul>
+     *   <li>API 35+ uses {@code TextView.setMinimumFontMetrics} (reaching empty fields and trailing {@code '\n'} lines
+     *       natively without padding or spans).
+     *   <li>API 28–34 uses {@code TextView.setLineSpacing(extra, 1f)} with constant vertical padding
+     *       {@code (extra / 2, extra - extra / 2)}, placing the placeholder, empty caret, and trailing {@code '\n'}
+     *       caret on the exact typed baseline with zero spans and zero jump.
+     * </ul>
+     * API 26–27, tight line heights ({@code < natural}), and direct fractional callers fall back to chunked
+     * {@link LineHeight} spans (paired with a {@code floor} minimum on API 35+ or empty top padding on API &lt; 35).
      */
     private void applyLineHeight(float lineHeightDp, String placeholder) {
         float nextPx = Float.isFinite(lineHeightDp) && lineHeightDp > 0f ? lineHeightDp * mounter.density : 0f;
@@ -1440,6 +1470,8 @@ final class InputBox extends FrameLayout implements Node {
         boolean nextUsesSpans = false;
         boolean nextHasMinFm = false;
         int nextMinFmAscent = 0, nextMinFmDescent = 0;
+        int nextLineSpacingExtra = 0;
+        int nextSpacingPadTop = 0, nextSpacingPadBottom = 0;
         int nextEmptyTopPad = 0;
         if (nextPx > 0f) {
             Paint.FontMetricsInt fm = edit.getPaint().getFontMetricsInt();
@@ -1447,10 +1479,10 @@ final class InputBox extends FrameLayout implements Node {
             nextDescent = fm.descent;
             int natural = nextDescent - nextAscent;
             if (natural > 0) {
+                int rounded = Math.round(nextPx);
+                boolean wholePx = Math.abs(nextPx - rounded) < 1e-3f;
                 if (Build.VERSION.SDK_INT >= 35) {
-                    if (nextPx >= natural - 1e-4f) {
-                        int rounded = Math.round(nextPx);
-                        boolean wholePx = Math.abs(nextPx - rounded) < 1e-4f;
+                    if (nextPx >= natural - 1e-3f) {
                         int minHeight = wholePx ? Math.max(natural, rounded) : (int) Math.floor(nextPx);
                         if (minHeight > natural) {
                             int extra = minHeight - natural;
@@ -1465,6 +1497,11 @@ final class InputBox extends FrameLayout implements Node {
                         // so chunked LineHeight spans shrink them instead.
                         nextUsesSpans = true;
                     }
+                } else if (Build.VERSION.SDK_INT >= 28 && wholePx && nextPx >= natural - 1e-3f) {
+                    int extra = Math.max(0, rounded - natural);
+                    nextLineSpacingExtra = extra;
+                    nextSpacingPadTop = extra / 2;
+                    nextSpacingPadBottom = extra - nextSpacingPadTop;
                 } else {
                     nextUsesSpans = true;
                     int firstLine = TextLayouts.linePixels(nextPx, 0);
@@ -1477,6 +1514,7 @@ final class InputBox extends FrameLayout implements Node {
         boolean metricsChanged = nextPx != lineHeightPx || nextAscent != lineAscent || nextDescent != lineDescent;
         boolean minFmChanged = nextHasMinFm != hasMinFm || nextMinFmAscent != minFmAscent
                 || nextMinFmDescent != minFmDescent;
+        boolean lineSpacingChanged = nextLineSpacingExtra != lineSpacingExtra;
         boolean emptyPadChanged = nextEmptyTopPad != emptyTopPad;
         boolean hintNeedsSpan = nextUsesSpans && nextPx > 0f;
 
@@ -1487,6 +1525,9 @@ final class InputBox extends FrameLayout implements Node {
         hasMinFm = nextHasMinFm;
         minFmAscent = nextMinFmAscent;
         minFmDescent = nextMinFmDescent;
+        lineSpacingExtra = nextLineSpacingExtra;
+        spacingPadTop = nextSpacingPadTop;
+        spacingPadBottom = nextSpacingPadBottom;
         emptyTopPad = nextEmptyTopPad;
         reflowBaseTop = 0;
 
@@ -1505,6 +1546,11 @@ final class InputBox extends FrameLayout implements Node {
             // TextView.setMinimumFontMetrics requests layout without calling nullLayouts(), so an already-created
             // DynamicLayout or hint layout keeps the old line metrics until discarded.
             invalidateLayout = true;
+        }
+        if (lineSpacingChanged) {
+            // TextView.setLineSpacing calls nullLayouts() internally, clearing both text and hint layouts.
+            edit.setLineSpacing(nextLineSpacingExtra, 1f);
+            invalidateLayout = false;
         }
 
         Editable content = edit.getText();
@@ -1545,7 +1591,7 @@ final class InputBox extends FrameLayout implements Node {
             edit.setBreakStrategy(edit.getBreakStrategy());
         }
 
-        syncEmptyPadding(edit);
+        syncEditPadding(edit);
 
         if (!configured || metricsChanged || emptyPadChanged || hintNeedsSpan != lastHintStyled
                 || !java.util.Objects.equals(placeholder, lastPlaceholder)) {
@@ -1562,14 +1608,25 @@ final class InputBox extends FrameLayout implements Node {
         }
     }
 
-    /** Keeps {@link #edit}'s top padding synced with emptiness on API &lt; 35 loose line heights. */
-    private boolean syncEmptyPadding(android.widget.TextView view) {
+    /** Keeps {@link #edit}'s vertical padding synced with either {@code setLineSpacing} or empty-field span mode. */
+    private boolean syncEditPadding(android.widget.TextView view) {
         if (view == null) return false;
-        CharSequence text = view.getText();
-        int target = (text == null || text.length() == 0) ? emptyTopPad : 0;
-        if (target == appliedEmptyTopPad) return false;
-        appliedEmptyTopPad = target;
-        view.setPadding(0, target, 0, 0);
+        int targetTop, targetBottom;
+        if (spacingPadTop > 0 || spacingPadBottom > 0) {
+            targetTop = spacingPadTop;
+            targetBottom = spacingPadBottom;
+        } else if (emptyTopPad > 0) {
+            CharSequence text = view.getText();
+            targetTop = (text == null || text.length() == 0) ? emptyTopPad : 0;
+            targetBottom = 0;
+        } else {
+            targetTop = 0;
+            targetBottom = 0;
+        }
+        if (targetTop == appliedPadTop && targetBottom == appliedPadBottom) return false;
+        appliedPadTop = targetTop;
+        appliedPadBottom = targetBottom;
+        view.setPadding(0, targetTop, 0, targetBottom);
         return true;
     }
 
@@ -1687,6 +1744,21 @@ final class InputBox extends FrameLayout implements Node {
             if (spanOverlapsZone(a, b, repairStart, repairEnd, len)) {
                 hadSpan = true;
                 s.removeSpan(sp);
+            }
+        }
+        // A short non-empty zone joins the chunk before it: lines typed or appended one by one would otherwise keep a
+        // span each, while an empty trailing-newline repair leaves the preceding valid chunk untouched.
+        if (repairEnd > repairStart && repairStart > minBound
+                && countParagraphs(s, repairStart, repairEnd, LINE_HEIGHT_CHUNK_PARAGRAPHS) < LINE_HEIGHT_CHUNK_PARAGRAPHS) {
+            for (LineHeight sp : s.getSpans(repairStart - 1, repairStart, LineHeight.class)) {
+                int a = s.getSpanStart(sp), b = s.getSpanEnd(sp);
+                if (b != repairStart || a >= b || a < minBound) continue;
+                if (repairEnd - a <= LINE_HEIGHT_CHUNK_CHARS && countParagraphs(s, a, repairEnd,
+                        LINE_HEIGHT_CHUNK_PARAGRAPHS + 1) <= LINE_HEIGHT_CHUNK_PARAGRAPHS) {
+                    s.removeSpan(sp);
+                    repairStart = a;
+                }
+                break;
             }
         }
         attachChunkSpans(s, repairStart, repairEnd, withTrailingAnchor);
