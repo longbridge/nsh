@@ -180,14 +180,16 @@ impl<M: TextEngine> Core<M> {
         resolved: &classes::ResolvedClassStyle,
     ) {
         self.set_class_props_shared(key, resolved.props.as_ref());
-        let native = self.nodes[key as usize].kind == Kind::Native;
-        let view = match &resolved.view {
-            Some(v) if !native && v.overflow_visible => {
-                let mut plain = (**v).clone();
-                plain.normalize_overflow(false);
-                (plain != ViewStyle::DEFAULT).then(|| Rc::new(plain))
-            }
-            _ => resolved.view.clone(),
+        let view = if resolved.overflow_visible && self.nodes[key as usize].kind == Kind::Native {
+            let mut view = resolved
+                .view
+                .as_deref()
+                .unwrap_or(&ViewStyle::DEFAULT)
+                .clone();
+            view.overflow_visible = true;
+            Some(Rc::new(view))
+        } else {
+            resolved.view.clone()
         };
         self.install_style(
             key,

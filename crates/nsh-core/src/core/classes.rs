@@ -119,6 +119,10 @@ pub(super) struct ResolvedClassStyle {
     pub(super) classes: std::rc::Rc<ClassList>,
     pub(super) layout: std::rc::Rc<taffy::Style>,
     pub(super) view: Option<std::rc::Rc<ViewStyle>>,
+    /// The classes set `overflow-visible`, which only a native component
+    /// takes into its view style: `view` is without it, so that every other
+    /// node shares it as it is.
+    pub(super) overflow_visible: bool,
     pub(super) text: Option<std::rc::Rc<TextStyle>>,
     pub(super) paint: Option<std::rc::Rc<PaintStyle>>,
     pub(super) props: Option<std::rc::Rc<ClassProps>>,
@@ -2827,6 +2831,7 @@ impl<M: TextEngine> Core<M> {
             // An input clips whatever it sets; inputs never reach here.
             super::clip_overflow(&mut layout, view.overflow_hidden);
             let layout = self.layout.share(layout);
+            let overflow_visible = std::mem::take(&mut view.overflow_visible);
             let view = (view != ViewStyle::DEFAULT).then(|| std::rc::Rc::new(view));
             let text = (text != TextStyle::DEFAULT).then(|| std::rc::Rc::new(text));
             let paint = (paint != PaintStyle::default()).then(|| std::rc::Rc::new(paint));
@@ -2835,6 +2840,7 @@ impl<M: TextEngine> Core<M> {
                 classes,
                 layout,
                 view,
+                overflow_visible,
                 text,
                 paint,
                 props,

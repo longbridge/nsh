@@ -1628,3 +1628,28 @@ fn explicit_overflow_visible_class_is_dropped_for_plain_views() {
     assert!(!native.overflow_hidden && native.overflow_visible);
     assert_eq!(view_style_of(&batch, 5), Some(plain_control));
 }
+
+#[test]
+fn views_with_an_overflow_visible_class_share_one_style() {
+    let mut c = core();
+    let mut ops = Vec::new();
+    for id in 2..6 {
+        ops.push(Op::Create { id, tag: Tag::View });
+        ops.push(class_op(id, "overflow-visible bg-white"));
+        ops.push(Op::Insert {
+            parent: ROOT_ID,
+            child: id,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    let style = |id| {
+        let key = c.key(id).unwrap();
+        c.nodes[key as usize].view_style.0.clone().unwrap()
+    };
+    let first = style(2);
+    for id in 3..6 {
+        assert!(std::rc::Rc::ptr_eq(&first, &style(id)), "view {id}");
+    }
+}
