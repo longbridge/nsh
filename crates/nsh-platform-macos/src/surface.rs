@@ -19,7 +19,8 @@
 //! (list binds while scrolling) spread over frames instead of one frame
 //! taking them all. An idle surface applies a batch as soon as it lands:
 //! freeing the views a batch deleted, and an image's ended wait for its
-//! size, do not make later batches wait ([`Surface::defers_batches`]).
+//! size, do not make later batches wait, nor do endless animations that
+//! asked for a lower frame rate ([`Surface::defers_batches`]).
 //!
 //! The one exception to "the main thread never waits for JS": when the
 //! window resizes the root ([`Surface::resized`]) or a window of the
@@ -49,6 +50,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use block2::RcBlock;
 use crossbeam_channel::{Receiver, Sender};
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 use nsh_core::{EventKind, EventPayload, MountBatch, MountItem, NodeId, Points, ROOT_ID, Size};
@@ -60,7 +62,7 @@ use nsh_platform_apple::core_text::DeviceScale;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol};
+use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
 use objc2_quartz_core::{CADisplayLink, CATransaction};
 use rustc_hash::FxHashMap;
 
@@ -119,7 +121,8 @@ const RESIZE_WAIT: std::time::Duration = std::time::Duration::from_millis(16);
 
 /// How long after a deadline the timer that keeps it fires
 /// ([`Surface::keep_deadline`]): more than a frame, so while the window
-/// shows the display link's frame always comes first.
+/// shows the display link's frame comes first (unless all that runs asked
+/// for less than 20 frames per second).
 const LATE: f64 = 0.05;
 
 /// How long a test's app waits for the link's frame before one runs
@@ -413,6 +416,11 @@ pub(crate) struct Surface {
     pub(crate) handoff: RefCell<Option<nsh_platform_apple::handoff::Activity>>,
     /// JS asked for a display frame.
     js_frame: Cell<bool>,
+    /// Display-link ticks to stay unpaused after dispatching `js_frame` to the
+    /// engine thread so active `next_frame`/`requestAnimationFrame` loops do
+    /// not pause/unpause `CADisplayLink` on every frame (which resets ProMotion
+    /// cadence and causes 80 Hz / 21 ms stutters).
+    js_frame_grace: Cell<u8>,
     /// Batches that arrived while animations run, and what came after
     /// them, applied at the start of the next frames
     /// ([`Surface::apply_queued`]).
@@ -438,7 +446,8 @@ pub(crate) struct Surface {
     ticking: Cell<usize>,
     /// How many of the frame callbacks have only cosmetic work left (a
     /// scroll indicator fading out, keyframes repeating forever): what
-    /// [`Surface::moving`] and [`Surface::animating`] do not count.
+    /// [`Surface::moving`] and [`Surface::animating`] do not count, nor
+    /// [`Surface::defers_batches`] those that also asked for a rate.
     cosmetic_frames: Cell<usize>,
     /// The model of the app the agent's steps see: a test session's (`nsh
     /// test --target`), or a development session's (`nsh test --attach`).
@@ -639,6 +648,7 @@ impl Surface {
             launch_links: RefCell::new(Vec::new()),
             handoff: RefCell::new(None),
             js_frame: Cell::new(false),
+            js_frame_grace: Cell::new(0),
             queued: RefCell::default(),
             frame_callbacks: RefCell::default(),
             background_frames: Cell::new(0),
@@ -1543,9 +1553,13 @@ impl Surface {
     /// Frame demand of the animation graph, using the live mounter tree
     /// only when the epoch-keyed cache misses.
     fn anim_wants_frames(&self) -> bool {
-        let Ok(anim) = self.anim.try_borrow() else {
-            return true;
-        };
+        self.anim
+            .try_borrow()
+            .map_or(true, |anim| self.graph_wants_frames(&anim))
+    }
+
+    /// [`Self::anim_wants_frames`] of the graph, borrowed already.
+    fn graph_wants_frames(&self, anim: &nsh_core::animation::Animator) -> bool {
         if !anim.animating() {
             return false;
         }
@@ -1561,12 +1575,50 @@ impl Surface {
     /// behind batches already waiting. A frame JS asked for alone does not
     /// make them wait: what it draws shows in the frame it was asked for.
     /// Neither does freeing deleted views ([`Self::add_release_callback`]),
-    /// nor an image's wait for a size that ended ([`Self::size_waiting`]).
+    /// nor an image's wait for a size that ended ([`Self::size_waiting`]),
+    /// nor endless animations that all asked for a lower rate than the
+    /// screen's (a 30 Hz spinner): their next frame may be several refreshes
+    /// away, and they never end, so every batch of the window would wait for
+    /// their rate.
     fn defers_batches(&self) -> bool {
         !self.queued.borrow().is_empty()
-            || self.anim_wants_frames()
-            || self.frame_callbacks.borrow().len() > self.release_frames.get()
+            || self.callbacks_hold_batches()
+            || self.anim_holds_batches()
             || self.size_waiting()
+    }
+
+    /// Whether a frame callback holds batches ([`Self::defers_batches`]).
+    fn callbacks_hold_batches(&self) -> bool {
+        let calls = self.frame_callbacks.borrow().len();
+        let releases = self.release_frames.get();
+        if calls <= releases {
+            return false;
+        }
+        // An endless callback that asked for a rate is in both counts. If
+        // any other is in one or neither (a transition, keyframes that end,
+        // a scroll indicator's fade), the lower count does not cover it.
+        let (capped, highest) = self.capped_frames.get();
+        let loops = self.cosmetic_frames.get().min(capped);
+        calls > releases + loops || !self.below_screen_rate(highest)
+    }
+
+    /// Whether the animation graph holds batches ([`Self::defers_batches`]):
+    /// it wants frames, for more than endless animations at a lower rate.
+    fn anim_holds_batches(&self) -> bool {
+        self.anim.try_borrow().map_or(true, |anim| {
+            self.graph_wants_frames(&anim)
+                && (!anim
+                    .frame_rate()
+                    .is_some_and(|hz| self.below_screen_rate(hz))
+                    || anim.finishing())
+        })
+    }
+
+    /// Whether frames at `hz` skip refreshes of the screen the display link
+    /// was last asked on; any rate does before a first link.
+    fn below_screen_rate(&self, hz: f32) -> bool {
+        let max = self.link_screen_max.get();
+        max == 0.0 || hz < max
     }
 
     /// Whether the display link should run (animations, frame callbacks,
@@ -1600,7 +1652,9 @@ impl Surface {
                 self.keep_deadline();
             }
             if self.perf.borrow().is_none() {
-                if let Some(link) = self.link.borrow().as_ref() {
+                if self.js_frame_grace.get() == 0
+                    && let Some(link) = self.link.borrow().as_ref()
+                {
                     link.link.setPaused(true);
                 }
                 return;
@@ -1755,6 +1809,18 @@ impl Surface {
         let max = self.screen_max(root);
         self.link_screen_max.set(max);
         frame_rate_range(self.link_rate.get(), max)
+    }
+
+    /// One frame on the screen the link would follow. A paused link's
+    /// cached rate may belong to a different screen. When a test's frames
+    /// come from the deadline timer, use its interval instead.
+    pub(crate) fn display_frame_interval(&self) -> Duration {
+        if self.testing() && !self.display_frame() {
+            return Duration::from_secs_f64(TEST_FRAME);
+        }
+        let link = self.link.borrow();
+        let root = crate::window::link_root(self, link.as_ref().map(|l| &l.root));
+        Duration::from_secs_f64(1.0 / f64::from(self.screen_max(&root)))
     }
 
     /// The highest refresh rate of the screen `root`'s window is on (the
@@ -1941,7 +2007,12 @@ impl Surface {
             return;
         };
         if !self.wants_frames() && self.perf.borrow().is_none() {
-            current.link.setPaused(true);
+            let grace = self.js_frame_grace.get();
+            if grace > 0 {
+                self.js_frame_grace.set(grace - 1);
+            } else {
+                current.link.setPaused(true);
+            }
         } else {
             self.follow_screen(current);
             self.update_frame_rate(current, false);
@@ -2037,6 +2108,7 @@ impl Surface {
             }
         }
         if self.js_frame.replace(false) {
+            self.js_frame_grace.set(2);
             self.control(|c| c.frame());
         }
         // A batch changes more than moves count (clips, deletions); else
@@ -2211,6 +2283,17 @@ pub(crate) fn quiet<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Runs `f` from the main run loop once the batch being applied is done, in
+/// the order asked. For what AppKit animates before its call returns (a
+/// sheet that opens): in the batch's transaction ([`quiet`]) no frame of it
+/// reaches the screen.
+pub(crate) fn after_batch(f: impl Fn() + 'static) {
+    // SAFETY: an immutable constant of Foundation.
+    let modes = NSArray::from_slice(&[unsafe { NSRunLoopCommonModes }]);
+    // SAFETY: the block runs on the main thread, where it was made.
+    unsafe { NSRunLoop::mainRunLoop().performInModes_block(&modes, &RcBlock::new(f)) };
+}
+
 /// How many milliseconds the timer that keeps deadline `at` waits
 /// ([`Surface::keep_deadline`]): until `late` after it. A deadline the last
 /// frame (at `last_tick`) did not move past is due already, and the frame
@@ -2256,6 +2339,7 @@ fn vsync_at(entry: Instant, clock: f64, now: f64, drawn: bool, ticked: Instant) 
 #[cfg(test)]
 mod tests {
     use std::{
+        cell::Cell,
         rc::Rc,
         sync::{Mutex, MutexGuard},
         time::{Duration, Instant},
@@ -2987,6 +3071,206 @@ mod tests {
             surface.defers_batches(),
             "a disappear animation holds batches"
         );
+    }
+
+    /// A loop of value 1 with no end whose one step takes a second, at most
+    /// `frame_rate` frames per second.
+    fn endless(animation: u32, frame_rate: Option<f32>) -> MountItem {
+        let Driver::Timing {
+            to,
+            duration_ms,
+            easing,
+            delay_ms,
+            ..
+        } = timing(1_000.0)
+        else {
+            unreachable!()
+        };
+        MountItem::Animation(AnimationOp::StartComposite {
+            animation,
+            key: animation,
+            spec: Composite::Loop {
+                child: Box::new(Composite::Run {
+                    node: 1,
+                    driver: Driver::Timing {
+                        to,
+                        duration_ms,
+                        easing,
+                        delay_ms,
+                        frame_rate,
+                    },
+                }),
+                iterations: None,
+                reset: true,
+            },
+        })
+    }
+
+    /// A shown view whose opacity follows value 1, and `start`ed animations.
+    fn bound_view(start: Vec<MountItem>) -> Rc<Surface> {
+        let surface = detached_surface();
+        idle_view(&surface, 10, nsh_core::ROOT_ID);
+        let mut items = vec![
+            MountItem::Animation(AnimationOp::CreateValue {
+                node: 1,
+                value: 0.0,
+            }),
+            MountItem::AnimationBindings {
+                id: 10,
+                bindings: vec![(AnimationProp::Opacity, 1)],
+            },
+        ];
+        items.extend(start);
+        surface.apply(&MountBatch { items });
+        assert!(surface.anim_wants_frames());
+        surface
+    }
+
+    #[test]
+    fn a_batch_does_not_wait_for_the_frame_of_a_capped_endless_animation() {
+        let _guard = detached_views_lock();
+        let surface = bound_view(vec![endless(1, Some(30.0))]);
+        assert_eq!(surface.frame_rate(), Some(30.0));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        *surface.rx.borrow_mut() = Some(rx);
+        let send = |id| {
+            let batch = MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: nsh_core::ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                ],
+            };
+            tx.send(super::Message::Batch(batch, None, Default::default()))
+                .unwrap();
+            surface.drain();
+        };
+        send(20);
+        assert!(
+            surface.mounter.borrow().views.contains_key(&20),
+            "the batch waited for the loop's next frame, 33 ms apart (#8693)"
+        );
+        // It did not raise the loop's rate.
+        assert_eq!(surface.frame_rate(), Some(30.0));
+
+        // With an animation that ends beside the loop, batches wait for the
+        // frame as before, and are applied on it.
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Animation(AnimationOp::CreateValue {
+                    node: 2,
+                    value: 0.0,
+                }),
+                MountItem::AnimationBindings {
+                    id: 20,
+                    bindings: vec![(AnimationProp::Opacity, 2)],
+                },
+                MountItem::Animation(AnimationOp::Start {
+                    node: 2,
+                    animation: 2,
+                    driver: timing(100.0),
+                }),
+            ],
+        });
+        send(21);
+        assert!(!surface.mounter.borrow().views.contains_key(&21));
+        surface.frame(surface.now() + 1.0 / 60.0, 1.0 / 60.0, true);
+        assert!(surface.mounter.borrow().views.contains_key(&21));
+        *surface.rx.borrow_mut() = None;
+    }
+
+    #[test]
+    fn animations_that_end_or_run_at_the_full_rate_hold_batches() {
+        let _guard = detached_views_lock();
+        // Uncapped, the next frame is one refresh away.
+        assert!(bound_view(vec![endless(1, None)]).defers_batches());
+        // As at the screen's own rate, whoever asked for it.
+        let surface = bound_view(vec![endless(1, Some(60.0))]);
+        surface.link_screen_max.set(120.0);
+        assert!(!surface.defers_batches());
+        surface.link_screen_max.set(60.0);
+        assert!(surface.defers_batches());
+        // Capped, but it ends.
+        let mut driver = timing(1_000.0);
+        if let Driver::Timing { frame_rate, .. } = &mut driver {
+            *frame_rate = Some(30.0);
+        }
+        let ends = MountItem::Animation(AnimationOp::Start {
+            node: 1,
+            animation: 1,
+            driver,
+        });
+        let surface = bound_view(vec![ends]);
+        assert_eq!(surface.frame_rate(), Some(30.0));
+        assert!(surface.defers_batches());
+    }
+
+    #[test]
+    fn capped_endless_keyframes_do_not_hold_batches() {
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        idle_view(&surface, 10, nsh_core::ROOT_ID);
+        let start = surface.now();
+        let step = Cell::new(0);
+        let frame = || {
+            step.set(step.get() + 1);
+            surface.frame(start + f64::from(step.get()) / 30.0, 1.0 / 30.0, true);
+        };
+        // What `crate::transition` says of a view with keyframes: `looping`
+        // on its first frame that has only endless ones left, and the rate
+        // they ask for on each.
+        let keyframes = |looping: bool, hz: Option<f32>| {
+            let mut told = false;
+            surface.add_frame_callback(move |surface, _| {
+                if looping && !std::mem::replace(&mut told, true) {
+                    surface.cosmetic_frame(true);
+                }
+                if let Some(hz) = hz {
+                    surface.cap_frame(hz);
+                }
+                true.into()
+            });
+        };
+        keyframes(true, Some(30.0));
+        frame();
+        assert_eq!(surface.frame_rate(), Some(30.0));
+        assert!(
+            !surface.defers_batches(),
+            "the batch waits for a 30 Hz frame (#8693)"
+        );
+        // Nor while a deleted view waits to be freed beside them.
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 10 }],
+        });
+        assert!(!surface.defers_batches());
+        // A transition or a scroll glide holds them until it ends.
+        let left = Rc::new(Cell::new(2u32));
+        let steps = left.clone();
+        surface.add_frame_callback(move |_, _| {
+            steps.set(steps.get() - 1);
+            (steps.get() > 0).into()
+        });
+        while left.get() > 0 {
+            assert!(surface.defers_batches());
+            frame();
+        }
+        assert!(!surface.defers_batches());
+        // So do capped keyframes that end.
+        keyframes(false, Some(30.0));
+        frame();
+        assert!(surface.defers_batches());
+        // An uncapped cosmetic one (a scroll indicator's fade) beside them
+        // does not make up for the one that ends.
+        keyframes(true, None);
+        frame();
+        assert!(surface.defers_batches());
+        surface.stop();
     }
 
     #[test]

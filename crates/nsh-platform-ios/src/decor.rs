@@ -17,7 +17,11 @@ use nsh_core::{
     SharedResize, ViewStyle,
     geometry::{Point, Size, px, size},
 };
-use nsh_platform_apple::border_parts::parts_path;
+pub(crate) use nsh_platform_apple::outline::{add_rounded, inset, rounded};
+use nsh_platform_apple::{
+    border_parts::{self, parts_path},
+    outline::add_outline,
+};
 use objc2::{
     MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained, runtime::AnyObject,
 };
@@ -28,7 +32,7 @@ use objc2_quartz_core::{
     CAAnimation, CABasicAnimation, CACornerMask, CALayer, CAMediaTiming, CAShapeLayer,
     CASpringAnimation, CATransaction, CATransform3D, kCACornerCurveCircular,
     kCACornerCurveContinuous, kCAFillRuleEvenOdd, kCAFilterLinear, kCAFilterNearest,
-    kCAGravityResize, kCALineCapRound,
+    kCAGravityResize,
 };
 use objc2_ui_kit::{UIBezierPath, UIColor, UIImage, UIView, UIViewAutoresizing};
 
@@ -73,6 +77,10 @@ pub(crate) struct Decor {
     /// Image content (image views only): clips the picture to the view's
     /// shape.
     image: Option<Retained<CALayer>>,
+    /// Clip shape of [`Decor::image`] for corners of different radii, kept
+    /// across sizes: a resize UIKit animates only moves layers that were
+    /// there before it ([`Decor::apply_along`]).
+    image_mask: Option<Retained<CAShapeLayer>>,
     /// The image itself, inside [`Decor::image`], framed where the resize
     /// mode and the position put it.
     picture: Option<Retained<CALayer>>,
@@ -90,8 +98,10 @@ pub(crate) struct Decor {
     /// `tintColor`: the image layer shows this color through a mask of the
     /// image.
     tint: Option<(Color, Retained<CALayer>)>,
-    /// Borders whose sides differ: one even-odd ring per color.
+    /// Borders whose sides differ: one even-odd ring per color, or a stroke
+    /// per dashed or dotted side (`stroked`).
     ring: Vec<Retained<CAShapeLayer>>,
+    stroked: bool,
     /// On scroll views, viewport-fixed layers pinned by `NshScrollView`:
     /// `back` holds `fill`, gradients and inset shadows (below content, as on
     /// a view); `front` holds `stroke`, `ring`, outline and brightness veil.
@@ -386,7 +396,11 @@ impl Decor {
                 s.setStrokeColor(cg.as_deref());
             }
             for r in &self.ring {
-                r.setFillColor(cg.as_deref());
+                if self.stroked {
+                    r.setStrokeColor(cg.as_deref());
+                } else {
+                    r.setFillColor(cg.as_deref());
+                }
             }
             let layer = self
                 .content
@@ -525,6 +539,7 @@ impl Decor {
             if same {
                 continue;
             }
+            let (from, to) = crate::interaction::between(from, to);
             // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
             let a: Retained<CABasicAnimation> = unsafe { msg_send![&*timing, copy] };
             a.setKeyPath(Some(key));
@@ -816,28 +831,7 @@ impl Decor {
             )));
             s.setLineWidth(bw as CGFloat);
             s.setStrokeColor(cg_color(bc).as_deref());
-            let w = bw as f64;
-            let pattern: Option<Retained<NSArray<NSNumber>>> = match borders.style {
-                BorderStyle::Solid => None,
-                BorderStyle::Dashed => Some(NSArray::from_retained_slice(&[
-                    NSNumber::new_f64(w * 3.0),
-                    NSNumber::new_f64(w * 3.0),
-                ])),
-                // Zero-length dashes with round caps draw dots.
-                BorderStyle::Dotted => Some(NSArray::from_retained_slice(&[
-                    NSNumber::new_f64(0.0),
-                    NSNumber::new_f64(w * 2.0),
-                ])),
-            };
-            s.setLineDashPattern(pattern.as_deref());
-            // SAFETY: immutable Core Animation constants.
-            s.setLineCap(unsafe {
-                if borders.style == BorderStyle::Dotted {
-                    kCALineCapRound
-                } else {
-                    objc2_quartz_core::kCALineCapButt
-                }
-            });
+            border_parts::set_dashes(s, borders.style, bw as CGFloat);
         }
         self.set_ring(
             border_paint.as_ref(),
@@ -914,10 +908,10 @@ impl Decor {
             if shared.is_some() {
                 // SAFETY: clearing the mask.
                 unsafe { image.setMask(None) };
+                self.image_mask = None;
             } else {
-                let m = CAShapeLayer::new();
-                m.setPath(Some(&rounded(local, radii)));
-                // SAFETY: a fresh mask layer, owned by the image layer.
+                let m = shape_mask(&mut self.image_mask, local, radii);
+                // SAFETY: a mask layer owned by this decoration.
                 unsafe { image.setMask(Some(&m)) };
             }
             if image.superlayer().is_none() {
@@ -958,9 +952,10 @@ impl Decor {
         }
     }
 
-    /// Draws borders with differing sides: the ring between the outer and
-    /// the inner edge, one layer per color, masked to its sides' parts of
-    /// the box (`nsh_platform_apple::border_parts`).
+    /// Draws borders with differing sides: solid ones as the ring between
+    /// the outer and the inner edge, one layer per color, masked to its
+    /// sides' parts of the box, dashed and dotted ones as a stroke per side
+    /// (`nsh_platform_apple::border_parts`).
     fn set_ring(
         &mut self,
         layer: &CALayer,
@@ -975,50 +970,62 @@ impl Decor {
             }
             return;
         };
-        let [top, right, bottom, left] = b.widths.to_array().map(|w| w.0 as CGFloat);
-        let ring = ring_path(local, radii, [top, right, bottom, left]);
-        let same_color = b.colors.iter().all(|&c| c == b.colors[0]);
-        let count = if same_color { 1 } else { 4 };
-        while self.ring.len() > count {
-            if let Some(r) = self.ring.pop() {
+        let (w, h) = (local.size.width, local.size.height);
+        let widths = b.widths.to_array().map(|w| w.0 as CGFloat);
+        let solid = b.style == BorderStyle::Solid;
+        if self.stroked == solid {
+            // Fills and strokes share no layers.
+            for r in self.ring.drain(..) {
                 r.removeFromSuperlayer();
             }
+            self.stroked = !solid;
         }
-        while self.ring.len() < count {
-            let r = CAShapeLayer::new();
-            // SAFETY: an immutable Core Animation constant.
-            r.setFillRule(unsafe { kCAFillRuleEvenOdd });
-            layer.addSublayer(&r);
-            self.ring.push(r);
-        }
-        let (w, h) = (local.size.width, local.size.height);
-        let widths = [top, right, bottom, left];
-        for (i, r) in self.ring.iter().enumerate() {
+        let ring = solid.then(|| ring_path(local, radii, widths));
+        let mut used = 0;
+        for (i, &color) in b.colors.iter().enumerate() {
+            // The solid sides of one color share the layer of the first: no
+            // seam where they meet.
+            let drawn = if solid {
+                !b.colors[..i].contains(&color)
+            } else {
+                widths[i] > 0.0
+            };
+            if !drawn {
+                continue;
+            }
+            if self.ring.len() == used {
+                let r = CAShapeLayer::new();
+                if solid {
+                    // SAFETY: an immutable Core Animation constant.
+                    r.setFillRule(unsafe { kCAFillRuleEvenOdd });
+                } else {
+                    r.setFillColor(None);
+                }
+                layer.addSublayer(&r);
+                self.ring.push(r);
+            }
+            let r = &self.ring[used];
+            used += 1;
             r.setZPosition(if behind { BORDER_BEHIND } else { IN_FRONT });
             r.setFrame(local);
-            r.setPath(Some(&ring));
-            r.setFillColor(cg_color(b.colors[i]).as_deref());
-            if count == 1 {
-                r.setHidden(false);
-                // SAFETY: clearing the mask.
-                unsafe { r.setMask(None) };
-                continue;
+            let paint = cg_color(color);
+            if let Some(ring) = &ring {
+                r.setPath(Some(ring));
+                r.setFillColor(paint.as_deref());
+                if b.colors.iter().all(|&c| c == color) {
+                    // SAFETY: clearing the mask.
+                    unsafe { r.setMask(None) };
+                } else {
+                    let sides = (i..4).filter(|&j| b.colors[j] == color);
+                    border_parts::set_mask(r, local, &parts_path(w, h, widths, sides));
+                }
+            } else {
+                border_parts::stroke_side(r, local, radii, b, i);
+                r.setStrokeColor(paint.as_deref());
             }
-            // The sides of one color share the layer of the first: no seam
-            // where they meet.
-            let color = b.colors[i];
-            let first = (0..i).all(|k| b.colors[k] != color);
-            r.setHidden(!first);
-            if !first {
-                continue;
-            }
-            let sides = (i..4).filter(|&j| b.colors[j] == color);
-            let path = parts_path(w, h, widths, sides);
-            let mask = CAShapeLayer::new();
-            mask.setFrame(local);
-            mask.setPath(Some(&path));
-            // SAFETY: a fresh mask layer owned by the ring layer.
-            unsafe { r.setMask(Some(&mask)) };
+        }
+        for r in self.ring.drain(used..) {
+            r.removeFromSuperlayer();
         }
     }
 
@@ -1307,16 +1314,6 @@ pub(crate) fn corner_mask(radii: &CornerRadii) -> CACornerMask {
     }
 }
 
-pub(crate) fn inset(rect: CGRect, d: CGFloat) -> CGRect {
-    CGRect::new(
-        CGPoint::new(rect.origin.x + d, rect.origin.y + d),
-        CGSize::new(
-            (rect.size.width - 2.0 * d).max(0.0),
-            (rect.size.height - 2.0 * d).max(0.0),
-        ),
-    )
-}
-
 /// The area between the outer edge (corners `radii`) and the inner edge of
 /// borders `[top, right, bottom, left]` wide, for an even-odd fill. Inner
 /// corners are elliptical where the adjacent sides differ.
@@ -1460,70 +1457,6 @@ pub(crate) fn outline(view: &UIView) -> Retained<UIBezierPath> {
         return UIBezierPath::bezierPathWithCGPath(&path);
     }
     UIBezierPath::bezierPathWithCGPath(&rounded(view.bounds(), layer_radii(&layer)))
-}
-
-/// A rectangle with the corners `radii` (circular or continuous).
-pub(crate) fn rounded(rect: CGRect, radii: CornerRadii) -> CFRetained<CGMutablePath> {
-    let path = CGMutablePath::new();
-    add_rounded(&path, rect, radii, false);
-    path
-}
-
-/// Adds a rectangle with the corners `radii` to `path`, counterclockwise
-/// with `reverse` (a hole under the non-zero rule).
-pub(crate) fn add_rounded(path: &CGMutablePath, rect: CGRect, radii: CornerRadii, reverse: bool) {
-    let corners = radii.to_array().map(|r| (r.0 as CGFloat, r.0 as CGFloat));
-    add_outline(path, rect, corners, radii.continuous, reverse);
-}
-
-/// Adds `nsh_core::shape::rounded_rect` to `path`.
-fn add_outline(
-    path: &CGMutablePath,
-    rect: CGRect,
-    corners: [(CGFloat, CGFloat); 4],
-    continuous: bool,
-    reverse: bool,
-) {
-    use nsh_core::{
-        Corners, Point, Points,
-        geometry::{bounds, point, size},
-        shape::Segment,
-    };
-    let pt = |v: CGFloat| Points(v as f32);
-    let rect = bounds(
-        point(pt(rect.origin.x), pt(rect.origin.y)),
-        size(pt(rect.size.width), pt(rect.size.height)),
-    );
-    let [tl, tr, br, bl] = corners.map(|(h, v)| size(pt(h), pt(v)));
-    let corners = Corners {
-        top_left: tl,
-        top_right: tr,
-        bottom_right: br,
-        bottom_left: bl,
-    };
-    let cg = |p: Point<Points>| (p.x.0 as CGFloat, p.y.0 as CGFloat);
-    let p = Some(path);
-    let m = std::ptr::null();
-    nsh_core::shape::rounded_rect(rect, corners, continuous, reverse, &mut |s| {
-        // SAFETY: a valid mutable path and a null transform.
-        unsafe {
-            match s {
-                Segment::Move(to) => {
-                    let (x, y) = cg(to);
-                    CGMutablePath::move_to_point(p, m, x, y)
-                }
-                Segment::Line(to) => {
-                    let (x, y) = cg(to);
-                    CGMutablePath::add_line_to_point(p, m, x, y)
-                }
-                Segment::Cubic([c1, c2, to]) => {
-                    let ((a, b), (c, d), (x, y)) = (cg(c1), cg(c2), cg(to));
-                    CGMutablePath::add_curve_to_point(p, m, a, b, c, d, x, y)
-                }
-                Segment::Close => CGMutablePath::close_subpath(p),
-            }
-        }
-    });
 }
 
 /// Sets the corners of a layer that draws them itself: `r` on `corners`,
@@ -2059,6 +1992,137 @@ mod tests {
         }
     }
 
+    /// An image whose corners differ is cut to its shape by a mask, which
+    /// moves with a resize UIKit animates as the image does. It took the new
+    /// size at once and cut off a part of an image that was still shrinking.
+    #[test]
+    fn the_corners_of_an_image_move_with_a_resize_uikit_animates() {
+        // SAFETY: the view and its layers live on this test thread alone,
+        // in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let view = UIView::new(mtm);
+        let tree = TestTree::new();
+        tree.hold(&view.layer());
+        let (old, new) = (CGSize::new(200.0, 160.0), CGSize::new(200.0, 80.0));
+        view.setBounds(CGRect::new(CGPoint::ZERO, old));
+        let mut style = Style::default();
+        style.set("borderRadius", StyleValue::Number(24.0)).unwrap();
+        style
+            .set("borderBottomRightRadius", StyleValue::Number(4.0))
+            .unwrap();
+        let mut decor = Decor::for_image();
+        decor.apply(&view, Kind::Image, &style.view, Color::TRANSPARENT, mtm);
+
+        view.setBounds(CGRect::new(CGPoint::ZERO, new));
+        let key = ns_string!("bounds.size");
+        let resize = CABasicAnimation::animationWithKeyPath(Some(key));
+        resize.setDuration(100.0);
+        view.layer().addAnimation_forKey(&resize, Some(key));
+        decor.apply_along(&view, Kind::Image, &style.view, Color::TRANSPARENT, mtm);
+
+        let image = decor.image.as_ref().expect("the image");
+        let mask = image.mask().expect("the image's mask");
+        for (layer, key) in [
+            (&**image, ns_string!("bounds")),
+            (&*mask, ns_string!("path")),
+        ] {
+            // SAFETY: a plain getter.
+            let a = unsafe { layer.animationForKey(key) }
+                .and_then(|a| a.downcast::<CABasicAnimation>().ok())
+                .unwrap_or_else(|| panic!("{key} moves with the view"));
+            let (from, to) = (a.fromValue(), a.toValue());
+            let (from, to) = (from.expect("from"), to.expect("to"));
+            assert_eq!(size_of(&from, key), old, "{key} starts at the old size");
+            assert_eq!(size_of(&to, key), new, "{key} ends at the new size");
+        }
+    }
+
+    /// The outlines of a collapsed box leave out the curves of its corners
+    /// and the inner edge of its border, which have no length there. Core
+    /// Animation cannot move an outline to one with other segments: a row
+    /// with a line below was filled with the line's color as it collapsed.
+    #[test]
+    fn a_box_that_collapses_keeps_its_shape() {
+        // SAFETY: the view and its layers live on this test thread alone,
+        // in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        // To its line below, or to nothing.
+        for line in [4.0, 0.0] {
+            let view = UIView::new(mtm);
+            let tree = TestTree::new();
+            tree.hold(&view.layer());
+            let mut style = Style::default();
+            style.set("borderRadius", StyleValue::Number(12.0)).unwrap();
+            style
+                .set("borderBottomWidth", StyleValue::Number(line))
+                .unwrap();
+            style.view.effects = Some(Arc::new(Effects {
+                box_shadows: vec![BoxShadow {
+                    blur: px(12.0),
+                    color: Color::rgba(0, 0, 0, 80),
+                    ..BoxShadow::default()
+                }],
+                ..Effects::default()
+            }));
+            let size = |height| CGRect::new(CGPoint::ZERO, CGSize::new(200.0, height));
+            view.setBounds(size(160.0));
+            let mut decor = Decor::default();
+            decor.apply(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
+
+            // Shut, then open again from where it is halfway.
+            for (key, height, old) in [
+                (ns_string!("bounds.size"), f64::from(line), 160.0),
+                (
+                    ns_string!("bounds.size-2"),
+                    160.0,
+                    80.0 + f64::from(line) / 2.0,
+                ),
+            ] {
+                view.setBounds(size(height));
+                let resize =
+                    CABasicAnimation::animationWithKeyPath(Some(ns_string!("bounds.size")));
+                resize.setDuration(100.0);
+                resize.setBeginTime(CACurrentMediaTime() - 50.0);
+                view.layer().addAnimation_forKey(&resize, Some(key));
+                decor.apply_along(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
+
+                // SAFETY: a plain getter.
+                let layers = unsafe { view.layer().sublayers() }
+                    .expect("layers")
+                    .to_vec();
+                let shadow = layers.iter().find(|l| l.shadowOpacity() > 0.0).unwrap();
+                let mask = shadow.mask().expect("the shadow's mask");
+                let mut outlines = vec![
+                    (&*mask, ns_string!("path")),
+                    (&**shadow, ns_string!("shadowPath")),
+                ];
+                outlines.extend(decor.ring.iter().map(|r| (&***r, ns_string!("path"))));
+                assert_eq!(outlines.len(), if line > 0.0 { 3 } else { 2 });
+                for (i, (layer, key)) in outlines.into_iter().enumerate() {
+                    // SAFETY: a plain getter.
+                    let a = unsafe { layer.animationForKey(key) }
+                        .and_then(|a| a.downcast::<CABasicAnimation>().ok())
+                        .unwrap_or_else(|| panic!("{key} moves with the view"));
+                    let (from, to) = (a.fromValue().expect("from"), a.toValue().expect("to"));
+                    // The mask's path is the area around the box.
+                    if i > 0 {
+                        let start = size_of(&from, key).height;
+                        assert!((start - old).abs() < 5.0, "{key} starts at {start}");
+                        assert_eq!(size_of(&to, key).height, height, "{key}");
+                    }
+                    // Outlines with every segment are the same once more.
+                    let again = crate::interaction::between(from.clone(), to.clone());
+                    let path = crate::spring::foundation;
+                    assert!(
+                        path(&again.0) == path(&from) && path(&again.1) == path(&to),
+                        "{key} goes between outlines with other segments"
+                    );
+                }
+                CATransaction::flush();
+            }
+        }
+    }
+
     fn make_border_scroll(
         mtm: MainThreadMarker,
     ) -> (Retained<UIView>, Retained<objc2_ui_kit::UIScrollView>) {
@@ -2330,6 +2394,121 @@ mod tests {
         );
         scroll.setContentOffset(CGPoint::new(0.0, 1500.0));
         assert!(sample().0 > 0.95);
+    }
+
+    /// The style of a view with a red border in `style`, `widths` (top,
+    /// right, bottom, left) wide, and corners of `radius`.
+    fn red_border(style: &'static str, widths: [f32; 4], radius: f32) -> ViewStyle {
+        let mut s = Style::default();
+        let sides = [
+            "borderTopWidth",
+            "borderRightWidth",
+            "borderBottomWidth",
+            "borderLeftWidth",
+        ];
+        for (key, width) in sides.into_iter().zip(widths) {
+            s.set(key, StyleValue::Number(width)).unwrap();
+        }
+        s.set("borderRadius", StyleValue::Number(radius)).unwrap();
+        s.set("borderStyle", StyleValue::Str(style.into())).unwrap();
+        s.set("borderColor", StyleValue::Str("#e01020".into()))
+            .unwrap();
+        s.view
+    }
+
+    /// A dashed or dotted border whose sides differ has its gaps on every
+    /// side, and draws nothing where a side has no width. It was solid.
+    #[test]
+    fn dashes_and_dots_of_sides_that_differ_have_gaps() {
+        // SAFETY: these views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let rect = |x, w| CGRect::new(CGPoint::new(x, x), CGSize::new(w, w));
+        let host = UIView::initWithFrame(UIView::alloc(mtm), rect(0.0, 260.0));
+        let view = UIView::initWithFrame(UIView::alloc(mtm), rect(20.0, 220.0));
+        host.addSubview(&view);
+        let mut decor = Decor::default();
+        for (widths, radius) in [
+            ([0.0, 0.0, 6.0, 0.0], 0.0),
+            ([4.0, 2.0, 6.0, 3.0], 0.0),
+            ([0.0, 0.0, 6.0, 0.0], 24.0),
+            ([4.0, 2.0, 6.0, 3.0], 24.0),
+        ] {
+            // The part of each side that is red, halfway into it.
+            let red = || {
+                let px = render_bgra(&host);
+                [0, 1, 2, 3].map(|side| {
+                    let half = (widths[side] / 2.0) as usize;
+                    let at = if side % 3 == 0 { 20 + half } else { 239 - half };
+                    red_frac(&px, side % 2 == 0, at, 60, 200)
+                })
+            };
+            for style in ["dashed", "dotted", "solid"] {
+                let label = format!("{style}, {widths:?}, corners {radius}");
+                let s = red_border(style, widths, radius);
+                decor.apply(&view, Kind::View, &s, Color::TRANSPARENT, mtm);
+                let drawn = red();
+                for (width, red) in widths.into_iter().zip(drawn) {
+                    let expected = match style {
+                        _ if width == 0.0 => 0.0..=0.0,
+                        "solid" => 1.0..=1.0,
+                        _ => 0.3..=0.8,
+                    };
+                    assert!(expected.contains(&red), "{label}: {drawn:?}");
+                }
+                // An animated color takes the place of the style's.
+                decor.set_border_color(&view, Color::rgba(0, 0, 255, 255));
+                assert_eq!(red(), [0.0; 4], "{label}");
+                decor.set_border_color(&view, s.borders.colors[0]);
+                assert_eq!(red(), drawn, "{label}");
+            }
+        }
+    }
+
+    /// The masks that keep a border's sides to their parts of the box move
+    /// with a resize UIKit animates, as the sides do. A mask of the new size
+    /// cut off the bottom of a box while it was still shrinking.
+    #[test]
+    fn the_sides_of_a_border_move_with_a_resize_uikit_animates() {
+        // SAFETY: the view and its layers live on this test thread alone,
+        // in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let tree = TestTree::new();
+        let mut two_colors = red_border("solid", [2.0; 4], 0.0);
+        two_colors.borders.colors[2] = Color::rgba(0, 0, 255, 255);
+        // A dashed side alone draws in no other's part, so it has no mask.
+        let dashed = red_border("dashed", [0.0, 0.0, 2.0, 0.0], 12.0);
+        for (style, masked) in [(dashed, false), (two_colors, true)] {
+            let view = UIView::new(mtm);
+            tree.hold(&view.layer());
+            let (old, new) = (CGSize::new(200.0, 160.0), CGSize::new(200.0, 80.0));
+            view.setBounds(CGRect::new(CGPoint::ZERO, old));
+            let mut decor = Decor::default();
+            decor.apply(&view, Kind::View, &style, Color::TRANSPARENT, mtm);
+
+            view.setBounds(CGRect::new(CGPoint::ZERO, new));
+            let key = ns_string!("bounds.size");
+            let resize = CABasicAnimation::animationWithKeyPath(Some(key));
+            resize.setDuration(100.0);
+            view.layer().addAnimation_forKey(&resize, Some(key));
+            decor.apply_along(&view, Kind::View, &style, Color::TRANSPARENT, mtm);
+
+            assert!(!decor.ring.is_empty());
+            for side in &decor.ring {
+                let mask = side.mask();
+                assert_eq!(mask.is_some(), masked);
+                for layer in [Some(&***side), mask.as_deref()].into_iter().flatten() {
+                    for key in [ns_string!("bounds"), ns_string!("path")] {
+                        // SAFETY: a plain getter.
+                        let a = unsafe { layer.animationForKey(key) }
+                            .and_then(|a| a.downcast::<CABasicAnimation>().ok())
+                            .unwrap_or_else(|| panic!("{key} moves with the view"));
+                        let from = size_of(&a.fromValue().expect("from"), key);
+                        let to = size_of(&a.toValue().expect("to"), key);
+                        assert!(from.height > to.height, "{key}: {from:?} to {to:?}");
+                    }
+                }
+            }
+        }
     }
 
     fn px_bgr(px: &[u8], x: usize, y: usize) -> (u8, u8, u8) {

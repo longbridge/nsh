@@ -59,6 +59,11 @@
   so the Linux engine drops the whitespace glyphs before the ellipsis from the recorded runs and moves the ellipsis up
   (the line moving on by its alignment's share of the room freed), and Android lays the line out again with an ellipsis
   width that ends it at the word. A cut after a hyphen (`14-…`) stays as each engine draws it.
+  A cut line is never drawn wider than its box. `CTLineCreateTruncatedLine` picks the cut as if the text ended there,
+  where the system font sets a fullwidth mark (`，`, `。`) of a Chinese or Japanese text half as wide, then draws the
+  mark whole before the ellipsis, half an em too far: macOS and iOS cut with `core_text::truncated_line`, which moves
+  the cut back until the line fits. It also lets the line be wider by the whitespace that ends the text: a line cut
+  at its end is cut to a width less by it (`core_text::truncated_rest`), and one cut in its middle moves back by it.
   On CoreText a line cut before another paragraph ends with its own (`clamped_last_line`, for measuring and drawing):
   the break has no width, so the next paragraph would continue on the line. `"First\nSecond"` in one line is `First…`,
   though `First` fits, and `First` with `"clip"`; an empty line is a bare `…`, as with `-webkit-line-clamp`.
@@ -476,3 +481,14 @@ Selecting a range in an element's displayed text uses the enclosing
 selectable view's selection, including its copy behavior and `onSelectionChange`.
 `SelectionModel::select_range` sets UTF-16 positions directly for this path and
 clamps offsets out of surrogate pairs.
+
+- **macOS calibrated ASCII fast path, parallel pre-measurement & layout-cache byte budget**: on macOS
+  (`nsh-platform-macos/src/text/ascii.rs`), single-span natural-line-height printable-ASCII labels and simple-word
+  `[A-Za-z0-9 ]` paragraphs calibrate exact CoreText advances, pair deltas, and line step lazily per `FontKey` (falling
+  back lazily to full CoreText via `OnceLock` for ligatures, wrapping edge cases, truncation, hit-testing, selection, or
+  main-thread draw), and stamp cached CoreGraphics BGRA glyph bitmaps directly into locked off-thread IOSurfaces.
+  `CoreTextEngine::prepare_batch_for_widths` (used by `remeasure_changed_texts` and `flush_text`) dispatches non-ASCII
+  and long paragraphs on up to 8 warm GCD threads (`DispatchQueue::apply_f`) and pre-measures known widths so
+  `CoreTextEngine::measure()` hits the cached `CTFrame` in O(1). In `nsh-core`, `MeasureCache::laid` enforces both an
+  entry cap (`LAYOUTS = 2048`) and a UTF-8 byte budget (`LAYOUT_BYTES = 80_000`) per generation so long multi-script
+  paragraphs animating across font sizes do not retain unbounded native `CTLine`/`CTRun` trees.
