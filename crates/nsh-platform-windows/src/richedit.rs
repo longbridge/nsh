@@ -1780,6 +1780,30 @@ impl Editor {
             .is_some_and(|(_, start_active)| start_active)
     }
 
+    /// UTF-16 units with one unit per line break, without copying the text.
+    pub(crate) fn text_len(&self) -> Option<usize> {
+        use windows::Win32::UI::Controls::RichEdit::{
+            EM_GETTEXTLENGTHEX, GETTEXTLENGTHEX, GTL_DEFAULT,
+        };
+        let query = GETTEXTLENGTHEX {
+            flags: GTL_DEFAULT,
+            codepage: 1200,
+        };
+        let (len, handled) = self.send(EM_GETTEXTLENGTHEX, &query as *const _ as usize, 0);
+        (handled && len.0 >= 0).then_some(len.0 as usize)
+    }
+
+    /// The insertion point in UTF-16 units. Only a nonempty selection
+    /// needs TOM to tell which end moves when the selection is extended.
+    pub(crate) fn caret_offset(&self) -> Option<u32> {
+        let (start, end) = self.try_selection(self.text_len()?)?;
+        Some(if start != end && self.selects_backward() {
+            start
+        } else {
+            end
+        })
+    }
+
     /// Sets the selection to `start..end` via TOM while keeping a backward
     /// selection's active start (`tomSelStartActive`) intact.
     fn set_selection_preserving_active_end(&self, start: u32, end: u32) -> bool {
@@ -3842,6 +3866,12 @@ pub(crate) mod tests {
                 assert_eq!(e.try_selection(units.len()), Some(sel));
                 // Confirm the armed `fail_next_get_text` was NOT consumed by `try_selection`.
                 assert_eq!(e.try_text_units(), None);
+                e.fail_next_get_text();
+                assert_eq!(e.text_len(), Some(units.len()));
+                assert_eq!(e.caret_offset(), Some(sel.1));
+                assert_eq!(e.try_text_units(), None, "caret lookup read the document");
+                e.fail_next_get_selection();
+                assert_eq!(e.caret_offset(), None);
             }
         }
     }

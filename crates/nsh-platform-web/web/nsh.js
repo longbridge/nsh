@@ -45,7 +45,10 @@
 // whose `call(name, args)` returns the result or a promise of it; a throw
 // or a rejection rejects the app's call; its optional `post(name, args)`
 // takes the app's `host.post`, which goes to `call` without one, its result
-// and failures dropped; without it `host.available()` is
+// and failures dropped; its optional `openUrl(url)` gets each URL the app
+// opens (`openUrl`, a `TextView`'s links) before the browser does: `true`,
+// or a promise of it, when the page opened it itself, anything else for
+// the browser to open it; without a `host`, `host.available()` is
 // false). The page sends
 // `host.on` listeners events with `player.hostEvent(event, payload)`
 // (JSON; it throws when the payload is not); events sent before the app
@@ -221,6 +224,11 @@ const BAR_GRAB = 12;
 const BAR_HOLD = 700;
 /** How long the thumb's fade takes (ms): `.nsh-bar > div`'s transition. */
 const BAR_FADE = 300;
+/** How often it is asked whether what moves a built-in bar has stopped, ms. */
+const BAR_SETTLE = 100;
+/** `_overBar` of a view around more built-in bars than it names (`BARS_NAMED`). */
+const MANY_BARS = [];
+const BARS_NAMED = 4;
 /** How long (ms) an animated scroll command of the core's takes here, the
  * length its own animation runs for on the other platforms (`nsh-core`'s
  * `scroll::ANIMATION`, eased out cubically): the browser's
@@ -2842,8 +2850,11 @@ class Player {
     this.mouseTracked = new Set();
     /** Views listening to `onWheel`; wheels look for none without. */
     this.wheelTracked = new Set();
-    /** Live scroll views, so nested bars update without querying the DOM. */
-    this.scrolls = new Set();
+    /** Scroll views with a built-in bar or one of nsh's own showing: the ones to place as views move. */
+    this.barred = new Set();
+    this.barsMoved = null;
+    this.barsGoing = false;
+    this.barsTimer = 0;
     // Shader views (`op_sh`), drawn on one WebGL 2 context (`shaderGl`).
     this.shaderViews = new Set();
     // Of the views' own style rules (`op_css`).
@@ -3962,7 +3973,7 @@ class Player {
     this.mouseTracked.clear();
     this.wheelTracked.clear();
     this.clearTextDrag();
-    this.scrolls?.clear();
+    this.barred?.clear();
     this.relating = null;
     root._id = ROOT_ID;
     root._kind = "root";
@@ -4267,6 +4278,8 @@ class Player {
    * a frame the event comes before the shaders draw.
    */
   scrolledInFrame(el) {
+    // The bars a batch places read it before its scroll event comes.
+    el._offsetOld = true;
     if (!this.inFrame) return;
     for (const view of this.shaderViews) {
       if (view._contentMark && this.shaderHost(view).contains(el)) view._contentMark();
@@ -4698,6 +4711,7 @@ class Player {
     this.endLayoutAnimation();
     if (this.changedStacks.size) this.reconcileStacks();
     if (this.removals.length) this.finishRemovals();
+    if (this.barsMoved) this.placeBuiltInBars();
     // After the removals: what the batch took out of the page shows no class.
     if (CLASSES.unused.size >= CLASSES.sweepAt) sweepClasses();
     if (this.readingHosts?.size) this.orderReading();
@@ -5177,7 +5191,6 @@ class Player {
       el.classList.add("nsh-clip");
     }
     if (kind === "scroll") {
-      (this.scrolls ??= new Set()).add(el);
       el._spacer = document.createElement("div");
       el._spacer.className = "nsh-spacer";
       el.append(el._spacer);
@@ -5220,6 +5233,7 @@ class Player {
     const last = host._borderOver && host._border?.parentNode === host ? host._border : null;
     const wasOff = this.keysOff(child);
     this.placeChild(host, child, before && before.parentNode === host ? before : last);
+    if (child._overBar) this.markOverBar(child, child._overBar, host);
     if (parent._mirrored) this.placeFrame(child);
     // Into or out of a disabled view: its stops follow (`keysOff`).
     if (wasOff !== this.keysOff(child)) this.keysOffChanged(child, true);
@@ -5411,7 +5425,7 @@ class Player {
     this.views.delete(id);
     this.mouseTracked.delete(id);
     this.wheelTracked.delete(id);
-    if (el._kind === "scroll") this.scrolls?.delete(el);
+    if (el._kind === "scroll") this.barred?.delete(el);
     this.reporting?.delete(el);
     if (el._shader) this.dropShader(el);
     if (el._canvas) {
@@ -5497,6 +5511,7 @@ class Player {
       if (el._links) this.linkStops(el);
     }
     this.placeFrame(el);
+    if (el._overBar) (this.barsMoved ??= []).push(el);
     if (resized && el._clips) this.placeNestedBars(el);
     this.readingChanged(el.parentNode);
     if (el.parentNode?._inline) this.inlining.add(el.parentNode._id);
@@ -5600,13 +5615,15 @@ class Player {
       if (t && t !== "none") void getComputedStyle(el).opacity;
     }
     el._styledIn = this.batchCount;
+    const clipped = el._clips, styled = el._class;
     // A view's first style does not transition.
     if (el._class) this.springs(el, name);
     swapClass(el, "_class", name);
     this.updateAsleep(el);
     if (el._screen) this.screenFill(el);
     const nextTransform = transform || "";
-    if (nextTransform !== (el._transform || "")) {
+    const retransformed = nextTransform !== (el._transform || "");
+    if (retransformed) {
       el._transform = nextTransform;
       if (!el._animation.transform && !el._transientTransform) el.style.transform = nextTransform;
     }
@@ -5617,6 +5634,11 @@ class Player {
     }
     const overflow = CLASSES.rules.get(el._class)?.style.overflow;
     el._clips = !!(overflow && overflow !== "visible") || el._kind === "scroll" || el._kind === "stack" || el._kind === "image";
+    // The bars in it stay unless its transform (whose origin is the class's)
+    // or what it clips changed: a color moves none.
+    if (el._overBar && (retransformed || el._clips !== clipped || (el._class !== styled && (nextTransform || el._animation.transform)))) {
+      (this.barsMoved ??= []).push(el);
+    }
     const framed = !!el._border;
     if (border) {
       if (!el._border) el._border = document.createElement("div");
@@ -5633,7 +5655,7 @@ class Player {
         next = el.firstChild;
         while (next && (next === el._border || next._kind === undefined)) next = next.nextSibling;
       }
-      if (el._border.nextSibling !== next || el._border.parentNode !== el) el.insertBefore(el._border, next);
+      this.placeChild(el, el._border, next);
     } else if (el._border) {
       el._border.remove();
       el._border = null;
@@ -5777,12 +5799,14 @@ class Player {
       if (el._stickyOffset === offset) return;
       el._stickyOffset = offset;
       if (el._track) this.placeTrack(el);
+      if (el._overBar) this.settleBars();
       return;
     }
     // The animator sends every bound value with each batch. Compared with
     // what the view shows, not what was last sent: navigation and modals'
     // motions write a view's transform and opacity too.
     if (prop === "transform" && value === "") {
+      if (el._overBar && el._animation[prop]) (this.barsMoved ??= []).push(el);
       el._animation[prop] = "";
       if (!el._transientTransform) {
         const base = el._transform || "";
@@ -5794,6 +5818,7 @@ class Player {
     if (shown === value) return;
     el._animation[prop] = value;
     if (prop === "opacity") this.updateAsleep(el);
+    if (prop === "transform" && el._overBar) this.settleBars();
     if (prop === "border-color") {
       // Borders are drawn by an overlay.
       if (el._border) el._border.style.borderColor = value;
@@ -6815,7 +6840,7 @@ class Player {
     const run = { border: false, anims: [] };
     el._contentRun = run;
     if (el._border && !el._borderOver) {
-      el.appendChild(el._border);
+      this.placeChild(el, el._border, null);
       run.border = true;
     }
     if (mode !== 1 || !(w > 0)) return;
@@ -6850,7 +6875,7 @@ class Player {
     if (run.border && el._border?.parentNode === el && !el._borderOver) {
       let next = el.firstChild;
       while (next && (next === el._border || next._kind === undefined)) next = next.nextSibling;
-      el.insertBefore(el._border, next);
+      this.placeChild(el, el._border, next);
     }
   }
 
@@ -9706,7 +9731,6 @@ class Player {
       if (!cell) continue;
       if (range[2]) {
         hasPinned = true;
-        el._hasPinned = true;
       }
       if (!cell._track) {
         // A frame update earlier in this batch may have started an animation
@@ -9759,6 +9783,14 @@ class Player {
       this.placeTrack(cell);
     }
     el._hasPinned = hasPinned;
+    if (hasPinned) {
+      (this.barred ??= new Set()).add(el);
+      // The cells may be others now.
+      el._barShift = null;
+      this.markOverBar(el);
+    } else if (!el._bar || el._bar.firstChild.style.display === "none") {
+      this.barred?.delete(el);
+    }
   }
 
   /** `cell` leaves its track for its place among the list's cells. */
@@ -9832,7 +9864,6 @@ class Player {
       s.bottom = "auto";
       s.width = `${f[2]}px`;
       s.height = `${f[3]}px`;
-      this.placeBuiltInBar(list);
       return;
     }
     // The last one's range ends past the content: it travels to its end
@@ -9932,52 +9963,134 @@ class Player {
     return /(auto|scroll|hidden|clip)/.test(`${st.overflow}${st.overflowX}${st.overflowY}`);
   }
 
-  /** Window pixels per layout pixel along one axis of a scroll view with a
-   * bar: its CSS zoom `z`, and the scales of the transforms on it and around
-   * it, a running animation's included. `drawn` is its window rectangle's size
-   * and `client` its client size, which is all of it: its border is an overlay
-   * and the bar takes the place of the browser's scrollbar. `client` is in
-   * whole pixels, so a difference under one is no scale. */
-  barScale(z, drawn, client) {
-    return drawn > 0 && client > 0 && Math.abs(drawn / z - client) >= 1 ? drawn / client : z;
+  /** The offset `el` is scrolled to, if it ever was. Read only after a scroll
+   * of the player's own whose event has not come. */
+  barOffset(el) {
+    if (el._offsetOld) {
+      el._offsetOld = false;
+      el._offset = [el.scrollLeft, el.scrollTop];
+    }
+    return el._offset;
+  }
+
+  /** The size of scroll view `el`, as the core laid it out. */
+  barSize(el) {
+    const f = el._frame;
+    return f ? [f[2], f[3]] : [el.clientWidth, el.clientHeight];
   }
 
   /** The part of `el` the scroll views and clips around it leave in sight,
    * in `el`'s coordinates: a horizontal view taller than the one it is in
    * keeps its bar on that part's bottom. Returns `null` when no ancestor
-   * clips `el` (avoiding layout reads on unnested scroll views). */
+   * clips `el`. Reads no layout: it adds up the core's frames, the offsets
+   * scrolled to and the transforms the app gives. Each is where a view is
+   * going, not where a transition or the player's own motion (a page, a
+   * dialog) shows it meanwhile, so a bar placed on the way is in its place
+   * once it ends. */
   barVisible(el) {
-    let r = null;
-    let x, y, sx, sy, top, left, bottom, right;
+    let last = null;
     for (let p = el.parentElement; p; p = p.parentElement) {
-      if (this.isClipping(p)) {
-        if (!r) {
-          r = el.getBoundingClientRect();
-          x = r.left;
-          y = r.top;
-          top = left = 0;
-          bottom = el.clientHeight;
-          right = el.clientWidth;
-          const z = this.cssZoom(el);
-          sx = this.barScale(z, r.width, right);
-          sy = this.barScale(z, r.height, bottom);
-        }
-        const pr = p.getBoundingClientRect();
-        top = Math.max(top, (pr.top - y) / sy);
-        left = Math.max(left, (pr.left - x) / sx);
-        bottom = Math.min(bottom, (pr.bottom - y) / sy);
-        right = Math.min(right, (pr.right - x) / sx);
-      }
+      if (this.isClipping(p)) last = p;
       if (p === this.root) break;
     }
-    return r && { top, left, bottom, right };
+    return last && this.visibleIn(el, last);
+  }
+
+  /** `barVisible`, with the outermost view `last` that clips `el`. */
+  visibleIn(el, last) {
+    let [right, bottom] = this.barSize(el);
+    let top = 0, left = 0;
+    // `el`'s corner in `at`, then in `p`, and their pixels per pixel of `el`.
+    let x = 0, y = 0, sx = 1, sy = 1;
+    for (let at = el; at !== last; ) {
+      let p = at.parentElement;
+      const f = at._frame;
+      if (f) {
+        const t = at._animation?.transform || at._transform;
+        if (t) {
+          const [kx, ky, dx, dy] = this.barTransform(at, t);
+          x = x * kx + dx;
+          y = y * ky + dy;
+          sx *= kx;
+          sy *= ky;
+        }
+        let fx = f[0], fy = f[1];
+        if (at._track) {
+          p = at._track.parentElement;
+          const by = this.stuckBy(at);
+          if (at._track._list._horizontal) fx += by;
+          else fy += by;
+        }
+        // A mirrored list's cells count from its right, in its layer or not.
+        const list = p._id === undefined ? p.parentElement : p;
+        x += list?._mirrored ? list._mirrorWidth - fx - f[2] : fx;
+        y += fy;
+      } else if (p._layer === at) {
+        const z = p._zoom ?? 1;
+        const [ox, oy] = this.layerOffset(p);
+        x = x * z + ox;
+        y = y * z + oy + (p._pull ?? 0);
+        sx *= z;
+        sy *= z;
+      }
+      const by = p._kind === "scroll" && this.barOffset(p);
+      if (by) {
+        x -= by[0];
+        y -= by[1];
+      }
+      if (this.isClipping(p)) {
+        const [w, h] = this.barSize(p);
+        top = Math.max(top, -y / sy);
+        left = Math.max(left, -x / sx);
+        bottom = Math.min(bottom, (h - y) / sy);
+        right = Math.min(right, (w - x) / sx);
+      }
+      at = p;
+    }
+    return { top, left, bottom, right };
+  }
+
+  /** What `el`'s transform `css` does to a point of it: `[scale x, scale y,
+   * move x, move y]`. Of one that turns it, only the move. */
+  barTransform(el, css) {
+    const { _barTransform: known, _frame: f } = el;
+    if (known?.css === css && known.w === f[2] && known.h === f[3] && known.name === el._class) return known.does;
+    const m = new DOMMatrix(css);
+    let does = [1, 1, m.e, m.f];
+    if ((m.a !== 1 || m.d !== 1) && m.is2D && !m.b && !m.c && m.a > 0 && m.d > 0) {
+      const origin = CLASSES.rules.get(el._class)?.style.transformOrigin?.split(" ") ?? [];
+      const [ox, oy] = [f[2], f[3]].map((size, i) => {
+        const at = origin[i] || "50%";
+        return at.endsWith("%") ? (parseFloat(at) / 100) * size : parseFloat(at);
+      });
+      does = [m.a, m.d, m.e + ox * (1 - m.a), m.f + oy * (1 - m.d)];
+    }
+    el._barTransform = { css, w: f[2], h: f[3], name: el._class, does };
+    return does;
+  }
+
+  /** How far sticky `cell` is held from its frame along its list's axis, as
+   * the browser holds it in its track (`placeTrack`). */
+  stuckBy(cell) {
+    const { _range: range, _track: track, _frame: f } = cell;
+    const list = track._list;
+    const axis = list._horizontal ? 0 : 1;
+    const at = this.barOffset(list)?.[axis] ?? 0;
+    const by = (list._mirrored ? list._mirrorMax - at : at) - range[0];
+    const travel = range[1] - range[0];
+    if (travel < 0) return Math.min(0, Math.max(travel, by));
+    const room = (list._content?.[axis] ?? 0) - f[axis] - f[2 + axis];
+    return Math.max(0, Math.min(track._page ? travel : Math.min(travel, Math.max(0, room)), by + (cell._stickyOffset ?? 0)));
   }
 
   /** The edge `el`'s bar runs along (its right, or a horizontal view's bottom),
    * moved in by its inset, or `null` when nothing of `el` is visible. */
   barEdge(el, visible = this.barVisible(el)) {
     const [, right, bottom] = this.barInset(el);
-    if (!visible) return el._horizontal ? el.clientHeight - bottom : el.clientWidth - right;
+    if (!visible) {
+      const [w, h] = this.barSize(el);
+      return el._horizontal ? h - bottom : w - right;
+    }
     if (visible.bottom <= visible.top || visible.right <= visible.left) return null;
     return el._horizontal ? visible.bottom - bottom : visible.right - right;
   }
@@ -10000,29 +10113,29 @@ class Player {
    * trailing edge, or `[0, 0]` when unclipped or completely out of sight. */
   builtInBarShift(el, visible) {
     if (!visible || visible.bottom <= visible.top || visible.right <= visible.left) return [0, 0];
-    return [
-      el._horizontal ? 0 : visible.right - el.clientWidth,
-      el._horizontal ? visible.bottom - el.clientHeight : 0,
-    ];
+    const [w, h] = this.barSize(el);
+    // Under half a pixel is what adding up frames rounds off.
+    const by = (d) => (d > -0.5 ? 0 : d);
+    return el._horizontal ? [0, by(visible.bottom - h)] : [by(visible.right - w), 0];
   }
 
   /** Applies `[dx, dy]` to `el`'s pinned built-in bars without reading layout. */
   applyBuiltInBar(el, dx, dy) {
+    const shift = dx || dy ? `${dx}px ${dy}px` : "";
+    if (el._barShift === shift) return;
+    el._barShift = shift;
     for (const track of el.children) {
       if (!track._pinned) continue;
       const cell = track._anchor?.firstElementChild;
-      if (!cell) continue;
-      if (dx || dy) cell.style.translate = `${dx}px ${dy}px`;
-      else if (cell.style.translate) cell.style.translate = "";
+      if (cell && (shift || cell.style.translate)) cell.style.translate = shift;
     }
   }
 
-  /** Reads layout for nested scroll views under `el` before any DOM writes,
-   * walking only live scroll views (`this.scrolls`), never the DOM subtree. */
+  /** Reads what the bars of nested scroll views under `el` need before any DOM
+   * writes, walking only `this.barred`, never the DOM subtree. */
   readNestedBars(el) {
-    if (!this.scrolls || this.scrolls.size <= 1) return null;
     let updates = null;
-    for (const child of this.scrolls) {
+    for (const child of this.barred ?? []) {
       if (child === el || !child.isConnected || !el.contains(child)) continue;
       const hasOverlay = !!(child._bar && child._bar.firstChild?.style.display !== "none");
       const hasBuiltIn = !!child._hasPinned;
@@ -10050,17 +10163,76 @@ class Player {
     if (updates) this.applyNestedBars(updates);
   }
 
-  /** A built-in bar is as large as its scroll view. When ancestors clip
-   * the view, the bar's trailing edge moves to the visible part. */
-  placeBuiltInBar(el) {
-    if (el._hasPinned === false) return;
-    if (el._hasPinned === undefined) {
-      let any = false;
-      for (const track of el.children) {
-        if (track._pinned) { any = true; break; }
+  /** Marks `el`, a scroll view with a built-in bar, and the views around it:
+   * `_overBar` has the ids of the scroll views in them with such a bar, or is
+   * `MANY_BARS`. A change to a marked view may move those bars, and one to any
+   * other view costs nothing. Around a marked view all are marked, so a
+   * marked view put in another marks from there (`v`) with its own `bars`. */
+  markOverBar(el, bars = [el._id], v = el) {
+    (this.barsMoved ??= []).push(el);
+    for (; v && v._overBar !== MANY_BARS; v = v.parentElement) {
+      const known = v._overBar;
+      if (!known || bars === MANY_BARS) v._overBar = bars;
+      else {
+        const more = bars.filter((id) => !known.includes(id));
+        if (!more.length) break;
+        v._overBar = known.length + more.length > BARS_NAMED ? MANY_BARS : [...known, ...more];
       }
-      if (!any) return;
+      if (v === this.root) break;
     }
+  }
+
+  /** A bound value, which each frame of a motion writes, moves a view around
+   * a built-in bar: the bars are placed once it has stopped, not each frame. */
+  settleBars() {
+    this.barsGoing = true;
+    this.barsTimer ||= setTimeout(() => {
+      this.barsTimer = 0;
+      if (!this.barsGoing) {
+        for (const el of this.barred) this.placeBuiltInBar(el);
+        return;
+      }
+      this.settleBars();
+      this.barsGoing = false;
+    }, BAR_SETTLE);
+  }
+
+  /** The batch moved views (`barsMoved`): the built-in bars in them go to the
+   * edge of what is in sight of their scroll views now. */
+  placeBuiltInBars() {
+    const { barsMoved: moved, batchCount: batch } = this;
+    this.barsMoved = null;
+    let many = false;
+    for (const v of moved) {
+      if (v._overBar === MANY_BARS) {
+        v._movedIn = batch;
+        many = true;
+      } else {
+        for (const id of v._overBar) {
+          const el = this.views.get(id);
+          // The scroll view and the views around it may all have moved.
+          if (el && el._barPlacedIn !== batch) this.placeBuiltInBar(el);
+        }
+      }
+    }
+    if (!many) return;
+    for (const el of this.barred) {
+      if (el._barPlacedIn === batch) continue;
+      for (let v = el; v; v = v.parentElement) {
+        if (v._movedIn === batch) {
+          this.placeBuiltInBar(el);
+          break;
+        }
+        if (v === this.root) break;
+      }
+    }
+  }
+
+  /** Puts the built-in bar of `el` on its edge, if it has one. The bar is as
+   * large as its view, wherever that is cut off. */
+  placeBuiltInBar(el) {
+    if (!el._hasPinned || !el.isConnected) return;
+    el._barPlacedIn = this.batchCount;
     const [dx, dy] = this.builtInBarShift(el, this.barVisible(el));
     this.applyBuiltInBar(el, dx, dy);
   }
@@ -10082,6 +10254,7 @@ class Player {
       el.insertBefore(el._bar, el.firstChild);
     }
     this.applyBar(el, thumb, edge);
+    (this.barred ??= new Set()).add(el);
     clearTimeout(el._barTimer);
     if (!el._barHeld) el._barTimer = setTimeout(() => this.fadeBar(el), BAR_HOLD);
   }
@@ -10097,6 +10270,7 @@ class Player {
       if (!el._bar) return;
       el._bar.classList.add("nsh-faded");
       el._bar.firstChild.style.display = "none";
+      if (!el._hasPinned) this.barred?.delete(el);
     }, BAR_FADE);
   }
 
@@ -10187,11 +10361,12 @@ class Player {
     this.call((w) => {
       // Reading an offset after positioning the thumb forces a layout on every scroll.
       const { scrollLeft, scrollTop } = el;
+      // Kept for the bars and the fading edges, which then read no layout.
+      el._offset = [scrollLeft, scrollTop];
+      el._offsetOld = false;
       const nested = this.readNestedBars(el);
       if (this.desktopUI) this.showBar(el);
       if (nested) this.applyNestedBars(nested);
-      // Kept for the fading edges, which then never read layout.
-      el._offset = [scrollLeft, scrollTop];
       this.fadeEdges(el);
       let x = scrollLeft;
       if (el._mirrored) {
@@ -11711,6 +11886,7 @@ class Player {
     if (!header) return;
     header.classList.add("nsh-page-header");
     if (header.parentNode !== screen) screen.append(header);
+    if (header._overBar) this.markOverBar(header, header._overBar, screen);
   }
 
   /** The insets of screen `screen`'s content: the page's safe area, but
@@ -12071,7 +12247,8 @@ class Player {
     this.earlierEntries = earlierEntries(history.state);
     // A press or key of the user's is a navigation of its own: its pages
     // get new entries, as the browser drops the forward ones for them.
-    for (const type of ["pointerdown", "keydown"]) {
+    // (`click`: a screen reader's press has neither of the others.)
+    for (const type of ["pointerdown", "keydown", "click"]) {
       window.addEventListener(type, () => (this.earlierEntries = null), { capture: true, once: true });
     }
     // Entries are this page load's: those of an earlier load (a reload
@@ -12260,6 +12437,8 @@ class Player {
    * Pages deeper than the earlier load's are pushed after it. Returns the
    * depth the entries now have. An app whose first pages are its root only
    * (a wide layout) keeps the entry as its first, in a session of its own.
+   * With fewer pages than the entry had, `syncHistory` takes the entry over
+   * as deep as it was and goes back from it.
    */
   takeEarlierEntries(depth, earlier) {
     const have = this.historyDepth;
@@ -12275,6 +12454,15 @@ class Player {
     history.replaceState(this.historyState(at), "");
     this.historyDepth = at;
     return at;
+  }
+
+  /** Whether the entry the earlier load's root had, under its current one,
+   * has the address shown (the Navigation API tells; `false` without it). */
+  earlierRootHere(earlier) {
+    const index = earlier.depth ? earlier.depths.lastIndexOf(0) : earlier.index;
+    const at = navigationIndex();
+    if (index < 0 || at == null) return false;
+    return globalThis.navigation.entries?.()[at - (earlier.index - index)]?.url === location.href;
   }
 
   /** A new run starts at the app's first entry. */
@@ -12567,12 +12755,36 @@ class Player {
     const depth = this.backDepth();
     let have = this.historyDepth;
     // Entries pushed now would go after the entry a waiting step leaves
-    // (`stepHistory`): they are written once its traversal lands.
-    if (this.owedTo != null && depth > have) return;
-    // The first pages shown on an earlier load's entry take its entries.
+    // (`stepHistory`), or the one a step back from an earlier load's entry
+    // does: they are written once its traversal lands.
+    if (!this.ignoredPops) this.leavingEarlier = false;
+    if ((this.owedTo != null || this.leavingEarlier) && depth > have) return;
     const earlierLoad = this.earlierEntries;
-    this.earlierEntries = null;
-    if (depth > have) have = this.takeEarlierEntries(depth, earlierLoad);
+    if (earlierLoad && !depth && (this.pageUrl == null || this.pageUrl === location.href)) {
+      // The app's root at the entry's own address: all it shows (a wide
+      // layout), or its pages are still to come.
+      earlierLoad.rootShown = true;
+    } else if (earlierLoad) {
+      // The first pages shown on an earlier load's entry take its entries,
+      // and so does the root at an address of its own, whose pages are
+      // still to come (one pushed goes after the entry). Pages that come
+      // over the root with no address (a dialog) leave the root's when they
+      // go: they take the entries only over a root of that address.
+      this.earlierEntries = null;
+      const fewer = depth < earlierLoad.depth && (depth > 0 || !this.pageUrlPush);
+      if ((fewer || depth) && (!earlierLoad.rootShown || this.pageUrl != null || this.earlierRootHere(earlierLoad))) {
+        have = this.takeEarlierEntries(fewer ? earlierLoad.depth : depth, earlierLoad);
+        if (depth < have) {
+          this.leavingEarlier = true;
+          // The entry gone back to is the page's shown, at the address the
+          // page loaded unless the app set another.
+          if (this.pageUrl == null) {
+            this.pageUrl = location.href;
+            this.pageUrlDepth = depth;
+          }
+        }
+      }
+    }
     const held = depth > have && this.heldIndex === this.historyIndex && this.holdsBack();
     const earlier = this.writeEarlierUrls(depth, have, held);
     if (held) this.liftHeldEntry();
@@ -13165,6 +13377,7 @@ class Player {
     } catch (error) {
       console.warn("[nsh] iframe viewport host:", error);
     }
+    this.keepUndrawnFocus();
     const channel = new MessageChannel();
     release = () => { channel.port1.postMessage("release"); channel.port1.close(); };
     channel.port1.onmessage = ({ data }) => {
@@ -13186,6 +13399,41 @@ class Player {
     // Send after this document's load, including for initially open dialogs.
     if (document.readyState === "complete") request();
     else window.addEventListener("load", request, { once: true });
+  }
+
+  /** Chrome stops drawing an iframe of another origin for a moment as its host lifts it or puts it back, and a layout
+   * of its page in that moment drops the page's focus. Once the page is drawn the focus goes back, or to the alert
+   * opened meanwhile. Neither the app nor the player hears that it left and came back. */
+  keepUndrawnFocus() {
+    if (this.undrawnFocus) return;
+    const quiet = (e) => e.stopImmediatePropagation();
+    const back = (target) => {
+      if (!document.hasFocus()) {
+        addEventListener("focus", () => back(target), { once: true });
+        return;
+      }
+      if (document.activeElement === document.body) {
+        const alert = this.dialogs?.[this.dialogs.length - 1];
+        if (alert && !alert.contains(target)) alert._focus?.focus({ preventScroll: true });
+        else {
+          for (const type of ["focus", "focusin"]) addEventListener(type, quiet, true);
+          target.focus({ preventScroll: true });
+          for (const type of ["focus", "focusin"]) removeEventListener(type, quiet, true);
+        }
+      }
+      if (document.activeElement === target) return;
+      // It lost the focus after all.
+      target.dispatchEvent(new FocusEvent("blur"));
+      target.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    };
+    this.undrawnFocus = (e) => {
+      // The window's own blur comes here too, and a window is no Node.
+      if (!(e.target instanceof Node && this.root.contains(e.target))) return;
+      if (!e.isTrusted || document.documentElement.getClientRects().length) return;
+      quiet(e);
+      if (e.type === "blur") requestAnimationFrame(() => back(e.target));
+    };
+    for (const type of ["blur", "focusout"]) addEventListener(type, this.undrawnFocus, true);
   }
 
   releaseFrame(el) {
@@ -13997,7 +14245,7 @@ class Player {
       case "playerSet": this.playerSet(args[0], { volume: args[1], rate: args[2], loop: args[3] }); break;
       case "playerClose": this.playerClose(args[0]); break;
       case "setBadge": this.setBadge(args[0]); break;
-      case "openUrl": this.event(ROOT_ID, "onOpenUrl", { id: args[0], opened: this.openUrl(args[1]) }); break;
+      case "openUrl": this.hostOpenUrl(args[0], args[1]); break;
       case "setClipboard": this.writeClipboard(args[0], undefined, (written) => this.event(ROOT_ID, "onClipboardWrite", { written })); break;
       case "setClipboardItem": this.writeClipboard(args[0], args[1] ?? undefined, (written) => this.event(ROOT_ID, "onClipboardWrite", { written })); break;
       case "readClipboard": this.readClipboard(args[0], args[1]); break;
@@ -14707,9 +14955,10 @@ class Player {
     }
   }
 
-  // `openUrl` (the URL passed nsh_core::open_url's check): a web page in a
-  // new tab, another scheme (mailto:, tel:, ...) through the browser's
-  // handler. Whether the browser let it open (a blocked pop-up is false).
+  // `openUrl` of a URL the page's host did not take (`hostOpenUrl`; the URL
+  // passed nsh_core::open_url's check): a web page in a new tab, another
+  // scheme (mailto:, tel:, ...) through the browser's handler. Whether the
+  // browser let it open (a blocked pop-up is false).
   openUrl(url) {
     let opened = null;
     try {
@@ -14980,6 +15229,42 @@ class Player {
       const done = typeof host?.post === "function" ? host.post(name, args) : host?.call?.(name, args);
       Promise.resolve(done).catch(() => {});
     } catch {}
+  }
+
+  /**
+   * The app's `openUrl`: `options.host.openUrl(url)` takes the URL when it
+   * answers `true` or a promise of it. Any other answer leaves it to the
+   * browser (`openUrl`), as a throw or a rejection does, which the console
+   * reports. Only a promise is waited for: a browser lets a page open a
+   * tab only shortly after the user's press (Safari is the strictest), so
+   * any other answer goes on in this task.
+   */
+  hostOpenUrl(request, url) {
+    const app = this.app;
+    const settle = (taken) => {
+      // An app replaced meanwhile gets no answer, and its URL stays closed.
+      if (app !== this.app) return;
+      this.event(ROOT_ID, "onOpenUrl", { id: request, opened: taken === true || this.openUrl(url) });
+    };
+    if (!this.options.host?.openUrl) return settle(false);
+    const failed = (err) => {
+      console.warn("[nsh] host.openUrl:", err);
+      settle(false);
+    };
+    // Once the current engine call finished, still in this task: the page
+    // may run another app in this one's place, which stops the engine.
+    this.call(() => {
+      // It did, over an earlier URL of the same batch.
+      if (app !== this.app) return;
+      let taken;
+      try {
+        taken = this.options.host.openUrl(url);
+      } catch (err) {
+        return failed(err);
+      }
+      if (typeof taken?.then === "function") Promise.resolve(taken).then(settle, failed);
+      else settle(taken);
+    });
   }
 
   /**
