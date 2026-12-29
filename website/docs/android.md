@@ -630,6 +630,8 @@ config of the app may override it). The release `nsh.aar` does not.
   `env(safe-area-inset-*)` padding / `safeAreaInsets()` (`safe_area()` in Rust).
 - **Hidden system bars.** The status and navigation bars the host hid stay hidden while a dialog or an alert of the
   app's is open. An app that sets [`statusBar`](../modules/nsh-base.md#status-bar) decides on the status bar itself.
+- **The status bar after the app.** The host has its own status bar back once `destroy()` returns, or once an app that
+  sets none runs in the view. To set another one as you remove the view, do it after `destroy()`.
 - **Configuration changes.** An activity recreated on rotation or a theme change destroys the view, and the app starts
   again from scratch. To keep it running, declare the changes the activity handles itself; packaged NSH apps use:
 
