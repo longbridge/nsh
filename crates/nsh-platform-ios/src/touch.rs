@@ -191,6 +191,17 @@ impl TouchTracker {
         self.ivars().tracked.borrow_mut().clear();
     }
 
+    /// The gesture recognizers that get the tracked touches.
+    pub(crate) fn recognizers(&self) -> Vec<Retained<UIGestureRecognizer>> {
+        self.ivars()
+            .tracked
+            .borrow()
+            .iter()
+            .filter_map(|t| t.touch.gestureRecognizers())
+            .flat_map(|all| all.to_vec())
+            .collect()
+    }
+
     fn ids_of(&self, touches: &NSSet<UITouch>) -> Vec<u32> {
         let tracked = self.ivars().tracked.borrow();
         touches

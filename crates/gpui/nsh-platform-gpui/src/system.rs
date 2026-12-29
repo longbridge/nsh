@@ -1544,6 +1544,8 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         | Command::SetStatusBar(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress
+        // `SetJsResponder` ends them.
+        | Command::EndPresses
         // The caret stays where the focus before it put it.
         | Command::SetSelectionAt(_)
         // The app's address: this platform keeps none.

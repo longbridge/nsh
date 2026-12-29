@@ -2223,6 +2223,8 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                 .bool(*block)
                 .end();
         }
+        // `nsh.js` ends a press once it moves.
+        Command::EndPresses => {}
         Command::ClearJsResponder => out.item("cmd").num(id).str("clearResponder").end(),
         Command::Reload => out.item("cmd").num(id).str("reload").end(),
         Command::GoBack => out.item("cmd").num(id).str("goBack").end(),
