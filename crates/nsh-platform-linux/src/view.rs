@@ -178,7 +178,7 @@ pub(crate) struct ViewState {
     pub(crate) text: Option<crate::text::DrawnText>,
     /// The part of its selectable view's selection its text draws (UTF-16,
     /// `start < end`; [`crate::selectable_view`]).
-    pub(crate) area_selection: Option<(u32, u32)>,
+    pub(crate) area_selection: Option<(u32, std::num::NonZeroU32)>,
     /// Image content (image views).
     pub(crate) image: Option<Box<crate::image::ImageState>>,
     /// Canvas content.
@@ -1256,7 +1256,51 @@ impl NshView {
     /// Whether `live.extra()` is currently applied during `draw()` instead of
     /// `parent::size_allocate()`.
     pub(crate) fn uses_draw_extra(&self) -> bool {
-        self.state().uses_draw_extra(self.first_child().is_some())
+        self.state().uses_draw_extra(self.has_children())
+    }
+
+    /// Whether it has child widgets.
+    #[inline]
+    fn has_children(&self) -> bool {
+        // SAFETY: a widget; only whether there is a child is read.
+        unsafe { !gtk::ffi::gtk_widget_get_first_child(self.as_ptr().cast()).is_null() }
+    }
+
+    /// The widget it is in, without a reference to it.
+    #[inline]
+    fn parent_ptr(&self) -> *mut gtk::ffi::GtkWidget {
+        // SAFETY: a widget.
+        unsafe { gtk::ffi::gtk_widget_get_parent(self.as_ptr().cast()) }
+    }
+
+    /// Whether `parent` is the view it is in.
+    pub(crate) fn is_in(&self, parent: &NshView) -> bool {
+        self.parent_ptr() == parent.as_ptr().cast()
+    }
+
+    /// The nearest view around it at which `f` breaks with true; none if it
+    /// breaks with false first. `f` must not change the tree: those in
+    /// [`crate::transition`] only read and set numbers in the state.
+    #[inline]
+    pub(crate) fn find_around(
+        &self,
+        mut f: impl FnMut(&NshView) -> std::ops::ControlFlow<bool>,
+    ) -> Option<NshView> {
+        use std::ops::ControlFlow;
+        let mut parent = self.parent_ptr();
+        while !parent.is_null() {
+            // SAFETY: a widget takes its children out before it is freed, so
+            // one that still is a parent is alive, and stays so while the tree
+            // does not change: nothing here changes it, nor does `f` (above).
+            let widget: glib::translate::Borrowed<gtk::Widget> =
+                unsafe { glib::translate::from_glib_borrow(parent) };
+            let view = widget.downcast_ref::<NshView>()?;
+            match f(view) {
+                ControlFlow::Continue(()) => parent = view.parent_ptr(),
+                ControlFlow::Break(found) => return found.then(|| view.clone()),
+            }
+        }
+        None
     }
 
     /// Invalidates descendant containers that culled offscreen children

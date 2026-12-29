@@ -3174,7 +3174,7 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, cut: Option<Edge
         .selection
         .as_ref()
         .and_then(|s| s.range.get())
-        .or(state.area_selection);
+        .or(state.area_selection.map(|(start, end)| (start, end.get())));
     if let Some(range) = range
         && let Some(layout) = drawn.layout.downcast::<LinuxLayout>()
     {

@@ -472,39 +472,51 @@ impl Removals {
         found
     }
 
-    /// `view`, or the nearest around it, whose removal animates.
+    /// `view`, or the nearest around it, whose removal animates. Those on the
+    /// way get the clear number as it goes: mostly there is none.
     #[inline(never)]
     fn look_up(&self, view: NshView) -> Option<NshView> {
         let clear = self.clear.get();
+        let mut marked = false;
         let mut next = Some(view.clone());
         while let Some(v) = next {
             #[cfg(test)]
             self.looked.set(self.looked.get() + 1);
-            if v.state().leaves_with.get() == clear {
-                break;
+            let number = v.state().leaves_with.get();
+            if number == clear {
+                return None;
             }
             if dying(&v) {
+                if marked {
+                    self.not_clear(view, &v);
+                }
                 return Some(v);
             }
-            if v.state().leaves_with.get() == GONE {
-                break;
-            }
-            next = v.parent_view();
-        }
-        let mut next = Some(view);
-        while let Some(v) = next {
-            let number = &v.state().leaves_with;
             // What is in one that leaves at the end of the batch is out of
             // those further up.
-            if number.get() == GONE {
-                break;
+            if number == GONE {
+                return None;
             }
-            if !leaves(number.get()) && number.replace(clear) == clear {
-                break;
+            if !leaves(number) {
+                v.state().leaves_with.set(clear);
+                marked = true;
             }
             next = v.parent_view();
         }
         None
+    }
+
+    /// From `view` up to `root`, which animates out, none is clear after all.
+    fn not_clear(&self, view: NshView, root: &NshView) {
+        let clear = self.clear.get();
+        let mut next = Some(view);
+        while let Some(v) = next.filter(|v| v != root) {
+            let number = &v.state().leaves_with;
+            if number.get() == clear {
+                number.set(0);
+            }
+            next = v.parent_view();
+        }
     }
 
     /// `view` stays in `root`, which animates out, until that ends.

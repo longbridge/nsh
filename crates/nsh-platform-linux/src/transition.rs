@@ -31,6 +31,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    ops::ControlFlow,
     rc::Rc,
 };
 
@@ -44,7 +45,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     surface::{Next, Surface},
-    view::NshView,
+    view::{NshView, ViewState},
 };
 
 /// `m` followed by `extra` (in the view's local space).
@@ -338,7 +339,13 @@ pub(crate) fn leaves_later(
 
 /// Whether `view`'s own removal animates.
 fn dying(view: &NshView) -> bool {
-    (view.state().live.as_ref()).is_some_and(|l| l.dying() && l.ticking())
+    animates_out(&view.state())
+}
+
+/// [`dying`], of the view with `state`.
+#[inline]
+fn animates_out(state: &ViewState) -> bool {
+    (state.live.as_ref()).is_some_and(|l| l.dying() && l.ticking())
 }
 
 /// The removals that animate, and what is in the tree only until one ends.
@@ -359,7 +366,7 @@ pub(crate) struct Removals {
     /// again.
     ///
     /// [`ViewState::leaves_with`]: crate::view::ViewState::leaves_with
-    left: RefCell<FxHashMap<usize, (u32, Vec<NshView>)>>,
+    left: RefCell<Left>,
     /// The last of these numbers.
     last: Cell<u32>,
     /// Of these, the ones the batch being applied brings back or moves with
@@ -376,6 +383,55 @@ pub(crate) struct Removals {
     /// How many views were looked at for one that animates out.
     #[cfg(test)]
     pub(crate) looked: Cell<usize>,
+}
+
+/// [`Removals::left`]. The one used last is not in the map: most views leave
+/// with the same one as the view before.
+#[derive(Default)]
+struct Left {
+    last: Option<(usize, (u32, Vec<NshView>))>,
+    others: FxHashMap<usize, (u32, Vec<NshView>)>,
+}
+
+impl Left {
+    fn is_empty(&self) -> bool {
+        self.last.is_none() && self.others.is_empty()
+    }
+
+    fn number(&self, key: usize) -> Option<u32> {
+        match &self.last {
+            Some((k, (number, _))) if *k == key => Some(*number),
+            _ => self.others.get(&key).map(|(number, _)| *number),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, key: usize) -> Option<(u32, Vec<NshView>)> {
+        if self.last.as_ref().is_some_and(|(k, _)| *k == key) {
+            return self.last.take().map(|(_, list)| list);
+        }
+        if self.others.is_empty() {
+            return None;
+        }
+        self.others.remove(&key)
+    }
+
+    #[inline]
+    fn list(&mut self, key: usize, number: impl FnOnce() -> u32) -> &mut (u32, Vec<NshView>) {
+        if self.last.as_ref().is_none_or(|(k, _)| *k != key) {
+            self.switch(key, number);
+        }
+        &mut self.last.as_mut().expect("just set").1
+    }
+
+    #[inline(never)]
+    fn switch(&mut self, key: usize, number: impl FnOnce() -> u32) {
+        let list = self.others.remove(&key);
+        let list = list.unwrap_or_else(|| (number(), Vec::new()));
+        if let Some((k, list)) = self.last.replace((key, list)) {
+            self.others.insert(k, list);
+        }
+    }
 }
 
 /// The number of the views in [`Removals::gone`].
@@ -435,12 +491,7 @@ impl Removals {
     /// [`dying_ancestor`], which it remembers when there is none.
     #[inline]
     fn around(&self, view: &NshView) -> Option<NshView> {
-        let parent = view.parent_view()?;
-        let found = if parent.state().leaves_with.get() == self.clear.get() {
-            None
-        } else {
-            self.look_up(parent)
-        };
+        let found = self.look_up(view);
         #[cfg(test)]
         assert!(
             found == dying_ancestor(view),
@@ -449,40 +500,50 @@ impl Removals {
         found
     }
 
-    /// `view`, or the nearest around it, whose removal animates.
+    /// [`Self::around`] of a view in one with another number.
     #[inline(never)]
-    fn look_up(&self, view: NshView) -> Option<NshView> {
+    fn look_up(&self, view: &NshView) -> Option<NshView> {
         let clear = self.clear.get();
-        let mut next = Some(view.clone());
-        while let Some(v) = next {
+        let found = view.find_around(|v| {
+            let s = v.state();
+            let number = s.leaves_with.get();
+            if number == clear {
+                return ControlFlow::Break(false);
+            }
             #[cfg(test)]
             self.looked.set(self.looked.get() + 1);
-            if v.state().leaves_with.get() == clear {
-                break;
+            if animates_out(&s) {
+                return ControlFlow::Break(true);
             }
-            if dying(&v) {
-                return Some(v);
+            if !leaves(number) {
+                s.leaves_with.set(clear);
             }
-            next = v.parent_view();
+            ControlFlow::Continue(())
+        });
+        if found.is_some() {
+            // Those on the way are not clear.
+            view.find_around(|v| {
+                let s = v.state();
+                if s.leaves_with.get() == clear {
+                    s.leaves_with.set(0);
+                }
+                if animates_out(&s) {
+                    ControlFlow::Break(true)
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
         }
-        let mut next = Some(view);
-        while let Some(v) = next {
-            let number = &v.state().leaves_with;
-            if !leaves(number.get()) && number.replace(clear) == clear {
-                break;
-            }
-            next = v.parent_view();
-        }
-        None
+        found
     }
 
     /// `view` stays in `root`, which animates out, until that ends.
     fn leave(&self, root: &NshView, view: &NshView) {
         let mut left = self.left.borrow_mut();
-        let (number, views) = left.entry(key(root)).or_insert_with(|| {
+        let (number, views) = left.list(key(root), || {
             let number = (self.last.get() + 1) & !CLEAR;
             self.last.set(number.max(GONE + 1));
-            (self.last.get(), Vec::new())
+            self.last.get()
         });
         view.state().leaves_with.set(*number);
         views.push(view.clone());
@@ -494,11 +555,7 @@ impl Removals {
         if !self.held.borrow().is_empty() {
             self.held.borrow_mut().remove(view);
         }
-        let mut left = self.left.borrow_mut();
-        if left.is_empty() {
-            return Vec::new();
-        }
-        let Some((number, mut views)) = left.remove(&key(view)) else {
+        let Some((number, mut views)) = self.left.borrow_mut().remove(key(view)) else {
             return Vec::new();
         };
         views.retain(|v| v.state().leaves_with.get() == number);
@@ -577,9 +634,7 @@ fn moving_meanwhile(removals: &Removals, view: &NshView, parent: Option<&NshView
         }
         removals.stays(view);
     }
-    if removals.left.borrow().is_empty()
-        || parent.is_some_and(|p| view.parent_view().as_ref() == Some(p))
-    {
+    if removals.left.borrow().is_empty() || parent.is_some_and(|p| view.is_in(p)) {
         return;
     }
     if let Some(root) = removals.around(view) {
@@ -595,9 +650,7 @@ fn move_out(removals: &Removals, view: &NshView, parent: Option<&NshView>, root:
     let mut numbers = Vec::new();
     let mut next = Some(root);
     while let Some(root) = next.filter(|root| !parent.is_some_and(|p| within(p, root))) {
-        if let Some((number, _)) = removals.left.borrow().get(&key(&root)) {
-            numbers.push(*number);
-        }
+        numbers.extend(removals.left.borrow().number(key(&root)));
         next = dying_ancestor(&root);
     }
     if !numbers.is_empty() {
@@ -678,14 +731,13 @@ fn ancestor_dying(view: &NshView) -> bool {
 
 /// The nearest view around `view` whose removal animates.
 fn dying_ancestor(view: &NshView) -> Option<NshView> {
-    let mut parent = view.parent_view();
-    while let Some(p) = parent {
-        if dying(&p) {
-            return Some(p);
+    view.find_around(|v| {
+        if dying(v) {
+            ControlFlow::Break(true)
+        } else {
+            ControlFlow::Continue(())
         }
-        parent = p.parent_view();
-    }
-    None
+    })
 }
 
 /// One frame (`now` in ms, the frame clock's) of `view`'s animations: what
@@ -701,8 +753,8 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, drawn: bool) -> (Next, 
     let was_draw_extra = view.uses_draw_extra();
 
     let (step, deadline, frame_moved, style_placed, old_extra, new_extra, landed) = {
-        let mut s = view.state_mut();
-        let s = &mut *s;
+        let mut guard = view.state_mut();
+        let s = &mut *guard;
         let Some(mut live) = s.live.take() else {
             return (Next::Done, false);
         };
@@ -713,6 +765,11 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, drawn: bool) -> (Next, 
         let old_origin = s.style.transform_origin;
         if inherited {
             live.leave_with_ancestor();
+            if live.idle() && old_extra.is_none() {
+                drop(guard);
+                view.changed();
+                return (Next::Done, false);
+            }
         }
         // Finishing clears `ticking`: returning `Done` removes the
         // callback.
@@ -1332,6 +1389,138 @@ mod tests {
                     "{order}: {looked}"
                 );
                 assert!(has_parent(&panel));
+            }
+        });
+    }
+
+    /// Two views that animate out side by side each keep what was deleted in
+    /// them, in whatever turn and over several batches.
+    #[test]
+    fn views_that_animate_out_side_by_side_keep_their_own() {
+        crate::gtk_test::run(|| {
+            let surface = self::surface();
+            let put = |id, parent| {
+                let create = MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                };
+                let insert = MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                };
+                [create, insert]
+            };
+            // Panels 10 and 20, each with a card holding four dots.
+            let mut items = Vec::new();
+            for panel in [10, 20] {
+                items.extend(put(panel, nsh_core::ROOT_ID));
+                items.extend(put(panel + 1, panel));
+                for dot in 2..6 {
+                    items.extend(put(panel + dot, panel + 1));
+                }
+            }
+            batch(&surface, &items);
+            let dots = [10, 20].map(|panel| [2, 3, 4, 5].map(|dot| view(&surface, panel + dot)));
+            let other = view(&surface, 20);
+            fade_out(&surface, 10);
+            fade_out(&surface, 20);
+            delete(&surface, &[12, 22, 13, 23]);
+            delete(&surface, &[14]);
+            delete(&surface, &[24, 25, 15]);
+            assert!(dots.iter().flatten().all(has_parent));
+            // The first is put back: what was deleted in it goes, and no other.
+            let [_, insert] = put(10, nsh_core::ROOT_ID);
+            batch(&surface, &[insert]);
+            assert!(!dots[0].iter().any(has_parent));
+            assert!(dots[1].iter().all(has_parent));
+            for now in [0.0, 200.0] {
+                step(&surface, &other, now);
+            }
+            assert!(!has_parent(&other) && !dots[1].iter().any(has_parent));
+            assert!(surface.removals.left.borrow().is_empty() && !surface.removals.any());
+        });
+    }
+
+    /// Nothing of a removal that ended is left for a view made later, which may
+    /// have its id and its place in memory.
+    #[test]
+    fn a_removal_leaves_nothing_to_a_view_made_after_it() {
+        crate::gtk_test::run(|| {
+            let surface = self::surface();
+            for round in 0..20 {
+                let [panel, card, dot] = panel_to_remove(&surface);
+                fade_out(&surface, 10);
+                if round % 2 == 0 {
+                    delete(&surface, &[12]);
+                }
+                // Put back, only what was deleted in this one is not in it.
+                let back = MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: 10,
+                    before: None,
+                };
+                batch(&surface, &[back]);
+                assert_eq!(has_parent(&dot), round % 2 != 0, "{round}");
+                fade_out(&surface, 10);
+                delete(&surface, &[10, 11]);
+                if round % 2 != 0 {
+                    delete(&surface, &[12]);
+                }
+                assert!(has_parent(&card), "{round}");
+                for now in [0.0, 200.0] {
+                    step(&surface, &panel, now);
+                }
+                assert!(!has_parent(&panel), "{round}");
+                assert!(surface.removals.left.borrow().is_empty(), "{round}");
+
+            }
+        });
+    }
+
+    /// The view that was deleted from last may be in one that animates out when
+    /// the next is deleted from it: it moved, also to another tree, as that of
+    /// another window is, or a removal began.
+    #[test]
+    fn the_view_deleted_from_last_is_looked_at_again() {
+        crate::gtk_test::run(|| {
+            for case in 0..4 {
+                let surface = self::surface();
+                panel_to_remove(&surface);
+                @PUTX@
+                // The root of 20 is another one in the last case.
+                let mut items = vec![MountItem::Create {
+                    id: 30,
+                    kind: ViewKind::View,
+                }];
+                let outer = if case == 3 { 30 } else { nsh_core::ROOT_ID };
+                for (id, parent) in [(20, outer), (21, 11), (22, 11), (23, 11)] {
+                    items.extend(put(id, parent));
+                }
+                batch(&surface, &items);
+                fade_out(&surface, 20);
+                let speck = view(&surface, 23);
+                let mut items = vec![MountItem::Delete { id: 21 }, MountItem::Delete { id: 22 }];
+                if case < 2 {
+                    let delete = Some(nsh_core::LayoutTransition::new(
+                        nsh_core::LayoutCurve::Linear,
+                        100.0,
+                    ));
+                    items.push(MountItem::LayoutAnimation(LayoutAnimation {
+                        delete,
+                        ..Default::default()
+                    }));
+                    items.push(MountItem::Remove { id: 11 - case });
+                } else {
+                    items.push(MountItem::Insert {
+                        parent: 20,
+                        child: 11,
+                        before: None,
+                    });
+                }
+                items.push(MountItem::Delete { id: 23 });
+                batch(&surface, &items);
+                assert!(has_parent(&speck), "{case}");
             }
         });
     }
