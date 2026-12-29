@@ -712,10 +712,11 @@ test("the action keymap has the defaults, overrides, arguments and errors of nat
     const f=await fixture();const tables=[];
     const invoke=(op,args)=>{if(op===451)tables.push(args[0]);return f.invoke(op,args);};
     const keymap=createKeymap(invoke,f.api,f.dom,{appleKeyboard},()=>{});
-    const mod=appleKeyboard?"cmd":"ctrl",seen=[];
+    const mod=appleKeyboard?"cmd":"ctrl",toggle=[appleKeyboard?"shift+cmd+p":"ctrl+shift+p"],seen=[];
     keymap.load([{bindings:{"mod+k":"demo::Search",f3:["demo::Step",{amount:10}],"mod+w":"demo::Close"}},{context:"Editor",bindings:{"mod+j":"demo::Search"}}]);
     assert.deepEqual(keymap.keystrokesFor("demo::Search"),[`${mod}+k`]);
     assert.deepEqual(keymap.keystrokesFor("demo::None"),[]);
+    assert.deepEqual(keymap.keystrokesFor("command::Toggle"),toggle);
     // Refused whole: `f4` is not kept either.
     for(const [table,why] of [
       ["[",/^keymap\.load: the keymap is not valid JSON/],[{},/^keymap\.load: the keymap must be an array of sections/],
@@ -737,7 +738,11 @@ test("the action keymap has the defaults, overrides, arguments and errors of nat
     assert.deepEqual(keymap.keystrokesFor("demo::Step"),[`${mod}+k`]);
     for(const off of offs)off();
     assert.deepEqual(tables.at(-1),[]);
-    f.close();
+    // The next app in the same module starts from the defaults.
+    const next=f.restart(),fresh=createKeymap(next.invoke,next.api,next.dom,{appleKeyboard},()=>{});
+    assert.deepEqual(fresh.keystrokesFor("demo::Step"),[]);
+    assert.deepEqual(fresh.keystrokesFor("command::Toggle"),toggle);
+    next.close();
   }
 });
 
