@@ -7454,20 +7454,18 @@ fn handle_in_app_points<M: TextEngine>(
             state.core.set_scroll_offset(id, offset, applied);
             let (x, y) = (offset.x.0, offset.y.0);
             if let Some((throttle_ms, content, viewport, zoom)) = state.core.scroll_listener(id) {
-                // Before its first report the app takes a view to be at its
-                // start.
                 let event = state.scroll_events.entry(id).or_insert(ScrollEvent {
-                    x: 0.0,
-                    y: 0.0,
+                    x,
+                    y,
                     content,
                     viewport,
-                    zoom: 1.0,
+                    zoom,
                     throttle: scroll_throttle(throttle_ms),
                     last: None,
-                    pending: false,
+                    pending: true,
                 });
-                // A platform reports a scroll of the core's that moved
-                // nothing too: the app hears only of what changed.
+                // A platform reports an animated scroll that moved nothing
+                // too: the app hears only of what changed.
                 let at = (x, y, content, viewport, zoom);
                 event.pending |=
                     at != (event.x, event.y, event.content, event.viewport, event.zoom);

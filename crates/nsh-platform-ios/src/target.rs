@@ -811,13 +811,17 @@ impl EventTarget {
             .or_default() += 1;
     }
 
-    /// Applies a scroll the core asked for. It waits for the report of each
-    /// one, and UIKit tells its delegate nothing of one that moves nothing.
+    /// Applies a scroll the core asked for. A list stays pinned to an
+    /// animated one's target until its report, and UIKit tells its delegate
+    /// nothing of one that moves nothing.
     pub(crate) fn scroll_to(&self, scroll: &UIScrollView, offset: CGPoint, animated: bool) {
         self.scroll_applied(scroll.tag() as NodeId);
-        let from = scroll.contentOffset();
+        let there = animated && {
+            let from = scroll.contentOffset();
+            (from.x - offset.x).abs() < 1.0 && (from.y - offset.y).abs() < 1.0
+        };
         self.set_offset(scroll, offset, animated);
-        if (from.x - offset.x).abs() < 1.0 && (from.y - offset.y).abs() < 1.0 {
+        if there {
             self.report_offset(scroll);
         }
     }
