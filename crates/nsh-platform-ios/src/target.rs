@@ -567,10 +567,7 @@ define_class!(
                 }
             }
             // Lists need offsets to pick rows; the engine coalesces them.
-            let applied = self.ivars().scrolls_applied.borrow().get(&id).copied().unwrap_or(0);
-            self.ivars()
-                .control
-                .scroll(id, point(px(offset.x as f32), px(offset.y as f32)), applied);
+            self.report_offset(scroll);
             self.with_mounter(move |m| m.scrolled(id, offset));
             // The host's handle hears it in this frame, without the mounter
             // (its listener may scroll, which calls back in).
@@ -595,11 +592,7 @@ define_class!(
             self.ivars().control.zoom(id, scroll.zoomScale() as f32);
             self.with_mounter(move |m| m.zoomed(id));
             // The new scale goes out with an offset report.
-            let offset = scroll.contentOffset();
-            let applied = self.ivars().scrolls_applied.borrow().get(&id).copied().unwrap_or(0);
-            self.ivars()
-                .control
-                .scroll(id, point(px(offset.x as f32), px(offset.y as f32)), applied);
+            self.report_offset(scroll);
         }
 
         #[unsafe(method(scrollViewDidEndZooming:withView:atScale:))]
@@ -806,6 +799,33 @@ impl EventTarget {
             .borrow_mut()
             .entry(id)
             .or_default() += 1;
+    }
+
+    /// Applies a scroll the core asked for. It waits for the report of each
+    /// one, and UIKit tells its delegate nothing of one that moves nothing.
+    pub(crate) fn scroll_to(&self, scroll: &UIScrollView, offset: CGPoint, animated: bool) {
+        self.scroll_applied(scroll.tag() as NodeId);
+        let from = scroll.contentOffset();
+        self.set_offset(scroll, offset, animated);
+        if (from.x - offset.x).abs() < 1.0 && (from.y - offset.y).abs() < 1.0 {
+            self.report_offset(scroll);
+        }
+    }
+
+    /// Reports where `scroll` is, with the core's scrolls it has applied.
+    fn report_offset(&self, scroll: &UIScrollView) {
+        let id = scroll.tag() as NodeId;
+        let offset = scroll.contentOffset();
+        let applied = self
+            .ivars()
+            .scrolls_applied
+            .borrow()
+            .get(&id)
+            .copied()
+            .unwrap_or(0);
+        self.ivars()
+            .control
+            .scroll(id, point(px(offset.x as f32), px(offset.y as f32)), applied);
     }
 
     /// Scrolls `scroll` to `offset`. The end of an animation this replaces

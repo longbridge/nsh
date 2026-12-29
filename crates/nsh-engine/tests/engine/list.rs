@@ -1633,6 +1633,109 @@ mount(App);
     );
 }
 
+/// A platform reports a scroll command that moved nothing like any other.
+/// The app does not hear of it, or two views that scroll each other in their
+/// `onScroll` would never stop.
+#[test]
+fn a_report_that_changes_nothing_runs_no_on_scroll() {
+    use nsh_core::geometry::point;
+
+    let mut app = Paced::start(
+        r#"
+import { Scroll, Text, View, mount, signal } from "nsh";
+const log = signal("");
+function App() {
+  return <View style={{ flex: 1 }}>
+    <Text>{log()}</Text>
+    <Scroll testID="view" style={{ height: 100 }} onScroll={e => log.update(s => s + "at:" + e.offset.y + " ")}>
+      <View style={{ height: 1000 }} />
+    </Scroll>
+  </View>;
+}
+mount(App);
+"#,
+    );
+    app.settle(|_, _| {});
+    let view = app
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some("view") => {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let control = app.engine.control();
+    for y in [0.0, 0.0, 5.0, 5.0, 6.0, 6.0, 5.0] {
+        control.scroll(view, point(px(0.0), px(y)), u32::MAX);
+        app.settle(|_, _| {});
+    }
+    assert!(
+        app.texts.values().any(|s| s.trim() == "at:5 at:6 at:5"),
+        "{:?}",
+        app.texts
+    );
+}
+
+/// An app that starts to listen after the view scrolled hears where it is
+/// from the first report, though the core knows that offset already.
+#[test]
+fn a_listener_added_late_hears_where_the_view_is() {
+    use nsh_core::geometry::point;
+
+    let mut app = Paced::start(
+        r#"
+import { Scroll, Text, View, mount, signal } from "nsh";
+const log = signal("");
+const listens = signal(false);
+function App() {
+  return <View style={{ flex: 1 }} onPress={() => listens.set(true)}>
+    <Text>{log()}</Text>
+    <Scroll
+      testID="view"
+      style={{ height: 100 }}
+      onScroll={listens() ? e => log.update(s => s + "at:" + e.offset.y + " ") : undefined}
+    >
+      <View style={{ height: 1000 }} />
+    </Scroll>
+  </View>;
+}
+mount(App);
+"#,
+    );
+    app.settle(|_, _| {});
+    let view = app
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some("view") => {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let control = app.engine.control();
+    let report = |y: f32| control.scroll(view, point(px(0.0), px(y)), u32::MAX);
+    report(5.0);
+    app.settle(|_, _| {});
+    control.dispatch_event(
+        app.pressable.unwrap(),
+        nsh_core::EventKind::Press,
+        nsh_core::EventPayload::None,
+    );
+    app.settle(|_, _| {});
+    for _ in 0..2 {
+        report(5.0);
+        app.settle(|_, _| {});
+    }
+    assert!(
+        app.texts.values().any(|s| s.trim() == "at:5"),
+        "{:?}",
+        app.texts
+    );
+}
+
 /// A `<List>` growing in small increments reports committed measured content
 /// sizes through `onContentSizeChange({ size })` without scrolling, skips
 /// transient `estimatedItemSize` values while new visible rows bind, and
