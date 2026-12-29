@@ -702,19 +702,25 @@ impl Ctl {
         } else if cycle != 0 {
             self.recenter();
         }
-        // The content rests on it, whichever slide shows next.
-        self.0.placed.set(Some(index));
         let controlled = self.0.controlled.get_untracked();
-        if self.0.answered_in_drag.take() {
-            // The app answered the last swipe while this drag went on: its
-            // `index` shows unless this rest asks for another.
+        let answered = self.0.answered_in_drag.take();
+        // The app answered the last swipe while this drag went on: its
+        // `index` shows unless this rest asks for another.
+        let kept = if answered {
             let count = self.0.count.get_untracked();
-            let kept = controlled.map(|c| (c as usize).min(count.saturating_sub(1)));
-            if kept == Some(index) {
+            controlled.map(|c| (c as usize).min(count.saturating_sub(1)))
+        } else {
+            Some(self.0.shown.get_untracked())
+        };
+        // Several slides rest at the end of the range: the one that shows
+        // stays, though `nearest` names the first of them.
+        let stays = kept.filter(|&k| k < track.snaps.len() && first_at(&track.snaps, k) == index);
+        // The content rests on it, whichever slide shows next.
+        self.0.placed.set(stays.or(Some(index)));
+        if stays.is_some() {
+            if answered {
                 self.0.pending.set(None);
-                return;
             }
-        } else if index == self.0.shown.get_untracked() {
             return;
         }
         if controlled.is_some() {
