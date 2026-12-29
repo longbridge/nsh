@@ -660,7 +660,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             Ok(total) => total,
             // It may add up more than is drawn, which matters only here.
             Err(error) => {
-                let is_final = !self.references.unsure && !self.references.has_odd_ids();
+                let is_final = !self.references.unsure && !self.references.has_odd_references();
                 return is_final.then_some(Err(error));
             }
         };

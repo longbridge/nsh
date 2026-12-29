@@ -814,12 +814,25 @@ impl<'a, 'input> References<'a, 'input> {
             && !self.doc.descendants().any(has_more)
     }
 
-    /// Whether a resource has an id that takes quotes to name. Such documents are
-    /// too rare to refuse one without [`exact`](super::exact).
-    pub(super) fn has_odd_ids(&self) -> bool {
+    /// Whether a resource has an id that takes quotes to name, or a filter may be
+    /// named by a `url` with a space after it. Such documents are too rare to
+    /// refuse one without [`exact`](super::exact).
+    pub(super) fn has_odd_references(&self) -> bool {
         let is_odd = |c: char| c.is_whitespace() || matches!(c, ')' | '\'' | '"');
-        let mut ids = self.resources.iter().map(|of| self.ids[of.id as usize].id);
-        ids.any(|id| id.contains(is_odd))
+        let mut resources = self.resources.iter();
+        if resources.any(|of| self.ids[of.id as usize].id.contains(is_odd)) {
+            return true;
+        }
+        let is_spaced = |value: &str| {
+            let mut urls = value.match_indices("url");
+            urls.any(|(at, url)| value[at + url.len()..].starts_with(|c: char| c.is_whitespace()))
+        };
+        let mut resources = self.resources.iter();
+        resources.any(|of| of.kind == ResourceKind::Filter)
+            && self.doc.descendants().any(|node| {
+                let mut attributes = node.attributes();
+                attributes.any(|a| matches!(a.name(), "filter" | "style") && is_spaced(a.value()))
+            })
     }
 
     /// Whether what was read has every reference that usvg finds.

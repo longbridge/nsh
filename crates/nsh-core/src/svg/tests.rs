@@ -2667,6 +2667,24 @@ fn svg_safety_filters_a_stylesheet_lists_are_counted() {
 }
 
 #[test]
+fn svg_safety_odd_references_are_not_refused_for_an_estimate() {
+    // usvg paints nothing of a filter or a mask itself, which the first count
+    // does not know.
+    let text = format!(r#"<text y="9">{}</text>"#, "a".repeat(1000));
+    let pattern = |id| format!(r#"<pattern id="{id}" width="9" height="9">{text}</pattern>"#);
+    let rects = |of: &str| format!(r#"<rect width="5" height="5" {of}/>"#).repeat(100);
+    for body in [
+        pattern("p") + r#"<filter id="f" stroke="url(#p)"/>"# + &rects(r#"filter="url ( #f )""#),
+        pattern("p x")
+            + r##"<filter id="f" stroke="url('#p x')"/>"##
+            + &rects(r#"filter="url(#f)""#),
+    ] {
+        let doc = format!("{OPEN}{body}</svg>");
+        assert!(check(&doc).is_ok(), "{}", &body[body.len() - 60..]);
+    }
+}
+
+#[test]
 fn svg_safety_stylesheets_are_looked_up_in_linear_time() {
     // Each of these took minutes, or would.
     let start = std::time::Instant::now();
