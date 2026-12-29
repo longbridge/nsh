@@ -150,6 +150,22 @@ When a nested shader's GPU frame arrives, content readers around it take their p
 outputs are excluded from those pictures and do not invalidate content readers, avoiding feedback between static
 screen effects. Animated nested shaders still require the existing CPU picture and upload on each changed frame.
 
+## Live region announcements
+
+AppKit has no live regions, so `access.rs` posts an announcement for each change in one. A changed text is announced
+by `text_changed`, from the text itself: static text has it as its accessibility value and a heading with a level as its
+label, so neither attribute tells on its own. `update` announces a changed name (`Spec::name`): of a text the app
+labelled and of a view that is one element, in a region around them, and of the view that is the region.
+
+Not announced: what was not there before (a mounting view gets its listeners before its props, so `update` notes the
+views it first sees without a name in a batch), what is hidden, and a text in a view that is one element with a label of
+its own or whose new label was announced in the same batch. What changes in an alert is left to the alert, which is read
+whole once the batch is in.
+
+Every text update of an app passes here, and walking up from a text loads a weak reference for each view around it. A
+text that is in no live region remembers so (`Applied::outside`) until one could be around it: `REGIONS` changes when a
+view becomes a live region and when a view goes into another parent than its last one (`NshView::enter`).
+
 ## Table accessibility
 
 `Table` and `Grid` roles expose `AXTable`, as WebKit maps tables for VoiceOver. Declared `Row` views expose
