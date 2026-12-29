@@ -2697,6 +2697,21 @@ fn svg_safety_text_that_resources_inherit_is_counted() {
 }
 
 #[test]
+fn svg_safety_text_in_an_image_of_an_element_is_counted() {
+    // The only classes are outside of the resources, in what a filter draws.
+    let doc = |filtered: usize| {
+        let text = format!(r#"<text y="9">{}</text>"#, "a".repeat(100));
+        let masked = r#"<rect class="x" width="5" height="5"/>"#.repeat(100);
+        let rects = r#"<rect class="y" width="5" height="5"/>"#.repeat(filtered);
+        format!(
+            r##"{OPEN}<style>.y{{filter:url(#f)}}.x{{mask:url(#a)}}</style><mask id="a">{text}</mask><filter id="f"><feImage href="#e"/></filter><defs><g id="e">{masked}</g></defs>{rects}</svg>"##
+        )
+    };
+    assert_eq!(check(&doc(2)), Ok(true));
+    assert_eq!(check(&doc(20)), Err(Error::TooMuchText));
+}
+
+#[test]
 fn svg_safety_markers_of_shapes_in_a_marker_are_counted() {
     // A rule names a marker for a path that another marker draws: usvg has one at
     // each of its points, for each point of the line.

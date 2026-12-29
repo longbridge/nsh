@@ -660,7 +660,7 @@ impl<'a, 'input> References<'a, 'input> {
         let mut may_have = |node: Node<'_, '_>| {
             left = left.saturating_sub(1);
             left == 0
-                || node.tag_name().name() == "use"
+                || matches!(node.tag_name().name(), "use" | "feImage")
                 || node.attributes().any(|a| a.name() == "class")
         };
         let mut around = None;
@@ -686,7 +686,7 @@ impl<'a, 'input> References<'a, 'input> {
         names: &[SheetName],
     ) -> Option<(u64, bool)> {
         // Those around a resource pass these on to what it holds.
-        let mut names_any = |of| {
+        let names_any = |of| {
             let mut names = names.iter();
             names.any(|name| self.resources[name.resource as usize].kind == of)
         };
