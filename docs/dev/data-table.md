@@ -30,6 +30,10 @@ custom or native path; tables with no renderer anywhere skip it. Native cells ge
 `columns` value decoded again holds new renderers, so its custom cells render again.
 `tests/base/data_table.rs` and `tests/compat/cases/base/base-data-table-render.tsx` cover it.
 
+For `renderCell`, a row hash covers fields the app may read even if no column shows them. A sparse table
+indexes its fields and dense columns on the first hash. Later hashes visit those columns and only the loose
+cells in the requested row. Replacing a column through a Rust builder invalidates the index.
+
 ## Layers
 
 The table is a body, a hit layer over it and a header (`view.rs`), from the bottom:
