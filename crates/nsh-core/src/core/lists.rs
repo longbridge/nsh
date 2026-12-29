@@ -778,13 +778,13 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             // A reclaimed row can become ready without a render. Measure
-            // it before computing any positions, without moving the anchor.
+            // it before computing any positions.
             *entry = geometry(self, index, slot.cell);
             if let Some(row) = entry
                 && self.awaiting_renders.binary_search(&row.cell).is_err()
             {
                 let list = self.nodes[key as usize].list.as_mut().expect("list");
-                list.measured_unknown(index, main_of(row.size));
+                anchor += list.measured_unknown(index, main_of(row.size));
             }
         }
         let list = self.nodes[key as usize].list.as_ref().expect("list");
