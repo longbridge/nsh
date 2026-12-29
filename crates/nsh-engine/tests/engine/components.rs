@@ -3514,7 +3514,7 @@ fn menu_icons_reach_the_platform_as_image_sources() {
 
 /// `Menu.setApplicationMenu` reaches the platform as items with ids and
 /// shortcuts (a role's by default), and the platform's `onMenu` calls the
-/// chosen item's function; mobile platforms get nothing.
+/// chosen item's function; Android gets nothing.
 #[test]
 fn menus_reach_the_platform_and_call_back() {
     use nsh_core::desktop::{DesktopCommand, Key, MenuAction, MenuItem, MenuRole, Shortcut};
@@ -3617,8 +3617,14 @@ fn menus_reach_the_platform_and_call_back() {
             .any(|b| shows(b, "copied closed"))
     );
 
-    // On a phone, nothing is sent.
-    let (_engine, rx) = start(MENU);
+    // On Android, nothing is sent.
+    let (_engine, rx) = start_in(
+        MENU,
+        Environment {
+            os: nsh_engine::Os::Android,
+            ..Environment::default()
+        },
+    );
     let batches = settle(&rx);
     assert!(!batches.iter().flat_map(|b| &b.items).any(|i| matches!(
         i,
