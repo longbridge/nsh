@@ -634,13 +634,13 @@ const KEYFRAMES = `
 /* Chromium drops the backdrop filters (or their masks) inside a view that clips with \`corner-shape\` corners
    (placeCorners): such a view with a backdrop-filtered view inside clips with circular corners of the radius. */
 .nsh-curve-clip:has(.nsh-backdrop) { corner-shape: round !important; border-radius: var(--nsh-round) !important; }
-/* Under Reduce Transparency, removing backdrop-filter alone would let sharp
-   content bleed through translucent panels. Paint the view's own fill above an
-   opaque Canvas backing, clipped to its corners and matching light/dark mode. */
+/* Under Reduce Transparency, backdrop-filtered views with a solid fill at least
+   40% opaque (\`--nsh-solid\`, \`encode.rs\`) drop their blur and promote that same
+   color to full opacity; fainter tints, gradients, masked blurs, and fill-less
+   blurs keep their blur so underlying content never clashes or disappears. */
 @media (prefers-reduced-transparency: reduce) {
-  .nsh-backdrop { -webkit-backdrop-filter: none !important; backdrop-filter: none !important;
-    color-scheme: light; background-color: Canvas !important; background-image: var(--nsh-rt-bg, none) !important; }
-  .nsh-dark .nsh-backdrop { color-scheme: dark; }
+  .nsh-solid { -webkit-backdrop-filter: none !important; backdrop-filter: none !important;
+    background-color: var(--nsh-solid) !important; }
 }
 /* A sticky list cell's range of travel (op_sticky): it lifts the cell above the other cells, and with no breadth
    across it takes no pointer events. The cell sticks inside it, at its left in either direction. */
@@ -1134,6 +1134,7 @@ const SWEEP_MIN = 256;
  * classes its views no longer use (`op_uncss`). Name -> its CSS text.
  */
 const HIDDEN_VISIBILITY_RE = /(?:^|;)\s*visibility\s*:\s*hidden\b/;
+const SOLID_BACKDROP_RE = /(?:^|;)\s*--nsh-solid\s*:/;
 
 const CLASSES = {
   sheets: {},
@@ -1141,6 +1142,8 @@ const CLASSES = {
   texts: new Map(),
   /** Class names whose CSS declaration sets `visibility: hidden`. */
   hidden: new Set(),
+  /** Class names whose CSS declaration sets `--nsh-solid` (reduced-transparency fallback). */
+  solid: new Set(),
   /** Shared class -> how many players' engines have it defined (`op_css`
    * until `op_uncss`). */
   holds: new Map(),
@@ -1173,6 +1176,7 @@ function sweepClasses() {
     CLASSES.rules.delete(name);
     CLASSES.texts.delete(name);
     CLASSES.hidden.delete(name);
+    CLASSES.solid.delete(name);
     CLASSES.holds.delete(name);
     const sheet = rule?.parentStyleSheet;
     if (!sheet) continue;
@@ -1263,6 +1267,8 @@ function defineClass(name, text, replace, weight = 2) {
       CLASSES.texts.set(name, text);
       if (HIDDEN_VISIBILITY_RE.test(text)) CLASSES.hidden.add(name);
       else CLASSES.hidden.delete(name);
+      if (SOLID_BACKDROP_RE.test(text)) CLASSES.solid.add(name);
+      else CLASSES.solid.delete(name);
     } else if (CLASSES.texts.get(name) !== text) {
       console.warn(`[nsh] two styles named ${name}:`, CLASSES.texts.get(name), text);
     }
@@ -1274,6 +1280,7 @@ function defineClass(name, text, replace, weight = 2) {
     CLASSES.rules.set(name, sheet.cssRules[i]);
     CLASSES.texts.set(name, text);
     if (HIDDEN_VISIBILITY_RE.test(text)) CLASSES.hidden.add(name);
+    if (SOLID_BACKDROP_RE.test(text)) CLASSES.solid.add(name);
   } catch (err) {
     console.warn("[nsh] style rule not accepted:", text, err);
   }
@@ -5632,14 +5639,18 @@ class Player {
       el._transform = nextTransform;
       if (!el._animation.transform && !el._transientTransform) el.style.transform = nextTransform;
     }
-    // Marks backdrop-filtered views for reduced-transparency CSS and Chromium's
-    // clipping `corner-shape` workaround (`.nsh-curve-clip`).
-    const ruleStyle = CLASSES.rules.get(el._class)?.style;
-    const backdrop = ruleStyle?.backdropFilter || ruleStyle?.webkitBackdropFilter;
-    const hasBackdrop = !!backdrop && backdrop !== "none";
-    if (hasBackdrop !== !!el._backdrop) {
-      el._backdrop = hasBackdrop;
-      el.classList.toggle("nsh-backdrop", hasBackdrop);
+    if (CORNER_SHAPE) {
+      const backdrop = CLASSES.rules.get(el._class)?.style.backdropFilter;
+      const hasBackdrop = !!backdrop && backdrop !== "none";
+      if (hasBackdrop !== !!el._backdrop) {
+        el._backdrop = hasBackdrop;
+        el.classList.toggle("nsh-backdrop", hasBackdrop);
+      }
+    }
+    const solid = CLASSES.solid.has(el._class);
+    if (solid !== !!el._solid) {
+      el._solid = solid;
+      el.classList.toggle("nsh-solid", solid);
     }
     const overflow = CLASSES.rules.get(el._class)?.style.overflow;
     el._clips = !!(overflow && overflow !== "visible") || el._kind === "scroll" || el._kind === "stack" || el._kind === "image";

@@ -15618,10 +15618,10 @@ test("base and focus view rules initialize outline to 0 solid transparent", () =
   assert.match(source, /\.nsh-v:focus \{ outline: 0 solid transparent; \}/);
 });
 
-test("backdrop-filtered views toggle nsh-backdrop for reduced-transparency CSS regardless of corner-shape support", () => {
+test("views with --nsh-solid toggle nsh-solid for reduced-transparency CSS", () => {
   assert.match(
     source,
-    /@media \(prefers-reduced-transparency: reduce\) \{\s*\.nsh-backdrop \{ -webkit-backdrop-filter: none !important; backdrop-filter: none !important;\s*color-scheme: light; background-color: Canvas !important; background-image: var\(--nsh-rt-bg, none\) !important; \}\s*\.nsh-dark \.nsh-backdrop \{ color-scheme: dark; \}\s*\}/,
+    /@media \(prefers-reduced-transparency: reduce\) \{\s*\.nsh-solid \{ -webkit-backdrop-filter: none !important; backdrop-filter: none !important;\s*background-color: var\(--nsh-solid\) !important; \}\s*\}/,
   );
   const { player } = fakePlayer();
   const names = new Set();
@@ -15636,21 +15636,22 @@ test("backdrop-filtered views toggle nsh-backdrop for reduced-transparency CSS r
     },
   };
   player.views = new Map([[1, el]]);
-  CLASSES.rules.set("nsh-t-blur", { style: { backdropFilter: "blur(12px)" } });
-  CLASSES.rules.set("nsh-t-webkit-blur", { style: { webkitBackdropFilter: "blur(8px)" } });
-  CLASSES.rules.set("nsh-t-none", { style: { backdropFilter: "none" } });
+  CLASSES.rules.set("nsh-t-solid", { style: {} });
+  CLASSES.solid.add("nsh-t-solid");
+  CLASSES.rules.set("nsh-t-blur-only", { style: { backdropFilter: "blur(12px)" } });
   CLASSES.rules.set("nsh-t-plain", { style: {} });
   try {
-    player.op_s([, 1, "nsh-t-blur", null, null, null]);
-    assert.equal(names.has("nsh-backdrop"), true);
-    player.op_s([, 1, "nsh-t-none", null, null, null]);
-    assert.equal(names.has("nsh-backdrop"), false);
-    player.op_s([, 1, "nsh-t-webkit-blur", null, null, null]);
-    assert.equal(names.has("nsh-backdrop"), true);
+    player.op_s([, 1, "nsh-t-solid", null, null, null]);
+    assert.equal(names.has("nsh-solid"), true);
+    player.op_s([, 1, "nsh-t-blur-only", null, null, null]);
+    assert.equal(names.has("nsh-solid"), false);
+    player.op_s([, 1, "nsh-t-solid", null, null, null]);
+    assert.equal(names.has("nsh-solid"), true);
     player.op_s([, 1, "nsh-t-plain", null, null, null]);
-    assert.equal(names.has("nsh-backdrop"), false);
+    assert.equal(names.has("nsh-solid"), false);
   } finally {
-    for (const name of ["nsh-t-blur", "nsh-t-webkit-blur", "nsh-t-none", "nsh-t-plain"]) {
+    CLASSES.solid.delete("nsh-t-solid");
+    for (const name of ["nsh-t-solid", "nsh-t-blur-only", "nsh-t-plain"]) {
       CLASSES.rules.delete(name);
     }
   }

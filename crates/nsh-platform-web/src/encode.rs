@@ -682,9 +682,8 @@ fn bezier(e: [f32; 4]) -> String {
 /// (`placeInset`).
 pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
     let mut css = String::new();
-    let bg_color = (!s.background_color.is_transparent()).then(|| css_color(s.background_color));
-    if let Some(bg) = &bg_color {
-        let _ = write!(css, "background-color:{bg};");
+    if !s.background_color.is_transparent() {
+        let _ = write!(css, "background-color:{};", css_color(s.background_color));
     }
     let radii: [f32; 4] = s
         .corner_radius
@@ -732,14 +731,10 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
                 css_color(b.color)
             ));
         }
-        let bg_images = if effects.background_images.is_empty() {
-            None
-        } else {
+        if !effects.background_images.is_empty() {
             let images: Vec<String> = effects.background_images.iter().map(gradient).collect();
-            let joined = images.join(",");
-            let _ = write!(css, "background-image:{joined};");
-            Some(joined)
-        };
+            let _ = write!(css, "background-image:{};", images.join(","));
+        }
         if effects.background_clip_text {
             // `-webkit-` for WebKit, which still needs the prefix.
             css.push_str("background-clip:text;-webkit-background-clip:text;");
@@ -750,19 +745,18 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
         if !effects.backdrop_filters.is_empty() {
             let f = filters(&effects.backdrop_filters);
             let _ = write!(css, "backdrop-filter:{f};-webkit-backdrop-filter:{f};");
-            // Preserves the view's own fill above the opaque `Canvas` backing
-            // painted under `prefers-reduced-transparency: reduce` (`nsh.js`).
-            match (&bg_images, &bg_color) {
-                (Some(images), Some(bg)) => {
-                    let _ = write!(css, "--nsh-rt-bg:{images},linear-gradient({bg},{bg});");
-                }
-                (Some(images), None) => {
-                    let _ = write!(css, "--nsh-rt-bg:{images};");
-                }
-                (None, Some(bg)) => {
-                    let _ = write!(css, "--nsh-rt-bg:linear-gradient({bg},{bg});");
-                }
-                (None, None) => {}
+            // Under `prefers-reduced-transparency: reduce` (`nsh.js`), views
+            // with a solid-color fill of at least 40% opacity (102/255) drop
+            // the blur and promote that same color to full opacity. Faint
+            // tints, gradients, masked blurs, and fill-less blurs keep their
+            // blur so content remains legible.
+            if effects.background_images.is_empty()
+                && effects.mask_images.is_empty()
+                && !effects.background_clip_text
+                && (s.background_color.0 & 0xff) >= 102
+            {
+                let solid = css_color(Color(s.background_color.0 | 0xff));
+                let _ = write!(css, "--nsh-solid:{solid};");
             }
         }
         if !effects.mask_images.is_empty() {
@@ -3138,43 +3132,70 @@ mod tests {
             css.contains("backdrop-filter:blur(8px) saturate(1.5);"),
             "{css}"
         );
-        // No background color or image: reduced-transparency backing uses plain Canvas.
-        assert!(!css.contains("--nsh-rt-bg:"), "{css}");
+        // No background color: keeps blur under reduced transparency.
+        assert!(!css.contains("--nsh-solid:"), "{css}");
     }
 
     #[test]
-    fn backdrop_filtered_views_record_fill_for_reduced_transparency_backing() {
-        let mut style = nsh_core::Style::default();
-        style
-            .set(
-                "backgroundColor",
-                nsh_core::StyleValue::Str("rgba(255, 255, 255, 0.6)"),
-            )
-            .unwrap();
-        let (plain_css, _) = view_css(&style.view);
-        assert!(!plain_css.contains("--nsh-rt-bg:"), "{plain_css}");
+    fn backdrop_filtered_views_emit_solid_fallback_only_for_opaque_enough_fills() {
+        let css_of = |bg: Option<&str>, blur: bool, bg_image: Option<&str>, mask: Option<&str>| {
+            let mut style = nsh_core::Style::default();
+            if let Some(bg) = bg {
+                style
+                    .set("backgroundColor", nsh_core::StyleValue::Str(bg))
+                    .unwrap();
+            }
+            if blur {
+                style
+                    .set("backdropFilter", nsh_core::StyleValue::Str("blur(12px)"))
+                    .unwrap();
+            }
+            if let Some(img) = bg_image {
+                style
+                    .set("backgroundImage", nsh_core::StyleValue::Str(img))
+                    .unwrap();
+            }
+            if let Some(m) = mask {
+                style
+                    .set("maskImage", nsh_core::StyleValue::Str(m))
+                    .unwrap();
+            }
+            view_css(&style.view).0
+        };
 
-        style
-            .set("backdropFilter", nsh_core::StyleValue::Str("blur(12px)"))
-            .unwrap();
-        let (blur_css, _) = view_css(&style.view);
-        let bg = css_color(style.view.background_color);
+        // Plain view without backdropFilter emits no fallback.
         assert!(
-            blur_css.contains(&format!("--nsh-rt-bg:linear-gradient({bg},{bg});")),
-            "{blur_css}"
+            !css_of(Some("rgba(255, 255, 255, 0.6)"), false, None, None).contains("--nsh-solid:")
         );
 
-        style
-            .set(
-                "backgroundImage",
-                nsh_core::StyleValue::Str("linear-gradient(to bottom, #ffffff80, #00000040)"),
-            )
-            .unwrap();
-        let (grad_css, _) = view_css(&style.view);
+        // >= 40% opaque solid fills promote their own color to full opacity.
+        let white_60 = css_of(Some("rgba(255, 255, 255, 0.6)"), true, None, None);
+        assert!(white_60.contains("--nsh-solid:#ffffff;"), "{white_60}");
+        let black_40 = css_of(Some("rgba(0, 0, 0, 0.4)"), true, None, None);
+        assert!(black_40.contains("--nsh-solid:#000000;"), "{black_40}");
+
+        // Faint tints (< 40%), fill-less blurs, gradients, and masked blurs keep their blur.
         assert!(
-            grad_css.contains("--nsh-rt-bg:linear-gradient(")
-                && grad_css.contains(&format!(",linear-gradient({bg},{bg});")),
-            "{grad_css}"
+            !css_of(Some("rgba(255, 255, 255, 0.12)"), true, None, None).contains("--nsh-solid:")
+        );
+        assert!(!css_of(None, true, None, None).contains("--nsh-solid:"));
+        assert!(
+            !css_of(
+                Some("rgba(255, 255, 255, 0.6)"),
+                true,
+                Some("linear-gradient(to bottom, #ffffff80, #00000040)"),
+                None,
+            )
+            .contains("--nsh-solid:")
+        );
+        assert!(
+            !css_of(
+                Some("rgba(255, 255, 255, 0.6)"),
+                true,
+                None,
+                Some("linear-gradient(to bottom, #000000ff, #00000000)"),
+            )
+            .contains("--nsh-solid:")
         );
     }
 
