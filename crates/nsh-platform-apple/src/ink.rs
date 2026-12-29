@@ -802,7 +802,7 @@ mod tests {
                     let line = line(text, &font, None);
                     for _ in 0..2 {
                         // At a scale no glyph is between pixels in.
-                        match (inks.line(&line, 0.0, 1e4, |..| false), path_ink(&line)) {
+                        match (inks.line(&line, 0.0, 1e4, |_, _, _| false), path_ink(&line)) {
                             (Some(a), Some(b)) => {
                                 assert!((a - b).abs() < 0.03, "{text} at {size}: {a}, {b}");
                             }
