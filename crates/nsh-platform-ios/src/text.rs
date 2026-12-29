@@ -1011,10 +1011,12 @@ impl CoreTextEngine {
             }
             // Before the spans: their own letter spacing, or their kerning
             // turned off, replaces it and takes the space away as well.
-            if !ranges.is_empty()
-                && let Some(kern) =
-                    nsh_platform_apple::core_text::cjk_latin_kern(&text.text, locale.language())
-            {
+            if let Some(kern) = nsh_platform_apple::core_text::cjk_latin_kern(
+                &text.text,
+                locale.language(),
+                &ranges,
+                length as usize,
+            ) {
                 set(
                     CFRange {
                         location: 0,

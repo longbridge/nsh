@@ -1044,10 +1044,12 @@ impl CoreTextEngine {
             }
             // Before the spans: their own letter spacing, or their kerning
             // turned off, replaces it and takes the space away as well.
-            if !ranges.is_empty()
-                && let Some(kern) =
-                    nsh_platform_apple::core_text::cjk_latin_kern(&text.text, locale.language())
-            {
+            if let Some(kern) = nsh_platform_apple::core_text::cjk_latin_kern(
+                &text.text,
+                locale.language(),
+                &ranges,
+                length as usize,
+            ) {
                 set(
                     CFRange {
                         location: 0,
@@ -9725,7 +9727,8 @@ mod cjk_locale_shaping {
                     .map(|v| v.downcast::<CFNumber>().unwrap().as_f64().unwrap())
             }
         };
-        let base = nsh_platform_apple::core_text::cjk_latin_kern(&text.text, "en");
+        let ranges = nsh_platform_apple::core_text::language_ranges(&text.text, "en");
+        let base = nsh_platform_apple::core_text::cjk_latin_kern(&text.text, "en", &ranges, 12);
         for (span, expected) in [base, Some(2.0), Some(0.0), Some(-0.5)]
             .into_iter()
             .enumerate()

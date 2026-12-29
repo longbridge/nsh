@@ -2450,10 +2450,18 @@ pub fn language_ranges(text: &str, language: &str) -> Vec<std::ops::Range<usize>
 /// move a glyph keeps the font's kerning and ligatures (zero turns the
 /// kerning off), and costs no line break iterator, as the language would.
 /// Arabic letters join and stretch differently with any kern: a text with
-/// some goes without. A text without [`language_ranges`] has no CJK
-/// characters and needs no call.
-pub fn cjk_latin_kern(text: &str, language: &str) -> Option<CGFloat> {
-    kern_beside(text, language, user_languages_space_cjk)
+/// some goes without.
+///
+/// `ranges` are the text's [`language_ranges`] and `length` its length in
+/// UTF-16 units: they tell most texts that need no kern without a look at
+/// the characters.
+pub fn cjk_latin_kern(
+    text: &str,
+    language: &str,
+    ranges: &[std::ops::Range<usize>],
+    length: usize,
+) -> Option<CGFloat> {
+    kern_beside(text, language, ranges, length, user_languages_space_cjk)
 }
 
 /// Too small to move a glyph, even at the end of a long line.
@@ -2461,26 +2469,47 @@ const NO_SPACE_KERN: CGFloat = 1e-9;
 
 /// [`cjk_latin_kern`] where `spaced` tells whether the user's languages have
 /// a space between CJK and Latin text.
-fn kern_beside(text: &str, language: &str, spaced: impl FnOnce() -> bool) -> Option<CGFloat> {
-    if !matches!(language, "en" | "ko") || text.is_ascii() {
+fn kern_beside(
+    text: &str,
+    language: &str,
+    ranges: &[std::ops::Range<usize>],
+    length: usize,
+    spaced: impl FnOnce() -> bool,
+) -> Option<CGFloat> {
+    // No range: no CJK characters.
+    if !matches!(language, "en" | "ko") || ranges.is_empty() {
         return None;
     }
-    let (mut cjk, mut other) = (false, false);
+    // Every character has the language, whose own rules then hold.
+    let untagged = length.saturating_sub(ranges.iter().map(|range| range.len()).sum());
+    if untagged == 0 {
+        return None;
+    }
+    // Line breaks never have it. They matter only after fullwidth
+    // punctuation at the start of the text, which CoreText adjusts to them.
+    let breaks = || text.bytes().filter(|b| matches!(b, b'\n' | b'\r')).count();
+    if text.starts_with(char::is_alphanumeric) && untagged == breaks() {
+        return None;
+    }
+    // Before the characters: without the space there is nothing to look for.
+    if !spaced() {
+        return None;
+    }
+    let mut other = false;
     for c in text.chars() {
         // Han and ASCII first: most of a mixed text.
         if matches!(c, '\u{4E00}'..='\u{9FFF}') {
-            cjk = true;
-        } else if c.is_ascii() {
+            continue;
+        }
+        if c.is_ascii() {
             other |= !c.is_ascii_whitespace();
-        } else if is_cjk(c) {
-            cjk = true;
         } else if is_arabic(c) {
             return None;
         } else {
-            other |= !c.is_whitespace() && !is_cjk_form_punctuation(c);
+            other |= !c.is_whitespace() && !is_cjk(c) && !is_cjk_form_punctuation(c);
         }
     }
-    (cjk && other && spaced()).then_some(NO_SPACE_KERN)
+    other.then_some(NO_SPACE_KERN)
 }
 
 /// The Arabic script's blocks.
@@ -4820,10 +4849,16 @@ mod cjk_latin_kern_tests {
             ("tr", "测120hz", true, false),
             // Nothing in it gets the space.
             ("en", "中文，“排版”　中", true, false),
+            ("en", "中文😀\n中文\r\n\n中文。", true, false),
+            ("ko", "이 문서는, 새로운 방법.\n한국어", true, false),
+            // The line break narrows the comma.
+            ("en", "，+\n", true, true),
             // Its letters would join differently.
             ("en", "测120hz مرحبا", true, false),
         ] {
-            let got = kern_beside(text, language, || spaced);
+            let length = text.encode_utf16().count();
+            let ranges = language_ranges(text, language);
+            let got = kern_beside(text, language, &ranges, length, || spaced);
             assert_eq!(got.is_some(), kern, "{text:?} in {language}, {spaced}");
             // Zero would turn the font's kerning off.
             assert!(got.is_none_or(|kern| kern > 0.0));
@@ -4959,7 +4994,7 @@ mod cjk_latin_kern_tests {
                     text,
                     language,
                     &language_ranges(text, language),
-                    cjk_latin_kern(text, language),
+                    cjk_latin_kern(text, language, &language_ranges(text, language), whole.end),
                 );
                 for (i, (expected, got)) in expected.iter().zip(&got).enumerate() {
                     assert!(
