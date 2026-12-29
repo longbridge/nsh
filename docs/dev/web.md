@@ -245,20 +245,24 @@ build to the same file) and takes `nsh.js` from the crate.
   the runtime's own images (`image_bytes`, `svgInColor`, `Clipboard.readImage`) are `blob:` / `data:` URLs, so the
   policy `nsh package` prints adds `img-src 'self' blob: data:`;
   transitive entry fonts load before startup and dynamic imports prepare the requested chunk's font dependencies.
-  Fonts `nsh.json` `web.lazyFonts` lists (`web::is_lazy_font`, `app.lazyFonts`) are neither: `player.lazyFont` adds
-  each as a `FontFace` with a URL, which the browser downloads when text first shows in it, and text is measured
-  again then.
-- **Translations** ship apart from the bundle: `BundleOptions::translations_apart` leaves `virtual:nsh-i18n` the
-  languages only (`{"locales": [...]}`; the browser's `Intl` needs no language data), and `web::publish_locales`
-  writes a file per language with the texts it falls back to merged in. `start.js` fetches one of them with the
-  runtime, the language `setLocale` last chose (`localStorage` `nsh-locale:<id>`, while the browser's languages are the same) or else the browser's, and hands
-  the tables to the player (`options.locales`); `browser/i18n.js` asks for another language's when `t` or
-  `setLocale` first needs it and shows the previous language's texts until they are there. `nsh run` keeps them in
-  the bundle.
+  Fonts `nsh.json` `web.lazyFonts` lists (`web::is_lazy_font`) are neither: `app.lazyFonts` has the weight and style of
+  each (`web::font_face`), `player.lazyFont` adds it as a `FontFace` with a URL, which the browser downloads when text
+  first shows in that face, and text is measured again then.
   The browser loads static dependencies, module cycles and dynamic chunks itself. No bytecode or hardening
   bytecode ships in a browser package. An app with a Rust crate of
   its own gets a runtime of its own ("Apps with Rust components"). `--run` serves the directory with `nsh_dev::SiteServer` (the cache headers a CDN should send) and
   prints its address.
+- **Translations** ship apart from the bundle: `BundleOptions::translations_apart` leaves `virtual:nsh-i18n` the
+  languages only (`{"locales": [...]}`; the browser's `Intl` needs no language data), and `web::publish_locales`
+  writes a file per language: its texts, and under their own languages those it falls back to for what it lacks, so
+  that showing the app in a language takes one file. `start.js` fetches the one the app's first texts are in along
+  with the runtime, and starts the app once it is there: the language `setLocale` last chose (`localStorage`
+  `nsh-locale:<id>`, while the browser's languages are the same), else the one `t` finds for the browser's, English
+  where the app has none of them. For a tag that means another one (`zh-CN` is `zh-Hans`) it fetches that one's too,
+  as many an app chooses it as it starts. `browser/i18n.js` asks for another file when `t` or `setLocale` first needs
+  it and shows the texts on screen until it is there; one that fails to load is asked for again after 3 seconds, while
+  its texts are still needed. What the app adds (`addTranslations`) stays over the files' texts, whichever comes
+  first. `nsh run` and `nsh build` keep the translations in the bundle, and a Rust app has them in its runtime.
 - **The development host** is a page the dev server serves (`DevServer::serve_web`: the page at `/`, `nsh.js`, its
   `browser/` modules and `nsh.wasm` next to it, with a wasm-bindgen glue and its snippets when the runtime has one,
   all `no-cache`), from

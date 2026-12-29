@@ -6,75 +6,74 @@
  * it reports. The browser's own `Intl` formats every language, so the
  * bundle's language data stays unused here.
  *
- * A published page keeps each language's texts in a file of its own
- * (`nsh package --target web`): the bundle names the languages (`locales`)
- * and `apart` (the player's `locales`) has the tables the page fetched before
- * the app started (`tables`), fetches another one when the app first shows in
- * it (`load`), the previous language's texts showing until it is there, and
- * hears what `setLocale` chose (`chosen`). */
+ * A published page has each language's texts in a file of its own
+ * (`nsh package --target web`): the bundle names the languages only
+ * (`locales`), and `apart` (the player's `locales`) has the files the page
+ * fetched before the app started (`tables`, by language), fetches another one
+ * (`load`) when the app first needs it, and hears what `setLocale` chose
+ * (`chosen`). A file is `{ [locale]: texts }`: its language's texts, and those
+ * of the languages it falls back to that it has none of its own for. */
 export function createI18n(reactive, invoke, env, wake = () => {}, apart) {
   // Queues work for the core, which only a pump of the engine takes: the app may be in a timer of the browser's,
   // which nothing pumps after.
   const write = (op, args) => { const result = invoke(op, args); wake(); return result; };
   let translations = Object.create(null);
-  /** The languages whose tables the page has apart, else `null`. */
-  let available = null;
-  /** The language whose texts showed last, while another one's load. */
+  /** The languages with a file, those whose file is here, and the requests of others. */
+  let files = [];
+  const here = new Set(), loads = new Map();
+  /** What the app added itself: a file that comes later leaves it as it is. */
+  const added = Object.create(null);
+  /** The locale the texts on screen are in, which stay while another one's file is on its way. */
   let last = "en";
-  const loads = new Map();
   const version = reactive.signal(0);
-  /** `key`'s text in `locale`, each shorter tag, then English. */
-  const lookup = (locale, key) => {
-    for (let tag = locale; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") {
-      const table = Object.hasOwn(translations, tag) ? translations[tag] : undefined;
-      const text = table && Object.hasOwn(table, key) ? table[key] : undefined;
-      if (typeof text === "string") return text;
-    }
-    const en = Object.hasOwn(translations, "en") ? translations.en : undefined;
-    return locale === "en" ? undefined : (en && Object.hasOwn(en, key) ? en[key] : undefined);
-  };
-  /** `tag` or the longest shorter tag of it the translations have. */
-  const match = tag => {
-    for (; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") {
-      if (available ? available.includes(tag) : Object.hasOwn(translations, tag)) return tag;
-    }
+  /** `tag`, or the longest shorter tag of it, that `known` has. */
+  const match = (tag, known) => {
+    for (; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") if (known(tag)) return tag;
     return undefined;
   };
-  const has = tag => match(tag) !== undefined;
-  /** The table `locale` shows with is not here: it is asked for once, and
-   * again a while after a failure. */
-  const request = locale => {
-    const tag = available ? match(locale) : undefined;
-    if (tag === undefined || Object.hasOwn(translations, tag)) return false;
-    if (!loads.has(tag)) loads.set(tag, apart.load(tag).then(table => {
-      last = tag;
-      add([[tag, texts(table)]]);
+  const hasFile = tag => files.includes(tag);
+  /** Whether the app has `tag` or a shorter tag of it. */
+  const has = tag => match(tag, tag => hasFile(tag) || Object.hasOwn(translations, tag)) !== undefined;
+  /** `key`'s text in `locale`, or in a shorter tag of it. */
+  const own = (locale, key) => {
+    const tag = match(locale, tag => Object.hasOwn(translations, tag) && Object.hasOwn(translations[tag], key));
+    return tag === undefined ? undefined : translations[tag][key];
+  };
+  /** `key`'s text in `locale`, each shorter tag, then English. */
+  const lookup = (locale, key) => own(locale, key) ?? own("en", key);
+  /** Whether the texts of `locale` are on their way: its language's file, or
+   * English's for a language the app has none of. The file is asked for once,
+   * and again a while after a failure. */
+  const waiting = locale => {
+    const file = match(locale, hasFile) ?? match("en", hasFile);
+    if (file === undefined || here.has(file)) return false;
+    if (!loads.has(file)) loads.set(file, apart.load(file).then(tables => {
+      here.add(file);
+      add(fromFile(tables));
     }).catch(error => {
-      console.warn(`[nsh] translations of ${tag}: ${error?.message ?? error}`);
-      setTimeout(() => { loads.delete(tag); version.update(value => value + 1); }, 3000);
+      console.warn(`[nsh] translations of ${file}: ${error?.message ?? error}`);
+      setTimeout(() => { loads.delete(file); version.update(value => value + 1); }, 3000);
     }));
     return true;
   };
+  /** The entries of a file, with what the app added to them over its texts. */
+  const fromFile = tables => Object.entries(tables).map(([locale, table]) => [locale, Object.assign(texts(table), added[locale])]);
   const texts = table => {
     const out = Object.create(null);
-    for (const [key, value] of Object.entries(table)) if (typeof value === "string") out[key] = value;
+    for (const [key, value] of Object.entries(table ?? {})) if (typeof value === "string") out[key] = value;
     return out;
+  };
+  /** `into` and the `[locale, texts]` of `entries`, whose texts win. */
+  const merged = (into, entries) => {
+    const next = Object.assign(Object.create(null), into);
+    for (const [locale, table] of entries) next[locale] = Object.assign(Object.create(null), next[locale], table);
+    return next;
   };
   /** Adds the `[locale, texts]` of `entries` to the translations. */
   const add = entries => {
-    const next = Object.create(null);
-    for (const [locale, table] of Object.entries(translations)) next[locale] = table;
-    const added = Object.create(null);
-    for (const [locale, table] of entries) {
-      const merged = Object.create(null);
-      if (Object.hasOwn(next, locale)) Object.assign(merged, next[locale]);
-      Object.assign(merged, table);
-      next[locale] = merged;
-      added[locale] = table;
-    }
-    translations = next;
+    translations = merged(translations, entries);
     version.update(value => value + 1);
-    write(409, [JSON.stringify(added)]);
+    write(409, [JSON.stringify(merged({}, entries))]);
   };
   /** The first of the user's preferred languages the app has, else the locale. */
   const shown = () => env.api.localeSettings().languages.find(has) ?? env.api.locale();
@@ -82,22 +81,26 @@ export function createI18n(reactive, invoke, env, wake = () => {}, apart) {
     t(key, options) {
       key = String(key);
       version();
-      const { locale = shown(), ...args } = options && typeof options === "object" ? options : {};
-      let text = lookup(String(locale), key);
-      if (request(String(locale)) && text === undefined) text = lookup(last, key);
+      const { locale: asked, ...args } = options && typeof options === "object" ? options : {};
+      const locale = String(asked === undefined ? shown() : asked);
+      let text = own(locale, key);
+      // A language without a file needs English's only for a text it does not have.
+      const waits = files.length > 0 && (text === undefined || match(locale, hasFile) !== undefined) && waiting(locale);
+      if (text === undefined) text = lookup(waits ? last : "en", key);
+      if (!waits && asked === undefined) last = locale;
       if (text === undefined) return `${locale}.${key}`;
       return text.replace(/%\{([^{}]+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
     },
     setLocale(locale) {
-      if (locale == null) { if (available) apart.chosen(null); write(408, [null]); return; }
+      if (locale == null) { if (files.length) apart.chosen(null); write(408, [null]); return; }
       let tag;
       try { [tag] = Intl.getCanonicalLocales(locale); } catch { tag = undefined; }
       if (typeof locale !== "string" || !tag) throw new RangeError('setLocale: expected a BCP 47 language tag ("zh-CN") or null');
-      if (available) { apart.chosen(tag); request(tag); }
+      if (files.length) { apart.chosen(tag); waiting(tag); }
       env.showLocale(tag);
       write(408, [tag]);
     },
-    availableLocales: () => { version(); return (available ? [...available] : Object.keys(translations)).sort(); },
+    availableLocales: () => { version(); return [...new Set([...files, ...Object.keys(translations)])].sort(); },
     addTranslations(map) {
       if (!map || typeof map !== "object" || Array.isArray(map)) {
         throw new TypeError("addTranslations: expected an object of { [locale]: { [key]: string } }");
@@ -116,7 +119,9 @@ export function createI18n(reactive, invoke, env, wake = () => {}, apart) {
         }
         entries.push([locale, texts]);
       }
-      if (entries.length) add(entries);
+      if (!entries.length) return;
+      if (files.length) Object.assign(added, merged(added, entries));
+      add(entries);
     },
   };
   return {
@@ -124,22 +129,23 @@ export function createI18n(reactive, invoke, env, wake = () => {}, apart) {
     setup(json) {
       let parsed;
       try { parsed = JSON.parse(json); } catch { return; }
-      const next = Object.create(null);
       if (Array.isArray(parsed.locales) && apart) {
-        available = parsed.locales;
-        for (const [locale, table] of Object.entries(apart.tables)) { next[locale] = texts(table); last = locale; }
-      } else {
-        for (const [locale, table] of Object.entries(parsed.translations ?? {})) {
-          if (table && typeof table === "object") next[locale] = texts(table);
+        files = parsed.locales;
+        translations = Object.create(null);
+        for (const [file, tables] of Object.entries(apart.tables)) {
+          here.add(file);
+          translations = merged(translations, fromFile(tables));
         }
+        last = shown();
+        // The page started with the language chosen last time, not with the browser's.
+        if (!here.has(match(last, hasFile) ?? "en")) last = [...here][0] ?? "en";
+      } else {
+        const tables = Object.entries(parsed.translations ?? {}).filter(([, table]) => table && typeof table === "object");
+        translations = merged({}, tables.map(([locale, table]) => [locale, texts(table)]));
       }
-      translations = next;
       version.update(value => value + 1);
-      if (!available) { write(407, [json]); return; }
-      // The engine knows every language the app has, those without a table
-      // yet too.
-      const known = Object.fromEntries(available.map(locale => [locale, next[locale] ?? {}]));
-      write(407, [JSON.stringify({ translations: known })]);
+      // The engine knows every language the app has, those whose file is not here too.
+      write(407, [files.length ? JSON.stringify({ translations: merged(translations, files.map(locale => [locale, {}])) }) : json]);
     },
   };
 }

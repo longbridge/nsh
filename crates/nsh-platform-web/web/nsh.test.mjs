@@ -50,6 +50,33 @@ test("the network is the browser's link, none while it is offline", () => {
   assert.deepEqual(webNetwork(undefined).kind, "unknown");
 });
 
+test("the fonts of a family the page does not wait for keep their weight and style", () => {
+  const added = [], kept = globalThis.FontFace, doc = globalThis.document;
+  globalThis.FontFace = class { constructor(family, source, descriptors) { Object.assign(this, { family, source, descriptors, loaded: new Promise(() => {}) }); } };
+  globalThis.document = { fonts: { add: face => added.push(face) } };
+  try {
+    const player = Object.assign(Object.create(Player.prototype), {
+      options: { lazyFonts: {
+        "fonts/Brand-Regular.ttf": { weight: "400", style: "normal" },
+        "fonts/Brand-Bold.ttf": { weight: "700", style: "normal" },
+        "fonts/Brand-Italic.ttf": { weight: "400", style: "italic" },
+        "fonts/Flex.ttf": { weight: "100 1000", style: "normal" },
+      } },
+      asset: uri => uri.replace("asset:/", "/assets"),
+    });
+    for (const file of ["Brand-Regular", "Brand-Bold", "Brand-Italic", "Flex"]) assert.equal(player.lazyFont(`asset:/fonts/${file}.ttf`, file.split("-")[0]), true);
+    // Another font, and a name every object has: the engine registers those.
+    assert.equal(player.lazyFont("asset:/fonts/Body.ttf", "Body"), false);
+    assert.equal(player.lazyFont("asset:/constructor", "Body"), false);
+    assert.deepEqual(added.map(({ family, descriptors: { weight, style } }) => [family, weight, style]), [
+      ["Brand", "400", "normal"], ["Brand", "700", "normal"], ["Brand", "400", "italic"], ["Flex", "100 1000", "normal"],
+    ]);
+  } finally {
+    globalThis.FontFace = kept;
+    globalThis.document = doc;
+  }
+});
+
 test("an image's placeholder stays while a source that replaced a fading one loads", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { player } = fakePlayer();

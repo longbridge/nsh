@@ -110,6 +110,56 @@ const startingPlayer = () => ({
   runModule: () => Promise.resolve(),
 });
 
+/** The files of `app.locales` the page has as it starts, in a browser that
+ * prefers `languages`, and those it asked for. */
+async function startIn(languages, { stored = {}, fetch, choose } = {}) {
+  const has = ["de", "en", "zh-Hans"];
+  const kept = [Object.getOwnPropertyDescriptor(globalThis, "navigator"), Object.getOwnPropertyDescriptor(globalThis, "localStorage")];
+  const define = (name, value) => Object.defineProperty(globalThis, name, { configurable: true, value });
+  define("navigator", { languages });
+  define("localStorage", { getItem: (key) => stored[key] ?? null, setItem: (key, value) => { stored[key] = value; }, removeItem: (key) => { delete stored[key]; } });
+  try {
+    const page = await start({
+      app: { locales: Object.fromEntries(has.map((tag) => [tag, `locales/${tag}.json`])) },
+      createPlayer: startingPlayer,
+      fetch: fetch ?? ((url) => Promise.resolve({ ...response(url), json: async () => ({ [url.match(/([\w-]+)\.json/)?.[1]]: {} }) })),
+    });
+    if (choose !== undefined) page.options.locales.chosen(choose);
+    const asked = page.requested.filter((url) => url.includes("locales/")).map((url) => url.match(/([\w-]+)\.json/)[1]);
+    return { ...page, asked, locales: page.options.locales };
+  } finally {
+    for (const [i, name] of ["navigator", "localStorage"].entries()) kept[i] ? Object.defineProperty(globalThis, name, kept[i]) : delete globalThis[name];
+  }
+}
+
+test("the page has the texts it shows before the app starts, and no others", async () => {
+  assert.deepEqual((await startIn(["de-CH", "en-US"])).asked, ["de"]);
+  assert.deepEqual((await startIn(["fr", "en-US"])).asked, ["en"]);
+  assert.deepEqual((await startIn(["fr"])).asked, ["en"]);
+  assert.deepEqual((await startIn([])).asked, ["en"]);
+  // `t` finds English for `zh-CN`; the app may choose `zh-Hans`.
+  const { asked, locales } = await startIn(["zh-CN"]);
+  assert.deepEqual(asked, ["en", "zh-Hans"]);
+  assert.deepEqual(locales.tables, { en: { en: {} }, "zh-Hans": { "zh-Hans": {} } });
+});
+
+test("the next visit starts in the language chosen, until the browser's languages change", async () => {
+  const stored = {};
+  await startIn(["en-US"], { stored, choose: "de" });
+  assert.deepEqual((await startIn(["en-US"], { stored })).asked, ["de"]);
+  assert.deepEqual((await startIn(["zh-Hans"], { stored })).asked, ["zh-Hans"]);
+  await startIn(["en-US"], { stored, choose: null });
+  assert.deepEqual((await startIn(["en-US"], { stored })).asked, ["en"]);
+});
+
+test("the app starts without the texts it only may choose, not without those it shows", async () => {
+  const failing = (tag) => (url) => Promise.resolve(url.includes(`${tag}.json`) ? response(url, { status: 503 }) : { ...response(url), json: async () => ({}) });
+  const without = await startIn(["zh-CN"], { fetch: failing("zh-Hans") });
+  assert.notEqual(without.status.className, "failed");
+  assert.deepEqual(Object.keys(without.locales.tables), ["en"]);
+  assert.equal((await startIn(["zh-CN"], { fetch: failing("en") })).status.className, "failed");
+});
+
 test("the page takes the responses the head's script requested", async () => {
   const wasm = Promise.resolve({ ok: true, url: "prefetched" });
   const { options, requested, status } = await start({

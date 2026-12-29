@@ -39,7 +39,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, anyhow, bail};
 use nsh_core::element::description::{ExportKind, PartDescription, SetDescription};
 use sha2::{Digest as _, Sha256};
 
@@ -281,9 +281,14 @@ pub(crate) fn package(
     } = modules;
     let mut assets = serde_json::Map::new();
     let mut fonts = Vec::new();
+    let mut lazy_fonts = serde_json::Map::new();
     let mut publish_asset = |path: String, bytes: &[u8]| -> anyhow::Result<()> {
         let url = site.add(&format!("assets/{path}"), bytes)?;
         if is_font(&path) {
+            if is_lazy_font(&path, &config.web.lazy_fonts) {
+                let face = font_face(bytes).map_err(|e| anyhow!("{path}: {e}"))?;
+                lazy_fonts.insert(path.clone(), face);
+            }
             fonts.push(path.clone());
         }
         assets.insert(path, url.into());
@@ -296,7 +301,12 @@ pub(crate) fn package(
     for (path, bytes) in extensions.assets {
         publish_asset(path, &bytes)?;
     }
-    let locales = publish_locales(&site, options.entry)?;
+    // A Rust app's translations are in its runtime (`Root::translations_json`).
+    let locales = if built.rust_root {
+        serde_json::Map::new()
+    } else {
+        publish_locales(&site, options.entry)?
+    };
     // The page imports it as it is: one module, its imports absolute URLs.
     let host = match &config.web.host {
         Some(path) => {
@@ -311,9 +321,7 @@ pub(crate) fn package(
         Some(icon) => Icons::write(&site, icon)?,
         None => Icons::default(),
     };
-    let (lazy_fonts, fonts): (Vec<_>, Vec<_>) = fonts
-        .into_iter()
-        .partition(|font| is_lazy_font(font, &config.web.lazy_fonts));
+    fonts.retain(|font| !lazy_fonts.contains_key(font));
     let (fonts, chunk_fonts) = font_loads(&fonts, &built.code, &built.chunks);
     let appearance = Appearance::of(config);
     fs::write(
@@ -340,7 +348,7 @@ pub(crate) fn package(
     if !linked && let Some(path) = extension_module {
         app["imports"] = serde_json::json!({(EXTENSIONS): site.url(&path)});
     }
-    if !locales.is_empty() && !built.rust_root {
+    if !locales.is_empty() {
         app["locales"] = locales.into();
     }
     if !lazy_fonts.is_empty() {
@@ -2682,6 +2690,20 @@ fn is_lazy_font(path: &str, lazy: &[String]) -> bool {
     })
 }
 
+/// The `FontFace` descriptors of the font file `data`: the browser chooses
+/// between the files of a family by them before it has any.
+fn font_face(data: &[u8]) -> Result<serde_json::Value, String> {
+    let face = nsh_core::FontFace::read(data)?;
+    let (lightest, boldest) = face.weight;
+    let weight = if lightest < boldest {
+        format!("{lightest} {boldest}")
+    } else {
+        lightest.to_string()
+    };
+    let style = if face.italic { "italic" } else { "normal" };
+    Ok(serde_json::json!({ "weight": weight, "style": style }))
+}
+
 /// When the page fetches each font (`fonts`, paths): those only chunks
 /// register (`font("asset:/<path>")` in their code, as the bundler writes
 /// font imports) come with the chunk that needs them, by chunk id; the
@@ -2716,9 +2738,11 @@ fn font_loads(
 }
 
 /// Writes the translations of `entry`'s app, a file per language, and gives
-/// their URLs by language. A file has every text its language shows, those it
-/// falls back to (a shorter tag's, then English) with its own: showing the app
-/// in a language takes one file.
+/// their URLs by language. A file has every text its language shows: its own,
+/// and of the languages it falls back to (a shorter tag, then English) those
+/// it lacks, each under its language. Showing the app in a language takes one
+/// file, and what the app adds to a language (`addTranslations`) still counts
+/// where it would with all of them there.
 fn publish_locales(
     site: &Site,
     entry: &Path,
@@ -2727,14 +2751,19 @@ fn publish_locales(
     let translations = nsh_i18n::read_translations(&dir).map_err(anyhow::Error::msg)?;
     let mut urls = serde_json::Map::new();
     for locale in translations.keys() {
-        let mut tags = vec!["en"];
-        tags.extend(locale.match_indices('-').map(|(end, _)| &locale[..end]));
-        tags.push(locale);
-        let mut texts = BTreeMap::new();
-        for table in tags.iter().filter_map(|tag| translations.get(*tag)) {
-            texts.extend(table);
+        let shorter = locale.rmatch_indices('-').map(|(end, _)| &locale[..end]);
+        let mut tables = BTreeMap::new();
+        let mut seen = std::collections::HashSet::new();
+        for tag in [locale.as_str()].into_iter().chain(shorter).chain(["en"]) {
+            let Some(table) = translations.get(tag) else {
+                continue;
+            };
+            let texts: BTreeMap<_, _> = table.iter().filter(|(key, _)| seen.insert(*key)).collect();
+            if tag == locale || !texts.is_empty() {
+                tables.entry(tag).or_insert(texts);
+            }
         }
-        let json = serde_json::to_vec(&texts)?;
+        let json = serde_json::to_vec(&tables)?;
         let url = site.add(&format!("locales/{locale}.json"), &json)?;
         urls.insert(locale.clone(), url.into());
     }
@@ -3139,6 +3168,40 @@ mod tests {
         assert!(!is_lazy_font("fonts/Body.ttf", &lazy));
     }
 
+    /// The files of one family differ in weight and style only: the browser
+    /// chooses between them by what the page says of each.
+    #[test]
+    fn a_lazy_font_says_its_weight_and_style() {
+        let regular =
+            include_bytes!("../../nsh-platform-windows/tests/fonts/Inter-Regular-Subset.ttf");
+        // The font with another OS/2 weight class and italic flag.
+        let face = |weight: u16, italic: bool| {
+            let mut data = regular.to_vec();
+            let u16_at = |data: &[u8], at| u16::from_be_bytes([data[at], data[at + 1]]);
+            let tables = usize::from(u16_at(&data, 4));
+            let record = (0..tables)
+                .map(|i| 12 + 16 * i)
+                .find(|&at| data[at..at + 4] == *b"OS/2")
+                .unwrap();
+            let os2 =
+                u32::from_be_bytes(data[record + 8..record + 12].try_into().unwrap()) as usize;
+            data[os2 + 4..os2 + 6].copy_from_slice(&weight.to_be_bytes());
+            let selection = (u16_at(&data, os2 + 62) & !1) | u16::from(italic);
+            data[os2 + 62..os2 + 64].copy_from_slice(&selection.to_be_bytes());
+            font_face(&data).unwrap()
+        };
+        let says =
+            |weight: &str, style: &str| serde_json::json!({ "weight": weight, "style": style });
+        assert_eq!(font_face(regular).unwrap(), says("400", "normal"));
+        assert_eq!(face(700, false), says("700", "normal"));
+        assert_eq!(face(400, true), says("400", "italic"));
+        assert_eq!(face(700, true), says("700", "italic"));
+        // A variable font covers its axis.
+        let variable = include_bytes!("../../../examples/gallery/fonts/RobotoFlex-Subset.ttf");
+        assert_eq!(font_face(variable).unwrap(), says("400 700", "normal"));
+        assert!(font_face(b"not a font").is_err());
+    }
+
     #[test]
     fn a_language_is_published_with_the_texts_it_falls_back_to() {
         let dir = std::env::temp_dir().join(format!("nsh-web-locales-{}", std::process::id()));
@@ -3161,7 +3224,17 @@ mod tests {
         let texts: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(
             texts,
-            serde_json::json!({ "bye": "再见", "hello": "妳好", "only": "English" })
+            serde_json::json!({
+                "zh-Hant": { "hello": "妳好" },
+                "zh": { "bye": "再见" },
+                "en": { "only": "English" },
+            })
+        );
+        let path = out.join(urls["en"].as_str().unwrap());
+        let texts: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            texts,
+            serde_json::json!({ "en": { "hello": "Hello", "only": "English" } })
         );
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -3755,7 +3828,7 @@ mod tests {
         ]);
         let exports = prune::exports(&wasm).unwrap();
         let app = app_split(&tsx, &plan, &wasm, &exports).unwrap();
-        let (split, _) = link_app(&wasm, app, None).unwrap();
+        let (split, _) = link_app(&wasm, app, None, None).unwrap();
         let main = prune::exports(&split.main).unwrap();
         let has = |name: &str| main.iter().any(|e| e == name);
         assert!(has(&gate("Main")) && has(APP_PARTS_GATE));
@@ -3866,7 +3939,7 @@ mod tests {
                 lazy: vec![NAMED, LATER, SHADER_GATE],
                 with_shaders: vec![NAMED, LATER],
             };
-            let (split, _) = link_app(&wasm, app, None).unwrap();
+            let (split, _) = link_app(&wasm, app, None, None).unwrap();
             let main = prune::exports(&split.main).unwrap();
             // The page runs both gates before the app starts.
             assert_eq!(main.iter().any(|e| e == NAMED), reached);

@@ -1795,8 +1795,9 @@ pub(super) mod tests {
         // `g`, `a` and the two forwarders.
         assert_eq!(bodies, 4);
         // The functions' names, by their new indices, then the globals'.
-        let mut expected = vec![1, 13, 4];
-        for (func, name) in [(2, b'h'), (3, b'k'), (4, b'g'), (5, b'a')] {
+        // `h` and `k` are the side module's, and the forwarders have no names.
+        let mut expected = vec![1, 7, 2];
+        for (func, name) in [(2, b'g'), (3, b'a')] {
             expected.extend([func, 1, name]);
         }
         expected.extend([7, 18, 1, 0]);

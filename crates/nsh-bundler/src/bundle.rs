@@ -816,7 +816,8 @@ async fn bundle_impl(
         setup.i18n = None;
     } else if options.translations_apart {
         let translations = nsh_i18n::read_translations(&app).map_err(BundleError::other)?;
-        let setup = Arc::get_mut(&mut tailwind).expect("a new setup");
+        let setup = Arc::get_mut(&mut tailwind)
+            .ok_or_else(|| BundleError::other("the app's setup is in use already"))?;
         setup.i18n = (!translations.is_empty()).then(|| {
             let locales: Vec<&String> = translations.keys().collect();
             serde_json::json!({ "locales": locales }).to_string()

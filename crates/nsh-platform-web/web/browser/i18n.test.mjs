@@ -24,7 +24,8 @@ function i18n(arg) {
     showLocale(tag) { locale = tag; languages = [tag, ...languages]; } };
   const created = createI18n(reactive, (op, args) => { calls.push([op, ...args]); }, env, wake, apart);
   if (apart) {
-    created.setup(JSON.stringify({ locales: ["de", "en", "zh-Hans"] }));
+    [locale] = languages = apart.languages ?? languages;
+    created.setup(JSON.stringify({ locales: apart.locales ?? ["de", "en", "zh-Hans"] }));
     return { ...created.api, calls, prefer(list) { languages = list; } };
   }
   created.setup(JSON.stringify({ translations: {
@@ -55,28 +56,125 @@ test("text shows in the first preferred language the app has", () => {
   assert.equal(t("hello"), "Hello");
 });
 
-test("a language kept apart loads when the app first shows in it", async () => {
-  const asked = [], chosen = [];
-  let arrive;
-  const { t, setLocale, availableLocales, calls } = i18n({
-    tables: { en: { hello: "Hello" } },
-    load: tag => { asked.push(tag); return new Promise(resolve => { arrive = resolve; }); },
+/** `i18n` of a page with a file per language (`files`), which has those of
+ * `first` as the app starts; `arrive()` answers what was asked for. */
+function published({ files, first, languages }) {
+  const asked = [], chosen = [], waiting = [];
+  const page = i18n({
+    locales: Object.keys(files),
+    languages,
+    tables: Object.fromEntries(first.map(tag => [tag, files[tag]])),
+    load: tag => new Promise((resolve, reject) => { asked.push(tag); waiting.push({ tag, resolve, reject }); }),
     chosen: tag => chosen.push(tag),
   });
-  assert.deepEqual(JSON.parse(calls[0][1]).translations, { de: {}, en: { hello: "Hello" }, "zh-Hans": {} });
+  const settled = () => new Promise(resolve => setTimeout(resolve));
+  return { ...page, asked, chosen, arrive() { for (const { tag, resolve } of waiting.splice(0)) resolve(files[tag]); return settled(); } };
+}
+
+const files = {
+  de: { de: { hello: "Hallo" }, en: { only: "English" } },
+  en: { en: { hello: "Hello", only: "English" } },
+  "zh-Hans": { "zh-Hans": { hello: "你好" }, en: { only: "English" } },
+};
+
+test("a language with a file loads when the app first shows in it", async () => {
+  const { t, setLocale, availableLocales, calls, asked, chosen, arrive } = published({ files, first: ["en"] });
+  assert.deepEqual(JSON.parse(calls[0][1]).translations, { de: {}, en: { hello: "Hello", only: "English" }, "zh-Hans": {} });
   assert.deepEqual(availableLocales(), ["de", "en", "zh-Hans"]);
   assert.equal(t("hello"), "Hello");
   assert.deepEqual(asked, []);
   setLocale("zh-Hans");
-  // The texts that showed stay until the new ones are here.
+  // The texts on screen stay until the new ones are here.
   assert.equal(t("hello"), "Hello");
   assert.deepEqual(asked, ["zh-Hans"]);
   assert.deepEqual(chosen, ["zh-Hans"]);
-  arrive({ hello: "你好" });
-  await new Promise(resolve => setTimeout(resolve));
+  await arrive();
   assert.equal(t("hello"), "你好");
+  assert.equal(t("only"), "English");
   assert.deepEqual(asked, ["zh-Hans"]);
-  assert.deepEqual(calls.at(-1), [409, JSON.stringify({ "zh-Hans": { hello: "你好" } })]);
+  assert.deepEqual(calls.at(-1), [409, JSON.stringify(files["zh-Hans"])]);
+  setLocale("de");
+  assert.equal(t("hello"), "你好");
+  await arrive();
+  assert.equal(t("hello"), "Hallo");
+});
+
+test("a language the app has no file of shows English, as with the texts in the bundle", async () => {
+  // The browser prefers `zh-CN` alone, for which the page has `zh-Hans`.
+  const browser = published({ files, first: ["zh-Hans"], languages: ["zh-CN"] });
+  assert.equal(browser.t("hello"), "你好");
+  assert.deepEqual(browser.asked, ["en"]);
+  await browser.arrive();
+  assert.equal(browser.t("hello"), "Hello");
+
+  const one = published({ files, first: ["zh-Hans"], languages: ["zh-Hans"] });
+  assert.equal(one.t("hello"), "你好");
+  assert.deepEqual(one.asked, []);
+  assert.equal(one.t("hello", { locale: "fr" }), "你好");
+  assert.deepEqual(one.asked, ["en"]);
+  await one.arrive();
+  assert.equal(one.t("hello", { locale: "fr" }), "Hello");
+  assert.equal(one.t("missing", { locale: "fr" }), "fr.missing");
+  // The page itself stays in its language.
+  assert.equal(one.t("hello"), "你好");
+});
+
+test("a text asked for in another language does not become the one on screen", async () => {
+  const { t, setLocale, arrive } = published({ files, first: ["en"] });
+  t("hello");
+  t("hello", { locale: "de" });
+  await arrive();
+  assert.equal(t("hello", { locale: "de" }), "Hallo");
+  setLocale("zh-Hans");
+  assert.equal(t("hello"), "Hello");
+});
+
+test("what the app adds counts beside the files, before and after they come", async () => {
+  const { t, setLocale, availableLocales, addTranslations, asked, calls, arrive } = published({ files, first: ["en"] });
+  addTranslations({ fr: { hello: "Bonjour" }, "zh-Hans": { hello: "您好" }, en: { only: "Only" } });
+  assert.deepEqual(availableLocales(), ["de", "en", "fr", "zh-Hans"]);
+  // A language of the app's own needs no file.
+  setLocale("fr");
+  assert.equal(t("hello"), "Bonjour");
+  assert.equal(t("only"), "Only");
+  assert.deepEqual(asked, []);
+  // One with a file still loads it, and keeps what the app added.
+  setLocale("zh-Hans");
+  assert.equal(t("hello"), "您好");
+  assert.deepEqual(asked, ["zh-Hans"]);
+  await arrive();
+  assert.equal(t("hello"), "您好");
+  assert.equal(t("only"), "Only");
+  assert.deepEqual(JSON.parse(calls.at(-1)[1]), { "zh-Hans": { hello: "您好" }, en: { only: "Only" } });
+});
+
+test("a file that does not come leaves the texts on screen and is asked for again", async context => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  context.mock.method(console, "warn", () => {});
+  const asked = [];
+  const { t, setLocale } = i18n({
+    tables: { en: files.en },
+    load: async tag => { asked.push(tag); if (asked.length === 1) throw new Error("offline"); return files[tag]; },
+    chosen: () => {},
+  });
+  setLocale("de");
+  const settle = async () => { for (let i = 0; i < 5; i++) await null; };
+  await settle();
+  assert.equal(t("hello"), "Hello");
+  assert.deepEqual(asked, ["de"]);
+  context.mock.timers.tick(3000);
+  t("hello");
+  await settle();
+  assert.deepEqual(asked, ["de", "de"]);
+  assert.equal(t("hello"), "Hallo");
+});
+
+test("a page that starts in the language chosen last time shows it until the browser's is here", async () => {
+  const { t, asked, arrive } = published({ files, first: ["de"] });
+  assert.equal(t("hello"), "Hallo");
+  assert.deepEqual(asked, ["en"]);
+  await arrive();
+  assert.equal(t("hello"), "Hello");
 });
 
 test("setLocale checks its tag and tells the engine", () => {

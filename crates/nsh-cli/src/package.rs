@@ -8913,6 +8913,7 @@ pub(crate) mod tests {
             device: None,
             asset_url: None,
             shared_runtime: false,
+            symbols: None,
             development: false,
         };
         // Default packaging uses the prebuilt runtime / link kit for every target.
