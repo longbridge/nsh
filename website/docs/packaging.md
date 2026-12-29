@@ -1110,6 +1110,7 @@ On the Windows machine (or CI runner) that packages the app:
 | `id` | The installer's AppId, the Start menu shortcut's AppUserModelID | Groups the app's windows in the taskbar and identifies it for notifications; a newer installer with the same id upgrades the installed app. Keep it stable. |
 | `name` | `<Name>.exe`, the install directory and the Start menu entry | |
 | `version` | The installer's version and the Installed apps entry | Must be semver and grow for [self-updates](./app-updates.md). |
+| `windows.publisherDisplayName` | The publisher in the Installed apps entry | `name` by default. The [MSIX](#msix) shows the same publisher. |
 | `icon` (or `icon.windows`) | Embedded in `<Name>.exe`, written as `nsh\icon.ico` | Package on Windows: only Windows can embed the icon ([Icons](./packaging.md#icons)). |
 
 #### Build

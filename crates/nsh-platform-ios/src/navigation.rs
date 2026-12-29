@@ -403,7 +403,7 @@ fn scroll_under_header(root: &UIView) -> Option<Retained<UIScrollView>> {
     best.map(|(_, scroll)| scroll)
 }
 
-fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
+pub(crate) fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
     if view.isFirstResponder() {
         return Some(view.retain());
     }
@@ -565,6 +565,9 @@ pub(crate) struct ModalIvars {
     /// a picker, a share sheet) to close ([`hold_under_system_ui`]): a
     /// modal presented over it meanwhile would go with it once it runs.
     held: Cell<bool>,
+    /// Runs when it is gone after the user closed it natively
+    /// ([`ModalController::when_closed_natively`]).
+    closed_natively: RefCell<Option<Box<dyn Fn()>>>,
     /// The identifiers of the sheet's UIKit detents, the configured detent to
     /// report to JS, and the effective detent kind UIKit uses (for iOS 15
     /// medium/large fallback).
@@ -778,6 +781,7 @@ impl ModalController {
             dismissing: Cell::new(false),
             deferred: Cell::new(false),
             held: Cell::new(false),
+            closed_natively: RefCell::new(None),
             detents: RefCell::new(Vec::new()),
             screen: Cell::new(0.0),
             detent_metrics: Cell::new(None),
@@ -987,8 +991,19 @@ impl ModalController {
         let block = block2::RcBlock::new(move || {
             dismissed.restore_focus();
             control.dispatch_event(id, EventKind::Dismiss, EventPayload::None);
+            if let Some(done) = dismissed.ivars().closed_natively.take() {
+                done();
+            }
         });
         self.dismissViewControllerAnimated_completion(ivars.animated.get(), Some(&block));
+    }
+
+    /// Runs `done` when it is gone, if the user closed it natively
+    /// ([`ModalController::cancel`]): the app's own dismissal
+    /// ([`ModalHost::dismiss`]) tells nothing then, and may have come (and
+    /// cleared `closed`) in an earlier batch.
+    pub(crate) fn when_closed_natively(&self, done: impl Fn() + 'static) {
+        *self.ivars().closed_natively.borrow_mut() = Some(Box::new(done));
     }
 
     /// Lays the modal's content out at the size it is presented at.
@@ -2150,12 +2165,12 @@ fn make_bar_button(
 }
 
 /// An SF Symbol image, or `None` when the name is unknown.
-fn system_image(name: &str) -> Option<Retained<UIImage>> {
+pub(crate) fn system_image(name: &str) -> Option<Retained<UIImage>> {
     UIImage::systemImageNamed(&NSString::from_str(name))
 }
 
 /// Dispatches a menu / press id as the root's `Menu` event.
-fn menu_select(
+pub(crate) fn menu_select(
     mounter: &SharedMounter,
     mtm: MainThreadMarker,
     id: u32,
@@ -3936,6 +3951,7 @@ impl ModalHost {
         // Kept under system UI last time it went (`hold_under_system_ui`).
         if let Some(view) = self.controller.view() {
             view.setUserInteractionEnabled(true);
+            view.setHidden(false);
         }
         let Some(mut presenter) = controller_of(from) else {
             return log::warn!("cannot present a modal: no view controller shows the app");
@@ -4161,7 +4177,8 @@ fn system_ui_over(controller: &UIViewController) -> bool {
 /// milliseconds.
 const HELD_LOOK_MS: u64 = 250;
 
-/// Keeps `controller` presented, its content gone and taking no touches,
+/// Keeps `controller` presented and taking no touches, a sheet with what
+/// it still shows and a full-screen modal (which has no look of its own) hidden,
 /// until the system UI over it closes, then dismisses it. Dismissed through
 /// its presenter now, it would take that UI along, and UIKit tells no one:
 /// an alert's actions, a picker's delegate, a share sheet's completion
@@ -4178,6 +4195,7 @@ fn hold_under_system_ui(
     controller.ivars().held.set(true);
     if let Some(view) = controller.view() {
         view.setUserInteractionEnabled(false);
+        view.setHidden(!controller.ivars().is_sheet.get());
     }
     let mtm = controller.mtm();
     let bound = MainThreadBound::new((controller, done), mtm);

@@ -13,10 +13,12 @@ use nsh_core::{
     AttributedText, BlendMode, Cursor, KeyframeAnimation, Keyframes, Transition, TransitionProps,
     ViewStyle, element::Spring, transition,
 };
+use nsh_platform_apple::animated_path;
 use objc2::{
     MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained, runtime::AnyObject, sel,
 };
-use objc2_core_foundation::CGFloat;
+use objc2_core_foundation::{CFRetained, CGFloat};
+use objc2_core_graphics::CGPath;
 use objc2_foundation::{NSArray, NSNumber, NSRunLoop, NSRunLoopCommonModes, NSString, ns_string};
 use objc2_quartz_core::{
     CABasicAnimation, CADisplayLink, CAKeyframeAnimation, CALayer, CAMediaTiming,
@@ -96,6 +98,25 @@ fn keys(props: TransitionProps) -> Vec<&'static NSString> {
 pub(crate) fn value(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObject>> {
     // SAFETY: key-value coding of animatable CALayer properties.
     unsafe { msg_send![layer, valueForKey: key] }
+}
+
+/// `from` and `to`, two values of a property, for an animation between them.
+/// Two outlines of boxes get the same segments, which Core Animation needs to
+/// move one to the other.
+pub(crate) fn between(
+    from: Retained<AnyObject>,
+    to: Retained<AnyObject>,
+) -> (Retained<AnyObject>, Retained<AnyObject>) {
+    let path = |value| crate::spring::foundation(value).downcast_ref::<CGPath>();
+    let paths = path(&from).zip(path(&to));
+    let Some((a, b)) = paths.and_then(|(a, b)| animated_path::matched(a, b)) else {
+        return (from, to);
+    };
+    let object = |path: CFRetained<CGPath>| {
+        // SAFETY: a path is an Objective-C object, and its reference moves.
+        unsafe { Retained::from_raw(CFRetained::into_raw(path).as_ptr().cast()) }.expect("a path")
+    };
+    (object(a), object(b))
 }
 
 /// A press and its release can arrive before the first frame. Even if
@@ -182,6 +203,7 @@ pub(crate) fn animate_geometry(layer: &CALayer, key: &NSString, apply: impl FnOn
     if !needs_change(layer, key, &from, &to) {
         return;
     }
+    let (from, to) = between(from, to);
     let animation = match SPRING.get() {
         Some(spring) => {
             let velocity = crate::spring::carried(layer, key, &from, &to);
@@ -325,8 +347,12 @@ impl TextColors {
         old: &AttributedText,
         text: &AttributedText,
         style: &ViewStyle,
+        previews: Option<&crate::system_context_menu::ActivePreviews>,
     ) {
-        let recolor = if style.transition.is_some() && view.window().is_some() {
+        let recolor = if style.transition.is_some()
+            && view.window().is_some()
+            && !previews.is_some_and(|previews| previews.contains_view(view))
+        {
             let reduce_motion = objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled();
             transition::recolor(old, text, style, reduce_motion)
         } else {
@@ -342,7 +368,17 @@ impl TextColors {
     /// transitions; the link pauses once none does.
     pub(crate) fn frame(&mut self) {
         let now = self.link.targetTimestamp() * 1000.0;
-        self.texts.retain(|t| t.step_color(now));
+        let previews = crate::system_context_menu::active_previews();
+        self.texts.retain(|t| {
+            let running = t.step_color(now);
+            if !running && let Some(previews) = previews.as_ref() {
+                previews.mark_view_dirty(t);
+            }
+            running
+        });
+        if let Some(previews) = previews.as_ref() {
+            previews.flush();
+        }
         if self.texts.is_empty() {
             self.link.setPaused(true);
         }
