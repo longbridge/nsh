@@ -935,7 +935,7 @@ define_class!(
             let canvas_layers = view.ivars().canvas_layers.borrow();
             let part = match canvas_layers.as_deref().and_then(|c| c.overlay.as_ref()) {
                 Some((top, _)) if std::ptr::eq(&**top, layer) => crate::canvas::LayerPart::Suffix,
-                Some(_) => crate::canvas::LayerPart::Prefix,
+                Some(_) => crate::canvas::LayerPart::Prefix { asynchronous },
                 None => crate::canvas::LayerPart::Whole { asynchronous },
             };
             let frame = layer.frame();
@@ -2198,6 +2198,7 @@ define_class!(
         #[unsafe(method_id(accessibilityVerticalScrollBar))]
         fn accessibility_vertical_scroll_bar(&self) -> Option<Retained<AnyObject>> {
             crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
                 crate::access::scroll_bar::bar(&NshView(self.retain()), true)
                     .map(|bar| bar.into_super().into_super().into_super())
             })
@@ -2206,6 +2207,7 @@ define_class!(
         #[unsafe(method_id(accessibilityHorizontalScrollBar))]
         fn accessibility_horizontal_scroll_bar(&self) -> Option<Retained<AnyObject>> {
             crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
                 crate::access::scroll_bar::bar(&NshView(self.retain()), false)
                     .map(|bar| bar.into_super().into_super().into_super())
             })

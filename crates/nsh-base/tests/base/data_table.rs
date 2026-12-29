@@ -1292,13 +1292,25 @@ fn copy_uses_the_whole_range_in_display_order() {
     app.press("id:select-range").unwrap();
     app.wait_for("A5").unwrap();
     assert!(!app.shows("A3"));
-    let expected =
-        Some("\t\t\nA3\t\"line\nbreak\"\t1\nA4\t\"tab\tcell\"\t2\nA5\t\"quoted \"\"value\"\"\"\t3");
+    let expected_text =
+        "\t\t\nA3\t\"line\nbreak\"\t1\nA4\t\"tab\tcell\"\t2\nA5\t\"quoted \"\"value\"\"\"\t3";
+    let expected_html = concat!(
+        r#"<table style="white-space: pre-wrap;"><tbody>"#,
+        "<tr><td></td><td></td><td></td></tr>",
+        r#"<tr><td>A3</td><td><p><span>line<br style="mso-data-placement:same-cell">break</span></p></td><td>1</td></tr>"#,
+        "<tr><td>A4</td><td>tab\tcell</td><td>2</td></tr>",
+        "<tr><td>A5</td><td>quoted &quot;value&quot;</td><td>3</td></tr>",
+        "</tbody></table>",
+    );
     app.press_key("mod+c").unwrap();
-    assert_eq!(app.screen().clipboard(), expected);
+    let item = app.screen().clipboard_item().unwrap();
+    assert_eq!(item.text, expected_text);
+    assert_eq!(item.html.as_deref(), Some(expected_html));
     app.set_clipboard(None);
     app.press("id:copy-range").unwrap();
-    assert_eq!(app.screen().clipboard(), expected);
+    let item = app.screen().clipboard_item().unwrap();
+    assert_eq!(item.text, expected_text);
+    assert_eq!(item.html.as_deref(), Some(expected_html));
 }
 
 #[test]
@@ -1308,11 +1320,513 @@ fn copying_a_range_over_the_row_limit_keeps_every_selected_column() {
     app.press("id:copy-large-range").unwrap();
 
     let screen = app.screen();
-    let text = screen.clipboard().unwrap();
+    let item = screen.clipboard_item().unwrap();
+    let text = item.text.as_str();
     assert!(text.starts_with("\t\t\nA3\t\"line\nbreak\"\t1\n"));
     assert!(text.ends_with("\t\t99998\nlast copied\t\t99999"));
     // There are 99,999 row separators and one newline inside a quoted cell.
     assert_eq!(text.matches('\n').count(), 100_000);
+    // 100,000 * 3 cells exceeds COPY_HTML_CELLS, so HTML is omitted.
+    assert_eq!(item.html, None);
+}
+
+#[component]
+fn CopyHtmlLimits() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    let rows = DataTableRows::new(5_001)
+        .texts("a", (0..5_001).map(|i| format!("r{i}")))
+        .texts("b", (0..5_001).map(|i| format!("c{i}")));
+    for (key, last_row) in [("f5", 4_999), ("f6", 5_000), ("f7", 1)] {
+        on_key(key, move |_| {
+            let api = table.api::<DataTableApi>().unwrap();
+            let mut selected = DataTableSelection::default();
+            selected.range = Some(DataTableCellRange::new(
+                DataTableCellPosition::new(0, 0),
+                DataTableCellPosition::new(last_row, 1),
+            ));
+            api.select(Some(selected));
+            api.copy();
+        });
+    }
+    data_table()
+        .component_ref(&table)
+        .h(px(120.0))
+        .cell_selectable(true)
+        .columns(vec![column("a"), column("b")])
+        .data(rows)
+}
+
+#[component]
+fn CopyHtmlByteLimit() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    let value = "a".repeat(6_000);
+    let rows = DataTableRows::new(100)
+        .texts("a", std::iter::repeat_n(value.as_str(), 100))
+        .texts("b", std::iter::repeat_n(value.as_str(), 100));
+    on_key("f5", move |_| {
+        let api = table.api::<DataTableApi>().unwrap();
+        let mut selected = DataTableSelection::default();
+        selected.range = Some(DataTableCellRange::new(
+            DataTableCellPosition::new(0, 0),
+            DataTableCellPosition::new(99, 1),
+        ));
+        api.select(Some(selected));
+        api.copy();
+    });
+    data_table()
+        .component_ref(&table)
+        .h(px(120.0))
+        .cell_selectable(true)
+        .columns(vec![column("a"), column("b")])
+        .data(rows)
+}
+
+#[test]
+fn copying_a_range_skips_html_past_the_cell_limit() {
+    let mut app = start::<CopyHtmlLimits>();
+    // 5,000 * 2 = 10,000 cells (at the limit): HTML is included.
+    app.press_key("f5").unwrap();
+    let screen = app.screen();
+    let item = screen.clipboard_item().unwrap();
+    let html = item.html.as_deref().expect("10,000 cells include HTML");
+    assert_eq!(html.matches("<tr>").count(), 5_000);
+    assert_eq!(html.matches("<td>").count(), 10_000);
+    assert_eq!(item.text.matches('\n').count(), 4_999);
+
+    // 5,001 * 2 = 10,002 cells (past the limit): plain text only.
+    app.set_clipboard(None);
+    app.press_key("f6").unwrap();
+    let screen = app.screen();
+    let item = screen.clipboard_item().unwrap();
+    assert_eq!(item.html, None);
+    assert!(item.text.starts_with("r0\tc0\n"));
+    assert!(item.text.ends_with("\nr5000\tc5000"));
+    assert_eq!(item.text.matches('\n').count(), 5_000);
+}
+
+#[test]
+fn copying_a_range_skips_html_past_the_byte_limit() {
+    let mut app = start::<CopyHtmlByteLimit>();
+    app.press_key("f5").unwrap();
+    let screen = app.screen();
+    let item = screen.clipboard_item().unwrap();
+    assert_eq!(item.html, None);
+    assert_eq!(item.text.matches('\n').count(), 99);
+    assert_eq!(item.text.len(), 100 * (6_000 * 2 + 1) + 99);
+}
+
+#[component]
+fn CopyHtmlHugeCells() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    let long_lines = "abcd\n".repeat(1_040_000);
+    let many_breaks = "\n".repeat(500_000);
+    let rows = DataTableRows::new(4).texts(
+        "a",
+        [
+            long_lines.as_str(),
+            long_lines.as_str(),
+            many_breaks.as_str(),
+            many_breaks.as_str(),
+        ],
+    );
+    for (key, start_row) in [("f5", 0), ("f6", 2)] {
+        on_key(key, move |_| {
+            let api = table.api::<DataTableApi>().unwrap();
+            let mut selected = DataTableSelection::default();
+            selected.range = Some(DataTableCellRange::new(
+                DataTableCellPosition::new(start_row, 0),
+                DataTableCellPosition::new(start_row + 1, 0),
+            ));
+            api.select(Some(selected));
+            api.copy();
+        });
+    }
+    data_table()
+        .component_ref(&table)
+        .h(px(120.0))
+        .cell_selectable(true)
+        .columns(vec![column("a")])
+        .data(rows)
+}
+
+#[test]
+fn copying_huge_or_break_heavy_cells_keeps_exact_tsv_and_omits_html() {
+    let mut app = start::<CopyHtmlHugeCells>();
+
+    let long_cell = "abcd\n".repeat(1_040_000);
+    let expected_long = format!("\"{long_cell}\"\n\"{long_cell}\"");
+    app.press_key("f5").unwrap();
+    let item = app.screen().clipboard_item().unwrap();
+    assert_eq!(item.html, None);
+    assert_eq!(item.text, expected_long);
+
+    app.set_clipboard(None);
+    let breaks_cell = "\n".repeat(500_000);
+    let expected_breaks = format!("\"{breaks_cell}\"\n\"{breaks_cell}\"");
+    app.press_key("f6").unwrap();
+    let item = app.screen().clipboard_item().unwrap();
+    assert_eq!(item.html, None);
+    assert_eq!(item.text, expected_breaks);
+}
+
+#[test]
+fn copying_a_range_in_a_terminal_keeps_plain_text_only() {
+    let mut app = on(
+        EngineConfig::new(nsh_testing::windowed_root::<CopyHtmlLimits>()),
+        Idiom::Terminal,
+    );
+    app.press_key("f7").unwrap();
+    let screen = app.screen();
+    let item = screen.clipboard_item().unwrap();
+    assert_eq!(item.text, "r0\tc0\nr1\tc1");
+    assert_eq!(item.html, None);
+}
+
+#[component]
+fn CopyHtmlEdges() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    let mut last = column("last");
+    last.fixed = nsh_base::data_table::ColumnFixed::Right;
+    let mut hidden = column("hidden");
+    hidden.hidden = true;
+    let mut middle = column("middle");
+    middle.selectable = Some(false);
+    let rows = DataTableRows::new(5)
+        .texts(
+            "first",
+            ["  a  b  ", "line\nbreak", "\na", "   \n   ", "plain"],
+        )
+        .texts(
+            "middle",
+            ["   ", "crlf\r\nend", "a\n", "<tag> & \"q\"", "ok"],
+        )
+        .texts("last", ["\t", "tab\tcell", "\n", "", "end"])
+        .texts("hidden", ["skip"; 5]);
+    on_key("f5", move |_| {
+        let api = table.api::<DataTableApi>().unwrap();
+        let mut selected = DataTableSelection::default();
+        selected.range = Some(DataTableCellRange::new(
+            DataTableCellPosition::new(6, 2),
+            DataTableCellPosition::new(0, 1),
+        ));
+        api.select(Some(selected));
+        api.copy();
+    });
+    on_key("f6", move |_| {
+        let api = table.api::<DataTableApi>().unwrap();
+        let mut selected = DataTableSelection::default();
+        selected.row = Some(1);
+        selected.column = Some(1);
+        api.select(Some(selected));
+        api.copy();
+    });
+    on_key("f7", move |_| {
+        let api = table.api::<DataTableApi>().unwrap();
+        let mut selected = DataTableSelection::default();
+        selected.range = Some(DataTableCellRange::new(
+            DataTableCellPosition::new(1, 1),
+            DataTableCellPosition::new(1, 1),
+        ));
+        api.select(Some(selected));
+        api.copy();
+    });
+    on_key("f8", move |_| {
+        let api = table.api::<DataTableApi>().unwrap();
+        let mut selected = DataTableSelection::default();
+        selected.row = Some(1);
+        api.select(Some(selected));
+        api.copy();
+    });
+    on_key("f9", move |_| {
+        let api = table.api::<DataTableApi>().unwrap();
+        let mut selected = DataTableSelection::default();
+        selected.column = Some(1);
+        api.select(Some(selected));
+        api.copy();
+    });
+    data_table()
+        .component_ref(&table)
+        .h(px(120.0))
+        .cell_selectable(true)
+        .row_selectable(true)
+        .column_selectable(true)
+        .row_count(7u32)
+        .data_start(1)
+        .columns(vec![
+            column("outside"),
+            column("first"),
+            last,
+            hidden,
+            middle,
+        ])
+        .data(rows)
+}
+
+fn rich_editor_cell_tokens(cell: &nsh_base::rich_editor::model::Node) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in cell.content().iter() {
+        for child in p.content().iter() {
+            if let Some(t) = child.text() {
+                out.push(t.to_owned());
+            } else if child.ty().name() == "hardBreak" {
+                out.push("<br>".to_owned());
+            } else {
+                out.push(format!("<{}>", child.ty().name()));
+            }
+        }
+    }
+    out
+}
+
+fn rich_editor_table_tokens(table: &nsh_base::rich_editor::model::Node) -> Vec<Vec<Vec<String>>> {
+    table
+        .content()
+        .iter()
+        .map(|row| row.content().iter().map(rich_editor_cell_tokens).collect())
+        .collect()
+}
+
+fn make_rich_session(
+    with_tables: bool,
+    doc_json: serde_json::Value,
+) -> nsh_base::rich_editor::view::EditorSession {
+    use nsh_base::rich_editor::{
+        extensions::{ExtensionManager, kit},
+        state::{EditorState, EditorStateConfig},
+        view::{EditorSession, NodeViews},
+    };
+    let exts = if with_tables {
+        vec![kit::starter_kit(), kit::table_kit()]
+    } else {
+        vec![kit::starter_kit()]
+    };
+    let manager = ExtensionManager::with_core(exts).unwrap();
+    let schema = manager.schema().clone();
+    let doc = schema.node_from_json(&doc_json).unwrap();
+    let state = EditorState::create(
+        EditorStateConfig::new(schema)
+            .doc(doc)
+            .plugins(manager.plugins()),
+    )
+    .unwrap();
+    EditorSession::new(state, NodeViews::new())
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct EditorHostProps {
+    session: Option<nsh_base::rich_editor::view::EditorSession>,
+}
+
+#[component]
+fn EditorHost(props: EditorHostProps) -> impl IntoElement {
+    let session = props.session.expect("an editor session");
+    let rev = signal(0_u32);
+    view()
+        .child(
+            nsh_base::rich_editor::view::rich_editor()
+                .test_id("editor")
+                .h(px(200.0))
+                .editor(session)
+                .on_change(move |_: &_| rev.update(|n| *n += 1)),
+        )
+        .child(text(move || format!("rev {}", rev.get())))
+}
+
+fn start_editor(session: nsh_base::rich_editor::view::EditorSession) -> Headless {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root_with::<
+        EditorHost,
+    >(move || EditorHostProps {
+        session: Some(session.clone()),
+    })));
+    app.wait_for("rev 0").unwrap();
+    app
+}
+
+#[test]
+fn copying_a_range_with_edge_cases_round_trips_into_rich_editor_and_keeps_singles_plain() {
+    use nsh_base::rich_editor::{state::TextSelection, tables::TableMap};
+    use serde_json::json;
+
+    let mut table_app = start::<CopyHtmlEdges>();
+    // Multi-cell reverse range spanning hidden, non-selectable, fixed-right, and unloaded rows.
+    table_app.press_key("f5").unwrap();
+    let item = table_app.screen().clipboard_item().unwrap().clone();
+    let html = item
+        .html
+        .as_deref()
+        .expect("multi-cell range includes HTML");
+    assert!(html.starts_with(r#"<table style="white-space: pre-wrap;"><tbody>"#));
+    assert!(html.ends_with("</tbody></table>"));
+    let expected_tsv = concat!(
+        "\t\t\n",
+        "  a  b  \t   \t\"\t\"\n",
+        "\"line\nbreak\"\t\"crlf\r\nend\"\t\"tab\tcell\"\n",
+        "\"\na\"\t\"a\n\"\t\"\n\"\n",
+        "\"   \n   \"\t\"<tag> & \"\"q\"\"\"\t\n",
+        "plain\tok\tend\n",
+        "\t\t",
+    );
+    assert_eq!(item.text, expected_tsv);
+
+    // Single cell, 1x1 range, row, and column stay plain-text-only.
+    for (key, expected) in [
+        ("f6", "  a  b  "),
+        ("f7", "  a  b  "),
+        ("f8", "\t  a  b  \t   \t\t"),
+    ] {
+        table_app.set_clipboard(None);
+        table_app.press_key(key).unwrap();
+        let single = table_app.screen().clipboard_item().unwrap();
+        assert_eq!(single.text, expected);
+        assert_eq!(single.html, None, "{key} must stay plain text");
+    }
+    table_app.set_clipboard(None);
+    table_app.press_key("f9").unwrap();
+    assert_eq!(
+        table_app.screen().clipboard_item().unwrap().html,
+        None,
+        "column copy must stay plain text"
+    );
+
+    let expected_cells: Vec<Vec<Vec<&str>>> = vec![
+        vec![vec![], vec![], vec![]],
+        vec![vec!["  a  b  "], vec!["   "], vec!["\t"]],
+        vec![
+            vec!["line", "<br>", "break"],
+            vec!["crlf", "<br>", "end"],
+            vec!["tab\tcell"],
+        ],
+        vec![vec!["<br>", "a"], vec!["a", "<br>"], vec!["<br>"]],
+        vec![vec!["   ", "<br>", "   "], vec!["<tag> & \"q\""], vec![]],
+        vec![vec!["plain"], vec!["ok"], vec!["end"]],
+        vec![vec![], vec![], vec![]],
+    ];
+    let to_owned = |rows: &[Vec<Vec<&str>>]| -> Vec<Vec<Vec<String>>> {
+        rows.iter()
+            .map(|r| {
+                r.iter()
+                    .map(|c| c.iter().map(|s| (*s).to_owned()).collect())
+                    .collect()
+            })
+            .collect()
+    };
+
+    let mut paste = nsh_core::PasteEvent::default();
+    paste.text = item.text.clone();
+    paste.html = html.to_owned();
+
+    // 1. Paste into an empty RichEditor with [StarterKit, TableKit] and edit a pasted cell.
+    let empty_doc = json!({"type": "doc", "content": [{"type": "paragraph"}]});
+    let session = make_rich_session(true, empty_doc);
+    let mut editor = start_editor(session.clone());
+    editor.paste("id:editor", &paste).unwrap();
+    editor.wait_for("rev 1").unwrap();
+    drop(editor);
+    let doc = session.state().doc().clone();
+    doc.check().unwrap();
+    let pasted_table = doc.child(0);
+    assert_eq!(pasted_table.ty().name(), "table");
+    assert!(TableMap::get(pasted_table).problems.is_empty());
+    assert_eq!(
+        rich_editor_table_tokens(pasted_table),
+        to_owned(&expected_cells)
+    );
+
+    let mut row5_pos = 1;
+    for r in 0..5 {
+        row5_pos += pasted_table.child(r).node_size();
+    }
+    let from = row5_pos + 3;
+    let state = session.state();
+    let mut tr = state.tr();
+    tr.insert_text("edited", Some(from), Some(from + "plain".len()));
+    session.dispatch(tr).unwrap();
+    let edited_doc = session.state().doc().clone();
+    edited_doc.check().unwrap();
+    let edited_table = edited_doc.child(0);
+    assert!(TableMap::get(edited_table).problems.is_empty());
+    assert_eq!(
+        rich_editor_cell_tokens(edited_table.child(5).child(0)),
+        vec!["edited"]
+    );
+
+    // 2. Paste into cell (1, 1) of an existing 2x2 table; the table grows to 8x4.
+    let td = |s: &str| {
+        json!({"type": "tableCell", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": s}]}
+        ]})
+    };
+    let existing = json!({"type": "doc", "content": [{
+        "type": "table",
+        "content": [
+            {"type": "tableRow", "content": [td("r0c0"), td("r0c1")]},
+            {"type": "tableRow", "content": [td("r1c0"), td("r1c1")]}
+        ]
+    }]});
+    let session = make_rich_session(true, existing);
+    let init_doc = session.state().doc().clone();
+    let init_table = init_doc.child(0);
+    let cell11_pos =
+        1 + init_table.child(0).node_size() + 1 + init_table.child(1).child(0).node_size() + 2;
+    let state = session.state();
+    let mut tr = state.tr();
+    tr.set_selection(TextSelection::create(&init_doc, cell11_pos, None));
+    session.dispatch(tr).unwrap();
+    let mut editor = start_editor(session.clone());
+    editor.paste("id:editor", &paste).unwrap();
+    editor.wait_for("rev 1").unwrap();
+    let after_doc = session.state().doc().clone();
+    after_doc.check().unwrap();
+    let after_table = after_doc.child(0);
+    assert!(TableMap::get(after_table).problems.is_empty());
+    assert_eq!(after_table.child_count(), 8);
+    assert_eq!(
+        rich_editor_cell_tokens(after_table.child(0).child(0)),
+        vec!["r0c0"]
+    );
+    assert_eq!(
+        rich_editor_cell_tokens(after_table.child(0).child(1)),
+        vec!["r0c1"]
+    );
+    assert_eq!(
+        rich_editor_cell_tokens(after_table.child(1).child(0)),
+        vec!["r1c0"]
+    );
+    let pasted_slice: Vec<Vec<Vec<String>>> = (1..8)
+        .map(|r| {
+            let row = after_table.child(r);
+            assert_eq!(row.child_count(), 4);
+            (1..4)
+                .map(|c| rich_editor_cell_tokens(row.child(c)))
+                .collect()
+        })
+        .collect();
+    assert_eq!(pasted_slice, to_owned(&expected_cells));
+
+    // 3. RichEditor without TableKit still parses cleanly, and plain-text paste matches TSV.
+    let plain_doc = json!({"type": "doc", "content": [{"type": "paragraph"}]});
+    let no_table_session = make_rich_session(false, plain_doc.clone());
+    let mut editor = start_editor(no_table_session.clone());
+    editor.paste("id:editor", &paste).unwrap();
+    editor.wait_for("rev 1").unwrap();
+    let no_table_doc = no_table_session.state().doc().clone();
+    no_table_doc.check().unwrap();
+    let body = no_table_doc.text_content();
+    for needle in ["  a  b  ", "line", "break", "<tag> & \"q\"", "plain"] {
+        assert!(body.contains(needle), "missing {needle:?} in {body:?}");
+    }
+
+    let plain_session = make_rich_session(false, plain_doc);
+    assert!(plain_session.paste_text(&item.text));
+    let pasted_plain = plain_session.state().doc().clone();
+    pasted_plain.check().unwrap();
+    let joined = pasted_plain
+        .content()
+        .iter()
+        .map(nsh_base::rich_editor::model::Node::text_content)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(joined, item.text.replace("\r\n", "\n"));
 }
 
 #[component]
@@ -1359,11 +1873,15 @@ fn copying_rows_and_columns_keeps_raw_fields_and_gaps_outside_the_window() {
     for (key, expected) in [("f5", "\t"), ("f6", "a\t\"b\"\r\nc\t1"), ("f7", "\t")] {
         app.set_clipboard(None);
         app.press_key(key).unwrap();
-        assert_eq!(app.screen().clipboard(), Some(expected));
+        let item = app.screen().clipboard_item().unwrap();
+        assert_eq!(item.text, expected);
+        assert_eq!(item.html, None);
     }
     app.press_key("f8").unwrap();
     let screen = app.screen();
-    let copied = screen.clipboard().unwrap();
+    let item = screen.clipboard_item().unwrap();
+    assert_eq!(item.html, None);
+    let copied = item.text.as_str();
     let tail = copied.strip_prefix("\n\na\t\"b\"\r\nc\nd").unwrap();
     assert_eq!(tail.len(), 100_000 - 4);
     assert!(tail.bytes().all(|b| b == b'\n'));

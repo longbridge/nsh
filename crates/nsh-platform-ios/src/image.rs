@@ -357,7 +357,7 @@ impl ImageLoader {
             access,
             files,
             disk,
-            session: Box::new(NSURLSession::sharedSession),
+            session: Box::new(nsh_platform_apple::http_store::shared_session),
         }
     }
 

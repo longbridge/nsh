@@ -190,7 +190,12 @@ of 120 rows, formatting only the rows a new page brings.
 
 A range copy reads the supplied rows directly in display column order and writes empty fields for unloaded values.
 A rectangle uses the same 100,000-row limit as a column copy. It copies every selected column in each of the
-first 100,000 rows of the range.
+first 100,000 rows of the range. Multi-cell ranges up to 10,000 cells and 1 MiB of HTML (outside a terminal) write an
+HTML `<table style="white-space: pre-wrap;">` alongside TSV (`set_clipboard_item`) in one pass over `data` (empty
+cells as `<td></td>`, normal single-line cells as `<td>...</td>`, whitespace-only cells in `<p>`, and multiline cells
+in `<p><span>...<br style="mso-data-placement:same-cell">...</span></p>` so leading/trailing spaces, trailing breaks,
+and Excel multiline cells survive clipboard parsing). Ranges past either limit, single cells, 1×1 ranges, rows,
+columns, and terminals write plain text only; GPUI drops the HTML flavor and keeps plain text.
 
 ## Live data
 
