@@ -133,7 +133,7 @@ Things that were found the hard way. Read the section of the area you change bef
   main tree are skipped.
 - **Taffy defaults are CSS semantics**; `Style::default()` switches to RN semantics: column, flexShrink 0, alignContent flex-start (stored as `normal` and
   resolved per display by `style::resolve_normal_alignment`, so grids keep CSS's `normal`), position relative,
-  and min sizes 0 (an unset or `auto` `minWidth` / `minHeight` is 0). Taffy's `auto` minimum is CSS's automatic minimum size (the
+  and min sizes 0 (an unset `minWidth` / `minHeight` is 0). Taffy's `auto` minimum is CSS's automatic minimum size (the
   min-content size); text has no cheap min-content and reports its natural width, so `flex: 1` text in a row could not shrink and
   overflowed instead of wrapping. Yoga has no automatic minimum.
 - **A container sized by its content works out its width first, then lays its items out at it** (`layout_tree::compute_flex_layout`), when
@@ -488,6 +488,17 @@ Things that were found the hard way. Read the section of the area you change bef
   The fallback is white in either appearance, since default text is black.
 - **iOS clamps shared corner radii itself** (`rounded-full` is 9999): Core Animation does not reliably clamp a `cornerRadius`
   over half the short side, so `decor.rs` clamps it and clamps again when the size changes.
+- **iOS, an animated path needs the same segments at both ends**: Core Animation moves a path segment by segment, and
+  between two paths that differ it shows the shape of neither. The outlines of `nsh_core::shape` leave out what has no
+  length (the curve of a corner without a radius, the transitions of a continuous corner without room for them, the
+  inner edge of a border that fills its box), and the line that closes an outline counts only where it has a length. So
+  a row with a line below was filled with the line's color as it collapsed, and the shadow of a card was twisted.
+  Between outlines that differ, `interaction::between` gives an animation both with every segment that a box can have
+  (`animated_path.rs` in `nsh-platform-apple`). Outlines with the same segments, and what is drawn at rest, stay as they
+  are. A path read from the presentation layer on the way has as many segments, but not their kinds: a line is a curve
+  there, and a curve without length is a line. The ends of a curve move straight, but its handles, from an end to a
+  control point, turn by the shorter way from one direction to the other. One that points back at one end swings out of
+  the box on the way, so there it gets no length.
 - **iOS, a side bar's safe area reaches past the bar**: a strip the device keeps along one side of the screen (a
   foldable's vertical bar) is an inset of the window, and `UINavigationController` passes that inset to the screens it
   shows without asking whether the stack still reaches the bar, so a stack laid out in a column well clear of it gives
@@ -568,6 +579,11 @@ Things that were found the hard way. Read the section of the area you change bef
   so it vanished in one frame. `Mounter.leaving` keeps the slots deleted in a view that animates out (a nested stack
   with its page, shaders and GPU views drawing on, media paused) and takes them down when it ends. Meanwhile `retire`
   keeps touches, gestures, the focus and VoiceOver off it, as leaving the window did.
+- **iOS, a mask made anew while a resize animates**: UIKit animates the view's own layer, and `Decor::apply_along` moves
+  what is drawn at the view's size along with it, but only layers that were there before the resize. The masks of a
+  border's sides were made on every shaping: they took the new size at once and cut off the edge of a box that was
+  still shrinking. Keep the layer and give it the new path (`border_parts::set_mask`), with as many points in the same
+  order: Core Animation moves a path point by point, and between two paths that differ it shows neither shape.
 - **iOS, VoiceOver passes over everything in a view without an area or out of sight**, though the views in it overflow
   it and show: a view that only places absolute children (`DataTable`'s row origins) needs the size of what it holds;
   1 × 1 works only until it is scrolled away. It also stops at views an ancestor clips away
@@ -781,6 +797,12 @@ Things that were found the hard way. Read the section of the area you change bef
   So the removal of a new map goes in `Mounter.forget`, which both share. What is held outside those maps goes in
   `forgetViews` itself: the sticky cells a list finds by id, the root's listeners, the dialogs' touch trackers, the
   focus. The old page leaves the root with the new app's first views. `tests/stopped-app/run.py` checks these.
+- **Android, a view moved among its siblings**: `removeView` cancels the touch the view is under, at 0, 0. A card whose
+  `zIndex` rises as its drag starts lost the drag there. `Mounter.insert` moves a view under a finger with
+  `Box.moveChild`, which changes the order with `bringChildToFront` and keeps the view in the window. The other views
+  are removed and added again: `bringChildToFront` moves each sibling after the new place too, too much for a sort of a
+  long list. `attachViewToParent` is no way around it: it ends with `dispatchVisibilityAggregated` on the parent, which
+  shows the scroll bars of every scroll view in it.
 - **Android, shadows moved by fractions of a pixel**: Skia caches a shadow's blurred mask keyed on the subpixel part
   of its position, so a view moved by a fractional offset each frame blurs its shadows again every frame (on the GPU,
   each into a new render target, slow on PowerVR). `StackBox`'s push / pop slides move by whole pixels; going back to
@@ -1078,8 +1100,11 @@ Things that were found the hard way. Read the section of the area you change bef
   `lineHeight` and height updated by `onContentSizeChange` ([reproduction](https://github.com/longbridge/nsh/issues/409));
   hot reload can hide the failure. Also check removal/reattachment, editing and the native selection menu.
 - **Android, keyboard avoidance**: the keyboard's height becomes bottom padding of the scroll around the focused input, and
-  `ScrollBox.reveal` scrolls it into view; `requestRectangleOnScreen` cannot, as ScrollView ignores its padding when it decides
-  whether a rectangle is visible. `NshView` is a scroll container (`setScrollContainer(true)`) so that windows without a soft
+  `ScrollBox.reveal` scrolls it into view (its caret, where the input is taller than what the keyboard leaves). ScrollView
+  ignores its padding when it decides whether a rectangle is visible, so `requestRectangleOnScreen`, with which TextView
+  shows its caret as it moves, would leave it under the keyboard: `VScroll` overrides
+  `computeScrollDeltaToGetChildRectOnScreen` to count the padding. TextView asks as the text changes, before the app makes
+  a growing input taller, so `InputBox` asks again at the new size. `NshView` is a scroll container (`setScrollContainer(true)`) so that windows without a soft
   input mode resize instead of panning: the system picks the mode at the first layout, before the app's content is mounted,
   and a mode set from code afterwards is overridden. Windows that ask for `adjustPan` are left to the system.
 - **Android, the keyboard's height below Android 11**: the system has no inset of the keyboard's own there. The bottom
@@ -1294,6 +1319,11 @@ Things that were found the hard way. Read the section of the area you change bef
   it (`access::prepare`); a later change detaches the view and puts it back.
 - **`gtk_snapshot_append_repeating_radial_gradient` does not repeat** on GTK 4.22: append a
   `gsk::RepeatingRadialGradientNode` made with its constructor.
+- **GTK's `gl` renderer up to 4.16 draws some shadows as a cross.** It cuts the shadow of a box at least two blurs long
+  into nine slices, and the one at a corner shorter than the blur goes on for another blur past that corner. In a box
+  shorter than twice the blur and the corner together the slices overlap, and those between them turn inside out (radius
+  16 and blur 24 on a box 48 high). GTK takes this renderer where OpenGL runs on the CPU (llvmpipe) or is OpenGL ES 2.
+  NSH bakes such a shadow as it does the ones of continuous corners (`Shape::shadow_slices_overlap`).
 - **Bitmap fonts (color emoji) describe their strike's size**: a run's font description from
   `describe_with_absolute_size` names the bitmap size, not the size asked for; set the absolute size again before the
   main thread loads the font by description.
@@ -1309,7 +1339,7 @@ Things that were found the hard way. Read the section of the area you change bef
   adds a clear node `TEXT_OVERHANG` around its bounds that changes with each `NshView::changed`, so its damage covers
   that (`ViewState::draw_overhang`).
 - **Glyphs reach past their text's frame**: with a `lineHeight` shorter than the font, in a taller fallback font, or in a
-  frame that rounding made a pixel shorter than the text. A browser draws them, so `text::vertical_overflow` widens the
+  frame that rounding made a pixel shorter than the text. A browser draws them, so `text::overflow` widens the
   view's clip and damage by as much; lines past the frame of a box too short for its text are still cut.
 - **WebKitGTK hands back keys a page did not use, except arrows**: `PageClientImpl::doneWithKeyEvent` puts unused key
   presses back into GTK (so the window's bubble-phase controllers see Escape), but always keeps arrow keys, so Alt+Left
@@ -1412,6 +1442,14 @@ Things that were found the hard way. Read the section of the area you change bef
   AppKit deliver its drags, as GPUI's `start_window_move` does.
   Non-activating panels move this way too, with another app in front as well (macOS 27.2), also when `isMovable` is
   false. Above the menu bar's level (`aboveDock`) the window server lets any window go over the menu bar.
+- **`performWindowDragWithEvent:` drags from where the pointer is when it is called**, not from the location of the
+  event it is given (macOS 27.0): with the main thread busy for 350 ms at the press, a window stayed 107 pt behind a
+  200 pt drag to its end (#8527). `chrome::catch_up_with_pointer` first moves the window by what the pointer covered
+  since the press, less the slop and what the menu bar cuts off. That move must not be flushed before the native drag,
+  which would then start from the old place again, and a pointer that never moves again leaves the window back at its
+  old place on the release (`chrome::LateDrag`). `NSEvent::mouseLocation()` is where the pointer is now, not where the
+  press went down, so a drag that takes it as its start (`input::resize_window` did) loses the same distance
+  (`input::ScreenPress`).
 
 - **A view's display link follows the window to another screen but keeps the frame rates it was asked for**: one
   resumed while the window was on a 60 Hz screen (range 60–60) and kept running by a looping animation or the
@@ -1436,6 +1474,12 @@ Things that were found the hard way. Read the section of the area you change bef
   `focus()`), the second counts 2 and an `NSTextView` takes it without the focus, so typing goes to the other view. A
   text view NSH hosts takes the focus itself in `mouseDown:` (`text_input::focus_pressed`); an `NSTextField` does so on
   its own. `tests/host/RepeatPress.test.tsx` checks both.
+
+- **AppKit offers a window's root the keyboard focus on every press, before the press reaches a view**: `hitTest:`
+  answers with the root and the root accepts it (a hidden title bar's drag region needs that), so the focused control
+  lost the focus to a press on itself. The root refuses it while a press on a control is on its way
+  (`input::press_keeps_focus`), and only then: the press stays `NSApp.currentEvent` afterwards, when AppKit asks again
+  to work out the drag region. `tests/host/PressFocus.test.tsx` checks it.
 
 - **From macOS 27 AppKit decides whether a menu item shows its image, and typically hides it**: `setImage:` alone
   shows nothing, SF Symbols included. `NSMenuItem.preferredImageVisibility` `.visible` asks for it (the SDK's

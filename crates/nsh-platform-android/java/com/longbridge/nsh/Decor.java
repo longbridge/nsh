@@ -738,12 +738,14 @@ final class Decor extends Drawable {
      * What `view` draws behind it from `fx`: on API 33 and later the glass
      * material, which blurs by its own deviation in place of
      * `backdropFilter`'s blur (as on iOS); else `backdropFilter`'s blur.
+     * {@code night}: the appearance shown is dark, which regular glass follows.
      */
-    void setBackdrop(android.view.View view, Effects fx, float density) {
+    void setBackdrop(android.view.View view, Effects fx, float density, boolean night) {
         if (android.os.Build.VERSION.SDK_INT < 31) return;
         boolean glassy = fx.glass != 0 && android.os.Build.VERSION.SDK_INT >= 33;
         if (glassy) {
-            if (glass == null) glass = new Glass(view);
+            if (glass == null) glass = new Glass(view, night);
+            else glass.setNight(night);
             glass.set(fx.glass, fx.hasGlassTint ? fx.glassTint : 0, fx.glassInteractive, density);
         } else if (glass != null) {
             glass.release();

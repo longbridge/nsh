@@ -334,6 +334,10 @@ final class InputBox extends FrameLayout implements Node {
                 super.onSizeChanged(w, h, oldW, oldH);
                 // The text wraps again once laid out at the new size.
                 post(() -> {
+                    // TextView asks for its caret to show as the text changes, which is before the app makes a
+                    // growing field taller: the caret moves down the page only then.
+                    android.graphics.Rect caret = new android.graphics.Rect();
+                    if (hasFocus() && caretIn(caret)) InputBox.this.requestRectangleOnScreen(caret);
                     reportCaret(this);
                     if (reportsScroll) reportScroll();
                 });
@@ -646,6 +650,8 @@ final class InputBox extends FrameLayout implements Node {
             case 5: ime = EditorInfo.IME_ACTION_SEND; break;
             default: ime = multiline && submit == NEWLINE ? EditorInfo.IME_ACTION_NONE : EditorInfo.IME_ACTION_DONE;
         }
+        // `ascii-capable`: a composing input method shows its Latin layout.
+        if (keyboard == 9) ime |= EditorInfo.IME_FLAG_FORCE_ASCII;
         restart |= configured && ime != edit.getImeOptions();
         edit.setImeOptions(ime);
         edit.setFilters(maxLength >= 0 ? new InputFilter[] {new CharLengthFilter(maxLength)} : new InputFilter[0]);
@@ -751,12 +757,32 @@ final class InputBox extends FrameLayout implements Node {
         // Submitting ends the composition: what was composed stays and is
         // sent, and a value JS sets in reply (clearing the box after a send)
         // applies at once rather than waiting for an end the keyboard may
-        // never report (a dictation panel, or return committed as "\n").
+        // never report (a dictation panel).
         Editable text = edit.getText();
         if (text != null) BaseInputConnection.removeComposingSpans(text);
         syncComposition();
         mounter.event(id, Native.SUBMIT_EDITING, edit.getText().toString(), count, 0, 0);
         if (submit == SUBMIT_AND_BLUR) blur();
+    }
+
+    /**
+     * Sets {@code out} to the part of the caret the field shows, in this box's coordinates. False, and {@code out} as
+     * it was, with text selected or the caret scrolled away.
+     */
+    boolean caretIn(android.graphics.Rect out) {
+        android.text.Layout layout = edit.getLayout();
+        int at = edit.getSelectionEnd();
+        if (layout == null || at < 0 || edit.hasSelection()) return false;
+        int line = layout.getLineForOffset(at);
+        int text = edit.getTop() + edit.getTotalPaddingTop() - edit.getScrollY();
+        int top = Math.max(edit.getTop(), text + layout.getLineTop(line));
+        int bottom = Math.min(edit.getBottom(), text + layout.getLineBottom(line));
+        if (top >= bottom) return false;
+        int x = edit.getLeft() + edit.getTotalPaddingLeft() - edit.getScrollX()
+                + Math.round(layout.getPrimaryHorizontal(at));
+        x = Math.max(edit.getLeft(), Math.min(edit.getRight() - 1, x));
+        out.set(x, top, x + 1, bottom);
+        return true;
     }
 
     /** The caret as last reported (`onCaretMove`): x, y, width, height in dp. */
@@ -926,12 +952,10 @@ final class InputBox extends FrameLayout implements Node {
             composing = null;
             if (added.equals("\n")) key("Enter");
             else if (!added.isEmpty()) key(added);
-            // Keyboards that type return as a line break rather than as the
-            // action key: an input that submits takes no line break.
-            if (multiline && submit != NEWLINE && text.toString().equals("\n")) {
-                submit();
-                return true;
-            }
+            // A line break is text even in an input that submits, as
+            // Shift+Return is on a hardware keyboard: the action key, which
+            // submits, comes as an editor action. (A keyboard that ignores
+            // the action and commits "\n" for it cannot submit.)
             boolean done = super.commitText(text, position);
             syncComposition();
             return done;

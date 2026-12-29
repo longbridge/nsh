@@ -942,6 +942,26 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     }
 
     /**
+     * Moves {@code child}, one of this box's, before {@code before}, or to the end, and keeps it in the window: taken
+     * out and added again, it would lose the touch it is under (a card raised above the others as its drag starts).
+     * The views after its new place go to the front one by one, as {@code attachViewToParent}, which takes a place,
+     * wakes the scroll bars of every view in this box.
+     */
+    void moveChild(View child, View before) {
+        int count = getChildCount(), from = indexOfChild(child), to = before != null ? indexOfChild(before) : -1;
+        if (to < 0) to = count;
+        if (from < to) to--;
+        if (from == to) return;
+        bringChildToFront(child);
+        for (int i = to; i < count - 1; i++) bringChildToFront(getChildAt(to));
+        // As adding a view says to a screen reader, which reads the views in this order.
+        android.view.accessibility.AccessibilityManager manager = mounter.host.accessibility();
+        if (manager != null && manager.isEnabled()) {
+            notifySubtreeAccessibilityStateChanged(child, this, android.view.accessibility.AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
+        }
+    }
+
+    /**
      * {@code v} moved, or a view in it was hidden or shown: an empty view (a 0 × 0 box of views placed outside it)
      * invalidates nothing itself, so the pictures kept of the boxes around it ({@link Backdrop#drawKept}) are told
      * here. A view added to it or taken out of it reports itself.
@@ -2112,6 +2132,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         return tookDown == downTime;
     }
 
+    /** As {@link #took}, of the touch that began at {@code downTime} or of a finger that joined it later. */
+    boolean tookSince(long downTime) {
+        return tookDown >= downTime;
+    }
+
     private boolean dispatchTouch(MotionEvent e) {
         if (pointerEvents == 1) return false;
         int action = e.getActionMasked();
@@ -2707,9 +2732,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 boolean up = e.getActionMasked() == MotionEvent.ACTION_UP;
                 if (transforming) endTransform(up ? 2 : 3);
                 if (panning) {
-                    track(e);
+                    // Where a cancelled drag got to: a view taken out of its parent hears the cancel at 0, 0.
+                    float dx = up ? e.getRawX() - downRawX : panDx, dy = up ? e.getRawY() - downRawY : panDy;
+                    if (up) track(e);
                     velocity.computeCurrentVelocity(1000);
-                    float dx = e.getRawX() - downRawX, dy = e.getRawY() - downRawY;
                     // Velocity in the parent's space, like the translation.
                     mounter.pan(id, up ? 2 : 3, dx / density, dy / density,
                             velocity.getXVelocity() / density, velocity.getYVelocity() / density,

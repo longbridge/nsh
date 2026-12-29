@@ -457,13 +457,15 @@ use super::{AppCrate, BuiltOnce, HACK_KEY, Link, Nsh, RootConfig, RustApp, binar
 
 /// An app's own `libnsh.so` links as nsh's prebuilt one does: the
 /// generated Android build script passes the same cdylib link arguments
-/// as `nsh-platform-android`'s, packed relocations among them.
+/// as `nsh-platform-android`'s, packed relocations among them. The gates of
+/// the link kit are the prebuilt library's alone.
 #[test]
 fn android_runtimes_link_as_nsh_s_own() {
     let link_args = |script: &str| -> Vec<String> {
         script
             .lines()
             .filter(|line| line.contains("cargo:rustc-link-arg-cdylib="))
+            .filter(|line| !line.contains("--defsym="))
             .map(|line| line.trim().to_owned())
             .collect()
     };
@@ -3752,6 +3754,33 @@ fn builds_go_to_cargo_target_dir_else_the_app_s_target() {
 }
 
 #[test]
+fn a_build_s_artifact_is_the_one_its_cargo_wrote() {
+    let (asked, own) = (PathBuf::from("/home/target"), PathBuf::from("/ws/target"));
+    let root = |held: &[&PathBuf], reported: Option<&PathBuf>| {
+        super::built_root(
+            asked.clone(),
+            own.clone(),
+            |root| held.iter().any(|h| *h == root),
+            |_| reported.cloned(),
+        )
+    };
+    // Cargo builds where it is asked to, and is not asked where that is.
+    let known = super::built_root(asked.clone(), own.clone(), |r| r == asked, |_| panic!());
+    assert_eq!(known, Ok(asked.clone()));
+    // One that ignores CARGO_TARGET_DIR leaves another cargo's artifact
+    // there: it is not this build's.
+    assert_eq!(root(&[&asked, &own], Some(&own)), Ok(own.clone()));
+    // One that does not, beside what such a cargo left in the workspace.
+    assert_eq!(root(&[&asked, &own], Some(&asked)), Ok(asked.clone()));
+    // Built elsewhere altogether, or where only its metadata is wrong.
+    let elsewhere = PathBuf::from("/cache/target");
+    assert_eq!(root(&[&elsewhere], Some(&elsewhere)), Ok(elsewhere.clone()));
+    assert_eq!(root(&[&own], Some(&asked)), Ok(own.clone()));
+    assert_eq!(root(&[&own], None), Ok(own.clone()));
+    assert_eq!(root(&[], Some(&asked)), Err(asked.clone()));
+}
+
+#[test]
 fn the_app_s_crates_say_where_nsh_comes_from() {
     let dir = std::env::temp_dir().join(format!("nsh-rust-versions-{}", std::process::id()));
     let checkout =
@@ -4823,6 +4852,39 @@ fn release_runners_build_with_fat_lto_and_no_symbols_in_a_profile_of_their_own()
     assert!(!manifest.contains("[profile.release]"), "{manifest}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+/// `--release` optimizes every program a development command runs the app in
+/// (#8807), except in a shared workspace, whose `dev` profile is optimized.
+#[test]
+fn release_hosts_build_with_release_unless_the_workspace_is_shared() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-dev-rel-{}", std::process::id()));
+    let mut app = app(&dir, &[("app-native", dir.join("native"))], None);
+    let build = |app: &RustApp, asked| app.development_build(asked, "the runner".into());
+    assert_eq!(build(&app, false), (false, "the runner".into()));
+    assert_eq!(
+        build(&app, true),
+        (true, "the runner (release build)".into())
+    );
+    app.shared = true;
+    assert_eq!(
+        build(&app, true),
+        (false, "the runner (release build)".into())
+    );
+}
+
+/// An optimized development library and a debug one never share a directory:
+/// the older of the two would not replace the other.
+#[test]
+fn an_optimized_android_development_library_has_its_own_directory() {
+    for rust in [false, true] {
+        for development in [false, true] {
+            assert_ne!(
+                super::android_runtime_dir(rust, true, development, true),
+                super::android_runtime_dir(rust, true, development, false)
+            );
+        }
+    }
+}
+
 #[test]
 fn a_development_session_links_the_android_library_without_the_runner_profile() {
     // `nsh run --target android`: rebuilt on every Rust change.
@@ -4840,20 +4902,23 @@ fn a_development_session_links_the_android_library_without_the_runner_profile() 
 #[test]
 fn a_development_session_writes_the_android_runtime_where_packaging_will_not() {
     assert_eq!(
-        super::android_runtime_dir(true, false, true),
+        super::android_runtime_dir(true, false, true, false),
         "android-rust-run"
     );
     assert_eq!(
-        super::android_runtime_dir(true, false, false),
+        super::android_runtime_dir(true, false, false, false),
         "android-rust-release"
     );
     assert_eq!(
-        super::android_runtime_dir(true, true, true),
+        super::android_runtime_dir(true, true, true, false),
         "android-rust-dev"
     );
-    assert_eq!(super::android_runtime_dir(false, true, true), "android-dev");
     assert_eq!(
-        super::android_runtime_dir(false, false, false),
+        super::android_runtime_dir(false, true, true, false),
+        "android-dev"
+    );
+    assert_eq!(
+        super::android_runtime_dir(false, false, false, false),
         "android-release"
     );
 }

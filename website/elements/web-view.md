@@ -56,7 +56,7 @@ A web view takes the props of a [view](./view.md) (it has no children) plus:
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
-| `src` | `web_view(url)` | `string` | | The URL of the page to show. |
+| `src` | `web_view(url)` | `string` | | The URL of the page to show. A `javascript:` address is no page: nothing loads and `onError` reports `ERR_ACCESS_DENIED`; run scripts with `injectJavaScript`. |
 | `html` | `web_view_html(html, base_url)`, `.html(html, base_url)` | `string` | | Inline HTML, shown instead of `src`. A new value loads the page again; to update a page in place, [send it messages](#messaging). |
 | `baseUrl` | `base_url` of `web_view_html` / `.html` | `string` | | What `html`'s relative links resolve against. It needs the same grant as a page there (`webview.hosts`); without it the HTML loads with no base URL and `onError` reports `ERR_ACCESS_DENIED`. |
 | `allowOrigin` | `.allow_origin(..)` | `string` | | One more origin this web view may show and navigate to besides `webview.hosts`, for an origin known only while the app runs (a server the user named): `scheme://host[:port]`, `http` or `https`, matched exactly (same scheme, host and port; never a subdomain). Needs `"runtimeOrigin": true` in [`capabilities.webview`](../docs/sandbox-and-capabilities.md#webview); another value is refused with a message. Set in the same render as `src`, it applies to it; changed later, from the next navigation. Other web views and the windows a page opens do not have it. |

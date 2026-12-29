@@ -2040,7 +2040,10 @@ pub trait Native: Send + Sync {
         options: DragOptions,
     ) -> Result<(), String> {
         let _ = (from, to, options);
-        Err("`dragAndHold` runs headless, on Linux, Windows and iOS for now".into())
+        Err(crate::failure::unsupported_here(
+            "dragAndHold",
+            "it runs headless, on Linux, macOS, Windows, iOS and Android for now",
+        ))
     }
     /// Drops local files (`file:` URLs) at `at`, as a file manager's drag
     /// does.
@@ -2051,7 +2054,10 @@ pub trait Native: Send + Sync {
     /// Lets go of the button [`Native::drag_and_hold`] holds, at `at`.
     fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
         let _ = at;
-        Err("`drop` runs headless, on Linux, Windows and iOS for now".into())
+        Err(crate::failure::unsupported_here(
+            "drop",
+            "it runs headless, on Linux, macOS, Windows, iOS and Android for now",
+        ))
     }
     /// Holds modifier keys down (`down`) or lets go of them: the presses,
     /// drags and hovers until then carry them. One that cannot refuses it.
@@ -2434,6 +2440,16 @@ fn is_still(settled: Option<u64>, activity: Activity, changing: bool) -> bool {
         && !changing
 }
 
+/// Active pointer owned by [`Agent::drag_and_hold`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HeldPointer {
+    at: Point<Points>,
+    /// Remaining milliseconds of the velocity window that a moving held drag
+    /// must rest through before lifting under a paused manual clock so it
+    /// releases at rest with zero velocity. Zero for stationary holds.
+    rest_ms: u64,
+}
+
 /// Takes test steps on a host's app ([`Model`], [`Native`]).
 pub struct Agent {
     scene: std::sync::Arc<dyn Scene>,
@@ -2441,7 +2457,7 @@ pub struct Agent {
     /// The window's size the scene was told last.
     viewport: Mutex<Option<Size<Points>>>,
     /// Where a `dragAndHold` left the pointer down.
-    held: Mutex<Option<Point<Points>>>,
+    held: Mutex<Option<HeldPointer>>,
     /// The batches the app had applied when a step last ended with it quiet
     /// ([`Agent::settled`]): a step that looks for a view next finds the app
     /// as quiet as it left it when no batch came since.
@@ -2597,7 +2613,7 @@ impl Agent {
                 done(self.check())
             }
             TestStep::Clock { change } => {
-                done(self.scene.move_clock(change).and_then(|()| self.settled()))
+                done(self.advance_clock(change).and_then(|()| self.settled()))
             }
             TestStep::WaitFor {
                 selector,
@@ -3462,10 +3478,22 @@ impl Agent {
             s.spawn(|| self.native.long_press(at, hold));
             std::thread::sleep(LANDING);
             let ms = hold.saturating_sub(LANDING).as_millis() as u64;
-            self.scene
-                .move_clock(nsh_dev::protocol::ClockChange::RunFor { ms })
+            self.advance_clock(nsh_dev::protocol::ClockChange::RunFor { ms })
         });
         moved.and_then(|()| self.settled())
+    }
+
+    /// Moves the app's manual clock and deducts elapsed app time from any
+    /// active held drag's remaining rest window.
+    fn advance_clock(&self, change: nsh_dev::protocol::ClockChange) -> Result<(), String> {
+        self.scene.move_clock(change)?;
+        if let nsh_dev::protocol::ClockChange::RunFor { ms }
+        | nsh_dev::protocol::ClockChange::FastForward { ms } = change
+            && let Some(held) = self.held.lock().unwrap().as_mut()
+        {
+            held.rest_ms = held.rest_ms.saturating_sub(ms);
+        }
+        Ok(())
     }
 
     /// Plays a gesture, which takes the platform some frames. While a test
@@ -3480,8 +3508,7 @@ impl Agent {
         let mut move_to = |now: Instant| {
             let ms = now.saturating_duration_since(at).as_millis() as u64;
             at += Duration::from_millis(ms);
-            self.scene
-                .move_clock(nsh_dev::protocol::ClockChange::RunFor { ms })
+            self.advance_clock(nsh_dev::protocol::ClockChange::RunFor { ms })
         };
         std::thread::scope(|s| {
             let gesture = s.spawn(|| (gesture(), Instant::now()));
@@ -3675,18 +3702,41 @@ impl Agent {
         y: f32,
         options: DragOptions,
     ) -> Result<(), String> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         self.release_held()?;
         let (_, at) = self.find(selector, "view", PickTarget::View)?;
         let to = Point::new(at.x + Points(x), at.y + Points(y));
-        self.play(|| self.native.drag_and_hold(at, to, options))??;
-        *self.held.lock().unwrap() = Some(to);
+        let held_down = AtomicBool::new(false);
+        let played = self.play(|| {
+            self.native.drag_and_hold(at, to, options)?;
+            held_down.store(true, Ordering::Release);
+            Ok::<(), String>(())
+        });
+        if held_down.load(Ordering::Acquire) {
+            let rest_ms = if to == at {
+                0
+            } else {
+                nsh_core::input::VELOCITY_WINDOW as u64
+            };
+            *self.held.lock().unwrap() = Some(HeldPointer { at: to, rest_ms });
+        }
+        played??;
         self.settled()
     }
 
     /// Clearing the owner follows a successful Up; a failed release can be retried.
     fn release_held(&self) -> Result<bool, String> {
         let mut held = self.held.lock().unwrap();
-        let Some(at) = *held else { return Ok(false) };
+        let Some(state) = held.as_mut() else {
+            return Ok(false);
+        };
+        if self.scene.clock_held() && state.rest_ms > 0 {
+            self.scene
+                .move_clock(nsh_dev::protocol::ClockChange::RunFor { ms: state.rest_ms })?;
+            state.rest_ms = 0;
+        }
+        let at = state.at;
         self.native.drop_at(at)?;
         *held = None;
         Ok(true)
@@ -3769,8 +3819,7 @@ impl Agent {
     fn next_frame(&self, seen: u64, left: Duration) -> Result<Duration, String> {
         // Whole milliseconds, one at least: the wait's time runs out.
         let ms = left.min(FRAME).as_millis().max(1) as u64;
-        self.scene
-            .move_clock(nsh_dev::protocol::ClockChange::RunFor { ms })?;
+        self.advance_clock(nsh_dev::protocol::ClockChange::RunFor { ms })?;
         self.scene.wait_for_batch(seen, FRAME_LOOK);
         Ok(Duration::from_millis(ms))
     }

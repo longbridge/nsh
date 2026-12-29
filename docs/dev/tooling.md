@@ -103,6 +103,7 @@ are part of the command's contract (`website/docs/cli.md`): add codes, never ren
 NSH-generated declarations, runner workspaces, tests and default build/package outputs live under `.nsh/`.
 Default bundles and packages are `.nsh/out/`; `--out` still overrides that location. Cargo keeps its normal
 `target/` cache and existing `CARGO_TARGET_DIR` behavior. NSH does not add Cargo configuration to relocate it.
+Packaging removes earlier output only through `nsh-cli`'s `output_dir.rs`, which stays inside the output directory.
 Existing directories are never deleted automatically. Follow the CoC project constraint in `AGENTS.md`.
 
 ## Output
@@ -132,6 +133,9 @@ step, the details only when something fails. Every command prints through it:
   `• Mac Catalyst connected, build 1`, and a host that cannot run the app as one `warn` line
   (`warn Android Emulator: its host has no gallery/native (it was built for another app): nsh run examples/gallery-rs
   --target android installs this app's host`; "Dev server" below).
+- Text from hosts (device names, log lines, why a step failed) is made fit for a terminal as the dev server receives it
+  (`crates/nsh-dev/src/terminal.rs`): lines, tabs and an app's colors stay, other control sequences go. Log lines and
+  the test results pass through it as well, since they quote what apps show. What a test's query gives stays exact.
 - Verbose (`-v` / `--verbose` on any command, or `NSH_VERBOSE=1`; an app's headless runner forwards its debug lines then): no spinner,
   and everything as it comes: every log line with its level and target, cargo's and the hosts' output.
 
@@ -526,12 +530,17 @@ views that report it:
   display frame (or the longest `pause`) per tick and the app's time between steps (`Headless.touch_at`, a `wait`).
   Native agents reject it for now.
   On a real target `TestStep::DragAndHold` / `Drop` reach `Native::drag_and_hold` / `drop_at`
-  (Linux with default timing, and iOS). `DragOptions.hold` is total milliseconds before movement, 100 by default;
+  (Linux and Windows with default timing; macOS, iOS and Android with custom timing too). `DragOptions.hold` is total
+  milliseconds before movement, 100 by default;
   optional `TestStep::hold_ms` keeps old messages unchanged when omitted. Rust callers pass
   `nsh_testing::DragOptions` (`hold: Option<Duration>`) to `Headless::drag` / `drag_and_hold` and `Native::drag` /
-  `drag_and_hold`. Headless and iOS honour custom timing; other agents refuse custom timing
-  (`agent::refuse_custom_drag`) before putting a new pointer down. The headless hold advances display frames and dispatches the
-  press's long-press deadline from the original down. iOS keeps its synthesized finger down until `drop_at`,
+  `drag_and_hold`. Headless, macOS, iOS and Android honour custom timing; other agents refuse custom timing
+  (`agent::refuse_custom_drag`) before putting a new pointer down, and targets without `dragAndHold` reject with
+  `ERR_NSH_TEST_UNSUPPORTED` (`Native::drop_at`'s default uses the same code). The headless hold advances display
+  frames and dispatches the
+  press's long-press deadline from the original down; stationary zero-displacement holds stay on pointer down without
+  sending a synthetic move. Headless adds release rest only to a moved drag, never to a stationary hold.
+  iOS keeps its synthesized finger down until `drop_at`,
   which lifts it at rest, as a finger held still does: a gesture it moved ends with no speed left. On iOS a drag that
   starts at the screen's edge comes in over it, so screen edge pans and the system back swipe see it as a real one.
   The agent owns the held endpoint, and a following drag or close releases it.
@@ -763,9 +772,10 @@ Only the engine of a test file serves it: an app's bundle cannot import it (the 
   own (`StubNetwork` from `options.network`, or `UreqNetwork` for `"live"`, behind a `RecordingNetwork` for
   `app.requests()`; `EngineConfig::refuse_connections` set to `failure::refuse_connections` unless `"live"`, so `net`
   sockets and both WebSocket APIs fail with `ERR_NSH_TEST_NETWORK` after their capability checks, as `System::
-  check_connection` says; `MemoryStorage` seeded with `options.storage`; the viewport, safe area, color scheme, locale,
-  reduced motion and OS), on a blocking thread; `App`'s async methods are the driver's steps, run there too, and its
-  synchronous ones (`texts`, `shows`, `value`) read the screen after `catch_up`. A route's JS function stays on the
+  check_connection` says; `MemoryStorage` seeded with `options.storage`; a `DataDir` (`data_dir.rs`) as
+  `EngineConfig::data_dir`, but on the web, which `Headless` keeps until its engine stopped; the viewport, safe area,
+  color scheme, locale, reduced motion and OS), on a blocking thread; `App`'s async methods are the driver's steps, run
+  there too, and its synchronous ones (`texts`, `shows`, `value`) read the screen after `catch_up`. A route's JS function stays on the
   VM: its `StubHandler` sends the request and its `StubReply` over a channel (`RouteServer`), and `serve` answers them
   while the step that is waiting on the blocking thread runs (`open`, each step, `waitUntil`), so a request made in a
   step is answered within it, when its function answers within 2 s (`ANSWER_WAIT`, the headless driver's own limit). The
@@ -937,7 +947,9 @@ setup). So the steps see the views the app made, and a row far down a long list 
 in a development session sees reloads: `Model::engine_started` gives a restarted engine a fresh `Screen` that keeps
 the viewport and system bar (`Screen::restarted`). It keeps the latest 64 errors for the next step (`KEPT_ERRORS`),
 since no step may look for hours. The macOS (AppKit), Linux (GTK), Windows, GPUI, iOS and Android hosts take attached
-steps. The others say `attach: false` and are listed as taking none; the web page's hello has no `attach`. The cost is
+steps. A GPUI app that embeds an `AppView` takes them in the view, with the view's own coordinates, viewport and
+screenshot, and leaves the host's window as it is ([gpui.md](gpui.md#checking-a-change-nsh-test---target-gpui)).
+The others say `attach: false` and are listed as taking none; the web page's hello has no `attach`. The cost is
 the model's: each batch applied to a `Screen` once more on the main thread (on Android, on the engine thread), in
 development hosts only.
 
@@ -1455,8 +1467,9 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
   `nsh.lock` and the app crate's `[dependencies]` (`cargo_toml.rs`), restoring them on error. `platform_program`
   builds a platform nshm's `nsh-platform-<name>` from a copy in the app's `.nsh/platforms/<name>` (so Cargo writes
   nothing into the shared installation), as a workspace of its own (`own_workspace`: a Rust app's `Cargo.toml` is a
-  workspace root above the copy, and a published crate's manifest has no `[workspace]`); `platforms::dispatch` tries
-  it before `PATH`.
+  workspace root above the copy, and a published crate's manifest has no `[workspace]`). The program's path is the
+  one Cargo's build messages report, wherever `CARGO_TARGET_DIR` or its configuration put it.
+  `platforms::dispatch` tries it before `PATH`.
 - `"targets"` (an app's entries only; `manifest.rs` refuses them in an nshm's, `check_targets` on a TSX nshm) lists
   the `platform.os` names a Rust nshm is linked for. Resolution and `nsh.lock` ignore it. `main.rs` passes the
   command's target (`run::Target::os`, `PackageTarget::asset_target`, this machine's for a headless `nsh test`,
@@ -1622,11 +1635,12 @@ and terminal development hosts of its machine. The components the same on every 
 `NSH_DIST_NO_WEB` and leaves them out (the NDK has no arm64 Linux toolchain either). Each run checks that the packaged CLI makes and bundles a new app, and archives `dist/nsh` as one
 directory `nsh/` in `nsh-<platform>.tar.gz` (`.zip` on Windows) with the CLI and that machine's runtime only. The
 embedding SDKs are archives of their own (`nsh-embed-ios.zip`, `nsh-embed-android.zip`), and `nsh component pack`
-moves every other runtime into its component's archive (`nsh-android.tar.gz`, `nsh-android-symbols.tar.gz` and
+moves every other runtime into its component's archive (`nsh-android.tar.gz`, `nsh-android-link-kit.tar.gz`, `nsh-android-symbols.tar.gz` and
 `nsh-web.tar.gz` from x86_64 Linux's build, `nsh-ios-macos-arm64.tar.gz`, `nsh-ios-macos-x86_64.tar.gz`, `nsh-gpui-<platform>.tar.gz`,
 `nsh-tui-<platform>.tar.gz`), each with a `.sha256`.
 The release builds them with thin LTO over 16 codegen units (`CARGO_PROFILE_RELEASE_*` in the workflow) rather than
-the profile's fat LTO over one, which linked each executable single-threaded for up to 25 minutes; `web` keeps fat LTO.
+the profile's fat LTO over one, which linked each executable single-threaded for up to 25 minutes; `web` and Android's release library, whose link kit needs the one object it leaves
+(`cargo_lib_with_kit`), keep fat LTO.
 `xtask dist` strips the executables it copies (`copy_executable`: about a sixth of each), after the build rather
 than with the profile's `strip`, so the release builds a checkout keeps for profiling stay as they are. Asset
 names carry no version, so `releases/latest/download/<asset>` always resolves; the installers and package managers

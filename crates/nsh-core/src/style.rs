@@ -2618,8 +2618,8 @@ style_keys! {
     AlignContent = "alignContent": Layout "Distribute",
     Width = "width": Layout "DimensionValue | \"min-content\" | \"max-content\" | \"fit-content\"",
     Height = "height": Layout "DimensionValue | \"min-content\" | \"max-content\" | \"fit-content\"",
-    MinWidth = "minWidth": Layout "LengthValue",
-    MinHeight = "minHeight": Layout "LengthValue",
+    MinWidth = "minWidth": Layout "DimensionValue" "Default 0; `\"auto\"` is CSS's automatic minimum, which keeps a flex item from shrinking below its content's smallest size.",
+    MinHeight = "minHeight": Layout "DimensionValue" "Default 0; `\"auto\"` is CSS's automatic minimum, which keeps a flex item from shrinking below its content's smallest size.",
     MaxWidth = "maxWidth": Layout "LengthValue",
     MaxHeight = "maxHeight": Layout "LengthValue",
     AspectRatio = "aspectRatio": Layout "number | \"auto\" | `${number}/${number}` | `${number} / ${number}`" "Width over height: a number (`1.5`) or CSS's ratio (`\"16 / 9\"`); `\"auto\"` is none.",
@@ -2992,6 +2992,18 @@ impl std::hash::Hash for PropertyValue {
         fn raw(length: taffy::CompactLength) -> (usize, u32) {
             (length.tag(), length.value().to_bits())
         }
+        /// A grid line or span: its kind, number and name.
+        fn placement<H: std::hash::Hasher>(p: &taffy::GridPlacement<String>, state: &mut H) {
+            use taffy::GridPlacement as P;
+            discriminant(p).hash(state);
+            match p {
+                P::Auto => {}
+                P::Line(line) => line.as_i16().hash(state),
+                P::Span(tracks) => tracks.hash(state),
+                P::NamedLine(name, n) => (name, n).hash(state),
+                P::NamedSpan(name, n) => (name, n).hash(state),
+            }
+        }
         discriminant(self).hash(state);
         match self {
             V::Default | V::CurrentColor => {}
@@ -3082,8 +3094,11 @@ impl std::hash::Hash for PropertyValue {
             V::GridTemplate(t) => t.0.0.len().hash(state),
             V::GridTracks(l) => l.len().hash(state),
             V::GridAutoFlow(f) => discriminant(f).hash(state),
-            V::GridLine(l) => (discriminant(&l.start), discriminant(&l.end)).hash(state),
-            V::GridPlacement(p) => discriminant(p).hash(state),
+            V::GridLine(l) => {
+                placement(&l.start, state);
+                placement(&l.end, state);
+            }
+            V::GridPlacement(p) => placement(p, state),
         }
     }
 }
@@ -6014,6 +6029,29 @@ mod tests {
         );
         assert_eq!(a, b);
         assert_eq!(hash(&a), hash(&b));
+        // The lines and spans of a grid item differ in their number or name.
+        let lines = [
+            "auto",
+            "2",
+            "3",
+            "-2",
+            "span 2",
+            "span 3",
+            "2 / 4",
+            "2 / 5",
+            "2 / span 2",
+            "a",
+            "b",
+            "a 2",
+            "span a",
+            "span a 2",
+            "span b",
+        ];
+        let hashes = lines
+            .map(|v| hash(&StyleKey::GridRow.parse_value(StyleValue::Str(v)).unwrap()))
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(hashes.len(), lines.len());
     }
 
     #[test]
@@ -6039,6 +6077,24 @@ mod tests {
             StyleKey::Top.parse_value(StyleValue::Str("auto"))
         );
         assert!(StyleKey::Padding.length_value(Length::Auto).is_err());
+    }
+
+    /// A key that takes `"auto"` says so in its TypeScript type.
+    #[test]
+    fn keys_that_take_auto_are_declared_with_it() {
+        let undeclared: Vec<_> = STYLE_TYPES
+            .iter()
+            .filter(|t| {
+                let key = StyleKey::parse(t.name).unwrap();
+                key.parse_value(StyleValue::Str("auto")).is_ok()
+                    && !["\"auto\"", "DimensionValue", "string"]
+                        .iter()
+                        .any(|ty| t.ts.contains(ty))
+            })
+            .map(|t| t.name)
+            .collect();
+        // CSS has no `auto` maximum: it is read as none, but not declared.
+        assert_eq!(undeclared, ["maxWidth", "maxHeight"]);
     }
 
     #[test]

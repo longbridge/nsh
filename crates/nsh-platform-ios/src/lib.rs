@@ -80,6 +80,7 @@ mod input;
 mod interaction;
 mod keyboard;
 mod keymap;
+mod main_menu;
 mod mount;
 mod native_view;
 mod navigation;

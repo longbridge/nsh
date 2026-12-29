@@ -88,7 +88,7 @@ pub(crate) use crates::*;
 pub(crate) use features::*;
 use hack::*;
 pub(crate) use prebuild::*;
-pub(crate) use vendor::{cargo_command, go_offline};
+pub(crate) use vendor::{cargo_command, go_offline, is_offline};
 pub(crate) use workspace::*;
 
 /// The function `#[native_module]` makes at the root of the app's crate
@@ -129,9 +129,10 @@ static PREBUILDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 static RUNTIMES: std::sync::Mutex<Vec<(crate::runtime::Platform, bool, Option<String>)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Set by `nsh run --release`: the development host is an optimized
-/// (`--release`) build too, so what the session shows runs at the speed
-/// the app ships at ([`RustApp::host`]).
+/// Set by `nsh run --release` and `nsh test --release`: the development
+/// hosts and the headless runner are optimized (`--release`) builds too, so
+/// what the session shows or a test measures runs at the speed the app ships
+/// at ([`RustApp::development_build`]).
 static RELEASE_HOSTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The Rust nshm each app described by this command links through Cargo
@@ -624,7 +625,7 @@ impl RustApp {
             };
             if let Some(cross_cache) = cross_cache {
                 let profile = if via_host.is_some() {
-                    if RELEASE_HOSTS.load(std::sync::atomic::Ordering::Relaxed) && !self.shared {
+                    if release_hosts() && !self.shared {
                         "release"
                     } else {
                         "debug"
@@ -669,13 +670,15 @@ impl RustApp {
 
     /// The app's headless runner (`nsh test`), built for this machine.
     pub(crate) fn test_runner(&self) -> anyhow::Result<PathBuf> {
+        let what = format!("the headless runner of {}", self.packages());
+        let (release, what) = self.development_build(release_hosts(), what);
         self.build(
             &self.workspace,
             &self.bin("test"),
             None,
-            false,
+            release,
             &[],
-            &format!("the headless runner of {}", self.packages()),
+            &what,
         )
     }
 
