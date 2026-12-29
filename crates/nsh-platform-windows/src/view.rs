@@ -1130,6 +1130,8 @@ impl NshView {
     /// or not a child of `parent`). Detaches it from its old parent first.
     pub(crate) fn insert_before(&self, parent: &NshView, before: Option<&NshView>) {
         bump_state_stamp();
+        // Put again where it is, as when a list is sorted, it does not move.
+        let moves = !std::ptr::eq(self.0.parent.borrow().as_ptr(), Rc::as_ptr(&parent.0));
         let old_root = self.attached_root_node();
         let new_root = parent.attached_root_node();
         let new_root_id = new_root.as_ref().map(|n| n.state.borrow().id);
@@ -1182,6 +1184,9 @@ impl NshView {
         }
         self.0.detached_from.set(None);
         *self.0.parent.borrow_mut() = Rc::downgrade(&parent.0);
+        if moves && self.state().leaves_with.get() != 0 {
+            crate::transition::moved_elsewhere();
+        }
         let mut children = parent.0.children.borrow_mut();
         let at = before
             .and_then(|b| children.iter().position(|c| c == b))
