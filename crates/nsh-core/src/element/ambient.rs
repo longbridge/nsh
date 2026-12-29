@@ -1063,8 +1063,10 @@ pub(crate) fn save_dialog(
 /// iOS (`UIDocumentPickerViewController` for exporting) and Android
 /// (`ACTION_CREATE_DOCUMENT`), whose save panels hand out no path to write
 /// to. To await in a task: `Ok(true)` once the copy is whole, `Ok(false)`
-/// when the user cancelled, the error when it could not be made. The file
-/// stays the app's: it is kept until this answers, and may then be deleted.
+/// when the user cancelled, the error when it could not be made. A document
+/// made for a copy that failed goes again; one of the user's, chosen to be
+/// overwritten, does not. The file stays the app's: it is kept until this
+/// answers, and may then be deleted.
 /// Elsewhere it fails at once: a desktop app asks for a destination with
 /// [`crate::file_dialog::FileDialog::save_file`] and writes there itself.
 pub fn export_file(path: impl Into<PathBuf>) -> Answer<Result<bool, String>> {
@@ -1078,7 +1080,7 @@ pub fn export_file(path: impl Into<PathBuf>) -> Answer<Result<bool, String>> {
 /// (GPUI's `open_with_system`), to await in a task or drop: `Ok` once it
 /// opened, the error when it did not (no app for it, a relative path, a
 /// platform that opens no local paths). iOS shows a file in Quick Look, over
-/// the app. [`open_url`] opens no `file:` URLs; this is their way.
+/// the app, and answers once it is there. [`open_url`] opens no `file:` URLs; this is their way.
 pub fn open_path(path: impl Into<PathBuf>) -> Answer<Result<(), String>> {
     file_request(
         crate::file_dialog::FileRequest::OpenPath(path.into()),

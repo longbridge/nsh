@@ -592,11 +592,21 @@ final class SystemUi {
         }
     }
 
+    /** The packages of the apps that take {@code intent}, those this app may know of (its manifest's {@code queries}). */
+    private static java.util.List<String> takers(Context context, android.content.Intent intent) {
+        java.util.List<String> packages = new java.util.ArrayList<>();
+        for (android.content.pm.ResolveInfo app : context.getPackageManager().queryIntentActivities(intent,
+                android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)) {
+            packages.add(app.activityInfo.packageName);
+        }
+        return packages;
+    }
+
     /**
      * {@code openPath}: opens the file at {@code path} with the app Android resolves for it, as a
      * {@code content:} URI the app's {@link FilesProvider} serves (a {@code file:} URI would not
      * leave the app). Whether an app took it: false when there is no regular file, the provider
-     * will not serve it, or none handles any of its {@link FilesProvider#viewTypesOf types}.
+     * will not serve it, or none shows any of its {@link ViewTypes#of types}.
      */
     static boolean openPath(Context context, String path) {
         java.io.File file = new java.io.File(path);
@@ -606,11 +616,12 @@ final class SystemUi {
         // already been launched (the caller could not handle that failure).
         if (uri == null || !file.isFile()) return false;
         Activity activity = activity(context);
-        for (String type : FilesProvider.viewTypesOf(context, file)) {
+        for (String type : ViewTypes.of(FilesProvider.typeOf(context, file), FilesProvider.isText(file))) {
             android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_VIEW);
             intent.setDataAndType(uri, type);
             intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
             if (activity == null) intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (ViewTypes.shownByNone(type, takers(context, intent))) continue;
             try {
                 (activity != null ? activity : context).startActivity(intent);
                 return true;

@@ -27,7 +27,7 @@ use nsh_core::{
 };
 use nsh_engine::EngineControl;
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
+    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Allocated, Retained},
     runtime::{AnyClass, AnyObject},
 };
@@ -420,11 +420,11 @@ unsafe fn present_documents(
         delegate
     };
     SHOWN_DOCUMENTS.with_borrow_mut(|shown| shown.push(delegate.clone()));
-    crate::presenting::present_settled(
-        view.retain(),
-        picker,
-        Box::new(move || delegate.refuse(NOT_SHOWN)),
-    );
+    crate::presenting::present_settled(view, picker, move |shown| {
+        if !shown {
+            delegate.refuse(NOT_SHOWN);
+        }
+    });
 }
 
 /// Shows the document picker over `view`'s window for file request `id`, for

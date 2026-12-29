@@ -7,7 +7,7 @@
 use std::{cell::RefCell, path::Path, sync::OnceLock};
 
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
+    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
     runtime::{AnyClass, AnyObject},
 };
@@ -73,16 +73,38 @@ impl Preview {
     }
 }
 
-/// Shows the file at `path` over `view`'s window; the error when it cannot.
-pub(crate) fn open(path: &Path, view: &UIView) -> Result<(), String> {
+const NOT_SHOWN: &str = "the file preview cannot be shown";
+
+/// Shows the file at `path` over `view`'s window. `answer` hears once: when
+/// it shows, or why it does not.
+pub(crate) fn open(path: &Path, view: &UIView, answer: impl FnOnce(Result<(), String>) + 'static) {
+    let (preview, controller) = match make(path, MainThreadMarker::from(view)) {
+        Ok(made) => made,
+        Err(error) => return answer(Err(error)),
+    };
+    SHOWN.with_borrow_mut(|shown| shown.push(preview.clone()));
+    crate::presenting::present_settled(view, controller, move |shown| {
+        if shown {
+            return answer(Ok(()));
+        }
+        log::warn!("{NOT_SHOWN}");
+        preview.forget();
+        answer(Err(NOT_SHOWN.to_owned()));
+    });
+}
+
+/// The preview of the file at `path`, and its data source.
+fn make(
+    path: &Path,
+    mtm: MainThreadMarker,
+) -> Result<(Retained<Preview>, Retained<UIViewController>), String> {
     if !path.is_file() {
         return Err(format!("`{}` is no file", path.display()));
     }
-    let mtm = MainThreadMarker::from(view);
     let class = quick_look()
         .then(|| AnyClass::get(c"QLPreviewController"))
         .flatten()
-        .ok_or("the file preview cannot be shown")?;
+        .ok_or(NOT_SHOWN)?;
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     let preview = Preview::alloc(mtm).set_ivars(PreviewIvars { url });
     // SAFETY: `NSObject`'s initializer.
@@ -96,14 +118,5 @@ pub(crate) fn open(path: &Path, view: &UIView) -> Result<(), String> {
         Retained::cast_unchecked(controller)
     };
     controller.setOverrideUserInterfaceStyle(crate::system::appearance());
-    SHOWN.with_borrow_mut(|shown| shown.push(preview.clone()));
-    crate::presenting::present_settled(
-        view.retain(),
-        controller,
-        Box::new(move || {
-            log::warn!("the file preview cannot be shown");
-            preview.forget();
-        }),
-    );
-    Ok(())
+    Ok((preview, controller))
 }

@@ -3050,15 +3050,18 @@ impl Mounter {
                     crate::picker::export_path(request_id, path, native.view(), &self.control);
                 }
                 nsh_core::file_dialog::FileRequest::OpenPath(path) => {
-                    let answer = match crate::preview::open(&path, native.view()) {
-                        Ok(()) => nsh_core::EventPayload::file_answer(request_id, Vec::new()),
-                        Err(error) => nsh_core::EventPayload::file_failed(request_id, error),
-                    };
-                    self.control.dispatch_event(
-                        nsh_core::ROOT_ID,
-                        nsh_core::EventKind::FileRequest,
-                        answer,
-                    );
+                    let control = self.control.clone();
+                    crate::preview::open(&path, native.view(), move |opened| {
+                        let answer = match opened {
+                            Ok(()) => nsh_core::EventPayload::file_answer(request_id, Vec::new()),
+                            Err(error) => nsh_core::EventPayload::file_failed(request_id, error),
+                        };
+                        control.dispatch_event(
+                            nsh_core::ROOT_ID,
+                            nsh_core::EventKind::FileRequest,
+                            answer,
+                        );
+                    });
                 }
                 _ => self.control.dispatch_event(
                     nsh_core::ROOT_ID,
@@ -10934,6 +10937,8 @@ mod tests {
     #[test]
     #[ignore = "requires a UIKit main-thread harness"]
     fn context_menu_preview_refreshes_on_text_size_image_and_stops_on_dismiss() {
+        use std::sync::Arc;
+
         use dispatch2::MainThreadBound;
         use nsh_core::{
             AttributedText, Bounds, ImageOptions, ImageSource, MountBatch, ResizeMode,
@@ -10941,7 +10946,6 @@ mod tests {
         };
         use objc2::msg_send;
         use objc2_ui_kit::UIWindow;
-        use std::sync::Arc;
 
         struct NoopSink;
         impl nsh_engine::MountSink for NoopSink {

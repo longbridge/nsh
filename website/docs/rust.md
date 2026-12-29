@@ -238,9 +238,11 @@ where a copy goes (`UIDocumentPickerViewController`, `ACTION_CREATE_DOCUMENT`), 
 answers `Ok(true)` once the copy is written and `Ok(false)` when the user cancels. The
 app's own file stays the app's to delete. `open_file()`, `open_files()`, `open_folder()`
 and `open_path` work there too: `open_path` shows the file in Quick Look on iOS and in
-the user's viewer on Android (which reads the app's cache and files directories). Text
-no app opens under its own type (source code, a config file) opens as plain text on
-Android; any other file no app opens answers an error.
+the user's viewer on Android (which reads the app's cache and files directories), and
+answers once it shows. Text no app opens under its own type (source code, a config file)
+opens as plain text on Android; any other file no app opens answers an error. A document
+the user chooses to overwrite is never deleted, and stays as it was when the app's file is
+gone by then.
 
 ```rust
 use nsh_core::prelude::*;

@@ -69,7 +69,7 @@ final class Picker {
         /** Path requests copy to cache instead of returning bytes. */
         Mounter paths;
         boolean folders;
-        /** The app's own file to hand out ({@link #write}), in place of a pick; null: none. */
+        /** The app's own file to hand out ({@link FileExport}), in place of a pick; null: none. */
         String export;
         /** The extensions a pick of files offers; none: any file. */
         String[] extensions = new String[0];
@@ -169,6 +169,7 @@ final class Picker {
     public static final class Results extends android.app.Fragment {
         private static final String EXPORT_CODES = "com.longbridge.nsh.exportCodes";
         private static final String EXPORT_PATHS = "com.longbridge.nsh.exportPaths";
+        private static final String EXPORT_TIMES = "com.longbridge.nsh.exportTimes";
 
         private final android.util.SparseArray<Request> pending = new android.util.SparseArray<>();
         /**
@@ -176,6 +177,8 @@ final class Picker {
          * user made is written even when the system took the activity, or the process, away behind the picker.
          */
         private final android.util.SparseArray<String> exports = new android.util.SparseArray<>();
+        /** When each of those pickers was shown ({@link FileExport#made}). */
+        private final android.util.SparseLongArray exported = new android.util.SparseLongArray();
         private int next = 0x4e00;
 
         @Override
@@ -184,9 +187,11 @@ final class Picker {
             setRetainInstance(true);
             int[] codes = state != null ? state.getIntArray(EXPORT_CODES) : null;
             String[] paths = state != null ? state.getStringArray(EXPORT_PATHS) : null;
-            if (codes == null || paths == null) return;
-            for (int i = 0; i < codes.length && i < paths.length; i++) {
+            long[] times = state != null ? state.getLongArray(EXPORT_TIMES) : null;
+            if (codes == null || paths == null || times == null) return;
+            for (int i = 0; i < codes.length && i < paths.length && i < times.length; i++) {
                 exports.put(codes[i], paths[i]);
+                exported.put(codes[i], times[i]);
                 next = Math.max(next, codes[i] + 1);
             }
         }
@@ -196,25 +201,32 @@ final class Picker {
             super.onSaveInstanceState(state);
             int[] codes = new int[exports.size()];
             String[] paths = new String[codes.length];
+            long[] times = new long[codes.length];
             for (int i = 0; i < codes.length; i++) {
                 codes[i] = exports.keyAt(i);
                 paths[i] = exports.valueAt(i);
+                times[i] = exported.get(codes[i]);
             }
             state.putIntArray(EXPORT_CODES, codes);
             state.putStringArray(EXPORT_PATHS, paths);
+            state.putLongArray(EXPORT_TIMES, times);
         }
 
         void start(Intent intent, Request request) {
             int code = next++;
             if (next > 0x4eff) next = 0x4e00;
             pending.put(code, request);
-            if (request.export != null) exports.put(code, request.export);
+            if (request.export != null) {
+                exports.put(code, request.export);
+                exported.put(code, System.currentTimeMillis());
+            }
             try {
                 startActivityForResult(intent, code);
             } catch (RuntimeException e) {
                 Log.w(TAG, "cannot show the photo picker", e);
                 pending.remove(code);
                 exports.remove(code);
+                exported.delete(code);
                 answerNothing(request, "cannot show the document picker");
             }
         }
@@ -226,9 +238,11 @@ final class Picker {
             if (export != null) {
                 pending.remove(code);
                 exports.remove(code);
+                long shown = exported.get(code);
+                exported.delete(code);
                 Uri to = result == Activity.RESULT_OK && data != null ? data.getData() : null;
                 ContentResolver resolver = getActivity().getApplicationContext().getContentResolver();
-                new Thread(() -> write(resolver, new java.io.File(export), to, request), "nsh-picker").start();
+                new Thread(() -> write(resolver, new java.io.File(export), to, shown, request), "nsh-picker").start();
                 return;
             }
             if (request == null) {
@@ -330,45 +344,81 @@ final class Picker {
     }
 
     /**
-     * Copies the app's file {@code from} into {@code to}, the document the user made for it (null: cancelled), and
-     * answers {@code request} (null: whoever asked is gone). A document that could not be written is taken back, rather
-     * than left empty or cut short where the user saves things.
+     * Copies the app's file {@code from} into {@code to}, the document the user chose for it in the picker shown at
+     * {@code shown} (null: cancelled), and answers {@code request} (null: whoever asked is gone).
      */
-    private static void write(ContentResolver resolver, java.io.File from, Uri to, Request request) {
+    private static void write(ContentResolver resolver, java.io.File from, Uri to, long shown, Request request) {
         List<String> written = new ArrayList<>();
         String error = null;
         if (to != null) {
-            try (InputStream in = new java.io.FileInputStream(from); java.io.OutputStream out = truncated(resolver, to)) {
-                byte[] buffer = new byte[64 * 1024];
-                for (int n; (n = in.read(buffer)) != -1; ) out.write(buffer, 0, n);
+            try {
+                FileExport.copy(from, new Document(resolver, to, shown));
                 written.add(from.getAbsolutePath());
             } catch (Exception e) {
                 Log.w(TAG, "cannot write the document", e);
                 error = "cannot write the document: " + e.getMessage();
             }
-            if (error != null) {
-                written.clear();
-                try {
-                    android.provider.DocumentsContract.deleteDocument(resolver, to);
-                } catch (Exception e) {
-                    Log.w(TAG, "cannot take the document back", e);
-                }
-            }
         }
         if (request != null) answerPaths(request, written, error);
     }
 
-    /** A stream that replaces what is in the document (one the user chose to overwrite may be longer). */
-    private static java.io.OutputStream truncated(ContentResolver resolver, Uri to) throws java.io.IOException {
-        java.io.OutputStream out;
-        try {
-            out = resolver.openOutputStream(to, "wt");
-        } catch (java.io.FileNotFoundException | IllegalArgumentException | UnsupportedOperationException e) {
-            // A provider that knows only plain writing.
-            out = resolver.openOutputStream(to, "w");
+    /** The document a picker shown at {@code shown} answered with. */
+    private static final class Document implements FileExport.Target {
+        private final ContentResolver resolver;
+        private final Uri uri;
+        private final long shown;
+
+        Document(ContentResolver resolver, Uri uri, long shown) {
+            this.resolver = resolver;
+            this.uri = uri;
+            this.shown = shown;
         }
-        if (out == null) throw new java.io.IOException("no stream for " + to);
-        return out;
+
+        @Override
+        public boolean made() {
+            String modified = android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED;
+            try (Cursor cursor = resolver.query(uri, new String[] {OpenableColumns.SIZE, modified}, null, null, null)) {
+                if (cursor == null || !cursor.moveToFirst()) return false;
+                return FileExport.made(number(cursor, OpenableColumns.SIZE), number(cursor, modified), shown);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "cannot tell whose the document is", e);
+                return false;
+            }
+        }
+
+        private static Long number(Cursor cursor, String column) {
+            int index = cursor.getColumnIndex(column);
+            return index < 0 || cursor.isNull(index) ? null : cursor.getLong(index);
+        }
+
+        /** What is in the document goes first: one the user chose to overwrite may be longer. */
+        @Override
+        public java.io.OutputStream replace() throws Exception {
+            try {
+                java.io.OutputStream out = resolver.openOutputStream(uri, "wt");
+                if (out != null) return out;
+            } catch (java.io.FileNotFoundException | IllegalArgumentException | UnsupportedOperationException e) {
+                Log.i(TAG, "the document's provider knows plain writing only: " + e.getMessage());
+            }
+            // Plain writing may keep the end of a longer document. A pipe has none.
+            android.os.ParcelFileDescriptor file = resolver.openFileDescriptor(uri, "w");
+            if (file == null) throw new java.io.IOException("no stream for " + uri);
+            java.io.FileOutputStream out = new android.os.ParcelFileDescriptor.AutoCloseOutputStream(file);
+            try {
+                if (android.system.OsConstants.S_ISREG(android.system.Os.fstat(file.getFileDescriptor()).st_mode)) {
+                    out.getChannel().truncate(0);
+                }
+            } catch (Exception e) {
+                out.close();
+                throw e;
+            }
+            return out;
+        }
+
+        @Override
+        public void delete() throws Exception {
+            android.provider.DocumentsContract.deleteDocument(resolver, uri);
+        }
     }
 
     /** Streams provider data into unique app-owned copies, with bounded memory and no size cap. */

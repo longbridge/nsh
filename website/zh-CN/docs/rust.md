@@ -207,8 +207,9 @@ let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
 （`UIDocumentPickerViewController`、`ACTION_CREATE_DOCUMENT`）；副本写完后返回 `Ok(true)`，
 用户取消时返回 `Ok(false)`。应用自己的那份文件仍由应用删除。`open_file()`、`open_files()`、
 `open_folder()` 和 `open_path` 在那里也可用：`open_path` 在 iOS 上用“快速查看”显示文件，
-在 Android 上用用户的查看器打开（它读取应用的 cache 和 files 目录）。在 Android 上，没有应用能按
-自身类型打开的文本（源码、配置文件）按纯文本打开；其他没有应用能打开的文件返回错误。
+在 Android 上用用户的查看器打开（它读取应用的 cache 和 files 目录），显示出来后才返回。在 Android 上，
+没有应用能按自身类型打开的文本（源码、配置文件）按纯文本打开；其他没有应用能打开的文件返回错误。
+用户选择覆盖的文档不会被删除；如果那时应用的文件已经不在了，它保持原样。
 
 ```rust
 use nsh_core::prelude::*;
