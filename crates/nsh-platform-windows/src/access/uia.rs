@@ -4832,13 +4832,13 @@ mod tests {
     }
 
     struct ListeningGuard {
-        prev_listening: bool,
+        prev_listening: Option<bool>,
     }
 
     impl ListeningGuard {
         fn start() -> Self {
             super::super::reset_tracking_for_test();
-            let prev_listening = super::super::LISTENING.replace(true);
+            let prev_listening = super::super::LISTENING.replace(Some(true));
             PROPERTY_EVENTS.with_borrow_mut(|slot| *slot = Some(Vec::new()));
             Self { prev_listening }
         }
@@ -7292,7 +7292,7 @@ mod tests {
         };
         let name = |id| tree.state_mut().props.accessibility.active_descendant = id;
 
-        super::super::LISTENING.set(true);
+        super::super::LISTENING.set(Some(true));
         assert!(crate::keyboard::focus_control(&surface, &tree));
         assert_eq!(heard(), Some(tree.id()));
         for marked in [&row, &other, &row] {
@@ -7327,7 +7327,7 @@ mod tests {
             assert_eq!(heard(), Some(tree.id()));
         }
 
-        super::super::LISTENING.set(false);
+        super::super::LISTENING.set(None);
         crate::access::clear_focus(&surface, ROOT_ID);
         // SAFETY: test app host window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
@@ -9368,7 +9368,7 @@ mod tests {
         );
 
         // 5. Pointing `described_by` at a non-existent node tracks via
-        // `has_described_by`, and clearing it back to `None` untracks cleanly.
+        // `named_described_by`, and clearing it back to `None` untracks cleanly.
         apply(vec![props_item(
             2,
             Accessibility {
@@ -9392,6 +9392,400 @@ mod tests {
         )]);
         assert!(described_events().is_empty());
         assert_eq!(super::super::tracked_described_by_count(surface.key()), 0);
+
+        crate::system::clear(&surface);
+    }
+
+    #[test]
+    fn described_by_skips_target_lookup_on_own_updates_and_resyncs_across_reconnect() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            Accessibility, AccessibilityRole as Role, AccessibilityState, AccessibilityValue,
+            AlertDialogRequest, AttributedText, DialogButton, DialogButtonStyle, MountBatch,
+            MountItem, TextLayout, ViewProps,
+        };
+
+        let text_item = |id: NodeId, s: &str| MountItem::Text {
+            id,
+            text: Arc::new(AttributedText {
+                text: s.into(),
+                ..Default::default()
+            }),
+            layout: TextLayout(Arc::new(())),
+            content: Default::default(),
+        };
+        let props_item = |id: NodeId, accessibility: Accessibility| MountItem::ViewProps {
+            id,
+            props: Box::new(ViewProps {
+                accessibility,
+                ..Default::default()
+            }),
+        };
+        let push_view = |items: &mut Vec<MountItem>, id: NodeId, kind: ViewKind| {
+            items.push(MountItem::Create { id, kind });
+            items.push(MountItem::Insert {
+                parent: ROOT_ID,
+                child: id,
+                before: None,
+            });
+        };
+        let alert_req = |id: u32| AlertDialogRequest {
+            id,
+            title: Some("Confirm".into()),
+            message: None,
+            buttons: vec![DialogButton {
+                text: "OK".into(),
+                style: DialogButtonStyle::Default,
+            }],
+            cancelable: false,
+            sheet: false,
+            input: None,
+        };
+
+        let guard = ListeningGuard::start();
+        let surface = Surface::new(Default::default());
+        let apply = |items: Vec<MountItem>| surface.apply(&MountBatch { items });
+        let described_events = || -> Vec<RecordedProperty> {
+            guard
+                .take()
+                .into_iter()
+                .filter(|e| e.node == Some(2) && e.property == UIA_DescribedByPropertyId)
+                .collect()
+        };
+
+        let mut init = Vec::new();
+        push_view(&mut init, 2, ViewKind::View);
+        init.push(props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Email".into()),
+                hint: Some("Required".into()),
+                description: Some("Error A".into()),
+                value: Some(AccessibilityValue {
+                    text: Some("user@".into()),
+                    ..Default::default()
+                }),
+                described_by: Some(4),
+                ..Default::default()
+            },
+        ));
+        push_view(&mut init, 4, ViewKind::Text);
+        init.push(props_item(4, Accessibility::default()));
+        init.push(text_item(4, "Error A"));
+        push_view(&mut init, 5, ViewKind::Text);
+        init.push(props_item(5, Accessibility::default()));
+        init.push(text_item(5, "Error B"));
+        push_view(&mut init, 6, ViewKind::Text);
+        init.push(props_item(
+            6,
+            Accessibility {
+                hidden: true,
+                ..Default::default()
+            },
+        ));
+        init.push(text_item(6, "Hidden error"));
+        push_view(&mut init, 10, ViewKind::Text);
+        init.push(props_item(10, Accessibility::default()));
+        init.push(text_item(10, "Tick 0"));
+        apply(init);
+
+        let field_frag = element(surface.key(), &surface.view(2).unwrap());
+        assert_eq!(
+            read_prop(&field_frag, UIA_DescribedByPropertyId),
+            VarVal::Providers(vec![4])
+        );
+        let _ = super::super::take_described_by_sync_count();
+        let _ = super::super::take_described_by_resolve_count();
+        assert!(described_events().is_empty());
+
+        // 1. Changing a described field's own label, value, state, or
+        // description while `described_by` stays `Some(4)` performs zero target
+        // lookups and emits no `UIA_DescribedByPropertyId`.
+        apply(vec![MountItem::AccessibilityLabel {
+            id: 2,
+            label: Some("Work Email".into()),
+        }]);
+        assert_eq!(super::super::take_described_by_resolve_count(), 0);
+        assert_eq!(super::super::take_described_by_sync_count(), 0);
+        assert!(described_events().is_empty());
+
+        apply(vec![props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Primary Email".into()),
+                hint: Some("Corporate domain".into()),
+                description: Some("Error A updated".into()),
+                value: Some(AccessibilityValue {
+                    text: Some("user@example.com".into()),
+                    ..Default::default()
+                }),
+                state: AccessibilityState {
+                    disabled: true,
+                    invalid: true,
+                    busy: true,
+                    ..Default::default()
+                },
+                described_by: Some(4),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(super::super::take_described_by_resolve_count(), 0);
+        assert_eq!(super::super::take_described_by_sync_count(), 0);
+        assert!(described_events().is_empty());
+        assert_eq!(super::super::tracked_described_by_count(surface.key()), 1);
+        assert_eq!(
+            read_prop(&field_frag, UIA_DescribedByPropertyId),
+            VarVal::Providers(vec![4])
+        );
+
+        // 2. Switching `A -> B`, `B -> None`, and `None -> A` resolves only on
+        // target changes and emits accurate `UIA_DescribedByPropertyId` events.
+        apply(vec![props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Primary Email".into()),
+                described_by: Some(5),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(super::super::take_described_by_resolve_count(), 1);
+        assert_eq!(
+            described_events(),
+            vec![RecordedProperty {
+                node: Some(2),
+                property: UIA_DescribedByPropertyId,
+                old: VarVal::Empty,
+                new: VarVal::Providers(vec![5]),
+            }]
+        );
+
+        apply(vec![props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Primary Email".into()),
+                described_by: None,
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(super::super::take_described_by_resolve_count(), 0);
+        assert_eq!(
+            described_events(),
+            vec![RecordedProperty {
+                node: Some(2),
+                property: UIA_DescribedByPropertyId,
+                old: VarVal::Empty,
+                new: VarVal::Empty,
+            }]
+        );
+        assert_eq!(super::super::tracked_described_by_count(surface.key()), 0);
+
+        apply(vec![props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Primary Email".into()),
+                described_by: Some(4),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(super::super::take_described_by_resolve_count(), 1);
+        assert_eq!(
+            described_events(),
+            vec![RecordedProperty {
+                node: Some(2),
+                property: UIA_DescribedByPropertyId,
+                old: VarVal::Empty,
+                new: VarVal::Providers(vec![4]),
+            }]
+        );
+        assert_eq!(super::super::tracked_described_by_count(surface.key()), 1);
+
+        // 3. Client disconnect/reconnect when `described_by` changes while
+        // `!listening` (`A -> hidden`, `A -> B`, and `B -> None`) keeps
+        // `named_described_by` synchronized across seeding.
+        super::super::LISTENING.set(Some(false));
+        apply(vec![props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Primary Email".into()),
+                described_by: Some(6),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(super::super::tracked_described_by_count(surface.key()), 0);
+
+        super::super::LISTENING.set(Some(true));
+        let _ = described_events();
+        apply(vec![text_item(10, "Tick 1")]);
+        assert!(described_events().is_empty());
+        assert_eq!(super::super::tracked_described_by_count(surface.key()), 1);
+        let _ = super::super::take_described_by_resolve_count();
+
+        // Own update while pointing at hidden target 6 still skips resolution.
+        apply(vec![MountItem::AccessibilityLabel {
+            id: 2,
+            label: Some("Backup Email".into()),
+        }]);
+        assert_eq!(super::super::take_described_by_resolve_count(), 0);
+        assert!(described_events().is_empty());
+
+        // Switching back to target 4 resolves and notifies because
+        // `named_described_by` was updated to `Some(6)` during seeding.
+        apply(vec![props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Backup Email".into()),
+                described_by: Some(4),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(super::super::take_described_by_resolve_count(), 1);
+        assert_eq!(
+            described_events(),
+            vec![RecordedProperty {
+                node: Some(2),
+                property: UIA_DescribedByPropertyId,
+                old: VarVal::Empty,
+                new: VarVal::Providers(vec![4]),
+            }]
+        );
+
+        // Switching `4 -> 5` while disconnected, reconnecting, updating own
+        // label, and hiding target 5.
+        super::super::LISTENING.set(Some(false));
+        apply(vec![props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Backup Email".into()),
+                described_by: Some(5),
+                ..Default::default()
+            },
+        )]);
+        super::super::LISTENING.set(Some(true));
+        let _ = described_events();
+        apply(vec![text_item(10, "Tick 2")]);
+        assert!(described_events().is_empty());
+        let _ = super::super::take_described_by_resolve_count();
+
+        apply(vec![MountItem::AccessibilityLabel {
+            id: 2,
+            label: Some("Recovery Email".into()),
+        }]);
+        assert_eq!(super::super::take_described_by_resolve_count(), 0);
+        assert!(described_events().is_empty());
+
+        apply(vec![props_item(
+            5,
+            Accessibility {
+                hidden: true,
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            described_events(),
+            vec![RecordedProperty {
+                node: Some(2),
+                property: UIA_DescribedByPropertyId,
+                old: VarVal::Empty,
+                new: VarVal::Empty,
+            }]
+        );
+        apply(vec![props_item(5, Accessibility::default())]);
+        assert_eq!(
+            described_events(),
+            vec![RecordedProperty {
+                node: Some(2),
+                property: UIA_DescribedByPropertyId,
+                old: VarVal::Empty,
+                new: VarVal::Providers(vec![5]),
+            }]
+        );
+
+        // Clearing `5 -> None` while disconnected, reconnecting, seeding on an
+        // unrelated batch, and setting `None -> 5` again.
+        super::super::LISTENING.set(Some(false));
+        apply(vec![props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Recovery Email".into()),
+                described_by: None,
+                ..Default::default()
+            },
+        )]);
+        super::super::LISTENING.set(Some(true));
+        let _ = described_events();
+        apply(vec![text_item(10, "Tick 3")]);
+        assert!(described_events().is_empty());
+        assert_eq!(super::super::tracked_described_by_count(surface.key()), 0);
+        let _ = super::super::take_described_by_resolve_count();
+
+        apply(vec![props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Recovery Email".into()),
+                described_by: Some(5),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(super::super::take_described_by_resolve_count(), 1);
+        assert_eq!(super::super::tracked_described_by_count(surface.key()), 1);
+        assert_eq!(
+            described_events(),
+            vec![RecordedProperty {
+                node: Some(2),
+                property: UIA_DescribedByPropertyId,
+                old: VarVal::Empty,
+                new: VarVal::Providers(vec![5]),
+            }]
+        );
+
+        // 4. `Command::CloseDialog` after switching targets while covered
+        // reconciles at `batch_applied` and keeps subsequent own-field updates
+        // free of target lookups.
+        crate::system::show_dialog(&surface, ROOT_ID, &alert_req(1));
+        let _ = described_events();
+        apply(vec![props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Recovery Email".into()),
+                described_by: Some(4),
+                ..Default::default()
+            },
+        )]);
+        assert!(described_events().is_empty());
+
+        apply(vec![MountItem::Command {
+            id: ROOT_ID,
+            command: nsh_core::Command::CloseDialog(1),
+        }]);
+        assert_eq!(
+            described_events(),
+            vec![RecordedProperty {
+                node: Some(2),
+                property: UIA_DescribedByPropertyId,
+                old: VarVal::Empty,
+                new: VarVal::Providers(vec![4]),
+            }]
+        );
+        let _ = super::super::take_described_by_resolve_count();
+
+        apply(vec![MountItem::AccessibilityLabel {
+            id: 2,
+            label: Some("Final Email".into()),
+        }]);
+        assert_eq!(super::super::take_described_by_resolve_count(), 0);
+        assert!(described_events().is_empty());
 
         crate::system::clear(&surface);
     }
