@@ -1701,6 +1701,46 @@ fn read_out(host: &Host) -> String {
     output(host)
 }
 
+/// A `File` may be a video mapped into memory: sending one, or a part of
+/// one, hands the network the bytes the app holds. (Two [`HttpBody::Shared`]
+/// are equal when they are the same bytes in memory.)
+#[test]
+fn a_blob_is_sent_without_copying_its_bytes() {
+    let host = Host::new().unwrap();
+    host.eval_source(
+        r#"
+        const clip = new File(["first,second"], "clip.mp4", { type: "video/mp4" });
+        const url = "https://example.com/";
+        fetch(url, { method: "PUT", body: clip });
+        fetch(new Request(url, { method: "PUT", body: clip }));
+        fetch(url, { method: "PUT", body: clip.slice(6) });
+        fetch(url, { method: "PUT", body: new Blob([]) });
+        const form = new FormData();
+        form.append("clip", clip);
+        fetch(url, { method: "PUT", body: form });
+        "#,
+    )
+    .unwrap();
+    let mut queue = NetworkQueue::default();
+    host.take_network(&mut queue);
+    let requests = started(&queue);
+    let [whole, request, part, empty, form] = &requests[..] else {
+        panic!("{queue:?}")
+    };
+    assert!(matches!(whole.1.body, HttpBody::Shared(_)), "{whole:?}");
+    assert_eq!(whole.1.body.as_bytes(), Some(&b"first,second"[..]));
+    assert!(
+        (whole.1.headers).contains(&("content-type".into(), "video/mp4".into())),
+        "{whole:?}"
+    );
+    assert_eq!(whole.1.body, request.1.body, "copied");
+    assert_eq!(part.1.body.as_bytes(), Some(&b"second"[..]));
+    let at = |r: &HttpRequest| r.body.as_bytes().unwrap().as_ptr() as usize;
+    assert_eq!(at(part.1), at(whole.1) + 6, "copied");
+    assert_eq!(empty.1.body, HttpBody::Empty);
+    assert!(matches!(form.1.body, HttpBody::Bytes(_)), "{form:?}");
+}
+
 #[test]
 fn response_bodies_stream_with_back_pressure() {
     let host = Host::new().unwrap();
