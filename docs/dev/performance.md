@@ -1954,6 +1954,13 @@ size, release CLI, headless): the commit taking 50 006 diagnostics and 50 002 de
 resolving them (before: 145 ms, 53 and 52 ms, four rope lookups per position; the gutter's severities and the
 diagnostics at a point scanned every mark).
 
+DiffView line pairing (`nsh-base` `diff/model.rs`, 2026-12-30, Apple M5, against `9d81f1660`).
+Pairing a 64 by 64 block from `bench_diff_line_pairing` took 364 µs before and 171 µs after sharing
+token IDs within a block and scanning ASCII by byte (release without LTO, median of 15 alternating pairs).
+The 8 by 8 case took 18.50 µs before and 8.38 µs after. In headless debug `nsh test --trace`, changing
+eight 64-line blocks separated by unchanged lines took 105.24 ms before and 95.22 ms after for the update
+commit (median of nine alternating pairs, one op, 6,926 mount items and 2,256 nodes each).
+
 DiffView hunk updates (2026-12-11, macOS arm64, debug, against `39f2c560d`). In
 `nsh test examples/gallery/App.tsx --trace`, set the viewport to 1000 × 720, open DiffView in Split, wait for syntax
 colors, then press `label:Revert change 1`. The press commits 242 → 213 mount items (40 → 11 text items), with
