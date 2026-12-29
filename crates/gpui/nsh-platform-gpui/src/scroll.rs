@@ -1785,6 +1785,100 @@ mod tests {
         assert_eq!(shift(), (-20.0, 0.0), "cut before it moved");
     }
 
+    /// However the rows of a column, the column and what clips it move in one
+    /// batch, no bar is left where a look at each would not put it.
+    #[test]
+    fn built_in_bars_are_never_off_after_a_batch() {
+        use nsh_core::{MountItem, ROOT_ID, StickyCell, Transform, TransformKind, ViewStyle};
+
+        let surface = Surface::new(Default::default());
+        let mut seed = 7u32;
+        let mut pick = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % n
+        };
+        let frame = |id, x: f32, y: f32, w: f32, h: f32| MountItem::Frame {
+            id,
+            frame: nsh_core::geometry::bounds(
+                nsh_core::geometry::point(Points(x), Points(y)),
+                nsh_core::geometry::size(Points(w), Points(h)),
+            ),
+        };
+        let mut bars = Vec::new();
+        let mut items = Vec::new();
+        // View 2 around column 4 around rows 10, 20, ..., each with a scroll
+        // view and its bar.
+        let mut views = vec![(2, ViewKind::View, ROOT_ID), (4, ViewKind::View, 2)];
+        for row in (10..70).step_by(10) {
+            views.push((row, ViewKind::View, 4));
+            views.push((row + 2, ViewKind::Scroll, row));
+            views.push((row + 4, ViewKind::View, row + 2));
+            let mut bar = StickyCell::default();
+            bar.cell = row + 4;
+            bar.pinned = true;
+            bars.push(MountItem::StickyCells {
+                id: row + 2,
+                cells: vec![bar],
+            });
+        }
+        for (id, kind, parent) in views {
+            items.push(MountItem::Create { id, kind });
+            items.push(MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+            items.push(frame(id, 0.0, 0.0, 200.0, 50.0));
+        }
+        items.append(&mut bars);
+        for item in items.drain(..) {
+            surface.mounter.borrow_mut().apply(&surface, &item);
+        }
+        for row in (10..70).step_by(20) {
+            let view = surface.view(row + 2).unwrap();
+            view.state_mut().scroll.as_mut().unwrap().horizontal = true;
+        }
+        for round in 0..2000 {
+            for _ in 0..pick(9) {
+                let at = |n: u32| n as f32 * 25.0 - 50.0;
+                let row = 10 + 10 * pick(6);
+                let (id, w, h) = match pick(8) {
+                    0 => (2, 300.0 + at(pick(8)), 200.0 + at(pick(6))),
+                    1 => (4, 300.0 + at(pick(8)), 200.0 + at(pick(6))),
+                    2 => (row + 2, 200.0, 50.0),
+                    3 => (row, 175.0 + at(pick(6)), 50.0),
+                    _ => (row, 200.0, 50.0),
+                };
+                if pick(12) > 0 {
+                    items.push(frame(id, at(pick(16)), at(pick(12)), w, h));
+                    continue;
+                }
+                let mut transform = Transform::IDENTITY;
+                if pick(2) == 0 {
+                    let _ = transform.push(TransformKind::TranslateX, at(pick(8)));
+                }
+                items.push(MountItem::ViewStyle {
+                    id,
+                    style: Box::new(ViewStyle {
+                        overflow_hidden: pick(3) > 0,
+                        transform,
+                        ..ViewStyle::default()
+                    }),
+                });
+            }
+            for item in items.drain(..) {
+                surface.mounter.borrow_mut().apply(&surface, &item);
+            }
+            surface.mounter.borrow_mut().end_batch(&surface);
+            pin_moved_bars(&surface);
+            for row in (10..70).step_by(10) {
+                let view = surface.view(row + 2).unwrap();
+                let (to, at) = bar_shift(&view).unwrap();
+                assert_eq!(to, at, "row {row} after batch {round}");
+            }
+        }
+    }
+
     /// Rows that go on along their list are left to its next scroll, but not
     /// what moves within one that clips.
     #[test]
@@ -1849,5 +1943,10 @@ mod tests {
         assert_eq!(shift(), (0.0, -100.0), "cut by its row");
         batch(&[frame(6, -50.0, 200.0)]);
         assert_eq!(shift(), (0.0, -50.0), "moved in its row");
+        // The row goes on along the list, which then moves in full sight.
+        batch(&[frame(4, 250.0, 100.0)]);
+        assert_eq!(shift(), (0.0, -50.0), "until the list scrolls or moves");
+        batch(&[frame(2, 5.0, 300.0)]);
+        assert_eq!(shift(), (0.0, -100.0), "the list moved");
     }
 }

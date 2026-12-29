@@ -331,10 +331,9 @@ impl Mounter {
                         && (carried.is_some() || s.moves_bars(from, *frame))
                 };
                 view.moved_beside(&mut self.placed);
-                // Not the rows of a list that go on along it: a look at each
-                // bar costs more than all the rest here. One at the edge of
-                // the viewport is placed as the list scrolls.
-                if moves_bars && (carried.is_some() || !self.placed.along(view, from, *frame)) {
+                // A look at each bar costs more than all the rest here.
+                if moves_bars && (carried.is_some() || !self.placed.keeps_bars(view, from, *frame))
+                {
                     self.bars_moved(surface, *id);
                 }
                 if live || self.layout_animation.is_some() {

@@ -264,6 +264,12 @@ impl ViewState {
         (frame, shift, own)
     }
 
+    /// Whether its frame alone says where it is: no transform (bound values
+    /// only change entries it has), shift or motion.
+    fn only_placed(&self) -> bool {
+        self.live.is_none() && self.shift == (0.0, 0.0) && self.style.transform.ops().is_empty()
+    }
+
     /// Its style once a running transition ends.
     fn resting_style(&self) -> &ViewStyle {
         let target = self.live.as_ref().and_then(|l| l.style_target());
@@ -490,28 +496,62 @@ pub(crate) struct Placed {
     parent: usize,
     /// [`NshView::scrolls_across`] of its views, once asked.
     scrolls: Option<Option<bool>>,
+    /// [`NshView::sight_of_children`] of the parent, once asked.
+    sight: Option<Option<Edges>>,
 }
 
 impl Placed {
-    /// Whether `view`, just placed, only went on along the scroll view it is a
-    /// row of, `from` one frame `to` another.
-    pub(crate) fn along(
+    /// Whether every bar in `view`, just placed `from` one frame `to` another,
+    /// stays at the edge of its scroll view: it is there, and that side of
+    /// `view` is in sight, or nothing of `view` is. Also true for a row that
+    /// only goes on along the scroll view it is in: its bars are placed as
+    /// that scrolls.
+    #[inline]
+    pub(crate) fn keeps_bars(
         &mut self,
         view: &NshView,
         from: Bounds<Points>,
         to: Bounds<Points>,
     ) -> bool {
+        if from.size != to.size {
+            return false;
+        }
         let across = *self.scrolls.get_or_insert_with(|| view.scrolls_across());
-        across.is_some_and(|across| {
-            from.size == to.size
-                && if across {
-                    from.origin.y == to.origin.y
-                } else {
-                    from.origin.x == to.origin.x
-                }
+        if across.is_some_and(|across| {
+            if across {
+                from.origin.y == to.origin.y
+            } else {
+                from.origin.x == to.origin.x
+            }
+        }) {
+            return true;
+        }
+        self.has_bars_at_edge(view, to)
+    }
+
+    /// [`Placed::keeps_bars`] of a view that goes anywhere else.
+    #[inline(never)]
+    fn has_bars_at_edge(&mut self, view: &NshView, to: Bounds<Points>) -> bool {
+        let Some((right, bottom)) = view.bars_at() else {
+            return false;
+        };
+        if !right && !bottom {
+            return true;
+        }
+        let sight = self
+            .sight
+            .get_or_insert_with(|| view.parent_view()?.sight_of_children());
+        sight.is_some_and(|[left, top, sight_right, sight_bottom]| {
+            let (x, y) = (to.origin.x.0, to.origin.y.0);
+            let (end, foot) = (x + to.size.width.0, y + to.size.height.0);
+            let hidden = x >= sight_right || y >= sight_bottom || end <= left || foot <= top;
+            hidden || ((!right || end <= sight_right) && (!bottom || foot <= sight_bottom))
         })
     }
 }
+
+/// Left, top, right and bottom.
+type Edges = [f32; 4];
 
 /// The view of one node (a cheap, reference-counted handle).
 #[derive(Clone)]
@@ -622,7 +662,7 @@ impl NshView {
             self.changed();
             *last = Placed {
                 parent,
-                scrolls: None,
+                ..Placed::default()
             };
         }
     }
@@ -639,6 +679,46 @@ impl NshView {
         }
         let around = parent.parent.borrow().upgrade()?;
         across(&around.state.borrow())
+    }
+
+    /// Whether built-in bars in this view are at the right edge of their
+    /// scroll views, and whether some are at the bottom one. `None` when one
+    /// was moved from there, or that is not easy to say: each scroll view in
+    /// this one is a child that lies within it and holds no other.
+    #[inline]
+    fn bars_at(&self) -> Option<(bool, bool)> {
+        let s = self.state();
+        let (mut right, mut bottom) = (false, false);
+        let mut bar = |s: &ScrollState| {
+            let any = s.sticky.iter().any(|c| c.pinned);
+            right |= any && !s.horizontal;
+            bottom |= any && s.horizontal;
+            let at = s.bar_shift;
+            any.then_some(at.x.0 == 0.0 && at.y.0 == 0.0)
+        };
+        let own = s.scroll.as_ref();
+        if own.and_then(&mut bar) == Some(false) {
+            return None;
+        }
+        for child in self.0.children.borrow().iter() {
+            match child.scroll_count() {
+                0 => continue,
+                1 if own.is_none() => {}
+                _ => return None,
+            }
+            let c = child.state();
+            let Some(at_edge) = bar(c.scroll.as_ref()?) else {
+                continue;
+            };
+            let (at, size) = (c.frame.origin, c.frame.size);
+            let within = (at.x.0 >= 0.0 && at.y.0 >= 0.0)
+                && at.x.0 + size.width.0 <= s.frame.size.width.0
+                && at.y.0 + size.height.0 <= s.frame.size.height.0;
+            if !(at_edge && within && c.only_placed()) {
+                return None;
+            }
+        }
+        (!(right || bottom) || s.only_placed()).then_some((right, bottom))
     }
 
     /// True when it is in a tree with a surface (its root draws).
@@ -914,9 +994,45 @@ impl NshView {
 
     fn visible_part(&self, rest: bool) -> Bounds<Points> {
         let size = self.state().size_at(rest);
-        let full = Bounds::new(Default::default(), size);
-        let (mut left, mut top) = (0.0f32, 0.0f32);
-        let (mut right, mut bottom) = (size.width.0, size.height.0);
+        let full = [0.0, 0.0, size.width.0, size.height.0];
+        let [left, top, right, bottom] = self.in_sight(full, rest).unwrap_or(full);
+        Bounds::new(
+            nsh_core::geometry::point(Points(left), Points(top)),
+            nsh_core::geometry::size(
+                Points((right - left).max(0.0)),
+                Points((bottom - top).max(0.0)),
+            ),
+        )
+    }
+
+    /// What of its plane will be in sight, for the frames of its children;
+    /// `None` where they are not only placed. A size that clips nothing does
+    /// not count: it may still change in the same batch.
+    fn sight_of_children(&self) -> Option<Edges> {
+        let (part, by) = {
+            let s = self.state();
+            let by = match &s.scroll {
+                Some(scroll) if scroll.zooms() || scroll.zoom != 1.0 || scroll.mirrored => {
+                    return None;
+                }
+                _ => s.child_origin_in(Size::default(), Bounds::default(), (0.0, 0.0)),
+            };
+            let part = if s.clips_at(true) {
+                let size = s.size_at(true);
+                [0.0, 0.0, size.width.0, size.height.0]
+            } else {
+                [f32::MIN, f32::MIN, f32::MAX, f32::MAX]
+            };
+            (part, by)
+        };
+        let [left, top, right, bottom] = self.in_sight(part, true)?;
+        Some([left - by.0, top - by.1, right - by.0, bottom - by.1])
+    }
+
+    /// What the views around it leave of `part` of this view, or `None` when
+    /// a transform cannot be undone.
+    fn in_sight(&self, part: Edges, rest: bool) -> Option<Edges> {
+        let [mut left, mut top, mut right, mut bottom] = part;
         // This view's coordinates to `view`'s: `at` alone while the views are
         // only placed, `turned` from the first with a transform or zoom.
         let mut at = (0.0f32, 0.0f32);
@@ -943,9 +1059,7 @@ impl NshView {
                     min = (f32::MAX, f32::MAX);
                     max = (f32::MIN, f32::MIN);
                     for (cx, cy) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
-                        let Some((x, y)) = m.unproject(cx, cy) else {
-                            return full;
-                        };
+                        let (x, y) = m.unproject(cx, cy)?;
                         min = (min.0.min(x), min.1.min(y));
                         max = (max.0.max(x), max.1.max(y));
                     }
@@ -957,13 +1071,7 @@ impl NshView {
             }
             view = parent;
         }
-        Bounds::new(
-            nsh_core::geometry::point(Points(left), Points(top)),
-            nsh_core::geometry::size(
-                Points((right - left).max(0.0)),
-                Points((bottom - top).max(0.0)),
-            ),
-        )
+        Some([left, top, right, bottom])
     }
 
     fn attached_root(&self, root: &NshView) -> bool {
