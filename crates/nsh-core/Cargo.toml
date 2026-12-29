@@ -42,6 +42,8 @@ gif = { workspace = true, optional = true }
 simplecss = { workspace = true, optional = true }
 # An SVG's XML, in the version of usvg.
 roxmltree = { workspace = true, optional = true }
+# Path data and lengths, in the version of usvg (`svg/arcs.rs`).
+svgtypes = { workspace = true, optional = true }
 naga = { workspace = true, optional = true }
 # WOFF and WOFF2 fonts (`text::woff`; feature `woff-gate` leaves it to a gate).
 wuff.workspace = true
@@ -51,7 +53,7 @@ skrifa.workspace = true
 [features]
 # SVG images for the native backends (`svg`: sniffing, sizes and rasters with
 # resvg). The web runtime leaves it off: the browser draws SVG itself.
-svg = ["dep:resvg", "dep:filtra", "dep:flate2", "dep:gif", "dep:simplecss", "dep:roxmltree"]
+svg = ["dep:resvg", "dep:filtra", "dep:flate2", "dep:gif", "dep:simplecss", "dep:roxmltree", "dep:svgtypes"]
 # Animated GIF and WebP for the native backends that decode with the
 # `image` crate (`image::animation`: frames kept decoded, or streamed when
 # too large to keep).

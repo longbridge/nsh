@@ -43,6 +43,7 @@ use resvg::{tiny_skia, usvg};
 
 use crate::geometry::{DevicePixels, Points, Size};
 
+mod arcs;
 mod drawing;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod drawings;
@@ -159,8 +160,9 @@ pub enum Error {
     /// lead: a `<use>` target counts at each use, and shared patterns, masks
     /// and clip paths count each time they are drawn. Also an element of more
     /// than 1024 attributes, more or longer namespaces than a drawing needs,
-    /// and styles that take the CSS parser seconds. Its [`drawing`] may also
-    /// exceed the limit on path segments stored or replayed.
+    /// styles that take the CSS parser seconds, and an arc of a radius over
+    /// 1e14 points. Its [`drawing`] may also exceed the limit on path
+    /// segments stored or replayed.
     TooManyNodes,
     /// The parser or the renderer panicked on it.
     Panicked,
@@ -194,7 +196,7 @@ impl fmt::Display for Error {
                 f,
                 "walking or drawing the SVG would visit more than {} nodes or too many path \
                  segments, or nest more than {MAX_DEPTH} elements deep, or its attributes, \
-                 namespaces or styles take too long to read",
+                 namespaces or styles take too long to read, or an arc is too large",
                 layers::MAX_VISITS
             ),
             Error::Panicked => write!(f, "the SVG renderer panicked on this document"),
@@ -258,6 +260,12 @@ fn guarded<T: Send>(
         let nesting = Nesting::of(&checked.doc)
             .filter(|nesting| nesting.levels <= MAX_LEVELS)
             .ok_or(Error::TooManyNodes)?;
+        let f = |checked: Checked<'_>, text: &str| {
+            if nesting.arcs.any() {
+                arcs::check(&checked.doc, &nesting)?;
+            }
+            f(checked, text)
+        };
         #[cfg(not(target_arch = "wasm32"))]
         if nesting.cyclic || nesting.levels > MAX_INLINE_LEVELS {
             return std::thread::scope(|scope| {
