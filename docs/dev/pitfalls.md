@@ -464,6 +464,14 @@ Things that were found the hard way. Read the section of the area you change bef
   delegate when the stack is created can be overwritten. Bind the current recognizer in `didShow`, after UIKit has
   configured the screen, so hidden headers use NSH's mounted `popOnSwipe` / `popOnBack` policy too. Verify the gesture
   with real system edge input; the in-process test agent does not start UIKit's interactive pop.
+- **A page is smaller than its controller's view for a moment**: UIKit gives that view its size at once (a stack that
+  grows as the keyboard goes away), the core gives the page its own at the next layout. The strip between shows the
+  controller's background, so an opaque `backgroundColor` of the page is that view's too (`ScreenHost::set_background`).
+- **The edge swipe back and a horizontal pan inside the page start on the same movement**: the pan's
+  `activeOffsetX` can be shorter than UIKit's own slop, so whichever recognizes first wins. `StackDelegate` makes the
+  pan wait for the edge recognizer (`gestureRecognizer:shouldBeRequiredToFailByGestureRecognizer:`), and `PanGate`
+  holds back a pan that starts on the edge the page pops from (`edge_swipe_goes_first`). The swipe from the middle of
+  the page (iOS 26) is the other way round: it waits for the pan.
 - **`UIAlertController` asserts when its presentation controller's delegate is set**; a popover action sheet (iPad, Mac) hides
   its cancel action and runs it on a tap outside, so sheets without one get a hidden, untitled cancel answering "dismissed" (`null`).
 - **Catalyst: a mouse drag does not scroll a UIScrollView** (Mac behavior); test scrolling with trackpad-style scroll wheel
@@ -867,7 +875,9 @@ Things that were found the hard way. Read the section of the area you change bef
   (`Box.childDrawsIn`, what the corners' test already asks), and a box records again when a child it left out
   comes to draw there (`Box.recheckPieces`, and `drawsInCulledCorner` for the corners it left unclipped, where it
   used to record again on any change inside), and after any layout under it, since a change there can come from a
-  view whose invalidation reports nothing.
+  view whose invalidation reports nothing. For the same reason moving an empty box draws no frame
+  (`View.setFrame` invalidates its own bounds): `Box.changedEmpty` invalidates the parent of one that has children, or
+  a drag preview whose content lies outside its 0 × 0 overlay stood still under the finger.
 - **Android, a canvas's curves on every frame**: Skia's GPU backend fills a curve, and strokes most paths, from a
   coverage mask it rasterizes on the CPU (on the hwuiTask threads) and uploads as a texture, and keeps that mask only
   for the path it was made from: the key is the path's generation (`fAllowPathMaskCaching`; Android ignores the
@@ -1208,6 +1218,15 @@ Things that were found the hard way. Read the section of the area you change bef
   `safeAreaInsets`), so embedded views below a toolbar get no top inset. Overlays use the same overlap (`topInset()`).
   A parent can move the view without laying it out again (a pager), which reports nothing: a view out of its window is
   measured at the nearest place inside it (`WindowGaps`), where a page comes to rest, not where it is.
+- **Android, a floating keyboard has an inset**: a keyboard dragged off the bottom edge (Gboard's floating mode) stays
+  visible to `WindowInsets.isVisible(ime())`, and `getInsets(ime())` keeps the height of the navigation bar its own
+  window has at the bottom. Taken as a keyboard, it hid what the app hides for one and padded pages by the bar again.
+  `SafeInsets.keyboard` counts only an inset past the system bars, so its height is 0, as an undocked keyboard's is on
+  iPadOS, where the keyboard's bar is no taller than the system's: Android 15 tablets, and phones with three buttons.
+  **Still open**: on an Android 15 phone with gesture navigation the keyboard's bar is 48 dp and the system's 24 dp, so
+  a floating keyboard still reports 48 dp there and lifts a composer. The public insets do not say whose bar it is or
+  that the keyboard floats, and a fixed limit would hide a docked keyboard's toolbar of that height. Android 16 gives
+  a floating keyboard no inset on the same phone.
 - **Android, dev assets come over plain HTTP**, which apps block by default (API 28+): the dev host APK allows cleartext
   only to `127.0.0.1` via `android:networkSecurityConfig` (`res/xml/nsh_dev_network_security.xml`) unless `nsh.json` sets
   `android.usesCleartextTraffic` to `true`, which emits `android:usesCleartextTraffic="true"` instead; `nsh-dev.aar` sets
@@ -1261,6 +1280,11 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Android, native views draw unclipped**: boxes do not clip their children, so a view whose `onDraw` calls
   `Canvas.drawColor` fills the window, not its own bounds. A `WebView` does until its page first paints: `WebBox.Page` clips
   its canvas itself.
+- **Android's WebView finishes a page that failed too**: `onPageFinished` comes after `onReceivedError`, for the error page
+  it shows. A page refused for its certificate gets no `onReceivedError` at all, only `onReceivedSslError` (which a
+  page's images and frames call as well, without saying whose the URL is) and `onPageFinished` with the refused URL over
+  an empty page. `WebBox` reports `onError` for both and no `onLoad`; `tests/webview-load-failure/run.py` checks it on a
+  device or emulator.
 - **A web view answers every frame of a page**: script message handlers and Android's JavaScript interfaces reach
   `<iframe>`s too, also where the script using them is injected into the page only. Check `WKFrameInfo.isMainFrame`
   (`nsh-platform-apple`'s `web_frame.rs`), or have the page's script use a secret no page can read (`bridge`: the

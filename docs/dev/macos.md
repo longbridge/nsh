@@ -97,6 +97,9 @@ Closing a modal restores the previous keyboard focus inside the remaining scope 
 taken it. Editor and RichEditor caret sinks reject pointer targeting but still receive keyboard focus;
 restoration checks keyboard visibility, attachment and exit state independently of pointer targeting.
 Hidden or removed inputs stay unfocused.
+While a modal is over a field, `focus()` and `autoFocus` leave the field alone (`navigation::is_covered`), as on the
+other desktops and the web: typing would go into a field the user cannot reach. A field in an overlay's own panel is
+over the modals and takes the focus.
 
 A dialog's ordinary fade out retains its native view hierarchy until the animation ends, so AppKit keeps
 compositing glass and backdrop materials. It leaves the input scope immediately; reopening a retained modal

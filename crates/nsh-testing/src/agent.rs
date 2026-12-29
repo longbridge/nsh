@@ -957,6 +957,11 @@ pub trait Scene: Send + Sync {
     /// The scroll views around `id`, innermost first, and whether each
     /// scrolls horizontally.
     fn scroll_ancestors(&self, id: NodeId) -> Result<Vec<(NodeId, bool)>, String>;
+    /// Whether scroll view `id` stops on pages or snap points. A gesture
+    /// need not bring a view near an edge any closer to the middle.
+    fn scroll_snaps(&self, _id: NodeId) -> Result<bool, String> {
+        Ok(false)
+    }
     /// The views inside scroll view `id` that take a finger's drag
     /// themselves (responders, pans): a finger scrolling it lands
     /// elsewhere. None where the scene cannot tell.
@@ -1202,6 +1207,13 @@ impl Scene for Model {
     }
     fn scroll_ancestors(&self, id: NodeId) -> Result<Vec<(NodeId, bool)>, String> {
         Ok(self.lock().screen.scroll_ancestors(id))
+    }
+    fn scroll_snaps(&self, id: NodeId) -> Result<bool, String> {
+        Ok(self
+            .lock()
+            .screen
+            .scroll(id)
+            .is_some_and(|s| s.behavior.paging || s.behavior.snaps()))
     }
     fn drag_takers(&self, id: NodeId) -> Result<Vec<NodeId>, String> {
         Ok(self.lock().screen.drag_takers(id))
@@ -1520,6 +1532,7 @@ pub fn answer(model: &Model, step: &TestStep) -> Option<Result<serde_json::Value
             SceneQuery::ScrollAncestors { id } => {
                 model.scroll_ancestors(*id).and_then(|a| json(to_value(a)))
             }
+            SceneQuery::ScrollSnaps { id } => model.scroll_snaps(*id).map(Value::from),
             SceneQuery::DragTakers { id } => model.drag_takers(*id).map(Value::from),
             SceneQuery::LongPressDelay { id } => model.long_press_delay(*id).map(Value::from),
             SceneQuery::Horizontal { id } => model.horizontal(*id).map(Value::from),
@@ -1640,6 +1653,9 @@ impl Scene for RemoteScene {
     }
     fn scroll_ancestors(&self, id: NodeId) -> Result<Vec<(NodeId, bool)>, String> {
         self.query(SceneQuery::ScrollAncestors { id })
+    }
+    fn scroll_snaps(&self, id: NodeId) -> Result<bool, String> {
+        self.query(SceneQuery::ScrollSnaps { id })
     }
     fn drag_takers(&self, id: NodeId) -> Result<Vec<NodeId>, String> {
         self.query(SceneQuery::DragTakers { id })
@@ -2827,6 +2843,7 @@ impl Agent {
             SceneQuery::ScrollAncestors { id } => {
                 scene.scroll_ancestors(id).and_then(|a| json(to_value(a)))
             }
+            SceneQuery::ScrollSnaps { id } => scene.scroll_snaps(id).map(Value::from),
             SceneQuery::DragTakers { id } => scene.drag_takers(id).map(Value::from),
             SceneQuery::LongPressDelay { id } => scene.long_press_delay(id).map(Value::from),
             SceneQuery::Horizontal { id } => scene.horizontal(id).map(Value::from),
@@ -3262,17 +3279,30 @@ impl Agent {
             // out, or near its edge (where a finger does not press and bars,
             // the home indicator and fades sit), else the outermost one
             // when the window does.
-            let hiding = scrollers.iter().find_map(|&(scroller, horizontal)| {
-                let b = shown(scroller, horizontal)?;
-                (!well_inside(&b, at, horizontal) && can_move(scroller, horizontal, &b))
-                    .then_some((scroller, horizontal, b))
-            });
-            let hiding = hiding.or_else(|| {
-                let &(s, h) = scrollers.last()?;
-                (!well_inside(&window, at, h)).then_some(())?;
-                let b = shown(s, h)?;
-                can_move(s, h, &b).then_some((s, h, b))
-            });
+            let mut hiding = None;
+            for (index, &(scroller, horizontal)) in scrollers.iter().enumerate() {
+                let Some(b) = shown(scroller, horizontal) else {
+                    continue;
+                };
+                let outer = index + 1 == scrollers.len();
+                if well_inside(&b, at, horizontal)
+                    && (!outer || well_inside(&window, at, horizontal))
+                {
+                    continue;
+                }
+                // Even a small wheel gesture can turn a page. Once the
+                // point shows, trying to center it can flip back and forth.
+                if b.contains(&at)
+                    && (!outer || window.contains(&at))
+                    && self.scene.scroll_snaps(scroller)?
+                {
+                    continue;
+                }
+                if can_move(scroller, horizontal, &b) {
+                    hiding = Some((scroller, horizontal, b));
+                    break;
+                }
+            }
             let Some((scroll, horizontal, scroller)) = hiding else {
                 return arrived(at, before.is_some());
             };
@@ -4527,6 +4557,90 @@ mod tests {
             ],
         });
         model
+    }
+
+    #[test]
+    fn a_visible_point_at_a_page_edge_does_not_turn_the_page() {
+        use nsh_core::{MountItem, ScrollBehavior};
+
+        let model = page_model();
+        model.apply(&MountBatch {
+            items: vec![
+                MountItem::ScrollConfig {
+                    id: 2,
+                    horizontal: true,
+                    scrollbar_visible: false,
+                    replaced: false,
+                    scroll_value: None,
+                    pull_value: None,
+                    keyboard_dismiss: Default::default(),
+                    mirrored: false,
+                },
+                MountItem::ScrollBehavior {
+                    id: 2,
+                    behavior: Box::new(ScrollBehavior {
+                        paging: true,
+                        ..Default::default()
+                    }),
+                },
+            ],
+        });
+        let remote_model = model.clone();
+        let remote = Arc::new(RemoteScene::new(move |step| {
+            answer(&remote_model, &step).unwrap()
+        }));
+        for scene in [model as Arc<dyn Scene>, remote] {
+            let page = Page {
+                offset: Mutex::new(Page::LENGTH),
+                target: Page::LENGTH + 200.0,
+                ..Page::default()
+            };
+            let landed = page.landed.clone();
+            let agent = Agent::new(scene, Box::new(page));
+            // The two points lie in the outer tenth of both the page and the
+            // window. A wheel gesture in either direction would turn the page.
+            for x in [28.0, 292.0] {
+                let local = point(px(x), px(20.0));
+                let (at, scrolled) = agent.bring_into_view(4, "view:4", Some(local)).unwrap();
+                assert_eq!(at, point(px(x), px(220.0)));
+                assert!(!scrolled);
+            }
+            assert!(landed.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_snap_point_keeps_visible_rows_but_scrolls_covered_ones_into_view() {
+        use nsh_core::{MountItem, ScrollBehavior};
+
+        let model = page_model();
+        model.apply(&MountBatch {
+            items: vec![MountItem::ScrollBehavior {
+                id: 2,
+                behavior: Box::new(ScrollBehavior {
+                    snap_interval: px(280.0),
+                    ..Default::default()
+                }),
+            }],
+        });
+        let bring = |y: f32| {
+            let page = Page {
+                offset: Mutex::new(280.0),
+                target: 280.0 + y - 20.0,
+                insets: (60.0, 0.0),
+                ..Page::default()
+            };
+            Agent::new(model.clone(), Box::new(page))
+                .bring_into_view(4, "view:4", None)
+                .unwrap()
+        };
+        // Positions relative to the first point clear of the top bar.
+        assert_eq!(bring(28.0), (point(px(160.0), px(88.0)), false));
+        for y in [-20.0, 525.0] {
+            let (at, scrolled) = bring(y);
+            assert!(scrolled);
+            assert!((60.0..Page::LENGTH).contains(&at.y.0), "{at:?}");
+        }
     }
 
     #[test]
