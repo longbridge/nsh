@@ -1,9 +1,10 @@
-import { createMotion, host, List, mount, signal, Text, View } from "nsh";
+import { createMotion, host, List, mount, signal, Text, Video, View } from "nsh";
 import { Dialog, Input } from "nsh/base";
 import { BackHandler } from "nsh/mobile";
 
 /** The apps of `StoppedAppRegression`: one that leaves something behind, then `still`, where nothing moves. */
-const page = (host.params as { page?: string } | undefined)?.page ?? "still";
+const params = host.params as { page?: string; clip?: string } | undefined;
+const page = params?.page ?? "still";
 const moving = page === "moving";
 
 function Turning() {
@@ -59,10 +60,14 @@ function Field() {
   return <Input autoFocus={page === "focused"} onBlur={() => {}} style={{ height: 40 }} />;
 }
 
+function Playing() {
+  return <Video src={params?.clip} volume={0.01} repeat style={{ width: 90, height: 90 }} />;
+}
+
 const rows = Array.from({ length: 40 }, (_, i) => i);
 const shown = signal(true);
 
-const pages: Record<string, () => JSX.Element> = { glide: Glide, listening: Listening, asking: Asking, focused: Field, field: Field };
+const pages: Record<string, () => JSX.Element> = { glide: Glide, listening: Listening, asking: Asking, focused: Field, field: Field, video: Playing };
 const Page = pages[page];
 
 mount(() =>

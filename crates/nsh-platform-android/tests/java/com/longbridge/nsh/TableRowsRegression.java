@@ -17,7 +17,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * are that scroll view's content for a screen reader, and a finger that explores finds them; a mouse does not.
  */
 public final class TableRowsRegression extends Instrumentation {
-    private static final int NONE = 1;
+    private static final int NONE = 1, BOX_NONE = 2;
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
@@ -50,8 +50,31 @@ public final class TableRowsRegression extends Instrumentation {
                 h.hover(MotionEvent.ACTION_HOVER_ENTER, InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_MOUSE, x, y);
                 check(h.hit.isHovered() && !h.row.isHovered(), "a mouse hovers the layer that takes the presses");
                 h.hover(MotionEvent.ACTION_HOVER_EXIT, InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_MOUSE, x, y);
+                // A view in a cell with pointerEvents of its own: the rows are box-none, what is beside it none.
+                h.rows.setPointerEvents(BOX_NONE, A11y.ROLE_ROW_GROUP);
+                of.clear();
+                h.scroll.scroller().addChildrenForAccessibility(of);
+                check(of.contains(h.rows), "the scroll view has box-none rows");
+                check(h.rows.getParentForAccessibility() == h.scroll.scroller(), "box-none rows name it as their parent");
+                for (int row : new int[] {NONE, BOX_NONE}) {
+                    h.row.setPointerEvents(row, 0);
+                    h.hover(MotionEvent.ACTION_HOVER_ENTER, InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_FINGER, x, y);
+                    check(h.row.isHovered() && !h.hit.isHovered(), "a finger explores the row with pointerEvents " + row);
+                    h.hover(MotionEvent.ACTION_HOVER_EXIT, InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_FINGER, x, y);
+                    check(!h.row.isHovered(), "the finger left the row with pointerEvents " + row);
+                    h.hover(MotionEvent.ACTION_HOVER_ENTER, InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_MOUSE, x, y);
+                    check(h.hit.isHovered() && !h.row.isHovered(), "a mouse does not reach the row with pointerEvents " + row);
+                    h.hover(MotionEvent.ACTION_HOVER_EXIT, InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_MOUSE, x, y);
+                }
+                h.row.setPointerEvents(NONE, 0);
+                h.row.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+                h.hover(MotionEvent.ACTION_HOVER_ENTER, InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_FINGER, x, y);
+                check(!h.row.isHovered(), "a finger does not explore a row hidden from services");
+                h.hover(MotionEvent.ACTION_HOVER_EXIT, InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_FINGER, x, y);
+                h.row.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+                h.row.setPointerEvents(0, 0);
                 // Any other box that takes no pointer stays out of a finger's way.
-                h.rows.rowsLayer = false;
+                h.rows.setPointerEvents(NONE, 0);
                 h.hover(MotionEvent.ACTION_HOVER_ENTER, InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_FINGER, x, y);
                 check(h.hit.isHovered() && !h.row.isHovered(), "an inert box is not explored");
             });
@@ -139,8 +162,7 @@ public final class TableRowsRegression extends Instrumentation {
             int w = getResources().getDisplayMetrics().widthPixels, h = 600;
 
             rows = new Box(this, m, 3);
-            rows.pointerEvents = NONE;
-            rows.rowsLayer = true;
+            rows.setPointerEvents(NONE, A11y.ROLE_ROW_GROUP);
             new A11y(m, 3).apply(rows);
             row = new Box(this, m, 4);
             row.setClickable(true);

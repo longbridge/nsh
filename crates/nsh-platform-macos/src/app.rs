@@ -182,11 +182,12 @@ pub struct AppOptions {
     /// --target macos` (a secondary display, unless `--display` names one),
     /// so a test run's windows keep off the screen in use.
     pub display: Option<WindowDisplay>,
-    /// Keeps [`run_app`]'s window at [`size`](Self::size) when it does not
-    /// fit on its display: AppKit shrinks a window taller than its screen
-    /// when it shows it (`constrainFrameRect:toScreen:`), and the app would
-    /// lay out in less room than asked. False by default (AppKit's
-    /// behavior); `nsh test --target macos` sets it (the development host's
+    /// Keeps [`run_app`]'s window at [`size`](Self::size), and the windows
+    /// and dialogs the app opens at theirs, when they do not fit on their
+    /// display: AppKit shrinks a window taller than its screen when it shows
+    /// it (`constrainFrameRect:toScreen:`), and the app would lay out in
+    /// less room than asked. False by default (AppKit's behavior);
+    /// `nsh test --target macos` sets it (the development host's
     /// `--keep-window-size`), so a test's window is the size it opens it at
     /// whichever display it is on.
     pub keep_size: bool,
@@ -742,7 +743,7 @@ fn initial_environment() -> Environment {
         webview_requests: true,
         reads_active_descendants: true,
         // wgpu, in builds with it, until it finds no GPU.
-        shaders: nsh_engine::shader::LINKED,
+        shaders: nsh_engine::shader::linked(),
         ..Environment::default()
     }
 }
@@ -1645,6 +1646,8 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     let view = AppView::new(mtm, options.clone());
     view.surface().standalone.set(true);
+    // The windows the app opens too, not only this one (`open_window`).
+    view.surface().keep_size.set(options.keep_size);
     {
         let mut env = view.surface().environment.get();
         env.media_session = true;

@@ -1794,9 +1794,12 @@ pub trait Native: Send + Sync {
     /// bounds so the agent can scroll them into view; `None` means the
     /// platform has no displayed view for this node.
     fn bounds(&self, id: NodeId) -> Option<Bounds<Points>>;
-    /// The frame in window coordinates for `app.layout`, including native
+    /// The frame in the app's root for `app.layout`, including native
     /// scrolling. Backends that apply visual transforms in `bounds` can
-    /// supply the frame before those transforms here.
+    /// supply the frame before those transforms here. Backends whose root
+    /// may be anywhere in an embedding app's window supply the frame in the
+    /// root here. A modal in a separate window uses that window's
+    /// coordinates.
     fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
         self.bounds(id)
     }

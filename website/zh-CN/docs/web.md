@@ -461,7 +461,7 @@ export async function createHost(player) {
 |---|---|
 | 区域设置（`Intl` 的默认值） | `navigator.languages[0]` |
 | 时区（`Date` 的本地时间、`Intl` 默认的 `timeZone`） | 浏览器的时区（`Intl.DateTimeFormat().resolvedOptions().timeZone`），包括夏令时 |
-| 布局方向（`rtl:` / `ltr:`） | 设置了 `<html dir>` 时取它，否则取区域设置的书写方向 |
+| 布局方向（`rtl:` / `ltr:`） | 设置了 `<html dir>` 时取它，否则跟随[应用显示的语言](./device-and-environment.md#从右到左) |
 | `reduceMotion()` | `prefers-reduced-motion` |
 | `fontScale()` | 根元素字号 / 16 px（浏览器的文字大小设置） |
 | `pixelRatio()` | `devicePixelRatio`（随缩放和屏幕变化） |
@@ -481,6 +481,37 @@ export async function createHost(player) {
 - **Cookie**（以及 HTTP 认证信息）只发送给页面自己的源（`credentials: "same-origin"`），浏览器禁止的请求头（`Cookie`、`User-Agent`、`Host` 等）会被丢弃。
 - **重定向**由浏览器跟随。不应跟随重定向的请求遇到重定向时会失败：`redirect: "manual"` 和 `"error"`，以及能力声明限制了 `network` 的应用发出的请求（NSH 要逐跳检查，而浏览器在跟随之前不会透露重定向的目标）。
 - 作为 `ReadableStream` 的**请求体**会先收齐再一次发出；响应体则随到随读，以流的形式交给应用。
+
+## Web Worker
+
+TSX 代码可以启动浏览器自带的 `Worker`，例如用来运行以 OPFS 存储的 SQLite。`nsh` 不构建 worker：用
+`new URL("./worker.ts", import.meta.url)` 指向的 worker 不会出现在发布的站点里，构建时会给出警告。先用任意打包工具把
+worker 打包成一个 JavaScript 文件：
+
+```sh
+bun build worker.ts --target browser --outfile gen/worker.js
+```
+
+再用 [`?url`](./images-and-assets.md#其他资源) 导入这个文件，它就会随应用发布。浏览器不能从 `asset:/` URL 启动 worker，所以要先读出文件内容，再用 `blob:` URL 启动：
+
+```tsx
+import workerUrl from "./gen/worker.js?url";
+
+declare const Worker: any; // 浏览器的全局对象，NSH 的类型声明里没有
+
+async function startWorker() {
+  const code = await (await fetch(workerUrl)).text();
+  const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+  return new Worker(url, { type: "module" });
+}
+```
+
+- 只有浏览器有 `Worker`。应用还要在其他平台运行时，先判断 `platform.os === "web"`。
+- 页面使用[严格的内容安全策略](#在严格的内容安全策略下运行)时，需要加上 `worker-src 'self' blob:`。
+- worker 读不了应用的 `asset:/` URL；从 `blob:` URL 启动的 worker 里，相对 URL 也不可用。它需要应用里的文件（例如 `.wasm`）时，先在应用里 `fetch`，再把内容用 `postMessage` 传给它。
+- worker 的源码放在应用目录里时，`nsh check` 也会检查它。它用到的全局对象同样需要声明（`declare const self: any;`）。
+
+如果 worker 文件由你自己的服务器提供，直接写它在服务器上的路径：`new Worker("/worker.js")`。
 
 ## 拆分 bundle
 

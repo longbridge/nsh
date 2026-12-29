@@ -23,6 +23,10 @@ crypto = ["quickjs-jit-stdlib/crypto"]
 # it, and with no host transport, the constructor throws
 # ERR_FEATURE_UNAVAILABLE_ON_PLATFORM.
 websocket = ["dep:tokio-tungstenite", "dep:rustls", "dep:rustls-platform-verifier", "dep:futures-util"]
+# Route optional standard modules (`zlib`, `crypto`) through runtime-installed
+# hooks populated by Link Kit release runners (`nsh-*-app`) via linker aliases
+# so `runner_link` dead-strips unused standard modules without recompiling.
+link-gates = []
 
 [dependencies]
 rquickjs.workspace = true
@@ -68,10 +72,6 @@ rustls = { workspace = true, optional = true }
 # Its trust roots: the system trust store, as `fetch` and the `websocket`
 # module (nsh-core). On Android the host initializes it over JNI.
 rustls-platform-verifier = { workspace = true, optional = true }
-
-# The browser uses the same QuickJS and portable standard library.
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom-stdlib.workspace = true
 
 [dev-dependencies]
 # The declarations tests read the specs' text (nsh-core `declarations`).

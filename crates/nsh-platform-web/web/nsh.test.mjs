@@ -5,11 +5,12 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { createContext, runInContext } from "node:vm";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, CLASSES } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, CLASSES };`)}`
+const { Player, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, scaleFilter, CLASSES, webBridge } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, scaleFilter, CLASSES, webBridge };`)}`
 );
 
 test("the accent color is the browser's AccentColor in each appearance, none without one", () => {
@@ -7145,6 +7146,577 @@ test("a backdrop that meets another shader drawing this frame paints its own", (
   assert.deepEqual([shared.width, shared.height], [88, 40]);
 });
 
+test("scaleFilter scales blur and drop-shadow pixel lengths without altering other filters", () => {
+  assert.equal(scaleFilter("blur(4px)", 2), "blur(8px)");
+  assert.equal(scaleFilter("blur(2.5px)", 2), "blur(5px)");
+  assert.equal(scaleFilter("blur(4px)", 1), "blur(4px)");
+  assert.equal(scaleFilter("blur(4px)", 2, 4.5), "blur(12px)");
+  assert.equal(
+    scaleFilter("drop-shadow(rgba(0, 0, 0, 0.5) 4px 6px 8px)", 2),
+    "drop-shadow(rgba(0, 0, 0, 0.5) 8px 12px 16px)",
+  );
+  assert.equal(
+    scaleFilter("drop-shadow(-4px 6px 8px rgba(0, 0, 0, 0.5))", 2, 8),
+    "drop-shadow(-8px 48px 32px rgba(0, 0, 0, 0.5))",
+  );
+  assert.equal(
+    scaleFilter("drop-shadow(0 4px 6px rgb(255, 0, 0))", 2, 8),
+    "drop-shadow(0 32px 24px rgb(255, 0, 0))",
+  );
+  assert.equal(
+    scaleFilter("drop-shadow(rgb(255, 0, 0) 2px 3px)", 2, 4),
+    "drop-shadow(rgb(255, 0, 0) 4px 12px)",
+  );
+  assert.equal(
+    scaleFilter("brightness(0.7) saturate(1.5) blur(3px) drop-shadow(rgba(0, 0, 0, 0.25) 1px 2px 4px)", 1.5),
+    "brightness(0.7) saturate(1.5) blur(4.5px) drop-shadow(rgba(0, 0, 0, 0.25) 1.5px 3px 6px)",
+  );
+  const unchanged = "brightness(0.5) contrast(1.2) saturate(200%) grayscale(0.5) sepia(0.3) invert(1) opacity(0.8) hue-rotate(90deg)";
+  assert.equal(scaleFilter(unchanged, 2), unchanged);
+  assert.equal(scaleFilter("blur(2px)blur(1.5px)", 2), "blur(4px)blur(3px)");
+});
+
+test("paintStyle caches filter and invalidates it on mutation or animation", () => {
+  const { player } = fakePlayer();
+  const el = { classList: { contains: () => false } };
+  let filter = "none";
+  let reads = 0;
+  const saved = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => {
+    reads += 1;
+    return {
+      display: "block",
+      opacity: "1",
+      visibility: "visible",
+      backgroundColor: "transparent",
+      borderTopWidth: "0px",
+      filter,
+    };
+  };
+  player.paintGen = 0;
+  player.paintReset = 0;
+  try {
+    assert.equal(player.paintStyle(el, 0).filter, null);
+    assert.equal(reads, 1);
+
+    filter = "brightness(0.5) blur(4px)";
+    assert.equal(player.paintStyle(el, 0).filter, null, "cached until touched");
+    assert.equal(reads, 1);
+
+    player.touchAll([{ type: "attributes", target: el }]);
+    assert.equal(player.paintStyle(el, player.stampOf(el, 0)).filter, "brightness(0.5) blur(4px)");
+    assert.equal(reads, 2);
+
+    // Cached again after the mutation is absorbed.
+    assert.equal(player.paintStyle(el, player.stampOf(el, 0)).filter, "brightness(0.5) blur(4px)");
+    assert.equal(reads, 2);
+
+    // An animating element never reads or writes the cache.
+    player.moving = new Map([[el, false]]);
+    filter = "brightness(0.75)";
+    assert.equal(player.paintStyle(el, player.stampOf(el, 0)).filter, "brightness(0.75)");
+    filter = "brightness(0.9)";
+    assert.equal(player.paintStyle(el, player.stampOf(el, 0)).filter, "brightness(0.9)");
+    assert.equal(reads, 4);
+  } finally {
+    globalThis.getComputedStyle = saved;
+  }
+});
+
+test("paintTree pools filter scratch canvases by depth and steady mode and propagates _letters", () => {
+  const { player } = fakePlayer();
+  const created = [];
+  const makeMockCanvas = (label, initialTransform = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }) => {
+    const draws = [];
+    const clears = [];
+    const stack = [];
+    let transform = { ...initialTransform };
+    const canvas = {
+      name: label,
+      width: 0,
+      height: 0,
+      draws,
+      clears,
+      getContext(kind, options) {
+        if (kind === "2d" && options) this.options = options;
+        return kind === "2d" ? cx : null;
+      },
+    };
+    const cxProto = {
+      save() {
+        stack.push({ transform: { ...transform }, globalAlpha: this.globalAlpha, filter: this.filter });
+      },
+      restore() {
+        const s = stack.pop();
+        if (!s) return;
+        transform = s.transform;
+        this.globalAlpha = s.globalAlpha;
+        this.filter = s.filter;
+      },
+    };
+    const cx = Object.assign(Object.create(cxProto), {
+      canvas,
+      globalAlpha: 1,
+      filter: "none",
+      fillStyle: "",
+      direction: "inherit",
+      lang: "inherit",
+      getTransform() {
+        return { ...transform };
+      },
+      setTransform(a, b, c, d, e, f) {
+        transform = { a, b, c, d, e, f };
+      },
+      clearRect(x, y, w, h) {
+        clears.push([x, y, w, h]);
+      },
+      beginPath() {},
+      rect() {},
+      roundRect() {},
+      fill() {},
+      clip() {},
+      measureText: () => ({ fontBoundingBoxAscent: 10 }),
+      fillText() {},
+      drawImage(target, ...args) {
+        draws.push({ target, filter: this.filter, globalAlpha: this.globalAlpha, args });
+      },
+    });
+    return { canvas, cx };
+  };
+
+  const run = {
+    name: "run",
+    textContent: "Hi",
+    style: { wordSpacing: "" },
+    children: [],
+    classList: { contains: (c) => c === "nsh-run" },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 4, top: 4, width: 20, height: 12 }),
+  };
+  const after = {
+    name: "after",
+    children: [],
+    classList: { contains: () => false },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 40, top: 4, width: 20, height: 12 }),
+  };
+  const inner = {
+    name: "inner",
+    children: [run],
+    classList: { contains: () => false },
+    contains: (el) => el === run,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 40, height: 20 }),
+  };
+  const outer = {
+    name: "outer",
+    children: [inner, after],
+    classList: { contains: () => false },
+    contains: (el) => el === inner || el === run || el === after,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 80, height: 40 }),
+  };
+  const host = { children: [outer] };
+
+  const saved = [
+    globalThis.getComputedStyle,
+    globalThis.document,
+    globalThis.OffscreenCanvas,
+    globalThis.devicePixelRatio,
+  ];
+  globalThis.OffscreenCanvas = undefined;
+  globalThis.devicePixelRatio = 1;
+  globalThis.document = {
+    createElement: (tag) => {
+      assert.equal(tag, "canvas");
+      const mock = makeMockCanvas(`scratch${created.length}`);
+      created.push(mock.canvas);
+      return mock.canvas;
+    },
+  };
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: el === outer ? "0.5" : "1",
+    visibility: "visible",
+    backgroundColor: el === outer ? "rgb(255, 0, 0)" : el === inner ? "rgb(0, 255, 0)" : "transparent",
+    borderTopWidth: "0px",
+    font: "12px Arial",
+    color: "rgb(0, 0, 0)",
+    filter: el === outer ? "blur(4px)" : el === inner ? "invert(1)" : "none",
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    const gpuDest = makeMockCanvas("gpuDest", { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 });
+    gpuDest.canvas.width = 200;
+    gpuDest.canvas.height = 100;
+    gpuDest.canvas._steady = false;
+    gpuDest.canvas._letters = false;
+
+    player.paintTree(gpuDest.cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(created.length, 2, "nested filters allocate one scratch canvas per depth");
+    assert.equal(player._filterCanvases.length, 2);
+    assert.notEqual(player._filterCanvases[0], player._filterCanvases[1]);
+    // Both outer (80x40 @ 2x + blur(8px) halo, including 1px AA margin) and inner (40x20 @ 2x) are bounded.
+    assert.ok(player._filterCanvases[0]._part.width < 200, "outer width bounded");
+    assert.ok(player._filterCanvases[0]._part.height <= 101, "outer height bounded");
+    assert.ok(player._filterCanvases[1]._part.width < 120, "inner width bounded");
+    assert.ok(player._filterCanvases[1]._part.height < 80, "inner height bounded");
+    assert.equal(player._filterCanvases[0].options, undefined);
+    assert.equal(player._filterCanvases[0].draws.length, 1);
+    assert.equal(player._filterCanvases[0].draws[0].target, player._filterCanvases[1]);
+    assert.equal(player._filterCanvases[0].draws[0].filter, "invert(1)");
+    assert.equal(player._filterCanvases[0].draws[0].globalAlpha, 1);
+    assert.equal(gpuDest.canvas.draws.length, 1);
+    assert.equal(gpuDest.canvas.draws[0].target, player._filterCanvases[0]);
+    assert.equal(gpuDest.canvas.draws[0].filter, "blur(8px)", "blur scales by the 2x CTM");
+    assert.equal(gpuDest.canvas.draws[0].globalAlpha, 0.5);
+    assert.deepEqual(gpuDest.canvas.draws[0].args, [
+      0,
+      0,
+      player._filterCanvases[0]._part.width,
+      player._filterCanvases[0]._part.height,
+      -1,
+      -1,
+      player._filterCanvases[0]._part.width,
+      player._filterCanvases[0]._part.height,
+    ]);
+    assert.equal(gpuDest.canvas._letters, true, "propagates _letters from nested filtered text");
+    assert.equal(player._filterDepth, 0);
+
+    // Reuses the pooled canvases on a second paint without reallocating.
+    gpuDest.canvas.draws.length = 0;
+    player.paintTree(gpuDest.cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(created.length, 2);
+
+    // A `stop` hit inside a filtered subtree still composites the scratch canvas once.
+    gpuDest.canvas.draws.length = 0;
+    assert.equal(player.paintTree(gpuDest.cx, host, { left: 0, top: 0 }, 1, after, null, 0), true);
+    assert.equal(gpuDest.canvas.draws.length, 1);
+    assert.equal(gpuDest.canvas.draws[0].filter, "blur(8px)");
+
+    // Steady pictures use a separate main-memory scratch pool (`letterCanvas`).
+    const steadyDest = makeMockCanvas("steadyDest", { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 });
+    steadyDest.canvas.width = 200;
+    steadyDest.canvas.height = 100;
+    steadyDest.canvas._steady = true;
+    steadyDest.canvas._letters = false;
+    player.paintTree(steadyDest.cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(created.length, 4);
+    assert.equal(player._steadyFilterCanvases.length, 2);
+    assert.notEqual(player._steadyFilterCanvases[0], player._filterCanvases[0]);
+    assert.equal(player._steadyFilterCanvases[0]._steady, true);
+    assert.equal(player._steadyFilterCanvases[1]._steady, true);
+    assert.deepEqual(player._steadyFilterCanvases[0].options, { willReadFrequently: true });
+    assert.deepEqual(player._steadyFilterCanvases[1].options, { willReadFrequently: true });
+    assert.equal(player._steadyFilterCanvases[0].getContext("2d").direction, "ltr");
+    assert.equal(player._steadyFilterCanvases[0].getContext("2d").lang, "");
+    assert.equal(steadyDest.canvas.draws[0].target, player._steadyFilterCanvases[0]);
+    assert.equal(steadyDest.canvas._letters, true);
+
+    // Falls back without throwing when `cx` has no backing canvas.
+    const bareCx = new Proxy({}, {
+      get: (_, prop) => (prop === "canvas" ? undefined : prop === "measureText" ? () => ({ fontBoundingBoxAscent: 10 }) : () => {}),
+    });
+    assert.equal(player.paintTree(bareCx, host, { left: 0, top: 0 }, 1, null, null, 0), false);
+  } finally {
+    [
+      globalThis.getComputedStyle,
+      globalThis.document,
+      globalThis.OffscreenCanvas,
+      globalThis.devicePixelRatio,
+    ] = saved;
+  }
+});
+
+test("shareBackdrops excludes backdrop readers inside a filtered ancestor", () => {
+  const { player } = fakePlayer();
+  player.root = { parentElement: null, classList: { contains: () => false } };
+  const plainParent = { parentElement: player.root, classList: { contains: () => false } };
+  const filteredParent = { parentElement: player.root, classList: { contains: () => false } };
+  const reader = (parentElement, left, top, width, height) => ({
+    parentElement,
+    isConnected: true,
+    _shaderVisible: true,
+    _frame: [left, top, width, height],
+    _shader: { layer: { role: 0, overflow: 0 }, stale: 2, dirty: false, pictures: [] },
+    classList: { contains: () => false },
+    getBoundingClientRect: () => ({ left, top, width, height, right: left + width, bottom: top + height }),
+  });
+  const plain1 = reader(plainParent, 0, 0, 40, 40);
+  const plain2 = reader(plainParent, 50, 0, 40, 40);
+  const inFilter1 = reader(filteredParent, 0, 100, 40, 40);
+  const inFilter2 = reader(filteredParent, 50, 100, 40, 40);
+  player.shaderViews = new Set([plain1, plain2, inFilter1, inFilter2]);
+  player.shaderDraws = () => true;
+  player.pictureCanvas = () => ({ cx: { setTransform() {}, drawImage() {} } });
+  player._sharedBackdrop = { width: 0, height: 0, getContext: () => ({ filter: "none", setTransform() {}, clearRect() {} }) };
+  let paints = 0;
+  player.paintHost = () => {
+    paints += 1;
+  };
+  player.watchPaint = () => {};
+  player.turned = () => false;
+  player.paintGen = player.paintReset = 0;
+  let plainFilter = "none";
+  const saved = [globalThis.getComputedStyle, globalThis.devicePixelRatio];
+  globalThis.devicePixelRatio = 1;
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: "1",
+    visibility: "visible",
+    backgroundColor: "transparent",
+    borderTopWidth: "0px",
+    filter: el === filteredParent ? "brightness(0.5)" : el === plainParent ? plainFilter : "none",
+  });
+  try {
+    assert.equal(player.filteredAbove(plain1), false);
+    assert.equal(player.filteredAbove(inFilter1), true);
+    player.shareBackdrops();
+    assert.deepEqual(
+      [plain1, plain2, inFilter1, inFilter2].map((el) => Boolean(el._shader.stale & 2)),
+      [false, false, true, true],
+    );
+    assert.equal(paints, 1);
+
+    // Invalidates cached ancestor styles when mutated.
+    plainFilter = "blur(2px)";
+    player.touchAll([{ type: "attributes", target: plainParent }]);
+    assert.equal(player.filteredAbove(plain1), true);
+  } finally {
+    [globalThis.getComputedStyle, globalThis.devicePixelRatio] = saved;
+  }
+});
+
+test("paintTree and shareBackdrops skip filter scratch paths when the 2D context lacks filter", () => {
+  const { player } = fakePlayer();
+  let created = 0;
+  const fills = [];
+  const makeNoFilterCx = () => ({
+    canvas: { width: 200, height: 200, _steady: false, _letters: false },
+    globalAlpha: 1,
+    fillStyle: "",
+    getTransform: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }),
+    setTransform() {},
+    clearRect() {},
+    beginPath() {},
+    rect() {},
+    roundRect() {},
+    fill() {
+      fills.push(this.fillStyle);
+    },
+    clip() {},
+    save() {},
+    restore() {},
+    drawImage() {
+      assert.fail("must not composite a scratch canvas when cx lacks filter");
+    },
+  });
+  const child = {
+    children: [],
+    classList: { contains: () => false },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 20, top: 20, width: 60, height: 60 }),
+  };
+  const host = { children: [child] };
+  const saved = [globalThis.getComputedStyle, globalThis.document, globalThis.devicePixelRatio];
+  globalThis.devicePixelRatio = 1;
+  globalThis.document = {
+    createElement: () => {
+      created += 1;
+      return { width: 0, height: 0, getContext: makeNoFilterCx };
+    },
+  };
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: "1",
+    visibility: "visible",
+    backgroundColor: el === child ? "rgb(200, 0, 0)" : "transparent",
+    borderTopWidth: "0px",
+    filter: el === child ? "brightness(0.5) blur(4px)" : "none",
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    const dest = makeNoFilterCx();
+    assert.equal("filter" in dest, false);
+    player.paintTree(dest, host, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(created, 0, "allocates no scratch canvas");
+    assert.equal(player._filterCanvases, undefined);
+    assert.deepEqual(fills, ["rgb(200, 0, 0)"], "paints directly onto cx");
+
+    // shareBackdrops also shares readers under a filtered ancestor when cx lacks filter.
+    player.root = { parentElement: null, classList: { contains: () => false } };
+    const filteredParent = { parentElement: player.root, classList: { contains: () => false } };
+    const mkReader = (left) => ({
+      parentElement: filteredParent,
+      isConnected: true,
+      _shaderVisible: true,
+      _frame: [left, 0, 40, 40],
+      _shader: { layer: { role: 0, overflow: 0 }, stale: 2, dirty: false, pictures: [] },
+      classList: { contains: () => false },
+      getBoundingClientRect: () => ({ left, top: 0, width: 40, height: 40, right: left + 40, bottom: 40 }),
+    });
+    const r1 = mkReader(0);
+    const r2 = mkReader(50);
+    player.shaderViews = new Set([r1, r2]);
+    player.shaderDraws = () => true;
+    player.pictureCanvas = () => ({ cx: { setTransform() {}, drawImage() {} } });
+    player._sharedBackdrop = { width: 0, height: 0, getContext: makeNoFilterCx };
+    let paints = 0;
+    player.paintHost = () => { paints += 1; };
+    player.watchPaint = () => {};
+    player.turned = () => false;
+    globalThis.getComputedStyle = (el) => ({
+      display: "block",
+      opacity: "1",
+      visibility: "visible",
+      backgroundColor: "transparent",
+      borderTopWidth: "0px",
+      filter: el === filteredParent ? "brightness(0.5)" : "none",
+    });
+    player.shareBackdrops();
+    assert.equal(paints, 1);
+    assert.equal(Boolean(r1._shader.stale & 2), false);
+    assert.equal(Boolean(r2._shader.stale & 2), false);
+  } finally {
+    [globalThis.getComputedStyle, globalThis.document, globalThis.devicePixelRatio] = saved;
+  }
+});
+
+test("paintTree bounds filter scratch clears and copies to the painted region and skips empty/offscreen views", () => {
+  const { player } = fakePlayer();
+  const created = [];
+  const makeMock = () => {
+    const draws = [];
+    const clears = [];
+    const stack = [];
+    let transform = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+    const canvas = {
+      width: 0,
+      height: 0,
+      draws,
+      clears,
+      getContext: (kind) => (kind === "2d" ? cx : null),
+    };
+    const cx = {
+      canvas,
+      globalAlpha: 1,
+      filter: "none",
+      fillStyle: "",
+      getTransform: () => ({ ...transform }),
+      setTransform(a, b, c, d, e, f) {
+        transform = { a, b, c, d, e, f };
+      },
+      clearRect(x, y, w, h) {
+        clears.push([x, y, w, h]);
+      },
+      beginPath() {},
+      rect() {},
+      roundRect() {},
+      fill() {},
+      clip() {},
+      save() {
+        stack.push({ transform: { ...transform }, globalAlpha: this.globalAlpha, filter: this.filter });
+      },
+      restore() {
+        const s = stack.pop();
+        if (!s) return;
+        transform = s.transform;
+        this.globalAlpha = s.globalAlpha;
+        this.filter = s.filter;
+      },
+      drawImage(target, ...args) {
+        draws.push({ target, filter: this.filter, args });
+      },
+    };
+    return { canvas, cx };
+  };
+  const rect = (left, top, width, height) => ({ left, top, width, height });
+  const node = (r, children = []) => ({
+    children,
+    classList: { contains: () => false },
+    contains: (target) => children.some((c) => c === target || c.contains(target)),
+    getBoundingClientRect: () => r,
+  });
+
+  const small = node(rect(100, 100, 60, 60));
+  const overflowChild = node(rect(360, 300, 50, 20));
+  const overflowGroup = node(rect(300, 300, 40, 40), [overflowChild]);
+  const clippedChild = node(rect(560, 300, 120, 20));
+  const clippedGroup = node(rect(500, 300, 40, 40), [clippedChild]);
+  const wrapperChild = node(rect(120, 520, 24, 24));
+  const transparentWrapper = node(rect(0, 500, 600, 200), [wrapperChild]);
+  const emptyTransparent = node(rect(0, 0, 800, 800));
+  const offscreen = node(rect(950, 100, 40, 40));
+  const host = node(rect(0, 0, 800, 800), [small, overflowGroup, clippedGroup, transparentWrapper, emptyTransparent, offscreen]);
+
+  const styles = new Map([
+    [small, { backgroundColor: "rgb(255, 0, 0)", filter: "drop-shadow(rgba(0, 0, 0, 0.5) 12px 6px 2px)" }],
+    [overflowGroup, { backgroundColor: "rgb(0, 255, 0)", overflowX: "visible", overflowY: "visible", filter: "blur(4px)" }],
+    [overflowChild, { backgroundColor: "rgb(0, 0, 255)" }],
+    [clippedGroup, { backgroundColor: "rgb(0, 255, 0)", overflowX: "hidden", overflowY: "hidden", filter: "brightness(0.5)" }],
+    [clippedChild, { backgroundColor: "rgb(0, 0, 255)" }],
+    [transparentWrapper, { backgroundColor: "transparent", filter: "brightness(0.5)" }],
+    [wrapperChild, { backgroundColor: "rgb(255, 0, 0)" }],
+    [emptyTransparent, { backgroundColor: "transparent", filter: "blur(4px)" }],
+    [offscreen, { backgroundColor: "rgb(255, 0, 0)", filter: "blur(4px)" }],
+  ]);
+
+  const saved = [globalThis.getComputedStyle, globalThis.document, globalThis.devicePixelRatio];
+  globalThis.devicePixelRatio = 1;
+  globalThis.document = {
+    createElement: () => {
+      const m = makeMock();
+      created.push(m.canvas);
+      return m.canvas;
+    },
+  };
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: "1",
+    visibility: "visible",
+    backgroundColor: "transparent",
+    borderTopWidth: "0px",
+    overflowX: "visible",
+    overflowY: "visible",
+    filter: "none",
+    ...styles.get(el),
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    const dest = makeMock();
+    dest.canvas.width = 800;
+    dest.canvas.height = 800;
+    player.paintTree(dest.cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+
+    // Only the 4 visible painted filtered views produce draws; emptyTransparent and offscreen are skipped.
+    assert.equal(created.length, 1, "reuses one pooled scratch canvas");
+    assert.equal(dest.canvas.draws.length, 4);
+
+    // 1. small (60x60 at 100,100) + drop-shadow(rgba(...) 12px 6px 2px) => r = ceil(7)+2 = 9
+    //    dx0 = 99-0 = 99, dy0 = 99-3 = 96, dx1 = 161+21 = 182, dy1 = 161+15 = 176 -> 83x80
+    const d0 = dest.canvas.draws[0].args;
+    assert.deepEqual(d0, [0, 0, 83, 80, 99, 96, 83, 80]);
+
+    // 2. overflowGroup (40x40 at 300,300) + overflowChild (360..410, 300..320) + blur(4px) => r = 16
+    //    bounds = 299..411 x 299..341 -> 283..427 x 283..357 -> 144x74
+    const d1 = dest.canvas.draws[1].args;
+    assert.deepEqual(d1, [0, 0, 144, 74, 283, 283, 144, 74]);
+
+    // 3. clippedGroup (40x40 at 500,300), overflow hidden, brightness(0.5) => 42x42 (child ignored)
+    const d2 = dest.canvas.draws[2].args;
+    assert.deepEqual(d2, [0, 0, 42, 42, 499, 299, 42, 42]);
+
+    // 4. transparentWrapper (0..600) wrapping wrapperChild (24x24 at 120,520) => 26x26
+    const d3 = dest.canvas.draws[3].args;
+    assert.deepEqual(d3, [0, 0, 26, 26, 119, 519, 26, 26]);
+
+    // Bounded clearRect (never clears the full 800x800 destination size).
+    for (const [, , cw, ch] of created[0].clears) {
+      assert.ok(cw < 200 && ch < 120, `expected bounded clear, got ${cw}x${ch}`);
+    }
+  } finally {
+    [globalThis.getComputedStyle, globalThis.document, globalThis.devicePixelRatio] = saved;
+  }
+});
+
 test("an image whose download failed is requested again when the canvas gets a new drawing", () => {
   const { player } = fakePlayer();
   const made = [];
@@ -12465,6 +13037,210 @@ test("a web view's relative URL is the site's where the page names its base", ()
   }
 });
 
+/** A player with one web view that reports, on an engine whose overlay
+ * Escape binding is `engine.escape`; `posted` is what the page was told. */
+function reportingPlayer(t) {
+  const { player, sent } = fakePlayer();
+  const engine = { escape: -1, presses: [], commands: [] };
+  Object.assign(player.wasm, {
+    nsh_overlay_escape: () => engine.escape,
+    nsh_press_on_native: (...args) => { engine.presses.push(args); return -1; },
+    nsh_key_command: (id) => { engine.commands.push(id); return -1; },
+  });
+  const posted = [];
+  const frame = {
+    offsetWidth: 200,
+    offsetHeight: 100,
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 400, height: 50 }),
+    closest: () => null,
+  };
+  const el = { _id: 8, _frameEl: frame, _reports: true, _port: { postMessage: (data) => posted.push(data) } };
+  frame.parentNode = el;
+  player.root = { children: [], contains: (node) => node === frame };
+  player.reporting = new Set([el]);
+  player.windowLayer = () => null;
+  player.pointTransform = () => [5, 5, 1, 1];
+  return { player, sent, engine, posted, frame, el };
+}
+
+const modal = (config, events = []) =>
+  ({ _kind: "modal", _id: 3, _modal: config, _events: new Set(events) });
+
+test("a web view's page is told when an Escape would close something", (t) => {
+  const { player, posted } = reportingPlayer(t);
+  player.syncPages();
+  player.syncPages();
+  player.op_oe(["oe", true]);
+  player.op_oe(["oe", false]);
+  assert.deepEqual(posted, [{ closes: false }, { closes: true }, { closes: false }]);
+  for (const [config, events, closes] of [
+    [{}, [], true],
+    [{ closeOnEscape: false }, [], false],
+    [{ closeOnEscape: false }, ["onRequestClose"], true],
+    [{ closeOnEscape: true, closing: true }, [], false],
+  ]) {
+    player.root.children = [modal(config, events)];
+    assert.equal(player.modalCloses(), closes, JSON.stringify([config, events]));
+  }
+});
+
+test("a press a web view's page reports is placed in the window", (t) => {
+  const { player, engine, el } = reportingPlayer(t);
+  // The frame is drawn at twice its width and half its height.
+  player.pageInput(el, { press: [30, 40] });
+  player.pageInput(el, { press: [Number.NaN, 1] });
+  player.pageInput(el, { press: ["1", 2] });
+  assert.deepEqual(engine.presses, [[8, 65, 35]]);
+});
+
+test("an Escape a web view's page reports cancels the overlay, else the modal", (t) => {
+  const { player, engine, frame, el } = reportingPlayer(t);
+  const savedDocument = globalThis.document;
+  t.after(() => { globalThis.document = savedDocument; });
+  globalThis.document = { activeElement: frame };
+  let backs = 0, bound = -1;
+  player.back = () => { backs++; };
+  player.wasm.nsh_key = () => bound;
+  player.pageInput(el, { escape: true });
+  assert.deepEqual([engine.commands, backs], [[], 0]);
+  player.root.children = [modal({})];
+  player.pageInput(el, { escape: true });
+  assert.deepEqual([engine.commands, backs], [[], 1]);
+  engine.escape = 0xffffffff;
+  player.pageInput(el, { escape: true });
+  assert.deepEqual([engine.commands, backs], [[0xffffffff], 1]);
+  // The app's own binding goes first, as for a key the player hears.
+  engine.escape = -1;
+  bound = 7;
+  player.pageInput(el, { escape: true });
+  assert.deepEqual([engine.commands, backs], [[0xffffffff, 7], 1]);
+  // One that passes the key on (`passThrough`).
+  bound = -3 - 8;
+  player.pageInput(el, { escape: true });
+  assert.deepEqual([engine.commands, backs], [[0xffffffff, 7, 8], 2]);
+});
+
+test("a page that cannot have the user's input reports none", (t) => {
+  const { player, engine, frame, el } = reportingPlayer(t);
+  const savedDocument = globalThis.document;
+  t.after(() => { globalThis.document = savedDocument; });
+  globalThis.document = { activeElement: {} };
+  let backs = 0;
+  player.back = () => { backs++; };
+  player.wasm.nsh_key = () => -1;
+  player.root.children = [modal({})];
+  player.pageInput(el, { escape: true });
+  engine.escape = 0xffffffff;
+  player.pageInput(el, { escape: true });
+  assert.deepEqual([engine.commands, backs], [[], 0], "the keyboard is not in the page");
+  frame.closest = (selector) => (selector === "[inert]" ? {} : null);
+  player.pageInput(el, { press: [30, 40] });
+  assert.deepEqual(engine.presses, [], "the page is under a modal");
+});
+
+test("a modal that changes whether Escape closes it tells the pages", (t) => {
+  const { player, posted } = reportingPlayer(t);
+  const el = { ...modal({}), isConnected: false };
+  player.root.children = [el];
+  player.view = () => el;
+  player.syncPages();
+  player.op_mc([0, 3, 0, false]);
+  player.op_mc([0, 3, 0, true]);
+  player.op_mc([0, 3, 0, true, true]);
+  assert.deepEqual(posted, [{ closes: true }, { closes: false }, { closes: true }, { closes: false }]);
+});
+
+test("focus going into a page that reports nothing is a press on its web view", (t) => {
+  const { player, engine, frame, el } = reportingPlayer(t);
+  const savedDocument = globalThis.document;
+  globalThis.document = { activeElement: frame };
+  try {
+    player.blurredIntoPage();
+    assert.deepEqual(engine.presses, [], "a page that reports tells its own presses");
+    el._reports = false;
+    player.blurredIntoPage();
+    assert.deepEqual(engine.presses, [[8, 205, 40]]);
+    globalThis.document = { activeElement: {}, hasFocus: () => true };
+    player.blurredIntoPage();
+    assert.equal(engine.presses.length, 1);
+    // The app's own `focus()` is no press; the next move into the page is.
+    frame.focus = () => { globalThis.document.activeElement = frame; };
+    player.focusPage(frame);
+    player.blurredIntoPage();
+    assert.equal(engine.presses.length, 1);
+    player.blurredIntoPage();
+    assert.equal(engine.presses.length, 2);
+    // The browser refuses it under a modal: the next move is the user's.
+    globalThis.document.activeElement = {};
+    frame.focus = () => {};
+    player.focusPage(frame);
+    globalThis.document.activeElement = frame;
+    player.blurredIntoPage();
+    assert.equal(engine.presses.length, 3);
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
+
+const bridgeFile = await readFile(new URL("browser/web-bridge.js", import.meta.url), "utf8");
+
+for (const [copy, script] of [["inline", webBridge("secret")], ["file", bridgeFile]]) {
+  test(`a web view's bridge takes Escape only while something closes on it (${copy})`, () => {
+    const listeners = {};
+    const sent = [];
+    const parent = {};
+    const window = {};
+    class MessagePort { postMessage(data) { sent.push(data); } }
+    const port = new MessagePort();
+    const realm = createContext({
+      window,
+      MessagePort,
+      parent,
+      document: { currentScript: { dataset: { nshToken: "secret" } } },
+      addEventListener: (type, listener) => (listeners[type] ??= []).push(listener),
+    });
+    runInContext(script, realm);
+    // The page can replace what the bridge calls, but not make it send an object.
+    runInContext("String = (data) => data; Array.prototype.push = function () { this[this.length] = { escape: true }; }", realm);
+    const fire = (type, fields = {}) => {
+      const event = { type, isTrusted: true, prevented: false, stopped: false, ...fields };
+      event.preventDefault = () => { event.prevented = true; };
+      event.stopImmediatePropagation = () => { event.stopped = true; };
+      for (const listener of listeners[type]) listener(event);
+      return event;
+    };
+    const taken = (type, fields) => {
+      const event = fire(type, { key: "Escape", ...fields });
+      assert.equal(event.prevented, event.stopped);
+      return event.prevented;
+    };
+    // What it sends was made in the script's own realm.
+    const told = () => JSON.parse(JSON.stringify(sent.splice(0)));
+    window.nsh.postMessage("early");
+    fire("message", { source: parent, data: "nsh:web", ports: [port] });
+    assert.deepEqual(told(), ["secret", "[object Object]"]);
+    window.nsh.postMessage({ escape: true });
+    assert.deepEqual(told(), ["[object Object]"]);
+    assert.equal(taken("keydown"), false);
+    assert.equal(taken("keyup"), false);
+    fire("pointerdown", { clientX: 4, clientY: 5 });
+    fire("pointerdown", { isTrusted: false, clientX: 1, clientY: 1 });
+    assert.deepEqual(told(), [{ press: [4, 5] }]);
+    port.onmessage({ data: { closes: true } });
+    for (const fields of [{ isTrusted: false }, { isComposing: true }, { keyCode: 229 }, { shiftKey: true }, { metaKey: true }]) {
+      assert.equal(taken("keydown", fields), false, JSON.stringify(fields));
+    }
+    assert.equal(taken("keydown"), true);
+    // What was open closed: the held key is still not the page's.
+    port.onmessage({ data: { closes: false } });
+    assert.equal(taken("keydown", { repeat: true }), true);
+    assert.equal(taken("keyup"), true);
+    assert.deepEqual(told(), [{ escape: true }]);
+    assert.equal(taken("keydown"), false);
+    assert.deepEqual(told(), []);
+  });
+}
+
 test("window blur resets hoverButtons and cancels all active pointers", () => {
   const windowListeners = new Map();
   const savedWindow = globalThis.window;
@@ -14734,4 +15510,9 @@ test("dragAnchor caches the initial caret, honors Shift-click, and invalidates o
     if (savedDocument === undefined) delete globalThis.document;
     else globalThis.document = savedDocument;
   }
+});
+
+test("base and focus view rules initialize outline to 0 solid transparent", () => {
+  assert.match(source, /\.nsh-v \{ [^}]*outline: 0 solid transparent; \}/);
+  assert.match(source, /\.nsh-v:focus \{ outline: 0 solid transparent; \}/);
 });
