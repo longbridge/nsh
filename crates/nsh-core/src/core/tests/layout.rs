@@ -3928,3 +3928,356 @@ fn a_container_sized_by_its_items_holds_them_to_their_maximum() {
     let heights = [3, 4].map(|id| frame_of(&batch, id).unwrap().size.height.0);
     assert_eq!(heights, [100.0, 100.0]);
 }
+
+/// Skipping a percentage-reading child's width-first pass while its flex
+/// parent's width is unknown is only valid when the parent will resolve that
+/// width before finalizing its height. When a deeper sibling pushes the parent
+/// past `WIDTHS_IN`, the parent will not settle its own width, so the child
+/// must still settle its width (both on initial layout and after an incremental
+/// sibling insertion that flips the parent past `WIDTHS_IN`).
+#[test]
+fn width_settling_kept_when_flex_parent_will_not_resolve_width() {
+    let (n, s) = (StyleValue::Number, StyleValue::Str);
+    let long = "a reply that is long enough to wrap to more than one line at every nested width";
+    let short = "short";
+
+    let base_ops = || {
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("width", n(300.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            // box: alignSelf flex-end, maxWidth 150
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("alignSelf", s("flex-end")), ("maxWidth", n(150.0))]),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            // view (maxWidth 82%, alignSelf center, marginLeft 5)
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(
+                4,
+                &[
+                    ("maxWidth", s("82%")),
+                    ("alignSelf", s("center")),
+                    ("marginLeft", n(5.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            // long text (width 50%, minWidth 90, alignSelf flex-start)
+            Op::Create {
+                id: 5,
+                tag: Tag::Text,
+            },
+            style_op(
+                5,
+                &[
+                    ("width", s("50%")),
+                    ("minWidth", n(90.0)),
+                    ("alignSelf", s("flex-start")),
+                ],
+            ),
+            Op::CreateText {
+                id: 6,
+                text: long.into(),
+            },
+            Op::Insert {
+                parent: 5,
+                child: 6,
+                before: None,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            // row (alignSelf flex-start)
+            Op::Create {
+                id: 7,
+                tag: Tag::View,
+            },
+            style_op(
+                7,
+                &[("flexDirection", s("row")), ("alignSelf", s("flex-start"))],
+            ),
+            Op::Insert {
+                parent: 3,
+                child: 7,
+                before: None,
+            },
+            // long text (alignSelf center)
+            Op::Create {
+                id: 8,
+                tag: Tag::Text,
+            },
+            style_op(8, &[("alignSelf", s("center"))]),
+            Op::CreateText {
+                id: 9,
+                text: long.into(),
+            },
+            Op::Insert {
+                parent: 8,
+                child: 9,
+                before: None,
+            },
+            Op::Insert {
+                parent: 7,
+                child: 8,
+                before: None,
+            },
+            // long text (maxWidth 82%, alignSelf flex-end)
+            Op::Create {
+                id: 10,
+                tag: Tag::Text,
+            },
+            style_op(10, &[("maxWidth", s("82%")), ("alignSelf", s("flex-end"))]),
+            Op::CreateText {
+                id: 11,
+                text: long.into(),
+            },
+            Op::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+            Op::Insert {
+                parent: 7,
+                child: 10,
+                before: None,
+            },
+        ]
+    };
+
+    let nested_row_ops = || {
+        vec![
+            // view (maxWidth 150) > view (minWidth 30%, alignItems flex-start, alignSelf center)
+            // > view > short text (minWidth 30%, alignSelf flex-start)
+            Op::Create {
+                id: 12,
+                tag: Tag::View,
+            },
+            style_op(12, &[("maxWidth", n(150.0))]),
+            Op::Insert {
+                parent: 7,
+                child: 12,
+                before: None,
+            },
+            Op::Create {
+                id: 13,
+                tag: Tag::View,
+            },
+            style_op(
+                13,
+                &[
+                    ("minWidth", s("30%")),
+                    ("alignItems", s("flex-start")),
+                    ("alignSelf", s("center")),
+                ],
+            ),
+            Op::Insert {
+                parent: 12,
+                child: 13,
+                before: None,
+            },
+            Op::Create {
+                id: 14,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 13,
+                child: 14,
+                before: None,
+            },
+            Op::Create {
+                id: 15,
+                tag: Tag::Text,
+            },
+            style_op(
+                15,
+                &[("minWidth", s("30%")), ("alignSelf", s("flex-start"))],
+            ),
+            Op::CreateText {
+                id: 16,
+                text: short.into(),
+            },
+            Op::Insert {
+                parent: 15,
+                child: 16,
+                before: None,
+            },
+            Op::Insert {
+                parent: 14,
+                child: 15,
+                before: None,
+            },
+        ]
+    };
+
+    // 1. Fresh layout: box (id=3) must hold view (128pt) + row (16pt) = 144pt.
+    let mut fresh = core();
+    let mut all_ops = base_ops();
+    all_ops.extend(nested_row_ops());
+    apply(&mut fresh, all_ops);
+    let batch = fresh.commit().unwrap();
+    let box_frame = frame_of(&batch, 3).unwrap();
+    let view_frame = frame_of(&batch, 4).unwrap();
+    let row_frame = frame_of(&batch, 7).unwrap();
+    assert_eq!(view_frame.size.height.0, 128.0);
+    assert_eq!(row_frame.size.height.0, 16.0);
+    assert_eq!(box_frame.size.height.0, 144.0);
+
+    // 2. Incremental sibling mutation: Commit 1 lays out box within WIDTHS_IN
+    //    (caching speculative parent_size.width = None measures on id=4), then
+    //    Commit 2 adds the deep nested branch into sibling row (id=7) without
+    //    touching id=4. The speculative entry must not poison Commit 2.
+    let mut inc = core();
+    apply(&mut inc, base_ops());
+    let b1 = inc.commit().unwrap();
+    let h1 = frame_of(&b1, 3).unwrap().size.height.0;
+    assert_eq!(h1, 144.0);
+    apply(&mut inc, nested_row_ops());
+    let b2 = inc.commit();
+    let h2 = b2
+        .as_ref()
+        .and_then(|b| frame_of(b, 3))
+        .map_or(h1, |f| f.size.height.0);
+    assert_eq!(h2, 144.0);
+}
+
+/// Updating a text leaf in a list of percentage-padded nested boxes shifts
+/// following rows by whole pixels plus `f32` accumulation drift. `frames_stand`
+/// compares origins and trailing edges on the `snapped` 1/64-pixel grid so
+/// unchanged rows are skipped while keeping frames consistent with a fresh
+/// layout.
+#[test]
+fn frames_stand_ignores_f32_drift_on_fractional_percentage_padding_rows() {
+    let (n, s) = (StyleValue::Number, StyleValue::Str);
+    let long = "a reply that is long enough to wrap to more than one line at every nested width";
+    for ratio in [2.0f32, 2.625] {
+        let build = |first_text: &str| {
+            let mut c = core();
+            at_ratio(&mut c, ratio);
+            let mut ops = vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                style_op(2, &[("width", n(300.0))]),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ];
+            let mut next_id: NodeId = 3;
+            let mut target_text_id = 0;
+            for r in 0..50u32 {
+                let mut parent = 2;
+                for w in 0..4 {
+                    let id = next_id;
+                    next_id += 1;
+                    ops.push(Op::Create { id, tag: Tag::View });
+                    if w % 2 == 1 {
+                        ops.push(style_op(id, &[("width", s("100%"))]));
+                    }
+                    ops.push(Op::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    });
+                    parent = id;
+                }
+                for b in 0..4u32 {
+                    let id = next_id;
+                    let tid = next_id + 1;
+                    let sid = next_id + 2;
+                    next_id += 3;
+                    ops.push(Op::Create { id, tag: Tag::View });
+                    ops.push(style_op(
+                        id,
+                        &[
+                            ("alignSelf", s("flex-start")),
+                            ("maxWidth", s("82%")),
+                            ("padding", s("3%")),
+                        ],
+                    ));
+                    ops.push(Op::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    });
+                    ops.push(Op::Create {
+                        id: tid,
+                        tag: Tag::Text,
+                    });
+                    let txt = if r == 0 && b == 3 { first_text } else { long };
+                    ops.push(Op::CreateText {
+                        id: sid,
+                        text: txt.into(),
+                    });
+                    ops.push(Op::Insert {
+                        parent: tid,
+                        child: sid,
+                        before: None,
+                    });
+                    ops.push(Op::Insert {
+                        parent: id,
+                        child: tid,
+                        before: None,
+                    });
+                    if r == 0 && b == 3 {
+                        target_text_id = sid;
+                    }
+                    parent = id;
+                }
+            }
+            apply(&mut c, ops);
+            let _ = c.commit();
+            (c, target_text_id, next_id)
+        };
+        let (mut inc, target_text_id, next_id) = build(long);
+        let before = inc.work_counts();
+        apply(
+            &mut inc,
+            vec![Op::SetText {
+                id: target_text_id,
+                text: "short".into(),
+            }],
+        );
+        let _ = inc.commit();
+        let delta = inc.work_counts().since(before);
+        let limit = if ratio == 2.0 { 65 } else { 90 };
+        assert!(
+            delta.layouts <= limit,
+            "ratio={ratio}: expected <= {limit} incremental layouts, got {}",
+            delta.layouts
+        );
+        let (fresh, _, _) = build("short");
+        for id in 2..next_id {
+            if let (Ok(k1), Ok(k2)) = (inc.key(id), fresh.key(id)) {
+                assert_eq!(
+                    inc.nodes[k1 as usize].frame, fresh.nodes[k2 as usize].frame,
+                    "ratio={ratio} id={id} frame mismatch after incremental text edit"
+                );
+            }
+        }
+    }
+}

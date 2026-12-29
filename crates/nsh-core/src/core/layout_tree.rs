@@ -1840,6 +1840,8 @@ where
     // So are images in a column, at any width: one stretched to it is as
     // tall as its proportions make it there. The width comes from their
     // natural sizes then, not from a height they grow or shrink to.
+    let parent_resolves = view.parent_resolves_width(node);
+    let mut skipped_for_parent = false;
     let images = if vertical && inputs.known_dimensions.width.is_none() {
         view.images_in(node)
     } else {
@@ -1872,18 +1874,24 @@ where
             // parent's own layout resolves it, at a known width.
             if from_height {
                 view.tree.nodes[key(node)].asks_parent = true;
+                if reads_width && !known && parent_resolves {
+                    skipped_for_parent = true;
+                }
                 reads_width &= known;
-            } else if n.reads_parent.width
+            } else if reads_width
+                && n.reads_parent.width
                 && !known
-                && view
-                    .tree
-                    .layout_parent(node)
-                    .is_some_and(|p| view.node(p).style.display == Display::Flex)
+                && !n.style.position.is_out_of_flow()
+                && n.style.aspect_ratio.is_none()
+                && parent_resolves
             {
                 // This item's own width-reading percentages cannot resolve
                 // until its flex parent's width is known; skipping here avoids
-                // speculative passes during the parent's horizontal measure.
+                // speculative passes during the parent's horizontal measure,
+                // because the parent will lay this item out again once its
+                // width is resolved.
                 reads_width = false;
+                skipped_for_parent = true;
             }
         }
         let space = inputs.available_space.width.into_option();
@@ -1915,6 +1923,21 @@ where
             }
         }
     }
+    let n = view.node(node);
+    let own = n.style.size.width.into_raw();
+    let will_know_parent = inputs.parent_size.width.is_some() || parent_resolves;
+    let can_defer_children =
+        n.style.flex_wrap == FlexWrap::NoWrap && n.style.aspect_ratio.is_none();
+    let mut resolves_width = inputs.known_dimensions.width.is_some()
+        || (can_defer_children
+            && (skipped_for_parent
+                || is_definite_dim(own, will_know_parent)
+                || (inputs.axis == RequestedAxis::Horizontal && {
+                    let (reads, from_height) = view.items_read_width(node);
+                    reads
+                        && (!from_height || will_know_parent)
+                        && view.nest.max(2) - 1 + view.widths_in(node).under() <= WIDTHS_IN
+                })));
     let n = view.node(node);
     let (known, available) = if vertical {
         (
@@ -1984,6 +2007,7 @@ where
                     available_space: content_space,
                     ..measuring
                 },
+                resolves_width || !vertical,
             )
             .size,
         );
@@ -1992,7 +2016,7 @@ where
         let size = if limited && content <= space {
             content
         } else {
-            let bases = main(flexbox(view, node, measuring).size);
+            let bases = main(flexbox(view, node, measuring, resolves_width || !vertical).size);
             let bases = if limited { bases.min(content) } else { bases };
             bases.max(content.min(space))
         };
@@ -2004,14 +2028,20 @@ where
         } else {
             inputs.known_dimensions.width = size;
             inputs.known_dimensions_are_definite.width = true;
+            resolves_width = true;
         }
     }
-    flexbox(view, node, inputs)
+    flexbox(view, node, inputs, resolves_width)
 }
 
 /// Taffy's flexbox, with `node` at hand for its items' styles
 /// ([`FlexItemStyle`]).
-fn flexbox<C, M>(view: &mut View<'_, C, M>, node: NodeId, inputs: LayoutInput) -> LayoutOutput
+fn flexbox<C, M>(
+    view: &mut View<'_, C, M>,
+    node: NodeId,
+    inputs: LayoutInput,
+    resolves_width: bool,
+) -> LayoutOutput
 where
     M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
 {
@@ -2019,8 +2049,10 @@ where
         return compute_flexbox_layout(view, node, inputs);
     }
     let around = view.flexed.replace(Flexed {
+        node,
         style: view.node(node).style.clone(),
         inputs,
+        resolves_width,
         last: Cell::new((std::ptr::null(), ItemRatio::default())),
     });
     let output = compute_flexbox_layout(view, node, inputs);
@@ -2536,6 +2568,7 @@ where
     /// What `node`'s layouts are cached by for `input`: what it reads of its
     /// parent's size only (a terminal's layout reads all of it). It is laid
     /// out with all of it.
+    #[inline]
     fn keyed(&self, node: NodeId, mut input: LayoutInput) -> LayoutInput {
         if self.tree.grid().is_none() {
             let n = self.node(node);
@@ -2547,15 +2580,27 @@ where
             if !reads.height {
                 input.parent_size.height = None;
             }
-            if input.run_mode == RunMode::ComputeSize
-                && input.known_dimensions.height.is_some()
-                && !input.known_dimensions_are_definite.height
-                && (n.children.is_empty() || !self.widths_in(node).def_height())
-            {
-                input.known_dimensions_are_definite.height = true;
-            }
         }
         input
+    }
+
+    #[inline]
+    fn keyed_measure(&self, node: NodeId, mut input: LayoutInput) -> LayoutInput {
+        input = self.keyed(node, input);
+        if self.tree.grid().is_none()
+            && input.known_dimensions.height.is_some()
+            && !input.known_dimensions_are_definite.height
+            && !self.reads_definite_height(node)
+        {
+            input.known_dimensions_are_definite.height = true;
+        }
+        input
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reads_definite_height(&self, node: NodeId) -> bool {
+        !self.node(node).children.is_empty() && self.widths_in(node).def_height()
     }
 
     /// The items in `node` that read the width of the box they are in, the
@@ -2637,15 +2682,28 @@ where
         parent.map_or(0, |parent| self.nest_in(parent, self.nest_around(parent)))
     }
 
+    #[inline]
+    fn parent_resolves_width(&self, node: NodeId) -> bool {
+        self.flexed
+            .as_ref()
+            .is_some_and(|f| f.resolves_width && self.tree.layout_parent(node) == Some(f.node))
+    }
+
     /// The part of [`Self::nest`] that `node`'s layouts are cached by: it
     /// changes nothing where no item reads the width of its box.
-    fn keyed_nest(&self, node: NodeId) -> u8 {
+    #[inline]
+    fn keyed_nest(&self, node: NodeId, input: &LayoutInput) -> u8 {
         if self.nest == 0 {
             return 0;
         }
+        self.keyed_nest_non_zero(node, input)
+    }
+
+    fn keyed_nest_non_zero(&self, node: NodeId, input: &LayoutInput) -> u8 {
         let widths = self.widths_in(node);
         if widths.own() || widths.under() > 0 {
-            self.nest
+            let speculative = input.parent_size.width.is_none() && self.parent_resolves_width(node);
+            self.nest | (u8::from(speculative) << 7)
         } else {
             0
         }
@@ -3118,24 +3176,35 @@ where
 {
     fn cache_get(&self, node: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
         let n = &self.tree.nodes[key(node)];
-        // The output of its last full layout is kept once, in `last`.
-        let last = n
-            .last
-            .as_ref()
-            .map(|(given, output)| (self.keyed(node, *given), output));
-        n.cache.get(
-            &self.keyed(node, *input),
-            self.keyed_nest(node),
-            last.as_ref().map(|(given, output)| (given, *output)),
-        )
+        let nest = self.keyed_nest(node, input);
+        match input.run_mode {
+            RunMode::PerformLayout => {
+                // The output of its last full layout is kept once, in `last`.
+                let last = n
+                    .last
+                    .as_ref()
+                    .map(|(given, output)| (self.keyed(node, *given), output));
+                n.cache.get(
+                    &self.keyed(node, *input),
+                    nest,
+                    last.as_ref().map(|(given, output)| (given, *output)),
+                )
+            }
+            RunMode::ComputeSize => n.cache.get(&self.keyed_measure(node, *input), nest, None),
+            RunMode::PerformHiddenLayout => None,
+        }
     }
 
     fn cache_store(&mut self, node: NodeId, input: &LayoutInput, output: LayoutOutput) {
         // Keyed once it is laid out, which tells what it reads.
-        let input = self.keyed(node, *input);
-        let nest = self.keyed_nest(node);
+        let keyed = if input.run_mode == RunMode::ComputeSize {
+            self.keyed_measure(node, *input)
+        } else {
+            self.keyed(node, *input)
+        };
+        let nest = self.keyed_nest(node, input);
         let cache = &mut self.tree.nodes[key(node)].cache;
-        cache.store(&input, nest, output);
+        cache.store(&keyed, nest, output);
     }
 
     fn cache_clear(&mut self, node: NodeId) {
@@ -3352,9 +3421,13 @@ fn percents_across(container: &Style, inputs: &LayoutInput) -> Option<f32> {
 
 /// A flex container being laid out.
 struct Flexed {
+    node: NodeId,
     style: Rc<Style>,
     /// What it is laid out with.
     inputs: LayoutInput,
+    /// Whether this container's children are guaranteed to be laid out again
+    /// with a known `parent_size.width` before its height is finalized.
+    resolves_width: bool,
     /// The last style of an item with an `aspectRatio` that was read, and what
     /// came of it. Taffy reads each several times, and items are often styled
     /// alike.
