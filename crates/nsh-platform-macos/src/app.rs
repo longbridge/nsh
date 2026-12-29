@@ -743,7 +743,7 @@ fn initial_environment() -> Environment {
         webview_requests: true,
         reads_active_descendants: true,
         // wgpu, in builds with it, until it finds no GPU.
-        shaders: nsh_engine::shader::LINKED,
+        shaders: nsh_engine::shader::linked(),
         ..Environment::default()
     }
 }
@@ -1547,6 +1547,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     options.notifications = true;
     options.handoff |= nsh_platform_apple::handoff::declared();
     let mtm = MainThreadMarker::new().expect("run_app must be called on the main thread");
+    nsh_platform_apple::http_store::guard_shared_cache();
     if options.headless {
         options.background = true;
         nsh_platform_apple::headless::enable(mtm);

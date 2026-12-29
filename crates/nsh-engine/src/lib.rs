@@ -16,11 +16,20 @@ mod access;
 mod app_directory;
 mod cache;
 mod error;
+#[cfg(not(all(feature = "shader", feature = "link-gates")))]
 #[cfg_attr(not(feature = "shader"), path = "gpu_off.rs")]
 pub mod gpu;
 // Where shader frames go: read back, or on surfaces the backend shows.
 #[cfg(feature = "shader")]
 mod frames;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[allow(unreachable_pub, dead_code, unused_imports)]
+#[path = "gpu_off.rs"]
+mod gpu_off;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[allow(unreachable_pub, dead_code, unused_imports)]
+#[path = "gpu.rs"]
+mod gpu_real;
 mod host_channel;
 mod host_profile;
 mod local_storage;
@@ -30,9 +39,23 @@ pub mod logging;
 pub mod net;
 pub mod perf;
 mod script;
+#[cfg(not(all(feature = "shader", feature = "link-gates")))]
 #[cfg_attr(not(feature = "shader"), path = "shader_off.rs")]
 pub mod shader;
 mod shader_frame;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[doc(hidden)]
+pub mod shader_gates;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+pub use shader_gates::{gpu, shader};
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[allow(unreachable_pub, dead_code, unused_imports)]
+#[path = "shader_off.rs"]
+mod shader_off;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[allow(unreachable_pub, dead_code, unused_imports)]
+#[path = "shader.rs"]
+mod shader_real;
 #[cfg(all(feature = "shader", any(target_vendor = "apple", windows)))]
 #[cfg_attr(windows, path = "shader_surfaces_windows.rs")]
 mod shader_surfaces;
@@ -7752,11 +7775,12 @@ fn trace_phases(phases: &nsh_core::CommitPhases) -> String {
 fn trace_work(work: &nsh_core::WorkCounts) -> String {
     format!(
         "work: layouts {} computed / {} cached, texts {} measured / {} cached, \
-         class styles {} resolved / {} cached, {} list cells bound",
+         {} typeset, class styles {} resolved / {} cached, {} list cells bound",
         work.layouts,
         work.layout_cache_hits,
         work.text_measures,
         work.text_cache_hits,
+        work.text_prepares,
         work.style_cache_misses,
         work.style_cache_hits,
         work.list_binds,

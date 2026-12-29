@@ -1735,3 +1735,142 @@ fn a_cleanup_finds_a_failed_memo_gone() {
     owner.dispose();
     assert_eq!(read.get(), Some(None));
 }
+
+/// What a cleanup finds of the values of an owner around it: a signal it
+/// writes, a memo and a stored value.
+#[derive(Clone, Copy)]
+struct Around(Signal<i32>, Memo<i32>, Stored<i32>);
+
+/// What the cleanups read of the three, in the order they ran.
+type Reads = Rc<RefCell<Vec<(i32, i32, i32)>>>;
+
+impl Around {
+    fn new() -> Self {
+        let count = signal(1);
+        Self(count, computed(move || count.get() * 2), stored(3))
+    }
+
+    /// Adds a cleanup to the current owner that logs what it reads of the
+    /// values in `around` when it runs.
+    fn log_in_cleanup(around: &Rc<Cell<Option<Self>>>, log: &Reads) {
+        let (around, log) = (around.clone(), log.clone());
+        cleanup(move || {
+            let Self(count, twice, kept) = around.get().unwrap();
+            count.update(|c| *c += 10);
+            let read = (
+                count.get_untracked(),
+                twice.get_untracked() % 10,
+                kept.get(),
+            );
+            log.borrow_mut().push(read);
+        });
+    }
+}
+
+/// The cleanups of what an owner made still find the owner's values, made
+/// before or after it, whether or not the owner has a cleanup itself.
+#[test]
+fn a_cleanup_inside_an_owner_finds_its_values() {
+    type Child = fn(Rc<Cell<Option<Around>>>, Reads);
+    let children: [(&str, Child); 4] = [
+        ("an effect", |around, log| {
+            effect(move || Around::log_in_cleanup(&around, &log));
+        }),
+        ("an effect in an effect", |around, log| {
+            effect(move || {
+                let (around, log) = (around.clone(), log.clone());
+                effect(move || Around::log_in_cleanup(&around, &log));
+            });
+        }),
+        ("a root a cleanup disposes", |around, log| {
+            effect(move || {
+                let (root, ()) = create_root(|| Around::log_in_cleanup(&around, &log));
+                cleanup(move || root.dispose());
+            });
+        }),
+        ("a root that goes with an effect", |around, log| {
+            effect(move || {
+                let at = Owner::current();
+                let (root, ()) = create_root(|| ());
+                root.dispose_with(at);
+                // Added once the root goes with the effect.
+                root.scope(|| Around::log_in_cleanup(&around, &log));
+            });
+        }),
+    ];
+    for (name, child) in children {
+        for (values_first, own_cleanup) in
+            [(true, false), (true, true), (false, true), (false, false)]
+        {
+            let runtime = Runtime::default();
+            let _entered = runtime.enter();
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let around: Rc<Cell<Option<Around>>> = Rc::default();
+            let (outer, ()) = create_root(|| {
+                if values_first {
+                    around.set(Some(Around::new()));
+                }
+                child(around.clone(), log.clone());
+                if own_cleanup {
+                    cleanup(|| ());
+                }
+                if !values_first {
+                    around.set(Some(Around::new()));
+                }
+            });
+            outer.dispose();
+            let case = format!("{name}, values first: {values_first}, own cleanup: {own_cleanup}");
+            assert_eq!(*log.borrow(), [(11, 2, 3)], "{case}");
+            assert!(graph().data.failures.is_empty(), "{case}");
+            assert_eq!(graph().slots().0, 0, "{case}: nothing is left");
+        }
+    }
+}
+
+/// A memo that fails lets go what the run made: the cleanups in there find
+/// the values of that run too.
+#[test]
+fn a_cleanup_in_a_failed_memo_finds_its_values() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let around: Rc<Cell<Option<Around>>> = Rc::default();
+    let (owner, ()) = create_root(|| {
+        let (around, log) = (around.clone(), log.clone());
+        let _failed: Memo<i32> = computed(move || {
+            around.set(Some(Around::new()));
+            let (around, log) = (around.clone(), log.clone());
+            // Runs at once, before the memo fails.
+            render_effect(move || Around::log_in_cleanup(&around, &log));
+            panic!("no value")
+        });
+    });
+    assert_eq!(*log.borrow(), [(11, 2, 3)]);
+    owner.dispose();
+    assert_eq!(graph().slots().0, 0, "nothing is left");
+}
+
+/// An owner that goes may wake what it owns, which gets its first cleanup
+/// then: that one finds the owner's values too.
+#[test]
+fn a_cleanup_added_while_its_owner_goes_finds_the_values() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let around: Rc<Cell<Option<Around>>> = Rc::default();
+    let woken = signal(false);
+    let (outer, ()) = create_root(|| {
+        // Goes before what `outer` made, and wakes the effect below.
+        let (first, ()) = create_root(|| cleanup(move || woken.set(true)));
+        first.dispose_with(Owner::current());
+        let (inside, log) = (around.clone(), log.clone());
+        effect(move || {
+            if woken.get() {
+                Around::log_in_cleanup(&inside, &log);
+            }
+        });
+        around.set(Some(Around::new()));
+    });
+    outer.dispose();
+    assert_eq!(*log.borrow(), [(11, 2, 3)]);
+}
