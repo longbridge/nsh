@@ -1107,9 +1107,9 @@ impl Items {
         self.reveal_pending();
     }
 
-    /// Focuses what `how` names at the end of this round, or once its items
-    /// are there. The order watch does, which knows by then which items are
-    /// in the tree: no layout comes for those still there.
+    /// Has the order watch focus what `keyed` asks for at the end of this
+    /// round, when it knows which items are in the tree (no layout comes for
+    /// those still there), and [`Self::ask_again`] know it was `how`.
     fn ask(&self, how: Keyed) {
         self.cursor.asked.set(Some(Reopened {
             how,
@@ -1123,6 +1123,8 @@ impl Items {
     /// on its way out keeps the children the app gave it, and JS reads them
     /// again only once it is open again (`lazy`): by then the key that
     /// opened it has focused one of the old items, which goes with its focus.
+    /// Items that come later than that (the app loads them) take no focus:
+    /// it may be in the menu's own field by then.
     fn ask_again(&self) {
         let Some(Reopened {
             how,
@@ -1135,11 +1137,13 @@ impl Items {
         let level = how.level();
         let list = self.list.borrow();
         let mut there = list.iter().filter(|e| !e.away && e.level == level);
-        if there.clone().any(|e| e.key > last) {
+        let new = there.clone().any(|e| e.key > last);
+        let gone = there.all(|e| e.key != focused);
+        if new || gone {
             self.cursor.asked.set(None);
-            if there.all(|e| e.key != focused) {
-                self.keyed.replace(Some(how));
-            }
+        }
+        if new && gone {
+            self.keyed.replace(Some(how));
         }
     }
 
@@ -1392,6 +1396,8 @@ impl Items {
         self.pending.replace(None);
         self.keyed.replace(Some(how));
         self.ask(how);
+        // The keys typed after this one go on from there.
+        self.focus_pending();
     }
 
     /// Adds an item of submenu `level` (the item of a [`MenuList`]'s

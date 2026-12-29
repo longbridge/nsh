@@ -643,7 +643,11 @@ mod syntect_highlighter {
                 assert_eq!(token_of(&tokens, json, key), Some(Token::Attr), "{key}");
             }
             for value in [r#""value""#, r#""item""#, r#""end""#] {
-                assert_eq!(token_of(&tokens, json, value), Some(Token::String), "{value}");
+                assert_eq!(
+                    token_of(&tokens, json, value),
+                    Some(Token::String),
+                    "{value}"
+                );
             }
             assert_eq!(token_of(&tokens, json, "1"), Some(Token::Number));
         }

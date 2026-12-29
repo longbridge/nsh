@@ -153,6 +153,10 @@ pub(crate) struct Watches {
     pub(crate) orders: Vec<Order>,
     /// Of `orders`; the core reads them without borrowing this.
     pub(crate) counts: Rc<PlacementCounts>,
+    /// The containers of those that follow placement, each with the watch's
+    /// id, in order: a container released finds its watches without asking
+    /// the others. Rows come with growing ids, so most go last.
+    containers: Vec<(NodeId, u32)>,
     /// Whether one of `orders` is dirty.
     pending: Rc<Cell<bool>>,
     pub(crate) focus: Vec<FocusWatch>,
@@ -221,7 +225,18 @@ impl Watches {
         let order = self.orders.remove(i);
         PlacementCounts::change(&self.counts.away, order.away, false);
         PlacementCounts::change(&self.counts.watches, order.placement, false);
+        if order.placement
+            && let Some(container) = order.container
+        {
+            self.remove_container(container, id);
+        }
         Some(order)
+    }
+
+    fn remove_container(&mut self, container: NodeId, id: u32) {
+        if let Ok(at) = self.containers.binary_search(&(container, id)) {
+            self.containers.remove(at);
+        }
     }
 
     fn order_at(&self, id: u32) -> Option<usize> {
@@ -242,7 +257,17 @@ impl Watches {
         let order = &mut self.orders[i];
         PlacementCounts::change(&self.counts.away, order.away, away);
         order.away = away;
-        order.container = container;
+        let before = std::mem::replace(&mut order.container, container);
+        if order.placement && before != container {
+            if let Some(before) = before {
+                self.remove_container(before, id);
+            }
+            if let Some(container) = container
+                && let Err(at) = self.containers.binary_search(&(container, id))
+            {
+                self.containers.insert(at, (container, id));
+            }
+        }
     }
 
     /// Marks `order` to be looked at.
@@ -251,11 +276,15 @@ impl Watches {
         self.pending.set(true);
     }
 
-    /// Marks the watches whose container `node` was, which is gone: their
-    /// elements are on their own.
+    /// Marks the placement watches whose container `node` was, which is
+    /// gone: their elements are on their own.
     pub(crate) fn dirty_contained(&self, node: NodeId) {
-        for order in self.orders.iter().filter(|o| o.container == Some(node)) {
-            self.dirty_order(order);
+        let first = self.containers.partition_point(|&(at, _)| at < node);
+        let contained = self.containers[first..].iter();
+        for &(_, id) in contained.take_while(|&&(at, _)| at == node) {
+            if let Some(i) = self.order_at(id) {
+                self.dirty_order(&self.orders[i]);
+            }
         }
     }
 
