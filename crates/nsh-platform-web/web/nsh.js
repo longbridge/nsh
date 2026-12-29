@@ -6506,9 +6506,10 @@ class Player {
     // read on its own (a rich editor's text area, which places its caret).
     const pressable = el._button && el._kind !== "input" && p.accessible !== false;
     const role = ARIA_ROLES[p.role] ?? (p.role && p.role !== "none" ? p.role : pressable ? "button" : null);
-    // A combo box or text box that is an input is its field, which keeps
-    // the focus (`fieldAria`); the view around it is no second element.
-    set("role", el._field && (p.role === "combobox" || p.role === "textbox") ? null : role);
+    // A combo box, text box or spinbutton that is an input is its field, which
+    // keeps the focus (`fieldAria`); the view around it is no second element.
+    const fieldRole = el._field && (p.role === "combobox" || p.role === "textbox" || p.role === "spinbutton");
+    set("role", fieldRole ? null : role);
     if (!el._field) {
       set("aria-label", p.label ?? el._textLabel);
       set("aria-description", p.hint);
@@ -6541,14 +6542,15 @@ class Player {
     set("aria-level", p.level);
     const [min, max, now, text] = p.value ?? [];
     // On a range widget only: ARIA refuses `aria-value*` on any other role.
-    const range = RANGE_ROLES.has(role);
+    // A spinbutton input exposes its range on the field (`fieldAria`).
+    const range = RANGE_ROLES.has(role) && !(el._field && p.role === "spinbutton");
     set("aria-valuemin", range ? min : null);
     set("aria-valuemax", range ? max : null);
     set("aria-valuenow", range ? now : null);
     set("aria-valuetext", range ? text : null);
     // Any other role's value (a combo box's, a button's) describes it
     // (`valueNode`); an input's field holds its own.
-    const value = range || el._field ? null : (text ?? now);
+    const value = RANGE_ROLES.has(role) || el._field ? null : (text ?? now);
     if (value != null && value !== "") {
       el._value = String(value);
       (this.valued ??= new Set()).add(el);
@@ -6691,10 +6693,24 @@ class Player {
     const combobox = p.role === "combobox";
     // A text box's field is the text box, and a textarea is multi-line.
     const textbox = p.role === "textbox";
-    set("role", combobox ? "combobox" : textbox ? "textbox" : null);
+    // A spinbutton's field is the spinbutton, with its range attributes.
+    const spinbutton = p.role === "spinbutton";
+    set("role", combobox ? "combobox" : textbox ? "textbox" : spinbutton ? "spinbutton" : null);
+    if (combobox || textbox || spinbutton) setAriaAttribute(el, "role", null);
     set("aria-multiline", textbox && field.tagName === "TEXTAREA" ? "true" : null);
     set("aria-expanded", combobox && p.expanded != null ? String(p.expanded) : null);
     set("aria-haspopup", combobox && p.hasPopup && "listbox");
+    const [min, max, now, text] = p.value ?? [];
+    set("aria-valuemin", spinbutton ? min : null);
+    set("aria-valuemax", spinbutton ? max : null);
+    set("aria-valuenow", spinbutton ? now : null);
+    set("aria-valuetext", spinbutton ? text : null);
+    if (spinbutton) {
+      setAriaAttribute(el, "aria-valuemin", null);
+      setAriaAttribute(el, "aria-valuemax", null);
+      setAriaAttribute(el, "aria-valuenow", null);
+      setAriaAttribute(el, "aria-valuetext", null);
+    }
     // A field made after the relations takes them (`linkRelations`).
     if (el._related) (this.relating ??= new Set()).add(el);
   }
