@@ -414,6 +414,11 @@ pub(crate) struct Surface {
     pub(crate) handoff: RefCell<Option<nsh_platform_apple::handoff::Activity>>,
     /// JS asked for a display frame.
     js_frame: Cell<bool>,
+    /// Display-link ticks to stay unpaused after dispatching `js_frame` to the
+    /// engine thread so active `next_frame`/`requestAnimationFrame` loops do
+    /// not pause/unpause `CADisplayLink` on every frame (which resets ProMotion
+    /// cadence and causes 80 Hz / 21 ms stutters).
+    js_frame_grace: Cell<u8>,
     /// Batches that arrived while animations run, and what came after
     /// them, applied at the start of the next frames
     /// ([`Surface::apply_queued`]).
@@ -640,6 +645,7 @@ impl Surface {
             launch_links: RefCell::new(Vec::new()),
             handoff: RefCell::new(None),
             js_frame: Cell::new(false),
+            js_frame_grace: Cell::new(0),
             queued: RefCell::default(),
             frame_callbacks: RefCell::default(),
             background_frames: Cell::new(0),
@@ -1601,7 +1607,9 @@ impl Surface {
                 self.keep_deadline();
             }
             if self.perf.borrow().is_none() {
-                if let Some(link) = self.link.borrow().as_ref() {
+                if self.js_frame_grace.get() == 0
+                    && let Some(link) = self.link.borrow().as_ref()
+                {
                     link.link.setPaused(true);
                 }
                 return;
@@ -1942,7 +1950,12 @@ impl Surface {
             return;
         };
         if !self.wants_frames() && self.perf.borrow().is_none() {
-            current.link.setPaused(true);
+            let grace = self.js_frame_grace.get();
+            if grace > 0 {
+                self.js_frame_grace.set(grace - 1);
+            } else {
+                current.link.setPaused(true);
+            }
         } else {
             self.follow_screen(current);
             self.update_frame_rate(current, false);
@@ -2038,6 +2051,7 @@ impl Surface {
             }
         }
         if self.js_frame.replace(false) {
+            self.js_frame_grace.set(2);
             self.control(|c| c.frame());
         }
         // A batch changes more than moves count (clips, deletions); else
