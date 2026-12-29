@@ -111,3 +111,52 @@ test("a menu's keys pass over items that left together in a view the app keeps",
   await app.keyboard.press("down");
   await app.waitFor("Focused: last");
 });
+
+test("a menu opened again while its items are out focuses the first once they are back", async () => {
+  const app = await open("./Results.tsx", { platform: "macos", clock: {} });
+  await app.press("id:fade");
+  await app.keyboard.press("tab");
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: first");
+  await app.press("id:toggle");
+  await app.waitUntil(() => !app.shows("item first"));
+  await app.keyboard.press("escape");
+  // Still there, fading out.
+  await app.clock!.runFor(50);
+  await app.keyboard.press("down");
+  await app.clock!.runFor(600);
+  await app.press("id:toggle");
+  await app.waitFor("item first");
+  await app.waitFor("Focused: first");
+});
+
+test("items the app keeps from one opening to the next take the focus and the keys", async () => {
+  const app = await open("./Results.tsx", { platform: "macos" });
+  await app.keyboard.press("tab");
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: first");
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: last");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("item first"));
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: first");
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: last");
+});
+
+test("a menu opened by a key while the items it keeps are out focuses the first once they are back", async () => {
+  const app = await open("./Results.tsx", { platform: "macos" });
+  await app.keyboard.press("tab");
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: first");
+  await app.press("id:toggle");
+  await app.waitUntil(() => !app.shows("item first"));
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("toggle"));
+  await app.keyboard.press("down");
+  await app.waitFor("toggle");
+  await app.press("id:toggle");
+  await app.waitFor("item first");
+  await app.waitFor("Focused: first");
+});

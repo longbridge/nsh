@@ -7,6 +7,7 @@ import { Input, Menu, MenuItem } from "nsh/base";
 const refs: unknown[] = [];
 const shown = signal(true);
 const focused = signal("none");
+const fades = signal(false);
 let toggle: ViewRef | undefined;
 let kept: Element | undefined;
 
@@ -38,6 +39,8 @@ function App() {
   return (
     <View style={{ flex: 1 }}>
       <Menu
+        popupStyle={fades() ? { transitionProperty: "opacity", transitionDuration: 300 } : {}}
+        popupEndingStyle={fades() ? { opacity: 0 } : {}}
         trigger={
           <View testID="menu" role="button" focusable style={{ height: 40 }}>
             <Text>menu</Text>
@@ -57,6 +60,9 @@ function App() {
         </View>
         <View>{shown() ? (kept ??= results()) : null}</View>
       </Menu>
+      <View testID="fade" onPress={() => fades.set(true)} style={{ height: 20 }}>
+        <Text>fade</Text>
+      </View>
       <Text>{`Focused: ${focused()}`}</Text>
     </View>
   );

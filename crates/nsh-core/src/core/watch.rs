@@ -295,10 +295,10 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Notes that the focus was asked for node `id`: out of the tree, it left
-    /// with all its watch follows, which the watch was not told of
-    /// ([`Self::dirty_relinked_orders`]).
-    pub(super) fn note_focus_asked(&mut self, id: NodeId) {
+    /// Notes that node `id` was asked to take the focus or to scroll: out of
+    /// the tree, it left with all its watch follows, which the watch was not
+    /// told of ([`Self::dirty_relinked_orders`]).
+    pub(super) fn note_reached(&mut self, id: NodeId) {
         if self.components.placement_counts.watches.get() > 0
             && let Ok(key) = self.key(id)
             && !self.in_tree(key)
@@ -431,7 +431,7 @@ impl<M: TextEngine> Core<M> {
     /// panel that comes and goes costs its groups nothing. Nothing in them
     /// has changed by then: their order is the same, and the core blurs a
     /// focus among them (`blur_detached_focus`). The watch looks again when
-    /// one of them is asked to take the focus ([`Self::note_focus_asked`]).
+    /// one of them is asked for ([`Self::note_reached`]).
     fn dirty_relinked_orders(&self, watches: &Watches, relinked: &[NodeId]) {
         let placed = watches.orders.iter().filter(|o| o.placement);
         self.dirty_orders_above(watches, placed, relinked, false);
