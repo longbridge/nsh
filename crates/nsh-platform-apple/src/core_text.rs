@@ -2450,7 +2450,8 @@ pub fn language_ranges(text: &str, language: &str) -> Vec<std::ops::Range<usize>
 /// move a glyph keeps the font's kerning and ligatures (zero turns the
 /// kerning off), and costs no line break iterator, as the language would.
 /// Arabic letters join and stretch differently with any kern: a text with
-/// some goes without.
+/// some goes without. A text without [`language_ranges`] has no CJK
+/// characters and needs no call.
 pub fn cjk_latin_kern(text: &str, language: &str) -> Option<CGFloat> {
     kern_beside(text, language, user_languages_space_cjk)
 }
@@ -2466,8 +2467,12 @@ fn kern_beside(text: &str, language: &str, spaced: impl FnOnce() -> bool) -> Opt
     }
     let (mut cjk, mut other) = (false, false);
     for c in text.chars() {
-        // Han first: most of a Chinese text.
-        if matches!(c, '\u{4E00}'..='\u{9FFF}') || is_cjk(c) {
+        // Han and ASCII first: most of a mixed text.
+        if matches!(c, '\u{4E00}'..='\u{9FFF}') {
+            cjk = true;
+        } else if c.is_ascii() {
+            other |= !c.is_ascii_whitespace();
+        } else if is_cjk(c) {
             cjk = true;
         } else if is_arabic(c) {
             return None;
@@ -4840,11 +4845,15 @@ mod cjk_latin_kern_tests {
             };
             let none = width("en", None);
             assert!(width("zh-Hans", None) - none > 1.0, "{text:?} has a space");
-            let kerned = width("zh-Hans", Some(NO_SPACE_KERN));
-            assert!(
-                (kerned - none).abs() < 0.01,
-                "{text:?}: {kerned}, not {none}"
-            );
+            // A span's own kern replaces it: its letter spacing, or zero
+            // for its kerning turned off.
+            for kern in [NO_SPACE_KERN, 0.0, 2.0] {
+                let (kerned, none) = (width("zh-Hans", Some(kern)), width("en", Some(kern)));
+                assert!(
+                    (kerned - none).abs() < 0.01,
+                    "{text:?} with {kern}: {kerned}, not {none}"
+                );
+            }
         }
     }
 
