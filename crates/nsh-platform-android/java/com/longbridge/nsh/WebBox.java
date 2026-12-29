@@ -167,8 +167,9 @@ final class WebBox extends WidgetBox {
     }
 
     /**
-     * Always clips the web view to its bounds, which other boxes do not do ({@link Box#drawsInside}): until its page
-     * first paints, a WebView fills all it may draw on with its color ({@code Canvas.drawColor}), the whole window.
+     * Always clips the web view to its bounds, where a box clips only children known to draw inside theirs
+     * ({@link Box#drawsInside}): until its page first paints, a WebView fills all it may draw on with its color
+     * ({@code Canvas.drawColor}), the whole window.
      * Do not clip its canvas instead: HWUI leaves out a view its parent clips where nothing of it shows, but draws one
      * whose own clip is empty, and in a layer that crashes the RenderThread ({@link StackBox#slideLayer}).
      */

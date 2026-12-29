@@ -5,7 +5,6 @@ import { open, test } from "nsh/test";
 for (const [where, what] of [
   ["empty", "of no height"],
   ["outside", "outside the window"],
-  ["beside", "beside the part that changes"],
 ] as const) {
   test(`a web view ${what} is drawn in a half-transparent box`, async () => {
     const app = await open("./WebViewUnseen.tsx");

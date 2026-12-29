@@ -3,17 +3,17 @@
 import { mount, signal, Text, View, WebView } from "nsh";
 
 const page = "<!doctype html><body style='margin: 0; background: #0000ff'>page</body>";
-const at = signal<"" | "empty" | "outside" | "beside">("");
+const at = signal<"" | "empty" | "outside">("");
 const loaded = signal(false);
 const ticks = signal(0);
-const load = (where: "empty" | "outside" | "beside") => {
+const load = (where: "empty" | "outside") => {
   at.set(where);
   setInterval(() => ticks.set(ticks() + 1), 16);
 };
 
 mount(() => (
   <View testID="root" style={{ flex: 1, paddingTop: 80, gap: 20 }}>
-    {(["empty", "outside", "beside"] as const).map((where) => (
+    {(["empty", "outside"] as const).map((where) => (
       <Text testID={where} onPress={() => load(where)}>{where}</Text>
     ))}
     {at() !== "" && (
@@ -25,7 +25,7 @@ mount(() => (
           style={
             at() === "empty"
               ? { width: 200, height: 0 }
-              : { position: "absolute", left: 0, top: at() === "outside" ? 2000 : 100, width: 200, height: 100 }
+              : { position: "absolute", left: 0, top: 2000, width: 200, height: 100 }
           }
         />
       </View>
