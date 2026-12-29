@@ -475,3 +475,15 @@ event id:row-B onContextMenu position.x=5 position.y=5 pointerType=mouse
 expect ItemB
 absent ItemA
 covers [props] ContextMenu.closeOnPressOutside
+# base-calendar-matcher-desktop
+tap id:case-base-calendar-matcher-desktop
+expect Picked: none
+# The days after are disabled, on into a month the function was not asked
+# about: the key goes there, and on to the first day left enabled once the
+# function answered: February, the only one of the three with no 30.
+event label:2026-12-27 onFocus
+key right
+absent 30
+key enter
+expect Picked: 2027-02-04
+covers [props] Calendar.disabledMatcher

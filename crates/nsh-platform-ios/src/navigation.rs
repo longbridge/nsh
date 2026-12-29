@@ -403,7 +403,7 @@ fn scroll_under_header(root: &UIView) -> Option<Retained<UIScrollView>> {
     best.map(|(_, scroll)| scroll)
 }
 
-fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
+pub(crate) fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
     if view.isFirstResponder() {
         return Some(view.retain());
     }
@@ -2146,12 +2146,12 @@ fn make_bar_button(
 }
 
 /// An SF Symbol image, or `None` when the name is unknown.
-fn system_image(name: &str) -> Option<Retained<UIImage>> {
+pub(crate) fn system_image(name: &str) -> Option<Retained<UIImage>> {
     UIImage::systemImageNamed(&NSString::from_str(name))
 }
 
 /// Dispatches a menu / press id as the root's `Menu` event.
-fn menu_select(
+pub(crate) fn menu_select(
     mounter: &SharedMounter,
     mtm: MainThreadMarker,
     id: u32,
