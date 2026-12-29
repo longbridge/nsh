@@ -476,7 +476,7 @@ impl Native for MacNative {
         self.on_main(|surface, _| {
             let mounter = surface.mounter.borrow();
             let view = mounter.views.get(&id)?;
-            mapped(view, view.ns().bounds())
+            mapped(view, view.view_bounds())
         })
         .flatten()
     }
@@ -485,7 +485,7 @@ impl Native for MacNative {
         self.on_main(|surface, _| {
             let mounter = surface.mounter.borrow();
             let view = mounter.views.get(&id)?;
-            layout_box(view, view.ns().bounds())
+            layout_box(view, view.view_bounds())
         })
         .flatten()
     }
@@ -991,10 +991,13 @@ mod tests {
         assert!(leaf_box.is_leaf_layer(), "box is a leaf layer");
         assert!(leaf_text.is_leaf_layer(), "text is a leaf layer");
 
-        let (host, rect) = host_rect(&leaf_text, leaf_text.ns().bounds()).expect("visible leaf");
+        let (host, rect) = host_rect(&leaf_text, leaf_text.view_bounds()).expect("visible leaf");
         assert_eq!(&*host, &*surface.root.container());
         assert_eq!(rect.origin.x, 15.0);
         assert_eq!(rect.origin.y, 26.0);
+        assert_eq!((rect.size.width, rect.size.height), (50.0, 20.0));
+        let (_, rect) = host_rect(&leaf_box, leaf_box.view_bounds()).expect("visible leaf box");
+        assert_eq!((rect.size.width, rect.size.height), (100.0, 40.0));
 
         // Hiding the leaf text itself must suppress its bounds.
         apply(&[MountItem::ViewStyle {
@@ -1009,7 +1012,7 @@ mod tests {
             "hidden text remains a leaf layer"
         );
         assert!(
-            host_rect(&leaf_text, leaf_text.ns().bounds()).is_none(),
+            host_rect(&leaf_text, leaf_text.view_bounds()).is_none(),
             "visibility: hidden leaf text must not report bounds"
         );
 
@@ -1029,7 +1032,7 @@ mod tests {
         ]);
         assert!(leaf_box.is_leaf_layer(), "hidden box remains a leaf layer");
         assert!(
-            host_rect(&leaf_text, leaf_text.ns().bounds()).is_none(),
+            host_rect(&leaf_text, leaf_text.view_bounds()).is_none(),
             "leaf inside visibility: hidden leaf box must not report bounds"
         );
     }
