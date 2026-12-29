@@ -93,8 +93,12 @@ row more is in view between two rows. So a row leaves and the next one comes in 
 for the one is replaced by what it draws for the other, in the same holder (another slot's in a table that once held
 more rows). The reach is a row shorter there: behind, when the scroll moved several rows at once, so that no row comes
 in nearer the viewport. The window is never a row longer: the slots are as many as it ever held, and one more of them
-gives every row in view another slot, so another view. The content itself is made for each row: its signals, inputs and
-focus are that row's, never the next one's.
+gives every row in view another slot, so another view.
+
+What a drawn cell holds is its row's (by its index in the data): signals, an input's draft, the focus. In JS the
+content is made for each row. A Rust closure's content is matched with the last row's (`Renderer::render_into`), so
+views known to only show something are updated in place, and any other content (`holds_state`, `renderer.rs`) is made
+anew.
 
 `onScroll` and `scrollOffset()` use the body's logical offsets (`Geo.cx`, `Geo.cy`).
 `Dt::report` reads the same geometry for visible ranges, content and viewport sizes,

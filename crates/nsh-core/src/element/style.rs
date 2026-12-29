@@ -1027,6 +1027,21 @@ impl StyleRefinement {
         self.bound.push(Rc::new(part));
     }
 
+    /// Whether a view with its static declarations holds something of its
+    /// own: a change or an animation it runs, or the text selected in it.
+    pub(crate) fn holds_state(&self) -> bool {
+        self.entries.as_slice().iter().any(|(_, declaration)| {
+            matches!(
+                declaration,
+                Declaration::Transition(_)
+                    | Declaration::Duration(_)
+                    | Declaration::Animate(_)
+                    | Declaration::Animation(..)
+                    | Declaration::Value(StyleKey::UserSelect, PropertyValue::OptBool(Some(true)))
+            )
+        })
+    }
+
     /// Whether it has bound parts.
     pub(crate) fn is_bound(&self) -> bool {
         !self.bound.is_empty()

@@ -25,9 +25,10 @@ use rustc_hash::FxHashMap;
 
 use super::{
     AnyElement, Attrs, CallbackHandle, ElNode, Element, Interactive, IntoElement, JsHost, JsIn,
-    JsOwned, JsValue, PropError, SharedString, TsTypes, builder::BoundAttrs,
+    JsOwned, JsValue, PropError, SharedString, TsTypes,
+    builder::{BoundAttrs, ElKind},
 };
-use crate::{NodeId, Tag};
+use crate::{NodeId, Prop, Tag};
 
 /// A function of the app's that renders values of `T` (an
 /// `Option<Renderer<T>>` prop; in TypeScript `(value: T) => JSX.Element`).
@@ -400,18 +401,24 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
     /// more than its value (a table cell's function reads its row in the
     /// app's own data).
     ///
+    /// The number after the key says which item the content is of. A Rust
+    /// closure's content is matched with the last one, so views that only
+    /// show something take the next item's; one that holds something of its
+    /// own (an input's draft, a scroll offset, the focus) is made anew for
+    /// another item, as a component and all of a JS function's content are.
+    ///
     /// For a view a component makes many of, a list's or a table's cells:
     /// each is one view fewer than with [`Renderer::render`] placed in it.
     /// Hidden while `nsh-base`'s DataTable is its only user.
     #[doc(hidden)]
     pub fn render_into<E: Element>(
         mut el: E,
-        place: impl Fn() -> Option<(Self, SharedString, T, u64)> + 'static,
+        place: impl Fn() -> Option<(Self, SharedString, u64, T, u64)> + 'static,
     ) -> E {
         let place = crate::element::computed(place);
         let set = Rc::new(move |attrs: &mut Attrs| {
             let at = place.with(|place| {
-                let (renderer, key, value, rev) = place.as_ref()?;
+                let (renderer, key, _, value, rev) = place.as_ref()?;
                 let (prop, host, func, call) = match &renderer.kind {
                     Kind::Rust(_) => return None,
                     Kind::Js { prop, host } => (*prop, *host, None, true),
@@ -443,14 +450,67 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
                         kind: Kind::Rust(r),
                     },
                     _,
+                    item,
                     value,
                     _,
-                )) => Some((r.f)(value)),
+                )) => {
+                    let mut el = (r.f)(value);
+                    if holds_state(&el.0) {
+                        el.0.key = Some(match el.0.key.take() {
+                            Some(key) => format!("{item}:{key}").into(),
+                            None => item.to_string().into(),
+                        });
+                    }
+                    Some(el)
+                }
                 _ => None,
             })
         });
         el.node().children.push(content.0);
         el
+    }
+}
+
+/// Whether a view of `el`, taking another item's place, might show what is
+/// that item's: what the platform's view holds (a draft, a scroll offset),
+/// the focus or a press of one that listens, selected text, or a transition
+/// from its look. Only views, texts and images known to hold nothing do not,
+/// so a prop not named here makes them anew. Components and regions are not
+/// looked into: they are made anew anyway.
+fn holds_state(el: &ElNode) -> bool {
+    let shows = |prop: &Prop| {
+        matches!(
+            prop,
+            Prop::Focusable(Some(false))
+                | Prop::Accessibility(_)
+                | Prop::Image(_)
+                | Prop::SelectionColor(_)
+                | Prop::MinimumFontScale(_)
+                | Prop::AllowFontScaling(_)
+                | Prop::MaxFontSizeMultiplier(_)
+        )
+    };
+    match &el.kind {
+        ElKind::Component(_) | ElKind::Region(_) | ElKind::Raw => false,
+        ElKind::Plain => {
+            !matches!(el.tag, Tag::View | Tag::Text | Tag::Image)
+                || !el.handlers.is_empty()
+                || el.responder.is_some()
+                // What they give later is not known (`focusable` once the
+                // row is edited).
+                || !el.bound_attrs.is_empty()
+                || el.attrs.class.is_some()
+                || el.attrs.inline.is_some()
+                || el.attrs.rare.as_ref().is_some_and(|r| r.selectable_view)
+                || !el.attrs.props.iter().all(shows)
+                || if el.style.is_bound() {
+                    super::untracked(|| el.style.resolved().holds_state())
+                } else {
+                    el.style.holds_state()
+                }
+                || el.children.iter().any(holds_state)
+        }
+        _ => true,
     }
 }
 
@@ -627,5 +687,38 @@ impl fmt::Debug for RenderAt {
             "RenderAt({} {}:{})",
             self.0.host, self.0.prop, self.0.key
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::holds_state;
+    use crate::prelude::*;
+
+    #[test]
+    fn content_that_holds_state_is_told_from_what_only_shows() {
+        let holds = |el: AnyElement| holds_state(&el.0);
+        // What a row's cell mostly is: updated in place for another row.
+        assert!(!holds(text("AAPL").into_element()));
+        let dot = || view().size(px(8.0)).bg(rgb(0x22c55e));
+        assert!(!holds(
+            view().child(dot()).child(text(|| "AAPL")).into_element()
+        ));
+        assert!(!holds(view().focusable(false).into_element()));
+        // What is the row's, static or bound, however deep.
+        assert!(holds(view().child(input()).into_element()));
+        assert!(holds(scroll().into_element()));
+        assert!(holds(view().child(dot().on_press(|| {})).into_element()));
+        assert!(holds(view().focusable(true).into_element()));
+        assert!(holds(view().focusable(|| false).into_element()));
+        assert!(holds(view().selectable(true).into_element()));
+        assert!(holds(view().drag_value("row").into_element()));
+        assert!(holds(text("AAPL").select_text().into_element()));
+        assert!(holds(dot().transition_colors().into_element()));
+        assert!(holds(
+            dot()
+                .style_when(|| true, |s| s.transition_colors())
+                .into_element()
+        ));
     }
 }

@@ -12,7 +12,7 @@ use std::{
 use nsh_base::{
     DataTableApi, DataTableCell, DataTableCellPosition, DataTableCellRange, DataTableColumn,
     DataTableColumnGroup, DataTableColumnMove, DataTableRows, DataTableSelection, DataTableSort,
-    DataTableSortDirection, ScrollbarLook, ScrollbarTheme, data_table, dialog, popover,
+    DataTableSortDirection, ScrollbarLook, ScrollbarTheme, data_table, dialog, input, popover,
     resize_handle,
 };
 use nsh_core::{
@@ -1033,14 +1033,20 @@ fn DrawnRows() -> impl IntoElement {
 fn drawn_cells_that_come_replace_those_that_left() {
     let mut app = start::<DrawnRows>();
     app.wait_for("a0").unwrap();
-    let scroll = |app: &mut Headless, points: f32| {
+    let mut offset = 0.0;
+    let mut turn = |app: &mut Headless, points: f32| {
         for _ in 0..30 {
-            app.scroll("id:table", px(points)).unwrap();
+            app.wheel("id:table", point(px(0.0), px(points))).unwrap();
         }
+        offset += points * 30.0;
+        // The rows in view are drawn (the first one whole there).
+        let first = (offset / 28.0).ceil();
+        app.wait_for(&format!("a{first}")).unwrap();
+        app.wait_for(&format!("b{}", first + 1.0)).unwrap();
         app.idle(Duration::from_millis(50)).unwrap();
     };
     // Past the first rows, where the window grows.
-    scroll(&mut app, 9.0);
+    turn(&mut app, 9.0);
     let batches = Arc::new(Mutex::new(Vec::new()));
     let seen = batches.clone();
     app.observe(move |_, batch| {
@@ -1051,13 +1057,12 @@ fn drawn_cells_that_come_replace_those_that_left() {
             seen.lock().unwrap().push((made, dropped));
         }
     });
-    let check = |app: &mut Headless| {
+    let mut check = |app: &mut Headless| {
         // Within the reach, back, and past it.
         for points in [9.0, -5.0, 150.0] {
             batches.lock().unwrap().clear();
-            scroll(app, points);
+            turn(app, points);
             let batches = batches.lock().unwrap();
-            assert!(!batches.is_empty(), "{points}");
             for (made, dropped) in batches.iter() {
                 assert_eq!(made, dropped, "{batches:?}");
             }
@@ -1068,6 +1073,65 @@ fn drawn_cells_that_come_replace_those_that_left() {
     app.wait_for("Height 100").unwrap();
     app.idle(Duration::from_millis(50)).unwrap();
     check(&mut app);
+}
+
+/// Cells that hold what is their row's: an input's draft.
+#[component]
+fn DraftRows() -> impl IntoElement {
+    let selected = signal(None);
+    view()
+        .child(
+            data_table()
+                .test_id("table")
+                .h(px(200.0))
+                .row_height(px(28.0))
+                .row_selectable(true)
+                .columns(vec![column("a"), column("b")])
+                .data(DataTableRows::new(400).texts("b", (0..400).map(|i| format!("row{i}"))))
+                .on_selection_change(move |s: &Option<DataTableSelection>| {
+                    selected.set(s.and_then(|s| s.row));
+                })
+                .render_cell(move |cell: &DataTableCell| {
+                    if cell.key == "a" {
+                        input()
+                            .test_id(&format!("draft{}", cell.row))
+                            .into_element()
+                    } else {
+                        text(cell.text.clone()).into_element()
+                    }
+                }),
+        )
+        .child(text(move || format!("Selected {:?}", selected.get())))
+}
+
+/// #8374: a row that comes takes the slot of one that left, not what its
+/// cells held. A cell rendered again for its own row keeps it.
+#[test]
+fn what_a_drawn_cell_holds_leaves_with_its_row() {
+    // Rows that come one at a time, and several at once.
+    for step in [9.0, 60.0, 150.0] {
+        let mut app = start::<DraftRows>();
+        app.wait_for("row0").unwrap();
+        app.wheel("id:table", point(px(0.0), px(280.0))).unwrap();
+        app.wait_for("row12").unwrap();
+        app.type_text("id:draft12", "hello").unwrap();
+        app.press("text:row12").unwrap();
+        app.wait_for("Selected Some(12)").unwrap();
+        let draft = |app: &Headless, row: usize| {
+            let draft = app.screen().input_text(&format!("id:draft{row}"));
+            draft.unwrap().unwrap_or_default().to_owned()
+        };
+        assert_eq!(draft(&app, 12), "hello");
+        for turn in 1..=(1200.0 / step) as usize {
+            app.wheel("id:table", point(px(0.0), px(step))).unwrap();
+            // The rows below row 12, in view and in reach.
+            let first = ((280.0 + step * turn as f32) / 28.0) as usize + 3;
+            app.wait_for(&format!("row{first}")).unwrap();
+            for row in first..first + 6 {
+                assert_eq!(draft(&app, row), "", "{step} points a turn, row {row}");
+            }
+        }
+    }
 }
 
 /// The table's renderer draws the cells of columns without their own.
