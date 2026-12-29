@@ -841,6 +841,13 @@ pub fn spokes(progress: Percentage, spin: Radians) -> impl Iterator<Item = (Radi
 /// list recycles its cells, so in the view tree they stay in the order
 /// they were made, not their rows'. `origin` is a child's frame origin;
 /// the sort is stable.
+///
+/// Content read from the right (`ViewProps::right_to_left`) starts at its
+/// right edge: `origin` gives `-(edge + 196_608.0)` as `x`. An edge is a
+/// rounded left plus a rounded width, so those of two views one above the
+/// other can be a hair apart; that far from zero (3 << 16) an `f32` holds
+/// 64ths of a point, so they come out the same (an edge on a device pixel is
+/// not midway between two of those, at 1.25, 1.5, 3 or any such scale).
 pub fn reading_order<T>(axis: Axis, children: &mut [T], origin: impl Fn(&T) -> Point<Points>) {
     if children.len() < 2 {
         return;
@@ -3128,6 +3135,18 @@ mod tests {
         let mut columns = grid;
         reading_order(Axis::Horizontal, &mut columns, at);
         assert_eq!(columns.map(|c| c.0), [2, 1, 0, 3]);
+        // From the right, by the right edges, the first two a hair apart.
+        let mut row = [
+            (0, (80.0, 0.0, 40.0)),
+            (1, (100.0, 0.0, 60.0)),
+            (2, (200.66667, 40.0, 99.333336)),
+            (3, (220.33333, 0.0, 79.66668)),
+        ];
+        reading_order(Axis::Horizontal, &mut row, |c| {
+            let (x, y, width): (f32, f32, f32) = c.1;
+            point(Points(-(x + width + 196_608.0)), Points(y))
+        });
+        assert_eq!(row.map(|c| c.0), [3, 2, 1, 0]);
     }
 
     fn scroll_state(content: (f32, f32), horizontal: bool) -> ScrollState {

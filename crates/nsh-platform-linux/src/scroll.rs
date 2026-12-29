@@ -2106,8 +2106,11 @@ mod tests {
             batch(moved(4.0, 1.0));
             check("moved while turned");
             // A move that rounding alone would call one leaves the bar alone.
+            let shift = || view(11).state().scroll.as_ref().unwrap().bar_shift;
             view(11).state_mut().scroll.as_mut().unwrap().bar_shift.y.0 += 0.005;
-            assert!(bars_off_under(&surface, &surface.mounter.borrow().views, &[10]).is_empty());
+            let nudged = shift();
+            pin_bars_under(&surface, &[10]);
+            assert_eq!(shift(), nudged);
         });
     }
 }
