@@ -581,16 +581,21 @@ fn furthest(scroll: &UIScrollView) -> CGFloat {
     scroll.contentSize().height + scroll.adjustedContentInset().bottom - scroll.bounds().size.height
 }
 
-/// Where `scroll` is, or the nearest place that shows its content alone.
+/// Where `scroll` is, or the nearest place that shows its content alone: up
+/// to its end above the home indicator, where WebKit scrolls a page without a
+/// keyboard, but not into the room it adds below for one.
 fn in_page(scroll: &UIScrollView) -> CGPoint {
     let (offset, inset) = (scroll.contentOffset(), scroll.adjustedContentInset());
     let (content, view) = (scroll.contentSize(), scroll.bounds().size);
-    let within = |at: CGFloat, start: CGFloat, content: CGFloat, view: CGFloat| {
-        at.min((content - view).max(-start)).max(-start)
-    };
+    // WebKit's room for the keyboard is in the adjusted inset only. The safe
+    // area's is 0 in a web view the app ends above the keyboard.
+    let below = inset
+        .bottom
+        .min(scroll.contentInset().bottom + scroll.safeAreaInsets().bottom);
+    let within = |at: CGFloat, start: CGFloat, end: CGFloat| at.min(end.max(-start)).max(-start);
     CGPoint::new(
-        within(offset.x, inset.left, content.width, view.width),
-        within(offset.y, inset.top, content.height, view.height),
+        within(offset.x, inset.left, content.width - view.width),
+        within(offset.y, inset.top, content.height - view.height + below),
     )
 }
 

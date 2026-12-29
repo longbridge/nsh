@@ -1,6 +1,6 @@
 // A page as tall as its web view, with a field at its bottom, in a web view
 // that is not scrollable: as tall as the screen, or ended above the keyboard.
-import { mount, signal, Text, View, WebView, type WebViewRef } from "nsh";
+import { keyboardFrame, mount, signal, Text, View, WebView, type WebViewRef } from "nsh";
 
 const page = `<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
 <style>html, body { margin: 0; height: 100% } input { position: absolute; bottom: 10px; left: 10px; height: 30px; font-size: 16px }</style>
@@ -38,6 +38,7 @@ mount(() => (
     <View testID="blur" onPress={() => web.blur()} style={{ height: 32 }}>
       <Text>{place()}</Text>
     </View>
+    <Text>{`keyboard ${Math.round(keyboardFrame().height)}`}</Text>
     <WebView
       ref={(view: WebViewRef) => (web = view)}
       html={page}

@@ -397,8 +397,17 @@ Things that were found the hard way. Read the section of the area you change bef
   all of it up to show the focused field, also in a `WKWebView` that does not scroll. In a web view the app then ends
   above the keyboard the page would slide up and back. `web.rs` (`KeyboardEdge`) puts it back while the keyboard's
   move is unanswered and remembers where WebKit wanted it; once the app's batch is applied (`keyboard_settled`), a page
-  the keyboard still covers goes there along with the keyboard, and the others stay. `tests/web_view` checks both
-  (`nsh test --target ios`; touches made in process do not reach a page, so the test focuses the field from the app).
+  the keyboard still covers goes there along with the keyboard, and the others stay. A page is held within its content
+  and the safe area below it, where WebKit scrolls one without a keyboard, not within the room it adds for the keyboard
+  (`in_page`). `tests/web_view` checks both and a page its script scrolls to its end (`nsh test --target ios`; touches
+  made in process do not reach a page, so the test focuses the field from the app).
+- **On iOS 26 the keyboard layout guide made as a keyboard shows does not follow that keyboard**: the first time a
+  hardware keyboard's bar shows, `keyboardLayoutGuide` stays where no keyboard is until the keyboard moves again,
+  while the frame notifications have the bar. `surface.rs` makes the guide only once a keyboard shows (a view with it
+  has UIKit load the keyboard, which held back the first frame), so it reads the notified frames until the guide
+  agrees with them (`GuideSource`). Read at once, the guide had the bar hide as its movement completed
+  (`reconcile_keyboard`), and what made room for it went back under it: `env(keyboard-inset-height)`, a page in a web
+  view.
 - **UIKit anchors the keyboard's autocorrection prompt to the input's `firstRectForRange:`**: on iOS 26 a highlight over
   the word it will correct (`UIKeyboardImpl`'s `autocorrectPromptRectsForInput:`, drawn in the text effects window). A
   sink's own layout is a point wide, a glyph to a line, so the prompt showed lines above the editor's caret: a sink
