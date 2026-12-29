@@ -6548,7 +6548,6 @@
 						translations = merged(translations, fromFile(tables));
 					}
 					last = shown();
-					if (!here.has(match(last, hasFile) ?? "en")) last = [...here][0] ?? "en";
 				} else {
 					const tables = Object.entries(parsed.translations ?? {}).filter(([, table]) => table && typeof table === "object");
 					translations = merged({}, tables.map(([locale, table]) => [locale, texts(table)]));

@@ -360,7 +360,7 @@ pub(crate) fn package(
     }
     let style = site.add("nsh-page.css", page_style(appearance).as_bytes())?;
     let prefetch = site.add("nsh-prefetch.js", PAGE_PREFETCH.as_bytes())?;
-    let start = site.add("nsh-start.js", PAGE_START.as_bytes())?;
+    let start = site.add("nsh-start.js", page_start()?.as_bytes())?;
     if let Some(history) = config.web.history {
         app["history"] = history.into();
     }
@@ -3044,6 +3044,12 @@ fn page_title<'a>(config: &'a AppConfig, name: &'a str) -> &'a str {
         .and_then(serde_json::Value::as_str)
         .filter(|title| !title.is_empty())
         .unwrap_or(name)
+}
+
+/// The page's script that starts the app ([`PAGE_START`]), without its
+/// comments and as short as it gets: every page downloads it.
+fn page_start() -> anyhow::Result<String> {
+    nsh_bundler::minify_module("nsh-start.js", PAGE_START).map_err(anyhow::Error::msg)
 }
 
 /// The page's styles ([`PAGE_STYLE`]) with its colors until the app draws

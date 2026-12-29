@@ -253,13 +253,15 @@ build to the same file) and takes `nsh.js` from the crate.
   languages only (`{"locales": [...]}`; the browser's `Intl` needs no language data), and `web::publish_locales`
   writes a file per language: its texts, and under their own languages those it falls back to for what it lacks, so
   that showing the app in a language takes one file. `start.js` fetches the one the app's first texts are in along
-  with the runtime, and starts the app once it is there: the language `setLocale` last chose (`localStorage`
-  `nsh-locale:<id>`, while the browser's languages are the same), else the one `t` finds for the browser's, English
-  where the app has none of them. For a tag that means another one (`zh-CN` is `zh-Hans`) it fetches that one's too,
-  as many an app chooses it as it starts. `browser/i18n.js` asks for another file when `t` or `setLocale` first needs
-  it and shows the texts on screen until it is there; one that fails to load is asked for again after 3 seconds, while
-  its texts are still needed. What the app adds (`addTranslations`) stays over the files' texts, whichever comes
-  first. `nsh run` and `nsh build` keep the translations in the bundle, and a Rust app has them in its runtime.
+  with the runtime, and starts the app once it is there: the one `t` finds for the browser's languages, English where
+  the app has none of them. `setLocale` lasts while the app runs, so no other visit starts in the language it chose;
+  that one is remembered (`localStorage` `nsh-locale:<id>`, while the browser's languages are the same) and its file
+  fetched at the same time, for an app that saved the choice and makes it again as it starts. Without one, a tag that
+  means another (`zh-CN` is `zh-Hans`) has that one's fetched, as many an app chooses it. `browser/i18n.js` asks for
+  another file when `t` or `setLocale` first needs it and shows the texts on screen until it is there; one that fails to
+  load is asked for again after 3 seconds, while its texts are still needed. What the app adds (`addTranslations`) stays
+  over the files' texts, whichever comes first. `nsh run` and `nsh build` keep the translations in the bundle, and a
+  Rust app has them in its runtime.
 - **The development host** is a page the dev server serves (`DevServer::serve_web`: the page at `/`, `nsh.js`, its
   `browser/` modules and `nsh.wasm` next to it, with a wasm-bindgen glue and its snippets when the runtime has one,
   all `no-cache`), from

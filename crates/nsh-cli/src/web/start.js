@@ -78,13 +78,17 @@ const loadFont = (font) => {
 };
 
 // The app's translations, a file per language (`app.locales`): the one its
-// first texts are in is there before it starts, another one is fetched when
-// the app first needs it (`browser/i18n.js`). The language `setLocale` chose
-// is remembered, as the next visit starts with it, while the browser's
-// languages stay the same: the app may have chosen it from them.
+// first texts are in, the browser's, is there before it starts, another one is
+// fetched when the app first needs it (`browser/i18n.js`). The language
+// `setLocale` chose lasts while the app runs. It is remembered only to
+// download it early on the next visit, for an app that saved it and chooses it
+// again as it starts, while the browser's languages stay the same: the app may
+// have chosen it from them.
 const localeKey = `nsh-locale:${app.id}`;
 const tables = {};
 const loadLocale = async (tag) => (await get(app.locales[tag])).json();
+// The language the app starts in, as `t` finds it, and the one it may choose
+// as it starts.
 function firstLocales() {
   const has = (tag) => {
     for (; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") if (app.locales[tag]) return tag;
@@ -94,14 +98,12 @@ function firstLocales() {
     const [tag, languages] = (localStorage.getItem(localeKey) ?? "").split(" ");
     if (languages === String(navigator.languages)) chosen = tag;
   } catch { /* Storage is off. */ }
-  if (has(chosen)) return [has(chosen)];
-  // The one the app shows unless it chooses another, as `t` finds it.
   const shown = navigator.languages.map(has).find(Boolean) ?? has("en");
-  // `zh-CN` is `zh-Hans`, which many an app chooses as it starts.
-  const meant = navigator.languages.map((tag) => {
+  // `zh-CN` is `zh-Hans`, which many an app chooses.
+  const next = has(chosen) ?? navigator.languages.map((tag) => {
     try { return has(tag) ?? has(new Intl.Locale(tag).maximize().toString()); } catch { /* Not a tag. */ }
   }).find(Boolean);
-  return [...new Set([shown, meant])].filter(Boolean);
+  return { shown, next };
 }
 const locales = app.locales && {
   tables,
@@ -110,15 +112,16 @@ const locales = app.locales && {
     try {
       if (tag === null) localStorage.removeItem(localeKey);
       else localStorage.setItem(localeKey, `${tag} ${navigator.languages}`);
-    } catch { /* Storage is off: the next visit starts with the browser's. */ }
+    } catch { /* Storage is off: the next visit downloads it once it is chosen. */ }
   },
 };
 
 try {
   // The app does not start without the texts it shows; those of a language it
   // may choose are asked for again once it does.
-  const texts = Promise.all((locales ? firstLocales() : []).map((tag, i) =>
-    loadLocale(tag).then((table) => { tables[tag] = table; }, (err) => { if (i === 0) throw err; })));
+  const { shown, next } = locales ? firstLocales() : {};
+  const texts = Promise.all([...new Set([shown, next])].filter(Boolean).map((tag) =>
+    loadLocale(tag).then((table) => { tables[tag] = table; }, (err) => { if (tag === shown) throw err; })));
   texts.catch(() => {});
   const { createPlayer } = await import(url(app.runtime));
   let host;

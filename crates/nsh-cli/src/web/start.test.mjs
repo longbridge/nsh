@@ -143,10 +143,17 @@ test("the page has the texts it shows before the app starts, and no others", asy
   assert.deepEqual(locales.tables, { en: { en: {} }, "zh-Hans": { "zh-Hans": {} } });
 });
 
-test("the next visit starts in the language chosen, until the browser's languages change", async () => {
+test("the next visits start in the browser's language, and have the one chosen last too, until the browser's change", async () => {
   const stored = {};
   await startIn(["en-US"], { stored, choose: "de" });
-  assert.deepEqual((await startIn(["en-US"], { stored })).asked, ["de"]);
+  for (const visit of [2, 3]) {
+    const { asked, locales } = await startIn(["en-US"], { stored });
+    assert.deepEqual(asked, ["en", "de"], `visit ${visit}`);
+    assert.deepEqual(Object.keys(locales.tables).sort(), ["de", "en"]);
+  }
+  // In place of the one an app may choose for `zh-CN`.
+  await startIn(["zh-CN"], { stored, choose: "de" });
+  assert.deepEqual((await startIn(["zh-CN"], { stored })).asked, ["en", "de"]);
   assert.deepEqual((await startIn(["zh-Hans"], { stored })).asked, ["zh-Hans"]);
   await startIn(["en-US"], { stored, choose: null });
   assert.deepEqual((await startIn(["en-US"], { stored })).asked, ["en"]);
@@ -158,6 +165,11 @@ test("the app starts without the texts it only may choose, not without those it 
   assert.notEqual(without.status.className, "failed");
   assert.deepEqual(Object.keys(without.locales.tables), ["en"]);
   assert.equal((await startIn(["zh-CN"], { fetch: failing("en") })).status.className, "failed");
+  const stored = {};
+  await startIn(["en-US"], { stored, choose: "de" });
+  const second = await startIn(["en-US"], { stored, fetch: failing("de") });
+  assert.notEqual(second.status.className, "failed", "the language chosen last time is not needed");
+  assert.deepEqual(Object.keys(second.locales.tables), ["en"]);
 });
 
 test("the page takes the responses the head's script requested", async () => {

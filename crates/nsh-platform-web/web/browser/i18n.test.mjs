@@ -100,12 +100,12 @@ test("a language with a file loads when the app first shows in it", async () => 
 });
 
 test("a language the app has no file of shows English, as with the texts in the bundle", async () => {
-  // The browser prefers `zh-CN` alone, for which the page has `zh-Hans`.
-  const browser = published({ files, first: ["zh-Hans"], languages: ["zh-CN"] });
-  assert.equal(browser.t("hello"), "你好");
-  assert.deepEqual(browser.asked, ["en"]);
-  await browser.arrive();
+  // The browser prefers `zh-CN` alone, for which the page has `zh-Hans` too, should the app choose it.
+  const browser = published({ files, first: ["en", "zh-Hans"], languages: ["zh-CN"] });
   assert.equal(browser.t("hello"), "Hello");
+  browser.setLocale("zh-Hans");
+  assert.equal(browser.t("hello"), "你好");
+  assert.deepEqual(browser.asked, []);
 
   const one = published({ files, first: ["zh-Hans"], languages: ["zh-Hans"] });
   assert.equal(one.t("hello"), "你好");
@@ -169,12 +169,13 @@ test("a file that does not come leaves the texts on screen and is asked for agai
   assert.equal(t("hello"), "Hallo");
 });
 
-test("a page that starts in the language chosen last time shows it until the browser's is here", async () => {
-  const { t, asked, arrive } = published({ files, first: ["de"] });
-  assert.equal(t("hello"), "Hallo");
-  assert.deepEqual(asked, ["en"]);
-  await arrive();
+test("a page that has the language chosen last time too starts in the browser's", () => {
+  const { t, setLocale, asked } = published({ files, first: ["en", "de"] });
   assert.equal(t("hello"), "Hello");
+  // An app that saved the choice makes it again, and shows nothing else first.
+  setLocale("de");
+  assert.equal(t("hello"), "Hallo");
+  assert.deepEqual(asked, []);
 });
 
 test("setLocale checks its tag and tells the engine", () => {

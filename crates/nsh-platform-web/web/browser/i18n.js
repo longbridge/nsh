@@ -137,8 +137,6 @@ export function createI18n(reactive, invoke, env, wake = () => {}, apart) {
           translations = merged(translations, fromFile(tables));
         }
         last = shown();
-        // The page started with the language chosen last time, not with the browser's.
-        if (!here.has(match(last, hasFile) ?? "en")) last = [...here][0] ?? "en";
       } else {
         const tables = Object.entries(parsed.translations ?? {}).filter(([, table]) => table && typeof table === "object");
         translations = merged({}, tables.map(([locale, table]) => [locale, texts(table)]));
