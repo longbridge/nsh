@@ -200,10 +200,7 @@ struct StatusNetwork(Mutex<Vec<String>>);
 
 impl Network for StatusNetwork {
     fn fetch(&self, request: HttpRequest, events: FetchEvents) -> Box<dyn FetchTask> {
-        let body = match &request.body {
-            HttpBody::Bytes(b) => b.as_slice(),
-            _ => &[],
-        };
+        let body = request.body.as_bytes().unwrap_or_default();
         let credentials = (request.headers.iter())
             .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
             .map_or("none", |(_, value)| value);
@@ -236,11 +233,13 @@ fn an_app_without_capabilities_follows_redirects_as_fetch_says() {
     let app = r#"
         const end = "https://a.example/end";
         const send = (method, status, to) => fetch(`https://a.example/${status}/to/${to}`, {
-          method, body: method === "DELETE" ? undefined : "hi", headers: { Authorization: "T" },
+          method, headers: { Authorization: "T" },
+          body: method === "DELETE" ? undefined : method === "PATCH" ? new Blob(["blob"]) : "hi",
         });
         (async () => {
           for (const [method, status, to] of [
             ["POST", 302, end], ["POST", 307, end], ["PUT", 302, end], ["DELETE", 308, end],
+            ["PATCH", 307, end],
             ["POST", 307, "https://b.example/end"],
           ]) {
             const r = await send(method, status, to);
@@ -275,6 +274,7 @@ fn an_app_without_capabilities_follows_redirects_as_fetch_says() {
             "POST https://a.example/end T hi",
             "PUT https://a.example/end T hi",
             "DELETE https://a.example/end T ",
+            "PATCH https://a.example/end T blob",
             "POST https://b.example/end none hi",
         ],
         "{sent:?}"

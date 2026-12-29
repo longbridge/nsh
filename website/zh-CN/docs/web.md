@@ -201,7 +201,7 @@ polyfill，现代浏览器因此不必多下载任何内容。
 
 ### 运行时大小
 
-打包时为每个应用链接一个专属的 `nsh.<digest>.wasm`：其中包含引擎，以及应用首屏导入的 `nsh/base` 组件、标准模块和着色器。应用其他页面导入的部分在首屏显示后于后台下载。应用的 crate [在 Rust 中调用浏览器 API](#在-rust-中使用浏览器-api) 时，它的 `nsh.<digest>.wasm` 包含整个运行时以及它自己的 crate。以下数据由 `nsh package --target web` 实测（MB 按 10^6 字节计）：
+打包时为每个应用链接一个专属的 `nsh.<digest>.wasm`：其中包含引擎，以及应用首屏导入的 `nsh/base` 组件、标准模块和着色器。应用其他页面导入的部分在首屏显示后于后台下载。应用的 crate [在 Rust 中调用浏览器 API](#在-rust-中使用浏览器-api) 时，它的运行时以同样的方式裁剪和拆分，并包含这些 crate。以下数据由 `nsh package --target web` 实测（MB 按 10^6 字节计）：
 
 | 应用 | 用到的功能 | `nsh.<digest>.wasm` | gzip | Brotli |
 |---|---|---|---|---|
@@ -481,6 +481,37 @@ export async function createHost(player) {
 - **Cookie**（以及 HTTP 认证信息）只发送给页面自己的源（`credentials: "same-origin"`），浏览器禁止的请求头（`Cookie`、`User-Agent`、`Host` 等）会被丢弃。
 - **重定向**由浏览器跟随。不应跟随重定向的请求遇到重定向时会失败：`redirect: "manual"` 和 `"error"`，以及能力声明限制了 `network` 的应用发出的请求（NSH 要逐跳检查，而浏览器在跟随之前不会透露重定向的目标）。
 - 作为 `ReadableStream` 的**请求体**会先收齐再一次发出；响应体则随到随读，以流的形式交给应用。
+
+## Web Worker
+
+TSX 代码可以启动浏览器自带的 `Worker`，例如用来运行以 OPFS 存储的 SQLite。`nsh` 不构建 worker：用
+`new URL("./worker.ts", import.meta.url)` 指向的 worker 不会出现在发布的站点里，构建时会给出警告。先用任意打包工具把
+worker 打包成一个 JavaScript 文件：
+
+```sh
+bun build worker.ts --target browser --outfile gen/worker.js
+```
+
+再用 [`?url`](./images-and-assets.md#其他资源) 导入这个文件，它就会随应用发布。浏览器不能从 `asset:/` URL 启动 worker，所以要先读出文件内容，再用 `blob:` URL 启动：
+
+```tsx
+import workerUrl from "./gen/worker.js?url";
+
+declare const Worker: any; // 浏览器的全局对象，NSH 的类型声明里没有
+
+async function startWorker() {
+  const code = await (await fetch(workerUrl)).text();
+  const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+  return new Worker(url, { type: "module" });
+}
+```
+
+- 只有浏览器有 `Worker`。应用还要在其他平台运行时，先判断 `platform.os === "web"`。
+- 页面使用[严格的内容安全策略](#在严格的内容安全策略下运行)时，需要加上 `worker-src 'self' blob:`。
+- worker 读不了应用的 `asset:/` URL；从 `blob:` URL 启动的 worker 里，相对 URL 也不可用。它需要应用里的文件（例如 `.wasm`）时，先在应用里 `fetch`，再把内容用 `postMessage` 传给它。
+- worker 的源码放在应用目录里时，`nsh check` 也会检查它。它用到的全局对象同样需要声明（`declare const self: any;`）。
+
+如果 worker 文件由你自己的服务器提供，直接写它在服务器上的路径：`new Worker("/worker.js")`。
 
 ## 拆分 bundle
 

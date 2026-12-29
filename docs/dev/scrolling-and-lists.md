@@ -269,7 +269,10 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   earlier commit goes until a report shows it applied (`ScrollState::target`, by the platforms' count of applied
   scrolls), along each scroll view's axis and clamped to the range the platforms scroll over (the zoomed content widened by
   `contentInset`: `-inset.leading ..= content * zoom + inset.trailing - viewport`); a scroll view already where it would go
-  gets none, even at an offset outside that range (insets UIKit adds that the core does not know). `start` / `end` are
+  gets none, even at an offset outside that range (insets UIKit adds that the core does not know). `nearest` places the
+  view in what `contentInset` leaves of the viewport, as the scroll to a view that gets the focus does
+  (`scroll::reveal_focus_delta`); not on the web, whose host keeps no room for it, nor on Android, whose offsets count
+  from after the leading inset. `start` / `end` are
   physical along `horizontal` (left / right, RTL too). It walks the frames as `measure()` does: transforms and a `zoomTo`
   not reported yet are not taken into account. Lists are passed through (their offsets are their rows', `scrollToIndex`'s); platforms
   never see the command.

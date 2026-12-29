@@ -1093,7 +1093,7 @@ function App() {
   return (
     <View style={{ flex: 1 }}>
       <View onPress={change} style={{ height: 0 }} />
-      <List each={rows()} estimatedItemSize={50} style={{ flex: 1 }}>
+      <List each={rows()} estimatedItemSize={100} style={{ flex: 1 }}>
         {(row) => (
           <View style={{ height: row().note ? 20 : 100 }}>
             {row().note ? <Text>{`note ${row().label}`}</Text> : <Text>{row().label}</Text>}
@@ -1108,7 +1108,9 @@ mount(App);
 "#;
     let mut paced = Paced::start(app);
     paced.settle(|_, _| {});
-    // Past the short rows: fewer cells show, the rest are spare.
+    // Past the short rows: fewer cells show, the rest are spare. The rows
+    // here are as tall as the list takes them for, so which of them show does
+    // not depend on how many a turn has the time to measure.
     paced.scroll_to(3000.0);
     paced.settle(|_, _| {});
     paced.items.clear();
