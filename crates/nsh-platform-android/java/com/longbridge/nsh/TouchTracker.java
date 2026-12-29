@@ -27,6 +27,8 @@ final class TouchTracker {
     // Reused for every event that maps a touch into a feedback view.
     private final Matrix toView = new Matrix();
     private final float[] point = new float[2];
+    /** Where a report finds the root and a finger's view in the window (px): kept, as it runs for every move. */
+    private final int[] rootAt = new int[2], at = new int[2];
 
     private static final class Feedback {
         View view;
@@ -538,7 +540,6 @@ final class TouchTracker {
         float[] coords = new float[n * 10];
         int pathTotal = 0, sampleTotal = 0;
         float d = mounter.density;
-        int[] rootAt = new int[2], at = new int[2];
         root.getLocationInWindow(rootAt);
         boolean placed = false;
         for (int i = 0; i < n; i++) {
