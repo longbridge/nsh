@@ -267,8 +267,7 @@ pub(crate) fn deb(
     let meta = Meta::of(app, web_view, crate::elf::glibc_needed(&data))?;
     let files = stage(dir, out, app)?;
     let path = out.join(format!("{}_{}_{arch}.deb", meta.name, meta.version));
-    fs::write(&path, deb_bytes(&meta, arch, &files)?)
-        .with_context(|| format!("write {}", path.display()))?;
+    crate::output_dir::write(out, &path, deb_bytes(&meta, arch, &files)?)?;
     Ok(path)
 }
 
@@ -286,8 +285,7 @@ pub(crate) fn rpm(
     let meta = Meta::of(app, web_view, crate::elf::glibc_needed(&data))?;
     let files = stage(dir, out, app)?;
     let path = out.join(format!("{}-{}-1.{arch}.rpm", meta.name, meta.version));
-    fs::write(&path, rpm_bytes(&meta, arch, app.id, &files)?)
-        .with_context(|| format!("write {}", path.display()))?;
+    crate::output_dir::write(out, &path, rpm_bytes(&meta, arch, app.id, &files)?)?;
     Ok(path)
 }
 

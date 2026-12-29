@@ -1170,7 +1170,7 @@ pub(crate) fn invisible_frame(hwnd: HWND) -> crate::window_state::Margins {
 
 /// The visible border the system draws along a window's top edge, in
 /// pixels (Windows 11; 0 where there is none).
-fn top_border(hwnd: HWND) -> i32 {
+pub(crate) fn top_border(hwnd: HWND) -> i32 {
     use windows::Win32::Graphics::Dwm::{
         DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, DwmGetWindowAttribute,
     };
