@@ -983,7 +983,15 @@ impl State {
     pub(crate) fn fold_all(&mut self, fold: bool) -> bool {
         if fold {
             let ranges = self.fold_candidates().to_vec();
-            self.add_folds(ranges)
+            // Both lists are ordered. If every existing fold is a candidate,
+            // the candidates are already the normalized union. A manual fold
+            // outside that set still takes precedence over any crossing it.
+            let mut candidates = ranges.iter();
+            if self.folded.iter().all(|fold| candidates.any(|r| r == fold)) {
+                self.apply_folds(ranges)
+            } else {
+                self.add_folds(ranges)
+            }
         } else if self.folded.is_empty() {
             false
         } else {
@@ -999,7 +1007,11 @@ impl State {
         if !self.folding {
             return false;
         }
-        let folds = fold_set::normalize(ranges, self.buffer.line_count());
+        self.apply_folds(fold_set::normalize(ranges, self.buffer.line_count()))
+    }
+
+    /// Installs a normalized set of folds, including the nested ones.
+    fn apply_folds(&mut self, folds: Vec<FoldRange>) -> bool {
         if folds == self.folded {
             return false;
         }
@@ -1050,14 +1062,7 @@ impl State {
                 .into_iter()
                 .filter(|range| !self.folded.iter().any(|f| crosses(f, range))),
         );
-        let folds = fold_set::normalize(folds, self.buffer.line_count());
-        if folds == self.folded {
-            return false;
-        }
-        self.folded = folds;
-        self.sync_folds();
-        self.move_carets_out_of_folds();
-        true
+        self.apply_folds(fold_set::normalize(folds, self.buffer.line_count()))
     }
 
     /// The display map hides the outermost folded ranges.
@@ -2696,6 +2701,39 @@ mod tests {
         assert!(st.folded().is_empty() && st.display.folds().is_empty());
         st.fold_all(true);
         assert_eq!(pairs(st.folded()), vec![(0, 4), (1, 2)]);
+    }
+
+    #[test]
+    fn folding_all_keeps_nested_folds_and_moves_the_caret_once() {
+        let mut st = state(TEXT);
+        assert!(st.fold_level(2));
+        st.selections = Selections::single(Selection::caret(st.buffer.line_start(4)));
+        assert!(st.fold_all(true));
+        assert_eq!(pairs(st.folded()), [(0, 4), (1, 2)]);
+        assert_eq!(pairs(st.display.folds()), [(0, 4)]);
+        assert_eq!(
+            st.selections.all(),
+            &[Selection::caret(st.buffer.line_end(0))]
+        );
+        assert!(!st.fold_all(true));
+        assert!(st.set_fold(0, Some(false)));
+        assert_eq!(pairs(st.display.folds()), [(1, 2)]);
+    }
+
+    #[test]
+    fn folding_all_respects_manual_folds_when_the_candidates_change() {
+        let mut st = state(TEXT);
+        assert!(st.fold_lines(1, 3));
+        // Same start as 1..=2, but the manual fold extends farther.
+        assert!(st.fold_all(true));
+        assert_eq!(pairs(st.folded()), [(0, 4), (1, 3)]);
+        st.set_app_folds(Some(vec![
+            FoldRange { start: 2, end: 4 },
+            FoldRange { start: 5, end: 6 },
+        ]));
+        assert!(st.fold_all(true));
+        assert_eq!(pairs(st.folded()), [(0, 4), (1, 3), (5, 6)]);
+        assert!(!st.fold_all(true));
     }
 
     #[test]

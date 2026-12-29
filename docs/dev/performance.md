@@ -508,6 +508,14 @@ commit 618 µs, first frame 4,685 µs). `rows_content_height_never_measures_widt
 `edited_keeps_widest_cached_unless_widest_row_shrinks_or_turns_eager` pin the zero-measure and exact incremental
 invariants.
 
+Editor fold all after folding level 1 (`nsh-base` `editor/state.rs`, 2026-12-30, Apple M5, against
+`9d81f1660`). On 5,000 copies of the state tests' seven-line fixture (10,000 fold regions), installing all
+folds including the display rebuild took 27.63 ms before and 0.23 ms after checking the ordered candidates
+once (release without LTO, median of 15 alternating pairs). The first fold all on 5,000 regions took 357 µs
+before and 336 µs after. In headless debug `nsh test --trace` on 1,000 copies after `foldLevel(1)`, the
+`foldAll` commit took 11.34 ms before and 6.13 ms after (median of nine alternating pairs, one op, zero mount
+items and 763 nodes each). The outer folds already hid the nested ones.
+
 Editor local indentation folding (`nsh-base` `editor/{fold,state,view}.rs`, 2026-12-10, Linux x86_64, AMD Ryzen 9 7950X,
 release, against `79cdf201c`):
 
