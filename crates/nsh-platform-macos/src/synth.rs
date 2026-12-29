@@ -120,6 +120,12 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Clears the synthetic held-press target window when a held drag ends without
+/// posting an explicit release event (for example after its window closed).
+pub(crate) fn clear_pressed() {
+    PRESSED.set(None);
+}
+
 /// The window a mouse event of `kind` at `at` (a point of `window`'s, from
 /// the bottom left) goes to, and the point there, as the window server
 /// delivers it. A press (and a move) lands where the pointer is: over an
@@ -454,6 +460,26 @@ fn menu_backspace(window: &NSWindow, flags: NSEventModifierFlags) -> Option<Reta
     let number = window.windowNumber();
     CGEvent::set_integer_value_field(Some(&event), WINDOW_NUMBER, number as i64);
     NSEvent::eventWithCGEvent(&event).filter(|event| event.windowNumber() == number)
+}
+
+/// Resolve a test shortcut only after bindings and raw key capture. The
+/// system password editor bypasses the usual NSH input actions.
+pub(crate) fn secure_shortcut(surface: &Surface, event: &NSEvent) -> bool {
+    let flags = event.modifierFlags();
+    if (crate::input::modifiers(flags).holds_shortcut()
+        || flags.contains(NSEventModifierFlags::Function))
+        && let Some(window) = event.window(surface.mtm)
+        && crate::window::root_in(surface, &window).is_some()
+        && let Some(responder) = crate::popup::focus_window(&window).firstResponder()
+        && let Some(action) = NSApplication::sharedApplication(surface.mtm)
+            .mainMenu()
+            .and_then(|menu| menu_item(&menu, event))
+            .filter(|item| item.target().is_none())
+            .and_then(|item| item.action())
+    {
+        return crate::text_input::secure_clipboard(&responder, action);
+    }
+    false
 }
 
 /// Whether a key equivalent took the key-down `event`: a Command key's, of

@@ -117,7 +117,7 @@ const FRAME_LOOK: Duration = Duration::from_millis(1);
 /// On a manual clock: how far a wait moves the clock between two looks. A
 /// display frame would cost a round trip every 16 ms of the app's time
 /// (ten seconds: 625 of them); animations still run on the way.
-const WAIT_STEP: Duration = Duration::from_millis(100);
+pub(crate) const WAIT_STEP: Duration = Duration::from_millis(100);
 
 struct ChannelSink {
     batches: Sender<MountBatch>,
@@ -912,6 +912,10 @@ impl Headless {
     /// clock untrusted, and every later step fails (`clock_lost`). False
     /// when the clock did not get there.
     fn advance(&mut self, by: Duration) -> bool {
+        // The app left, and its engine with it: no time passes for it.
+        if self.exited {
+            return false;
+        }
         // A failed move asks for no more: the step fails at its check.
         if self.clock_failed() {
             return false;
@@ -1592,6 +1596,10 @@ impl Headless {
         for (id, states) in self.screen.take_restated() {
             self.engine.control().set_states(id, states);
         }
+        if let Some(mut finger) = self.finger.take() {
+            self.finger_batch_applied(&mut finger);
+            self.finger = Some(finger);
+        }
         self.focus_calls(batch, &before);
         self.modals_presented(&before);
         self.modals_closed();
@@ -1920,11 +1928,13 @@ impl Headless {
 
     /// Applies the batches that came, without waiting.
     fn drain(&mut self) -> bool {
-        self.tick_held_press();
         let mut applied = false;
         while let Ok(batch) = self.batches.try_recv() {
             self.apply(&batch);
             applied = true;
+        }
+        if !self.exited && self.errors.is_empty() && self.seen.is_empty() {
+            self.tick_held_press();
         }
         self.animator.tick(&mut self.screen);
         self.report_finished();
@@ -1948,10 +1958,28 @@ impl Headless {
 
     fn pump_framing(&mut self, deadline: Instant, may_frame: bool) -> Pumped {
         loop {
-            self.tick_held_press();
             if self.exited {
                 return Pumped::Exited;
             }
+            if !self.seen.is_empty() {
+                return Pumped::Error;
+            }
+            if let Ok(error) = self.errors.try_recv() {
+                self.seen.push(error);
+                return Pumped::Error;
+            }
+            // Apply one queued batch before firing any due held long press so
+            // a removal or responder batch cancels it first while preserving
+            // per-batch observation in `wait_until` and `next_change`.
+            if let Ok(batch) = self.batches.try_recv() {
+                self.apply(&batch);
+                return if self.exited {
+                    Pumped::Exited
+                } else {
+                    Pumped::Batch
+                };
+            }
+            self.tick_held_press();
             // Its closed channels would wake the wait at once until the
             // deadline: the caller's check fails with why.
             if self.engine_stopped() {
@@ -2718,7 +2746,7 @@ impl Headless {
     pub fn wait_for_within(&mut self, selector: &str, timeout: Duration) -> Result<(), String> {
         Selector::parse(selector)?;
         self.step(format!("waitFor({selector})"));
-        self.wait_until(&format!("`{selector}` showing"), timeout, |s| {
+        self.wait_until(&failure::waited_for(selector, false), timeout, |s| {
             s.matches(selector) == Ok(true)
         })
     }
@@ -2728,9 +2756,57 @@ impl Headless {
     pub fn wait_for_gone(&mut self, selector: &str, timeout: Duration) -> Result<(), String> {
         Selector::parse(selector)?;
         self.step(format!("waitFor({selector}, gone)"));
-        self.wait_until(&format!("`{selector}` gone"), timeout, |s| {
+        self.wait_until(&failure::waited_for(selector, true), timeout, |s| {
             s.matches(selector) == Ok(false)
         })
+    }
+
+    /// One look of `nsh/test`'s `waitFor`: whether a view matches `selector`
+    /// (none does, with `gone`). It takes the batches that came since the
+    /// last one at a time, so it finds what shows for a single batch too.
+    #[cfg(feature = "js")]
+    pub(crate) fn look_for(&mut self, selector: &str, gone: bool) -> Result<bool, String> {
+        loop {
+            let shows = self.screen.matches(selector)?;
+            self.check()?;
+            if shows != gone {
+                return Ok(true);
+            }
+            let Ok(batch) = self.batches.try_recv() else {
+                break;
+            };
+            self.apply(&batch);
+        }
+        if self.exited {
+            let what = failure::waited_for(selector, gone);
+            return Err(format!(
+                "{what} never happened: the app left; {}",
+                self.on_screen()
+            ));
+        }
+        Ok(false)
+    }
+
+    /// The look `nsh/test`'s `waitFor` ends with once its `timeout` is over,
+    /// which fails as [`Headless::wait_for_within`] and
+    /// [`Headless::wait_for_gone`] do. Only this one reads the texts on
+    /// screen: a wait on a manual clock looks hundreds of times.
+    #[cfg(feature = "js")]
+    pub(crate) fn last_look_for(
+        &mut self,
+        selector: &str,
+        gone: bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        if self.look_for(selector, gone)? {
+            return Ok(());
+        }
+        let what = failure::waited_for(selector, gone);
+        Err(format!(
+            "{}; {}",
+            failure::never_happened(&what, timeout),
+            self.on_screen()
+        ))
     }
 
     /// Applies the next batch, or runs the native animations, for `timeout`
@@ -2762,7 +2838,7 @@ impl Headless {
                 .next_change(timeout.min(PAUSED_LOOK))
                 .map(|()| Duration::ZERO);
         }
-        // The wait looks at the app again only when a step brought
+        // `waitUntil` looks at the app again only when a step brought
         // something: a timer due ten seconds away must not cost 625 round
         // trips (nor 625 frames of 16 ms).
         let mut moved = Duration::ZERO;
@@ -2799,7 +2875,18 @@ impl Headless {
             // its end. The step fails at its check.
             return Pumped::Error;
         }
-        if self.drain() {
+        let applied = self.drain();
+        if let Ok(error) = self.errors.try_recv() {
+            self.seen.push(error);
+            return Pumped::Error;
+        }
+        if !self.seen.is_empty() {
+            return Pumped::Error;
+        }
+        if self.exited {
+            return Pumped::Exited;
+        }
+        if applied {
             return Pumped::Batch;
         }
         crossbeam_channel::select_biased! {
@@ -6339,13 +6426,20 @@ mod tests {
             .unwrap();
         shows(&app, "Lifted 100 ms after");
         shows(&app, "Speed 0");
-        // It rests still down: a long press due meanwhile comes first.
+        // One that never moved has no speed to lose: it lifts at once, before
+        // a long press that is not due yet.
         let pressing = DragOptions::default().hold(Duration::ZERO);
         app.drag_and_hold("Key", point(px(0.0), px(0.0)), pressing)
             .unwrap();
         shows(&app, "Long presses 0 presses 1");
         app.drop_held().unwrap();
-        shows(&app, "Long presses 1 presses 1");
+        shows(&app, "Long presses 0 presses 2");
+        // Held past the deadline, the long press comes first.
+        app.drag_and_hold("Key", point(px(0.0), px(0.0)), pressing)
+            .unwrap();
+        app.wait(Duration::from_millis(60)).unwrap();
+        app.drop_held().unwrap();
+        shows(&app, "Long presses 1 presses 2");
     }
 
     #[test]
@@ -8171,6 +8265,29 @@ mod tests {
         app.wait(Duration::from_secs(5)).unwrap();
         assert!(app.screen().sent(&Command::ExitApp));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// The engine ends with the app that quits: a frame the app still wants
+    /// has no clock to move, and the step does not fail for it.
+    #[cfg(feature = "js")]
+    #[test]
+    fn an_app_quits_while_it_wants_frames() {
+        use nsh_core::platform::Os;
+
+        let bundle = nsh_engine::Bundle::source(
+            "import { Application } from 'nsh/desktop';
+            const frame = () => requestAnimationFrame(frame);
+            frame();
+            Application.on('quitRequest', () => Application.quit());"
+                .into(),
+        );
+        let mut config = EngineConfig::new(bundle);
+        config.environment.os = Os::MacOs;
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.wait(Duration::from_millis(100)).unwrap();
+        app.quit_request().unwrap();
+        assert!(app.quit());
     }
 
     /// Saves to the path the user chooses and shows it in the file manager.
@@ -10610,6 +10727,45 @@ mod tests {
         });
         stalled.recv_timeout(Duration::from_secs(5)).unwrap();
         release
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn a_look_of_a_wait_finds_what_each_batch_shows_and_that_the_app_left() {
+        let mut app = Headless::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        app.first_render().unwrap();
+        let add = app.screen().press_target("Add").unwrap().unwrap();
+        // Two presses, a batch each, before the wait looks.
+        for _ in 0..2 {
+            let control = app.engine().control();
+            control.dispatch_event(add, EventKind::Press, EventPayload::None);
+            assert!(app.flush(Instant::now() + Duration::from_secs(5)));
+        }
+        assert_eq!(app.look_for("Count: 1", false), Ok(true));
+        assert_eq!(app.look_for("Count: 1", true), Ok(true));
+        assert_eq!(app.look_for("Ada", false), Ok(false));
+        assert_eq!(app.look_for("Add", true), Ok(false));
+        let timeout = Duration::from_secs(5);
+        let on_screen = "on screen: [\"Count: 2\", \"Add\"]";
+        assert_eq!(app.last_look_for("Count: 2", false, timeout), Ok(()));
+        assert_eq!(
+            app.last_look_for("Ada", false, timeout),
+            Err(format!(
+                "`Ada` showing never happened in 5000 ms; {on_screen}"
+            ))
+        );
+        assert_eq!(
+            app.last_look_for("Add", true, timeout),
+            Err(format!("`Add` gone never happened in 5000 ms; {on_screen}"))
+        );
+        app.exited = true;
+        assert_eq!(app.look_for("Count: 2", false), Ok(true));
+        assert_eq!(
+            app.look_for("Ada", false),
+            Err(format!(
+                "`Ada` showing never happened: the app left; {on_screen}"
+            ))
+        );
     }
 
     #[test]

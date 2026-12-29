@@ -73,7 +73,17 @@ impl RendererOps for shader_real::Renderer {
     }
 }
 
-trait ShaderViewOps {
+/// What the views' threads ask of them: Android's backend moves them between
+/// its engine and UI threads, the others keep them on one, where they need
+/// not be `Send`.
+#[cfg(target_os = "android")]
+use Send as ViewThread;
+#[cfg(not(target_os = "android"))]
+trait ViewThread {}
+#[cfg(not(target_os = "android"))]
+impl<T: ?Sized> ViewThread for T {}
+
+trait ShaderViewOps: ViewThread {
     fn set_layer(&mut self, layer: Option<Arc<ShaderLayer>>);
     fn set_input(
         &mut self,
@@ -294,7 +304,7 @@ impl ShaderViewOps for shader_real::ShaderView {
     }
 }
 
-trait GpuViewsOps {
+trait GpuViewsOps: ViewThread {
     fn on_ready(&self, f: Box<dyn Fn() + Send + Sync + 'static>);
     fn set(&mut self, id: NodeId, source: Option<GpuSource>);
     fn set_props(&mut self, id: NodeId, props: &[(Arc<str>, Option<JsonValue>)]);

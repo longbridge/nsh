@@ -302,7 +302,26 @@ pub struct Screen {
     /// The views under the mouse that care (`input::hoverable`), innermost
     /// first.
     hovered: Vec<NodeId>,
-    /// Views a removal took out of the hover or the keyboard focus, with
+    /// The views pressed by an active headless finger (`Grab::pressed`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pressed: Vec<NodeId>,
+    /// The press view and target node of an active headless finger.
+    #[cfg(not(target_arch = "wasm32"))]
+    press_nodes: Vec<NodeId>,
+    /// Separate inner node owning only `LongPress`, when distinct from `press_nodes`.
+    #[cfg(not(target_arch = "wasm32"))]
+    long_press_node: Option<NodeId>,
+    /// Set when a tracked press node leaves the tree (`taken_out` or span replacement).
+    #[cfg(not(target_arch = "wasm32"))]
+    press_lost: bool,
+    /// Removed text span whose press ownership was lost, so headless can clear
+    /// its core `PRESSED` state even after `drop_spans` deletes its model entry.
+    #[cfg(not(target_arch = "wasm32"))]
+    lost_span: Option<NodeId>,
+    /// Set when a separate long-press-only owner leaves the tree (`taken_out`).
+    #[cfg(not(target_arch = "wasm32"))]
+    long_press_lost: bool,
+    /// Views a removal took out of the hover, press or keyboard focus, with
     /// their states since, for the engine ([`Screen::take_restated`]).
     restated: Vec<(NodeId, u16)>,
     /// The context menu the app showed (`Menu.popup`), until it is chosen
@@ -1393,6 +1412,23 @@ impl Screen {
     /// `text`: each a view in the model, inside the text view (or the span
     /// around it), as a platform finds the one under a finger.
     fn set_spans(&mut self, id: NodeId, text: &nsh_core::AttributedText) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(old_spans) = self.nodes.get(&id).map(|v| v.spans.as_slice()) {
+            for &span in old_spans {
+                if !text.links.iter().any(|l| l.node == span) {
+                    if self.press_nodes.contains(&span) {
+                        self.press_nodes.clear();
+                        self.long_press_node = None;
+                        self.press_lost = true;
+                        self.long_press_lost = false;
+                        self.lost_span = Some(span);
+                    } else if self.long_press_node == Some(span) {
+                        self.long_press_node = None;
+                        self.long_press_lost = true;
+                    }
+                }
+            }
+        }
         self.drop_spans(id);
         let mut links = text.links.clone();
         // Outer spans first, so each finds the one around it made.
@@ -1777,6 +1813,37 @@ impl Screen {
             !inside
         });
         self.hovered = hovered;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.pressed.is_empty() {
+                let mut pressed = std::mem::take(&mut self.pressed);
+                pressed.retain(|&v| {
+                    let inside = self.within(v, id);
+                    if inside {
+                        self.clear_state(v, nsh_core::tailwind::state::PRESSED);
+                    }
+                    !inside
+                });
+                self.pressed = pressed;
+            }
+            if self.press_nodes.iter().any(|&v| self.within(v, id)) {
+                if let Some(span) = self
+                    .press_nodes
+                    .iter()
+                    .copied()
+                    .find(|&v| self.nodes.get(&v).is_some_and(|n| n.span.is_some()))
+                {
+                    self.lost_span = Some(span);
+                }
+                self.press_nodes.clear();
+                self.long_press_node = None;
+                self.press_lost = true;
+                self.long_press_lost = false;
+            } else if self.long_press_node.is_some_and(|v| self.within(v, id)) {
+                self.long_press_node = None;
+                self.long_press_lost = true;
+            }
+        }
         let mut focus = std::mem::take(&mut self.focus);
         for focus in focus.values_mut() {
             focus.input.take_if(|v| self.within(*v, id));
@@ -4361,6 +4428,58 @@ impl Screen {
         std::mem::replace(&mut self.hovered, views)
     }
 
+    /// Tracks `views` as pressed by the active headless finger so removing or
+    /// deleting any of them clears `PRESSED` immediately in [`Self::taken_out`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_pressed_views(&mut self, views: Vec<NodeId>) {
+        self.pressed = views;
+    }
+
+    /// Takes the remaining pressed views of the active headless finger.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_pressed_views(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.pressed)
+    }
+
+    /// Tracks the view, target node, and optional separate long-press node
+    /// owning the active headless press.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_press_watch(&mut self, nodes: Vec<NodeId>, long_node: Option<NodeId>) {
+        self.press_nodes = nodes;
+        self.long_press_node = long_node;
+        self.press_lost = false;
+        self.lost_span = None;
+        self.long_press_lost = false;
+    }
+
+    /// Stops watching the active headless press.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn clear_press_watch(&mut self) {
+        self.press_nodes.clear();
+        self.long_press_node = None;
+        self.press_lost = false;
+        self.lost_span = None;
+        self.long_press_lost = false;
+    }
+
+    /// Whether the watched press left the tree since the last check.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_press_lost(&mut self) -> bool {
+        std::mem::replace(&mut self.press_lost, false)
+    }
+
+    /// The removed text span whose press ownership was lost, if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_lost_span(&mut self) -> Option<NodeId> {
+        self.lost_span.take()
+    }
+
+    /// Whether a separate long-press-only owner left the tree since the last check.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_long_press_lost(&mut self) -> bool {
+        std::mem::replace(&mut self.long_press_lost, false)
+    }
+
     /// View `id`'s interaction states with `bit` set (or cleared), when it
     /// tracks it and they change. One that ends untracked is cleared without
     /// a word (the core forgot it), or a later report would still name it.
@@ -6619,6 +6738,100 @@ mod tests {
         screen.apply(&batch(vec![MountItem::Delete { id: 2 }]));
         assert_eq!(screen.set_hovered(Vec::new()), Vec::<NodeId>::new());
         assert_eq!(screen.take_restated(), []);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_removed_and_reinserted_view_loses_pressed_and_press_ownership() {
+        use nsh_core::tailwind::state::PRESSED;
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(4, ViewKind::View),
+            create(6, ViewKind::View),
+            MountItem::TrackStates {
+                id: 4,
+                states: PRESSED,
+            },
+            insert(1, 2),
+            insert(2, 4),
+            insert(4, 6),
+        ]));
+        screen.set_pressed_views(vec![4]);
+        screen.set_press_watch(vec![4], Some(6));
+        assert_eq!(screen.set_state(4, PRESSED, true), Some(PRESSED));
+
+        // Removing only the inner long-press-only child marks long_press_lost
+        // without discarding the outer tap owner.
+        screen.apply(&batch(vec![MountItem::Remove { id: 6 }, insert(4, 6)]));
+        assert!(screen.take_long_press_lost());
+        assert!(!screen.take_press_lost());
+        assert_eq!(screen.take_restated(), []);
+
+        // Same-batch Remove -> Insert must still clear PRESSED and mark the press lost.
+        screen.apply(&batch(vec![MountItem::Remove { id: 4 }, insert(2, 4)]));
+        assert!(screen.in_tree(4));
+        assert!(screen.take_press_lost());
+        assert_eq!(screen.take_restated(), [(4, 0)]);
+        assert_eq!(screen.take_pressed_views(), Vec::<NodeId>::new());
+
+        // Cross-batch ancestor removal clears PRESSED and marks press lost before re-insert.
+        screen.set_pressed_views(vec![4]);
+        screen.set_press_watch(vec![4], None);
+        assert_eq!(screen.set_state(4, PRESSED, true), Some(PRESSED));
+        screen.apply(&batch(vec![MountItem::Remove { id: 2 }]));
+        assert!(screen.take_press_lost());
+        assert_eq!(screen.take_restated(), [(4, 0)]);
+        screen.apply(&batch(vec![insert(1, 2)]));
+        assert_eq!(screen.take_pressed_views(), Vec::<NodeId>::new());
+
+        // Removing an inline text span via MountItem::Text marks press_lost
+        // and records the span id for core state cleanup, whereas rebuilding
+        // the same span link (e.g. an activeStyle update) preserves it.
+        let with_span = nsh_core::AttributedText {
+            text: "Tap".into(),
+            links: vec![nsh_core::TextLink {
+                node: 10,
+                start: 0,
+                end: 3,
+                events: EventMask::default(),
+                focus_stop: true,
+            }],
+            ..Default::default()
+        };
+        let without_span = nsh_core::AttributedText {
+            text: "Tap".into(),
+            ..Default::default()
+        };
+        screen.apply(&batch(vec![
+            create(8, ViewKind::Text),
+            insert(1, 8),
+            MountItem::Text {
+                id: 8,
+                text: Arc::new(with_span.clone()),
+                content: Bounds::default(),
+                layout: nsh_core::TextLayout(Arc::new(())),
+            },
+        ]));
+        screen.set_press_watch(vec![8, 10], None);
+        // Same link rebuilt -> press stays intact.
+        screen.apply(&batch(vec![MountItem::Text {
+            id: 8,
+            text: Arc::new(with_span),
+            content: Bounds::default(),
+            layout: nsh_core::TextLayout(Arc::new(())),
+        }]));
+        assert!(!screen.take_press_lost());
+        assert_eq!(screen.take_lost_span(), None);
+        // Link removed -> press lost and span id returned.
+        screen.apply(&batch(vec![MountItem::Text {
+            id: 8,
+            text: Arc::new(without_span),
+            content: Bounds::default(),
+            layout: nsh_core::TextLayout(Arc::new(())),
+        }]));
+        assert!(screen.take_press_lost());
+        assert_eq!(screen.take_lost_span(), Some(10));
     }
 
     #[test]
