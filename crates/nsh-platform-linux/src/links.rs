@@ -21,7 +21,7 @@
 //! An entry changes as a whole (a temporary file renamed into place). A
 //! scheme becomes the app's by default (`xdg-mime default`) only when no
 //! application handles it yet, and what another one opens stays its own
-//! ([`other_handler`]). The app runs once ([`crate::run_app`]): the
+//! ([`keep_default`]). The app runs once ([`crate::run_app`]): the
 //! desktop starts the executable with the URL, which GApplication hands to
 //! the running instance's `open`.
 
@@ -151,9 +151,7 @@ pub(crate) fn register(app_id: &str, name: &str, schemes: &[String], mime_types:
         // set, the app would open what another one opens now, just because it
         // started. So that one is set as the default first.
         for kind in &types.all {
-            if let Some(other) = other_handler(kind, &file) {
-                set_default(&other, kind);
-            }
+            keep_default(kind, &file);
         }
         if let Err(e) = write_atomically(&dir, &path, &text) {
             log::warn!("nsh: cannot register the app's URL schemes: {e}");
@@ -192,20 +190,30 @@ fn handled(kind: &str) -> bool {
     gio::AppInfo::default_for_type(kind, false).is_some() || default_app(kind).is_some()
 }
 
-/// The entry of another application than `file`'s that opens `kind` now, when
-/// one lists that type itself: what opens the type it derives from (a zip
-/// archive, for the app's own documents) makes way for the app.
-fn other_handler(kind: &str, file: &str) -> Option<String> {
-    let listed = gio::AppInfo::recommended_for_type(kind)
-        .iter()
-        .any(|app| app.id().is_some_and(|id| id != file));
-    listed
-        .then(|| default_app(kind))
-        .flatten()
-        .filter(|app| app != file)
+/// Sets the application that opens `kind` now as its default, when it is not
+/// the one of the entry `file` and one lists that type itself: what opens the
+/// type it derives from (a zip archive, for the app's own documents) makes way
+/// for the app.
+fn keep_default(kind: &str, file: &str) {
+    let other = |app: &gio::AppInfo| app.id().is_some_and(|id| id != file);
+    if !gio::AppInfo::recommended_for_type(kind).iter().any(other) {
+        return;
+    }
+    if let Some(app) = default_app(kind) {
+        if app != file {
+            set_default(&app, kind);
+        }
+        return;
+    }
+    // Without xdg-utils, GIO is there to ask and to set it.
+    if let Some(app) = gio::AppInfo::default_for_type(kind, false).filter(other)
+        && let Err(e) = app.set_as_default_for_type(kind)
+    {
+        log::warn!("nsh: cannot keep {kind} with its application: {e}");
+    }
 }
 
-/// The entry of the desktop's default application for `kind`.
+/// The entry of the desktop's default application for `kind` (`xdg-mime`).
 fn default_app(kind: &str) -> Option<String> {
     let out = std::process::Command::new("xdg-mime")
         .args(["query", "default", kind])
@@ -798,48 +806,57 @@ mod tests {
             register("com.example.app", "App", &schemes, &mime_types);
             return;
         }
-        let dir = std::env::temp_dir().join(format!("nsh-links-other-{}", std::process::id()));
-        let (bin, apps) = (dir.join("bin"), dir.join("system/applications"));
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::create_dir_all(&apps).unwrap();
-        std::fs::write(
-            apps.join("other.desktop"),
-            "[Desktop Entry]\nType=Application\nName=Other\nExec=true %U\n",
-        )
-        .unwrap();
-        std::fs::write(
-            apps.join("mimeinfo.cache"),
-            "[MIME Cache]\nx-scheme-handler/shared=other.desktop;\ntext/x-shared=other.desktop;\n",
-        )
-        .unwrap();
-        for (tool, script) in [
-            (
-                "xdg-mime",
-                "case $1$3 in query*shared) echo other.desktop;; default*) echo $* >> $LOG;; esac",
-            ),
-            ("update-desktop-database", "echo cache >> $LOG"),
-        ] {
-            let path = bin.join(tool);
-            std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let path = std::env::var("PATH").unwrap_or_default();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "links::tests::another_app_keeps_the_types_it_opens",
-            ])
-            .env(CHILD, "1")
-            .env("LOG", dir.join("log"))
-            .env("PATH", format!("{}:{path}", bin.display()))
-            .env("XDG_CONFIG_HOME", dir.join("config"))
-            .env("XDG_DATA_HOME", dir.join("data"))
-            .env("XDG_DATA_DIRS", dir.join("system"))
-            .env_remove("XDG_CURRENT_DESKTOP")
-            .status();
-        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(status.unwrap().success());
+        // Registers the app beside another one, with `tools` on the `PATH`.
+        // Gives what they wrote down, and the defaults GIO set.
+        let run = |tools: &[(&str, &str)]| {
+            let dir = std::env::temp_dir().join(format!(
+                "nsh-links-other-{}-{}",
+                std::process::id(),
+                tools.len()
+            ));
+            let (bin, apps) = (dir.join("bin"), dir.join("system/applications"));
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(&apps).unwrap();
+            std::fs::write(
+                apps.join("other.desktop"),
+                "[Desktop Entry]\nType=Application\nName=Other\nExec=/bin/sh %U\n",
+            )
+            .unwrap();
+            std::fs::write(
+                apps.join("mimeinfo.cache"),
+                "[MIME Cache]\nx-scheme-handler/shared=other.desktop;\ntext/x-shared=other.desktop;\n",
+            )
+            .unwrap();
+            for (tool, script) in tools {
+                let path = bin.join(tool);
+                std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "links::tests::another_app_keeps_the_types_it_opens",
+                ])
+                .env(CHILD, "1")
+                .env("LOG", dir.join("log"))
+                .env("PATH", &bin)
+                .env("XDG_CONFIG_HOME", dir.join("config"))
+                .env("XDG_DATA_HOME", dir.join("data"))
+                .env("XDG_DATA_DIRS", dir.join("system"))
+                .env_remove("XDG_CURRENT_DESKTOP")
+                .status();
+            let written = ["log", "config/mimeapps.list"]
+                .map(|file| std::fs::read_to_string(dir.join(file)).unwrap_or_default());
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(status.unwrap().success());
+            written
+        };
+        let cache = ("update-desktop-database", "echo cache >> $LOG");
+        let xdg_mime = (
+            "xdg-mime",
+            "case $1$3 in query*shared) echo other.desktop;; default*) echo $* >> $LOG;; esac",
+        );
+        let [log, _] = run(&[cache, xdg_mime]);
         assert_eq!(
             log.lines().collect::<Vec<_>>(),
             [
@@ -849,6 +866,15 @@ mod tests {
                 "default com.example.app.desktop x-scheme-handler/mine",
             ]
         );
+        // xdg-utils is not installed.
+        let [log, defaults] = run(&[cache]);
+        assert_eq!(log, "cache\n");
+        for kind in ["x-scheme-handler/shared", "text/x-shared"] {
+            assert!(
+                defaults.contains(&format!("\n{kind}=other.desktop")),
+                "{defaults}"
+            );
+        }
     }
 
     #[test]
