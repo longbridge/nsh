@@ -501,14 +501,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         f.width = w;
         f.height = h;
         v.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
-        boolean moved = v.getLeft() != f.left || v.getTop() != f.top;
         layOut(v, f);
-        // An empty view's move invalidates nothing, though its children can draw outside it: no frame was drawn for a
-        // 0 × 0 drag preview until something else changed.
-        if (moved && (w == 0 || h == 0) && v instanceof ViewGroup && ((ViewGroup) v).getChildCount() > 0
-                && v.getParent() instanceof View) {
-            ((View) v.getParent()).invalidate();
-        }
     }
 
     @Override
@@ -959,11 +952,13 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /**
      * {@code v} moved, or a view in it was hidden or shown: an empty view (a 0 × 0 box of views placed outside it)
      * invalidates nothing itself, so the pictures kept of the boxes around it ({@link Backdrop#drawKept}) are told
-     * here. A view added to it or taken out of it reports itself.
+     * here, and the box it is in draws a frame: without one, a 0 × 0 drag preview stood still until something else
+     * changed. A view added to it or taken out of it reports itself.
      */
     static void changedEmpty(View v) {
         if (v.getWidth() > 0 && v.getHeight() > 0 || !(v.getParent() instanceof Box)) return;
         if (BACKDROPS && Backdrop.keepsAny()) ((Box) v.getParent()).onDescendantInvalidated(v, v);
+        if (v instanceof ViewGroup && ((ViewGroup) v).getChildCount() > 0) ((Box) v.getParent()).invalidate();
     }
 
     /** Lays {@code v} out, telling the boxes around it when it is empty and moved. */

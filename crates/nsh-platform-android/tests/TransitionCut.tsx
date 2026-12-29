@@ -1,4 +1,4 @@
-// A transition its view's next style cuts short: to a style without one, and to another target.
+// A box moved with a transition, and moved back by a style without one while it runs.
 import { mount, signal, Text, View } from "nsh";
 
 const Button = (props: { id: string; onPress: () => void }) => (

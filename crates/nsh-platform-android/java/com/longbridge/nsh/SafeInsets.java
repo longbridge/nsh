@@ -120,8 +120,10 @@ final class SafeInsets {
     /**
      * How far the software keyboard covers the window from its bottom edge (px), the system bars under it included:
      * {@code 0} for one that covers no more than the bars do. A floating keyboard lies over the content like a window
-     * of its own, and its inset is the navigation bar's alone. {@code bars}: their height, hidden or not, as the
-     * keyboard brings a hidden navigation bar back.
+     * of its own, and its inset is only the navigation bar its window keeps at the bottom. That bar can be taller than
+     * the system's (48 dp over 24 dp on an Android 15 phone with gesture navigation), and nothing in the insets tells
+     * it from a docked keyboard that low, so it still counts as one there. {@code bars}: the system bars' height,
+     * hidden or not, as the keyboard brings a hidden navigation bar back.
      */
     static int keyboard(int ime, int bars) {
         return ime > bars ? ime : 0;
