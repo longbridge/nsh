@@ -389,7 +389,7 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
 pub fn mime_for_name(name: &str) -> Option<&'static str> {
     let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
     Some(match ext.as_str() {
-        "jpg" | "jpeg" | "jpe" => "image/jpeg",
+        "jpg" | "jpeg" | "jpe" | "jfif" | "pjpeg" | "pjp" => "image/jpeg",
         "png" => "image/png",
         "gif" => "image/gif",
         "webp" => "image/webp",
@@ -397,7 +397,7 @@ pub fn mime_for_name(name: &str) -> Option<&'static str> {
         "heif" => "image/heif",
         "avif" => "image/avif",
         "tif" | "tiff" => "image/tiff",
-        "bmp" => "image/bmp",
+        "bmp" | "dib" => "image/bmp",
         _ => return None,
     })
 }
@@ -637,7 +637,8 @@ pub fn mime_for_file(name: &str, bytes: &[u8]) -> &'static str {
                 "js" | "mjs" => "text/javascript",
                 "json" => "application/json",
                 "xml" => "application/xml",
-                "svg" => "image/svg+xml",
+                "svg" | "svgz" => "image/svg+xml",
+                "ico" => "image/x-icon",
                 "zip" => "application/zip",
                 "gz" => "application/gzip",
                 "tar" => "application/x-tar",
@@ -669,10 +670,12 @@ pub fn mime_for_file(name: &str, bytes: &[u8]) -> &'static str {
 /// [`PickFormat::Compatible`], only the formats browsers show.
 pub fn dialog_extensions(request: &PickRequest) -> &'static [&'static str] {
     match request.format {
-        PickFormat::Compatible => &["jpg", "jpeg", "jpe", "png", "gif", "webp"],
+        PickFormat::Compatible => &[
+            "jpg", "jpeg", "jpe", "jfif", "pjpeg", "pjp", "png", "gif", "webp",
+        ],
         PickFormat::Current => &[
-            "jpg", "jpeg", "jpe", "png", "gif", "webp", "heic", "heif", "avif", "tif", "tiff",
-            "bmp",
+            "jpg", "jpeg", "jpe", "jfif", "pjpeg", "pjp", "png", "gif", "webp", "heic", "heif",
+            "avif", "tif", "tiff", "bmp", "dib",
         ],
     }
 }
@@ -955,6 +958,33 @@ mod tests {
             "image/jpeg"
         );
         assert_eq!(mime_for_file("a.bin", b"x"), "application/octet-stream");
+        assert_eq!(mime_for_file("a.svgz", b"\x1f\x8b"), "image/svg+xml");
+        assert_eq!(mime_for_file("a.ico", b"\0\0\x01\0"), "image/x-icon");
+    }
+
+    /// An image under another of its format's extensions (Windows saves the
+    /// JPEGs of web pages as `.jfif`) can be picked, and keeps its name.
+    #[test]
+    fn images_are_known_by_every_extension_a_dialog_offers() {
+        for format in [PickFormat::Compatible, PickFormat::Current] {
+            let request = PickRequest {
+                format,
+                ..PickRequest::default()
+            };
+            let offered = dialog_extensions(&request);
+            for ext in ["jfif", "pjpeg", "pjp"] {
+                assert!(offered.contains(&ext), "{format:?}: {ext}");
+            }
+            for ext in offered {
+                let name = format!("photo.{ext}");
+                let mime = mime_for_name(&name).expect(ext);
+                assert_eq!(file_name(&name, mime), name);
+                // A file dropped on a view has the same type.
+                assert_eq!(crate::platform::file_mime_type(&name), mime);
+            }
+        }
+        assert_eq!(mime_for_name("shot.DIB"), Some("image/bmp"));
+        assert_eq!(file_name("photo.jfif", "image/png"), "photo.png");
     }
 
     #[test]

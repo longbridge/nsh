@@ -63,7 +63,9 @@ struct State {
 
 impl AppView {
     /// Creates an empty view; it resizes with its superview.
-    pub fn new(mtm: MainThreadMarker, frame: CGRect, options: SurfaceOptions) -> AppView {
+    pub fn new(mtm: MainThreadMarker, frame: CGRect, mut options: SurfaceOptions) -> AppView {
+        // Its own, also with options cloned for several views.
+        options.orientations = Default::default();
         let container = UIView::initWithFrame(UIView::alloc(mtm), frame);
         container.setAutoresizingMask(
             UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
@@ -445,7 +447,7 @@ impl Inner {
         }
         let mtm = this.container.mtm();
         let options = state.options.clone();
-        let surface = match Surface::new(mtm, app, this.container.bounds(), options) {
+        let surface = match Surface::in_view(mtm, app, this.container.bounds(), options) {
             Ok(surface) => surface,
             Err(err) => {
                 // The handler may configure or reload this same view.
