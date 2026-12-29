@@ -79,6 +79,7 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{NSArray, NSNumber, NSObject, NSObjectProtocol, NSPoint};
 use objc2_quartz_core::{CAGradientLayer, CALayer, CATransform3D};
+use rustc_hash::FxHashMap;
 
 use crate::{
     input::later,
@@ -1303,11 +1304,15 @@ fn settle(surface: &Rc<Surface>, view: &NshView) {
 /// placed from the right: the offset runs the other way.
 pub(crate) fn bounds_origin(view: &NshView) -> (f32, f32) {
     let state = view.state();
-    let Some(s) = &state.scroll else {
-        return (0.0, 0.0);
-    };
+    let scroll = state.scroll.as_ref();
+    scroll.map_or((0.0, 0.0), |s| origin_of(&state, s))
+}
+
+/// [`bounds_origin`] of the scroll view with state `state`, `s` its scroll
+/// state.
+pub(crate) fn origin_of(state: &ViewState, s: &ScrollState) -> (f32, f32) {
     let inset = s.behavior.content_inset.map(|v| v.0);
-    let room = centered(&state);
+    let room = centered(state);
     let x = (s.x - inset.left - room.x) / s.zoom;
     (
         if s.mirrored { -x } else { x },
@@ -2649,14 +2654,9 @@ fn pin_sticky_with(surface: &Surface, view: &NshView, layer_owner: Option<&NshVi
         // The list is shared: this runs on every scroll frame.
         (Rc::clone(&s.sticky), origin, s.horizontal, layered, lifted)
     };
-    let bar_shift = bar_shift(view).map_or((0.0, 0.0), |(d, placed)| {
-        if d != placed
-            && let Some(s) = view.state_mut().scroll.as_mut()
-        {
-            s.bar_shift = d;
-        }
-        (d.x.0, d.y.0)
-    });
+    let bar = bar_shift(view, |_| view.resting_visible_bounds());
+    let bar_shift = bar.map_or((0.0, 0.0), |(d, _)| (d.x.0, d.y.0));
+    let mut bar_found = false;
     let layered_host = layer_owner.or_else(|| layered.then_some(view));
     // An animated offset is the graph's (pinned again with its frames,
     // `pin_animated_sticky`, when it is being written).
@@ -2675,6 +2675,7 @@ fn pin_sticky_with(surface: &Surface, view: &NshView, layer_owner: Option<&NshVi
             }
         };
         with_cell(surface, view, c.cell, |cell| {
+            bar_found |= c.pinned;
             let changed = {
                 let mut cs = cell.state_mut();
                 std::mem::replace(&mut cs.shift, shift) != shift
@@ -2688,6 +2689,14 @@ fn pin_sticky_with(surface: &Surface, view: &NshView, layer_owner: Option<&NshVi
         });
     }
     drop(anim);
+    // A bar above the container is not found while a batch is applied: it is
+    // still off, and placed when the batch ends ([`pin_moved_bars`]).
+    if let Some((d, placed)) = bar.filter(|_| bar_found)
+        && d != placed
+        && let Some(s) = view.state_mut().scroll.as_mut()
+    {
+        s.bar_shift = d;
+    }
     if !shifted.is_empty()
         && let Some(host) = layered_host
     {
@@ -2704,8 +2713,11 @@ fn pin_sticky_with(surface: &Surface, view: &NshView, layer_owner: Option<&NshVi
 
 /// How far scroll view `view`'s built-in bar goes from its edge to stay on
 /// the part of the view that will be in sight ([`StickyCell::pinned`]), and
-/// how far it is, or `None` without such a bar.
-fn bar_shift(view: &NshView) -> Option<(Point<Points>, Point<Points>)> {
+/// how far it is, or `None` without such a bar. `visible` gives that part.
+fn bar_shift(
+    view: &NshView,
+    visible: impl FnOnce(Size<Points>) -> Bounds<Points>,
+) -> Option<(Point<Points>, Point<Points>)> {
     let (size, horizontal, placed) = {
         let state = view.state();
         let s = state.scroll.as_ref()?;
@@ -2714,12 +2726,93 @@ fn bar_shift(view: &NshView) -> Option<(Point<Points>, Point<Points>)> {
         }
         (state.resting_frame().size, s.horizontal, s.bar_shift)
     };
-    let shift = visible_bar_shift(size, view.resting_visible_bounds(), horizontal);
+    let shift = visible_bar_shift(size, visible(size), horizontal);
     Some((shift, placed))
 }
 
-fn bar_is_off(view: &NshView) -> bool {
-    bar_shift(view).is_some_and(|(shift, placed)| shift != placed)
+/// Whether scroll view `view` has a built-in bar that is not where it should
+/// be.
+fn bar_is_off(view: &NshView, visible: impl FnOnce(Size<Points>) -> Bounds<Points>) -> bool {
+    // Not the sums in the order `pin_sticky` makes them.
+    let far = |a: Points, b: Points| (a.0 - b.0).abs() > 0.01;
+    bar_shift(view, visible).is_some_and(|(to, at)| far(to.x, at.x) || far(to.y, at.y))
+}
+
+/// Finds bars that are off, many at a time: the rows of a list share the views
+/// around them, whose clips are put together once.
+struct BarsInSight<'a> {
+    views: &'a FxHashMap<NodeId, NshView>,
+    /// The views around the bar looked at last, the root first, each with the
+    /// part of its plane that will be in sight: left, top, right, bottom.
+    /// `None` under a transform or zoom, where only the whole way up counts.
+    around: Vec<(&'a NshView, Option<[f32; 4]>)>,
+    up: Vec<&'a NshView>,
+}
+
+impl<'a> BarsInSight<'a> {
+    fn new(views: &'a FxHashMap<NodeId, NshView>) -> Self {
+        Self {
+            views,
+            around: Vec::new(),
+            up: Vec::new(),
+        }
+    }
+
+    /// [`bar_is_off`].
+    fn is_off(&mut self, view: &NshView) -> bool {
+        bar_is_off(view, |size| {
+            let Some([left, top, right, bottom]) = self.sight(view) else {
+                return view.resting_visible_bounds_in(self.views);
+            };
+            let (left, top) = (left.max(0.0), top.max(0.0));
+            let width = (right.min(size.width.0) - left).max(0.0);
+            let height = (bottom.min(size.height.0) - top).max(0.0);
+            Bounds::new(
+                point(Points(left), Points(top)),
+                Size::new(Points(width), Points(height)),
+            )
+        })
+    }
+
+    /// What the views around `view` leave in sight, in its coordinates.
+    fn sight(&mut self, view: &NshView) -> Option<[f32; 4]> {
+        // Up to one that was around the last bar too.
+        let mut shared = 0;
+        let mut id = view.parent_id();
+        while let Some(parent) = id.and_then(|id| self.views.get(&id)) {
+            if let Some(at) = self.around.iter().rposition(|(v, _)| *v == parent) {
+                shared = at + 1;
+                break;
+            }
+            self.up.push(parent);
+            id = parent.parent_id();
+        }
+        self.around.truncate(shared);
+        while let Some(v) = self.up.pop() {
+            let mut sight = self.into_child(v);
+            let state = v.state();
+            if let Some([left, top, right, bottom]) = &mut sight
+                && state.clips()
+            {
+                let size = state.size_at(true);
+                (*left, *top) = (left.max(0.0), top.max(0.0));
+                (*right, *bottom) = (right.min(size.width.0), bottom.min(size.height.0));
+            }
+            self.around.push((v, sight));
+        }
+        self.into_child(view)
+    }
+
+    /// The part in sight of the last of `around`, in its child `child`'s
+    /// coordinates.
+    fn into_child(&self, child: &NshView) -> Option<[f32; 4]> {
+        let Some((parent, sight)) = self.around.last() else {
+            return Some([f32::MIN, f32::MIN, f32::MAX, f32::MAX]);
+        };
+        let [left, top, right, bottom] = (*sight)?;
+        let (x, y) = crate::view::child_place(parent, child, true).err()?;
+        Some([left - x, top - y, right - x, bottom - y])
+    }
 }
 
 /// The batch moved views that hold scroll views ([`MovedBars`]): the bars
@@ -2730,15 +2823,10 @@ pub(crate) fn pin_moved_bars(surface: &Surface) {
     surface.moved_bars.borrow_mut().placed(moved);
 }
 
-/// A bound value moves a view around a scroll view: the bars are placed once
-/// it has stopped, not in each frame.
-pub(crate) fn settle_bars(surface: &Rc<Surface>) {
-    if surface.moved_bars.borrow_mut().starts_waiting() {
-        wait_for_bars(surface);
-    }
-}
-
-fn wait_for_bars(surface: &Rc<Surface>) {
+/// Bound values move views around scroll views
+/// ([`MovedBars::starts_waiting`]): the bars are placed once they have
+/// stopped, not in each frame.
+pub(crate) fn wait_for_bars(surface: &Rc<Surface>) {
     let key = surface.key();
     crate::surface::after(MovedBars::SETTLE_MS, move || {
         let Some(surface) = crate::surface::Surface::with_key(key) else {
@@ -2746,7 +2834,9 @@ fn wait_for_bars(surface: &Rc<Surface>) {
         };
         let still = surface.moved_bars.borrow_mut().settled();
         crate::surface::quiet(|| pin_bars_under(&surface, &still));
-        settle_bars(&surface);
+        if surface.moved_bars.borrow_mut().starts_waiting() {
+            wait_for_bars(&surface);
+        }
     });
 }
 
@@ -2755,32 +2845,44 @@ fn pin_bars_under(surface: &Surface, moved: &[NodeId]) {
     if moved.is_empty() {
         return;
     }
-    let views: Vec<NshView> = {
+    let mut off: Vec<NshView> = Vec::new();
+    {
         let Ok(mounter) = surface.mounter.try_borrow() else {
             return;
         };
-        let view = |id: &NodeId| mounter.views.get(id).cloned();
-        if let Some(bars) = surface.moved_bars.borrow().few(moved.len()) {
-            bars.iter().filter_map(view).filter(bar_is_off).collect()
-        } else {
-            let mut around: Vec<NshView> = moved.iter().filter_map(view).collect();
-            MovedBars::outermost(moved, &mut around, NshView::id, NshView::parent_view);
-            let mut off = Vec::new();
-            for view in around {
-                let look = &mut |view: &NshView| {
-                    if bar_is_off(view) {
-                        off.push(view.clone());
-                    }
-                };
-                if view.state().scroll.is_some() {
-                    look(&view);
-                }
-                visit_nested_scrolls(&view, look);
+        let view = |id: &NodeId| mounter.views.get(id);
+        let mut sight = BarsInSight::new(&mounter.views);
+        let mut look = |view: &NshView| {
+            if sight.is_off(view) {
+                off.push(view.clone());
             }
-            off
+        };
+        let only = |v: &NshView| v.only_scroll(&mounter.views);
+        if let [id] = moved
+            && let Some(bar) = view(id).and_then(only)
+        {
+            // No others to share the way up with.
+            if bar_is_off(bar, |_| bar.resting_visible_bounds_in(&mounter.views)) {
+                off.push(bar.clone());
+            }
+        } else if let Some(bars) = surface.moved_bars.borrow().few(moved.len()) {
+            bars.iter().filter_map(view).for_each(look);
+        } else {
+            let mut around: Vec<&NshView> = moved.iter().filter_map(view).collect();
+            MovedBars::outermost(moved, &mut around, |v| v.id(), |v| view(&v.parent_id()?));
+            for view in around {
+                if let Some(only) = only(view) {
+                    look(only);
+                    continue;
+                }
+                if view.state().scroll.is_some() {
+                    look(view);
+                }
+                visit_nested_scrolls(view, &mut look);
+            }
         }
-    };
-    for view in views {
+    }
+    for view in off {
         pin_sticky(surface, &view);
     }
 }

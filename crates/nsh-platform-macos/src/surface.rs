@@ -1328,9 +1328,13 @@ impl Surface {
         #[cfg(test)]
         self.animation_writes.set(self.animation_writes.get() + 1);
         self.values_written.set(true);
-        let (finished, mut moved, repick) = {
+        let (finished, mut moved, repick, wait_for_bars) = {
             let mut anim = self.anim.borrow_mut();
-            anim.write(&self.mounter.borrow(), &mut self.moved_bars.borrow_mut());
+            let wait_for_bars = {
+                let mut bars = self.moved_bars.borrow_mut();
+                anim.write(&self.mounter.borrow(), &mut bars);
+                bars.starts_waiting()
+            };
             let mut moved = Vec::new();
             anim.write_components(
                 |id| crate::native::has_component(self, id) || crate::gpu_view::has(self, id),
@@ -1338,7 +1342,7 @@ impl Surface {
             );
             let finished = std::mem::take(&mut anim.finished);
             let repick = !finished.is_empty() && anim.take_moved();
-            (finished, moved, repick)
+            (finished, moved, repick, wait_for_bars)
         };
         // Shaders whose animated uniforms moved render from the next frame.
         crate::shader::wake(self);
@@ -1347,7 +1351,9 @@ impl Surface {
         // No surface state borrowed while the app's components run.
         crate::native::component_animated(self, moved);
         crate::scroll::pin_animated_sticky(self);
-        crate::scroll::settle_bars(self);
+        if wait_for_bars {
+            crate::scroll::wait_for_bars(self);
+        }
         if repick {
             crate::input::content_moved(self, None);
         }

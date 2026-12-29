@@ -922,6 +922,8 @@ impl Mounter {
                         self.unplaced.borrow_mut().push(view.clone());
                     }
                     crate::sight::moved();
+                } else if old.size == frame.size {
+                    view.relocated();
                 } else {
                     view.moved();
                 }

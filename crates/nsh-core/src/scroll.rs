@@ -638,13 +638,16 @@ impl MovedBars {
         if cells.iter().any(|c| c.pinned) {
             self.bars.insert(id);
         } else {
-            self.bars.remove(&id);
+            self.deleted(id);
         }
     }
 
-    /// Scroll view `id` is gone.
+    /// Scroll view `id` is gone, or has no such bar any more.
     pub fn deleted(&mut self, id: NodeId) {
-        self.bars.remove(&id);
+        if self.bars.remove(&id) && self.bars.is_empty() {
+            self.bound.clear();
+            self.bound_at.clear();
+        }
     }
 
     /// The scroll views with a built-in bar, when they are so few that
@@ -3717,9 +3720,12 @@ mod tests {
         bars.bound_moved(7);
         assert_eq!(sorted(bars.settled()), [6]);
         assert_eq!(sorted(bars.settled()), [7]);
+        bars.bound_moved(7);
         bars.deleted(8);
         bars.moved(1);
+        bars.bound_moved(7);
         assert!(bars.take().is_empty(), "its only bar went");
+        assert!(!bars.starts_waiting(), "no timer without a bar");
     }
 
     #[test]

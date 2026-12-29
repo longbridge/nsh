@@ -36,6 +36,7 @@
 //! native views get their own events.
 
 use std::{
+    borrow::Borrow,
     cell::{Cell, Ref, RefCell, RefMut},
     rc::Weak,
     sync::LazyLock,
@@ -67,6 +68,7 @@ use objc2_foundation::{
     NSRange, NSRect, NSSize, NSString,
 };
 use objc2_quartz_core::{CALayer, CALayerDelegate, CATransform3D, kCAGravityBottomLeft};
+use rustc_hash::FxHashMap;
 
 use crate::surface::Surface;
 
@@ -491,7 +493,7 @@ impl ViewState {
         from.origin != to.origin || self.clips() || !self.resting_style().transform.ops().is_empty()
     }
 
-    fn size_at(&self, rest: bool) -> Size<Points> {
+    pub(crate) fn size_at(&self, rest: bool) -> Size<Points> {
         if rest {
             self.resting_frame().size
         } else {
@@ -722,7 +724,7 @@ pub(crate) struct Ivars {
     waiting: Cell<u32>,
     /// Scroll views in this subtree, including this view. Nested bars
     /// follow a parent that scrolled without walking the other children.
-    scrolls: Cell<u32>,
+    scrolls: Cell<Scrolls>,
     /// The unquantized scale (its own and its ancestors' transforms and
     /// its scroll zoom) at which its content subtree was last drawn, or 0
     /// before it was. A translation never re-draws; a scale change
@@ -780,6 +782,45 @@ pub(crate) struct Ivars {
     weakly_held: Cell<bool>,
 }
 
+/// How many scroll views a subtree has; the id of a single one, as rows
+/// mostly have, in the same room, so that finding it takes no walk.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Scrolls(u32);
+
+impl Scrolls {
+    /// Set over an id, not a count.
+    const ONLY: u32 = 1 << 31;
+
+    fn own(id: NodeId, kind: ViewKind) -> Self {
+        match kind {
+            ViewKind::Scroll if id < Self::ONLY => Self(id | Self::ONLY),
+            ViewKind::Scroll => Self(1),
+            _ => Self(0),
+        }
+    }
+
+    fn count(self) -> u32 {
+        self.only().map_or(self.0, |_| 1)
+    }
+
+    /// The single one. Not known again once others beside it left.
+    fn only(self) -> Option<NodeId> {
+        (self.0 & Self::ONLY != 0).then_some(self.0 & !Self::ONLY)
+    }
+
+    fn with(self, more: Self) -> Self {
+        if self.0 == 0 {
+            more
+        } else {
+            Self(self.count() + more.count())
+        }
+    }
+
+    fn without(self, gone: Self) -> Self {
+        Self(self.count() - gone.count())
+    }
+}
+
 // Keeps `ViewObj` (`NSView` ~552 B + `Ivars`) within macOS libmalloc's
 // `<= 1,008 B` tiny-zone size class instead of spilling to 1,536 / 2,048 B.
 const _: () = assert!(std::mem::size_of::<Ivars>() <= 448);
@@ -801,7 +842,7 @@ impl Ivars {
             dropped_draw: Cell::new(false),
             rastered: Cell::new(false),
             waiting: Cell::new(0),
-            scrolls: Cell::new(u32::from(kind == ViewKind::Scroll)),
+            scrolls: Cell::new(Scrolls::own(id, kind)),
             sharpened: Cell::new(0.0),
             parent: RefCell::new(None),
             parent_id: Cell::new(None),
@@ -4923,6 +4964,26 @@ impl NshView {
         crate::shader::ui_changed(self);
     }
 
+    /// Its frame moved without a new size, as the rows of a list do, or only
+    /// its transform changed: as [`NshView::moved`], but its decoration, which
+    /// neither shapes, is not compared again.
+    pub(crate) fn relocated(&self) {
+        crate::shader::ui_changing(self);
+        self.place();
+        let (decorated, scales) = {
+            let s = self.state();
+            (s.decor().is_some(), s.live.is_some())
+        };
+        if !decorated {
+            crate::decor::apply(self);
+        }
+        // Only a move in progress scales; what ends it puts it back.
+        if scales {
+            self.scale_content();
+        }
+        crate::shader::ui_changed(self);
+    }
+
     /// Shows its children scaled while a shared element's move scales
     /// them ([`ViewState::content_scale`]), by the sublayer transform of
     /// their container ([`crate::decor`] gives it one meanwhile), which
@@ -4998,7 +5059,13 @@ impl NshView {
         };
         let old_size = current.size;
         if !root && current != rect {
-            self.ns().setFrame(rect);
+            // Only moved, as the rows of a list mostly are: half of what
+            // `setFrame:` does is for a size.
+            if old_size == rect.size && !window_root {
+                self.ns().setFrameOrigin(rect.origin);
+            } else {
+                self.ns().setFrame(rect);
+            }
             self.ivars().ns_frame.set(rect);
             crate::sight::moved();
             self.size_container();
@@ -5243,17 +5310,29 @@ impl NshView {
     /// taller or wider than the scroll view it is in draws its indicator,
     /// so its bar stays in view. Its own bounds when nothing clips it.
     pub(crate) fn visible_bounds(&self) -> Bounds<Points> {
-        self.visible_part(false)
+        self.visible_part(false, NshView::parent_view)
     }
 
     /// [`NshView::visible_bounds`] with every view around it where it comes
     /// to rest, so a built-in bar placed while a page slides in is in its
     /// place when that ends.
     pub(crate) fn resting_visible_bounds(&self) -> Bounds<Points> {
-        self.visible_part(true)
+        self.visible_part(true, NshView::parent_view)
     }
 
-    fn visible_part(&self, rest: bool) -> Bounds<Points> {
+    /// The same, with the views at hand.
+    pub(crate) fn resting_visible_bounds_in(
+        &self,
+        views: &FxHashMap<NodeId, NshView>,
+    ) -> Bounds<Points> {
+        self.visible_part(true, |v| views.get(&v.parent_id()?))
+    }
+
+    fn visible_part<V: Borrow<NshView>>(
+        &self,
+        rest: bool,
+        parent: impl Fn(&NshView) -> Option<V>,
+    ) -> Bounds<Points> {
         let size = self.state().size_at(rest);
         let full = Bounds::new(Default::default(), size);
         let (mut left, mut top) = (0.0f32, 0.0f32);
@@ -5262,9 +5341,10 @@ impl NshView {
         // only placed, `turned` from the first with a transform or zoom.
         let mut at = (0.0f32, 0.0f32);
         let mut turned: Option<Matrix> = None;
-        let mut view = self.clone();
-        while let Some(parent) = view.parent_view() {
-            let local = child_place(&parent, &view, rest);
+        let mut view: Option<V> = None;
+        while let Some(around) = parent(view.as_ref().map_or(self, V::borrow)) {
+            let parent = around.borrow();
+            let local = child_place(parent, view.as_ref().map_or(self, V::borrow), rest);
             match (local, &mut turned) {
                 (Err((x, y)), None) => at = (at.0 + x, at.1 + y),
                 (Err((x, y)), Some(m)) => *m = m.mul(&translation(x.into(), y.into(), 0.0)),
@@ -5298,7 +5378,7 @@ impl NshView {
                 right = right.min(max.0);
                 bottom = bottom.min(max.1);
             }
-            view = parent;
+            view = Some(around);
         }
         Bounds::new(
             point(Points(left), Points(top)),
@@ -5472,7 +5552,7 @@ impl NshView {
         parent.raise_natives();
         let inputs = self.state().input_count;
         parent.track_inputs(inputs, true);
-        parent.track_scrolls(self.ivars().scrolls.get(), true);
+        parent.track_scrolls(self, true);
         parent.adjust_waiting(self.ivars().waiting.get(), true);
         self.place();
         if inputs != 0 {
@@ -6207,7 +6287,7 @@ impl NshView {
         if let Some(old_parent) = self.parent_view() {
             old_parent.forget_order(self);
             old_parent.track_inputs(self.state().input_count, false);
-            old_parent.track_scrolls(self.ivars().scrolls.get(), false);
+            old_parent.track_scrolls(self, false);
             old_parent.adjust_waiting(self.ivars().waiting.get(), false);
         }
         self.ivars().parent.borrow_mut().take();
@@ -6246,7 +6326,7 @@ impl NshView {
         }
         if let Some(parent) = self.parent_view() {
             parent.track_inputs(self.state().input_count, false);
-            parent.track_scrolls(self.ivars().scrolls.get(), false);
+            parent.track_scrolls(self, false);
             parent.adjust_waiting(self.ivars().waiting.get(), false);
         }
         if self.state().input_count != 0 {
@@ -6275,23 +6355,32 @@ impl NshView {
 
     /// Nested bars follow a parent that scrolled: keep how many scroll
     /// views sit under each ancestor, as [`Self::track_inputs`] does.
-    fn track_scrolls(&self, count: u32, attached: bool) {
-        if count == 0 {
+    fn track_scrolls(&self, child: &NshView, attached: bool) {
+        let its = child.ivars().scrolls.get();
+        if its.count() == 0 {
             return;
         }
         for view in std::iter::successors(Some(self.clone()), NshView::parent_view) {
             let scrolls = &view.ivars().scrolls;
             scrolls.set(if attached {
-                scrolls.get() + count
+                scrolls.get().with(its)
             } else {
-                scrolls.get() - count
+                scrolls.get().without(its)
             });
         }
     }
 
     /// Scroll views in this subtree, including this view.
     pub(crate) fn scroll_count(&self) -> u32 {
-        self.ivars().scrolls.get()
+        self.ivars().scrolls.get().count()
+    }
+
+    /// The only scroll view in this subtree, if known without a walk.
+    pub(crate) fn only_scroll<'a>(
+        &self,
+        views: &'a FxHashMap<NodeId, NshView>,
+    ) -> Option<&'a NshView> {
+        views.get(&self.ivars().scrolls.get().only()?)
     }
 
     /// Hosts `view` at `rect` (or moves it there).
@@ -6677,29 +6766,32 @@ impl NshView {
 /// move of a child that is only placed. Placed as
 /// [`NshView::placed_rect`] and the scroll state say, not as the layers are:
 /// a batch may not have placed them yet.
-fn child_place(parent: &NshView, child: &NshView, rest: bool) -> Result<Matrix, (f32, f32)> {
-    // Only a scroll view's container has an offset or a zoom.
-    let scrolls = parent.state().scroll.is_some();
-    let in_container = |c: Retained<NSView>| {
-        // Compared, not kept: no retain on a path every scroll frame takes.
-        // SAFETY: `superview` takes nothing and returns an object or null.
-        child.is_leaf_layer()
-            || unsafe {
-                let over: *const NSView = msg_send![child.ns(), superview];
-                std::ptr::eq(over, &*c)
-            }
-    };
-    let ((ox, oy), z) = if scrolls && parent.container_view().is_some_and(in_container) {
-        crate::input::container_offset(parent)
-    } else {
-        ((0.0, 0.0), 1.0)
-    };
+#[inline]
+pub(crate) fn child_place(
+    parent: &NshView,
+    child: &NshView,
+    rest: bool,
+) -> Result<Matrix, (f32, f32)> {
     let (f, shift, own) = child.state().placed(rest);
     let mut x = f.origin.x.0 + shift.0;
-    {
-        let p = parent.state();
-        if p.scroll.as_ref().is_some_and(|s| s.mirrored) {
+    let ((mut ox, mut oy), mut z) = ((0.0, 0.0), 1.0);
+    let p = parent.state();
+    // Only a scroll view's container has an offset or a zoom.
+    if let Some(s) = &p.scroll {
+        if s.mirrored {
             x = p.size_at(rest).width.0 - x - f.size.width.0;
+        }
+        let contained = parent.ivars().container.borrow().as_ref().is_some_and(|c| {
+            // Compared, not kept: no retain on a path every scroll frame takes.
+            // SAFETY: `superview` takes nothing and returns an object or null.
+            child.is_leaf_layer()
+                || unsafe {
+                    let over: *const NSView = msg_send![child.ns(), superview];
+                    std::ptr::eq(over, &***c)
+                }
+        });
+        if contained {
+            ((ox, oy), z) = (crate::scroll::origin_of(&p, s), s.zoom);
         }
     }
     let (x, y) = ((x - ox) * z, (f.origin.y.0 + shift.1 - oy) * z);

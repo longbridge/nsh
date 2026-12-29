@@ -111,8 +111,8 @@ fn Inset() -> impl IntoElement {
 static STEP: AtomicUsize = AtomicUsize::new(0);
 
 /// Scroll views as wide as the window in views that move: one mounts while
-/// its page slides in, a view around the second changes its place alone, and
-/// a bound value moves the third.
+/// its page slides in, a view around the second changes its place alone, a
+/// bound value moves the third, and the one around the last gets narrower.
 #[component]
 fn Motion() -> impl IntoElement {
     set_scrollbar_theme(Some(theme()));
@@ -161,6 +161,20 @@ fn Motion() -> impl IntoElement {
             .h(px(70.0))
             .bind_translate_x(&bound)
             .child(list("bound"))
+            .into_element(),
+        // Its bar is above the container its fading edges mask.
+        view()
+            .h(px(30.0))
+            .w(move || px(if step.get() > 1 { 300.0 } else { 420.0 }))
+            .overflow_hidden()
+            .child(
+                scroll()
+                    .test_id("faded")
+                    .w(px(420.0))
+                    .h(px(30.0))
+                    .fading_edge_length(FadingEdge::both(px(8.0)))
+                    .child(view().w_full().h(px(2000.0))),
+            )
             .into_element(),
     ])
 }
@@ -561,6 +575,8 @@ fn check_motion() {
         ends.iter().all(|x| (x - 410.0).abs() <= 0.5),
         "a bar stayed where a motion around it was: {ends:?}"
     );
+    let faded = at("faded");
+    assert!((faded - 290.0).abs() <= 0.5, "the faded bar is at {faded}");
     surface.stop();
     window.close();
 }
