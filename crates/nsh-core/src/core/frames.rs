@@ -175,7 +175,11 @@ impl<M: TextEngine> Core<M> {
         // A scroll that moves a table's rows walks the rows' origin, not
         // each cell.
         if self.frames_stand(key, layout, origin, ratio) {
-            self.nodes[key as usize].emitted = Some((origin, ratio));
+            let node = &mut self.nodes[key as usize];
+            node.emitted = Some((origin, ratio));
+            if node.prop_bits & prop_bit::CUT_BY_SHARE != 0 {
+                self.queue_widened(key, layout);
+            }
             return;
         }
         self.layout.emitted(layout);
@@ -259,10 +263,14 @@ impl<M: TextEngine> Core<M> {
         if kind == Kind::Text {
             // Its padding or border can change where its lines go in a frame
             // that stays (a box of a fixed width), which `set_frame` leaves.
-            if let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout)
-                && cx.content_box != content_box(&l)
-            {
-                self.queue_text(key);
+            if let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout) {
+                let cut = cx.cut != Cut::Around;
+                if cx.content_box != content_box(&l) {
+                    self.queue_text(key);
+                }
+                if cut {
+                    self.queue_widened(key, layout);
+                }
             }
             if self.nodes[key as usize].rare().selection_margins != selection_margins {
                 let node = &mut self.nodes[key as usize];

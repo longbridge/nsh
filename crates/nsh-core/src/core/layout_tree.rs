@@ -1256,11 +1256,6 @@ impl<C> LayoutTree<C> {
         })
     }
 
-    /// The tag of `node` ([`Self::set_tag`]), if it is still there.
-    pub(crate) fn tag(&self, node: NodeId) -> Option<u32> {
-        self.nodes.get(key(node))?.tag
-    }
-
     /// Whether `node` has no cached layout: it changed, or something in it
     /// did, since it was last laid out.
     pub(crate) fn dirty(&self, node: NodeId) -> bool {

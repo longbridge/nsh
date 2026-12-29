@@ -1215,15 +1215,7 @@ pub(super) fn leaf_measure<'a, M: TextEngine>(
     move |input, layout, mut cx, style, aligned| {
         let had_prepared =
             matches!(cx.as_deref(), Some(LeafContext::Text(t)) if t.prepared.is_some());
-        let output = measure_leaf(
-            engine,
-            cache,
-            input,
-            layout,
-            cx.as_deref_mut(),
-            style,
-            aligned,
-        );
+        let output = measure_leaf(engine, cache, input, cx.as_deref_mut(), style, aligned);
         if !had_prepared
             && matches!(cx.as_deref(), Some(LeafContext::Text(t)) if t.prepared.is_some())
         {
@@ -1248,17 +1240,6 @@ pub(super) fn styled_content_width(style: &taffy::Style) -> Option<f32> {
     })
 }
 
-/// The width the style of a text leaves its content box at most: a width in
-/// points or `max`, what its maximum leaves it. Infinite without either;
-/// `None` where that is a percentage of a width not known yet.
-fn own_limit(style: &taffy::Style, max: Option<f32>) -> Option<f32> {
-    if max.is_none() && !style.max_size.width.is_auto() {
-        return None;
-    }
-    let max = max.unwrap_or(f32::INFINITY);
-    Some(styled_content_width(style).map_or(max, |width| width.min(max)))
-}
-
 /// A leaf's layout (`taffy::compute_leaf_layout`): Taffy resolves its
 /// style's sizes, padding, border, minimums, maximums and aspect ratio;
 /// only its content (a text, an image's natural size, a native
@@ -1270,12 +1251,11 @@ pub(super) fn measure_leaf<M: TextEngine>(
     engine: &M,
     cache: &mut MeasureCache<M::Prepared>,
     input: taffy::LayoutInput,
-    layout: LayoutId,
     mut cx: Option<&mut LeafContext<M::Prepared>>,
     style: &taffy::Style,
     aligned: layout_tree::Aligned,
 ) -> taffy::LayoutOutput {
-    let mut output = measure_leaf_size(engine, cache, input, layout, cx.as_deref_mut(), style);
+    let mut output = measure_leaf_size(engine, cache, input, cx.as_deref_mut(), style);
     // Taffy asks for baselines by laying the items out (its baseline pass),
     // so measuring alone typesets nothing more.
     if aligned == layout_tree::Aligned::Baseline
@@ -1334,8 +1314,7 @@ pub(super) fn measure_leaf_size<M: TextEngine>(
     engine: &M,
     cache: &mut MeasureCache<M::Prepared>,
     input: taffy::LayoutInput,
-    layout: LayoutId,
-    mut cx: Option<&mut LeafContext<M::Prepared>>,
+    cx: Option<&mut LeafContext<M::Prepared>>,
     style: &taffy::Style,
 ) -> taffy::LayoutOutput {
     use taffy::{MaybeResolve as _, ResolveOrZero as _};
@@ -1418,15 +1397,6 @@ pub(super) fn measure_leaf_size<M: TextEngine>(
                     .iter()
                     .all(|a| cx.spacers.contains(&a.index))
     );
-    if !bounded_text
-        && input.run_mode == taffy::RunMode::PerformLayout
-        && let Some(LeafContext::Text(cx)) = &mut cx
-        && cx.cut_by != f32::INFINITY
-        && let Some(limit) = own_limit(style, text_max_width)
-        && cx.widens(limit)
-    {
-        cache.widened.push(layout);
-    }
     // In `PerformLayout` Taffy clears `known` in the measure callback to
     // measure overflow, while `available` still holds the content box of an
     // assigned width. Restore it for bounded wrapping text so it measures at

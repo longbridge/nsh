@@ -278,6 +278,29 @@ fn a_text_cut_by_a_maximum_widens_with_its_room() {
     }
 }
 
+/// A view that is a share of a text cut by its maximum leaves that narrower
+/// than the maximum each time, which is no more room for it.
+#[test]
+fn a_share_of_a_text_cut_by_a_maximum_settles() {
+    for (around, before, label) in [
+        ("flex-row w-[130px]", "", "hello"),
+        ("items-start w-[130px]", "ab ", "a label on several lines"),
+    ] {
+        let text = "max-w-full";
+        let (mut c, _) = paragraph(LongestLine, around, text, before, "max-w-1/2", label);
+        assert!(c.commit().is_none(), "{around:?}");
+        let (mut c, _) = paragraph(
+            crate::ApproxTextEngine,
+            around,
+            text,
+            before,
+            "max-w-1/2",
+            label,
+        );
+        assert!(c.commit().is_none(), "{around:?}");
+    }
+}
+
 /// Applies each of `steps`, the style of the box around a text, its own and the
 /// width of the window, to a text mounted with the first of them, and expects
 /// what a text mounted with that step shows. `longest` measures its lines with

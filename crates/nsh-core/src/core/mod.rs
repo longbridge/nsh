@@ -248,6 +248,10 @@ mod prop_bit {
     /// The platform was told which way it is laid out
     /// ([`crate::MountItem::Directions`]).
     pub(super) const TOLD_DIRECTION: u8 = 4;
+    /// A text whose attachments are cut by a maximum width that is a share of
+    /// the box around it ([`super::Cut::Own`]): that box, laid out anew, can
+    /// leave them more room though the text comes out as it was.
+    pub(super) const CUT_BY_SHARE: u8 = 8;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each
@@ -1724,6 +1728,19 @@ impl Node {
     }
 }
 
+/// What cuts the attachments of a text block that are wider than it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// Nothing, or what is around it: once that gets wider, so does the text.
+    Around,
+    /// Its own width or maximum: as wide as they came out in that, it does not
+    /// get wider by itself once there is more.
+    Own,
+    /// As `Own`, and there is more now: they are laid out again in that
+    /// ([`Core::widen_attachments`]).
+    Widens,
+}
+
 /// Taffy context of a text block.
 struct TextContext<P> {
     text: Arc<AttributedText>,
@@ -1796,11 +1813,11 @@ struct TextContext<P> {
     /// be with more room: one that is not later may be cut by a width that came
     /// from them ([`Core::update_attachments`]).
     attachments_fit: bool,
-    /// The width its style leaves its content box at most ([`own_limit`]) in
-    /// its last layout, while that cuts its attachments: once there is more,
-    /// they are laid out again ([`TextContext::widens`]). Infinite where
-    /// nothing or something else cuts them, `NAN` until they were.
-    cut_by: f32,
+    /// What cuts its attachments, where they do not fit in it.
+    cut: Cut,
+    /// The width its style left its content box at most in its last layout,
+    /// for [`Cut::Own`].
+    cut_limit: f32,
     /// New test metadata must be mounted even when the glyphs are unchanged.
     metadata_changed: bool,
     /// `text-pretty`: a short last line takes words from the lines above
@@ -1966,7 +1983,8 @@ impl<P> TextContext<P> {
             attachment_width: f32::NAN,
             attached_width: f32::NAN,
             attachments_fit: false,
-            cut_by: f32::INFINITY,
+            cut: Cut::Around,
+            cut_limit: 0.0,
             metadata_changed: false,
             pretty: None,
         }
@@ -1999,28 +2017,11 @@ impl<P> TextContext<P> {
             attachment_width: self.attachment_width,
             attached_width: self.attached_width,
             attachments_fit: self.attachments_fit,
-            cut_by: self.cut_by,
+            cut: Cut::Around,
+            cut_limit: 0.0,
             metadata_changed: false,
             pretty: self.pretty.as_ref().map(|_| Box::new(Pretty::new())),
         }
-    }
-
-    /// Whether its attachments, cut by `limit` of its style's before
-    /// ([`Self::cut_by`]), have more room now that it is laid out within
-    /// another: they are to be laid out in that then.
-    #[inline(never)]
-    fn widens(&mut self, limit: f32) -> bool {
-        // Not where it is no more than what they were laid out in, as after
-        // it got less and the text, narrower than that, stayed as it was.
-        let waits = self.cut_by.is_nan();
-        let more = limit > self.cut_by && limit > self.attachment_width;
-        self.cut_by = limit;
-        if more || waits {
-            self.cut_by = f32::NAN;
-            // As wide as they are where nothing cuts them now.
-            self.attachment_width = if limit.is_finite() { limit } else { f32::NAN };
-        }
-        more
     }
 
     /// Records that this text used a deferred estimate in `commit_seq`,
