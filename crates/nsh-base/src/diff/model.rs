@@ -511,13 +511,14 @@ fn align(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
     // Both sides must use the same ordering. Assign each distinct token
     // an id once so the pairwise comparisons only merge integers.
     let mut ids = FxHashMap::default();
+    let mut ranges = Vec::new();
     let ta: Vec<_> = a
         .iter()
-        .map(|line| content_tokens(line, &mut ids))
+        .map(|line| content_tokens(line, &mut ids, &mut ranges))
         .collect();
     let tb: Vec<_> = b
         .iter()
-        .map(|line| content_tokens(line, &mut ids))
+        .map(|line| content_tokens(line, &mut ids, &mut ranges))
         .collect();
     let width = m + 1;
     let mut score = vec![0.0_f32; (n + 1) * width];
@@ -566,7 +567,7 @@ fn align(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
 /// and suffix over the longer (ignoring indentation), which finds an edit in
 /// place, and the share of word tokens they have in common, which finds
 /// words moved.
-fn similarity(a: &str, b: &str, ta: &[usize], tb: &[usize]) -> f32 {
+fn similarity(a: &str, b: &str, ta: &[u32], tb: &[u32]) -> f32 {
     let (a, b) = (a.trim().as_bytes(), b.trim().as_bytes());
     if a == b {
         return 1.0;
@@ -607,16 +608,22 @@ fn similarity(a: &str, b: &str, ta: &[usize], tb: &[usize]) -> f32 {
 }
 
 /// A line's non-whitespace token ids in sorted order, including repeats.
-fn content_tokens<'a>(line: &'a str, ids: &mut FxHashMap<&'a str, usize>) -> Vec<usize> {
-    let mut tokens: Vec<_> = word_tokens(line)
-        .into_iter()
-        .map(|range| &line[range])
-        .filter(|token| !token.trim().is_empty())
-        .map(|token| {
-            let next = ids.len();
-            *ids.entry(token).or_insert(next)
-        })
-        .collect();
+/// `ranges` is scratch space the lines share, so only the ids stay.
+fn content_tokens<'a>(
+    line: &'a str,
+    ids: &mut FxHashMap<&'a str, u32>,
+    ranges: &mut Vec<Range<usize>>,
+) -> Vec<u32> {
+    ranges.clear();
+    push_word_tokens(line, ranges);
+    let mut tokens = Vec::with_capacity(ranges.len());
+    for range in ranges.iter() {
+        let token = &line[range.clone()];
+        if !token.trim().is_empty() {
+            let next = ids.len() as u32;
+            tokens.push(*ids.entry(token).or_insert(next));
+        }
+    }
     tokens.sort_unstable();
     tokens
 }
@@ -652,7 +659,13 @@ fn is_wide_script(c: char) -> bool {
 
 /// Words: runs of word graphemes, runs of whitespace, any other grapheme alone.
 fn word_tokens(line: &str) -> Vec<Range<usize>> {
-    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut out = Vec::new();
+    push_word_tokens(line, &mut out);
+    out
+}
+
+/// Adds the [`word_tokens`] of `line` to `out`, which is empty.
+fn push_word_tokens(line: &str, out: &mut Vec<Range<usize>>) {
     let mut last = Class::Other;
     let mut push = |at, end, c| {
         let class = class_of(c);
@@ -677,7 +690,6 @@ fn word_tokens(line: &str) -> Vec<Range<usize>> {
             );
         }
     }
-    out
 }
 
 fn grapheme_tokens(line: &str) -> Vec<Range<usize>> {
@@ -878,8 +890,8 @@ mod tests {
             similarity(
                 a,
                 b,
-                &content_tokens(a, &mut ids),
-                &content_tokens(b, &mut ids),
+                &content_tokens(a, &mut ids, &mut Vec::new()),
+                &content_tokens(b, &mut ids, &mut Vec::new()),
             )
         };
         // No common prefix or suffix. One x and one y are shared, even
