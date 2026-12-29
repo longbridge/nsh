@@ -211,6 +211,7 @@ WebView2 一边询问应用，一边就发出了导航的 `GET`。表单的 `POS
 `about:blank` 和内联 HTML（`html`）只要求 web view 被授予即可：`"webview": { "hosts": [] }`
 允许它们，但不允许任何远程页面。在原生 web view 中，`baseUrl` 让内联 HTML 获得该 URL 的源，
 所以基准 URL 需要与该地址的页面相同的授权：它的主机在 `hosts` 中。
+`javascript:` 地址从不加载，没有 `"capabilities"` 的应用也一样。
 应用自己提供的 URL scheme 的页面同样不需要主机：web view 可以显示
 [应用在其中打开的](./web-view-and-video.md#应用自带的页面)那个 scheme 的页面。
 
@@ -264,7 +265,7 @@ blob（`blob:null/…`），都不允许。各原生平台的检查方式相同�
 
 `"picker": true` 允许应用显示系统的照片选择器（[`Picker`](../modules/nsh.md#picker)）：由用户决定哪些内容交给应用。
 
-开启了 `nsh-extra` 的 [`Photos`](./nshm.md#photos) 的应用，也由它授予相册：读取最近的照片、它们的缩略图和照片本身。用户允许的范围对整个应用有效，所以由这项能力决定哪些代码能拿到照片。
+开启了 `nsh-extra` 的 [`Photos`](./nshm.md#photos) 的应用，也由它授予相册：读取最近的照片、它们的缩略图和照片本身，以及选择视频。用户允许的范围对整个应用有效，所以由这项能力决定哪些代码能拿到照片。
 
 ### `share`
 

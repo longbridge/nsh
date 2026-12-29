@@ -516,7 +516,9 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, layer: Option<Arc<Shade
 
 /// Hides the children the frames show instead of, in `window`, for an
 /// in-process picture of it ([`crate::synth::shot`]: `cacheDisplayInRect:`
-/// draws masked layers whole); the views to show again after.
+/// draws masked layers whole); the views to show again after, at an alpha
+/// of 1. They are made clear, not `setHidden`: AppKit takes the keyboard
+/// from a field in a view that hides, and does not give it back.
 #[cfg(feature = "dev")]
 pub(crate) fn hide_masked(
     window: &objc2_app_kit::NSWindow,
@@ -544,9 +546,9 @@ pub(crate) fn hide_masked(
         let host = host(&surface.0, &view, surface.1);
         if let Some(c) = host.container_view()
             && c.window().as_deref() == Some(window)
-            && !c.isHidden()
+            && c.alphaValue() > 0.0
         {
-            c.setHidden(true);
+            c.setAlphaValue(0.0);
             hidden.push(c);
         }
     }

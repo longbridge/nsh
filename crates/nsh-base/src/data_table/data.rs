@@ -102,6 +102,150 @@ impl Cell {
             self.write_to(out);
         }
     }
+
+    /// Writes one field of a tab-separated cell range and, while `html.len()`
+    /// stays within `limit`, its clipboard HTML `<td>` in a single pass.
+    /// Returns `false` as soon as the cell's HTML would exceed `limit`,
+    /// leaving TSV written in full. Callers wrap the table in
+    /// `<table style="white-space: pre-wrap;">`.
+    pub(crate) fn write_tsv_and_html(
+        &self,
+        tsv: &mut String,
+        html: &mut String,
+        limit: usize,
+    ) -> bool {
+        match self {
+            Cell::Empty => push_within(html, "<td></td>", limit),
+            Cell::Number(n) if n.is_nan() => push_within(html, "<td></td>", limit),
+            Cell::Number(n) => {
+                let start = tsv.len();
+                write_number(*n, tsv);
+                let num = &tsv[start..];
+                if "<td></td>".len().saturating_add(num.len()) > limit.saturating_sub(html.len()) {
+                    return false;
+                }
+                html.push_str("<td>");
+                html.push_str(num);
+                html.push_str("</td>");
+                true
+            }
+            Cell::Bool(b) => {
+                let word = if *b { "true" } else { "false" };
+                tsv.push_str(word);
+                push_within(
+                    html,
+                    if *b {
+                        "<td>true</td>"
+                    } else {
+                        "<td>false</td>"
+                    },
+                    limit,
+                )
+            }
+            Cell::Text(text) if text.is_empty() => push_within(html, "<td></td>", limit),
+            Cell::Text(text) => {
+                self.write_tsv(tsv);
+                // Every input byte emits at least one HTML byte, so bail before
+                // scanning large cells that already exceed the remaining budget.
+                if text.len().saturating_add("<td></td>".len()) > limit.saturating_sub(html.len()) {
+                    return false;
+                }
+                let bytes = text.as_bytes();
+                let (open, close, breaks) = if bytes.iter().any(|&b| matches!(b, b'\r' | b'\n')) {
+                    // Wrap in <p><span> so leading whitespace-only lines enter
+                    // inline context with OPT_PRESERVE_WS and trailing <br>
+                    // stays inside INLINE_PARENTS during clipboard parsing.
+                    ("<td><p><span>", "</span></p></td>", true)
+                } else if bytes.iter().all(|&b| matches!(b, b' ' | b'\t' | b'\x0c')) {
+                    // Wrap in <p> so tableCell's isEmptyCellElement rule does
+                    // not collapse whitespace-only text to an empty paragraph.
+                    ("<td><p>", "</p></td>", false)
+                } else {
+                    ("<td>", "</td>", false)
+                };
+                if text.len().saturating_add(open.len() + close.len())
+                    > limit.saturating_sub(html.len())
+                {
+                    return false;
+                }
+                html.push_str(open);
+                if !write_html_escaped(text, breaks, html, limit - close.len()) {
+                    return false;
+                }
+                html.push_str(close);
+                true
+            }
+        }
+    }
+}
+
+fn write_number(n: f64, out: &mut String) {
+    use std::fmt::Write as _;
+    if n.is_nan() {
+        return;
+    }
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        let _ = write!(out, "{}", n as i64);
+    } else {
+        let _ = write!(out, "{n}");
+    }
+}
+
+fn push_within(out: &mut String, s: &str, limit: usize) -> bool {
+    if s.len() > limit.saturating_sub(out.len()) {
+        return false;
+    }
+    out.push_str(s);
+    true
+}
+
+const HTML_BREAK: &str = r#"<br style="mso-data-placement:same-cell">"#;
+
+fn write_html_escaped(text: &str, breaks: bool, out: &mut String, limit: usize) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() > limit.saturating_sub(out.len()) {
+        return false;
+    }
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let (replacement, step) = match bytes[i] {
+            b'&' => ("&amp;", 1),
+            b'<' => ("&lt;", 1),
+            b'>' => ("&gt;", 1),
+            b'"' => ("&quot;", 1),
+            b'\r' if breaks => (
+                HTML_BREAK,
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                },
+            ),
+            b'\n' if breaks => (HTML_BREAK, 1),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let next_i = i + step;
+        let min_needed = (i - start)
+            .saturating_add(replacement.len())
+            .saturating_add(bytes.len() - next_i);
+        if min_needed > limit.saturating_sub(out.len()) {
+            return false;
+        }
+        out.push_str(&text[start..i]);
+        out.push_str(replacement);
+        i = next_i;
+        start = i;
+    }
+    let tail = &text[start..];
+    if tail.len() > limit.saturating_sub(out.len()) {
+        return false;
+    }
+    out.push_str(tail);
+    true
 }
 
 fn format_number(n: f64) -> String {
@@ -1061,5 +1205,140 @@ mod tests {
         assert_eq!(data.cell(0, "full", 0), &Cell::Number(4.0));
         assert_eq!(data.cell(0, "a", 0), &Cell::Number(5.0));
         assert_eq!(data.cell(0, "b", 0), &Cell::Number(3.0));
+    }
+
+    #[test]
+    fn write_tsv_and_html_encodes_values_whitespace_and_breaks() {
+        let encode = |cell: Cell| {
+            let (mut tsv, mut html) = (String::new(), String::new());
+            assert!(cell.write_tsv_and_html(&mut tsv, &mut html, usize::MAX));
+            (tsv, html)
+        };
+        assert_eq!(encode(Cell::Empty), ("".into(), "<td></td>".into()));
+        assert_eq!(
+            encode(Cell::Number(f64::NAN)),
+            ("".into(), "<td></td>".into())
+        );
+        assert_eq!(encode(Cell::Number(3.0)), ("3".into(), "<td>3</td>".into()));
+        assert_eq!(
+            encode(Cell::Number(-0.5)),
+            ("-0.5".into(), "<td>-0.5</td>".into())
+        );
+        assert_eq!(
+            encode(Cell::Bool(true)),
+            ("true".into(), "<td>true</td>".into())
+        );
+        assert_eq!(
+            encode(Cell::Bool(false)),
+            ("false".into(), "<td>false</td>".into())
+        );
+        assert_eq!(
+            encode(Cell::Text("".into())),
+            ("".into(), "<td></td>".into())
+        );
+        assert_eq!(
+            encode(Cell::Text("  a  b  ".into())),
+            ("  a  b  ".into(), "<td>  a  b  </td>".into())
+        );
+        assert_eq!(
+            encode(Cell::Text("   ".into())),
+            ("   ".into(), "<td><p>   </p></td>".into())
+        );
+        assert_eq!(
+            encode(Cell::Text("\t".into())),
+            ("\"\t\"".into(), "<td><p>\t</p></td>".into())
+        );
+        assert_eq!(
+            encode(Cell::Text("a\tb".into())),
+            ("\"a\tb\"".into(), "<td>a\tb</td>".into())
+        );
+        assert_eq!(
+            encode(Cell::Text("<a & \"b\">".into())),
+            (
+                "\"<a & \"\"b\"\">\"".into(),
+                "<td>&lt;a &amp; &quot;b&quot;&gt;</td>".into()
+            )
+        );
+        assert_eq!(
+            encode(Cell::Text("a\r\nb\rc\n".into())),
+            (
+                "\"a\r\nb\rc\n\"".into(),
+                concat!(
+                    "<td><p><span>",
+                    r#"a<br style="mso-data-placement:same-cell">"#,
+                    r#"b<br style="mso-data-placement:same-cell">"#,
+                    r#"c<br style="mso-data-placement:same-cell">"#,
+                    "</span></p></td>",
+                )
+                .into()
+            )
+        );
+        assert_eq!(
+            encode(Cell::Text("\n".into())),
+            (
+                "\"\n\"".into(),
+                r#"<td><p><span><br style="mso-data-placement:same-cell"></span></p></td>"#.into()
+            )
+        );
+        assert_eq!(
+            encode(Cell::Text("   \n   ".into())),
+            (
+                "\"   \n   \"".into(),
+                r#"<td><p><span>   <br style="mso-data-placement:same-cell">   </span></p></td>"#
+                    .into()
+            )
+        );
+        assert_eq!(
+            encode(Cell::Text("中文 & 🎉".into())),
+            ("中文 & 🎉".into(), "<td>中文 &amp; 🎉</td>".into())
+        );
+    }
+
+    #[test]
+    fn write_tsv_and_html_stops_at_byte_limit_inside_a_cell() {
+        let cases = [
+            (Cell::Empty, "", "<td></td>"),
+            (Cell::Number(f64::NAN), "", "<td></td>"),
+            (Cell::Number(1234.5), "1234.5", "<td>1234.5</td>"),
+            (Cell::Bool(true), "true", "<td>true</td>"),
+            (Cell::Bool(false), "false", "<td>false</td>"),
+            (Cell::Text("".into()), "", "<td></td>"),
+            (Cell::Text("plain".into()), "plain", "<td>plain</td>"),
+            (
+                Cell::Text("<a&b>".into()),
+                "<a&b>",
+                "<td>&lt;a&amp;b&gt;</td>",
+            ),
+            (
+                Cell::Text("x\ny".into()),
+                "\"x\ny\"",
+                r#"<td><p><span>x<br style="mso-data-placement:same-cell">y</span></p></td>"#,
+            ),
+        ];
+        for (cell, expected_tsv, expected_html) in cases {
+            let (mut tsv, mut html) = (String::new(), String::new());
+            assert!(cell.write_tsv_and_html(&mut tsv, &mut html, expected_html.len()));
+            assert_eq!(tsv, expected_tsv);
+            assert_eq!(html, expected_html);
+
+            let (mut tsv, mut html) = (String::new(), String::new());
+            assert!(!cell.write_tsv_and_html(&mut tsv, &mut html, expected_html.len() - 1));
+            assert_eq!(tsv, expected_tsv);
+            assert!(html.len() < expected_html.len());
+        }
+
+        // A 5 MB cell bails before writing any HTML bytes.
+        let huge = Cell::Text("abcd\n".repeat(1_040_000).into());
+        let (mut tsv, mut html) = (String::new(), String::new());
+        assert!(!huge.write_tsv_and_html(&mut tsv, &mut html, 1 << 20));
+        assert!(html.is_empty());
+        assert_eq!(tsv.len(), 5_200_002);
+
+        // 500 KB of line breaks (< 1 MiB raw) stops before expanding past 1 MiB.
+        let breaks = Cell::Text("\n".repeat(500_000).into());
+        let (mut tsv, mut html) = (String::new(), String::new());
+        assert!(!breaks.write_tsv_and_html(&mut tsv, &mut html, 1 << 20));
+        assert!(html.len() <= 1 << 20);
+        assert_eq!(tsv.len(), 500_002);
     }
 }
