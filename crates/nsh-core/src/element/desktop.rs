@@ -1744,7 +1744,8 @@ fn desktop_os() -> bool {
 ///
 /// [`effect`]: super::effect
 pub fn set_application_menu(items: impl Into<Option<Vec<MenuItem>>>) {
-    if !super::os().has_application_menu() {
+    // iOS shows it on an iPad.
+    if !desktop_os() && super::os() != Os::Ios {
         return;
     }
     let menus = super::view_menus();

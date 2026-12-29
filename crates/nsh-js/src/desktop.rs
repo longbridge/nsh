@@ -580,7 +580,8 @@ unsafe extern "C" fn set_application_menu(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    if !os(cx).has_application_menu() {
+    // iOS shows it on an iPad.
+    if !os(cx).is_desktop() && os(cx) != Os::Ios {
         return UNDEFINED;
     }
     let list = arg(argc, argv, 0);
