@@ -5443,6 +5443,38 @@ mod tests {
         );
     }
 
+    /// Tab goes through a horizontal scroll view laid out right to left
+    /// (`ViewProps::right_to_left`) from its right.
+    #[test]
+    fn tab_goes_through_a_right_to_left_scroll_view_from_its_right() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        let row = view(
+            &surface.root,
+            2,
+            ViewKind::Scroll,
+            rect(0.0, 0.0, 300.0, 40.0),
+        );
+        row.state_mut().scroll.as_mut().unwrap().horizontal = true;
+        for (id, x) in [(4, 200.0), (6, 100.0), (8, 0.0)] {
+            let stop = view(&row, id, ViewKind::View, rect(x, 0.0, 100.0, 40.0));
+            stop.state_mut().events.set(EventKind::Press, true);
+        }
+        let stops = || {
+            let mut stops = Vec::new();
+            collect_stops(&surface.root, None, &mut stops);
+            stops
+                .iter()
+                .map(|stop| match stop {
+                    TabStop::View(v) | TabStop::Link(v, _) => v.id(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(stops(), [8, 6, 4]);
+        row.state_mut().props.right_to_left = true;
+        assert_eq!(stops(), [4, 6, 8]);
+    }
+
     #[test]
     fn a_click_on_an_input_presses_only_the_input() {
         let surface = Surface::new(nsh_core::platform::Environment::default());

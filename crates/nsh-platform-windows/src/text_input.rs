@@ -414,21 +414,39 @@ pub(crate) fn configure_editor(e: &Editor) {
     // Without `IMF_IMEALWAYSSENDNOTIFY`, RichEdit suppresses `EN_CHANGE`
     // and `EN_SELCHANGE` while an IME composes undetermined text, leaving
     // `onCompositionChange` (and a rich editor's inline preedit) empty
-    // until commit. Clear `IMF_DUALFONT` (while keeping `IMF_AUTOFONT`
-    // so CJK fallback still binds its charset) so RichEdit does not split
-    // typed ASCII digits and letters into a separate Latin face/size.
-    let (lang, _) = e.send(EM_GETLANGOPTIONS, 0, 0);
-    e.send(
-        EM_SETLANGOPTIONS,
-        0,
-        ((lang.0 as u32 | IMF_IMEALWAYSSENDNOTIFY) & !IMF_DUALFONT) as isize,
-    );
+    // until commit.
+    set_lang_options(e, IMF_IMEALWAYSSENDNOTIFY, IMF_DUALFONT);
     e.send(
         EM_SETTYPOGRAPHYOPTIONS,
         TO_ADVANCEDTYPOGRAPHY as usize,
         TO_ADVANCEDTYPOGRAPHY as isize,
     );
     e.take_notes();
+}
+
+/// Turns RichEdit's language options `on` and `off`, leaving the others.
+pub(crate) fn set_lang_options(e: &Editor, on: u32, off: u32) {
+    let (options, _) = e.send(EM_GETLANGOPTIONS, 0, 0);
+    let options = options.0 as u32;
+    let want = (options | on) & !off;
+    if want != options {
+        e.send(EM_SETLANGOPTIONS, 0, want as isize);
+    }
+}
+
+/// The language option that keeps the Latin text an input method inserts
+/// through the Text Services Framework (Microsoft Pinyin's composition, or the
+/// letters it commits as they are) in `family`, a field's font: `IMF_DUALFONT`
+/// or none.
+///
+/// `IMF_AUTOFONT` binds such text to the keyboard's language: letters in a
+/// Consolas field became Microsoft YaHei, and so did those typed after them
+/// without the input method (#3956). With `IMF_DUALFONT` ASCII keeps the Latin
+/// face, and Chinese still gets a font with its glyphs. A face with CJK glyphs
+/// of its own is the East Asian one of the two fonts instead, and RichEdit can
+/// take Calibri for its Latin (#6323): it goes without the option.
+pub(crate) fn latin_font_option(family: &crate::text::ResolvedFamily) -> u32 {
+    if family.has_cjk() { 0 } else { IMF_DUALFONT }
 }
 
 /// Creates and configures a windowless RichEdit control with `bits`.
@@ -1478,16 +1496,12 @@ impl InputState {
             self.applied_lcid.set(target_lcid);
             self.pending_inserted.set(None);
         }
-        let (options, _) = e.send(EM_GETLANGOPTIONS, 0, 0);
-        let flags = IMF_SPELLCHECKING | IMF_TKBPREDICTION;
-        let want = if spell {
-            options.0 as u32 | flags
-        } else {
-            options.0 as u32 & !flags
-        };
-        if want != options.0 as u32 {
-            e.send(EM_SETLANGOPTIONS, 0, want as isize);
+        let mut options = latin_font_option(resolved);
+        if spell {
+            options |= IMF_SPELLCHECKING | IMF_TKBPREDICTION;
         }
+        let managed = IMF_SPELLCHECKING | IMF_TKBPREDICTION | IMF_DUALFONT;
+        set_lang_options(e, options, managed & !options);
         self.update_client_on(e);
         // The default format may have reset every run's face.
         let had_fallback = !self.fallback_faces.borrow().is_empty();
@@ -9294,6 +9308,153 @@ mod tests {
         }
         // SAFETY: the layout this thread had.
         let _ = unsafe { ActivateKeyboardLayout(before, ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0)) };
+    }
+
+    /// Text an input method inserts through the Text Services Framework, as
+    /// Microsoft Pinyin does, on this thread's focused field.
+    #[windows::core::implement(windows::Win32::UI::TextServices::ITfEditSession)]
+    struct InsertText {
+        context: windows::Win32::UI::TextServices::ITfContext,
+        text: Vec<u16>,
+    }
+
+    impl windows::Win32::UI::TextServices::ITfEditSession_Impl for InsertText_Impl {
+        fn DoEditSession(&self, cookie: u32) -> windows::core::Result<()> {
+            use windows::{
+                Win32::UI::TextServices::{
+                    INSERT_TEXT_AT_SELECTION_FLAGS, ITfInsertAtSelection, TF_ANCHOR_END,
+                    TF_SELECTION,
+                },
+                core::Interface,
+            };
+            let insert: ITfInsertAtSelection = self.context.cast()?;
+            // SAFETY: COM calls in the edit session of `cookie`; the range the
+            // selection holds is released once, after its use.
+            unsafe {
+                let range = insert.InsertTextAtSelection(
+                    cookie,
+                    INSERT_TEXT_AT_SELECTION_FLAGS(0),
+                    &self.text,
+                )?;
+                range.Collapse(cookie, TF_ANCHOR_END)?;
+                let mut selection = [TF_SELECTION {
+                    range: std::mem::ManuallyDrop::new(Some(range)),
+                    style: Default::default(),
+                }];
+                let set = self.context.SetSelection(cookie, &selection);
+                std::mem::ManuallyDrop::drop(&mut selection[0].range);
+                set
+            }
+        }
+    }
+
+    fn insert_as_input_method(text: &str) {
+        use windows::Win32::{
+            System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+            UI::TextServices::{
+                CLSID_TF_ThreadMgr, ITfEditSession, ITfThreadMgr, TF_ES_READWRITE, TF_ES_SYNC,
+            },
+        };
+        // SAFETY: COM calls on this thread's live objects.
+        unsafe {
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)
+                    .expect("text services");
+            let client = manager.Activate().expect("a text services client");
+            let context = manager
+                .GetFocus()
+                .and_then(|document| document.GetTop())
+                .expect("the focused field's text services document");
+            let session: ITfEditSession = InsertText {
+                context: context.clone(),
+                text: text.encode_utf16().collect(),
+            }
+            .into();
+            context
+                .RequestEditSession(client, &session, TF_ES_READWRITE | TF_ES_SYNC)
+                .and_then(|session| session.ok())
+                .expect("the text is inserted");
+            manager.Deactivate().expect("Deactivate");
+        }
+    }
+
+    /// #3956, #6323: under a Chinese keyboard RichEdit gave letters inserted by
+    /// the input method, and the letters typed after them, Microsoft YaHei in a
+    /// Latin field. `WM_CHAR` alone does not show it. A process of its own: the
+    /// keyboard and the focused text services document belong to the thread.
+    #[test]
+    fn latin_from_an_input_method_keeps_the_face() {
+        use windows::{
+            Win32::UI::Input::KeyboardAndMouse::{KLF_ACTIVATE, LoadKeyboardLayoutW},
+            core::w,
+        };
+        if run_in_own_process(
+            "NSH_INPUT_METHOD_FACE_ALONE",
+            "text_input::tests::latin_from_an_input_method_keeps_the_face",
+        ) {
+            return;
+        }
+        // SAFETY: this process runs this test alone.
+        unsafe { LoadKeyboardLayoutW(w!("00000804"), KLF_ACTIVATE) }
+            .expect("Chinese (PRC) keyboard layout");
+        // A real window: text services follow a window's focus.
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let mut id = 6323;
+        for family in [
+            "Consolas",
+            "Cascadia Mono",
+            "Segoe UI",
+            "Microsoft YaHei UI",
+        ] {
+            let resolved = crate::text::resolve_family(Some(family), 400, false);
+            if resolved.gdi_name != family {
+                eprintln!("{family} is not installed: skipped");
+                continue;
+            }
+            let latin = family != "Microsoft YaHei UI";
+            assert_eq!(resolved.has_cjk(), !latin, "{family}");
+            let chinese: Vec<u16> = "你好".encode_utf16().collect();
+            let has_fallback =
+                !crate::text::fallback_faces(&chinese, &resolved, 400, false, "").is_empty();
+            for start in ["", "ab", "测试 12"] {
+                if !latin && start != "测试 12" {
+                    // A run without Chinese still moves to Microsoft YaHei.
+                    continue;
+                }
+                id += 1;
+                let (view, input, _) = make_input_with_family(&surface, id, family, start);
+                view.insert_before(&surface.root, None);
+                set_focus(&surface, Some(&view));
+                let mut text = start.to_owned();
+                for (typed, by_input_method) in
+                    [("iimm", true), ("34", false), ("你好", true), ("ok", true)]
+                {
+                    // Reading a face below selects its character.
+                    let end = text.encode_utf16().count();
+                    input.send(EM_SETSEL, end, end as isize);
+                    if by_input_method {
+                        insert_as_input_method(typed);
+                        process(&surface, &view, &input);
+                    } else {
+                        char_input(&surface, typed);
+                    }
+                    text.push_str(typed);
+                    assert_eq!(input.text(), text);
+                    // After every step: Chinese in the field resets the faces.
+                    for (at, c) in text.chars().enumerate() {
+                        let face = selection_face_at(&input, at);
+                        if c.is_ascii() || !latin {
+                            assert_eq!(face, family, "{c:?} at {at} of {text:?}");
+                        } else if has_fallback {
+                            assert_ne!(face, family, "{c:?} at {at} of {text:?}");
+                        }
+                    }
+                }
+                set_focus(&surface, None);
+            }
+        }
+        destroyed(&surface);
     }
 
     #[test]

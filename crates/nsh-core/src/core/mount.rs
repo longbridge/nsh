@@ -343,12 +343,13 @@ impl<M: TextEngine> Core<M> {
         // A list in its parent's viewport is a plain view clipping its
         // cells (`Node::mounted_view_style`), with no scroll view's config.
         let parent_list = node.list.as_ref().is_some_and(|l| l.parent);
+        let rare = node.rare();
         let mut flags = 0;
         if !node.view_style.is_default()
-            || node.rare().elevation != Points::ZERO
-            || node.rare().backdrop_material != crate::BackdropMaterial::default()
-            || node.rare().macos_backdrop.is_some()
-            || node.rare().windows_backdrop.is_some()
+            || rare.elevation != Points::ZERO
+            || rare.backdrop_material != crate::BackdropMaterial::default()
+            || rare.macos_backdrop.is_some()
+            || rare.windows_backdrop.is_some()
             || parent_list
             || node.spare
             || node.hidden_in_text
@@ -363,12 +364,7 @@ impl<M: TextEngine> Core<M> {
         if kind == Kind::Text {
             flags |= dirty::TEXT_MOUNT;
         }
-        if node
-            .rare()
-            .image
-            .as_ref()
-            .is_some_and(|i| i.source.is_some())
-        {
+        if rare.image.as_ref().is_some_and(|i| i.source.is_some()) {
             flags |= dirty::IMAGE;
         }
         if let Some(scroll) = &node.scroll
@@ -382,19 +378,10 @@ impl<M: TextEngine> Core<M> {
                 flags |= dirty::REFRESHING;
             }
         }
-        if !node.rare().animated.is_empty()
-            || node
-                .rare()
-                .drawing
-                .as_ref()
-                .is_some_and(|d| !d.slots.is_empty())
-            || node
-                .rare()
-                .component
-                .as_ref()
-                .is_some_and(|c| !c.slots.is_empty())
-            || node
-                .rare()
+        if !rare.animated.is_empty()
+            || rare.drawing.as_ref().is_some_and(|d| !d.slots.is_empty())
+            || rare.component.as_ref().is_some_and(|c| !c.slots.is_empty())
+            || rare
                 .shader
                 .as_ref()
                 .and_then(|s| s.layer.as_ref())
@@ -402,18 +389,13 @@ impl<M: TextEngine> Core<M> {
         {
             flags |= dirty::ANIMATION;
         }
-        if node.rare().drawing.is_some() {
+        if rare.drawing.is_some() {
             flags |= dirty::CANVAS;
         }
-        if node
-            .rare()
-            .shader
-            .as_ref()
-            .is_some_and(|s| s.layer.is_some())
-        {
+        if rare.shader.as_ref().is_some_and(|s| s.layer.is_some()) {
             flags |= dirty::SHADER;
         }
-        if !node.rare().gestures.is_empty() {
+        if !rare.gestures.is_empty() {
             flags |= dirty::PAN;
         }
         // What its classes and styles say of `pointer-events` was worked out
@@ -422,12 +404,19 @@ impl<M: TextEngine> Core<M> {
             || node.class_pointer != crate::props::PointerEvents::Auto
             || node.spare
             || node.hidden_in_text
-            || node.list.as_ref().is_some_and(|l| l.parent)
+            || parent_list
             || node.has_overlay_props()
             || node.content_from_right()
-            || node.rare().selection_margins != (Points::ZERO, Points::ZERO)
+            || rare.selection_margins != (Points::ZERO, Points::ZERO)
         {
             flags |= dirty::VIEW_PROPS;
+        }
+        // Left to right, with no `direction` anywhere, there is none to tell.
+        if style::TELLS_DIRECTION && (self.directed || node.rtl) {
+            node.prop_bits &= !prop_bit::TOLD_DIRECTION;
+            if node.told_direction(self.directed).0.is_some() {
+                flags |= dirty::DIRECTION;
+            }
         }
         match kind {
             Kind::Screen => flags |= dirty::SCREEN,
@@ -553,6 +542,31 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Tells the platform which way `keys` are laid out, in one item: each
+    /// item costs every pass over the batch.
+    #[inline(never)]
+    fn emit_directions(&mut self, keys: &[Key]) {
+        let mut told = Vec::with_capacity(keys.len());
+        for &key in keys {
+            // Not one released since, with a text it was in.
+            let Some(node) = self.nodes.get_mut(key as usize) else {
+                continue;
+            };
+            let (rtl, from_left) = node.told_direction(self.directed);
+            let was = node.prop_bits & prop_bit::TOLD_DIRECTION != 0;
+            node.prop_bits &= !prop_bit::TOLD_DIRECTION;
+            if rtl.is_some() {
+                node.prop_bits |= prop_bit::TOLD_DIRECTION;
+            } else if !was {
+                continue;
+            }
+            told.push((node.id, rtl, from_left));
+        }
+        if !told.is_empty() {
+            self.mount.push(MountItem::Directions(told));
+        }
+    }
+
     pub(super) fn emit_screen_config(&mut self, key: Key) {
         if let Some(config) = self.screen_config(key) {
             self.mount.push(MountItem::ScreenConfig {
@@ -564,7 +578,11 @@ impl<M: TextEngine> Core<M> {
 
     pub(super) fn flush_dirty_once(&mut self) {
         let mut queue = std::mem::take(&mut self.queue);
-        for &key in &queue {
+        // Those whose direction is told once all are seen, moved to its front.
+        let mut directed = 0;
+        let keys = std::cell::Cell::from_mut(&mut queue[..]).as_slice_of_cells();
+        for at in keys {
+            let key = at.get();
             let Some(node) = self.nodes.get_mut(key as usize) else {
                 continue;
             };
@@ -773,6 +791,10 @@ impl<M: TextEngine> Core<M> {
                     .and_then(|p| p.accessibility.label.clone());
                 self.mount.push(MountItem::AccessibilityLabel { id, label });
             }
+            if flags & dirty::DIRECTION != 0 {
+                keys[directed].set(key);
+                directed += 1;
+            }
             if flags & dirty::SCREEN != 0 {
                 self.emit_screen_config(key);
             }
@@ -913,9 +935,16 @@ impl<M: TextEngine> Core<M> {
                 self.queue_text(key);
             }
         }
+        if directed > 0 {
+            self.emit_directions(&queue[..directed]);
+        }
         queue.clear();
-        // Keep the allocation (unless flushing queued more).
+        // Keep the allocation (unless flushing queued more), but not a whole
+        // page's: it would lie there through the layout and after.
         if self.queue.is_empty() {
+            if queue.capacity() > 256 {
+                queue.shrink_to(64);
+            }
             self.queue = queue;
         }
     }
