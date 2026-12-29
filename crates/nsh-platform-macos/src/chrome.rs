@@ -1253,6 +1253,21 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::Restart => crate::app::restart_app(),
         DesktopCommand::SetMenu(items) => set_menu(surface, items.clone()),
         DesktopCommand::SetMenuLabels(labels) => relabel(surface, labels),
+        // A background test can have no AppKit key window. Keep the action
+        // on its own responder chain even then, as the test keyboard does.
+        #[cfg(feature = "dev")]
+        DesktopCommand::PerformMenuRole(
+            role @ (MenuRole::Copy | MenuRole::Cut | MenuRole::Paste),
+        ) if surface.testing() => {
+            let action = role_action(*role);
+            if let Some(window) = crate::window::key_window(surface)
+                && let Some(responder) = crate::popup::focus_window(&window).firstResponder()
+                && !crate::text_input::secure_clipboard(&responder, action)
+            {
+                // SAFETY: a standard editing action with no sender.
+                unsafe { responder.tryToPerform_with(action, None) };
+            }
+        }
         DesktopCommand::PerformMenuRole(role) => perform(*role),
         // The menu bar is the system's.
         DesktopCommand::SetMenuBar(_) => {}

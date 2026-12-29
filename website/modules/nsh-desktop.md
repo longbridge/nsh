@@ -34,7 +34,7 @@ use nsh_core::{
 };
 ```
 
-In the AppKit and Win32 backends, the menus NSH builds and role items without an explicit label follow the language selected by `nsh/i18n`, including changes while the app runs. Built-in menu translations cover English, Japanese, Simplified Chinese, Traditional Chinese, Korean, Spanish, French, German, Portuguese, Russian and Italian; other languages fall back to English. An item's own `label` always takes precedence.
+On the desktop, the menus NSH builds and role items without an explicit label follow the language selected by `nsh/i18n`, including changes while the app runs. Built-in menu translations cover English, Japanese, Simplified Chinese, Traditional Chinese, Korean, Spanish, French, German, Portuguese, Russian and Italian; other languages fall back to English. An item's own `label` always takes precedence.
 
 ## isAvailable
 
@@ -500,6 +500,10 @@ the system ending the app (the user logging out, the machine shutting down) runs
 applies to standalone apps on macOS, Windows and Linux; a GPUI app that owns the window gets the request as
 `CloseRequest::Quit`.
 
+On macOS, a script that asks the app to quit (`osascript -e 'quit app "Notes"'`) waits for the app's answer as well. It
+succeeds once the app quits, and reports that the user canceled when the app calls `Application.cancelQuitRequest()` or
+has not answered after 110 seconds.
+
 Standalone macOS, Windows and Linux apps can include the system's requests in the same confirmation:
 
 ```tsx
@@ -630,7 +634,7 @@ NSH takes opened files only for an app that declares file types.
 | macOS | `CFBundleDocumentTypes` in `Info.plist`; Launch Services opens the app, or hands the files to the one that runs |
 | iOS, Mac Catalyst | `CFBundleDocumentTypes` in `Info.plist` (by `contentTypes`); the system hands the app a copy of the file |
 | Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts: a ProgID per type, listed in each extension's `OpenWithProgids`; an [MSIX](../docs/packaging.md#msix) package's manifest (`windows.fileTypeAssociation`). A second launch with files hands them to the running app |
-| Linux | `MimeType` of the desktop entry, with `Exec … %U`; the app runs once and a second launch hands its files to the running app |
+| Linux | `MimeType` of the desktop entry, with `Exec … %U`; an application that opens the type already stays its default. The app runs once and a second launch hands its files to the running app |
 | Android | The share sheet and Open with (a file manager, a mail app's attachments, Downloads): `SEND` and `SEND_MULTIPLE` intent filters and a `VIEW` filter of `content:` URIs for the `mimeTypes`; a type with only `extensions` is not listed. `AppActivity` copies each shared or opened stream into the app's cache and hands the app the copy's path |
 | Web | Not declared; `fileTypes` is left out of its packages |
 

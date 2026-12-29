@@ -2122,6 +2122,12 @@ impl DialogField {
         );
         if let Some(e) = &editor {
             crate::text_input::configure_editor(e);
+            let family = crate::text::resolve_family(None, 400, false);
+            crate::text_input::set_lang_options(
+                e,
+                crate::text_input::latin_font_option(&family),
+                0,
+            );
             e.show_in(shown_hwnd(surface, window));
         } else {
             log::error!("windows: no RichEdit for alert dialog input");
