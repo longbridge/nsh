@@ -44,6 +44,14 @@ pub(super) struct UiScaleState {
 }
 
 impl<M: TextEngine> Core<M> {
+    /// Once `stop` is set, the core typesets no more texts, so that a commit
+    /// under way ends sooner. What it lays out from then on is not to be
+    /// shown.
+    #[doc(hidden)]
+    pub fn set_stop_flag(&mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.text_engine.set_stop_flag(stop);
+    }
+
     /// Draws the surface `scale` times larger than the platform's points
     /// (1.0: as large), as a desktop app's interface zoom does: text,
     /// spacing, sizes, radii, borders, shadows, images and icons grow
