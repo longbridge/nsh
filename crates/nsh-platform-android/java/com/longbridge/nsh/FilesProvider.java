@@ -77,7 +77,7 @@ public final class FilesProvider extends ContentProvider {
                 .build();
     }
 
-    /** The parameters of a file made once it is opened: the key of its maker, and the bytes it will have. */
+    /** The parameters of a file made once it is opened: its key in {@link LateFiles}, and the bytes it will have. */
     private static final String LATE = "late";
     private static final String LATE_SIZE = "size";
 
@@ -99,9 +99,10 @@ public final class FilesProvider extends ContentProvider {
         }
     }
 
-    /** Whether the file of {@code uri} is still to be made. */
+    /** Whether the file of {@code uri} is still to be made, or being made. */
     private static boolean isLate(Uri uri, File file) {
-        return !file.isFile() && number(uri, LATE) != null;
+        Long late = number(uri, LATE);
+        return late != null && !LateFiles.isMade(late, file);
     }
 
     /** The MIME type of the file at {@code path}, its extension's, else
@@ -159,7 +160,7 @@ public final class FilesProvider extends ContentProvider {
         File file = fileFor(uri);
         if (file != null && isLate(uri, file)) {
             // The other app waits on this thread; the app's own main thread would hold up what makes the file.
-            if (Looper.getMainLooper().isCurrentThread() || !Activities.nativeMake(number(uri, LATE))) {
+            if (Looper.getMainLooper().isCurrentThread() || !LateFiles.make(number(uri, LATE), file)) {
                 throw new FileNotFoundException(uri.toString());
             }
         }

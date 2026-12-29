@@ -98,7 +98,19 @@ final class Activities {
         File file = new File(path);
         android.net.Uri uri = FilesProvider.uriFor(context, file);
         if (uri == null) return new Object[0];
-        if (late != 0) uri = FilesProvider.lateUri(uri, late, size);
+        if (late != 0) {
+            uri = FilesProvider.lateUri(uri, late, size);
+            // The provider asks with the file the URI names.
+            LateFiles.add(late, new File(uri.getLastPathSegment()), () -> {
+                boolean made = nativeMake(late);
+                if (made) nativeForget(late);
+                return made;
+            });
+            main.postDelayed(() -> {
+                LateFiles.forget(late);
+                nativeForget(late);
+            }, LATE_LIFETIME_MS);
+        }
         return new Object[] {uri, FilesProvider.typeOf(context, file)};
     }
 
@@ -120,8 +132,14 @@ final class Activities {
     /** Answers Rust's request {@code key}: the result's code and data, or an error ({@code reason}, {@code message}). */
     private static native void nativeResult(long key, int code, Intent data, String reason, String message);
 
+    /** How long another app may have a file made that is made once it is opened: it can come back to what was shared. */
+    private static final long LATE_LIFETIME_MS = 60 * 60 * 1000;
+
     /** Makes the file of maker {@code key} ({@link #contentUri}), waiting for it: whether it is at its path now. */
-    static native boolean nativeMake(long key);
+    private static native boolean nativeMake(long key);
+
+    /** Lets go of maker {@code key}, once it made its file or its time is up. */
+    private static native void nativeForget(long key);
 
     /**
      * {@code activity}'s {@link Results}, added when it has none; {@code null} once the activity saved its state (the

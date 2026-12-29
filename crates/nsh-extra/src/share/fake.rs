@@ -61,6 +61,10 @@ impl ShareBackend for FakeShare {
         self.sheets().answer != Answer::None
     }
 
+    fn late_files(&self) -> bool {
+        true
+    }
+
     fn show(&self, request: ShareRequest) -> ShareFuture {
         let sheet = ShareSheet::new(request);
         let answer = {

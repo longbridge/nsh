@@ -99,6 +99,47 @@ fn files_of_one_kind_share_its_type() {
 }
 
 #[test]
+fn a_late_file_is_made_once_and_never_left_half() {
+    use std::sync::{Barrier, atomic::AtomicUsize};
+
+    let dir = std::env::temp_dir().join(format!("nsh-late-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("report.txt");
+    let runs = Arc::new(AtomicUsize::new(0));
+    let file = LateFile::new(&path, {
+        let (path, runs) = (path.clone(), runs.clone());
+        move || {
+            std::fs::write(&path, "half").unwrap();
+            match runs.fetch_add(1, Ordering::SeqCst) {
+                0 => return false,
+                1 => panic!("the maker went wrong"),
+                _ => {}
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::fs::write(&path, "half and half").unwrap();
+            true
+        }
+    });
+    for _ in 0..2 {
+        assert!(!file.make());
+        assert!(!path.exists(), "a half file stays");
+    }
+    // Two targets at once wait for the same file.
+    let start = Barrier::new(2);
+    std::thread::scope(|threads| {
+        for _ in 0..2 {
+            threads.spawn(|| {
+                start.wait();
+                assert!(file.clone().make());
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "half and half");
+            });
+        }
+    });
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_host_receives_checked_shares_and_answers_each_once() {
     use std::{
         pin::pin,
@@ -106,11 +147,18 @@ fn a_host_receives_checked_shares_and_answers_each_once() {
         task::{Context, Poll, Waker},
     };
 
-    struct Host(mpsc::Sender<(ShareRequest, oneshot::Sender<Answered>)>);
+    struct Host(
+        mpsc::Sender<(ShareRequest, oneshot::Sender<Answered>)>,
+        bool,
+    );
 
     impl ShareBackend for Host {
         fn available(&self) -> bool {
             true
+        }
+
+        fn late_files(&self) -> bool {
+            self.1
         }
 
         fn show(&self, request: ShareRequest) -> ShareFuture {
@@ -121,8 +169,34 @@ fn a_host_receives_checked_shares_and_answers_each_once() {
     }
 
     let (tx, rx) = mpsc::channel();
-    set_backend(Some(Arc::new(Host(tx))));
     let mut cx = Context::from_waker(Waker::noop());
+
+    // A host that knows no files made later is not handed a share without
+    // them: the share fails. One that takes them gets all it needs.
+    let late = || {
+        let file = LateFile::new(absolute_path("late.pdf"), || false).size(7);
+        ShareRequest::new().text("a report").late_file(file)
+    };
+    set_backend(Some(Arc::new(Host(tx.clone(), false))));
+    assert!(matches!(
+        pin!(show(late())).poll(&mut cx),
+        Poll::Ready(Err(error)) if error.code.as_deref() == Some(codes::UNAVAILABLE)
+    ));
+    assert!(rx.try_recv().is_err());
+    set_backend(Some(Arc::new(Host(tx.clone(), true))));
+    {
+        let mut shown = pin!(show(late()));
+        assert!(shown.as_mut().poll(&mut cx).is_pending());
+        let (request, _reply) = rx.try_recv().unwrap();
+        let [file] = request.late_files.as_slice() else {
+            panic!("the host gets the file: {request:?}");
+        };
+        assert_eq!(file.path(), absolute_path("late.pdf"));
+        assert_eq!(file.expected_size(), Some(7));
+        assert!(!file.make());
+    }
+
+    set_backend(Some(Arc::new(Host(tx, false))));
     assert_eq!(pin!(available()).poll(&mut cx), Poll::Ready(true));
     let mut first = pin!(show(ShareRequest::new().text("first").title("")));
     assert!(first.as_mut().poll(&mut cx).is_pending());

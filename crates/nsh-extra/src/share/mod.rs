@@ -77,7 +77,7 @@ mod winrt;
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{
         Arc, LazyLock, Mutex, MutexGuard, RwLock,
@@ -148,21 +148,24 @@ pub struct LateFile {
     path: PathBuf,
     size: Option<u64>,
     make: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Whether it is made, held while it is.
+    made: Arc<Mutex<bool>>,
 }
 
 impl LateFile {
     /// A file at `path` (absolute, in a directory that exists), which `make`
     /// writes: the whole file is at `path` when it returns `true`, and
     /// `false` fails the target. `make` runs on a thread of the system that
-    /// may block, never the main one; a target may read the file several
-    /// times, also at once, so `make` writes it the first time and gives the
-    /// same answer afterwards. On Android a target may read it after the
-    /// share was answered, up to an hour later.
+    /// may block, never the main one, and once however many targets read the
+    /// file; only after `false`, which deletes what was written, one that
+    /// reads it again runs it again. On Android a target may read it after
+    /// the share was answered, up to an hour later.
     pub fn new(path: impl Into<PathBuf>, make: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         Self {
             path: path.into(),
             size: None,
             make: Arc::new(make),
+            made: Arc::default(),
         }
     }
 
@@ -170,6 +173,33 @@ impl LateFile {
     pub fn size(mut self, bytes: u64) -> Self {
         self.size = Some(bytes);
         self
+    }
+
+    /// Where the file is once it is made.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The bytes it will have, if the app told ([`Self::size`]).
+    pub fn expected_size(&self) -> Option<u64> {
+        self.size
+    }
+
+    /// Makes the file, for a [`ShareBackend`] whose target reads it: whether
+    /// the whole of it is at [`Self::path`] now. Waits for it, also for one
+    /// another thread makes, so it is not for the main thread or the
+    /// engine's.
+    pub fn make(&self) -> bool {
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if !*made {
+            let make = std::panic::AssertUnwindSafe(|| (self.make)());
+            *made = std::panic::catch_unwind(make).unwrap_or(false) && self.path.is_file();
+            if !*made {
+                // No target takes the half for the whole.
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+        *made
     }
 }
 
@@ -207,8 +237,9 @@ pub struct ShareRequest {
     /// Local files to share, by absolute path.
     pub files: Vec<PathBuf>,
     /// Files made only once the target the user chose reads them, shared
-    /// after [`Self::files`] (iOS and Android; elsewhere a share with one
-    /// fails with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`).
+    /// after [`Self::files`] (iOS, Android and a [`ShareBackend`] that takes
+    /// them; elsewhere a share with one fails with
+    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`).
     pub late_files: Vec<LateFile>,
     /// The view the share sheet points at where it shows as a popover
     /// (iPad, macOS); `None`: the middle of the window.
@@ -629,6 +660,14 @@ pub trait ShareBackend: Send + Sync {
     /// [`ShareError::unavailable`] without asking the host to present one.
     fn available(&self) -> bool;
 
+    /// Whether this host shares [`ShareRequest::late_files`], with
+    /// [`LateFile::make`] once a target reads one. If false, the default,
+    /// [`show`] fails with [`ShareError::unavailable`] for a request with
+    /// one, without asking the host to present it.
+    fn late_files(&self) -> bool {
+        false
+    }
+
     /// Presents a checked request without blocking the engine. Resolve with
     /// [`ShareOutcome::dismissed`] when the user cancels. A later share in
     /// the same engine dismisses this one and drops its pending future.
@@ -694,12 +733,16 @@ pub async fn show(request: ShareRequest) -> Result<ShareOutcome, ShareError> {
         return Err(ShareError::denied());
     }
     request.check().map_err(ShareError::failed)?;
-    if cfg!(not(any(target_os = "ios", target_os = "android")))
-        && !request.late_files.is_empty()
-        && backend().is_none()
-    {
+    // Keep the host alive until it answers, even if a new one takes over.
+    let host = backend();
+    let late_files = match &host {
+        // One that shows nothing says so below.
+        Some(host) => !host.available() || host.late_files(),
+        None => cfg!(any(target_os = "ios", target_os = "android")),
+    };
+    if !late_files && !request.late_files.is_empty() {
         return Err(ShareError::unavailable(
-            "share: this platform shares no file that is made later",
+            "share: no file that is made later is shared here",
         ));
     }
     let owner = nsh_core::element::engine_id();
@@ -710,8 +753,6 @@ pub async fn show(request: ShareRequest) -> Result<ShareOutcome, ShareError> {
     if let Some(earlier) = earlier {
         earlier.send(Ok(ShareOutcome::dismissed()));
     }
-    // Keep the host alive until it answers, even if a new one takes over.
-    let host = backend();
     match &host {
         Some(host) if host.available() => {
             let _open = HostShare(reply);

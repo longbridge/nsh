@@ -45,7 +45,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicI64, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 use jni::{
@@ -113,12 +112,19 @@ static NEXT: AtomicI64 = AtomicI64::new(1);
 /// What writes a file another app opens, and whether it could.
 type Make = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// The makers of [`late_content_uri`]'s files, by key, and since when.
-static LATE: Mutex<Option<FxHashMap<i64, (Instant, Make)>>> = Mutex::new(None);
+/// The makers of [`late_content_uri`]'s files, by key, until they made them
+/// or `Activities.java` lets go of them.
+static LATE: Mutex<Option<FxHashMap<i64, Make>>> = Mutex::new(None);
 
-/// How long another app may open a file made later: it can come back to
-/// what was shared with it.
-const LATE_LIFETIME: Duration = Duration::from_secs(60 * 60);
+/// Drops the maker of `key`, outside the lock: it may own anything.
+fn forget_late(key: i64) {
+    let make = LATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|late| late.remove(&key));
+    drop(make);
+}
 
 /// Starts `intent` from the activity in front and resolves with what it
 /// answers, once it does (the user going back answers
@@ -255,10 +261,13 @@ pub fn content_uri(env: &mut JNIEnv<'_>, path: &Path) -> Result<Option<ContentUr
 
 /// [`content_uri`] of a file that is made once another app opens it: `make`
 /// then writes the whole file to `path` and returns `true`, or `false` when
-/// it cannot, which fails the other app's open. It runs on a thread the
-/// other app waits on, never the main one, maybe several times and at once,
-/// for an hour from now. `size` is what an app that asks before it opens is
-/// told. Any thread.
+/// it cannot, which fails the other app's open. No app reads what is at
+/// `path` before that: `make` runs once however many open the file at once,
+/// and again only for one that opens it after a failure, with what was
+/// written deleted. It runs on a thread the other app waits on, never the
+/// main one, and is dropped once it returned `true`, or an hour from now; an
+/// app that opens the file after that gets it if it was made. `size` is what
+/// an app that asks before it opens is told. Any thread.
 pub fn late_content_uri(
     env: &mut JNIEnv<'_>,
     path: &Path,
@@ -266,17 +275,13 @@ pub fn late_content_uri(
     make: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Result<Option<ContentUri>, ActivityError> {
     let key = NEXT.fetch_add(1, Ordering::Relaxed);
-    {
-        let mut late = LATE.lock().unwrap_or_else(|e| e.into_inner());
-        let late = late.get_or_insert_with(FxHashMap::default);
-        late.retain(|_, (since, _)| since.elapsed() < LATE_LIFETIME);
-        late.insert(key, (Instant::now(), Arc::new(make)));
-    }
+    LATE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(FxHashMap::default)
+        .insert(key, Arc::new(make));
     let served = served_uri(env, path, key, size);
-    if !matches!(served, Ok(Some(_)))
-        && let Some(late) = LATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-    {
-        late.remove(&key);
+    if !matches!(served, Ok(Some(_))) {
+        forget_late(key);
     }
     served
 }
@@ -403,12 +408,21 @@ extern "system" fn Java_com_longbridge_nsh_Activities_nativeMake(
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|late| late.get(&key))
-        .filter(|(since, _)| since.elapsed() < LATE_LIFETIME)
-        .map(|(_, make)| make.clone());
+        .cloned();
     let made = make.is_some_and(|make| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make())).unwrap_or(false)
     });
     jboolean::from(made)
+}
+
+/// `Activities.nativeForget`: maker `key` made its file, or its time is up.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Activities_nativeForget(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    key: jlong,
+) {
+    forget_late(key);
 }
 
 #[cfg(test)]

@@ -13,12 +13,20 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    path::PathBuf,
     ptr::NonNull,
     rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
+use dispatch2::{
+    DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier,
+    MainThreadBound,
+};
 use nsh_core::{
     ROOT_ID,
     element::{EngineId, run_on_main_thread},
@@ -68,12 +76,26 @@ pub(super) async fn available() -> bool {
 /// answers `reply` once.
 pub(super) async fn show(sheet: ShareSheet, reply: Reply) {
     let owner = reply.0.owner;
+    let mut late = Vec::with_capacity(sheet.late_files.len());
+    for file in &sheet.late_files {
+        match Placeholder::new(file) {
+            Ok(placeholder) => late.push(Arc::new(placeholder)),
+            Err(error) => {
+                reply.send(Err(ShareError::failed(format!(
+                    "share: cannot make `{}`: {error}",
+                    file.path.display()
+                ))));
+                return;
+            }
+        }
+    }
     let mut sheet = sheet;
     for _ in 0..MAX_BUSY {
         let task = reply.clone();
+        let late = late.clone();
         let tried = run_on_main_thread(move || {
             // `sheet` comes back when the surface's views were not found.
-            if present(owner, &sheet, task) {
+            if present(owner, &sheet, &late, task) {
                 None
             } else {
                 Some(sheet)
@@ -156,10 +178,72 @@ impl ShareItem {
 #[link(name = "LinkPresentation", kind = "framework")]
 unsafe extern "C" {}
 
-/// What a file made later holds: the file, the subject it gives and the
-/// icon of its type.
+/// An empty file with the name of one made later, which stands for it in the
+/// sheet. It is in a directory of its own, not where the app's file will be,
+/// and goes once the share is answered, whether a target asked for the file
+/// or not.
+pub(crate) struct Placeholder {
+    /// Until it is removed.
+    directory: Mutex<Option<PathBuf>>,
+    path: PathBuf,
+}
+
+impl Placeholder {
+    fn new(file: &LateFile) -> std::io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if let Some(directory) = file.path.parent() {
+            // The file cannot be made later without its directory either.
+            std::fs::metadata(directory)?;
+        }
+        let name = file
+            .path
+            .file_name()
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let directory =
+            std::env::temp_dir().join(format!("nsh-share-{}-{next}", std::process::id()));
+        let path = directory.join(name);
+        // Dropped, it takes away what there is of it.
+        let placeholder = Self {
+            directory: Mutex::new(Some(directory.clone())),
+            path,
+        };
+        std::fs::create_dir_all(&directory)?;
+        std::fs::File::create(&placeholder.path)?;
+        Ok(placeholder)
+    }
+
+    fn remove(&self) {
+        let directory = self
+            .directory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(directory) = directory else { return };
+        // UIKit answers, and lets go of the sheet, on the main thread.
+        DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
+            DispatchQueueGlobalPriority::Low,
+        ))
+        .exec_async(move || {
+            if let Err(error) = std::fs::remove_dir_all(&directory) {
+                log::debug!("the placeholder of a shared file stays: {error}");
+            }
+        });
+    }
+}
+
+impl Drop for Placeholder {
+    fn drop(&mut self) {
+        // A share that never showed.
+        self.remove();
+    }
+}
+
+/// What a file made later holds: the file, the empty one that stands for it,
+/// the subject it gives and the icon of its type.
 pub(crate) struct LateIvars {
     file: LateFile,
+    _placeholder: Arc<Placeholder>,
     subject: Option<Retained<NSString>>,
     icon: Option<Retained<AnyObject>>,
 }
@@ -167,8 +251,8 @@ pub(crate) struct LateIvars {
 define_class!(
     /// A file of the sheet that is made once the target the user chose asks
     /// for it (`UIActivityItemProvider`, which asks on a thread of its own):
-    /// until then an empty file of its name stands for it, which the sheet
-    /// reads the type from.
+    /// until then an empty file of its name stands for it ([`Placeholder`]),
+    /// which the sheet reads the type from.
     #[unsafe(super(UIActivityItemProvider))]
     #[ivars = LateIvars]
     pub(crate) struct LateItem;
@@ -178,11 +262,10 @@ define_class!(
         fn item(&self) -> Retained<AnyObject> {
             let file = &self.ivars().file;
             // On the main thread the wait would hold up the app, and the
-            // maker's own work with it.
-            if MainThreadMarker::new().is_some() || !(file.make)() {
-                // Without the empty file the target fails, instead of
-                // sending it.
-                let _ = std::fs::remove_file(&file.path);
+            // maker's own work with it. A target fails with a file that is
+            // not there.
+            if MainThreadMarker::new().is_some() || !file.make() {
+                log::warn!("share: `{}` was not made", file.path.display());
             }
             object(file_url(&file.path))
         }
@@ -220,15 +303,13 @@ define_class!(
 );
 
 impl LateItem {
-    /// The item of `file`, with an empty file in its place where there is
-    /// none yet.
-    fn new(file: LateFile, subject: Option<Retained<NSString>>) -> std::io::Result<Retained<Self>> {
-        if let Err(error) = std::fs::File::create_new(&file.path)
-            && error.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(error);
-        }
-        let url = file_url(&file.path);
+    /// The item of `file`, for which `placeholder` stands until it is made.
+    fn new(
+        file: LateFile,
+        placeholder: Arc<Placeholder>,
+        subject: Option<Retained<NSString>>,
+    ) -> Retained<Self> {
+        let url = file_url(&placeholder.path);
         // SAFETY: a controller of a file URL, asked for the icons of the
         // file's type (an array of images) on the main thread.
         let icon = unsafe {
@@ -241,12 +322,13 @@ impl LateItem {
         };
         let this = Self::alloc().set_ivars(LateIvars {
             file,
+            _placeholder: placeholder,
             subject,
             icon,
         });
         // SAFETY: the superclass's designated initializer, with a URL, which
         // a share sheet takes.
-        Ok(unsafe { msg_send![super(this), initWithPlaceholderItem: &*url] })
+        unsafe { msg_send![super(this), initWithPlaceholderItem: &*url] }
     }
 }
 
@@ -338,8 +420,14 @@ fn ended(owner: Option<EngineId>, phase: &Rc<Cell<Phase>>) {
 /// current, so it finds its views as a module's system UI does. Returns
 /// `false`, answering nothing, when no view of the surface is found on
 /// this turn (a batch holds it, or it closed). A share answered before its
-/// turn (a later one replaced it while it waited) shows nothing.
-fn present(owner: Option<EngineId>, sheet: &ShareSheet, reply: Reply) -> bool {
+/// turn (a later one replaced it while it waited) shows nothing. `late` are
+/// the placeholders of its files made later, in their order.
+fn present(
+    owner: Option<EngineId>,
+    sheet: &ShareSheet,
+    late: &[Arc<Placeholder>],
+    reply: Reply,
+) -> bool {
     if reply.is_answered() {
         return true;
     }
@@ -380,16 +468,9 @@ fn present(owner: Option<EngineId>, sheet: &ShareSheet, reply: Reply) -> bool {
         let item = ShareItem::new(first, Some(title.clone()));
         items.insert(0, object(item));
     }
-    for file in &sheet.late_files {
-        match LateItem::new(file.clone(), title.clone()) {
-            Ok(item) => items.push(object(item)),
-            Err(error) => {
-                return fail(ShareError::failed(format!(
-                    "share: cannot make `{}`: {error}",
-                    file.path.display()
-                )));
-            }
-        }
+    for (file, placeholder) in sheet.late_files.iter().zip(late) {
+        let item = LateItem::new(file.clone(), placeholder.clone(), title.clone());
+        items.push(object(item));
     }
     if items.is_empty() {
         return fail(ShareError::failed("share: nothing to share"));
@@ -417,6 +498,7 @@ fn present(owner: Option<EngineId>, sheet: &ShareSheet, reply: Reply) -> bool {
         reply,
         owner,
         phase: phase.clone(),
+        late: late.to_vec(),
     });
     let shown = objc2::rc::Weak::from_retained(&controller);
     let completion = {
@@ -564,6 +646,9 @@ struct Answer {
     owner: Option<EngineId>,
     /// The share's phase, which tells its entry in [`CURRENT`].
     phase: Rc<Cell<Phase>>,
+    /// What stands for its files made later. UIKit holds the sheet's items
+    /// for longer than the sheet shows.
+    late: Vec<Arc<Placeholder>>,
 }
 
 impl Answer {
@@ -571,6 +656,9 @@ impl Answer {
     /// drops its entry: it is no longer open.
     fn send(&self, result: super::Answered) {
         self.reply.send(result);
+        for placeholder in &self.late {
+            placeholder.remove();
+        }
         ended(self.owner, &self.phase);
     }
 }
