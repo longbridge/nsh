@@ -6293,11 +6293,15 @@ class Player {
       if (el._hoverIn && el._enteredAt === e.timeStamp) return;
       el._hoverIn = true;
       el._enteredAt = e.timeStamp;
-      if (el._events.has("onMouseEnter")) this.event(el._id, "onMouseEnter", this.mouseEvent(el, e, true));
+      if (!el._events.has("onMouseEnter")) return;
+      const mouse = this.mouseEvent(el, e, true);
+      el._brought = mouse.atRest && el._events.has("firstMove");
+      this.brought ||= el._brought;
+      this.event(el._id, "onMouseEnter", mouse);
     });
     el.addEventListener("pointerleave", (e) => {
       if (!el._hoverIn || withinView(el, e)) return;
-      el._hoverIn = false;
+      el._hoverIn = el._brought = false;
       if (el._events.has("onMouseLeave")) this.event(el._id, "onMouseLeave", this.mouseEvent(el, e, true));
     });
   }
@@ -6327,7 +6331,15 @@ class Player {
       pressure: e.pressure ?? (held ? 0.5 : 0),
       tiltX: e.tiltX || 0,
       tiltY: e.tiltY || 0,
+      atRest: this.atRest(e),
     };
+  }
+
+  /** Whether the mouse at `e` is where it last moved to, so the content came
+   * to it: the browser enters what a scroll or an update brings under it. A
+   * mouse that left the player moves to come back, also to the same place. */
+  atRest(e) {
+    return !this.hoverLeft && this.hover?.[0] === e.clientX && this.hover[1] === e.clientY;
   }
 
   op_ts([, id, states]) {
@@ -15685,13 +15697,29 @@ class Player {
    * per view for the frame.
    */
   mouseMoved(e) {
-    if (e.pointerType !== "mouse" || !this.mouseTracked.size) return;
+    if (e.pointerType !== "mouse" || !(this.mouseTracked.size || this.brought)) return;
     const target = document.elementFromPoint(e.clientX, e.clientY);
     if (!target || !this.root.contains(target)) return;
+    if (this.brought && !this.atRest(e)) this.firstMove(e, target);
     for (const el of this.ancestors(this.viewOf(target))) {
       if (!el._events?.has("onMouseMove")) continue;
       const payload = this.mouseEvent(el, e);
       if (payload) this.event(el._id, "onMouseMove", payload);
+    }
+  }
+
+  /**
+   * The mouse's first move, over `target`, since the content brought views
+   * with a tooltip under it (`_brought`; `brought`: there is one): they hear it
+   * also when they do not listen to moves, for the tooltip waits for it
+   * (`MouseRest` on the desktops).
+   */
+  firstMove(e, target) {
+    this.brought = false;
+    for (const el of this.ancestors(this.viewOf(target))) {
+      if (!el._brought) continue;
+      el._brought = false;
+      if (!el._events.has("onMouseMove")) this.event(el._id, "onMouseMove", this.mouseEvent(el, e, true));
     }
   }
 
@@ -16004,12 +16032,14 @@ class Player {
         }
       }
       this.hover = [e.clientX, e.clientY];
+      this.hoverLeft = false;
       this.hoverButtons = e.buttons;
       // Reveal only a draggable thumb under the pointer.
       if (!this.desktopUI || e.buttons) return;
       const view = this.viewOf(e.target);
       if (view) for (const el of this.ancestors(view)) if (el._kind === "scroll") this.hoverBar(el, e);
     });
+    root.addEventListener("pointerleave", (e) => e.pointerType === "mouse" && (this.hoverLeft = true));
     root.addEventListener("focusin", () => (Player.active = this));
     window.addEventListener("keydown", (e) => this.keyDown(e));
     window.addEventListener("keyup", (e) => this.keyUp(e));
