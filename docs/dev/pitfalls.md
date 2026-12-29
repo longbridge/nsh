@@ -454,6 +454,11 @@ Things that were found the hard way. Read the section of the area you change bef
   page on top, and only then the new page is pushed. Reading that `didShow`, a page an app pushed while it started was
   taken for one the user had popped. A change over a page that was never on screen (`StackDelegate::showed`) is made
   without UIKit's animation, which is applied at once; `tests/navigation/EarlyPush.test.tsx` checks it.
+- **A page an app pops is deleted before UIKit moves it**: a Rust app that takes a page out of its list deletes it in the
+  same batch, what is in it first, and the stack changes only once the batch is applied: the page slid away empty.
+  `Mounter::keep_leaving_pages` looks for such pages before the batch, and what is deleted in one, its header items
+  included, stays until the transition's end (`settle_pages`). JS's `nav.pop()` does not show the fault: check a change
+  here with a Rust app.
 - **A navigation bar shown again by a pop rests too high in a stack below the top of the window**: in a stack whose
   view starts under the status bar (the app pads its root by the safe area), UIKit keeps the bar a few points down
   (10 pt on an iPad). Popping a screen that hid the header slides the bar back in at the stack's very top, with the
