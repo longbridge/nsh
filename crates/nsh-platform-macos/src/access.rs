@@ -325,7 +325,8 @@ pub(crate) fn reached(s: &ViewState) -> Reached {
 /// The controls among `children` (AppKit's of a view that folds its
 /// content): its content (texts, images, groups) is in its name instead,
 /// and the controls inside that content are reached in its place, as the
-/// Windows and GPUI backends fold it.
+/// Windows and GPUI backends fold it. A scroll area is reached too: its
+/// other rows are read by scrolling it.
 pub(crate) fn controls(children: Option<Retained<NSArray>>) -> Retained<NSArray> {
     let mut out: Vec<Retained<AnyObject>> = Vec::new();
     fn gather(children: Option<Retained<NSArray>>, out: &mut Vec<Retained<AnyObject>>) {
@@ -548,8 +549,14 @@ fn gather_name(view: &NSView, out: &mut String) {
         let Some(s) = nsh.try_state() else { continue };
         let own = match s.access().and_then(|a| a.spec.as_deref()) {
             Some(spec) if spec.hidden => continue,
-            // Controls inside are elements of their own.
-            Some(spec) if spec.role != Ax::Generic && !spec.role.is_content() => continue,
+            // Controls inside are elements of their own. A scroll area is
+            // too, but what it shows is part of the name.
+            Some(spec)
+                if !matches!(spec.role, Ax::Generic | Ax::ScrollArea)
+                    && !spec.role.is_content() =>
+            {
+                continue;
+            }
             _ => s
                 .props()
                 .accessibility
@@ -797,6 +804,7 @@ thread_local! {
 /// accessibility does for it, and most apps run with nobody to read them:
 /// until a client first asks, views only note what they are. From then on
 /// each change is written as it comes, as a client that listens expects.
+/// A scroll view without props is described only now ([`write_pending`]).
 pub(crate) fn settle(view: &NshView) {
     ASKED.set(true);
     write_pending(view);
@@ -829,6 +837,13 @@ fn write_pending(view: &NshView) {
     let Some(mut s) = view.try_state_mut() else {
         return;
     };
+    // No props or events may ever come for a scroll view, an element
+    // without them: it is described as a client first asks.
+    if s.kind == ViewKind::Scroll && s.access().is_none_or(|a| a.spec.is_none()) {
+        drop(s);
+        update(view);
+        return;
+    }
     let needs_lazy_text = s.kind == ViewKind::Text
         && s.text.is_some()
         && s.access
@@ -1009,7 +1024,8 @@ fn appears(old: Option<&Spec>, new: &Spec) -> bool {
 /// A view was created: it is no element until its props say so, which is
 /// already what an `NSView` answers (`isAccessibilityElement` is `false`).
 /// Writing it anyway stores the value in AppKit's attribute table, a cost
-/// every view of a page paid when it mounted.
+/// every view of a page paid when it mounted. A scroll view is one without
+/// props too: a client's first question makes it that ([`write_pending`]).
 pub(crate) fn created() {
     table::invalidate();
 }
@@ -2249,6 +2265,52 @@ mod tests {
             role_for(&with_role(Role::Status), ViewKind::View, false),
             Ax::Status
         );
+    }
+
+    /// No props or events come for a scroll view that has none: it is a
+    /// scroll area all the same, and mounting it writes nothing for
+    /// accessibility.
+    #[test]
+    fn a_scroll_view_without_props_is_a_scroll_area() {
+        forget_asked();
+        // SAFETY: detached views, on this thread alone.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let role = |view: &NshView| view.ns().accessibilityRole().map(|r| r.to_string());
+        let list = NshView::mounted(mtm, 1, ViewKind::Scroll);
+        assert!(list.state().access().is_none());
+        assert_eq!(role(&list).as_deref(), Some("AXScrollArea"));
+        assert!(list.ns().isAccessibilityElement());
+        // One made once a client asked.
+        let later = NshView::mounted(mtm, 2, ViewKind::Scroll);
+        assert_eq!(role(&later).as_deref(), Some("AXScrollArea"));
+
+        // Any other view stays no element.
+        let plain = NshView::mounted(mtm, 3, ViewKind::View);
+        assert!(!plain.ns().isAccessibilityElement());
+        assert!(plain.state().access().is_none());
+    }
+
+    /// A button's name has the content of a scroll view inside it, whether a
+    /// client has asked the scroll view anything or not, and the scroll view
+    /// stays an element to scroll.
+    #[test]
+    fn a_button_is_named_by_the_scroll_view_in_it() {
+        forget_asked();
+        // SAFETY: detached views, on this thread alone.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let button = NshView::mounted(mtm, 1, ViewKind::View);
+        button.state_mut().props_mut().accessibility.role = Role::Button;
+        props_changed(&button);
+        let scroll = NshView::mounted(mtm, 2, ViewKind::Scroll);
+        scroll.insert_before(&button, None);
+        let word = NshView::mounted(mtm, 3, ViewKind::View);
+        word.state_mut().props_mut().accessibility.label = Some("Copy".into());
+        props_changed(&word);
+        word.insert_before(&scroll, None);
+        assert_eq!(content_label(&button).as_deref(), Some("Copy"));
+        assert!(scroll.ns().isAccessibilityElement());
+        assert_eq!(content_label(&button).as_deref(), Some("Copy"));
+        assert!(!is_content(&scroll.state()));
     }
 
     #[test]

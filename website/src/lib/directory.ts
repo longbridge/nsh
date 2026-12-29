@@ -12,6 +12,8 @@ export interface DirectoryEntry {
   name: string;
   author: string;
   description: string;
+  /** The command that adds it to an app, when its description names one. */
+  install: string | null;
   category: string;
   platforms: string[];
   source: string;
@@ -28,6 +30,15 @@ export const DIRECTORY_CATEGORIES: [id: string, en: string, zh: string][] = [
   ['tool', 'Tools', '工具'],
 ];
 
+const INSTALL = /(?:^|\s+)An nshm: install with (nsh add [\w:@./-]+)\.(?=\s|$)/;
+
+/** Takes the sentence many descriptions share ("An nshm: install with nsh add x.") out, so a card opens with what the project does and offers the command itself. */
+export function splitInstall(text: string): { description: string; install: string | null } {
+  const install = INSTALL.exec(text)?.[1] ?? null;
+  const description = install ? text.replace(INSTALL, '').trim() : text;
+  return description ? { description, install } : { description: text, install };
+}
+
 /** Reads `directory/` at `root`: IDs in `directory-featured.json` first, in that order, then most GitHub Stars, then by name. */
 export async function loadDirectory(root: string): Promise<DirectoryEntry[]> {
   const dir = join(resolve(root), 'directory');
@@ -41,7 +52,7 @@ export async function loadDirectory(root: string): Promise<DirectoryEntry[]> {
       id: m.id,
       name: m.name,
       author: m.author,
-      description: m.description,
+      ...splitInstall(m.description),
       category: m.category,
       platforms: Array.isArray(m.platforms) ? m.platforms : [],
       source: m.source,

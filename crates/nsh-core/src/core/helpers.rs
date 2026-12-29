@@ -45,6 +45,10 @@ pub(super) fn not_granted(what: &str, uri: &str, capability: &str) -> String {
     format!("{what} {uri} is not granted: {advice}")
 }
 
+/// The message for a web view source that is a script and not a page
+/// (`access::is_script_address`).
+pub(super) const SCRIPT_ADDRESS: &str = "a web view loads no `javascript:` address, which runs code in the page it shows: run scripts with `injectJavaScript`";
+
 /// The message for a refused media source, read against `base` as
 /// `Access::media_url` reads it.
 pub(super) fn media_not_granted(what: &str, uri: &str, base: Option<&str>) -> String {

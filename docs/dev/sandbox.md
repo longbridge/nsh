@@ -128,7 +128,9 @@ trusted: every limit and check is enforced in Rust, never in JS.
   carries `code`, `permission` `"network"` and `resource` the request's or the redirect's URL (`access::Refused`,
   `Host::fetch_refused`). A refused source (image, placeholder, video, web view `src` or `html`) shows nothing (a refused `baseUrl` is dropped and
   the HTML loads without it) and
-  reports `onError` with `code` `ERR_ACCESS_DENIED`, as the platforms report a refused navigation. What has no caller
+  reports `onError` with `code` `ERR_ACCESS_DENIED`, as the platforms report a refused navigation. A `javascript:` address
+  is refused as a web view's source and by `load()` for every app, with or without capabilities
+  (`access::is_script_address`): it is a script, no page. What has no caller
   to answer (the status bar, a canvas image) only logs. Rust components' calls keep their Rust types: the core's
   checks answer them as the system would with nothing there (an empty clipboard, no picked files, `open_url` `false`)
   and an `Err` with the message for `fetch`.

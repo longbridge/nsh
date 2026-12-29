@@ -256,6 +256,22 @@ impl ImageCaches {
 }
 
 #[cfg(test)]
+impl DecodedImage {
+    pub(crate) fn from_test_image(image: Retained<UIImage>, width: u32, height: u32) -> Self {
+        Self {
+            image,
+            width,
+            height,
+            natural: nsh_core::image::Natural::Pixels(width, height),
+            cost: (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4),
+            can_sharpen: false,
+        }
+    }
+}
+
+#[cfg(test)]
 impl ImageCaches {
     /// Keeps a decoded image and fetched bytes under `key`.
     pub(crate) fn fill(&self, key: &str) {
@@ -357,7 +373,7 @@ impl ImageLoader {
             access,
             files,
             disk,
-            session: Box::new(NSURLSession::sharedSession),
+            session: Box::new(nsh_platform_apple::http_store::shared_session),
         }
     }
 
