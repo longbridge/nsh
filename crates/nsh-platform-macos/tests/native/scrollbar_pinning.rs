@@ -16,7 +16,7 @@ use std::{
 };
 
 use nsh_base::{ScrollbarLook, ScrollbarMode, ScrollbarTheme, set_scrollbar_theme};
-use nsh_core::prelude::*;
+use nsh_core::{FadingEdge, prelude::*};
 use nsh_platform_macos as platform;
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGEventField, CGScrollEventUnit};
@@ -172,7 +172,7 @@ fn Motion() -> impl IntoElement {
                     .test_id("faded")
                     .w(px(420.0))
                     .h(px(30.0))
-                    .fading_edge_length(FadingEdge::both(px(8.0)))
+                    .fading_edge_length(|| FadingEdge::both(px(8.0)))
                     .child(view().w_full().h(px(2000.0))),
             )
             .into_element(),

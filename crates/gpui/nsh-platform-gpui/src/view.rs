@@ -619,12 +619,16 @@ impl NshView {
         }
     }
 
-    /// Whether the scroll view it is a row of, itself or its content the
-    /// parent, scrolls across (`Some(true)`) or down; `None` for no row.
+    /// Whether the scroll view it is a row of, itself the parent or around a
+    /// parent that clips nothing, scrolls across (`Some(true)`) or down; `None`
+    /// for no row.
     fn scrolls_across(&self) -> Option<bool> {
         let across = |v: &NshView| v.state().scroll.as_ref().map(|s| s.horizontal);
         let parent = self.parent_view()?;
-        across(&parent).or_else(|| across(&parent.parent_view()?))
+        across(&parent).or_else(|| {
+            let content = !parent.state().clips();
+            across(&parent.parent_view().filter(|_| content)?)
+        })
     }
 
     /// True when it is in a tree with a surface (its root draws).

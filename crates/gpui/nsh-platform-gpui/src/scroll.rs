@@ -1638,4 +1638,70 @@ mod tests {
         assert!(surface.view(4).unwrap().state().clips());
         assert_eq!(shift(), (-100.0, 0.0), "clipped on the way only");
     }
+
+    /// Rows that go on along their list are left to its next scroll, but not
+    /// what moves within one that clips.
+    #[test]
+    fn a_built_in_bar_follows_its_view_in_a_row_that_clips() {
+        use nsh_core::{MountItem, ROOT_ID, StickyCell, ViewStyle};
+
+        let surface = Surface::new(Default::default());
+        let frame = |id, y: f32, height: f32| MountItem::Frame {
+            id,
+            frame: nsh_core::geometry::bounds(
+                nsh_core::geometry::point(Points(0.0), Points(y)),
+                nsh_core::geometry::size(Points(390.0), Points(height)),
+            ),
+        };
+        let batch = |items: &[MountItem]| {
+            for item in items {
+                surface.mounter.borrow_mut().apply(&surface, item);
+            }
+            surface.mounter.borrow_mut().end_batch(&surface);
+            pin_moved_bars(&surface);
+        };
+        // Row 4 of list 2 cuts the scroll view 6, whose bar is 10.
+        let mut items = Vec::new();
+        for (id, kind, parent, height) in [
+            (2, ViewKind::Scroll, ROOT_ID, 300.0),
+            (4, ViewKind::View, 2, 100.0),
+            (6, ViewKind::Scroll, 4, 200.0),
+            (10, ViewKind::View, 6, 200.0),
+        ] {
+            items.push(MountItem::Create { id, kind });
+            items.push(MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+            items.push(frame(id, 0.0, height));
+        }
+        items.push(MountItem::ViewStyle {
+            id: 4,
+            style: Box::new(ViewStyle {
+                overflow_hidden: true,
+                ..ViewStyle::default()
+            }),
+        });
+        batch(&items);
+        surface
+            .view(6)
+            .unwrap()
+            .state_mut()
+            .scroll
+            .as_mut()
+            .unwrap()
+            .horizontal = true;
+        let mut bar = StickyCell::default();
+        bar.cell = 10;
+        bar.pinned = true;
+        batch(&[MountItem::StickyCells {
+            id: 6,
+            cells: vec![bar],
+        }]);
+        let shift = || surface.view(10).unwrap().state().shift;
+        assert_eq!(shift(), (0.0, -100.0), "cut by its row");
+        batch(&[frame(6, -50.0, 200.0)]);
+        assert_eq!(shift(), (0.0, -50.0), "moved in its row");
+    }
 }
