@@ -1021,14 +1021,15 @@ impl<M: TextEngine> Core<M> {
         }
         let started = self.measure_cache.timing.then(crate::time::Instant::now);
         let colors_from_text = self.text_engine.draws_colors_from_text();
+        struct BatchText {
+            key: u64,
+            text: Arc<AttributedText>,
+            alignments: crate::AttachmentAlignments,
+            options: crate::TextOptions,
+            width: Option<Points>,
+        }
         // The distinct texts to prepare, and which of them each block takes.
-        let mut texts: Vec<(
-            u64,
-            Arc<AttributedText>,
-            crate::AttachmentAlignments,
-            crate::TextOptions,
-            Option<Points>,
-        )> = Vec::new();
+        let mut texts: Vec<BatchText> = Vec::new();
         let mut first: rustc_hash::FxHashMap<u64, usize> = rustc_hash::FxHashMap::default();
         let mut takes: Vec<(LayoutId, usize)> = Vec::with_capacity(found.len());
         for (node, hint_width) in found {
@@ -1049,32 +1050,32 @@ impl<M: TextEngine> Core<M> {
             // Equal as `SharedPrepared` matches them: colors aside when the
             // engine draws them from the text.
             let same = first.get(&cx.layout_hash).filter(|&&i| {
-                let (_, text, alignments, options, _) = &texts[i];
-                *alignments == cx.alignments
-                    && *options == cx.options
-                    && (Arc::ptr_eq(text, &cx.text)
+                let item = &texts[i];
+                item.alignments == cx.alignments
+                    && item.options == cx.options
+                    && (Arc::ptr_eq(&item.text, &cx.text)
                         || if colors_from_text {
-                            text.same_but_colors(&cx.text)
+                            item.text.same_but_colors(&cx.text)
                         } else {
-                            **text == *cx.text
+                            *item.text == *cx.text
                         })
             });
             let i = match same {
                 Some(&i) => {
-                    if texts[i].4.is_none() {
-                        texts[i].4 = hint_width;
+                    if texts[i].width.is_none() {
+                        texts[i].width = hint_width;
                     }
                     i
                 }
                 None => {
                     first.entry(cx.layout_hash).or_insert(texts.len());
-                    texts.push((
-                        cx.layout_hash,
-                        cx.text.clone(),
-                        cx.alignments.clone(),
-                        cx.options,
-                        hint_width,
-                    ));
+                    texts.push(BatchText {
+                        key: cx.layout_hash,
+                        text: cx.text.clone(),
+                        alignments: cx.alignments.clone(),
+                        options: cx.options,
+                        width: hint_width,
+                    });
                     texts.len() - 1
                 }
             };
@@ -1085,13 +1086,13 @@ impl<M: TextEngine> Core<M> {
         }
         let requests: Vec<_> = texts
             .iter()
-            .map(|(_, text, alignments, options, _)| crate::PrepareRequest {
-                text,
-                alignments,
-                options,
+            .map(|item| crate::PrepareRequest {
+                text: &item.text,
+                alignments: &item.alignments,
+                options: &item.options,
             })
             .collect();
-        let widths: Vec<Option<Points>> = texts.iter().map(|(_, _, _, _, w)| *w).collect();
+        let widths: Vec<Option<Points>> = texts.iter().map(|item| item.width).collect();
         let prepared = self
             .text_engine
             .prepare_batch_for_widths(&requests, &widths);
@@ -1105,11 +1106,15 @@ impl<M: TextEngine> Core<M> {
         let prepared: Vec<Rc<M::Prepared>> = prepared
             .into_iter()
             .zip(&texts)
-            .map(|(prepared, (key, text, alignments, options, _))| {
+            .map(|(prepared, item)| {
                 let prepared = Rc::new(prepared);
-                self.measure_cache
-                    .shared
-                    .insert(*key, text, alignments, options, &prepared);
+                self.measure_cache.shared.insert(
+                    item.key,
+                    &item.text,
+                    &item.alignments,
+                    &item.options,
+                    &prepared,
+                );
                 prepared
             })
             .collect();
