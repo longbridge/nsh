@@ -61,8 +61,12 @@ impl<M: TextEngine> Core<M> {
         }
         let z = self.nodes[child as usize].stack_rank();
         let in_parent = !self.nodes[child as usize].kind.is_root();
+        // Another view in a stack is a component's that has yet to become
+        // its screen, which is put in its place then (`Core::retag`).
+        let among_screens = !in_parent && self.nodes[parent as usize].kind == Kind::Stack;
         let anchors = |n: &Node| {
             n.created
+                && (n.kind.is_root() || !among_screens)
                 && n.layout.is_some()
                 && !n.is_overlay()
                 && !(n.kind.is_root() && (in_parent || n.root.as_ref().is_some_and(|r| r.held)))

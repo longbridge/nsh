@@ -280,8 +280,8 @@ impl<M: TextEngine> Core<M> {
         }
         let id = node.id;
         let (created, layout) = (node.created, node.layout);
-        // A list that was a component's view before it took its kind has
-        // its first `Create` among the items until they go.
+        // A list that was a component's view before it took its kind may
+        // have its first `Create` among the items until they go.
         self.drop_retagged();
         let create = created.then(|| {
             self.mount

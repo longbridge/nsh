@@ -1103,27 +1103,46 @@ fn component_roots_mounted_at_once_are_made_once() {
 
 /// `batch`, a first batch: every view in it is made once, before it is
 /// inserted, and is still in the tree (none removed in the batch left
-/// its `Create` or `Insert`).
-fn made_once_before_inserted(c: &Core<FakeEngine>, batch: &MountBatch) {
+/// its `Create` or `Insert`); one put below a sibling finds it there, or
+/// the platform would put it last. Each view's children, as inserted.
+fn made_once_before_inserted(
+    c: &Core<FakeEngine>,
+    batch: &MountBatch,
+) -> HashMap<NodeId, Vec<NodeId>> {
     let mut made = std::collections::HashSet::new();
+    let mut mounted: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
     for item in &batch.items {
         let id = match item {
             MountItem::Create { id, .. } => {
                 assert!(made.insert(*id), "{id:?} made twice: {:?}", batch.items);
                 *id
             }
-            MountItem::Insert { child, .. } => {
+            MountItem::Insert {
+                parent,
+                child,
+                before,
+            } => {
                 assert!(
                     made.contains(child),
                     "{child:?} inserted before it is made: {:?}",
                     batch.items
                 );
+                let siblings = mounted.entry(*parent).or_default();
+                siblings.retain(|c| c != child);
+                let at = before.map_or(siblings.len(), |b| {
+                    let at = siblings.iter().position(|c| *c == b);
+                    at.unwrap_or_else(|| {
+                        panic!("{child:?} put below {b:?}, not there: {:?}", batch.items)
+                    })
+                });
+                siblings.insert(at, *child);
                 *child
             }
             _ => continue,
         };
         assert!(c.key(id).is_ok(), "{id:?} is gone: {:?}", batch.items);
     }
+    mounted
 }
 
 /// The views of `kind` made in `batch`.
@@ -1275,6 +1294,211 @@ fn component_roots_taking_their_kind_in_later_rounds_are_made_once() {
         .filter(|&&key| c.nodes[key as usize].kind == Kind::Overlay)
         .count();
     assert!(tips > 1, "no row's tip: {:?}", batch.items);
+}
+
+thread_local! {
+    /// The kinds of [`Siblings`]' roots.
+    static ROOTS: Cell<[Tag; 3]> = const { Cell::new([Tag::View; 3]) };
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct RootedProps {
+    /// Which of [`ROOTS`].
+    at: crate::element::Prop<u32>,
+}
+
+/// A component whose root is of the kind [`ROOTS`] has for it.
+#[component]
+fn Rooted(props: RootedProps) -> impl IntoElement {
+    match ROOTS.with(Cell::get)[props.at.get_untracked() as usize] {
+        Tag::Text => text("text").into_element(),
+        Tag::Input => input().into_element(),
+        Tag::List => ParentList::element(()).into_element(),
+        Tag::Modal => modal().child(text("modal")).into_element(),
+        Tag::Overlay => Tip::element(TipProps {}).into_element(),
+        Tag::Screen => screen().child(text("screen")).into_element(),
+        _ => view().into_element(),
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct HolderProps {
+    children: Children,
+}
+
+/// Places its children, which are made in order, not from the last.
+#[component]
+fn Holder(props: HolderProps) -> impl IntoElement {
+    view().child(props.children)
+}
+
+/// As [`Holder`], in a navigation stack.
+#[component]
+fn StackHolder(props: HolderProps) -> impl IntoElement {
+    stack().child(props.children)
+}
+
+thread_local! {
+    /// What shows each region of [`InRegions`].
+    static REGIONS: Cell<Option<[Signal<bool>; 6]>> = const { Cell::new(None) };
+}
+
+/// Three [`Rooted`]s, then an element that is no component.
+#[component]
+fn Siblings() -> impl IntoElement {
+    let rooted = [0u32, 1, 2].map(|at| Rooted::element(RootedProps { at: at.into() }));
+    if ROOTS.with(Cell::get)[0] == Tag::Screen {
+        StackHolder::element(HolderProps {
+            children: Children::default(),
+        })
+        .children(rooted)
+        .child(screen())
+        .into_element()
+    } else {
+        Holder::element(HolderProps {
+            children: Children::default(),
+        })
+        .children(rooted)
+        .child(view())
+        .into_element()
+    }
+}
+
+/// As [`Siblings`], with a view before each, all in regions of their own
+/// that show from the last.
+#[component]
+fn InRegions() -> impl IntoElement {
+    let stacked = ROOTS.with(Cell::get)[0] == Tag::Screen;
+    let shown = [(); 6].map(|_| signal(false));
+    REGIONS.with(|r| r.set(Some(shown)));
+    let regions = (0..6u32).zip(shown).map(move |(i, shown)| {
+        dynamic(move || {
+            shown.get().then(|| match i % 2 {
+                1 => Rooted::element(RootedProps { at: (i / 2).into() }).into_element(),
+                _ if stacked => screen().into_element(),
+                _ => text("text").into_element(),
+            })
+        })
+    });
+    if stacked {
+        stack().children(regions).child(screen()).into_element()
+    } else {
+        view().children(regions).child(view()).into_element()
+    }
+}
+
+/// `batch`, all since the first one: its views are mounted in tree order.
+fn mounted_in_tree_order(c: &Core<FakeEngine>, batch: &MountBatch) {
+    for (parent, mut mounted) in made_once_before_inserted(c, batch) {
+        // The platform places dialogs elsewhere.
+        mounted.retain(|id| c.nodes[c.key(*id).unwrap() as usize].kind != Kind::Modal);
+        let mut tree: Vec<_> = (c.nodes[c.key(parent).unwrap() as usize].children.iter())
+            .map(|&k| c.nodes[k as usize].id)
+            .collect();
+        tree.retain(|id| mounted.contains(id));
+        assert_eq!(mounted, tree, "{:?}", batch.items);
+    }
+}
+
+/// Components' hosts that take their roots' kinds keep their order among
+/// each other and among the views around them, whatever kinds they take:
+/// also ones that leave their place (a dialog, an overlay).
+#[test]
+fn component_roots_taking_their_kind_are_mounted_in_tree_order() {
+    let kinds = [
+        Tag::View,
+        Tag::Text,
+        Tag::Input,
+        Tag::List,
+        Tag::Modal,
+        Tag::Overlay,
+    ];
+    let mut cases = vec![[Tag::Screen; 3]];
+    for a in kinds {
+        for b in kinds {
+            cases.extend(kinds.map(|c| [a, b, c]));
+        }
+    }
+    for roots in cases {
+        ROOTS.with(|r| r.set(roots));
+        let mut c = core();
+        c.mount_root(&Root::new::<Siblings>(|| ()));
+        let batch = c.commit().expect("a batch");
+        mounted_in_tree_order(&c, &batch);
+
+        shown_in_order(roots, [5, 4, 3, 2, 1, 0]);
+    }
+}
+
+/// The regions of [`InRegions`] with `roots`, shown in `order` in one
+/// batch, are mounted in tree order.
+fn shown_in_order(roots: [Tag; 3], order: [usize; 6]) {
+    ROOTS.with(|r| r.set(roots));
+    let mut c = core();
+    c.mount_root(&Root::new::<InRegions>(|| ()));
+    let mut batch = c.commit().expect("a batch");
+    {
+        let _entered = c.components.runtime.enter();
+        let shown = REGIONS.with(Cell::take).expect("the regions");
+        for i in order {
+            shown[i].set(true);
+        }
+    }
+    batch.items.extend(c.commit().expect("a batch").items);
+    mounted_in_tree_order(&c, &batch);
+}
+
+/// So they do whichever is put in the tree first: the sibling after one
+/// that leaves its place may come later than the one before it.
+#[test]
+fn component_roots_shown_in_any_order_are_mounted_in_tree_order() {
+    for roots in [
+        [Tag::Text, Tag::Overlay, Tag::Input],
+        [Tag::Overlay, Tag::Modal, Tag::Overlay],
+        [Tag::Screen; 3],
+    ] {
+        for nth in 0..720 {
+            let (mut left, mut nth) = (vec![0, 1, 2, 3, 4, 5], nth);
+            shown_in_order(
+                roots,
+                [6, 5, 4, 3, 2, 1].map(|n| {
+                    let i = left.remove(nth % n);
+                    nth /= n;
+                    i
+                }),
+            );
+        }
+    }
+}
+
+/// More [`Rooted`]s in a list's row than a turn makes views.
+#[component]
+fn LongRow() -> impl IntoElement {
+    let row = |_| {
+        let rooted = (0..100u32).map(|i| Rooted::element(RootedProps { at: (i % 3).into() }));
+        Holder::element(HolderProps {
+            children: Children::default(),
+        })
+        .children(rooted)
+        .child(view())
+    };
+    list(|| 1usize, row).h(px(100.0))
+}
+
+/// So do hosts already made that wait for a later turn once they took their
+/// kinds (`pace.rs`).
+#[test]
+fn component_roots_made_in_a_later_turn_are_mounted_in_tree_order() {
+    ROOTS.with(|r| r.set([Tag::Text, Tag::Modal, Tag::Input]));
+    let mut c = core();
+    c.mount_root(&Root::new::<LongRow>(|| ()));
+    let mut batch = c.commit().expect("a batch");
+    assert!(c.has_paced_mounts());
+    mounted_in_tree_order(&c, &batch);
+    while c.has_paced_mounts() {
+        batch.items.extend(c.commit().expect("a batch").items);
+    }
+    mounted_in_tree_order(&c, &batch);
 }
 
 /// `cargo test --release -p nsh-core --lib bench_component_roots_mount -- --ignored --nocapture`:

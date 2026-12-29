@@ -2,6 +2,78 @@
 
 use super::*;
 
+/// Siblings as the platform has them after the mount items gone through, of
+/// the views these items put somewhere: each with its parent and the one it
+/// is below.
+#[derive(Default)]
+struct Placed {
+    above: rustc_hash::FxHashMap<NodeId, (NodeId, Option<NodeId>)>,
+    /// The other way: the view right below one, or on top (`None`).
+    below: rustc_hash::FxHashMap<(NodeId, Option<NodeId>), NodeId>,
+}
+
+impl Placed {
+    fn put(&mut self, parent: NodeId, id: NodeId, before: Option<NodeId>) {
+        self.take(id);
+        if let Some(under) = self.below.insert((parent, before), id) {
+            self.link(parent, under, Some(id));
+        }
+        self.above.insert(id, (parent, before));
+    }
+
+    fn take(&mut self, id: NodeId) {
+        let Some((parent, before)) = self.above.remove(&id) else {
+            return;
+        };
+        self.below.remove(&(parent, before));
+        if let Some(under) = self.below.remove(&(parent, Some(id))) {
+            self.link(parent, under, before);
+        }
+    }
+
+    fn link(&mut self, parent: NodeId, under: NodeId, before: Option<NodeId>) {
+        self.above.insert(under, (parent, before));
+        self.below.insert((parent, before), under);
+    }
+}
+
+/// Puts what `items` put below a view of `unmade` (whose items before the
+/// number there go) below the next sibling there at that item, which stays:
+/// the platform puts a view on top when the one it goes below is not there.
+fn pass_over_unmade(items: &mut [MountItem], unmade: &rustc_hash::FxHashMap<NodeId, usize>) {
+    let goes = |id: NodeId, i: usize| unmade.get(&id).is_some_and(|&then| i < then);
+    let mut inserts = items.iter().enumerate().filter_map(|(i, m)| match m {
+        MountItem::Insert { child, before, .. } => Some((i, *child, (*before)?)),
+        _ => None,
+    });
+    if !inserts.any(|(i, child, before)| goes(before, i) && !goes(child, i)) {
+        return;
+    }
+    let mut leaving: Vec<_> = unmade.iter().map(|(&id, &then)| (then, id)).collect();
+    leaving.sort_unstable();
+    let mut leaving = leaving.into_iter().peekable();
+    let mut placed = Placed::default();
+    for (i, item) in items.iter_mut().enumerate() {
+        while let Some((_, id)) = leaving.next_if(|&(then, _)| then <= i) {
+            placed.take(id);
+        }
+        match item {
+            MountItem::Insert {
+                parent,
+                child,
+                before,
+            } => {
+                placed.put(*parent, *child, *before);
+                while let Some(b) = before.filter(|b| goes(*b, i)) {
+                    *before = placed.above.get(&b).and_then(|&(_, before)| before);
+                }
+            }
+            MountItem::Remove { id } | MountItem::Delete { id } => placed.take(*id),
+            _ => {}
+        }
+    }
+}
+
 impl<M: TextEngine> Core<M> {
     #[inline]
     pub(super) fn key(&self, id: NodeId) -> Result<Key, ApplyError> {
@@ -469,9 +541,13 @@ impl<M: TextEngine> Core<M> {
         if node.kind != Kind::View || !node.children.is_empty() {
             return false;
         }
-        let was_created = node.created;
-        if was_created && !self.made_in_this_batch(id) {
-            return false;
+        // Where its `Create` is, once it has one.
+        let mut made = None;
+        if node.created {
+            made = self.made_in_this_batch(id);
+            if made.is_none() {
+                return false;
+            }
         }
         let parent = self.nodes[key as usize].parent;
         if parent != NO_KEY {
@@ -494,6 +570,9 @@ impl<M: TextEngine> Core<M> {
             let next = siblings.get(i + 1).map(|&c| self.nodes[c as usize].id);
             (self.nodes[parent as usize].id, next)
         });
+        if !in_place && made.is_some() {
+            self.unmake(id);
+        }
         if !in_place && parent != NO_KEY {
             self.unlink_inner(key, false, false, false);
         } else if parent != NO_KEY
@@ -502,13 +581,6 @@ impl<M: TextEngine> Core<M> {
                 .has(Positional::CHILDREN)
         {
             self.positional_parents.remove(&parent);
-        }
-        // Its `Create` and `Insert` so far go, with the other retagged
-        // views' in one pass ([`Self::drop_retagged`]).
-        if was_created {
-            let retags = self.retags.get_or_insert_default();
-            retags.made.remove(&id);
-            retags.retagged.insert(id, self.mount.len());
         }
         self.invalidate_parent_column(key);
         // The kind's own state and layout.
@@ -584,7 +656,18 @@ impl<M: TextEngine> Core<M> {
                     self.hold_back(scope, key)
                 }
             {
+                let end = self.mount.len();
                 self.ensure_created(key);
+                if let Some(made) = made {
+                    // Where it was first put is still its place, and later
+                    // items may have put siblings below it there: it is
+                    // made of its new kind from the start.
+                    debug_assert!(
+                        matches!(self.mount[made], MountItem::Create { id: it, .. } if it == id)
+                    );
+                    self.mount[made] = self.mount.remove(end);
+                    return true;
+                }
                 let pos = self.retag_child_pos(parent, key);
                 self.note_created_child(parent, key, pos);
                 let before = self.native_before_at(parent, key, pos);
@@ -593,6 +676,8 @@ impl<M: TextEngine> Core<M> {
                     child: id,
                     before,
                 });
+            } else if made.is_some() {
+                self.unmake(id);
             }
         } else if let Some((parent, before)) = at {
             let _ = self.insert(parent, id, before);
@@ -663,35 +748,46 @@ impl<M: TextEngine> Core<M> {
         pos
     }
 
-    /// Whether made view `id`'s `Create` is still in the mount items (it was
-    /// made in this batch). Each item is looked at once a round of renders,
-    /// not once a view.
-    pub(super) fn made_in_this_batch(&mut self, id: NodeId) -> bool {
+    /// Where made view `id`'s `Create` is in the mount items, if it is still
+    /// there (it was made in this batch). Each item is looked at once a
+    /// round of renders, not once a view.
+    pub(super) fn made_in_this_batch(&mut self, id: NodeId) -> Option<usize> {
         let retags = self.retags.get_or_insert_default();
         let from = retags.seen;
-        retags
-            .made
-            .extend(self.mount[from..].iter().filter_map(|m| match m {
-                MountItem::Create { id, .. } => Some(*id),
-                _ => None,
-            }));
+        retags.made.extend(
+            (from..)
+                .zip(&self.mount[from..])
+                .filter_map(|(at, m)| match m {
+                    MountItem::Create { id, .. } => Some((*id, at)),
+                    _ => None,
+                }),
+        );
         retags.seen = self.mount.len();
-        let made = retags.made.contains(&id);
+        let made = retags.made.get(&id).copied();
         self.retagging(self.mount.len() - from);
         made
     }
 
-    /// Drops the `Create` and `Insert` items the retagged views had before
-    /// they took their kind ([`Self::retag`]), in one pass.
+    /// The `Create` and `Insert` made view `id` has so far go, with the
+    /// others' in one pass ([`Self::drop_retagged`]).
+    fn unmake(&mut self, id: NodeId) {
+        let then = self.mount.len();
+        let retags = self.retags.get_or_insert_default();
+        retags.made.remove(&id);
+        retags.unmade.insert(id, then);
+    }
+
+    /// Drops the `Create` and `Insert` items of the views unmade
+    /// ([`Self::unmake`]), in one pass.
     pub(super) fn drop_retagged(&mut self) {
         let Some(retags) = self.retags.as_deref_mut() else {
             return;
         };
-        if retags.retagged.is_empty() {
+        if retags.unmade.is_empty() {
             return;
         }
-        let retagged = std::mem::take(&mut retags.retagged);
-        let (seen, made) = (retags.seen, &mut retags.made);
+        let unmade = std::mem::take(&mut retags.unmade);
+        pass_over_unmade(&mut self.mount, &unmade);
         let mut at = 0;
         self.mount.retain(|m| {
             let i = at;
@@ -699,15 +795,11 @@ impl<M: TextEngine> Core<M> {
             let (MountItem::Create { id, .. } | MountItem::Insert { child: id, .. }) = m else {
                 return true;
             };
-            if retagged.get(id).is_some_and(|&then| i < then) {
-                return false;
-            }
-            if i >= seen && matches!(m, MountItem::Create { .. }) {
-                made.insert(*id);
-            }
-            true
+            unmade.get(id).is_none_or(|&then| i >= then)
         });
-        retags.seen = self.mount.len();
+        // The items that stay moved: they are looked at again.
+        retags.made.clear();
+        retags.seen = 0;
         self.retagging(at);
     }
 
