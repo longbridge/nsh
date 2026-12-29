@@ -12,6 +12,10 @@ const pages: Record<string, string> = {
   // Nothing listens there.
   unreachable: "http://127.0.0.1:8792/page",
   "redirected-unreachable": `${site}/redirect-unreachable`,
+  "page-part": `${site}/page#part`,
+  "untrusted-part": `${untrusted}/page#part`,
+  "redirected-part": `${site}/redirect-untrusted#part`,
+  "unreachable-part": "http://127.0.0.1:8792/page#part",
 };
 
 const src = signal("");
