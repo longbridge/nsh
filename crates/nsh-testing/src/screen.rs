@@ -143,13 +143,14 @@ impl SheetState {
         })
     }
 
-    /// Whether what is behind it takes touches, on a screen `screen` tall: it
-    /// rests at its largest undimmed detent or at a lower one.
-    fn is_undimmed(&self, screen: Points) -> bool {
+    /// Whether a touch `y` below the top of a screen `screen` tall reaches
+    /// what is behind it: above the sheet, which rests at its largest
+    /// undimmed detent or at a lower one.
+    fn passes(&self, y: Points, screen: Points) -> bool {
         let height = |d| detent_height(d, screen);
         let most = self.undimmed.filter(|d| self.detents.contains(d));
         most.zip(self.resting(screen))
-            .is_some_and(|(most, at)| height(at) <= height(most))
+            .is_some_and(|(most, at)| height(at) <= height(most) && y.0 < screen.0 - height(at))
     }
 }
 
@@ -191,6 +192,22 @@ pub(crate) enum RightClick {
     Dismiss(NodeId),
 }
 
+/// What has the keyboard focus in one window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WindowFocus {
+    /// The input that has it.
+    pub(crate) input: Option<NodeId>,
+    /// The view (not an input) that has it.
+    pub(crate) view: Option<NodeId>,
+}
+
+impl WindowFocus {
+    /// The input or the view that has it.
+    pub(crate) fn current(self) -> Option<NodeId> {
+        self.input.or(self.view)
+    }
+}
+
 /// The native views as the mount items built them: their tree, what they
 /// show (text, test id, accessibility label), the events they report,
 /// inputs' text, scroll views' offsets, the screens and modals a back
@@ -202,11 +219,11 @@ pub struct Screen {
     /// Children of each view, bottom to top.
     children: HashMap<NodeId, Vec<NodeId>>,
     commands: Vec<(NodeId, Command)>,
-    /// The input that has the focus.
-    focused: Option<NodeId>,
-    /// The view that takes presses Tab gave the keyboard focus to (macOS,
-    /// the web).
-    key_focus: Option<NodeId>,
+    /// What has the keyboard focus in each window, by the window's root.
+    focus: BTreeMap<NodeId, WindowFocus>,
+    /// The root of the window the keys go to, on a desktop; `None` where
+    /// the app has no windows of its own: it has one focus.
+    key_window: Option<NodeId>,
     /// Inputs configured to take the focus when they mount (`autoFocus`)
     /// that are not in a window yet, in the order they were configured.
     auto_focus: Vec<NodeId>,
@@ -501,6 +518,8 @@ struct View {
     /// Its children are read in screen order along this axis (a list in
     /// its parent's viewport, `ViewProps::screen_order`).
     screen_order: Option<nsh_core::geometry::Axis>,
+    /// They are read from the right (`ViewProps::right_to_left`).
+    right_to_left: bool,
     /// An overlay the platform shows beyond its root view
     /// (`ViewProps::beyond_root`): its window's bounds do not hide it.
     beyond_root: bool,
@@ -870,7 +889,7 @@ impl Screen {
             // An input inside a disabled view takes no focus, as a
             // disabled fieldset's controls.
             if !self.in_disabled_view(id) {
-                self.focused = Some(id);
+                self.focus_input(id);
             }
             false
         });
@@ -1055,6 +1074,7 @@ impl Screen {
                 view.pointer_events = props.pointer_events;
                 view.hit_slop = props.hit_slop;
                 view.screen_order = props.screen_order;
+                view.right_to_left = props.right_to_left;
                 view.beyond_root = props.beyond_root;
             }
             MountItem::Keymap(keymap) => self.keymap = Some(keymap.clone()),
@@ -1334,9 +1354,13 @@ impl Screen {
             Command::Focus | Command::FocusInPlace
                 if self.input(id).is_some() && !self.in_disabled_view(id) =>
             {
-                self.focused = Some(id)
+                self.focus_input(id)
             }
-            Command::Blur if id == ROOT || self.focused == Some(id) => self.focused = None,
+            Command::Blur => {
+                for focus in self.focus.values_mut() {
+                    focus.input.take_if(|input| id == ROOT || *input == id);
+                }
+            }
             Command::ScrollTo { x, y, .. } => {
                 let (start, end) = self.scroll_range(id);
                 if let Some(scroll) = self.scroll_mut(id) {
@@ -1753,13 +1777,14 @@ impl Screen {
             !inside
         });
         self.hovered = hovered;
-        if self.focused.is_some_and(|v| self.within(v, id)) {
-            self.focused = None;
+        let mut focus = std::mem::take(&mut self.focus);
+        for focus in focus.values_mut() {
+            focus.input.take_if(|v| self.within(*v, id));
+            if let Some(key) = focus.view.take_if(|v| self.within(*v, id)) {
+                self.clear_state(key, nsh_core::tailwind::state::FOCUSED);
+            }
         }
-        if let Some(key) = self.key_focus.filter(|&v| self.within(v, id)) {
-            self.key_focus = None;
-            self.clear_state(key, nsh_core::tailwind::state::FOCUSED);
-        }
+        self.focus = focus;
         #[cfg(any(test, feature = "js"))]
         if self.children.contains_key(&id) {
             let mut stack = vec![id];
@@ -2134,9 +2159,14 @@ impl Screen {
         if let Some(horizontal) = horizontal
             && children.len() > 1
         {
+            let from_right = horizontal && self.nodes.get(&id).is_some_and(|v| v.right_to_left);
             let start = |child: &NodeId| {
                 let frame = self.nodes.get(child).map(|v| v.frame).unwrap_or_default();
-                let (main, cross) = if horizontal {
+                let (main, cross) = if from_right {
+                    // The sum is rounded: `nsh_core::scroll::reading_order`.
+                    let right = frame.right().0 + 196_608.0;
+                    (Points(-right), frame.origin.y)
+                } else if horizontal {
                     (frame.origin.x, frame.origin.y)
                 } else {
                     (frame.origin.y, frame.origin.x)
@@ -2613,6 +2643,7 @@ impl Screen {
         self.windows.retain(|(root, _)| *root != id);
         self.hidden_windows.remove(&id);
         self.window_sizes.remove(&id);
+        self.focus.remove(&id);
     }
 
     /// The window the app asked for a back in since the last call.
@@ -3564,16 +3595,12 @@ impl Screen {
     }
 
     /// The view of a dialog over `target` that takes a pointer at the middle
-    /// of what shows of it. An iOS sheet that leaves what is behind it usable
-    /// is no such dialog.
+    /// of what shows of it.
     pub(crate) fn dialog_over(&self, target: NodeId) -> Option<NodeId> {
         let at = self.visible_bounds_in_root(target)?.center();
         let hit = self.hit_pointer_for(target, at);
         let dialog = self.up_to(hit, |v| v.kind == Some(ViewKind::Modal))?;
-        let screen = self.viewport.map_or(Points(0.0), |size| size.height);
-        let sheet = self.nodes.get(&dialog)?.sheet.as_ref();
-        let is_undimmed = self.os == Some(Os::Ios) && sheet.is_some_and(|s| s.is_undimmed(screen));
-        (!is_undimmed && !self.is_inside(target, dialog)).then_some(hit)
+        (!self.is_inside(target, dialog)).then_some(hit)
     }
 
     /// `id` as a selector a test would write: its test id, else the first
@@ -3642,26 +3669,28 @@ impl Screen {
             .chain(target)
             .into_iter()
             .find(|&id| self.kind(id) == Some(ViewKind::InputAccessory));
-        self.hit_pointer_in(at, self.window_of(target), accessory)
-    }
-
-    fn hit_pointer_in(
-        &self,
-        at: Point<Points>,
-        window: NodeId,
-        accessory: Option<NodeId>,
-    ) -> NodeId {
+        let window = self.window_of(target);
         let order = self.attached();
         let attached: HashSet<NodeId> = order.iter().copied().collect();
         // The dialogs presented over this window first, the last one on
         // top: a dialog is over its window wherever its node is in the
         // tree, so the views around that node (a card that clips) take no
-        // part in where it is hit.
+        // part in where it is hit. An iOS sheet may leave what is behind it
+        // usable. It rests at the bottom of the screen, but its content is
+        // laid out from the top here, so only a target outside it is judged
+        // by where the sheet is.
+        let screen = self.viewport.map_or(Points(0.0), |size| size.height);
+        let passes = |dialog| {
+            let sheet = self.nodes.get(&dialog).and_then(|v| v.sheet.as_ref());
+            self.os == Some(Os::Ios)
+                && sheet.is_some_and(|s| s.passes(at.y, screen))
+                && !self.within(target, dialog)
+        };
         let dialogs = self
             .modals_among(&order)
             .into_iter()
             .rev()
-            .filter(|id| self.window_of(*id) == window);
+            .filter(|&id| self.window_of(id) == window && !passes(id));
         // The root is the platform's, at the root's origin.
         let local = |id: NodeId| match self.nodes.contains_key(&id) {
             true => self.local_point(id, at),
@@ -4673,23 +4702,60 @@ impl Screen {
         self.nodes.get_mut(&id)?.input.as_mut()
     }
 
-    /// The input that has the focus.
+    /// The input that has the focus in the window the keys go to.
     pub(crate) fn focused(&self) -> Option<NodeId> {
-        self.focused
+        self.focus_in(self.key_window()).input
     }
 
-    pub(crate) fn set_focused(&mut self, id: Option<NodeId>) {
-        self.focused = id;
-    }
-
-    /// The view (not an input) with the keyboard focus, while it is
-    /// mounted: a pressable or a `focusable` view Tab moved it to.
+    /// The view (not an input) with the keyboard focus in the window the
+    /// keys go to, while it is mounted: a pressable or a `focusable` view
+    /// Tab moved it to.
     pub(crate) fn key_focus(&self) -> Option<NodeId> {
-        self.key_focus.filter(|id| self.nodes.contains_key(id))
+        self.focus_in(self.key_window()).view
     }
 
-    pub(crate) fn set_key_focus(&mut self, id: Option<NodeId>) {
-        self.key_focus = id;
+    /// The root of the window the keys go to.
+    pub(crate) fn key_window(&self) -> NodeId {
+        self.key_window.unwrap_or(ROOT)
+    }
+
+    /// The keys go to the window `root` from now on. Each window keeps its
+    /// own focus, as the desktops' do: no view hears of the change.
+    pub(crate) fn set_key_window(&mut self, root: NodeId) {
+        self.key_window = Some(root);
+    }
+
+    /// The root of the window whose focus view `id` takes.
+    pub(crate) fn focus_window(&self, id: NodeId) -> NodeId {
+        match self.key_window {
+            Some(_) => self.window_of(id),
+            None => ROOT,
+        }
+    }
+
+    /// What has the keyboard focus in each window, by the window's root.
+    pub(crate) fn focuses(&self) -> Vec<(NodeId, WindowFocus)> {
+        let own = self.key_window.iter().flat_map(|_| &self.windows);
+        std::iter::once(ROOT)
+            .chain(own.map(|(root, _)| *root))
+            .map(|root| (root, self.focus_in(root)))
+            .collect()
+    }
+
+    /// What has the keyboard focus in the window `root`.
+    pub(crate) fn focus_in(&self, root: NodeId) -> WindowFocus {
+        let mut focus = self.focus.get(&root).copied().unwrap_or_default();
+        focus.view.take_if(|id| !self.nodes.contains_key(id));
+        focus
+    }
+
+    pub(crate) fn set_focus_in(&mut self, root: NodeId, focus: WindowFocus) {
+        self.focus.insert(root, focus);
+    }
+
+    fn focus_input(&mut self, id: NodeId) {
+        let window = self.focus_window(id);
+        self.focus.entry(window).or_default().input = Some(id);
     }
 
     /// Tab's stops, in tree order (a scroll view's content in screen
@@ -4818,8 +4884,9 @@ impl Screen {
         if self.native_host(hit).is_some() {
             return None;
         }
+        let focus = self.focus_in(self.focus_window(view));
         if self.input(hit).is_some() || self.keeps_focus(hit) {
-            return self.focused().or(self.key_focus());
+            return focus.current();
         }
         self.window_chain(hit)
             .into_iter()
@@ -4829,7 +4896,7 @@ impl Screen {
                     && !self.in_hidden_view(id)
                     && self.receives_pointer(id)
             })
-            .or_else(|| self.key_focus())
+            .or(focus.view)
     }
 
     /// Whether `id` or a view it is in is `focusable={false}`: a press
@@ -6531,8 +6598,13 @@ mod tests {
         ]));
         screen.set_hovered(vec![4, 2]);
         screen.set_state(4, HOVERED, true);
-        screen.set_focused(Some(6));
-        screen.set_key_focus(Some(8));
+        screen.set_focus_in(
+            ROOT,
+            WindowFocus {
+                input: Some(6),
+                view: Some(8),
+            },
+        );
         screen.set_state(8, FOCUSED, true);
         // Removed, kept alive (a JS cycle holds it): it and what it holds
         // leave the hover and the focus, their states cleared.
@@ -6622,7 +6694,7 @@ mod tests {
     /// What presses, selectors, Tab and a back each take for the top dialog.
     fn assert_top_dialog(screen: &Screen, modal: NodeId, close: NodeId) {
         let at = Point::new(Points(10.0), Points(10.0));
-        assert_eq!(screen.hit_pointer_in(at, ROOT, None), close);
+        assert_eq!(screen.hit_pointer_for(ROOT, at), close);
         let found = screen.resolve(&Selector::parse("text:Close").unwrap());
         assert_eq!(found.first(), Some(&close));
         assert_eq!(screen.focus_scope(ROOT), Some(modal));

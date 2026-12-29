@@ -1,10 +1,11 @@
 //! The platform's part of `nsh test --target ios` (`nsh_testing::agent`):
-//! where a node's view is in the window, and what a user's fingers and
-//! keyboard do there, as IOHID events UIKit takes as the system's
-//! ([`crate::synth`]): the touches go through hit testing, gesture
-//! recognizers, scroll views and text inputs as real ones do. The agent
-//! calls from a thread of its own; each call does its work on the main
-//! queue (`exec_sync`) and returns once the input is handed over.
+//! where a node's view is in the window (or, for `app.layout`, in the app's
+//! root), and what a user's fingers and keyboard do there, as IOHID events
+//! UIKit takes as the system's ([`crate::synth`]): the touches go through
+//! hit testing, gesture recognizers, scroll views and text inputs as real
+//! ones do. The agent calls from a thread of its own; each call does its
+//! work on the main queue (`exec_sync`) and returns once the input is
+//! handed over.
 
 use std::{
     cell::{Cell, RefCell},
@@ -874,12 +875,12 @@ fn bars_over(
     (top, bottom)
 }
 
-/// `rect` of `view` in `window`'s points, if the view shows.
-fn bounds_in(view: &UIView, rect: CGRect, window: &UIWindow) -> Option<Bounds<Points>> {
+/// `rect` of `view` in `root`'s points, if the view shows.
+fn bounds_in(view: &UIView, rect: CGRect, root: &UIView) -> Option<Bounds<Points>> {
     if view.window().is_none() || view.isHidden() {
         return None;
     }
-    let r = view.convertRect_toView(rect, Some(window));
+    let r = view.convertRect_toView(rect, Some(root));
     Some(Bounds::new(
         point(Points(r.origin.x as f32), Points(r.origin.y as f32)),
         Size::new(Points(r.size.width as f32), Points(r.size.height as f32)),
@@ -891,6 +892,21 @@ impl Native for IosNative {
         self.on_main(move |view, window| {
             let ui = view.with_mounter(|m| m.ui_view(id))??;
             bounds_in(&ui, ui.bounds(), window)
+        })
+        .flatten()
+    }
+
+    fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+        self.on_main(move |view, window| {
+            let ui = view.with_mounter(|m| m.ui_view(id))??;
+            // An embedding app puts the app's root anywhere in its window. A
+            // modal's views are outside the root: they keep the window's.
+            let root = if ui.isDescendantOfView(&view.container) {
+                &*view.container
+            } else {
+                window
+            };
+            bounds_in(&ui, ui.bounds(), root)
         })
         .flatten()
     }

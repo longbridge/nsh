@@ -53,3 +53,33 @@ test("closing an outer block from its content draws the caret at the end of its 
   expect(selection(app)).toBe(summaryEnd.selection);
   expect(caretX(app)).toBe(summaryEnd.x);
 });
+
+test("markdown details keep initial open state across view toggles, reimport, and TextView", async () => {
+  const app = await open("./fixtures/rich-editor-details-markdown.tsx");
+  await app.waitFor("text:Build logs");
+  expect(app.shows("text:Build succeeded")).toBe(false);
+
+  // Expanding in the view reveals the list without changing the document's initial `open`.
+  await app.press("role:button[Build logs]");
+  await app.waitFor("text:Build succeeded");
+  await app.press("text:Export");
+  await app.waitFor("text:md head=<details> body=true");
+
+  // Reimporting the exported Markdown into a fresh RichEditor starts closed and toggles cleanly.
+  await app.press("text:Reimported");
+  await app.waitFor("text:Build logs");
+  await app.waitFor("text:Build succeeded", { state: "gone" });
+  await app.press("role:button[Build logs]");
+  await app.waitFor("text:Build succeeded");
+  await app.press("role:button[Build logs]");
+  await app.waitFor("text:Build succeeded", { state: "gone" });
+
+  // Rendering the same Markdown in TextView starts closed and toggles cleanly.
+  await app.press("text:Preview");
+  await app.waitFor("text:Build logs");
+  await app.waitFor("text:Build succeeded", { state: "gone" });
+  await app.press("text:Build logs");
+  await app.waitFor("text:Build succeeded");
+  await app.press("text:Build logs");
+  await app.waitFor("text:Build succeeded", { state: "gone" });
+});

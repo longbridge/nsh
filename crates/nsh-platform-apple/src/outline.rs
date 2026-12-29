@@ -1,0 +1,213 @@
+//! Boxes with rounded corners as Core Graphics paths: the shapes the macOS
+//! and iOS decorations fill, stroke and mask with.
+
+use nsh_core::{
+    CornerRadii, Corners, Point, Points,
+    geometry::{bounds, point, size},
+    shape::{Segment, rounded_rect},
+};
+use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::CGMutablePath;
+
+/// `rect` shrunk by `d` on every side.
+pub fn inset(rect: CGRect, d: CGFloat) -> CGRect {
+    CGRect::new(
+        CGPoint::new(rect.origin.x + d, rect.origin.y + d),
+        CGSize::new(
+            (rect.size.width - 2.0 * d).max(0.0),
+            (rect.size.height - 2.0 * d).max(0.0),
+        ),
+    )
+}
+
+/// A rectangle with the corners `radii` (circular or continuous).
+pub fn rounded(rect: CGRect, radii: CornerRadii) -> CFRetained<CGMutablePath> {
+    let path = CGMutablePath::new();
+    add_rounded(&path, rect, radii, false);
+    path
+}
+
+/// Adds a rectangle with the corners `radii` to `path`, counterclockwise
+/// with `reverse` (a hole under the non-zero rule).
+pub fn add_rounded(path: &CGMutablePath, rect: CGRect, radii: CornerRadii, reverse: bool) {
+    let corners = radii.to_array().map(|r| (r.0 as CGFloat, r.0 as CGFloat));
+    add_outline(path, rect, corners, radii.continuous, reverse);
+}
+
+/// Adds `nsh_core::shape::rounded_rect` to `path`: `rect` with elliptical
+/// `corners` (horizontal and vertical radii, clockwise from the top left).
+pub fn add_outline(
+    path: &CGMutablePath,
+    rect: CGRect,
+    corners: [(CGFloat, CGFloat); 4],
+    continuous: bool,
+    reverse: bool,
+) {
+    segments(rect, corners, continuous, reverse, &mut |s| add(path, s));
+}
+
+/// Side `side` (`0` the top, then clockwise) of the outline [`rounded`] draws:
+/// an open line from the middle of one corner to the middle of the next. It
+/// has the same segments on every box, as Core Animation moves one path to
+/// another point by point.
+pub fn rounded_side(rect: CGRect, radii: CornerRadii, side: usize) -> CFRetained<CGMutablePath> {
+    // The corner each side ends in: where it begins and the points of its curves
+    // (none, one or three), and how many points it has.
+    let none = point(Points::ZERO, Points::ZERO);
+    let mut corners = [([none; 10], 0); 4];
+    let mut count = 0;
+    let circles = radii.to_array().map(|r| (r.0 as CGFloat, r.0 as CGFloat));
+    segments(rect, circles, radii.continuous, false, &mut |s| match s {
+        Segment::Move(to) | Segment::Line(to) => {
+            corners[count] = ([to; 10], 1);
+            count += 1;
+        }
+        Segment::Cubic(curve) => {
+            let (points, len) = &mut corners[count - 1];
+            points[*len..*len + 3].copy_from_slice(&curve);
+            *len += 3;
+        }
+        Segment::Close => {}
+    });
+    let (points, len) = &corners[side];
+    let [corner, into @ ..] = first_half(&points[..*len]);
+    let (points, len) = &mut corners[(side + 3) % 4];
+    points[..*len].reverse();
+    let mut before = first_half(&points[..*len]);
+    before.reverse();
+    let [start, out_of @ ..] = before;
+
+    let path = CGMutablePath::new();
+    let curves = |points: [Point<Points>; 6]| {
+        for &curve in points.as_chunks().0 {
+            add(&path, Segment::Cubic(curve));
+        }
+    };
+    add(&path, Segment::Move(start));
+    curves(out_of);
+    add(&path, Segment::Line(corner));
+    curves(into);
+    path
+}
+
+/// A corner to the middle of its arc: where it begins, the curve that leads a
+/// continuous one into its arc, and half of the arc. A curve that the corner
+/// does not have is there without length.
+fn first_half(corner: &[Point<Points>]) -> [Point<Points>; 7] {
+    let [start, a, b, c, d, e, f] = match *corner {
+        [start, a, b, c, d, e, f, ..] => [start, a, b, c, d, e, f],
+        [start, d, e, f] => [start, start, start, start, d, e, f],
+        _ => [corner[0]; 7],
+    };
+    let mid = |p: Point<Points>, q: Point<Points>| point((p.x + q.x) / 2.0, (p.y + q.y) / 2.0);
+    let (cd, de, ef) = (mid(c, d), mid(d, e), mid(e, f));
+    let (cde, def) = (mid(cd, de), mid(de, ef));
+    [start, a, b, c, cd, cde, mid(cde, def)]
+}
+
+/// The segments of `nsh_core::shape::rounded_rect`.
+fn segments(
+    rect: CGRect,
+    corners: [(CGFloat, CGFloat); 4],
+    continuous: bool,
+    reverse: bool,
+    out: &mut impl FnMut(Segment),
+) {
+    let pt = |v: CGFloat| Points(v as f32);
+    let rect = bounds(
+        point(pt(rect.origin.x), pt(rect.origin.y)),
+        size(pt(rect.size.width), pt(rect.size.height)),
+    );
+    let [tl, tr, br, bl] = corners.map(|(h, v)| size(pt(h), pt(v)));
+    let corners = Corners {
+        top_left: tl,
+        top_right: tr,
+        bottom_right: br,
+        bottom_left: bl,
+    };
+    rounded_rect(rect, corners, continuous, reverse, out);
+}
+
+/// Adds `segment` to `path`.
+fn add(path: &CGMutablePath, segment: Segment) {
+    let cg = |p: Point<Points>| (p.x.0 as CGFloat, p.y.0 as CGFloat);
+    let p = Some(path);
+    let m = std::ptr::null();
+    // SAFETY: a valid mutable path and a null transform.
+    unsafe {
+        match segment {
+            Segment::Move(to) => {
+                let (x, y) = cg(to);
+                CGMutablePath::move_to_point(p, m, x, y)
+            }
+            Segment::Line(to) => {
+                let (x, y) = cg(to);
+                CGMutablePath::add_line_to_point(p, m, x, y)
+            }
+            Segment::Cubic([c1, c2, to]) => {
+                let ((a, b), (c, d), (x, y)) = (cg(c1), cg(c2), cg(to));
+                CGMutablePath::add_curve_to_point(p, m, a, b, c, d, x, y)
+            }
+            Segment::Close => CGMutablePath::close_subpath(p),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{ffi::c_void, ptr::NonNull};
+
+    use nsh_core::geometry::px;
+    use objc2_core_graphics::{CGPath, CGPathElement, CGPathElementType};
+
+    use super::*;
+
+    fn kinds(path: &CGPath) -> Vec<CGPathElementType> {
+        unsafe extern "C-unwind" fn visit(info: *mut c_void, element: NonNull<CGPathElement>) {
+            // SAFETY: `info` is the vector below, and the element is valid.
+            unsafe {
+                (*info.cast::<Vec<CGPathElementType>>()).push(element.as_ref().r#type);
+            }
+        }
+        let mut kinds = Vec::new();
+        // SAFETY: `visit` uses the vector only during the call.
+        unsafe { CGPath::apply(Some(path), (&raw mut kinds).cast(), Some(visit)) };
+        kinds
+    }
+
+    #[test]
+    fn a_side_runs_between_the_middles_of_its_corners() {
+        let (w, h, r) = (100.0, 60.0, 12.0);
+        let rect = CGRect::new(CGPoint::ZERO, CGSize::new(w, h));
+        let round = CornerRadii::all(px(r as f32));
+        let continuous = CornerRadii {
+            continuous: true,
+            ..round
+        };
+        let square = kinds(&rounded_side(rect, CornerRadii::default(), 0));
+        for (radii, r) in [(CornerRadii::default(), 0.0), (round, r), (continuous, r)] {
+            // How far from both edges the middle of a corner is.
+            let d = r - r * std::f64::consts::FRAC_1_SQRT_2;
+            for (side, (x, y, w, h)) in [
+                (d, 0.0, w - 2.0 * d, d),
+                (w - d, d, d, h - 2.0 * d),
+                (d, h - d, w - 2.0 * d, d),
+                (0.0, d, d, h - 2.0 * d),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let path = rounded_side(rect, radii, side);
+                let b = CGPath::path_bounding_box(Some(&path));
+                let b = [b.origin.x, b.origin.y, b.size.width, b.size.height];
+                assert!(
+                    b.iter()
+                        .zip([x, y, w, h])
+                        .all(|(a, b)| (a - b).abs() < 0.01),
+                    "side {side}, {radii:?}: {b:?}"
+                );
+                assert_eq!(kinds(&path), square, "side {side}, {radii:?}");
+            }
+        }
+    }
+}

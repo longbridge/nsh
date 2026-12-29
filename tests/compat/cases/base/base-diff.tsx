@@ -13,7 +13,7 @@
 // a line number selects its line (`onLineSelectionChange`,
 // `onLineNumberPress`), where the app's add control shows
 // (`renderAddAnnotation`); the ref reads the selection (`selectedLines`,
-// `selectedText`) and sets it (`setSelectedLines`). A patch of two files
+// `selectedText`) and sets it (`setSelectedLines`). A patch of three files
 // shows each under the app's header (`renderFileHeader`, told the file),
 // which collapses it through the ref (`toggleFile`), reported
 // (`onFileToggle`); the ref lists the files (`files`), whose changes
@@ -44,14 +44,12 @@ const ADDED = `--- a/notes.txt
 +${LONG}
 `;
 const FILES = `From 1234 Mon Sep 17 00:00:00 2001
-Subject: [PATCH] Update two files
+Subject: [PATCH] Update a file
 
-An earlier version changed this line:
+An earlier version changed these lines:
 --- before
 +++ after
-@@ -1 +1 @@
--old
-+example
+@@ ... @@
 ---
 diff --git a/a.ts b/a.ts
 --- a/a.ts
@@ -60,10 +58,19 @@ diff --git a/a.ts b/a.ts
  alpha
 -beta
 +BETA
-diff --git b/a.ts b/a.ts
+From 1234 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] Add a file
+
+--- a/notes.ts
++++ b/notes.ts
+@@ -1 +1 @@
+-old
++delta
+---
+diff --git a/b/a.ts b/b/a.ts
 new file mode 100644
 --- /dev/null
-+++ b/a.ts
++++ b/b/a.ts
 @@ -0,0 +1 @@
 +gamma
 `;

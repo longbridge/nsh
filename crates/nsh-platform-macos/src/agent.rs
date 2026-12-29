@@ -419,7 +419,7 @@ fn host_rect(view: &crate::view::NshView, rect: NSRect) -> Option<(Retained<NSVi
             if cur.ns().isHidden() {
                 return None;
             }
-            let o = cur.ns().frame().origin;
+            let o = cur.view_frame().origin;
             at.origin.x += o.x;
             at.origin.y += o.y;
             cur = cur.parent_view()?;
@@ -458,17 +458,6 @@ fn mapped(view: &crate::view::NshView, rect: NSRect) -> Option<Bounds<Points>> {
         point(Points(min_x), Points(min_y)),
         Size::new(Points(max_x - min_x), Points(max_y - min_y)),
     ))
-}
-
-/// Where `frame` goes to lie within `area` (both in screen coordinates,
-/// from the bottom), moved as little as it takes; one wider or taller than
-/// the area keeps its left edge and its top (the title bar) in it.
-fn within(frame: NSRect, area: NSRect) -> NSPoint {
-    let right = area.origin.x + area.size.width - frame.size.width;
-    let x = frame.origin.x.min(right).max(area.origin.x);
-    let top = area.origin.y + area.size.height - frame.size.height;
-    let y = frame.origin.y.max(area.origin.y).min(top);
-    NSPoint::new(x, y)
 }
 
 impl Native for MacNative {
@@ -835,7 +824,7 @@ impl Native for MacNative {
             let top_left = NSPoint::new(old.origin.x, old.origin.y + old.size.height - size.height);
             let mut frame = NSRect::new(top_left, size);
             if let Some(screen) = window.screen() {
-                frame.origin = within(frame, screen.visibleFrame());
+                frame.origin = crate::window_state::within(frame, screen.visibleFrame());
             }
             // One change: a resize, then a move, left the screenshots that
             // followed misplaced on the window (its title bar in, its right

@@ -803,6 +803,9 @@ pub(super) struct ListState {
     /// The list's viewport grew since [`ListState::anchor_end`] last
     /// anchored the end: the platform clamps to an end that came nearer.
     pub(super) grew: bool,
+    /// How much longer than the content the platform was told it is
+    /// ([`ListState::hold_end`]).
+    pub(super) held: f32,
     /// Where the list rests ([`ListAlignment`]; an inverted list ignores it).
     pub(super) alignment: ListAlignment,
     /// `stickyHeaderIndices`, sorted.
@@ -986,6 +989,7 @@ impl ListState {
             revealing: false,
             resized: false,
             grew: false,
+            held: 0.0,
             start_threshold: START_THRESHOLD,
             max_overscan: MAX_OVERSCAN,
             cost_stale: false,
@@ -2363,6 +2367,12 @@ impl ListState {
         }
     }
 
+    /// Whether it has cells side by side that go from the left also right to
+    /// left: it is not mirrored. One cell a row has no order.
+    pub(super) fn cells_from_left(&self) -> bool {
+        self.parent || !self.horizontal && self.columns > 1
+    }
+
     /// Whether it shows mirrored (horizontal, right to left): its left and
     /// right content padding keep their sides on screen.
     pub(super) fn set_mirrored(&mut self, mirrored: bool) {
@@ -2706,6 +2716,24 @@ impl ListState {
         self.anchored_end = end;
         self.offset += delta;
         delta
+    }
+
+    /// After [`ListState::anchor_end`]: works out how much longer than the
+    /// content the platform is told it is ([`ListState::held`]). A list that
+    /// waits for its last row's size scrolls once, to where the row really
+    /// ends; when its viewport grew meanwhile by more than the row's
+    /// estimate, a platform would clamp the offset first, and that scroll
+    /// count it twice.
+    ///
+    /// Not when rows went away until the content ends above the offset: no
+    /// row would show there, so the last one would never be measured.
+    pub(super) fn hold_end(&mut self) {
+        let shows_rows = self.offset < self.content_len();
+        self.held = if self.grew && shows_rows && !self.user_owns_scroll() {
+            (self.offset - self.end_offset()).max(0.0)
+        } else {
+            0.0
+        };
     }
 
     /// Whether the last [`ListState::anchor_end`] left the end to an animated

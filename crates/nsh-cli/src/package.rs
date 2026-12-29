@@ -500,6 +500,29 @@ fn is_file_name(text: &str) -> bool {
         && !text.chars().any(char::is_control)
 }
 
+/// Fails when `value`, what a generated file holds of `key`, has a control
+/// character: the file is read line by line, where a line break would start
+/// a line of its own.
+pub(crate) fn check_one_line(key: &str, value: &str) -> anyhow::Result<()> {
+    if value.chars().any(char::is_control) {
+        bail!(
+            "{key} {value:?} has a line break or another control character: give it as one line of text"
+        );
+    }
+    Ok(())
+}
+
+/// Fails when `version`, which names a package's file, is not part of a
+/// file name.
+pub(crate) fn check_file_version(version: &str) -> anyhow::Result<()> {
+    if !is_file_name(version) {
+        bail!(
+            "the app's version {version:?} is part of the package's file name, so it is not empty and has no `/`, `\\` or control character"
+        );
+    }
+    Ok(())
+}
+
 /// The directory of the app's `nsh.json`.
 pub(crate) fn config_dir(entry: &Path) -> PathBuf {
     nsh_bundler::app_dir::config_dir_of(entry)
@@ -513,13 +536,14 @@ pub(crate) fn linux_desktop_entry(
     id: &str,
     executable: &str,
     icon: bool,
-) -> String {
+) -> anyhow::Result<String> {
+    check_one_line("the app's id", id)?;
     let localized: String = desktop_names(&config.localized_names)
         .iter()
         .map(|(locale, name)| format!("Name[{locale}]={}\n", desktop_entry_string(name)))
         .collect();
     let line = format!("\nName={}\n", desktop_entry_string(name));
-    desktop_entry(
+    let entry = desktop_entry(
         name,
         id,
         executable,
@@ -529,9 +553,10 @@ pub(crate) fn linux_desktop_entry(
     )
     .replace(
         "Categories=Utility;",
-        &crate::linux_store::desktop_categories(store),
+        &crate::linux_store::desktop_categories(store)?,
     )
-    .replacen(&line, &format!("{line}{localized}"), 1)
+    .replacen(&line, &format!("{line}{localized}"), 1);
+    Ok(entry)
 }
 
 /// `nsh.json` `"android"`.
@@ -2881,9 +2906,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
 
     fs::create_dir_all(options.out)?;
     let app = options.out.join(format!("{name}.app"));
-    if app.exists() {
-        fs::remove_dir_all(&app)?;
-    }
+    crate::output_dir::remove(options.out, &app)?;
     let resources = app.join("nsh");
     fs::create_dir_all(&resources)?;
     let copy_result = fs::copy(&runner, app.join(&executable))
@@ -3408,9 +3431,7 @@ fn package_linux(
     }
     let (stem, dir, archive) = tar_output_paths(options.out, name);
     let step = ui::Step::start(format!("packaging {}", ui::path(&dir)));
-    if dir.exists() {
-        fs::remove_dir_all(&dir)?;
-    }
+    crate::output_dir::remove(options.out, &dir)?;
     let resources = dir.join("nsh");
     fs::create_dir_all(&resources)?;
     copy_linux_program(&runner, &dir.join(executable))?;
@@ -3436,7 +3457,7 @@ fn package_linux(
     }
     fs::write(
         dir.join(format!("{id}.desktop")),
-        linux_desktop_entry(config, &store, name, id, executable, icon.is_some()),
+        linux_desktop_entry(config, &store, name, id, executable, icon.is_some())?,
     )?;
     let store_app = crate::linux_store::LinuxApp {
         name,
@@ -3578,9 +3599,7 @@ fn package_tui(
     );
     let (stem, dir, archive) = tar_output_paths(options.out, name);
     let step = ui::Step::start(format!("packaging {}", ui::path(&dir)));
-    if dir.exists() {
-        fs::remove_dir_all(&dir)?;
-    }
+    crate::output_dir::remove(options.out, &dir)?;
     let resources = dir.join("nsh");
     fs::create_dir_all(&resources)?;
     copy_linux_program(&host, &dir.join(&executable))?;
@@ -3726,9 +3745,7 @@ fn package_macos(
     let linked = link_macos_runner(options, config, built, &mut runners);
     let app = options.out.join(format!("{name}.app"));
     let step = ui::Step::start(format!("packaging {}", ui::path(&app)));
-    if app.exists() {
-        fs::remove_dir_all(&app)?;
-    }
+    crate::output_dir::remove(options.out, &app)?;
     let contents = app.join("Contents");
     let macos = contents.join("MacOS");
     let resources = contents.join("Resources");
@@ -4946,9 +4963,7 @@ fn stage_composer_icon(path: &Path, work: &Path, name: &Path) -> anyhow::Result<
         );
     }
     let staged = work.join(name);
-    if staged.exists() {
-        fs::remove_dir_all(&staged)?;
-    }
+    crate::output_dir::remove(work.parent().context("work directory")?, &staged)?;
     let status = Command::new("ditto")
         .arg(source)
         .arg(&staged)
@@ -5053,6 +5068,8 @@ fn compile_assets(
         None => Vec::new(),
     };
     let work = app.with_extension("xcassets-work");
+    let out = app.parent().context("app directory")?;
+    crate::output_dir::ensure_no_symlinks(out, Path::new(work.file_name().context("app name")?))?;
     let catalog = work.join("Assets.xcassets");
     fs::create_dir_all(&catalog)?;
     fs::write(
@@ -5146,7 +5163,7 @@ fn compile_assets(
     let keys = plist::Value::from_file(&partial)?
         .into_dictionary()
         .unwrap_or_default();
-    fs::remove_dir_all(&work)?;
+    crate::output_dir::remove(out, &work)?;
     if let Some(catalog) = app_catalog {
         // actool succeeds all the same: a set in a group with a namespace is
         // an error it prints, one without its images a warning.
@@ -5295,9 +5312,8 @@ pub(crate) fn codesign_verify(app: &Path) -> anyhow::Result<()> {
 fn make_ipa(app: &Path, ipa: &Path) -> anyhow::Result<()> {
     let staging = ipa.with_extension("payload");
     let payload = staging.join("Payload");
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
-    }
+    let out = ipa.parent().context("ipa directory")?;
+    crate::output_dir::remove(out, &staging)?;
     fs::create_dir_all(&payload)?;
     let status = Command::new("ditto")
         .arg(app)
@@ -5314,7 +5330,7 @@ fn make_ipa(app: &Path, ipa: &Path) -> anyhow::Result<()> {
         .arg(&payload)
         .arg(ipa)
         .status()?;
-    fs::remove_dir_all(&staging)?;
+    crate::output_dir::remove(out, &staging)?;
     if !status.success() {
         bail!("creating {} failed", ipa.display());
     }
@@ -7190,7 +7206,8 @@ pub(crate) mod tests {
             "com.a",
             "Example",
             false,
-        );
+        )
+        .unwrap();
         assert!(
             entry.contains(
                 "\nName=Example\nName[zh_CN]=示例\nName[zh_HK]=示例港\nName[zh_SG]=示例\nExec="
@@ -7256,7 +7273,8 @@ pub(crate) mod tests {
             "com.a",
             "A",
             false,
-        );
+        )
+        .unwrap();
         assert!(
             entry.contains("\nName=A\\\\B\nName[zh_HK]=\\s示例\\\\港\nExec="),
             "{entry}"

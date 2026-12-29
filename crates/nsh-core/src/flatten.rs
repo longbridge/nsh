@@ -700,6 +700,8 @@ fn subject(item: &MountItem) -> Option<NodeId> {
         M::Insert { child, .. } => *child,
         M::TreeOrder(_)
         | M::LayoutDirection { .. }
+        // Not sent where views are flattened.
+        | M::Directions(_)
         | M::Appearance { .. }
         | M::Keymap(_)
         | M::LayoutAnimation(_)

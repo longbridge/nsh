@@ -25,7 +25,7 @@ use nsh_core::{
     host_channel::ModuleFake,
     prelude::*,
 };
-use nsh_engine::{HostCall, HostChannel, HttpBody, HttpRequest};
+use nsh_engine::{HostCall, HostChannel, HttpRequest};
 
 use crate::{
     MemoryStorage,
@@ -2143,10 +2143,8 @@ impl From<&HttpRequest> for StubRequest {
             method: request.method.clone(),
             url: request.url.clone(),
             headers: Entries(request.headers.iter().cloned().collect()),
-            body: match &request.body {
-                HttpBody::Bytes(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
-                _ => None,
-            },
+            body: (request.body.as_bytes())
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
         }
     }
 }
@@ -2905,7 +2903,8 @@ impl App {
 
     /// Drags as `drag` does but keeps the finger down, so the test can look
     /// at the screen mid-drag (a drag preview, a drop line); `drop()` lifts
-    /// it. Headless, Linux and iOS; other native agents reject this step.
+    /// it. Headless, Linux, Windows, iOS and Android; other native agents
+    /// reject this step.
     pub async fn drag_and_hold(
         this: Instance<Self>,
         selector: String,

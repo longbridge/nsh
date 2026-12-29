@@ -174,8 +174,8 @@ view()
 |---|---|---|---|
 | `width` | `DimensionValue` | `.w(…)`, `.w_full()`, `.size(…)` | Width. |
 | `height` | `DimensionValue` | `.h(…)`, `.h_full()` | Height. |
-| `minWidth` | `LengthValue` | `.min_w(…)` | Minimum width. |
-| `minHeight` | `LengthValue` | `.min_h(…)` | Minimum height. |
+| `minWidth` | `DimensionValue` | `.min_w(…)` | Minimum width, 0 by default. `"auto"` is CSS's automatic minimum: a flex item does not shrink below its content's smallest width. |
+| `minHeight` | `DimensionValue` | `.min_h(…)` | Minimum height, 0 by default. `"auto"` as for `minWidth`. |
 | `maxWidth` | `LengthValue` | `.max_w(…)`, `.max_w_full()` | Maximum width. |
 | `maxHeight` | `LengthValue` | `.max_h(…)`, `.max_h_full()` | Maximum height. |
 | `aspectRatio` | `number \| "auto" \| "16 / 9"` | `.aspect_ratio(r)`, `.aspect_square()` | Width divided by height, a number (`1.5`) or CSS's ratio (`"16 / 9"`); the missing dimension is computed from the other one. `"auto"` sets none. |
