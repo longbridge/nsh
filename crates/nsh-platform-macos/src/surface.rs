@@ -1811,6 +1811,18 @@ impl Surface {
         frame_rate_range(self.link_rate.get(), max)
     }
 
+    /// One frame on the screen the link would follow. A paused link's
+    /// cached rate may belong to a different screen. When a test's frames
+    /// come from the deadline timer, use its interval instead.
+    pub(crate) fn display_frame_interval(&self) -> Duration {
+        if self.testing() && !self.display_frame() {
+            return Duration::from_secs_f64(TEST_FRAME);
+        }
+        let link = self.link.borrow();
+        let root = crate::window::link_root(self, link.as_ref().map(|l| &l.root));
+        Duration::from_secs_f64(1.0 / f64::from(self.screen_max(&root)))
+    }
+
     /// The highest refresh rate of the screen `root`'s window is on (the
     /// main screen while it is in no window), in Hz.
     fn screen_max(&self, root: &NshView) -> f32 {
