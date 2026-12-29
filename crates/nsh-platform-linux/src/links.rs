@@ -29,9 +29,11 @@
 //!   it could remove it): it is NSH's, and goes ([`remove_leftover`]);
 //! - one (in `$XDG_DATA_HOME` or `$XDG_DATA_DIRS`) that starts another
 //!   executable (another copy of the app): it is left alone (and any stale
-//!   NSH-generated user entry shadowing a system one is removed without
-//!   changing default handlers). The copies share the application id, so
-//!   whichever runs gets the other's links through GApplication.
+//!   NSH-generated user entry shadowing a system entry whose program exists
+//!   and already opens all required types is removed without changing default
+//!   handlers; otherwise NSH's own entry is kept and updated). The copies
+//!   share the application id, so whichever runs gets the other's links
+//!   through GApplication.
 //!
 //! An entry changes as a whole (a temporary file renamed into place). A
 //! scheme becomes the app's by default (`xdg-mime default`) only when no
@@ -233,10 +235,12 @@ fn plan_in(
     };
     let system = system_entry(env.user_data_dir, env.system_dirs, &file);
     let this = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
-    let starts_this = |program: &str| {
-        resolve_in(program, env.path).is_some_and(|p| p.canonicalize().is_ok_and(|p| p == this))
+    let classify = |program: &str| match resolve_in(program, env.path) {
+        Some(p) if p.canonicalize().is_ok_and(|c| c == this) => Program::This,
+        Some(p) if p.is_file() => Program::Other,
+        _ => Program::Missing,
     };
-    if development && installed(current.as_deref(), app_id, starts_this) {
+    if development && installed(current.as_deref(), app_id, |p| classify(p) == Program::This) {
         return Some(Plan::Foreign);
     }
     let own = OwnEntry {
@@ -250,7 +254,7 @@ fn plan_in(
         system.as_deref(),
         app_id,
         types,
-        starts_this,
+        classify,
         own,
     ))
 }
@@ -398,6 +402,9 @@ fn resolve(program: &str) -> Option<PathBuf> {
 
 /// [`resolve`] looking up unqualified names in `path` (`PATH`).
 fn resolve_in(program: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    if program.is_empty() {
+        return None;
+    }
     let candidate = Path::new(program);
     if candidate.is_absolute() {
         return Some(candidate.to_owned());
@@ -455,6 +462,17 @@ enum Plan {
     Foreign,
 }
 
+/// How a desktop entry's program relates to this running executable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Program {
+    /// Resolves to this running executable.
+    This,
+    /// Resolves to another existing file on disk.
+    Other,
+    /// Does not resolve to an existing file (gone, relative, or malformed).
+    Missing,
+}
+
 /// Builders and lazy icon probes for NSH's own generated user entry.
 struct OwnEntry<B, A, I> {
     build: B,
@@ -492,19 +510,23 @@ fn installed(current: Option<&str>, app_id: &str, starts_this: impl Fn(&str) -> 
 ///   otherwise it is left alone ([`Plan::Foreign`]);
 /// - otherwise (no user entry, or one NSH wrote), if an active system entry
 ///   exists:
-///   - one whose `Exec` starts another executable is left unshadowed:
-///     [`Plan::Foreign`] when there is no user entry, or
-///     [`Plan::Remove`] (`set_defaults: false`) to clear a stale NSH-generated
-///     user entry that would otherwise shadow the working system entry;
-///   - one whose `Exec` starts this executable and already opens all `types`
-///     with a URL field code needs no user entry ([`Plan::Current`], or
-///     [`Plan::Remove`] with `set_defaults: true` to clear a stale
-///     NSH-generated user entry that would shadow it);
-///   - one whose `Exec` starts this executable but lacks types or a URL
-///     field code is merged with the missing types and marked
-///     `X-NSH-Generated=true` in `$XDG_DATA_HOME` so system metadata (`Icon`,
-///     `Categories`, localized keys, actions) is preserved and the override is
-///     removed once the system entry catches up;
+///   - one whose `Exec` starts another executable (or is missing):
+///     - with no user entry: left alone ([`Plan::Foreign`]);
+///     - with an NSH-generated user entry, when the system entry's program
+///       exists (`Exec` and any non-empty `TryExec`) and it already opens all
+///       `types` with a URL field code: [`Plan::Remove`] (`set_defaults: false`)
+///       so the working system entry takes over;
+///     - otherwise (system entry lacks types / URL field code or its program
+///       is gone): fall through to keep and update NSH's own user entry;
+///   - one whose `Exec` starts this executable and whose `TryExec` (when
+///     non-empty) exists:
+///     - already opens all `types` with a URL field code: needs no user entry
+///       ([`Plan::Current`], or [`Plan::Remove`] with `set_defaults: true` to
+///       clear a stale NSH-generated user entry that would shadow it);
+///     - lacks types or a URL field code: merged with the missing types and
+///       marked `X-NSH-Generated=true` in `$XDG_DATA_HOME` so system metadata
+///       (`Icon`, `Categories`, localized keys, actions) is preserved and the
+///       override is removed once the system entry catches up;
 /// - otherwise, NSH's own entry is written (or kept when unchanged, without
 ///   walking XDG icon directories when `current` is already up to date).
 fn plan(
@@ -512,7 +534,7 @@ fn plan(
     system: Option<&str>,
     app_id: &str,
     types: &Types,
-    starts_this: impl Fn(&str) -> bool,
+    classify: impl Fn(&str) -> Program,
     own: OwnEntry<
         impl Fn(Option<&str>) -> String,
         impl FnOnce() -> Option<String>,
@@ -522,7 +544,7 @@ fn plan(
     if let Some(current) = current
         && !written_by_nsh(current, app_id)
     {
-        if !starts_entry(current, starts_this) {
+        if !starts_entry(current, |program| classify(program) == Program::This) {
             return Plan::Foreign;
         }
         return match merge(current, types) {
@@ -531,31 +553,51 @@ fn plan(
         };
     }
     if let Some(system) = system.filter(|text| boolean(text, "Hidden") != Some(true)) {
-        if !starts_entry(system, starts_this) {
-            return if current.is_some() {
-                Plan::Remove {
-                    set_defaults: false,
-                }
-            } else {
-                Plan::Foreign
-            };
-        }
-        return match merge(system, types) {
-            None => {
-                if current.is_some() {
-                    Plan::Remove { set_defaults: true }
-                } else {
-                    Plan::Current
-                }
-            }
-            Some(merged) => {
-                let desired = mark_generated(&merged);
-                match current {
-                    Some(current) if current == desired => Plan::Current,
-                    _ => Plan::Write(desired),
-                }
-            }
+        let exec = value(system, "Exec")
+            .and_then(|exec| program(&exec))
+            .map(|program| classify(&program));
+        let try_exec_ok = || {
+            value(system, "TryExec")
+                .filter(|program| !program.is_empty())
+                .is_none_or(|program| classify(&program) != Program::Missing)
         };
+        match exec {
+            Some(Program::This) => {
+                if try_exec_ok() {
+                    return match merge(system, types) {
+                        None => {
+                            if current.is_some() {
+                                Plan::Remove { set_defaults: true }
+                            } else {
+                                Plan::Current
+                            }
+                        }
+                        Some(merged) => {
+                            let desired = mark_generated(&merged);
+                            match current {
+                                Some(current) if current == desired => Plan::Current,
+                                _ => Plan::Write(desired),
+                            }
+                        }
+                    };
+                }
+            }
+            Some(Program::Other) => {
+                if current.is_none() {
+                    return Plan::Foreign;
+                }
+                if merge(system, types).is_none() && try_exec_ok() {
+                    return Plan::Remove {
+                        set_defaults: false,
+                    };
+                }
+            }
+            Some(Program::Missing) | None => {
+                if current.is_none() {
+                    return Plan::Foreign;
+                }
+            }
+        }
     }
     if !own.development
         && let Some(icon) = (own.adjacent_icon)()
@@ -1041,6 +1083,14 @@ mod tests {
         plan_with_system(current, None, types)
     }
 
+    fn classify_test_program(program: &str) -> Program {
+        match program {
+            "/opt/b/b" | "b" => Program::This,
+            "/usr/lib/com.a.b/B" | "/usr/bin/b" | "/elsewhere/b" | "c" => Program::Other,
+            _ => Program::Missing,
+        }
+    }
+
     /// `plan` for `com.a.b` with both user (`current`) and system entries.
     fn plan_with_system(current: Option<&str>, system: Option<&str>, types: &Types) -> Plan {
         plan(
@@ -1048,7 +1098,7 @@ mod tests {
             system,
             "com.a.b",
             types,
-            |program| program == "/opt/b/b" || program == "b",
+            classify_test_program,
             OwnEntry {
                 build: |icon: Option<&str>| {
                     entry("com.a.b", "B", Path::new("/opt/b/b"), &[], types, icon)
@@ -1265,7 +1315,14 @@ mod tests {
     fn programs_resolve_as_the_desktop_starts_them() {
         assert_eq!(resolve("/opt/b/b"), Some(PathBuf::from("/opt/b/b")));
         assert_eq!(resolve("./b"), None);
+        assert_eq!(resolve(""), None);
         assert_eq!(resolve("nsh-no-such-program-on-the-path"), None);
+        // Even if PATH contains a regular file, an empty program name must not
+        // match `file.join("") == file`.
+        let file = std::env::temp_dir().join(format!("nsh-links-pathfile-{}", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(resolve_in("", Some(file.as_os_str())), None);
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]
@@ -1278,7 +1335,7 @@ mod tests {
             Some(INSTALLED),
             "com.a.b",
             &one,
-            |program| program == "/opt/b/b" || program == "b",
+            classify_test_program,
             OwnEntry {
                 build: |_: Option<&str>| {
                     panic!("ours should not be built when a system entry is current")
@@ -1338,7 +1395,7 @@ mod tests {
             Some(INSTALLED),
             "com.a.b",
             &two,
-            |program| program == "/opt/b/b" || program == "b",
+            classify_test_program,
             OwnEntry {
                 build: |_: Option<&str>| {
                     panic!("ours should not be built when deriving from a system entry")
@@ -1386,11 +1443,13 @@ mod tests {
             "[Desktop Entry]\nExec=b %u\nX-NSH-Generated=true\n"
         );
 
-        // A system entry for another copy of the app is left unshadowed:
-        // with no user entry it stays Foreign; with a stale NSH-generated
-        // user entry (e.g. a portable copy that moved while a distro package
-        // is installed), the stale user entry is removed without touching
-        // default handlers so the working system entry shows through.
+        // A system entry for another copy of the app:
+        // - with no user entry, always Foreign;
+        // - with an NSH-generated user entry, remove it only when the system
+        //   entry's program exists and it already opens all required types;
+        //   otherwise keep and update NSH's own entry as on `main`.
+        let ours_one = entry("com.a.b", "B", Path::new("/opt/b/b"), &[], &one, None);
+        let ours_two = entry("com.a.b", "B", Path::new("/opt/b/b"), &[], &two, None);
         let other_system = INSTALLED.replace("Exec=b %u", "Exec=/usr/lib/com.a.b/B %u");
         assert_eq!(
             plan_with_system(None, Some(&other_system), &one),
@@ -1403,8 +1462,111 @@ mod tests {
             }
         );
 
+        // Older system package missing a new scheme (`bb`), or lacking `%u`:
+        // cannot take over, so an existing NSH user entry is kept & updated.
+        assert_eq!(
+            plan_with_system(None, Some(&other_system), &two),
+            Plan::Foreign
+        );
+        assert_eq!(
+            plan_with_system(Some(&generated), Some(&other_system), &two),
+            Plan::Write(ours_two.clone())
+        );
+        assert_eq!(
+            plan_with_system(Some(&ours_two), Some(&other_system), &two),
+            Plan::Current
+        );
+        let other_no_url =
+            other_system.replace("Exec=/usr/lib/com.a.b/B %u\n", "Exec=/usr/lib/com.a.b/B\n");
+        assert_eq!(
+            plan_with_system(None, Some(&other_no_url), &one),
+            Plan::Foreign
+        );
+        assert_eq!(
+            plan_with_system(Some(&generated), Some(&other_no_url), &one),
+            Plan::Write(ours_one.clone())
+        );
+
+        // System entry whose program (or TryExec) no longer exists: cannot take
+        // over, so an existing NSH user entry is kept & updated.
+        let gone_system = INSTALLED.replace("Exec=b %u", "Exec=/gone/b %u");
+        assert_eq!(
+            plan_with_system(None, Some(&gone_system), &one),
+            Plan::Foreign
+        );
+        assert_eq!(
+            plan_with_system(Some(&generated), Some(&gone_system), &one),
+            Plan::Write(ours_one.clone())
+        );
+        assert_eq!(
+            plan_with_system(Some(&ours_one), Some(&gone_system), &one),
+            Plan::Current
+        );
+        let gone_try_exec =
+            other_system.replace("Type=Application\n", "Type=Application\nTryExec=/gone/b\n");
+        assert_eq!(
+            plan_with_system(None, Some(&gone_try_exec), &one),
+            Plan::Foreign
+        );
+        assert_eq!(
+            plan_with_system(Some(&generated), Some(&gone_try_exec), &one),
+            Plan::Write(ours_one.clone())
+        );
+
+        // Empty TryExec= is treated as unset (per Desktop Entry spec / GLib).
+        let empty_try_exec =
+            other_system.replace("Type=Application\n", "Type=Application\nTryExec=\n");
+        assert_eq!(
+            plan_with_system(Some(&generated), Some(&empty_try_exec), &one),
+            Plan::Remove {
+                set_defaults: false
+            }
+        );
+
+        // When a foreign system entry lacks a scheme (`two`), TryExec is not
+        // probed at all (pure-memory merge check runs first) and Exec is
+        // classified only once.
+        let other_with_try_exec = other_system.replace(
+            "Type=Application\n",
+            "Type=Application\nTryExec=/usr/bin/b\n",
+        );
+        let exec_calls = std::cell::Cell::new(0usize);
+        assert_eq!(
+            plan(
+                Some(&generated),
+                Some(&other_with_try_exec),
+                "com.a.b",
+                &two,
+                |program| {
+                    if program == "/usr/bin/b" {
+                        panic!("TryExec should not be probed when merge already fails");
+                    }
+                    exec_calls.set(exec_calls.get() + 1);
+                    classify_test_program(program)
+                },
+                OwnEntry {
+                    build: |icon: Option<&str>| {
+                        entry("com.a.b", "B", Path::new("/opt/b/b"), &[], &two, icon)
+                    },
+                    adjacent_icon: || None,
+                    has_theme_icon: || false,
+                    development: false,
+                },
+            ),
+            Plan::Write(ours_two)
+        );
+        assert_eq!(exec_calls.get(), 1);
+
+        // A system entry starting this executable whose TryExec is missing is
+        // ignored by the desktop, so NSH falls through to its own entry.
+        let this_gone_try_exec =
+            INSTALLED.replace("Type=Application\n", "Type=Application\nTryExec=/gone/b\n");
+        assert_eq!(
+            plan_with_system(None, Some(&this_gone_try_exec), &one),
+            Plan::Write(ours_one.clone())
+        );
+
         // A Hidden=true system entry (in [Desktop Entry]) is treated as deleted.
-        let ours_one = entry("com.a.b", "B", Path::new("/opt/b/b"), &[], &one, None);
         let hidden_system =
             INSTALLED.replace("Type=Application\n", "Type=Application\nHidden=true\n");
         assert_eq!(
@@ -1429,7 +1591,7 @@ mod tests {
                 None,
                 "com.a.b",
                 &one,
-                |p| p == "/opt/b/b",
+                classify_test_program,
                 OwnEntry {
                     build,
                     adjacent_icon: || None,
@@ -1447,7 +1609,7 @@ mod tests {
                 None,
                 "com.a.b",
                 &one,
-                |p| p == "/opt/b/b",
+                classify_test_program,
                 OwnEntry {
                     build,
                     adjacent_icon: || None,
@@ -1466,7 +1628,7 @@ mod tests {
                 None,
                 "com.a.b",
                 &one,
-                |p| p == "/opt/b/b",
+                classify_test_program,
                 OwnEntry {
                     build,
                     adjacent_icon: || Some("/opt/b/com.a.b.png".to_owned()),
@@ -1482,7 +1644,7 @@ mod tests {
                 None,
                 "com.a.b",
                 &one,
-                |p| p == "/opt/b/b",
+                classify_test_program,
                 OwnEntry {
                     build,
                     adjacent_icon: || Some("/opt/b/com.a.b.png".to_owned()),
@@ -1501,7 +1663,7 @@ mod tests {
                 None,
                 "com.a.b",
                 &one,
-                |p| p == "/opt/b/b",
+                classify_test_program,
                 OwnEntry {
                     build,
                     adjacent_icon: || None,
@@ -1519,7 +1681,7 @@ mod tests {
                 None,
                 "com.a.b",
                 &one,
-                |p| p == "/opt/b/b",
+                classify_test_program,
                 OwnEntry {
                     build,
                     adjacent_icon: || None,
@@ -1537,7 +1699,7 @@ mod tests {
                 None,
                 "com.a.b",
                 &one,
-                |p| p == "/opt/b/b",
+                classify_test_program,
                 OwnEntry {
                     build,
                     adjacent_icon: || panic!("development run must not probe adjacent icon"),
@@ -1784,11 +1946,66 @@ mod tests {
                 set_defaults: false
             })
         );
+
+        // When the system package lacks a new scheme (`demo2`), the portable
+        // copy keeps and updates its own NSH user entry so `demo2` works.
+        let two = types(&["demo", "demo2"], &[]);
+        let Some(Plan::Write(portable_updated)) = plan_in(
+            "com.example.demo",
+            "Demo",
+            &two,
+            &portable_new,
+            &[],
+            false,
+            &env,
+        ) else {
+            panic!("expected Plan::Write when foreign system entry lacks demo2");
+        };
+        assert!(
+            portable_updated.contains("MimeType=x-scheme-handler/demo;x-scheme-handler/demo2;\n"),
+            "{portable_updated}"
+        );
+        assert!(
+            portable_updated.contains(&portable_new.to_string_lossy().into_owned()),
+            "{portable_updated}"
+        );
+
+        // When the system package's binary is gone (dangling symlink), the
+        // portable copy keeps and updates its own NSH user entry.
+        std::fs::remove_file(&exe).unwrap();
+        let Some(Plan::Write(portable_when_sys_gone)) = plan_in(
+            "com.example.demo",
+            "Demo",
+            &one,
+            &portable_new,
+            &[],
+            false,
+            &env,
+        ) else {
+            panic!("expected Plan::Write when foreign system binary is gone");
+        };
+        assert!(
+            portable_when_sys_gone.contains(&portable_new.to_string_lossy().into_owned()),
+            "{portable_when_sys_gone}"
+        );
         std::fs::remove_file(&user_entry).unwrap();
+        // With no user entry, a foreign system entry still stays Foreign.
+        assert_eq!(
+            plan_in(
+                "com.example.demo",
+                "Demo",
+                &one,
+                &portable_new,
+                &[],
+                false,
+                &env
+            ),
+            Some(Plan::Foreign)
+        );
+        std::fs::write(&exe, b"bin").unwrap();
 
         // Missing scheme in system entry: user override preserves system
         // metadata (Icon, Categories) and marks X-NSH-Generated=true.
-        let two = types(&["demo", "demo2"], &[]);
         let Some(Plan::Write(written)) =
             plan_in("com.example.demo", "Demo", &two, &exe, &[], false, &env)
         else {
@@ -2059,10 +2276,15 @@ mod tests {
         register("com.example.demo", "Demo", &["demo".to_owned()], &[]);
         assert_eq!(std::fs::read_to_string(&user_entry).unwrap(), custom);
 
-        // 6. A stale NSH-generated user entry beside a foreign system entry
-        // is removed without changing mimeapps.list.
+        // 6a. A stale NSH-generated user entry beside a foreign system entry
+        // whose program exists and already opens all declared schemes is
+        // removed without changing mimeapps.list.
         let foreign_bin = root.join("usr/bin/ForeignDemo");
         std::fs::write(&foreign_bin, b"#!/bin/sh\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&foreign_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         std::fs::write(
             &sys_entry,
             "[Desktop Entry]\nType=Application\nName=Demo\nExec=ForeignDemo %u\n\
@@ -2070,25 +2292,35 @@ mod tests {
              Terminal=false\nCategories=Utility;\nMimeType=x-scheme-handler/demo;\n",
         )
         .unwrap();
-        std::fs::write(
-            &user_entry,
-            "[Desktop Entry]\nType=Application\nName=Demo\nExec=/gone/Demo %u\n\
-             TryExec=/gone/Demo\nStartupWMClass=com.example.demo\nTerminal=false\n\
-             MimeType=x-scheme-handler/demo;\nX-NSH-Generated=true\n",
-        )
-        .unwrap();
+        let stale_user = "[Desktop Entry]\nType=Application\nName=Demo\nExec=/gone/Demo %u\n\
+                          TryExec=/gone/Demo\nStartupWMClass=com.example.demo\nTerminal=false\n\
+                          MimeType=x-scheme-handler/demo;\nX-NSH-Generated=true\n";
+        std::fs::write(&user_entry, stale_user).unwrap();
         let before_mimeapps = std::fs::read_to_string(&mimeapps).unwrap();
+        register("com.example.demo", "Demo", &["demo".to_owned()], &[]);
+        assert!(
+            !user_entry.exists(),
+            "stale NSH-generated user entry beside complete foreign system entry was not removed"
+        );
+        assert_eq!(std::fs::read_to_string(&mimeapps).unwrap(), before_mimeapps);
+
+        // 6b. When the foreign system entry lacks a declared scheme (`demo3`),
+        // an existing NSH-generated user entry is kept and updated instead of
+        // being removed so `demo3` still opens in this copy.
+        std::fs::write(&user_entry, stale_user).unwrap();
         register(
             "com.example.demo",
             "Demo",
             &["demo".to_owned(), "demo3".to_owned()],
             &[],
         );
+        let updated = std::fs::read_to_string(&user_entry).unwrap();
+        assert!(!updated.contains("/gone/Demo"), "{updated}");
         assert!(
-            !user_entry.exists(),
-            "stale NSH-generated user entry beside foreign system entry was not removed"
+            updated.contains("MimeType=x-scheme-handler/demo;x-scheme-handler/demo3;\n"),
+            "{updated}"
         );
-        assert_eq!(std::fs::read_to_string(&mimeapps).unwrap(), before_mimeapps);
+        assert!(updated.contains("X-NSH-Generated=true\n"), "{updated}");
 
         println!("{REGISTER_REPRO_DONE}");
     }
