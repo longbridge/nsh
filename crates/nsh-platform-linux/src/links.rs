@@ -401,7 +401,8 @@ fn handled(kind: &str) -> bool {
 /// Sets the application that opens `kind` now as its default, when it is not
 /// the one of the entry `file` and one lists that type itself: what opens the
 /// type it derives from (a zip archive, for the app's own documents) makes way
-/// for the app. What the user chose stays as it is.
+/// for the app. What the user chose stays as it is, unless every application in
+/// that list is gone: the app would take the type.
 fn keep_default(kind: &str, file: &str) {
     let other = |app: &gio::AppInfo| app.id().is_some_and(|id| id != file);
     if !gio::AppInfo::recommended_for_type(kind).iter().any(other) {
