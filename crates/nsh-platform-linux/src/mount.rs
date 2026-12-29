@@ -145,11 +145,16 @@ impl Mounter {
                     return;
                 };
                 match child.kind() {
-                    ViewKind::Modal => return crate::navigation::present(surface, child),
+                    ViewKind::Modal => {
+                        crate::transition::moving_elsewhere(surface, child);
+                        return crate::navigation::present(surface, child);
+                    }
                     ViewKind::HeaderItem => {
+                        crate::transition::moving_elsewhere(surface, child);
                         return crate::navigation::header_item(surface, parent, child);
                     }
                     ViewKind::InputAccessory => {
+                        crate::transition::moving_elsewhere(surface, child);
                         return crate::text_input::accessory(surface, parent, child);
                     }
                     _ => {}
@@ -162,7 +167,11 @@ impl Mounter {
                     && (before.is_some_and(|b| b == child)
                         || child.next_sibling().as_ref()
                             == before.map(|b| b.upcast_ref::<gtk4::Widget>()));
-                crate::transition::moving(surface, child, Some(parent));
+                if same_parent {
+                    crate::transition::staying(surface, child);
+                } else {
+                    crate::transition::moving(surface, child, Some(parent));
+                }
                 if !already_in_place {
                     let parent_draw_extra = parent.uses_draw_extra();
                     if !same_parent && child.parent().is_some() {
@@ -238,11 +247,12 @@ impl Mounter {
                     if !(animates
                         && (crate::transition::leaves_later(surface, &view, |p| {
                             self.views.get(&p.id()) == Some(p)
-                        }) || crate::transition::removing(
-                            surface,
-                            &view,
-                            self.layout_animation.as_ref(),
-                        )))
+                        }) || self.layout_animation.is_some()
+                            && crate::transition::removing(
+                                surface,
+                                &view,
+                                self.layout_animation.as_ref(),
+                            )))
                     {
                         crate::transition::deleted(surface, &view);
                         self.detach(surface, &view);

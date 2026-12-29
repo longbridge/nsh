@@ -343,11 +343,16 @@ impl Mounter {
                     *moved |= crate::input::holds(child, &stop.view);
                 }
                 match child.kind() {
-                    ViewKind::Modal => return crate::navigation::present(surface, child),
+                    ViewKind::Modal => {
+                        crate::transition::moving_elsewhere(surface, child);
+                        return crate::navigation::present(surface, child);
+                    }
                     ViewKind::HeaderItem => {
+                        crate::transition::moving_elsewhere(surface, child);
                         return crate::navigation::header_item(surface, parent, child);
                     }
                     ViewKind::InputAccessory => {
+                        crate::transition::moving_elsewhere(surface, child);
                         return crate::text_input::accessory(surface, parent, child);
                     }
                     _ => {}
@@ -407,11 +412,12 @@ impl Mounter {
                     if !(animates
                         && (crate::transition::leaves_later(surface, &view, |p| {
                             self.views.get(p.id()).as_ref() == Some(p)
-                        }) || crate::transition::removing(
-                            surface,
-                            &view,
-                            self.layout_animation.as_ref(),
-                        )))
+                        }) || self.layout_animation.is_some()
+                            && crate::transition::removing(
+                                surface,
+                                &view,
+                                self.layout_animation.as_ref(),
+                            )))
                     {
                         crate::transition::deleted(surface, &view);
                         self.detach_batched(surface, &view);

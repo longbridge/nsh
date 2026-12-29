@@ -131,7 +131,7 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
 
 /// `view` is back (or moved) before its removal finished animating.
 ///
-/// Out of line, as [`move_out`]: most insertions run neither.
+/// Out of line, as [`moving_meanwhile`]: most insertions run neither.
 #[inline(never)]
 fn back(surface: &Rc<Surface>, view: &NshView) {
     let animated_out = dying(view);
@@ -173,10 +173,7 @@ pub(crate) fn removing(
     if delete.is_none() && !surface.removals.any() {
         return false;
     }
-    if !view.has_parent() {
-        return false;
-    }
-    if dying(view) {
+    if dying(view) && view.has_parent() {
         // Deleted while its removal animates, by the same batch or a later
         // one, which configures no animation: the removal runs to its end.
         return true;
@@ -184,7 +181,7 @@ pub(crate) fn removing(
     let Some(t) = delete else {
         return false;
     };
-    if reduce_motion(surface) || navigated(view) {
+    if !view.has_parent() || reduce_motion(surface) || navigated(view) {
         return false;
     }
     animate(surface, view, |live| live.disappear(t));
@@ -207,10 +204,12 @@ pub(crate) fn animating_out(view: &NshView) -> bool {
 /// A keyframe `animation` repeats for good, and its frame callback would
 /// keep the deleted view and the display frames going.
 pub(crate) fn deleted(surface: &Rc<Surface>, view: &NshView) {
-    if surface.removals.any() && dying(view) {
+    let Some(live) = view.state_mut().live.take() else {
+        return;
+    };
+    if live.dying() && live.ticking() {
         surface.removals.take_out_later(surface.removals.stop(view));
     }
-    view.state_mut().live = None;
 }
 
 /// `view` is deleted with a view around it, and leaves with that one: its
@@ -348,11 +347,12 @@ pub(crate) fn text_changed(
 /// out, and leaves with it. A modal or a header item shows elsewhere; one
 /// whose own removal animates ends by itself ([`removing`]).
 ///
-/// `mounted`: whether the app still has a view. The one `view` is in may be
-/// put back, without `view` ([`Removals::left`]).
+/// `parent`: the view it is in. `mounted`: whether the app still has a view.
+/// The one `view` is in may be put back, without `view` ([`Removals::left`]).
 pub(crate) fn leaves_with_ancestor(
     surface: &Surface,
     view: &NshView,
+    parent: Option<NshView>,
     mounted: impl Fn(&NshView) -> bool,
 ) -> bool {
     if !surface.removals.any()
@@ -361,7 +361,10 @@ pub(crate) fn leaves_with_ancestor(
     {
         return false;
     }
-    let Some(root) = dying_ancestor(view) else {
+    let Some(parent) = parent else {
+        return false;
+    };
+    let Some(root) = surface.removals.around_in(parent) else {
         return false;
     };
     if view.parent_view().is_some_and(|p| mounted(&p)) {
@@ -395,10 +398,21 @@ pub(crate) struct Removals {
     gone: RefCell<Vec<NshView>>,
     /// Whether [`Self::running`] counts [`Self::gone`].
     batch: Cell<bool>,
+    /// The number of a view that does not animate out, nor does one around it:
+    /// what is deleted in it need not look further up. The views around it
+    /// have it too, or one of those above. It is another one, with [`CLEAR`],
+    /// as soon as that may have changed for any of them.
+    clear: Cell<u32>,
+    /// How many views were looked at for one that animates out.
+    #[cfg(test)]
+    pub(crate) looked: Cell<usize>,
 }
 
 /// The number of the views in [`Removals::gone`].
 const GONE: u32 = 1;
+
+/// In each number of [`Removals::clear`], and in no other.
+const CLEAR: u32 = 1 << 31;
 
 impl Removals {
     /// Whether the removal of a view animates.
@@ -417,13 +431,90 @@ impl Removals {
 
     fn started(&self) {
         self.running.set(self.running.get() + 1);
+        self.look_again();
+    }
+
+    /// A view may be in one that animates out from now on.
+    fn look_again(&self) {
+        self.clear.set(self.clear.get().wrapping_add(1) | CLEAR);
+    }
+
+    /// `view` is about to go elsewhere, with what is in it.
+    fn look_again_in(&self, view: &NshView) {
+        let number = view.state().leaves_with.get();
+        if number == self.clear.get() || leaves(number) {
+            self.look_again();
+        }
+    }
+
+    /// The app has `view` where it is, or takes it out.
+    fn stays(&self, view: &NshView) {
+        let number = &view.state().leaves_with;
+        if leaves(number.get()) {
+            // What is in it may be clear: it has no number to tell so.
+            self.look_again();
+            number.set(0);
+        }
+    }
+
+    /// [`dying_ancestor`], which it remembers when there is none.
+    #[inline]
+    fn around(&self, view: &NshView) -> Option<NshView> {
+        self.around_in(view.parent_view()?)
+    }
+
+    /// [`Self::around`] of a view in `parent`.
+    #[inline]
+    fn around_in(&self, parent: NshView) -> Option<NshView> {
+        #[cfg(test)]
+        let nearest = if dying(&parent) {
+            Some(parent.clone())
+        } else {
+            dying_ancestor(&parent)
+        };
+        let found = if parent.state().leaves_with.get() == self.clear.get() {
+            None
+        } else {
+            self.look_up(parent)
+        };
+        #[cfg(test)]
+        assert!(found == nearest, "it remembers what is no more");
+        found
+    }
+
+    /// `view`, or the nearest around it, whose removal animates.
+    #[inline(never)]
+    fn look_up(&self, view: NshView) -> Option<NshView> {
+        let clear = self.clear.get();
+        let mut next = Some(view.clone());
+        while let Some(v) = next {
+            #[cfg(test)]
+            self.looked.set(self.looked.get() + 1);
+            if v.state().leaves_with.get() == clear {
+                break;
+            }
+            if dying(&v) {
+                return Some(v);
+            }
+            next = v.parent_view();
+        }
+        let mut next = Some(view);
+        while let Some(v) = next {
+            let number = &v.state().leaves_with;
+            if !leaves(number.get()) && number.replace(clear) == clear {
+                break;
+            }
+            next = v.parent_view();
+        }
+        None
     }
 
     /// `view` stays in `root`, which animates out, until that ends.
     fn leave(&self, root: &NshView, view: &NshView) {
         let mut left = self.left.borrow_mut();
         let (number, views) = left.entry(key(root)).or_insert_with(|| {
-            self.last.set(self.last.get().wrapping_add(1).max(GONE + 1));
+            let number = (self.last.get() + 1) & !CLEAR;
+            self.last.set(number.max(GONE + 1));
             (self.last.get(), Vec::new())
         });
         view.state().leaves_with.set(*number);
@@ -468,6 +559,11 @@ impl Removals {
     }
 }
 
+/// Whether a view with `number` is, or was, to leave with another.
+fn leaves(number: u32) -> bool {
+    number != 0 && number & CLEAR == 0
+}
+
 /// What tells `view` from the others while it lives.
 fn key(view: &NshView) -> usize {
     std::ptr::from_ref(view.ns()) as usize
@@ -490,21 +586,41 @@ fn ended(surface: &Rc<Surface>, view: &NshView) {
 #[inline]
 pub(crate) fn moving(surface: &Surface, view: &NshView, parent: Option<&NshView>) {
     if surface.removals.any() {
-        move_out(&surface.removals, view, parent);
+        moving_meanwhile(&surface.removals, view, parent);
     }
 }
 
+/// `view` is about to show elsewhere than in the view it is put in.
+pub(crate) fn moving_elsewhere(surface: &Surface, view: &NshView) {
+    surface.removals.look_again_in(view);
+}
+
+/// [`moving`] while a removal animates. Most views are in none that does.
 #[inline(never)]
-fn move_out(removals: &Removals, view: &NshView, parent: Option<&NshView>) {
-    // The app has it in the tree again.
-    view.state().leaves_with.set(0);
-    if removals.left.borrow().is_empty() {
+fn moving_meanwhile(removals: &Removals, view: &NshView, parent: Option<&NshView>) {
+    if view.state().leaves_with.get() != 0 {
+        if parent.is_some() {
+            removals.look_again_in(view);
+        }
+        removals.stays(view);
+    }
+    if removals.left.borrow().is_empty()
+        || parent.is_some_and(|p| view.parent_view().as_ref() == Some(p))
+    {
         return;
     }
+    if let Some(root) = removals.around(view) {
+        move_out(removals, view, parent, root);
+    }
+}
+
+/// `view` moves out of `root`, which animates out, unless `parent` is in it.
+#[inline(never)]
+fn move_out(removals: &Removals, view: &NshView, parent: Option<&NshView>, root: NshView) {
     // Every view it moves out of: one that began to animate in this batch may
     // still be in another that does.
     let mut numbers = Vec::new();
-    let mut next = dying_ancestor(view);
+    let mut next = Some(root);
     while let Some(root) = next.filter(|root| !parent.is_some_and(|p| within(p, root))) {
         if let Some((number, _)) = removals.left.borrow().get(&key(&root)) {
             numbers.push(*number);
@@ -534,6 +650,9 @@ fn leaving_with(numbers: &[u32], view: &NshView, views: &mut Vec<NshView>) {
 /// is taken out of them. `mounted`: whether the app still has a view.
 #[inline]
 pub(crate) fn end_batch(surface: &Rc<Surface>, mounted: impl Fn(&NshView) -> bool) {
+    if surface.removals.any() {
+        surface.removals.look_again();
+    }
     if surface.removals.batch.replace(false) {
         let removals = &surface.removals;
         removals
@@ -554,6 +673,16 @@ fn take_out(surface: &Rc<Surface>, views: Vec<NshView>, mounted: impl Fn(&NshVie
             crate::mount::detach(surface, &view);
         }
     }
+}
+
+/// Whether a view around `view` animates out: it leaves with that one then.
+#[inline(never)]
+fn leaves_with_outer(surface: &Surface, view: &NshView) -> bool {
+    let Some(outer) = dying_ancestor(view) else {
+        return false;
+    };
+    surface.removals.hand_over(view, &outer);
+    true
 }
 
 /// Whether `view` is `outer` or in it.
@@ -593,7 +722,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, geometry_moved: &mut bo
     // instead of fading on its own (deletions arrive in any order, so this
     // is decided once the batch is applied).
     let starting_out = view.state().live.as_ref().is_some_and(|l| l.leaving());
-    let outer = starting_out.then(|| dying_ancestor(view)).flatten();
+    let inherited = starting_out && leaves_with_outer(surface, view);
 
     let (step, deadline, repick) = {
         let mut s = view.state_mut();
@@ -608,7 +737,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, geometry_moved: &mut bo
             return Next::Done;
         };
         let had_frame = live.frame_target().is_some();
-        if outer.is_some() {
+        if inherited {
             live.leave_with_ancestor();
         }
         let was_none = s.style.is_none();
@@ -639,9 +768,6 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, geometry_moved: &mut bo
         (step, deadline, repick)
     };
 
-    if let Some(outer) = &outer {
-        surface.removals.hand_over(view, outer);
-    }
     if step.removed {
         ended(surface, view);
         view.unparent();

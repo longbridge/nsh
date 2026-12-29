@@ -190,8 +190,8 @@ pub(crate) struct ViewState {
     pub(crate) overflow: Option<Bounds<Points>>,
     /// Running layout / style transitions and keyframes.
     pub(crate) live: Option<Box<crate::transition::Live>>,
-    /// The number of what it leaves the tree with
-    /// ([`crate::transition::Removals`]); 0 when it does not leave.
+    /// The number of what it leaves the tree with, or of when it was found
+    /// not to leave ([`crate::transition::Removals`]).
     pub(crate) leaves_with: std::cell::Cell<u32>,
     /// What accessibility last gave GTK.
     pub(crate) access: crate::access::Applied,

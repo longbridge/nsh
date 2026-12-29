@@ -3076,6 +3076,171 @@ mod tests {
         assert!(card.has_parent() && !dot.has_parent());
     }
 
+    /// While a view animates out, one deleted elsewhere is not looked up
+    /// through every view around it: its siblings, and what is in them, share
+    /// what the first found.
+    #[test]
+    fn deletions_elsewhere_do_not_each_look_up_the_tree() {
+        let _guard = detached_views_lock();
+        const ROWS: NodeId = 200;
+        const DEPTH: NodeId = 30;
+        for cells_first in [true, false] {
+            let (surface, [panel, ..]) = panel_to_remove();
+            let put = |id, parent| {
+                let create = MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                };
+                let insert = MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                };
+                [create, insert]
+            };
+            let list = 100 + DEPTH - 1;
+            let mut items: Vec<_> = put(100, nsh_core::ROOT_ID).into();
+            items.extend((101..=list).flat_map(|id| put(id, id - 1)));
+            for row in 0..ROWS {
+                items.extend(put(1000 + row, list));
+                items.extend(put(2000 + row, 1000 + row));
+            }
+            surface.apply(&MountBatch { items });
+            surface.apply(&fade_out(&[10]));
+            let before = surface.removals.looked.get();
+            // New rows come in between, as when a list is replaced.
+            let items = (0..ROWS).flat_map(|row| {
+                let [create, insert] = put(3000 + row, list);
+                let mut ids = [1000 + row, 2000 + row];
+                if cells_first {
+                    ids.reverse();
+                }
+                let [first, second] = ids.map(|id| MountItem::Delete { id });
+                [create, insert, first, second]
+            });
+            surface.apply(&MountBatch {
+                items: items.collect::<Vec<_>>(),
+            });
+            let looked = surface.removals.looked.get() - before;
+            assert!(
+                looked > 0 && looked <= (2 * ROWS + DEPTH + 2) as usize,
+                "{cells_first}: {looked}"
+            );
+            assert!(panel.has_parent());
+        }
+    }
+
+    /// What was found to be in no view that animates out may be in one later
+    /// in the same batch: it is looked up again.
+    #[test]
+    fn a_view_found_clear_is_looked_up_again_once_it_may_not_be() {
+        let _guard = detached_views_lock();
+        // The card begins to animate out, the panel around it does, or the card
+        // is put in another that does.
+        for case in 0..3 {
+            let (surface, _) = panel_to_remove();
+            let put = |id, parent| {
+                let create = MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                };
+                let insert = MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                };
+                [create, insert]
+            };
+            let mut items = Vec::new();
+            for (id, parent) in [(20, nsh_core::ROOT_ID), (21, 11), (22, 12)] {
+                items.extend(put(id, parent));
+            }
+            surface.apply(&MountBatch { items });
+            surface.apply(&fade_out(&[20]));
+            let speck = surface.mounter.borrow().views[&22].clone();
+            // Both are around what is deleted last.
+            let mut items = vec![MountItem::Delete { id: 21 }];
+            if case == 2 {
+                items.push(MountItem::Insert {
+                    parent: 20,
+                    child: 11,
+                    before: None,
+                });
+            } else {
+                let delete = Some(nsh_core::LayoutTransition::new(
+                    nsh_core::LayoutCurve::Linear,
+                    100.0,
+                ));
+                items.push(MountItem::LayoutAnimation(LayoutAnimation {
+                    delete,
+                    ..Default::default()
+                }));
+                items.push(MountItem::Remove { id: 11 - case });
+            }
+            items.push(MountItem::Delete { id: 22 });
+            surface.apply(&MountBatch { items });
+            assert!(speck.has_parent(), "{case}");
+        }
+    }
+
+    /// A deleted view may be carried out of the one it leaves with before that
+    /// one ends: it goes then all the same, whatever is deleted in it
+    /// meanwhile.
+    #[test]
+    fn a_deleted_view_carried_out_of_the_one_it_leaves_with_still_goes() {
+        let _guard = detached_views_lock();
+        let (surface, [panel, card, dot]) = panel_to_remove();
+        let create = MountItem::Create {
+            id: 13,
+            kind: ViewKind::View,
+        };
+        let insert = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let fade = || {
+            let delete = Some(nsh_core::LayoutTransition::new(
+                nsh_core::LayoutCurve::Linear,
+                100.0,
+            ));
+            MountItem::LayoutAnimation(LayoutAnimation {
+                delete,
+                ..Default::default()
+            })
+        };
+        let remove = |id| MountItem::Remove { id };
+        surface.apply(&MountBatch {
+            items: vec![create, insert(12, 13)],
+        });
+        surface.apply(&MountBatch {
+            items: vec![fade(), remove(11), remove(10)],
+        });
+        let start = objc2_quartz_core::CACurrentMediaTime();
+        surface.frame(start + 0.01, 0.01, true);
+        // The panel is back without the card, and goes again.
+        surface.apply(&MountBatch {
+            items: vec![
+                insert(nsh_core::ROOT_ID, 10),
+                fade(),
+                remove(10),
+                MountItem::Delete { id: 12 },
+            ],
+        });
+        assert!(!card.has_parent());
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 13 }],
+        });
+        for ms in [0.02, 0.03, 0.5, 0.6] {
+            surface.frame(start + ms, 0.01, true);
+        }
+        assert!(!panel.has_parent());
+        surface.apply(&MountBatch {
+            items: vec![insert(nsh_core::ROOT_ID, 11)],
+        });
+        assert!(card.has_parent() && !dot.has_parent());
+    }
+
     #[test]
     fn a_held_animation_frame_skips_writes_and_input_sync() {
         let _guard = detached_views_lock();

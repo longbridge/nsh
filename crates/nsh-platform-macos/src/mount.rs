@@ -746,11 +746,16 @@ impl Mounter {
                     *moved |= view.is_within(child.ns());
                 }
                 match child.kind() {
-                    ViewKind::Modal => return crate::navigation::present(surface, child),
+                    ViewKind::Modal => {
+                        crate::transition::moving_elsewhere(surface, child);
+                        return crate::navigation::present(surface, child);
+                    }
                     ViewKind::HeaderItem => {
+                        crate::transition::moving_elsewhere(surface, child);
                         return crate::navigation::header_item(surface, parent, child);
                     }
                     ViewKind::InputAccessory => {
+                        crate::transition::moving_elsewhere(surface, child);
                         return crate::text_input::accessory(surface, parent, child);
                     }
                     _ => {}
@@ -824,11 +829,11 @@ impl Mounter {
                     // elsewhere and its detach takes it down. One in a view
                     // that animates out stays in it too, whatever the batch
                     // deletes with it.
-                    let inside = !matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem)
-                        && view
-                            .parent_view()
-                            .is_some_and(|p| self.deleting.contains(&p.id()))
-                        || crate::transition::leaves_with_ancestor(surface, &view, |p| {
+                    let parent = (!matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem))
+                        .then(|| view.parent_view())
+                        .flatten();
+                    let inside = (parent.as_ref()).is_some_and(|p| self.deleting.contains(&p.id()))
+                        || crate::transition::leaves_with_ancestor(surface, &view, parent, |p| {
                             self.views.get(&p.id()) == Some(p)
                         });
                     // Inside, it leaves with its root.
