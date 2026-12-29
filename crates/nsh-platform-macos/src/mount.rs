@@ -14,7 +14,11 @@ use nsh_core::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::{sight::Sights, surface::Surface, view::NshView};
+use crate::{
+    sight::Sights,
+    surface::Surface,
+    view::{Directions, NshView},
+};
 
 /// The views of a surface.
 pub(crate) struct Mounter {
@@ -1329,9 +1333,7 @@ impl Mounter {
             MountItem::Directions(directions) => {
                 for &(id, rtl, from_left) in directions {
                     if let Some(view) = self.get(id) {
-                        let mut state = view.state_mut();
-                        state.right_to_left = rtl;
-                        state.from_left = from_left;
+                        view.state_mut().directions = Directions::new(rtl, from_left);
                     }
                 }
             }

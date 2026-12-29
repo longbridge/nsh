@@ -160,6 +160,35 @@ static DEFAULT_PROPS: LazyLock<ViewProps> = LazyLock::new(ViewProps::default);
 /// native animation targets the view.
 static DEFAULT_ANIM: LazyLock<AnimValues> = LazyLock::new(AnimValues::default);
 
+/// What `MountItem::Directions` says of a view, in one byte: every view has it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Directions(u8);
+
+impl Directions {
+    const SAYS: u8 = 1;
+    const RIGHT_TO_LEFT: u8 = 1 << 1;
+    const FROM_LEFT: u8 = 1 << 2;
+
+    pub(crate) fn new(right_to_left: Option<bool>, from_left: bool) -> Self {
+        let laid_out = match right_to_left {
+            None => 0,
+            Some(false) => Self::SAYS,
+            Some(true) => Self::SAYS | Self::RIGHT_TO_LEFT,
+        };
+        Self(laid_out | if from_left { Self::FROM_LEFT } else { 0 })
+    }
+
+    /// Which way the view is laid out, where it says so.
+    pub(crate) fn right_to_left(self) -> Option<bool> {
+        (self.0 & Self::SAYS != 0).then_some(self.0 & Self::RIGHT_TO_LEFT != 0)
+    }
+
+    /// Its children go from the left all the same.
+    pub(crate) fn from_left(self) -> bool {
+        self.0 & Self::FROM_LEFT != 0
+    }
+}
+
 /// Everything the mounter set on one view.
 ///
 /// Every view allocates one inside its AppKit `NshView`, so optional or
@@ -181,11 +210,9 @@ pub(crate) struct ViewState {
     pub(crate) events: EventMask,
     /// Touch, accessibility and test properties (`None` while default).
     pub(crate) props: Option<Box<ViewProps>>,
-    /// Which way it is laid out, where it says so (`MountItem::Directions`):
-    /// Tab goes by it (`text_input::sorting_direction`).
-    pub(crate) right_to_left: Option<bool>,
-    /// Its children go from the left all the same (`MountItem::Directions`).
-    pub(crate) from_left: bool,
+    /// Which way it is laid out (`MountItem::Directions`): Tab goes by it
+    /// (`text_input::sorting_direction`).
+    pub(crate) directions: Directions,
     /// States to report (`TrackStates`), and the current ones.
     pub(crate) tracked: u16,
     /// Current interaction states (pressed, hovered, focused).
@@ -253,8 +280,7 @@ impl ViewState {
             anim: None,
             events: EventMask::default(),
             props: None,
-            right_to_left: None,
-            from_left: false,
+            directions: Directions::default(),
             tracked: 0,
             states: 0,
             shift: (0.0, 0.0),
@@ -7029,6 +7055,19 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(s.max((100.0, 100.0)), (100.0, 200.0));
+    }
+
+    #[test]
+    fn directions_say_what_they_were_made_of() {
+        for right_to_left in [None, Some(false), Some(true)] {
+            for from_left in [false, true] {
+                let directions = Directions::new(right_to_left, from_left);
+                assert_eq!(directions.right_to_left(), right_to_left);
+                assert_eq!(directions.from_left(), from_left);
+            }
+        }
+        let none = Directions::default();
+        assert_eq!((none.right_to_left(), none.from_left()), (None, false));
     }
 
     #[test]

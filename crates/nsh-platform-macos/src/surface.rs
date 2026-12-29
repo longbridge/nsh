@@ -2418,7 +2418,7 @@ mod tests {
         for rtl in [Some(true), Some(false), None] {
             let items = vec![MountItem::Directions(vec![(11, rtl, false)])];
             surface.apply(&MountBatch { items });
-            assert_eq!(view.state().right_to_left, rtl);
+            assert_eq!(view.state().directions.right_to_left(), rtl);
             assert!(view.is_leaf_layer());
         }
     }
