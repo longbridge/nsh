@@ -2736,7 +2736,7 @@ mount(() => (
       multiline
       style={{ placeholderColor: "#00ff00", selectionColor: "#0000ff" }}
     />
-    <Input class="placeholder:text-white selection:bg-black" />
+    <Input class="placeholder:text-white selection:bg-black" keyboardType="ascii-capable" />
     <Text style={{ userSelect: "text", selectionColor: "#ff0000" }}>Pick me</Text>
   </>
 ));
@@ -2768,7 +2768,7 @@ fn inputs_and_selectable_text_carry_their_traits() {
                 KeyboardType::NumbersAndPunctuation,
                 KeyboardAppearance::Default
             ),
-            (KeyboardType::Default, KeyboardAppearance::Default),
+            (KeyboardType::AsciiCapable, KeyboardAppearance::Default),
         ]
     );
     let c = &inputs[1];

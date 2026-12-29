@@ -343,7 +343,7 @@ mod tests {
             assert!(elements[at..end].contains(prop), "{interface}: {prop}");
         }
         assert!(elements.contains(
-            "export type KeyboardType = \"default\" | \"number-pad\" | \"decimal-pad\" | \"numeric\" | \"numbers-and-punctuation\""
+            "export type KeyboardType = \"default\" | \"number-pad\" | \"decimal-pad\" | \"numeric\" | \"numbers-and-punctuation\" | \"ascii-capable\""
         ));
         assert!(
             elements

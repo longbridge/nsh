@@ -59,9 +59,21 @@ keystore. Signing for release and icons: [Packaging](./packaging.md#android).
 
 NSH builds `libnsh.so` with 16 KB ELF alignment. A release APK compresses its native libraries, which Android extracts
 when it installs the app; development APKs and App Bundles keep them uncompressed on 16 KB ZIP boundaries.
-A release APK carries `libnsh.so` without its symbol tables and debug info. The complete library sits next to the
-runtime in `symbols/<abi>/libnsh.so` (a Rust app's in `.nsh/rust/android-rust-release/symbols/<abi>/`): give it to
-`ndk-stack` or upload it to Play Console as native debug symbols to read native crash stacks.
+
+A TSX app's `libnsh.so` has only the parts of `nsh/base` the app imports. `nsh package` links nsh's release library
+again from its prebuilt objects, the `android-link-kit` [component](./installation.md#components), and leaves out the
+other parts. This takes seconds and needs neither Rust nor the NDK; the first package downloads the component. If the
+link fails, the app gets the prebuilt library, with every part.
+
+A release APK carries `libnsh.so` without its symbol tables and debug info. To read native crash stacks, give the
+complete library to `ndk-stack` or upload it to Play Console as native debug symbols:
+
+| App | Complete library |
+|---|---|
+| TSX | `.nsh/android/symbols/<abi>/libnsh.so` |
+| TSX, with the prebuilt library | `runtime/android/release/symbols/<abi>/libnsh.so` of nsh, from the `android-symbols` component |
+| TSX with Rust crates | `.nsh/rust/android-release/symbols/<abi>/libnsh.so` |
+| Rust | `.nsh/rust/android-rust-release/symbols/<abi>/libnsh.so` |
 
 ## Upload to Google Play
 

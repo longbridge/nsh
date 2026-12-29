@@ -2355,6 +2355,15 @@ fn window_api(
             }
             if let Some((x, y)) = max {
                 info.ptMaxTrackSize = POINT { x, y };
+            } else if surface.keep_size.get() {
+                // Windows defaults `ptMaxTrackSize` to `SM_CXMAXTRACK` ×
+                // `SM_CYMAXTRACK`, which clamps `SetWindowPos` for viewports
+                // larger than the target display. Raise it while staying
+                // within signed 16-bit WM_SIZE coordinates.
+                info.ptMaxTrackSize = POINT {
+                    x: info.ptMaxTrackSize.x.max(i16::MAX as i32),
+                    y: info.ptMaxTrackSize.y.max(i16::MAX as i32),
+                };
             }
             Some(Some(LRESULT(0)))
         }
