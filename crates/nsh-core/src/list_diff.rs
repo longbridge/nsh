@@ -252,14 +252,33 @@ impl ListDiff {
     }
 
     /// Whether the first new row was not among the old ones. It asks about
-    /// that one row only: a diff of keys stays unpaired.
+    /// that one row only: a diff of keys stays unpaired, and unless it has
+    /// the shape of a page that keeps the count (the old first rows moved
+    /// down together, as many rows gone at the end) its keys are not
+    /// searched, and the answer is no.
     pub(crate) fn first_row_is_new(&self) -> bool {
         match &self.matched {
             Some(Pairing::Matched(m)) if m.start == 0 && self.new_len > m.end => {
                 match (m.sources.get(), &m.keys) {
                     (Some(sources), _) => sources.first() == Some(&NONE),
                     (None, Some((old, new))) => {
-                        !old[..old.len() - m.end as usize].contains(&new[0])
+                        // The rows before the unchanged tail.
+                        let (old, new) = (
+                            &old[..old.len() - m.end as usize],
+                            &new[..new.len() - m.end as usize],
+                        );
+                        // Where the old first row went: the pages' size. Known
+                        // already when the list measured that row.
+                        let Some(k) = self.new_indices_of(&[0])[0].map(|k| k as usize) else {
+                            return false;
+                        };
+                        // A reversal, a sort or a row moved to the top fails
+                        // one of these; a page leaves `k` rows to search.
+                        old.len() == new.len()
+                            && k + 1 < new.len()
+                            && new[k + 1] == old[1]
+                            && new.last() == old.get(old.len() - 1 - k)
+                            && !old[old.len() - k..].contains(&new[0])
                     }
                     (None, None) => false,
                 }
@@ -1117,6 +1136,28 @@ mod tests {
     }
 
     #[test]
+    fn keys_diff_tells_a_page_that_keeps_the_count() {
+        let first = |old: &[u64], new: &[u64]| {
+            let diff = ListDiff::of_keys(old.into(), new.into()).unwrap();
+            let first = diff.first_row_is_new();
+            assert!(diff.is_lazy());
+            first
+        };
+        let old = [1, 2, 3, 4, 5, 9];
+        // Pages of one and two rows, and one above a row that stays last.
+        assert!(first(&old, &[7, 1, 2, 3, 4, 5]));
+        assert!(first(&old, &[7, 8, 1, 2, 3, 4]));
+        assert!(first(&old, &[7, 8, 1, 2, 3, 9]));
+        // Rows the list had: reversed, the last moved to the top, rotated.
+        assert!(!first(&old, &[9, 5, 4, 3, 2, 1]));
+        assert!(!first(&old, &[9, 1, 2, 3, 4, 5]));
+        assert!(!first(&old, &[5, 9, 1, 2, 3, 4]));
+        // The old first row gone, and a count that changed.
+        assert!(!first(&old, &[7, 2, 3, 4, 5, 8]));
+        assert!(!first(&old, &[7, 1, 2, 3]));
+    }
+
+    #[test]
     fn keys_diff_finds_rows_as_the_pairing_does() {
         // Shuffles with repeated keys, rows gone and rows new.
         let mut seed = 7u64;
@@ -1154,7 +1195,14 @@ mod tests {
             let olds: Vec<u32> = (0..old.len() as u32 + 2).collect();
             assert!(lazy.is_lazy());
             let first = !new.is_empty() && !full.new_indices().contains(&Some(0));
-            assert_eq!(lazy.first_row_is_new(), first, "{old:?} {new:?}");
+            // Keys answer only for a page's shape, and never wrongly (of
+            // rows with keys of their own).
+            let mut own = old.clone();
+            own.sort_unstable();
+            own.dedup();
+            if own.len() == old.len() {
+                assert!(first || !lazy.first_row_is_new(), "{old:?} {new:?}");
+            }
             assert!(lazy.is_lazy());
             assert_eq!(full.first_row_is_new(), first, "{old:?} {new:?}");
             let runs = ListDiff::of_runs(full.old_len, full.new_len, full.runs().to_vec());

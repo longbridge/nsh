@@ -1226,15 +1226,19 @@ impl ListState {
         self.items_changed = true;
         self.prefetched = None;
         self.pin = None;
-        // A page that comes in before the first row while as many rows go
-        // elsewhere keeps the count: still a page to `onLoadMoreAtStart`.
+        self.reorder_sparse(diff);
+        // A page that comes in before the first row while as many rows go at
+        // the end keeps the count: still a page to `onLoadMoreAtStart`. Not
+        // for a list too short to leave the start, which would ask for page
+        // after page. Asked after the rows moved, which looked up where the
+        // measured ones went.
         if self.loads_at_start
             && self.load_more_at_start == Some(diff.new_len)
+            && self.blocks().total > self.viewport * (1.0 + self.start_threshold)
             && diff.first_row_is_new()
         {
             self.load_more_at_start = None;
         }
-        self.reorder_sparse(diff);
     }
 
     /// The first visible item that kept its order, and where it starts in
@@ -4087,6 +4091,17 @@ mod tests {
         moved.insert(0, row);
         l.reorder(&ListDiff::of_keys(page.into(), moved.into()).unwrap());
         assert!(!l.update_window(&mut binds).start);
+        // A list too short to leave its start would ask for page after page:
+        // it asks once.
+        let mut short = list(20, 50.0, 800.0);
+        short.loads_at_start = true;
+        short.update_window(&mut binds);
+        short.reported(100.0, 0);
+        assert!(short.update_window(&mut binds).start);
+        let old: Vec<u64> = (0..20).collect();
+        let page: Vec<u64> = [20, 21].into_iter().chain(0..18).collect();
+        short.reorder(&ListDiff::of_keys(old.into(), page.into()).unwrap());
+        assert!(!short.update_window(&mut binds).start);
     }
 
     #[test]
