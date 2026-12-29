@@ -391,6 +391,11 @@ fn run_drag(
     })();
     if outcome.is_err() {
         abort(target);
+        // A drag can close its own window (a panel swiped away). It ended
+        // there. Only a hold needs a window that `drop_at` can still reach.
+        if !held {
+            return Ok(());
+        }
     }
     outcome
 }
@@ -1268,5 +1273,22 @@ mod tests {
         );
         assert_eq!(*slot.lock().unwrap(), None);
         assert_eq!(aborted, [42, 77]);
+
+        // A drag that closes its own window ends there, without an error.
+        let ended = run_drag(
+            &slot,
+            88,
+            at,
+            to,
+            Duration::ZERO,
+            false,
+            |_, _| Ok(1),
+            |_, _, _| Err("the window is gone".into()),
+            |_| Ok(()),
+            |_, _, _| Ok(()),
+            |target| aborted.push(target),
+        );
+        assert_eq!(ended, Ok(()));
+        assert_eq!(aborted, [42, 77, 88]);
     }
 }

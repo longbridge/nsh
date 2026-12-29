@@ -1,7 +1,22 @@
 import { mount, signal, Text, View } from "nsh";
+import { Window } from "nsh/desktop";
 
 const got = signal("nothing");
 const longs = signal(0);
+
+// A panel that a drag swipes away: the drag closes its own window.
+function Panel() {
+  return (
+    <View
+      testID="panel"
+      class="flex-1 bg-white"
+      pan={{ x: true, y: true }}
+      onPanStart={() => Window.get("panel")?.close()}
+    >
+      <Text>panel body</Text>
+    </View>
+  );
+}
 
 function App() {
   return (
@@ -35,6 +50,13 @@ function App() {
         style={{ width: 140, height: 60, backgroundColor: "#224488" }}
       >
         <View testID="target" class="flex-1" />
+      </View>
+
+      <View
+        testID="open"
+        onPress={() => Window.open(Panel, { id: "panel", title: "Panel", defaultSize: { width: 240, height: 200 } })}
+      >
+        <Text>Open panel</Text>
       </View>
 
       <Text>{`dropped=${got()} longs=${longs()}`}</Text>
