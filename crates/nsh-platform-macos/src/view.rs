@@ -4355,6 +4355,13 @@ impl NshView {
             && self.ivars().content.borrow().is_none()
     }
 
+    /// The size of the layer its content is drawn in, if it has one.
+    #[cfg(test)]
+    pub(crate) fn content_size(&self) -> Option<CGSize> {
+        let content = self.ivars().content.borrow();
+        content.as_deref().map(|(layer, _)| layer.bounds().size)
+    }
+
     /// Whether it has the layer that shows it, without making it.
     #[cfg(test)]
     pub(crate) fn has_layer(&self) -> bool {

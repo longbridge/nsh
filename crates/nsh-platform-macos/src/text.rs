@@ -6653,6 +6653,29 @@ mod tests {
         }
     }
 
+    /// Glyphs that go deeper than their characters or their font tell get
+    /// room: those a feature picks, and those a named font draws below the
+    /// descent it states.
+    #[test]
+    fn glyphs_deeper_than_their_font_tells_get_room() {
+        for (content, family, feature, line_height) in [
+            ("1234", None, "'subs'", 12.0),
+            ("1234", Some("Avenir Next"), "'onum'", 16.0),
+            ("g", Some("Hiragino Sans"), "normal", 18.0),
+        ] {
+            let mut text = tight(&[(content, 16.0, false, 0.0)], line_height, 0);
+            let style = &mut text.spans[0].style;
+            style.font_family = family.map(nsh_core::FontFamily::new);
+            style.font_feature_settings =
+                nsh_core::FontFeatureSettings::parse(feature).expect("settings");
+            let (ink, room, _) = under(&text, None, 2.0, true);
+            assert!(
+                ink > 0 && ink <= room,
+                "{content} of {family:?} {feature}: {ink} of {room}"
+            );
+        }
+    }
+
     /// An underline and the glyphs around it both get their room: the box
     /// makes it for whichever reaches further.
     #[test]
@@ -11457,6 +11480,88 @@ mod selection_layer_tests {
             }
         }
         (pure_red, blue_tint)
+    }
+
+    /// A text that was drawn keeps the room its descenders have below its box
+    /// when the box alone gets another size: it does not draw again for that.
+    #[test]
+    fn a_drawn_text_keeps_the_room_below_its_box_when_resized() {
+        let _lock = lock_detached();
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface(300.0, 200.0);
+        let mut state = raster::State::default();
+        const HOST: u32 = 9;
+        const LEAF: u32 = 10;
+        const VIEW: u32 = 11;
+
+        let mut text = AttributedText::default();
+        text.push(
+            "gjpqy",
+            ResolvedTextStyle {
+                font_size: Points(32.0),
+                line_height: Points(28.0),
+                ..ResolvedTextStyle::default()
+            },
+        );
+        let text = Arc::new(text);
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let below = super::overflow_below(&layout);
+        assert!(below > 0.0, "the descenders pass the box");
+
+        let insert = |parent: u32, child: u32| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let mut items = vec![
+            MountItem::Create {
+                id: HOST,
+                kind: ViewKind::View,
+            },
+            frame_item(HOST, 0.0, 0.0, 300.0, 60.0),
+            insert(ROOT_ID, HOST),
+        ];
+        for (id, parent, y) in [(LEAF, HOST, 0.0), (VIEW, ROOT_ID, 80.0)] {
+            items.push(MountItem::Create {
+                id,
+                kind: ViewKind::Text,
+            });
+            items.push(frame_item(id, 0.0, y, 120.0, 28.0));
+            if id == VIEW {
+                let mut style = Box::<ViewStyle>::default();
+                style.background_color = Color::rgba(255, 255, 255, 255);
+                items.push(MountItem::ViewStyle { id, style });
+            }
+            items.push(insert(parent, id));
+            items.push(MountItem::Text {
+                id,
+                text: text.clone(),
+                layout: layout.clone(),
+                content: Bounds::new(Point::default(), size),
+            });
+        }
+        submit(&surface, &MountBatch { items }, &mut state);
+
+        let layer_size = |id: u32| {
+            let view = surface.mounter.borrow().views.get(&id).unwrap().clone();
+            assert_eq!(view.is_leaf_layer(), id == LEAF);
+            view.content_size().expect("a content layer")
+        };
+        for (width, height) in [(120.0, 28.0), (200.0, 28.0), (200.0, 40.0)] {
+            let items = [(LEAF, 0.0), (VIEW, 80.0)]
+                .map(|(id, y)| frame_item(id, 0.0, y, width, height))
+                .to_vec();
+            submit(&surface, &MountBatch { items }, &mut state);
+            for id in [LEAF, VIEW] {
+                assert_eq!(
+                    layer_size(id),
+                    CGSize::new(f64::from(width), f64::from(height) + below),
+                    "{id} in {width}×{height}"
+                );
+            }
+        }
     }
 
     /// Selection highlight must composite strictly behind text glyphs in every

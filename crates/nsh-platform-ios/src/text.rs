@@ -3093,6 +3093,29 @@ mod first_baseline {
         }
     }
 
+    /// Glyphs that go deeper than their characters or their font tell get
+    /// room: those a feature picks, and those a named font draws below the
+    /// descent it states.
+    #[test]
+    fn glyphs_deeper_than_their_font_tells_get_room() {
+        for (content, family, feature, line_height) in [
+            ("1234", None, "'subs'", 12.0),
+            ("1234", Some("Avenir Next"), "'onum'", 16.0),
+            ("g", Some("Hiragino Sans"), "normal", 18.0),
+        ] {
+            let mut text = tight(&[(content, 16.0, false, 0.0)], line_height, 0);
+            let style = &mut text.spans[0].style;
+            style.font_family = family.map(nsh_core::FontFamily::new);
+            style.font_feature_settings =
+                nsh_core::FontFeatureSettings::parse(feature).expect("settings");
+            let (ink, room, _) = under(&text, None, 2.0, true);
+            assert!(
+                ink > 0 && ink <= room,
+                "{content} of {family:?} {feature}: {ink} of {room}"
+            );
+        }
+    }
+
     /// An underline and the glyphs around it both get their room: the box
     /// makes it for whichever reaches further.
     #[test]
