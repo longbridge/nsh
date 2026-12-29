@@ -451,6 +451,7 @@ fn player() -> impl IntoElement {
 
 - 页面显示期间，由页面自己的 [`supportedOrientations`](../elements/nav-stack.md#navpage-属性)决定方向。这期间的调用在页面离开后生效。
 - 整个应用只有这一个设置：最后一次调用生效，并一直保持到下一次调用。调用它的组件离开时不会自动撤销，需要像上面那样在清理函数里恢复。
+- iOS 只会转到应用声明过的方向：列表里一个都没有声明时，这次设置不起作用。`nsh package` 打包的 iPhone 应用声明了除 `portrait-upside-down` 以外的全部方向，除非在 [`Info.plist`](../docs/packaging.md#infoplist-键与-entitlements) 的键里另行设置。
 - 传 `[]` 之后，屏幕何时转回由系统决定。平放的 Android 手机会保持当前方向，直到手机被拿起来；`["portrait"]` 会立刻转回竖屏。
 - 应用没有独占整个屏幕时，系统可能忽略这个设置；从 Android 16 起，宽度至少 600 dp 的屏幕也会忽略它（[屏幕方向](../docs/packaging.md#屏幕方向)）。请让布局同时适应两种方向。
 - 在 iOS 上嵌入 NSH 的原生应用中，由宿主视图控制器转发这个设置（[`NshAppView.supportedInterfaceOrientations`](../docs/ios.md#nshappview)）。

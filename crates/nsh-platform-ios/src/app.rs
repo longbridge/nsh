@@ -225,7 +225,14 @@ define_class!(
 
         #[unsafe(method(supportedInterfaceOrientations))]
         fn supported_interface_orientations(&self) -> UIInterfaceOrientationMask {
-            if let Some(mask) = crate::system::page_orientations() {
+            // UIKit raises an exception when the app declares none of the
+            // orientations returned: such a setting changes nothing.
+            if let Some(mask) = crate::system::page_orientations()
+                && mask.intersects(
+                    UIApplication::sharedApplication(self.mtm())
+                        .supportedInterfaceOrientationsForWindow(None),
+                )
+            {
                 return mask;
             }
             // SAFETY: calling the superclass implementation.

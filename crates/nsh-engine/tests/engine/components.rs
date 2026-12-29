@@ -3021,19 +3021,29 @@ fn the_page_shown_decides_the_orientations() {
 }
 
 const APP_ORIENTATIONS: &str = r#"
-import { mount, View } from "nsh";
+import { cleanup, mount, signal, View } from "nsh";
 import { createNavStack, NavPage, NavStack } from "nsh/base";
 import { setSupportedOrientations } from "nsh/mobile";
 
+const playing = signal(true);
+
+/// Holds landscape-right while it is there.
+function Player() {
+  setSupportedOrientations(["landscape-right"]);
+  cleanup(() => setSupportedOrientations([]));
+  return <View />;
+}
+
 const stack = createNavStack<"home" | "viewer">(["home"]);
 const steps = [
+  () => playing.set(false),
   () => setSupportedOrientations(["landscape"]),
   () => stack.push("viewer"),
   () => {
     // Under a page that decides: kept for when the page goes.
     setSupportedOrientations(["portrait", "landscape-left"]);
     // What is no list of orientations throws and changes nothing.
-    for (const wrong of [["sideways"], ["landscape", "sideways"], [1], "landscape", undefined]) {
+    for (const wrong of [["sideways"], ["landscape", "sideways"], [1], [["landscape"]], "landscape", undefined]) {
       let refused = false;
       try {
         setSupportedOrientations(wrong as never);
@@ -3051,6 +3061,9 @@ let step = 0;
 mount(() => (
   <View style={{ flex: 1 }}>
     <View onPress={() => steps[step++]()} />
+    <If when={playing()}>
+      <Player />
+    </If>
     <NavStack state={stack} style={{ flex: 1 }}>
       {(route) => (
         <NavPage ios={{ supportedOrientations: route === "viewer" ? ["portrait"] : undefined }}>
@@ -3093,8 +3106,23 @@ fn the_app_decides_the_orientations_under_the_pages() {
             _ => None,
         })
         .expect("the step trigger");
+    // Set while the app mounts, given back by the component's cleanup.
+    assert_eq!(
+        first
+            .items
+            .iter()
+            .filter_map(orientation)
+            .collect::<Vec<_>>(),
+        [M::LANDSCAPE_RIGHT]
+    );
     let landscape = M::LANDSCAPE_LEFT | M::LANDSCAPE_RIGHT;
-    for expected in [landscape, M::PORTRAIT, M::PORTRAIT | M::LANDSCAPE_LEFT, 0] {
+    for expected in [
+        0,
+        landscape,
+        M::PORTRAIT,
+        M::PORTRAIT | M::LANDSCAPE_LEFT,
+        0,
+    ] {
         engine
             .control()
             .dispatch_event(next, EventKind::Press, EventPayload::None);

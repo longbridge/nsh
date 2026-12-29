@@ -70,5 +70,5 @@ test("setSupportedOrientations does nothing and refuses what is no list of orien
   const { setSupportedOrientations } = modules.exports.get("nsh/mobile");
   assert.equal(setSupportedOrientations(["landscape", "portrait-upside-down"]), undefined);
   assert.equal(setSupportedOrientations([]), undefined);
-  for (const bad of [["sideways"], ["landscape", "sideways"], [1], new Array(1), "landscape", undefined]) assert.throws(() => setSupportedOrientations(bad), TypeError);
+  for (const bad of [["sideways"], ["landscape", "sideways"], [1], [["landscape"]], new Array(1), "landscape", undefined]) assert.throws(() => setSupportedOrientations(bad), TypeError);
 });

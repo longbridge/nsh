@@ -484,6 +484,7 @@ fn player() -> impl IntoElement {
 
 - A page's [`supportedOrientations`](../elements/nav-stack.md#navpage-props) decides while the page is shown. A call made meanwhile applies when the page goes.
 - It is one setting for the app: the last call decides, and it stays until the next one. The component that called it does not take it back when it goes, so give it back in a cleanup, as above.
+- iOS only turns the screen to orientations the app declares: a list with none of them changes nothing. An iPhone app made by `nsh package` declares all but `portrait-upside-down`, unless its [`Info.plist`](../docs/packaging.md#infoplist-keys-and-entitlements) keys say otherwise.
 - With `[]`, the system decides when the screen turns back. An Android phone lying flat keeps the screen as it is until it is held up; `["portrait"]` turns it at once.
 - The system can ignore it where the app does not have the whole screen to itself, and on screens at least 600 dp wide from Android 16 ([Screen orientation](../docs/packaging.md#screen-orientation)): lay the app out for both.
 - In a native app that embeds NSH on iOS, the hosting view controller forwards it ([`NshAppView.supportedInterfaceOrientations`](../docs/ios.md#nshappview)).

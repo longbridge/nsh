@@ -1143,10 +1143,11 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
                 }
             });
         }
-        // The status bar is a phone's; layout animations arrive as mount
-        // items.
+        // The status bar and the screen's orientations are a phone's; layout
+        // animations arrive as mount items.
         Command::StatusBar(_)
         | Command::SetStatusBar(_)
+        | Command::Orientations(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress => {}
         // The app's design tokens, for the platform's own controls: here

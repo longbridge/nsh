@@ -470,7 +470,9 @@ unsafe extern "C" fn set_supported_orientations(
             }
             (0..length as u32).try_fold(0, |bits, i| {
                 let item = qjs::JS_GetPropertyUint32(cx, list, i);
-                let name = dom::string_arg(cx, item);
+                let name = qjs::JS_IsString(item)
+                    .then(|| dom::string_arg(cx, item))
+                    .flatten();
                 qjs::JS_FreeValue(cx, item);
                 Some(
                     bits | match name.as_deref()? {
