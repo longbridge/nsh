@@ -3269,6 +3269,63 @@ mod tests {
         }
     }
 
+    /// Two views that animate out side by side each keep what was deleted in
+    /// them, in whatever turn and over several batches.
+    #[test]
+    fn views_that_animate_out_side_by_side_keep_their_own() {
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        let start = objc2_quartz_core::CACurrentMediaTime();
+        let delete = |ids: &[NodeId]| {
+            let items = ids.iter().map(|&id| MountItem::Delete { id }).collect();
+            surface.apply(&MountBatch { items });
+        };
+        let put = |id, parent| {
+            let create = MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            };
+            let insert = MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            };
+            [create, insert]
+        };
+        // Panels 10 and 20, each with a card holding four dots.
+        let mut items = Vec::new();
+        for panel in [10, 20] {
+            items.extend(put(panel, nsh_core::ROOT_ID));
+            items.extend(put(panel + 1, panel));
+            for dot in 2..6 {
+                items.extend(put(panel + dot, panel + 1));
+            }
+        }
+        surface.apply(&MountBatch { items });
+        let dots = [10, 20].map(|panel| {
+            [2, 3, 4, 5].map(|dot| surface.mounter.borrow().views[&(panel + dot)].clone())
+        });
+        let other = surface.mounter.borrow().views[&20].clone();
+        surface.apply(&fade_out(&[10]));
+        surface.apply(&fade_out(&[20]));
+        delete(&[12, 22, 13, 23]);
+        delete(&[14]);
+        delete(&[24, 25, 15]);
+        assert!(dots.iter().flatten().all(NshView::has_parent));
+        // The first is put back: what was deleted in it goes, and no other.
+        let [_, insert] = put(10, nsh_core::ROOT_ID);
+        surface.apply(&MountBatch {
+            items: vec![insert],
+        });
+        assert!(!dots[0].iter().any(NshView::has_parent));
+        assert!(dots[1].iter().all(NshView::has_parent));
+        for n in 1..=20 {
+            surface.frame(start + f64::from(n) / 60.0, 1.0 / 60.0, true);
+        }
+        assert!(!other.has_parent() && !dots[1].iter().any(NshView::has_parent));
+        assert!(!surface.removals.any());
+    }
+
     /// What was found to be in no view that animates out may be in one later
     /// in the same batch: it is looked up again.
     #[test]

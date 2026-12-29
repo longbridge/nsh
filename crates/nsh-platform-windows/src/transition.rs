@@ -1466,6 +1466,54 @@ mod tests {
         }
     }
 
+    /// Two views that animate out side by side each keep what was deleted in
+    /// them, in whatever turn and over several batches.
+    #[test]
+    fn views_that_animate_out_side_by_side_keep_their_own() {
+        let surface = self::surface();
+        let put = |id, parent| {
+            let create = MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            };
+            let insert = MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            };
+            [create, insert]
+        };
+        // Panels 10 and 20, each with a card holding four dots.
+        let mut items = Vec::new();
+        for panel in [10, 20] {
+            items.extend(put(panel, nsh_core::ROOT_ID));
+            items.extend(put(panel + 1, panel));
+            for dot in 2..6 {
+                items.extend(put(panel + dot, panel + 1));
+            }
+        }
+        batch(&surface, &items);
+        let dots = [10, 20]
+            .map(|panel| [2, 3, 4, 5].map(|dot| surface.view(panel + dot).expect("the view")));
+        let other = surface.view(20).expect("the view");
+        fade_out(&surface, 10);
+        fade_out(&surface, 20);
+        delete(&surface, &[12, 22, 13, 23]);
+        delete(&surface, &[14]);
+        delete(&surface, &[24, 25, 15]);
+        assert!(dots.iter().flatten().all(has_parent));
+        // The first is put back: what was deleted in it goes, and no other.
+        let [_, insert] = put(10, nsh_core::ROOT_ID);
+        batch(&surface, &[insert]);
+        assert!(!dots[0].iter().any(has_parent));
+        assert!(dots[1].iter().all(has_parent));
+        for now in [0.0, 200.0] {
+            step(&surface, &other, now);
+        }
+        assert!(!has_parent(&other) && !dots[1].iter().any(has_parent));
+        assert!(surface.removals.left.borrow().is_empty() && !surface.removals.any());
+    }
+
     /// What was found to be in no view that animates out may be in one later
     /// in the same batch: it is looked up again.
     #[test]
