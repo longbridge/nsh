@@ -2,8 +2,8 @@
 //! ([`crate::Core::set_clipboard`]), the app's clipboard calls (`nsh/base`'s
 //! `Clipboard`, `setString`, `getString`, `hasString`) are served from it
 //! rather than the system's, so that a test's clipboard is its own and the
-//! machine's stays as it was (`nsh test --target`). Text inputs' own copy
-//! and paste stay the system's.
+//! machine's stays as it was (`nsh test --target`). Native input actions are routed by the
+//! platform. The macOS test host shares this backend with its inputs.
 
 use std::sync::Mutex;
 

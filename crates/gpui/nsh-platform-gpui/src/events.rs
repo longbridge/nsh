@@ -57,7 +57,7 @@ fn gesture_phase(phase: TouchPhase) -> GesturePhase {
 /// content that cannot take the focus leaves it where the host put it (an
 /// editor next to an embedded surface keeps its caret, #1926); with nothing
 /// focused, or on a focusable view, the surface takes it.
-fn takes_focus(focused: bool, other: bool, focusable: impl FnOnce() -> bool) -> bool {
+pub(crate) fn takes_focus(focused: bool, other: bool, focusable: impl FnOnce() -> bool) -> bool {
     !focused && (!other || focusable())
 }
 

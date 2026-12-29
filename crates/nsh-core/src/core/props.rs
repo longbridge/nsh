@@ -244,6 +244,18 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether node `key` is a web view and `url` a `javascript:` address,
+    /// which is then reported as refused.
+    fn is_script_page(&mut self, key: Key, url: &str) -> bool {
+        let node = &self.nodes[key as usize];
+        let (id, kind) = (node.id, node.kind);
+        let script = kind == Kind::WebView && crate::access::is_script_address(url);
+        if script {
+            self.report_access_denied(id, SCRIPT_ADDRESS.into());
+        }
+        script
+    }
+
     /// `prop` with what the app may not reach removed: a refused image,
     /// video or web view source shows nothing and fails (`onError` with
     /// `code` `ERR_ACCESS_DENIED`).
@@ -260,6 +272,16 @@ impl<M: TextEngine> Core<M> {
                         Prop::Native(NativeProp::AllowNavigation(None))
                     }
                 }
+            }
+            // Whatever the app may reach: such an address is no page, and an
+            // app without capabilities is not checked below.
+            Prop::Native(NativeProp::Src(Some(url))) if self.is_script_page(key, &url) => {
+                Prop::Native(NativeProp::Src(None))
+            }
+            Prop::Native(NativeProp::Source(crate::WebSource::Uri(url)))
+                if self.is_script_page(key, &url) =>
+            {
+                Prop::Native(NativeProp::Source(crate::WebSource::None))
             }
             prop => prop,
         };
@@ -1275,7 +1297,9 @@ impl<M: TextEngine> Core<M> {
                 .run
                 .take()
                 .filter(|(_, since, d)| now.saturating_duration_since(*since) < *d);
-            if let (Some(before), true, true) = (before, layer.is_some(), ms > 0.0) {
+            if !self.class_env.reduce_motion
+                && let (Some(before), true, true) = (before, layer.is_some(), ms > 0.0)
+            {
                 let duration =
                     std::time::Duration::from_micros((f64::from(ms) * 1000.0).round() as u64);
                 match running {
@@ -1580,6 +1604,10 @@ impl<M: TextEngine> Core<M> {
                     if rtl {
                         // Whether it is read from the right.
                         flags |= dirty::VIEW_PROPS;
+                        if style::TELLS_DIRECTION {
+                            // Whether a list's cells go from the left.
+                            flags |= dirty::DIRECTION;
+                        }
                     }
                     if let Some(list) = node.list.as_mut() {
                         list.set_mirrored(horizontal && rtl);
@@ -1777,9 +1805,14 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::Columns(columns) => {
+                let rtl = node.rtl;
                 if let Some(list) = node.list.as_mut()
                     && list.set_columns(columns)
                 {
+                    if rtl && style::TELLS_DIRECTION {
+                        // Whether its cells go from the left.
+                        flags |= dirty::DIRECTION;
+                    }
                     // Its cells are laid out again at the new width, even
                     // when nothing else in the turn lays anything out.
                     self.needs_layout = true;

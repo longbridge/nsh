@@ -223,17 +223,19 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   definition link): Linux from the root's key events, macOS from a local `flagsChanged` monitor (installed once a view
   hears mouse moves), Windows from the modifiers' `WM_KEYDOWN` / `WM_KEYUP`, GPUI from `on_modifiers_changed`, the web
   from `keydown` / `keyup` of `Control`, `Alt`, `Shift` and `Meta` (`nsh.js` `modifiersChanged`). The mouse leaving the
-  window (while no button is down on macOS) unhovers everything; on macOS and GPUI hover is picked again after every
-  batch (on macOS also after every scroll), so a view removed or moved from under a still mouse hears `onMouseLeave` and
-  one that arrives there `onMouseEnter`; on Linux and Windows that waits for the next mouse move. Content updates and
-  scrolling pick hover again without making up mouse moves; touches never hover, and touch and pen moves use the touch
-  APIs. The web uses the browser's `pointerenter` / `pointerleave` of mice (`nsh.js` `installMouse`) and the root's
-  `pointermove` (`mouseMoved`); iOS a `UIHoverGestureRecognizer` per view (iPad pointers, Mac Catalyst's mouse), Android
-  the view's hover listener (mice, styluses): there each view is tracked by the system, not along a chain. Android tells a
-  view the mouse enters before its parents (`ViewGroup.dispatchHoverEvent` sends a group's children the enter first),
-  and the views it enters before those it leaves, so `Mounter` gathers the calls of one dispatch (`hoverBegin` /
-  `hoverEnd`, around the outermost `Box`'s `dispatchHoverEvent`) and sends them as the desktops and the DOM order
-  them: the leaves, innermost first, then the enters, outermost first, then the moves. The engine
+  window (while no button is down on macOS) unhovers everything. Hover is picked again after every batch, on macOS and
+  Windows also after every scroll, and in a terminal at every draw; on Linux and the web by the motion GTK and the
+  browser make up after a layout. So a view removed or moved from under a still mouse hears `onMouseLeave` and one that
+  arrives there `onMouseEnter`, without a mouse move, and these events are marked `MouseEvent::at_rest` (the content
+  moved since the mouse did), which tooltips read (["Overlays"](#overlays)); a view with a tooltip
+  (`EventMask::first_move`) that arrived so is told the mouse's first move on it also when it does not listen to moves.
+  Touches never hover, and touch and pen moves use the touch APIs. The web uses the browser's `pointerenter` / `pointerleave` of mice (`nsh.js` `installMouse`)
+  and the root's `pointermove` (`mouseMoved`); iOS a `UIHoverGestureRecognizer` per view (iPad pointers, Mac Catalyst's
+  mouse), Android the view's hover listener (mice, styluses): there each view is tracked by the system, not along a
+  chain. Android tells a view the mouse enters before its parents (`ViewGroup.dispatchHoverEvent` sends a group's
+  children the enter first), and the views it enters before those it leaves, so `Mounter` gathers the calls of one
+  dispatch (`hoverBegin` / `hoverEnd`, around the outermost `Box`'s `dispatchHoverEvent`) and sends them as the desktops
+  and the DOM order them: the leaves, innermost first, then the enters, outermost first, then the moves. The engine
   merges moves (`State::mouse_moves`): the latest per view, delivered at most once per `MOUSE_MOVE_INTERVAL` (8 ms) and
   always before the next other event, so a view hears where the mouse went before it hears it leave; mice report up to
   1000 moves a second, and a crosshair needs one per frame.
@@ -429,7 +431,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   its trigger), and `blur()` takes it off: `Command::Focus` / `Blur` reach the platforms for any view, and AppKit makes
   the view first responder (`input::focus_control`, past a field that edits), the browser focuses the element with
   `focusVisible` and treats it as keyboard focus whatever its heuristics say after a click (`focusPressable`), the
-  headless driver moves its focus (`focus_calls`); on a view that is not a stop it does nothing. A `blur()` takes the
+  headless driver moves its focus (`focus_calls`); on a view that is not a stop it does nothing. Each window of a desktop
+  app keeps its own focus: one coming to the front blurs nothing in the others, and keys go to the focus of the window
+  in front (headless, `Screen::focus_in` and `Screen::key_window`). A `blur()` takes the
   focus off its own view only: on a view without the focus it leaves an input editing elsewhere alone; only the
   root's (`dismiss_keyboard`) ends any editing. On macOS a web view has the focus while its page does
   (`native::focused_web`), so its `blur()` takes the keyboard back from the page, and its `focus()` makes the
@@ -732,7 +736,7 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `presentation: "actionSheet"` is a list dialog on Android; every label is the app's: NSH adds no strings of its
   own, and an iPad / Mac action sheet gets an untitled cancel action). Answers come back as the
   root's `Dialog` event, which the core resolves. Embedding apps forward their controller's status bar to `nsh_status_bar_style()` / `_hidden()` / `_animation()`,
-  and its `supportedInterfaceOrientations` to `NshAppView.supportedInterfaceOrientations` (a page's `supportedOrientations`; `nil`: the controller's own).
+  and its `supportedInterfaceOrientations` to `NshAppView.supportedInterfaceOrientations` (a page's `supportedOrientations`, until the app stops; `nil`: the controller's own).
 - **Right to left**: the user's language sets the root's direction (again at once when it changes);
   `direction` (`inherit` / `ltr` / `rtl`) overrides it per view. The core resolves each node's direction (inherited, also for
   subtrees built detached), sets taffy's `direction` (rows run from the right), keeps the left and right properties
@@ -991,8 +995,14 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   touches (`Node::overlay_watched`'s `watch::HINT` bit, mounted with the events JS asked for, hover also while the view
   is disabled). `onMouseEnter` starts a task of the components' executor (`act_after`, `Action::Hint`) that wakes the
   engine after the delay; then the hint shows in the commit (`sync_overlays` leaves a hint the pointer has not asked
-  for out of its root view). `onMouseLeave`, a touch down whose path holds the anchor, or the hint leaving the view hide
-  it. Once the pointer showed a hint it moves on without waiting, so a toolbar's tools read in turn (`gpui-base`'s
+  for out of its root view). One of a mouse at rest (`MouseEvent::at_rest`: a scroll or an update brought the anchor
+  under it) starts none, as nobody points at the anchor: it waits in `Overlays::resting`, and the mouse's own next move
+  on it counts as its enter (Radix opens in `onPointerMove`, GPUI in its `MouseMoveEvent`). The platforms tell that move
+  to an anchor the content brought under the mouse whether or not it listens to moves (`nsh_core::input::MouseRest`; it
+  asks for it with its other events, `EventMask::first_move`), so one that a scroll takes through under the mouse mounts
+  nothing and starts nothing, and a view without a tooltip hears nothing more. `onMouseLeave`, a touch down
+  whose path holds the anchor, or the hint leaving the view hide it.
+  Once the pointer showed a hint it moves on without waiting, so a toolbar's tools read in turn (`gpui-base`'s
   `TooltipDefaults` grace period, Radix's `skipDelayDuration`): `onMouseLeave` of an anchor whose hint the pointer
   showed, in the view, starts the grace period (`Overlays::grace_from`, on the engine's clock), and `onMouseEnter`
   within the grace period (`HINT_GRACE_PERIOD`, 300 ms, fixed), or while another hint the pointer showed is

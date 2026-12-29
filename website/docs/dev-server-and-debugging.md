@@ -42,6 +42,7 @@ nsh dev App.tsx --server-only       # server only
 | `--port <port>` | Dev server port, replacing the previous NSH session on it. Default: the port this app had last, replacing its previous session, else the first free one from 8790. |
 | `--release` | Serve release builds of TSX (minified, no debug info, no hot updates). |
 | `--trace` | Log the time of every commit on the host (TSX apps). |
+| `--without-token` | Let every device on the network connect, without the app's token ([Devices on your network](#devices-on-your-network)). |
 
 What each target does:
 
@@ -91,7 +92,7 @@ nsh dev App.tsx --server-only
 ```text
 ✓ Built App.tsx (3.2 KB js, 9.8 KB bytecode, 21ms)
 → dev server ws://127.0.0.1:8790/ws
-  devices on this network: ws://192.168.1.20:8790/ws
+  devices on this network: ws://192.168.1.20:8790/ws?token=4f1d…
 ```
 
 | Flag | Description |
@@ -99,6 +100,7 @@ nsh dev App.tsx --server-only
 | `--port <port>` | Dev server port. As for `nsh run`; with `--server-only`, the default is 8790, replacing the previous NSH session on it. |
 | `--host <ipv4>` | IPv4 address to bind. Defaults to `0.0.0.0` for `--server-only` and `--target ios`, `android` or `web`, and `127.0.0.1` for local targets. With `--target android`, only `127.0.0.1` and `0.0.0.0` are supported (`adb reverse` forwards to this machine's `127.0.0.1`). |
 | `--release` | Serve release builds. |
+| `--without-token` | Let every device on the network connect, without the app's token ([Devices on your network](#devices-on-your-network)). |
 
 By default, `nsh dev --server-only` listens on every address of this computer (`0.0.0.0`), so phones and other machines on the network can
 connect. `nsh run` and `nsh dev` with a host on this computer (a window, the terminal, Catalyst) default to `127.0.0.1`;
@@ -107,14 +109,31 @@ with `--target ios`, `android` or `web` they default to every address, as `--ser
 Connect hosts to the printed URL:
 
 - **Your own iOS app**, linked with `NativeShellDev.xcframework`:
-  `try app.connectDevServer(URL(string: "ws://192.168.1.20:8790/ws")!)`. See [Embedding in iOS apps](./ios.md#development).
-- **Your own Android app**, with `nsh-dev.aar`: `nsh.connectDevServer("ws://192.168.1.20:8790/ws")`, or
+  `try app.connectDevServer(URL(string: "ws://192.168.1.20:8790/ws?token=4f1d…")!)`. See [Embedding in iOS apps](./ios.md#development).
+- **Your own Android app**, with `nsh-dev.aar`: `nsh.connectDevServer("ws://192.168.1.20:8790/ws?token=4f1d…")`, or
   `adb reverse tcp:8790 tcp:8790` and `ws://127.0.0.1:8790/ws`. See [Embedding in Android apps](./android.md#development).
 
 Any number of hosts can be connected at once; every build goes to all of them. A host that connects later receives the
 current build right away. A host that cannot run the app, because it lacks a UI set the app imports (a development
 host built for another app), gets no build: it shows why, and the terminal prints a `warn` line with the command that
 installs the app's host.
+
+### Devices on your network
+
+The addresses the terminal prints for your network end in `?token=…`. The token lets a device in: the dev server gives
+other machines the app only when they bring it, so copy the whole address. It belongs to the app and stays the same
+from one session to the next, so an address you put into your own app keeps working. Treat it as a secret: whoever has
+it can read the app's source while the dev server runs, so keep it out of a public repository.
+
+- `nsh run` and `nsh test` give the token to the devices they start the app on.
+- Hosts on this computer need none: windows, simulators, emulators, and Android devices over `adb reverse`.
+- In a browser on your phone, open the printed address once. The page keeps the token in a cookie, and the address bar
+  no longer shows it.
+
+When a device connects without the token, the terminal prints a `warn` line with its address. Give that device the
+printed address. If its address cannot carry the token, `--without-token` lets every device on the network in: anyone
+there can then read the app's source and connect as one of its hosts, so use it only on a network you trust. The
+connection is plain `ws://` and `http://`: the token keeps other devices out, and does not encrypt what is sent.
 
 > [!NOTE]
 > A device on the LAN needs to reach your computer on the dev server's port: same network, no firewall in between.
@@ -219,7 +238,8 @@ error iPhone 16 Pro: uncaught exception: TypeError: cannot read property 'id' of
 ```
 
 `console.log` formats values like a browser console: strings as they are, errors with their stack, functions by name,
-objects and arrays as JSON. When the host is not connected, its logs go to Xcode's console on iOS (when Xcode runs the
+objects and arrays as JSON. ANSI colors in a line (`\x1b[31m`) show on the terminal; other terminal control sequences
+are left out. When the host is not connected, its logs go to Xcode's console on iOS (when Xcode runs the
 app) and to `adb logcat` on Android; a packaged app's go to the platform's log
 ([A packaged app's logs](#a-packaged-apps-logs)).
 

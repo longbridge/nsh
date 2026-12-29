@@ -42,6 +42,12 @@ pub(crate) const SORT_WIDTH: f32 = 20.0;
 const FIT_ROWS: usize = 500;
 /// Rows copied from a column or a rectangular range, at most.
 const COPY_ROWS: usize = 100_000;
+/// Largest cell range (rows × columns) that also writes clipboard HTML.
+const COPY_HTML_CELLS: usize = 10_000;
+/// Largest clipboard HTML payload emitted for a cell range (1 MiB).
+const COPY_HTML_BYTES: usize = 1 << 20;
+const TABLE_HTML_OPEN: &str = r#"<table style="white-space: pre-wrap;"><tbody>"#;
+const TABLE_HTML_CLOSE: &str = "</tbody></table>";
 /// A drag of a title moves its column once the pointer is this far from
 /// where it went down.
 pub(crate) const MOVE_SLOP: f32 = 4.0;
@@ -480,15 +486,18 @@ impl Dt {
                         .collect();
                     st.defs = defs;
                 }
-                // Cancel active column drags, resizes and pending double-press
-                // fits because their display/definition indexes belong to the
-                // previous column set.
+                // A moving column is held by its display index, which hiding or
+                // fixing a column changes too.
                 if dt.column_drag.get_untracked().is_some() {
                     dt.column_drag.set(None);
                 }
-                dt.resizing.borrow_mut().take();
-                dt.handle_tap.borrow_mut().take();
+                // A resize and the first tap of a double press hold a
+                // definition index, good while the keys are the same: an app
+                // that gives back the widths of `onColumnResize` edits
+                // `columns` at every step of the drag.
                 if keys_changed {
+                    dt.resizing.borrow_mut().take();
+                    dt.handle_tap.borrow_mut().take();
                     dt.columns_rev.update(|r| *r += 1);
                 }
                 dt.bump_layout();
@@ -2551,8 +2560,10 @@ impl Dt {
         DataTableDump { headers, rows }
     }
 
-    /// The rectangle's fields in display order, including rows outside the viewport.
-    fn range_text(&self, range: DataTableCellRange) -> Option<String> {
+    /// The clipboard item for a cell rectangle in display order, including
+    /// rows outside the viewport. Only multi-cell rectangles within the cell
+    /// and byte limits (and outside a terminal) carry HTML.
+    fn range_clipboard_item(&self, range: DataTableCellRange) -> Option<ClipboardItem> {
         if range.start == range.end {
             let mut text = String::new();
             self.write_cell(
@@ -2560,39 +2571,114 @@ impl Dt {
                 range.start.column as usize,
                 &mut text,
             );
-            return Some(text);
+            let mut item = ClipboardItem::default();
+            item.text = text;
+            return Some(item);
         }
         let columns = untracked(|| self.range_columns(range))?;
         let start = self.props.data_start.get_untracked();
         let st = self.st.borrow();
         let columns = &st.columns.order()[columns];
+        let bounds = range.rows();
+        let row_count = (u64::from(*bounds.end()) - u64::from(*bounds.start()) + 1)
+            .min(COPY_ROWS as u64) as usize;
+        let cells = columns.len().saturating_mul(row_count);
+        let write_html = cells > 1 && cells <= COPY_HTML_CELLS && !crate::terminal::is_terminal();
         let mut text = String::new();
+        let mut html = write_html.then(|| {
+            let estimate = TABLE_HTML_OPEN
+                .len()
+                .saturating_add(TABLE_HTML_CLOSE.len())
+                .saturating_add(row_count.saturating_mul("<tr></tr>".len()))
+                .saturating_add(cells.saturating_mul("<td></td>".len()))
+                .min(COPY_HTML_BYTES);
+            let mut out = String::with_capacity(estimate);
+            out.push_str(TABLE_HTML_OPEN);
+            out
+        });
+        let html_body_limit = COPY_HTML_BYTES - TABLE_HTML_CLOSE.len();
         self.props.data.with_untracked(|data| {
+            if !write_html {
+                for (i, row) in range.rows().take(COPY_ROWS).enumerate() {
+                    if i > 0 {
+                        text.push('\n');
+                    }
+                    let at = row
+                        .checked_sub(start)
+                        .filter(|&at| (at as usize) < data.len());
+                    for (j, &def) in columns.iter().enumerate() {
+                        if j > 0 {
+                            text.push('\t');
+                        }
+                        if let Some(at) = at {
+                            data.cell(at as usize, &st.defs[def].key, def)
+                                .write_tsv(&mut text);
+                        }
+                    }
+                }
+                return;
+            }
             for (i, row) in range.rows().take(COPY_ROWS).enumerate() {
                 if i > 0 {
                     text.push('\n');
                 }
-                let at = row.checked_sub(start);
+                let at = row
+                    .checked_sub(start)
+                    .filter(|&at| (at as usize) < data.len());
+                if let Some(out) = html.as_mut() {
+                    if out.len().saturating_add("<tr>".len()) > html_body_limit {
+                        html = None;
+                    } else {
+                        out.push_str("<tr>");
+                    }
+                }
                 for (j, &def) in columns.iter().enumerate() {
                     if j > 0 {
                         text.push('\t');
                     }
                     if let Some(at) = at {
-                        data.cell(at as usize, &st.defs[def].key, def)
-                            .write_tsv(&mut text);
+                        let cell = data.cell(at as usize, &st.defs[def].key, def);
+                        if let Some(out) = html.as_mut() {
+                            if !cell.write_tsv_and_html(&mut text, out, html_body_limit) {
+                                html = None;
+                            }
+                        } else {
+                            cell.write_tsv(&mut text);
+                        }
+                    } else if let Some(out) = html.as_mut() {
+                        if out.len().saturating_add("<td></td>".len()) > html_body_limit {
+                            html = None;
+                        } else {
+                            out.push_str("<td></td>");
+                        }
+                    }
+                }
+                if let Some(out) = html.as_mut() {
+                    if out.len().saturating_add("</tr>".len()) > html_body_limit {
+                        html = None;
+                    } else {
+                        out.push_str("</tr>");
                     }
                 }
             }
         });
-        Some(text)
+        if let Some(out) = html.as_mut() {
+            debug_assert!(out.len() + TABLE_HTML_CLOSE.len() <= COPY_HTML_BYTES);
+            out.push_str(TABLE_HTML_CLOSE);
+        }
+        let mut item = ClipboardItem::default();
+        item.text = text;
+        item.html = html;
+        Some(item)
     }
 
-    /// The text of the selection, with tabs between columns and line breaks between rows.
+    /// The text of a single cell, row or column selection, with tabs between
+    /// columns and line breaks between rows. Cell ranges go through
+    /// [`Self::range_clipboard_item`].
     pub(crate) fn selection_text(&self) -> Option<String> {
         let st = self.st.borrow();
         let (rows, columns) = match &st.selection {
-            Selection::None => return None,
-            Selection::Range(range) => return self.range_text(*range),
+            Selection::None | Selection::Range(_) => return None,
             Selection::Cell(row, def) => (*row..*row + 1, std::slice::from_ref(def)),
             Selection::Row(row) => (*row..*row + 1, st.columns.order()),
             Selection::Column(def) => (
@@ -2624,7 +2710,20 @@ impl Dt {
     }
 
     pub(crate) fn copy_selection(&self) {
-        if let Some(text) = self.selection_text() {
+        let range = match self.st.borrow().selection {
+            Selection::Range(range) => Some(range),
+            Selection::None => return,
+            Selection::Cell(..) | Selection::Row(..) | Selection::Column(..) => None,
+        };
+        if let Some(range) = range {
+            if let Some(item) = self.range_clipboard_item(range) {
+                if item.html.is_some() {
+                    drop(set_clipboard_item(item));
+                } else {
+                    drop(set_clipboard_text(item.text));
+                }
+            }
+        } else if let Some(text) = self.selection_text() {
             drop(set_clipboard_text(text));
         }
     }

@@ -70,6 +70,7 @@ mod scrollable;
 pub(crate) mod services;
 pub(crate) mod status_bar;
 mod style;
+pub(crate) use style::PaintPatch;
 mod system;
 pub(crate) mod task;
 pub mod tokens;
