@@ -1952,6 +1952,16 @@ pub fn after_render(f: impl FnOnce() + 'static) {
     });
 }
 
+/// The number of the render round being made (the one in progress, else the
+/// next): the events of one turn see the same one. Tells what happened in
+/// this round from what an earlier one sent, without another round as
+/// [`after_render`] takes. A commit is one round, more when its views or JS
+/// ask for them.
+#[doc(hidden)]
+pub fn render_round() -> u64 {
+    executor().rounds.get()
+}
+
 /// Runs blocking `f` on the runtime's blocking threads (in a task: await
 /// its result; `tokio::task::spawn_blocking`), starting at once, whether
 /// called from a task, a render, an effect or a handler. `f` reads the
