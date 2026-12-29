@@ -337,7 +337,8 @@ fn row_place(dv: &Dv, row: usize, column: Column, part: HoverPart) -> View {
         .on_mouse_leave(move |_: &MouseEvent| hover_out.hover_out(row, part))
 }
 
-/// The tint of selected lines over row `row` of `column`, while they are.
+/// The tint of selected lines over the tint of row `row` of `column` and
+/// under its text, while they are selected.
 fn selected_tint(dv: &Dv, row: usize, column: Column) -> impl IntoElement + use<> {
     let props = dv.props;
     let selected = {
@@ -387,125 +388,123 @@ fn gutter_row(
     // A stable view per row: `each` keeps it while the row stays in view,
     // whatever the row shows.
     let place = row_place(&dv, row, column, HoverPart::Gutter);
-    let tint_el = selected_tint(&dv, row, column);
     let press_dv = dv.clone();
-    place
-        .child(dynamic(move || {
-            let ((tint, number), old_number) = gutter_cell.get()?;
-            let mut el = view()
-                .absolute()
-                .inset_0()
-                .bg(move || line_tint(props, tint).unwrap_or(AdaptiveColor::TRANSPARENT));
-            // A name per line for tests (`diff-line:new:2`): a line number's
-            // text is ambiguous when an old and a new line share it.
-            let named = match (column, tint) {
-                (_, Tint::Filler) => None,
-                (Column::Old, _) | (Column::Both, Tint::Deleted) => Some(("old", number)),
-                _ => Some(("new", number)),
+    place.child(dynamic(move || {
+        let ((tint, number), old_number) = gutter_cell.get()?;
+        let mut el = view()
+            .absolute()
+            .inset_0()
+            .bg(move || line_tint(props, tint).unwrap_or(AdaptiveColor::TRANSPARENT));
+        // A name per line for tests (`diff-line:new:2`): a line number's
+        // text is ambiguous when an old and a new line share it.
+        let named = match (column, tint) {
+            (_, Tint::Filler) => None,
+            (Column::Old, _) | (Column::Both, Tint::Deleted) => Some(("old", number)),
+            _ => Some(("new", number)),
+        };
+        if let Some((side, Some(number))) = named {
+            el = el.test_id(&format!("diff-line:{side}:{number}"));
+        }
+        el = el.child(selected_tint(&dv, row, column));
+        // The numbers and signs beside the first wrapped line.
+        let lh = lh.clone();
+        let mut first = view()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top_0()
+            .h(move || Length::from(lh()))
+            .flex_row()
+            .items_center();
+        if props.line_numbers.get() {
+            let numbers: Vec<Option<usize>> = match column {
+                Column::Old | Column::New => vec![number],
+                Column::Both => {
+                    let (old, new) = match tint {
+                        Tint::Deleted => (number, None),
+                        Tint::Added => (None, number),
+                        _ => (old_number, number),
+                    };
+                    vec![old, new]
+                }
             };
-            if let Some((side, Some(number))) = named {
-                el = el.test_id(&format!("diff-line:{side}:{number}"));
-            }
-            // The numbers and signs beside the first wrapped line.
-            let lh = lh.clone();
-            let mut first = view()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top_0()
-                .h(move || Length::from(lh()))
-                .flex_row()
-                .items_center();
-            if props.line_numbers.get() {
-                let numbers: Vec<Option<usize>> = match column {
-                    Column::Old | Column::New => vec![number],
-                    Column::Both => {
-                        let (old, new) = match tint {
-                            Tint::Deleted => (number, None),
-                            Tint::Added => (None, number),
-                            _ => (old_number, number),
-                        };
-                        vec![old, new]
-                    }
-                };
-                let sides = match column {
-                    Column::Old => [Some(DiffSide::Old), None],
-                    Column::New => [Some(DiffSide::New), None],
-                    Column::Both => [Some(DiffSide::Old), Some(DiffSide::New)],
-                };
-                for (number, side) in numbers.into_iter().zip(sides) {
-                    let label = number.map(|n| n.to_string()).unwrap_or_default();
-                    let pressed = number.and(side).map(|side| (press_dv.clone(), side));
-                    let number_width = number_width.clone();
-                    let mut list = vec![DiffViewPart::LineNumber];
-                    match tint {
-                        Tint::Added => list.push(DiffViewPart::LineNumberAdded),
-                        Tint::Deleted => list.push(DiffViewPart::LineNumberDeleted),
-                        _ => {}
-                    }
-                    first = first.child(parts(
-                        text(label)
-                            .w(move || Length::from(number_width()))
-                            .ml(px(PAD))
-                            .text_right()
-                            .text_color(move || theme().muted_foreground)
-                            // The gutter takes the mouse's presses and drags
-                            // (a press target here would take them from it);
-                            // on touch screens the number takes its tap, so
-                            // a tap with no place to read (assistive
-                            // technologies) selects its line too.
-                            .when_some(pressed.filter(|_| !is_desktop()), |t, (dv, side)| {
-                                t.on_press(move || dv.number_press(row, side))
-                            }),
-                        props,
-                        list,
-                    ));
+            let sides = match column {
+                Column::Old => [Some(DiffSide::Old), None],
+                Column::New => [Some(DiffSide::New), None],
+                Column::Both => [Some(DiffSide::Old), Some(DiffSide::New)],
+            };
+            for (number, side) in numbers.into_iter().zip(sides) {
+                let label = number.map(|n| n.to_string()).unwrap_or_default();
+                let pressed = number.and(side).map(|side| (press_dv.clone(), side));
+                let number_width = number_width.clone();
+                let mut list = vec![DiffViewPart::LineNumber];
+                match tint {
+                    Tint::Added => list.push(DiffViewPart::LineNumberAdded),
+                    Tint::Deleted => list.push(DiffViewPart::LineNumberDeleted),
+                    _ => {}
                 }
+                first = first.child(parts(
+                    text(label)
+                        .w(move || Length::from(number_width()))
+                        .ml(px(PAD))
+                        .text_right()
+                        .text_color(move || theme().muted_foreground)
+                        // The gutter takes the mouse's presses and drags
+                        // (a press target here would take them from it);
+                        // on touch screens the number takes its tap, so
+                        // a tap with no place to read (assistive
+                        // technologies) selects its line too.
+                        .when_some(pressed.filter(|_| !is_desktop()), |t, (dv, side)| {
+                            t.on_press(move || dv.number_press(row, side))
+                        }),
+                    props,
+                    list,
+                ));
             }
-            if props.indicators.get() == DiffIndicators::Classic {
-                let (sign, which) = match tint {
-                    Tint::Added => ("+", Some(DiffViewPart::IndicatorAdded)),
-                    Tint::Deleted => ("−", Some(DiffViewPart::IndicatorDeleted)),
-                    _ => ("", None),
-                };
-                let sign_width = sign_width.clone();
-                let sign = text(sign)
-                    .ml(px(PAD))
-                    .w(move || Length::from(sign_width()))
-                    .text_color(move || match tint {
-                        Tint::Added => ADDED,
-                        Tint::Deleted => DELETED,
-                        _ => theme().muted_foreground,
-                    });
-                first = first.child(match which {
-                    Some(p) => part(sign, props, p),
-                    None => sign,
+        }
+        if props.indicators.get() == DiffIndicators::Classic {
+            let (sign, which) = match tint {
+                Tint::Added => ("+", Some(DiffViewPart::IndicatorAdded)),
+                Tint::Deleted => ("−", Some(DiffViewPart::IndicatorDeleted)),
+                _ => ("", None),
+            };
+            let sign_width = sign_width.clone();
+            let sign = text(sign)
+                .ml(px(PAD))
+                .w(move || Length::from(sign_width()))
+                .text_color(move || match tint {
+                    Tint::Added => ADDED,
+                    Tint::Deleted => DELETED,
+                    _ => theme().muted_foreground,
                 });
+            first = first.child(match which {
+                Some(p) => part(sign, props, p),
+                None => sign,
+            });
+        }
+        el = el.child(first);
+        if props.indicators.get() == DiffIndicators::Bars {
+            let which = match tint {
+                Tint::Added => Some((DiffViewPart::IndicatorAdded, ADDED)),
+                Tint::Deleted => Some((DiffViewPart::IndicatorDeleted, DELETED)),
+                _ => None,
+            };
+            if let Some((p, color)) = which {
+                el = el.child(part(
+                    view()
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(BAR))
+                        .bg(color),
+                    props,
+                    p,
+                ));
             }
-            el = el.child(first);
-            if props.indicators.get() == DiffIndicators::Bars {
-                let which = match tint {
-                    Tint::Added => Some((DiffViewPart::IndicatorAdded, ADDED)),
-                    Tint::Deleted => Some((DiffViewPart::IndicatorDeleted, DELETED)),
-                    _ => None,
-                };
-                if let Some((p, color)) = which {
-                    el = el.child(part(
-                        view()
-                            .absolute()
-                            .right_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(px(BAR))
-                            .bg(color),
-                        props,
-                        p,
-                    ));
-                }
-            }
-            Some(el)
-        }))
-        .child(tint_el)
+        }
+        Some(el)
+    }))
 }
 
 /// The tint of a row's background, `None` for none.
@@ -611,98 +610,96 @@ fn line_row(
     let props = dv.props;
     let cell = cell_memo(&dv, row, column);
     let place = row_place(&dv, row, column, HoverPart::Text);
-    let tint_el = selected_tint(&dv, row, column);
-    place
-        .child(dynamic(move || {
-            let cell = cell.get()?;
-            let tint = cell.kind;
-            let line_look = cell.line;
-            let mut list = vec![DiffViewPart::Line];
-            match tint {
-                Tint::Added => list.push(DiffViewPart::LineAdded),
-                Tint::Deleted => list.push(DiffViewPart::LineDeleted),
-                Tint::Filler => list.push(DiffViewPart::Filler),
-                Tint::Context => {}
+    place.child(dynamic(move || {
+        let cell = cell.get()?;
+        let tint = cell.kind;
+        let line_look = cell.line;
+        let mut list = vec![DiffViewPart::Line];
+        match tint {
+            Tint::Added => list.push(DiffViewPart::LineAdded),
+            Tint::Deleted => list.push(DiffViewPart::LineDeleted),
+            Tint::Filler => list.push(DiffViewPart::Filler),
+            Tint::Context => {}
+        }
+        let columns = columns.get();
+        let wrapped = columns.is_some();
+        let lines = match columns {
+            Some(columns) => {
+                let joined: String = cell.spans.iter().map(|s| s.text.as_str()).collect();
+                let starts = geometry::wrap_starts(&joined, columns);
+                geometry::wrap_spans(cell.spans, &starts)
             }
-            let columns = columns.get();
-            let wrapped = columns.is_some();
-            let lines = match columns {
-                Some(columns) => {
-                    let joined: String = cell.spans.iter().map(|s| s.text.as_str()).collect();
-                    let starts = geometry::wrap_starts(&joined, columns);
-                    geometry::wrap_spans(cell.spans, &starts)
-                }
-                None => vec![cell.spans],
-            };
-            let mut el = parts(
+            None => vec![cell.spans],
+        };
+        let mut el = parts(
+            view()
+                .absolute()
+                .inset_0()
+                .bg(move || line_tint(props, tint).unwrap_or(AdaptiveColor::TRANSPARENT)),
+            props,
+            list,
+        );
+        if tint != Tint::Filler && props.select_line_on_press.get() {
+            let dv = dv.clone();
+            let side = column.side().unwrap_or(if tint == Tint::Deleted {
+                DiffSide::Old
+            } else {
+                DiffSide::New
+            });
+            el = el.on_press(move || dv.number_press(row, side));
+        }
+        // The app's decorations' look of the row, over its tint and
+        // under its text.
+        if !line_look.is_empty() {
+            el = el.child(look(
                 view()
                     .absolute()
                     .inset_0()
-                    .bg(move || line_tint(props, tint).unwrap_or(AdaptiveColor::TRANSPARENT)),
-                props,
-                list,
-            );
-            if tint != Tint::Filler && props.select_line_on_press.get() {
-                let dv = dv.clone();
-                let side = column.side().unwrap_or(if tint == Tint::Deleted {
-                    DiffSide::Old
-                } else {
-                    DiffSide::New
-                });
-                el = el.on_press(move || dv.number_press(row, side));
-            }
-            // The app's decorations' look of the row, over its tint and
-            // under its text.
-            if !line_look.is_empty() {
-                el = el.child(look(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .pointer_events(PointerEvents::None),
-                    line_look,
-                ));
-            }
-            for (index, spans) in lines.into_iter().enumerate() {
-                let spans = spans
-                    .into_iter()
-                    .map(|span| span_view(props, span, tint))
-                    .collect::<Vec<_>>();
-                let lh = lh.clone();
-                // The code's lines select across rows in the side's area
-                // ([`content`]); a filler (no line on this side) stays out,
-                // so a copy has no blank line for it.
-                // The platform's own highlight: the line selection's tint is
-                // the theme's selection color, and the two stay apart.
-                let line = text("")
-                    .when(tint != Tint::Filler, |t| {
-                        t.select_text().__document_line(row as u32)
-                    })
-                    // A wrapped line's later parts continue its first:
-                    // a copy gives the line whole.
-                    .when(index > 0, |t| t.continues_text(true))
-                    .absolute()
-                    .top(move || Length::from(lh() * index as f32))
-                    .left(px(PAD))
-                    .children(spans);
-                // In a terminal every line, changed or not, ends in `…`
-                // where the side cuts it, as a terminal's diff shows a
-                // line too long for its pane (its side is as wide as its
-                // box: [`content`]).
-                // Elsewhere an unwrapped line stays one line: the side is as
-                // wide as its longest line measured, and a text the platform
-                // draws a little wider is cut there, never wrapped over the
-                // next row.
-                el = el.child(match (wrapped, crate::terminal::is_terminal()) {
-                    (false, true) => line.right(px(PAD)).truncate(),
-                    (false, false) => line
-                        .number_of_lines(1u32)
-                        .text_overflow(nsh_core::EllipsizeMode::Clip),
-                    (true, _) => line,
-                });
-            }
-            Some(el)
-        }))
-        .child(tint_el)
+                    .pointer_events(PointerEvents::None),
+                line_look,
+            ));
+        }
+        el = el.child(selected_tint(&dv, row, column));
+        for (index, spans) in lines.into_iter().enumerate() {
+            let spans = spans
+                .into_iter()
+                .map(|span| span_view(props, span, tint))
+                .collect::<Vec<_>>();
+            let lh = lh.clone();
+            // The code's lines select across rows in the side's area
+            // ([`content`]); a filler (no line on this side) stays out,
+            // so a copy has no blank line for it.
+            // The platform's own highlight: the line selection's tint is
+            // the theme's selection color, and the two stay apart.
+            let line = text("")
+                .when(tint != Tint::Filler, |t| {
+                    t.select_text().__document_line(row as u32)
+                })
+                // A wrapped line's later parts continue its first:
+                // a copy gives the line whole.
+                .when(index > 0, |t| t.continues_text(true))
+                .absolute()
+                .top(move || Length::from(lh() * index as f32))
+                .left(px(PAD))
+                .children(spans);
+            // In a terminal every line, changed or not, ends in `…`
+            // where the side cuts it, as a terminal's diff shows a
+            // line too long for its pane (its side is as wide as its
+            // box: [`content`]).
+            // Elsewhere an unwrapped line stays one line: the side is as
+            // wide as its longest line measured, and a text the platform
+            // draws a little wider is cut there, never wrapped over the
+            // next row.
+            el = el.child(match (wrapped, crate::terminal::is_terminal()) {
+                (false, true) => line.right(px(PAD)).truncate(),
+                (false, false) => line
+                    .number_of_lines(1u32)
+                    .text_overflow(nsh_core::EllipsizeMode::Clip),
+                (true, _) => line,
+            });
+        }
+        Some(el)
+    }))
 }
 
 fn span_view(props: DiffViewProps, span: Span, tint: Tint) -> AnyElement {

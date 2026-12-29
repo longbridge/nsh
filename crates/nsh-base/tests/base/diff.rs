@@ -939,6 +939,44 @@ fn the_ref_sets_the_selected_lines_and_reads_their_text() {
     see(&mut app, "Selected \"line 9\\nline 10\"");
 }
 
+/// A theme's selection color may be opaque: the tint of the selected lines is
+/// under the code and the line numbers, as a text selection is.
+#[test]
+fn the_selected_lines_tint_is_under_their_text() {
+    let mut app = start(one_change());
+    see(&mut app, "line ten");
+    let before: Vec<_> = app.screen().layout_nodes().iter().map(|n| n.id).collect();
+    app.press("id:select-old").unwrap();
+    see(&mut app, "Selection Old 8-9");
+    let screen = app.screen();
+    let nodes = screen.layout_nodes();
+    let tints: Vec<_> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            !before.contains(&n.id)
+                && screen
+                    .view_style(&format!("view:{}", n.id))
+                    .is_ok_and(|s| s.is_some_and(|s| s.background_color.is_some()))
+        })
+        .collect();
+    // Two lines, each in the gutter and in the code.
+    assert_eq!(tints.len(), 4);
+    for (at, tint) in tints {
+        // Later in the tree draws over it.
+        let over = |text: &str| {
+            nodes.iter().skip(at).any(|n| {
+                n.text.as_ref().is_some_and(|t| t.text.text == text)
+                    && tint.bounds.contains(&n.bounds.center())
+            })
+        };
+        assert!(
+            ["9", "10", "line 9", "line 10"].iter().any(|t| over(t)),
+            "{tint:?} is over its row's text"
+        );
+    }
+}
+
 #[test]
 fn the_ref_moves_from_change_to_change() {
     let (old, new) = two_changes();
