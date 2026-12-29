@@ -322,6 +322,61 @@ mod tests {
         }
     }
 
+    /// Ends the poll; the next one goes on.
+    async fn next_poll() {
+        let mut ended = false;
+        poll_fn(|cx| {
+            if std::mem::replace(&mut ended, true) {
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await;
+    }
+
+    #[test]
+    fn the_time_of_a_handler_is_its_own_polls() {
+        use tokio::io::AsyncReadExt;
+        // An hour in the first poll does not let the second one go on: its
+        // second read is left to a third.
+        let share = ReadShare::new(NONE);
+        let mut stream = share.stream(Ready::new(vec![0; 3 * UNTIMED], UNTIMED));
+        let (_, polls) = polls(share.run(async {
+            let mut buf = vec![0; UNTIMED];
+            stream.read_exact(&mut buf).await.unwrap();
+            share.spent.apart.store(3600 * 1_000_000_000, Relaxed);
+            next_poll().await;
+            stream.read_exact(&mut buf).await.unwrap();
+            stream.read_exact(&mut buf).await.unwrap();
+        }));
+        assert_eq!(polls, 3);
+    }
+
+    #[test]
+    fn the_clock_starts_anew_in_every_poll() {
+        use tokio::io::AsyncReadExt;
+        let share = ReadShare::new(ENDLESS);
+        let mut stream = share.stream(Ready::new(vec![0; 2 * UNTIMED], UNTIMED));
+        let (_, polls) = polls(share.run(async {
+            let mut buf = vec![0; UNTIMED];
+            stream.read_exact(&mut buf).await.unwrap();
+            assert!(stream.since.is_some());
+            next_poll().await;
+            // Later than the first poll's, also where the clock is coarse.
+            let mut began = Instant::now();
+            while Some(began) <= stream.since {
+                began = Instant::now();
+            }
+            stream.read_exact(&mut buf).await.unwrap();
+            assert!(
+                stream.since.unwrap() >= began,
+                "the clock of the poll before"
+            );
+        }));
+        assert_eq!(polls, 2);
+    }
+
     #[test]
     fn the_clock_is_not_looked_at_for_every_read() {
         use tokio::io::AsyncReadExt;

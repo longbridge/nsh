@@ -426,6 +426,46 @@ fn a_flood_of_pongs_cannot_hold_one_turn() {
     server.join().unwrap();
 }
 
+#[test]
+fn large_messages_go_on_after_a_share_of_reading() {
+    use tokio_tungstenite::tungstenite::{Message, accept};
+    // Each message is more than a poll reads before its clock starts, and
+    // more than a share passes before the next: a connection whose share is
+    // not renewed for each poll never reads again. However long it takes,
+    // one that is reads them all.
+    const MESSAGES: usize = 5;
+    const SIZE: usize = 256 * 1024;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut ws = accept(tcp).unwrap();
+        for _ in 0..MESSAGES {
+            // The client asks for each.
+            ws.read().unwrap();
+            std::thread::sleep(super::READ_SHARE * 2);
+            ws.send(Message::Text("a".repeat(SIZE).into())).unwrap();
+        }
+        // Until the client is gone.
+        let _ = ws.read();
+    });
+    let host = host(true);
+    host.eval_source(&format!(
+        "globalThis.sizes = []; globalThis.socket = new WebSocket('ws://{address}/');
+        socket.onopen = () => socket.send('next');
+        socket.onmessage = (event) => {{ sizes.push(event.data.length); if (sizes.length < {MESSAGES}) socket.send('next'); else globalThis.wsDone = true; }};"
+    ))
+    .unwrap();
+    finish(&host);
+    host.eval_source(&format!(
+        "if (sizes.some((size) => size !== {SIZE})) throw Error(JSON.stringify(sizes));"
+    ))
+    .unwrap();
+    drop(host);
+    server.join().unwrap();
+}
+
 /// Pieces of a text without an end: the reader hears of no frame.
 const PIECES: [&[u8]; 2] = [&[0x00, 0x00], &[0x00, 0x01, b'a']];
 
