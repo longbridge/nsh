@@ -127,6 +127,16 @@ struct ColumnDrag {
     moved: bool,
 }
 
+/// What the pointer does with the columns' resize handles.
+#[derive(Default)]
+struct Handles {
+    /// The resize drag under way.
+    drag: RefCell<Option<ColumnDrag>>,
+    /// The column whose handle was last pressed without a drag, and when:
+    /// a second press within `DOUBLE_PRESS` fits the column.
+    tap: RefCell<Option<(usize, nsh_core::time::Instant)>>,
+}
+
 /// A drag of a title that moves its column.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MoveDrag {
@@ -147,6 +157,9 @@ pub(crate) type RowMarks = (Option<usize>, Option<usize>);
 /// by it.
 pub(crate) type ShownSort = Signal<Option<DataTableSortDirection>>;
 
+/// The table, for its views. Nearly every closure of a cell holds a copy, so
+/// a field more is paid some 2,000 times in a full window: state of its own
+/// goes behind an `Rc` that is here already.
 #[derive(Clone)]
 pub(crate) struct Dt {
     pub(crate) props: DataTableProps,
@@ -203,11 +216,7 @@ pub(crate) struct Dt {
     scroll_goal_y: Rc<Cell<Option<f64>>>,
     rows_window: RowWindow,
     cols_window: RowWindow,
-    /// The resize drag under way.
-    resizing: Rc<RefCell<Option<ColumnDrag>>>,
-    /// The column whose handle was last pressed without a drag, and when:
-    /// a second press within `DOUBLE_PRESS` fits the column.
-    handle_tap: Rc<RefCell<Option<(usize, nsh_core::time::Instant)>>>,
+    handles: Rc<Handles>,
     /// What the last press of a row, cell or title hit, and its clicks as
     /// reported: the platform counts presses in a row wherever they land,
     /// so a press of another target starts over at one ([`Dt::clicks_on`]).
@@ -362,8 +371,7 @@ impl Dt {
             // less far.
             rows_window: RowWindow::following(4),
             cols_window: RowWindow::following(1),
-            resizing: Rc::default(),
-            handle_tap: Rc::default(),
+            handles: Rc::default(),
             last_press: Rc::default(),
             custom_cells: Rc::default(),
             hovered_cell: Rc::default(),
@@ -545,8 +553,8 @@ impl Dt {
                 // that gives back the widths of `onColumnResize` edits
                 // `columns` at every step of the drag.
                 if keys_changed {
-                    dt.resizing.borrow_mut().take();
-                    dt.handle_tap.borrow_mut().take();
+                    dt.handles.drag.borrow_mut().take();
+                    dt.handles.tap.borrow_mut().take();
                     dt.columns_rev.update(|r| *r += 1);
                 }
                 dt.bump_layout();
@@ -2316,7 +2324,7 @@ impl Dt {
             }
             st.columns.width(def)
         };
-        *self.resizing.borrow_mut() = Some(ColumnDrag {
+        *self.handles.drag.borrow_mut() = Some(ColumnDrag {
             def,
             from: width,
             moved: false,
@@ -2325,7 +2333,7 @@ impl Dt {
 
     pub(crate) fn resize_move(&self, offset: Points) {
         let (def, from) = {
-            let mut resizing = self.resizing.borrow_mut();
+            let mut resizing = self.handles.drag.borrow_mut();
             let Some(drag) = resizing.as_mut() else {
                 return;
             };
@@ -2333,7 +2341,7 @@ impl Dt {
             (drag.def, drag.from)
         };
         if self.st.borrow().columns.display_of(def).is_none() {
-            self.resizing.borrow_mut().take();
+            self.handles.drag.borrow_mut().take();
             return;
         }
         self.set_width(def, from + offset.0, true);
@@ -2368,21 +2376,21 @@ impl Dt {
     /// (nor moved it and came back, as a drag the system took does), twice
     /// in a row, fits the column.
     pub(crate) fn resize_end(&self, offset: Points) {
-        let Some(ColumnDrag { def, moved, .. }) = self.resizing.borrow_mut().take() else {
+        let Some(ColumnDrag { def, moved, .. }) = self.handles.drag.borrow_mut().take() else {
             return;
         };
         if moved || offset.0.abs() > MOVE_SLOP || self.st.borrow().columns.display_of(def).is_none()
         {
-            *self.handle_tap.borrow_mut() = None;
+            *self.handles.tap.borrow_mut() = None;
             return;
         }
         let now = nsh_core::time::now();
-        let previous = self.handle_tap.borrow_mut().take();
+        let previous = self.handles.tap.borrow_mut().take();
         match previous {
             Some((last, at)) if last == def && now.duration_since(at) < DOUBLE_PRESS => {
                 self.fit(def);
             }
-            _ => *self.handle_tap.borrow_mut() = Some((def, now)),
+            _ => *self.handles.tap.borrow_mut() = Some((def, now)),
         }
     }
 
