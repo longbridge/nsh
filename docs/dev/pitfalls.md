@@ -784,6 +784,12 @@ Things that were found the hard way. Read the section of the area you change bef
   So the removal of a new map goes in `Mounter.forget`, which both share. What is held outside those maps goes in
   `forgetViews` itself: the sticky cells a list finds by id, the root's listeners, the dialogs' touch trackers, the
   focus. The old page leaves the root with the new app's first views. `tests/stopped-app/run.py` checks these.
+- **Android, a view moved among its siblings**: `removeView` cancels the touch the view is under, at 0, 0. A card whose
+  `zIndex` rises as its drag starts lost the drag there. `Mounter.insert` moves a view under a finger with
+  `Box.moveChild`, which changes the order with `bringChildToFront` and keeps the view in the window. The other views
+  are removed and added again: `bringChildToFront` moves each sibling after the new place too, too much for a sort of a
+  long list. `attachViewToParent` is no way around it: it ends with `dispatchVisibilityAggregated` on the parent, which
+  shows the scroll bars of every scroll view in it.
 - **Android, shadows moved by fractions of a pixel**: Skia caches a shadow's blurred mask keyed on the subpixel part
   of its position, so a view moved by a fractional offset each frame blurs its shadows again every frame (on the GPU,
   each into a new render target, slow on PowerVR). `StackBox`'s push / pop slides move by whole pixels; going back to
@@ -1291,6 +1297,11 @@ Things that were found the hard way. Read the section of the area you change bef
   it (`access::prepare`); a later change detaches the view and puts it back.
 - **`gtk_snapshot_append_repeating_radial_gradient` does not repeat** on GTK 4.22: append a
   `gsk::RepeatingRadialGradientNode` made with its constructor.
+- **GTK's `gl` renderer up to 4.16 draws some shadows as a cross.** It cuts the shadow of a box at least two blurs long
+  into nine slices, and the one at a corner shorter than the blur goes on for another blur past that corner. In a box
+  shorter than twice the blur and the corner together the slices overlap, and those between them turn inside out (radius
+  16 and blur 24 on a box 48 high). GTK takes this renderer where OpenGL runs on the CPU (llvmpipe) or is OpenGL ES 2.
+  NSH bakes such a shadow as it does the ones of continuous corners (`Shape::shadow_slices_overlap`).
 - **Bitmap fonts (color emoji) describe their strike's size**: a run's font description from
   `describe_with_absolute_size` names the bitmap size, not the size asked for; set the absolute size again before the
   main thread loads the font by description.
@@ -1409,6 +1420,14 @@ Things that were found the hard way. Read the section of the area you change bef
   AppKit deliver its drags, as GPUI's `start_window_move` does.
   Non-activating panels move this way too, with another app in front as well (macOS 27.2), also when `isMovable` is
   false. Above the menu bar's level (`aboveDock`) the window server lets any window go over the menu bar.
+- **`performWindowDragWithEvent:` drags from where the pointer is when it is called**, not from the location of the
+  event it is given (macOS 27.0): with the main thread busy for 350 ms at the press, a window stayed 107 pt behind a
+  200 pt drag to its end (#8527). `chrome::catch_up_with_pointer` first moves the window by what the pointer covered
+  since the press, less the slop and what the menu bar cuts off. That move must not be flushed before the native drag,
+  which would then start from the old place again, and a pointer that never moves again leaves the window back at its
+  old place on the release (`chrome::LateDrag`). `NSEvent::mouseLocation()` is where the pointer is now, not where the
+  press went down, so a drag that takes it as its start (`input::resize_window` did) loses the same distance
+  (`input::ScreenPress`).
 
 - **A view's display link follows the window to another screen but keeps the frame rates it was asked for**: one
   resumed while the window was on a 60 Hz screen (range 60–60) and kept running by a looping animation or the

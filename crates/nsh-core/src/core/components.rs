@@ -1493,6 +1493,10 @@ pub(super) struct Components {
     /// exact nodes and regions released from each host. Several regions of one
     /// view can release nodes in the same patch batch.
     pub(super) released_hosts: FxHashMap<NodeId, ReleasedHost>,
+    /// Nodes whose `ViewStyle` was updated via the direct paint-only fast path
+    /// without re-lowering `node.classes` (`Core::apply_styles`); cleared on
+    /// any full restyle or node release so `old.0` is never reused stale.
+    paint_patched: FxHashSet<NodeId>,
     /// Hosts currently being torn down in [`Core::release_component`]; their
     /// own releasing nodes and regions need no deferred cleanup entries.
     releasing_hosts: FxHashSet<NodeId>,
@@ -1833,6 +1837,7 @@ impl Default for Components {
             by_name: FxHashMap::default(),
             owners: FxHashMap::default(),
             released_hosts: FxHashMap::default(),
+            paint_patched: FxHashSet::default(),
             releasing_hosts: FxHashSet::default(),
             js_child_hosts: FxHashMap::default(),
             left_each: FxHashMap::default(),
@@ -3773,6 +3778,9 @@ impl<M: TextEngine> Core<M> {
         if !self.components.app_classes.is_empty() {
             self.components.app_classes.remove(&id);
         }
+        if !self.components.paint_patched.is_empty() {
+            self.components.paint_patched.remove(&id);
+        }
     }
 
     /// Sends the failures of views' code (bindings, effects, listeners) to
@@ -5278,7 +5286,27 @@ impl<M: TextEngine> Core<M> {
         old: Classes,
         user: Option<std::rc::Rc<ClassList>>,
     ) -> Classes {
-        let own = if style == old_style {
+        // Hot path for reactive paint-only updates (e.g. `.bg(move || ...)`,
+        // `.translate_x`/`.scale`/`.opacity` on animated cards): when neither
+        // `old_style` nor `style` carries variants/classes and only
+        // `backgroundColor`, `opacity`, or `transform` changed, patch
+        // `node.view_style` directly without lowering a fresh `ClassList`,
+        // resolving rules, or diffing `taffy::Style`.
+        if self.restyling_bound
+            && !style.is_bound()
+            && user.is_none()
+            && old.1.is_none()
+            && old.0.as_ref().is_some_and(|c| c.deps() == 0)
+            && self.layout.grid().is_none()
+            && let Ok(key) = self.key(id)
+            && let Some(patch) = self.can_paint_patch(key, style, old_style)
+        {
+            self.apply_paint_patch(key, id, patch);
+            return old;
+        }
+        let stale =
+            !self.components.paint_patched.is_empty() && self.components.paint_patched.remove(&id);
+        let own = if !stale && style == old_style {
             old.0.clone()
         } else if style.is_empty() {
             None
@@ -5289,13 +5317,100 @@ impl<M: TextEngine> Core<M> {
         } else {
             Some(self.components.lowered(style))
         };
-        if !same(&own, &old.0) || !same(&user, &old.1) {
+        if stale || !same(&own, &old.0) || !same(&user, &old.1) {
             let list = self.merge_user(own.clone(), user.clone());
             if let Ok(key) = self.key(id) {
                 self.set_class_list(key, list);
             }
         }
         (own, user)
+    }
+
+    /// Checks whether `key` can take the direct paint-only update fast path
+    /// from `old_style` to `style`, returning the patch if safe.
+    fn can_paint_patch(
+        &self,
+        key: Key,
+        style: &StyleRefinement,
+        old_style: &StyleRefinement,
+    ) -> Option<crate::element::PaintPatch> {
+        let node = &self.nodes[key as usize];
+        if key == self.root
+            || node.inline
+            || node.kind == Kind::Input
+            || !node.rare().inline_style.is_empty()
+            || !node.rare().animated.is_empty()
+            || node.view_style.animation.is_some()
+        {
+            return None;
+        }
+        let parent = node.parent;
+        if parent != NO_KEY
+            && self.nodes[parent as usize]
+                .rare()
+                .child_perspective
+                .is_some()
+        {
+            return None;
+        }
+        let patch = style.paint_only_patch(old_style)?;
+        if patch.background_color.is_some()
+            && (node.kind == Kind::Text
+                || node
+                    .view_style
+                    .effects
+                    .as_deref()
+                    .is_some_and(|e| !e.background_images.is_empty()))
+        {
+            return None;
+        }
+        Some(patch)
+    }
+
+    /// Applies `patch` directly to `key`'s `ViewStyle` and marks the minimal
+    /// dirty bits without lowering or layout-diffing.
+    fn apply_paint_patch(&mut self, key: Key, id: NodeId, patch: crate::element::PaintPatch) {
+        let node = &mut self.nodes[key as usize];
+        let mut changed = false;
+        let mut transform_plain_changed = false;
+        if let Some(bg) = patch.background_color
+            && node.view_style.background_color != bg
+        {
+            node.view_style.make_mut().background_color = bg;
+            changed = true;
+        }
+        if let Some(opacity) = patch.opacity
+            && node.view_style.opacity != opacity
+        {
+            node.view_style.make_mut().opacity = opacity;
+            changed = true;
+        }
+        if let Some(transform) = patch.transform
+            && node.view_style.transform != transform
+        {
+            transform_plain_changed =
+                node.view_style.transform.ops().is_empty() != transform.ops().is_empty();
+            node.view_style.make_mut().transform = transform;
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+        self.components.paint_patched.insert(id);
+        if transform_plain_changed {
+            self.invalidate_parent_column(key);
+        }
+        self.sync_reclaim_self(key);
+        let mut flags = super::dirty::VIEW;
+        if self.nodes[key as usize]
+            .rare()
+            .drawing
+            .as_ref()
+            .is_some_and(|d| d.paints_background())
+        {
+            flags |= super::dirty::CANVAS;
+        }
+        self.mark(key, flags);
     }
 
     /// [`Self::apply_styles`] for an element of a view: the app's classes
@@ -8658,16 +8773,16 @@ impl<M: TextEngine> Core<M> {
             kind,
             EventKind::MouseEnter | EventKind::MouseLeave | EventKind::MouseMove
         ) {
-            let at = match payload {
-                EventPayload::Mouse(mouse) => Some(mouse.page_position),
+            let mouse = match payload {
+                EventPayload::Mouse(mouse) => Some(mouse),
                 _ => None,
             };
-            self.overlay_hover(id, kind, at);
+            self.overlay_hover(id, kind, mouse);
         }
         // A press or a context menu ends what the pointer's rest showed, as
         // the systems' tooltips hide on a click.
         if matches!(kind, EventKind::PressDown | EventKind::ContextMenu) {
-            self.overlay_pressed();
+            self.overlay_pressed(payload);
         }
         // A download event's listener gets a handle bound to the native
         // web view node the platform reported, not the component host its

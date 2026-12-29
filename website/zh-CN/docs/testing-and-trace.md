@@ -167,6 +167,10 @@ describe("the cart", () => {
 启动它，并在它完成渲染且空闲后 resolve。使用 `--target` 时，应用按测试给出的每个选项运行；目标平台无法满足的选项会让
 `open` 以 `ERR_NSH_TEST_UNSUPPORTED` reject，并在消息中指出该选项（见[在真实平台上运行](#在真实平台上运行)）。
 
+headless 运行时，每个应用在系统临时目录中都有自己的数据目录：启动时为空，应用关闭时删除。应用在 `process.dataDir` 和
+`${dataDir}` 下读写的是真实文件；`<Image>` 可以使用其中由 `capabilities.fs.read` 授权的文件（headless 运行只检查授权，
+不加载图片）；应用运行的程序没有指定 `cwd` 时也从这里启动。`platform: "web"` 没有数据目录，与浏览器中一样。
+
 | 选项 | 默认值 | 说明 |
 |---|---|---|
 | `storage` | 空 | `Storage` 初始保存的内容：`{ todos: "[]" }`。 |
