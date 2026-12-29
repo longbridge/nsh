@@ -221,11 +221,14 @@ impl Mounter {
                 child.insert_before(parent, before.as_ref());
                 bars_moved(surface, child);
                 crate::transition::inserted(surface, child, self.layout_animation.as_ref());
-                if parent.kind() == ViewKind::Stack {
-                    crate::navigation::stack_changed(surface, parent, Some(child));
-                }
-                if parent.kind() == ViewKind::Scroll && crate::scroll::has_sticky(parent) {
-                    self.dirty_sticky.insert(parent_id);
+                match parent.kind() {
+                    ViewKind::Stack => {
+                        crate::navigation::stack_changed(surface, parent, Some(child));
+                    }
+                    ViewKind::Scroll if crate::scroll::has_sticky(parent) => {
+                        self.dirty_sticky.insert(parent_id);
+                    }
+                    _ => {}
                 }
             }
             MountItem::Remove { id } => {

@@ -455,6 +455,16 @@ struct Node {
     scrolls: Cell<u32>,
 }
 
+impl Node {
+    /// This root's surface draws again, if it is one's.
+    fn invalidate(&self) {
+        let invalidate = self.invalidate.borrow().clone();
+        if let Some(f) = invalidate {
+            f();
+        }
+    }
+}
+
 thread_local! {
     /// Monotonic epoch bumped whenever any view state, tree link, or drawn
     /// content changes, used by [`crate::access`] to reuse cached AccessKit
@@ -588,11 +598,7 @@ impl NshView {
         while let Some(parent) = root.as_deref().and_then(above) {
             root = Some(parent);
         }
-        let root = root.as_ref().unwrap_or(&self.0);
-        let invalidate = root.invalidate.borrow().clone();
-        if let Some(f) = invalidate {
-            f();
-        }
+        root.as_ref().unwrap_or(&self.0).invalidate();
     }
 
     /// Its frame, transform or shift changed.
@@ -757,8 +763,7 @@ impl NshView {
             .unwrap_or(children.len());
         children.insert(at, self.clone());
         drop(children);
-        parent.track_scrolls(self.scroll_count(), true);
-        parent.changed();
+        parent.scrolls_changed(self.scroll_count(), true);
     }
 
     /// Takes this view out of its parent.
@@ -768,8 +773,7 @@ impl NshView {
         if let Some(parent) = parent {
             parent.children.borrow_mut().retain(|c| c != self);
             let parent = NshView(parent);
-            parent.track_scrolls(self.scroll_count(), false);
-            parent.changed();
+            parent.scrolls_changed(self.scroll_count(), false);
         }
     }
 
@@ -796,12 +800,11 @@ impl NshView {
         if removed.is_empty() {
             return;
         }
-        self.track_scrolls(removed_scrolls, false);
         self.0
             .children
             .borrow_mut()
             .retain(|c| !removed.contains(&c.ptr_id()));
-        self.changed();
+        self.scrolls_changed(removed_scrolls, false);
     }
 
     /// Drops parent and child links on a detached view in $O(1)$ (used by
@@ -815,12 +818,16 @@ impl NshView {
             .set(u32::from(self.kind() == ViewKind::Scroll));
     }
 
-    fn track_scrolls(&self, count: u32, attached: bool) {
+    /// [`NshView::changed`] as views with `count` scroll views in them come
+    /// into this view (`attached`) or leave it: every view up to the root
+    /// counts them.
+    fn scrolls_changed(&self, count: u32, attached: bool) {
         if count == 0 {
-            return;
+            return self.changed();
         }
-        let mut cur = Some(self.0.clone());
-        while let Some(node) = cur {
+        bump_a11y_epoch();
+        let mut node = self.0.clone();
+        loop {
             let current = node.scrolls.get();
             debug_assert!(attached || current >= count);
             node.scrolls.set(if attached {
@@ -828,8 +835,13 @@ impl NshView {
             } else {
                 current.saturating_sub(count)
             });
-            cur = node.parent.borrow().upgrade();
+            let parent = node.parent.borrow().upgrade();
+            match parent {
+                Some(parent) => node = parent,
+                None => break,
+            }
         }
+        node.invalidate();
     }
 
     /// Scroll views in this subtree, including this view.
