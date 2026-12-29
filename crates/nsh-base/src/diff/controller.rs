@@ -761,15 +761,16 @@ impl State {
             return (line < side.lines()).then_some(line);
         }
         let path = path?;
-        let (_, lines) = self
-            .files
+        // A series of patches can touch the same path more than once.
+        self.files
             .lines(which, side.lines())
-            .find(|(p, _)| *p == path)?;
-        file_runs(side, lines).find_map(|(at, first, count)| {
-            (first..first + count)
-                .contains(&line)
-                .then(|| at + (line - first))
-        })
+            .filter(|(p, _)| *p == path)
+            .flat_map(|(_, lines)| file_runs(side, lines))
+            .find_map(|(at, first, count)| {
+                (first..first + count)
+                    .contains(&line)
+                    .then(|| at + (line - first))
+            })
     }
 
     /// Expands the unchanged lines collapsed around line `line` of
