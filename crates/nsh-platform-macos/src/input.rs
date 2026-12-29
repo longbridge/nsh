@@ -3309,6 +3309,22 @@ pub(crate) fn cancel_pointer(surface: &Rc<Surface>) {
     }
 }
 
+/// Cancels an active pointer session owned by `root` when its window closed
+/// before a held drag could post a release event.
+#[cfg(feature = "dev")]
+pub(crate) fn cancel_pointer_in(surface: &Rc<Surface>, root: NodeId) {
+    let press = surface
+        .input
+        .pointer
+        .borrow_mut()
+        .take_if(|p| p.root == root);
+    if let Some(press) = press {
+        surface.input.hosted_left_down.set(false);
+        finish(surface, press, true);
+        surface.revisit_if_moved();
+    }
+}
+
 /// The button lifted (or the press was cancelled): ends what it did.
 fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
     if p.reporting {

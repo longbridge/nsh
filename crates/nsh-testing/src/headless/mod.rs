@@ -1592,6 +1592,10 @@ impl Headless {
         for (id, states) in self.screen.take_restated() {
             self.engine.control().set_states(id, states);
         }
+        if let Some(mut finger) = self.finger.take() {
+            self.finger_batch_applied(&mut finger);
+            self.finger = Some(finger);
+        }
         self.focus_calls(batch, &before);
         self.modals_presented(&before);
         self.modals_closed();
@@ -1920,11 +1924,13 @@ impl Headless {
 
     /// Applies the batches that came, without waiting.
     fn drain(&mut self) -> bool {
-        self.tick_held_press();
         let mut applied = false;
         while let Ok(batch) = self.batches.try_recv() {
             self.apply(&batch);
             applied = true;
+        }
+        if !self.exited && self.errors.is_empty() && self.seen.is_empty() {
+            self.tick_held_press();
         }
         self.animator.tick(&mut self.screen);
         self.report_finished();
@@ -1948,10 +1954,28 @@ impl Headless {
 
     fn pump_framing(&mut self, deadline: Instant, may_frame: bool) -> Pumped {
         loop {
-            self.tick_held_press();
             if self.exited {
                 return Pumped::Exited;
             }
+            if !self.seen.is_empty() {
+                return Pumped::Error;
+            }
+            if let Ok(error) = self.errors.try_recv() {
+                self.seen.push(error);
+                return Pumped::Error;
+            }
+            // Apply one queued batch before firing any due held long press so
+            // a removal or responder batch cancels it first while preserving
+            // per-batch observation in `wait_until` and `next_change`.
+            if let Ok(batch) = self.batches.try_recv() {
+                self.apply(&batch);
+                return if self.exited {
+                    Pumped::Exited
+                } else {
+                    Pumped::Batch
+                };
+            }
+            self.tick_held_press();
             // Its closed channels would wake the wait at once until the
             // deadline: the caller's check fails with why.
             if self.engine_stopped() {
@@ -2799,7 +2823,18 @@ impl Headless {
             // its end. The step fails at its check.
             return Pumped::Error;
         }
-        if self.drain() {
+        let applied = self.drain();
+        if let Ok(error) = self.errors.try_recv() {
+            self.seen.push(error);
+            return Pumped::Error;
+        }
+        if !self.seen.is_empty() {
+            return Pumped::Error;
+        }
+        if self.exited {
+            return Pumped::Exited;
+        }
+        if applied {
             return Pumped::Batch;
         }
         crossbeam_channel::select_biased! {
@@ -6339,13 +6374,20 @@ mod tests {
             .unwrap();
         shows(&app, "Lifted 100 ms after");
         shows(&app, "Speed 0");
-        // It rests still down: a long press due meanwhile comes first.
+        // One that never moved has no speed to lose: it lifts at once, before
+        // a long press that is not due yet.
         let pressing = DragOptions::default().hold(Duration::ZERO);
         app.drag_and_hold("Key", point(px(0.0), px(0.0)), pressing)
             .unwrap();
         shows(&app, "Long presses 0 presses 1");
         app.drop_held().unwrap();
-        shows(&app, "Long presses 1 presses 1");
+        shows(&app, "Long presses 0 presses 2");
+        // Held past the deadline, the long press comes first.
+        app.drag_and_hold("Key", point(px(0.0), px(0.0)), pressing)
+            .unwrap();
+        app.wait(Duration::from_millis(60)).unwrap();
+        app.drop_held().unwrap();
+        shows(&app, "Long presses 1 presses 2");
     }
 
     #[test]
