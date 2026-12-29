@@ -110,7 +110,7 @@ pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
             }
         });
     });
-    let insets = move || {
+    let insets = computed(move || {
         let (left, width, top, height, window) = place.get();
         let area = area.get();
         // A bar below the controls (the lower group of a split) keeps
@@ -124,14 +124,14 @@ pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
             right,
             ..Default::default()
         }
-    };
+    });
     view()
         .element_ref(&me)
         .flex_row()
         .items_center()
         .flex_shrink(0.0)
         .min_h(move || Length::from(area.get().top))
-        .inset_padding(insets)
+        .inset_padding(move || insets.get())
         .window_drag(true)
         .child(props.children)
 }
