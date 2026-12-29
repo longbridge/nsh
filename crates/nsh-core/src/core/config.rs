@@ -161,6 +161,7 @@ impl<M: TextEngine> Core<M> {
             reorder_batch: None,
             track_tree_order: false,
             tree_order_changed: false,
+            zoomed: false,
             tree_order_on_restack: false,
             z_restacked: false,
             tab_places_stale: false,
@@ -261,6 +262,7 @@ impl<M: TextEngine> Core<M> {
         if self.header_heights.replace((normal, large)) != (normal, large) {
             // Whether a screen's header slot is a root view of its own.
             self.nodes.invalidate_pages();
+            self.scales_changed();
             self.needs_layout = true;
         }
     }

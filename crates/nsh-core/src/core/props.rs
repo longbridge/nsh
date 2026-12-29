@@ -2624,6 +2624,9 @@ impl<M: TextEngine> Core<M> {
                 {
                     root.slot = slot;
                     let parent = node.parent;
+                    // Drawn in its screen or placed by the platform, in a
+                    // root view of its own.
+                    self.scales_changed();
                     if parent != NO_KEY {
                         self.mark(parent, dirty::SCREEN);
                     }

@@ -14,7 +14,10 @@ use crate::{
     Measurement, NodeId, TextEngine,
     element::{
         ElementRef, ScrollEvent, caught, untracked,
-        watch::{FocusHandler, MeasureHandler, Order, OrderElements, OrderHandler, ScrollHandler},
+        watch::{
+            FocusHandler, MeasureHandler, Order, OrderElements, OrderHandler, ScaleWatch,
+            ScrollHandler, shown_bit,
+        },
     },
     geometry::{Points, Size},
 };
@@ -74,21 +77,42 @@ impl<M: TextEngine> Core<M> {
     fn sync_shown_watches(&mut self) -> bool {
         let watches = &self.components.executor.watches;
         let dirty = std::mem::take(&mut watches.borrow_mut().shown_dirty);
-        dirty && self.sync_changed_shown_watches()
+        dirty != 0 && self.sync_changed_shown_watches(dirty)
     }
 
     /// Out of line: most commits change neither.
     #[inline(never)]
-    fn sync_changed_shown_watches(&mut self) -> bool {
-        {
-            // A move into another scroll view changes a scale and marks
-            // nothing, so once anything was zoomed each round looks. Until
-            // then each scale is the 1 its watch starts at.
-            let mut watches = self.components.executor.watches.borrow_mut();
-            watches.shown_dirty = watches.zoomed;
+    fn sync_changed_shown_watches(&mut self, dirty: u8) -> bool {
+        let directed = dirty & shown_bit::DIRECTION != 0 && self.sync_direction_watches();
+        // Until something is zoomed each scale is the 1 its watch starts at.
+        let scaled = dirty & shown_bit::SCALE != 0 && self.zoomed && self.sync_scale_watches();
+        directed || scaled
+    }
+
+    /// The scale a watched element shows at may have changed: the scale
+    /// watches look at the end of the round.
+    pub(super) fn scales_changed(&mut self) {
+        self.components.executor.watches.borrow_mut().shown_dirty |= shown_bit::SCALE;
+    }
+
+    /// `key`, with an element in it whose scale is watched, came to its
+    /// parent: what moves that parent moves the element from now on.
+    #[inline(never)]
+    pub(super) fn scale_watched_linked(&mut self, key: Key) {
+        self.note_scale_watched(self.nodes[key as usize].parent);
+        self.scales_changed();
+    }
+
+    /// Notes on `key` and on what it is in that a scale watch follows an
+    /// element there. Everything around a noted node is noted already. A
+    /// note stays when the watch ends: a later move then looks once more
+    /// than it has to.
+    fn note_scale_watched(&mut self, mut key: Key) {
+        while key != NO_KEY && !self.nodes[key as usize].scale_watched {
+            let node = &mut self.nodes[key as usize];
+            node.scale_watched = true;
+            key = node.parent;
         }
-        let directed = self.sync_direction_watches();
-        self.sync_scale_watches() || directed
     }
 
     /// A changed signal requests another commit round, which applies the
@@ -122,20 +146,24 @@ impl<M: TextEngine> Core<M> {
 
     /// As [`Self::sync_direction_watches`], for how large elements show.
     fn sync_scale_watches(&mut self) -> bool {
-        let watches = self.components.executor.watches.borrow();
-        if !watches.zoomed || watches.scales.is_empty() {
+        let watches = self.components.executor.watches.clone();
+        let watches = watches.borrow();
+        if watches.scales.is_empty() {
             return false;
+        }
+        let carrier = |core: &Self, watch: &ScaleWatch| core.key(watch.target.node()?).ok();
+        // All first: a note makes the page origins below stale.
+        for watch in &watches.scales {
+            if let Some(key) = carrier(self, watch) {
+                self.note_scale_watched(key);
+            }
         }
         let _entered = self.components.runtime.enter();
         let updates: Vec<_> = watches
             .scales
             .iter()
             .filter_map(|watch| {
-                let scale = watch
-                    .target
-                    .node()
-                    .and_then(|id| self.shown(self.key(id).ok()?))
-                    .map_or(1.0, |(_, scale)| scale);
+                let scale = carrier(self, watch).map_or(1.0, |key| self.shown_scale(key));
                 let before = untracked(|| watch.scale.try_get())?;
                 (before != scale).then_some((watch.scale, scale))
             })

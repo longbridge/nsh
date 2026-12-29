@@ -1199,6 +1199,14 @@ impl<M: TextEngine> Core<M> {
         ))
     }
 
+    /// The scale view `key` shows at, laid out or not: the zoom of the
+    /// scroll views around it; 1 out of the tree. Whatever changes it calls
+    /// [`Self::scales_changed`].
+    pub(super) fn shown_scale(&self, key: Key) -> f32 {
+        let origin = self.page_origin(key);
+        if origin.in_tree { origin.scale } else { 1.0 }
+    }
+
     /// [`Self::measure`], with the size of the root view its page position
     /// is in (a window's content, a modal, the surface), from the same
     /// layout: what a view placed by where it is in its window compares

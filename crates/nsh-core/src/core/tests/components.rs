@@ -3918,9 +3918,9 @@ fn a_scale_watch_follows_zooms_retarget_and_detach_while_it_is_watched() {
         assert!(c.commit().is_none(), "settles in one batch");
     };
     // Nothing is looked at before the first zoom.
-    assert!(!core.components.executor.watches.borrow().zoomed);
+    assert!(!core.zoomed);
     core.set_zoom(outer, 1.0);
-    assert!(!core.components.executor.watches.borrow().zoomed);
+    assert!(!core.zoomed);
     core.set_zoom(outer, 2.0);
     shows(&mut core, "scale 2");
     // Back at 1 is told too, and so is a zoom after it.
@@ -3958,6 +3958,195 @@ fn a_scale_watch_follows_zooms_retarget_and_detach_while_it_is_watched() {
         0,
         "nothing is looked at once no one watches"
     );
+}
+
+thread_local! {
+    /// What [`Watched`] heard of its scale, in order.
+    static SCALES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Two zooming scroll views with a pane in each, and what stage 0 to 2 say:
+/// the ref is on the first pane's box, on the second's (nothing comes or
+/// goes), or its scale is not watched.
+#[component]
+fn Watched() -> impl IntoElement {
+    let stage = signal(0_u8);
+    DIRECTION_STAGE.set(Some(stage));
+    let (first, second) = (element_ref(), element_ref());
+    let page = |r| {
+        let pane = view().w(px(60.0)).h(px(20.0)).element_ref(r);
+        scroll().w(px(200.0)).h(px(100.0)).child(view().child(pane))
+    };
+    effect(move || {
+        let carrier = match stage.get() {
+            0 => first,
+            1 => second,
+            _ => return,
+        };
+        let scale = carrier.shown_scale();
+        effect(move || SCALES.with_borrow_mut(|heard| heard.push(scale.get())));
+    });
+    view().child(page(&first)).child(page(&second))
+}
+
+/// The scroll views of [`Watched`], the pane in each and its box.
+fn two_pages() -> (Core<FakeEngine>, [[NodeId; 3]; 2]) {
+    SCALES.take();
+    let mut core = core();
+    core.mount_root(&crate::element::Root::new::<Watched>(|| ()));
+    core.commit();
+    let page = |scroll: &Node| {
+        let pane = &core.nodes[scroll.children[0] as usize];
+        [scroll.id, pane.id, core.nodes[pane.children[0] as usize].id]
+    };
+    let scrolls = core.nodes.iter().filter(|(_, n)| n.scroll.is_some());
+    let pages: Vec<_> = scrolls.map(|(_, n)| page(n)).collect();
+    let pages = pages.try_into().expect("two scroll views");
+    assert_eq!(SCALES.take(), [1.0]);
+    (core, pages)
+}
+
+/// What the commit told [`Watched`] of its scale.
+fn heard(core: &mut Core<FakeEngine>) -> Vec<f32> {
+    core.commit();
+    SCALES.take()
+}
+
+/// Puts `child` into `parent`, or takes it out of the tree.
+fn put(core: &mut Core<FakeEngine>, child: NodeId, parent: Option<NodeId>) {
+    let before = None;
+    let op = match parent {
+        Some(parent) => Op::Insert {
+            parent,
+            child,
+            before,
+        },
+        None => {
+            let at = core.nodes[core.key(child).unwrap() as usize].parent;
+            let parent = core.nodes[at as usize].id;
+            Op::Remove { parent, child }
+        }
+    };
+    apply(core, vec![op]);
+}
+
+#[test]
+fn a_scale_watch_hears_its_element_leave_and_come_to_another_zoom() {
+    let (mut core, [[first, pane, _], [second, other, _]]) = two_pages();
+    core.set_zoom(first, 2.0);
+    core.set_zoom(second, 3.0);
+    assert_eq!(heard(&mut core), [2.0]);
+    // Each on its own, so that no other step tells it.
+    put(&mut core, pane, None);
+    assert_eq!(heard(&mut core), [1.0]);
+    put(&mut core, pane, Some(other));
+    assert_eq!(heard(&mut core), [3.0]);
+    // What it came into takes it along.
+    put(&mut core, other, None);
+    assert_eq!(heard(&mut core), [1.0]);
+    put(&mut core, other, Some(first));
+    assert_eq!(heard(&mut core), [2.0]);
+}
+
+#[test]
+fn a_scale_watch_starts_in_a_zoomed_view_with_nothing_mounted() {
+    let (mut core, [[first, ..], [second, ..]]) = two_pages();
+    core.set_zoom(first, 2.0);
+    core.set_zoom(second, 3.0);
+    assert_eq!(heard(&mut core), [2.0]);
+    {
+        let _entered = core.components.runtime.enter();
+        DIRECTION_STAGE.get().unwrap().set(1);
+    }
+    assert_eq!(heard(&mut core), [1.0, 3.0]);
+}
+
+#[test]
+fn a_scale_watch_hears_its_ref_go_to_another_element() {
+    let (mut core, [[first, _, target], [second, _, other]]) = two_pages();
+    core.set_zoom(first, 2.0);
+    core.set_zoom(second, 3.0);
+    assert_eq!(heard(&mut core), [2.0]);
+    // As a render that puts the ref on another element does.
+    let carried = core.components.executor.watches.borrow().scales[0]
+        .target
+        .clone();
+    carried.detach(target);
+    assert_eq!(heard(&mut core), [1.0]);
+    carried.attach(other);
+    assert_eq!(heard(&mut core), [3.0]);
+}
+
+#[test]
+fn a_scale_watch_hears_its_element_fixed_to_the_window() {
+    let (mut core, [[first, pane, _], _]) = two_pages();
+    core.set_zoom(first, 2.0);
+    assert_eq!(heard(&mut core), [2.0]);
+    for (position, scale) in [("fixed", 1.0), ("relative", 2.0)] {
+        apply(
+            &mut core,
+            vec![style_op(pane, &[("position", StyleValue::Str(position))])],
+        );
+        assert_eq!(heard(&mut core), [scale]);
+    }
+}
+
+#[test]
+fn a_scale_watch_hears_a_header_drawn_in_its_screen_or_by_the_platform() {
+    let (mut core, [[first, pane, _], _]) = two_pages();
+    core.set_header_heights(px(0.0), px(0.0));
+    let (screen, header) = (9_000, 9_001);
+    let slot = |core: &mut Core<FakeEngine>, slot| {
+        let prop = Prop::HeaderSlot(slot);
+        apply(core, vec![Op::SetProp { id: header, prop }]);
+    };
+    apply(
+        &mut core,
+        vec![
+            Op::Create {
+                id: screen,
+                tag: Tag::Screen,
+            },
+            Op::Create {
+                id: header,
+                tag: Tag::HeaderItem,
+            },
+        ],
+    );
+    slot(&mut core, crate::HeaderSlot::Header);
+    put(&mut core, header, Some(screen));
+    put(&mut core, screen, Some(first));
+    put(&mut core, pane, Some(header));
+    core.set_zoom(first, 2.0);
+    assert_eq!(heard(&mut core), [2.0]);
+    slot(&mut core, crate::HeaderSlot::Left);
+    assert_eq!(heard(&mut core), [1.0]);
+    slot(&mut core, crate::HeaderSlot::Header);
+    assert_eq!(heard(&mut core), [2.0]);
+    core.set_header_heights(px(44.0), px(96.0));
+    assert_eq!(heard(&mut core), [1.0]);
+}
+
+#[test]
+fn a_zoomed_page_that_scrolls_or_changes_looks_at_no_scale() {
+    let (mut core, [[first, ..], [_, other, _]]) = two_pages();
+    core.set_zoom(first, 2.0);
+    assert_eq!(heard(&mut core), [2.0]);
+    let dirty = |core: &Core<FakeEngine>| core.components.executor.watches.borrow().shown_dirty;
+    core.set_scroll_offset(first, point(px(0.0), px(5.0)), 0);
+    assert_eq!(dirty(&core), 0);
+    core.commit();
+    // Nor one where other views come and go, as a long list's rows do.
+    let row = Op::Create {
+        id: 9_000,
+        tag: Tag::View,
+    };
+    let wide = style_op(other, &[("width", StyleValue::Number(70.0))]);
+    apply(&mut core, vec![wide, row]);
+    put(&mut core, 9_000, Some(first));
+    core.commit();
+    put(&mut core, 9_000, None);
+    assert_eq!(dirty(&core), 0);
 }
 
 /// A pane that keeps its width and moves when `MEASURED_OPEN` changes,

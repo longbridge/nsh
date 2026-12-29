@@ -26,6 +26,7 @@ use super::{
     reactive::Kept,
     signal,
     task::{Action, Executor},
+    watch::shown_bit,
 };
 use crate::{
     Command, EditAction, EventKind, EventPayload, JsonValue, LayoutAnimation, LayoutTransition,
@@ -48,7 +49,8 @@ pub(crate) struct Target {
     /// The node, 0 while none carries it.
     node: Cell<NodeId>,
     executor: Weak<Executor>,
-    watches_direction: Cell<bool>,
+    /// What watches follow of how it shows ([`shown_bit`]).
+    watched: Cell<u8>,
 }
 
 /// What the element carrying a ref holds, to tell the ref where it is.
@@ -58,7 +60,7 @@ pub(crate) struct RefTarget(Rc<Target>);
 impl RefTarget {
     pub(crate) fn attach(&self, node: NodeId) {
         if self.0.node.replace(node) != node {
-            self.direction_changed();
+            self.carrier_changed();
         }
     }
 
@@ -66,7 +68,7 @@ impl RefTarget {
     pub(crate) fn detach(&self, node: NodeId) {
         if self.0.node.get() == node {
             self.0.node.set(0);
-            self.direction_changed();
+            self.carrier_changed();
         }
     }
 
@@ -74,11 +76,13 @@ impl RefTarget {
         Some(self.0.node.get()).filter(|&node| node != 0)
     }
 
-    fn direction_changed(&self) {
-        if self.0.watches_direction.get()
+    /// Another element or none carries the ref: how it shows may differ.
+    fn carrier_changed(&self) {
+        let watched = self.0.watched.get();
+        if watched != 0
             && let Some(executor) = self.0.executor.upgrade()
         {
-            executor.watches.borrow_mut().shown_dirty = true;
+            executor.watches.borrow_mut().shown_dirty |= watched;
         }
     }
 }
@@ -116,7 +120,7 @@ impl FollowTarget {
         Self(RefTarget(Rc::new(Target {
             node: Cell::new(node),
             executor: Weak::new(),
-            watches_direction: Cell::new(false),
+            watched: Cell::new(0),
         })))
     }
 }
@@ -389,7 +393,7 @@ impl ElementRef {
         Self(Kept::new(Rc::new(Target {
             node: Cell::new(0),
             executor: Rc::downgrade(executor),
-            watches_direction: Cell::new(false),
+            watched: Cell::new(0),
         })))
     }
 
@@ -407,7 +411,7 @@ impl ElementRef {
         if let Some(target) = self.target()
             && let Some(executor) = target.0.executor.upgrade()
         {
-            target.0.watches_direction.set(true);
+            target.0.watched.update(|bits| bits | shown_bit::DIRECTION);
             let watches = executor.watches.clone();
             let id = watches.borrow_mut().add_direction(target, rtl);
             let weak = Rc::downgrade(&watches);
@@ -434,6 +438,7 @@ impl ElementRef {
         if let Some(target) = self.target()
             && let Some(executor) = target.0.executor.upgrade()
         {
+            target.0.watched.update(|bits| bits | shown_bit::SCALE);
             let watches = executor.watches.clone();
             let id = watches.borrow_mut().add_scale(target, scale);
             let weak = Rc::downgrade(&watches);

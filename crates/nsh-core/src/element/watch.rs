@@ -153,10 +153,14 @@ pub(crate) struct Watches {
     pub(crate) measures: Vec<MeasureWatch>,
     pub(crate) directions: Vec<DirectionWatch>,
     pub(crate) scales: Vec<ScaleWatch>,
-    /// Whether a direction or a scale may have changed.
-    pub(crate) shown_dirty: bool,
-    /// Whether anything was ever zoomed: until then every scale is 1.
-    pub(crate) zoomed: bool,
+    /// What may have changed of how elements show ([`shown_bit`]).
+    pub(crate) shown_dirty: u8,
+}
+
+/// What a watch follows of how an element shows, in a bit each.
+pub(crate) mod shown_bit {
+    pub(crate) const DIRECTION: u8 = 1;
+    pub(crate) const SCALE: u8 = 1 << 1;
 }
 
 impl Watches {
@@ -281,7 +285,7 @@ impl Watches {
         let id = self.next;
         self.next += 1;
         self.directions.push(DirectionWatch { id, target, rtl });
-        self.shown_dirty = true;
+        self.shown_dirty |= shown_bit::DIRECTION;
         id
     }
 
@@ -289,6 +293,7 @@ impl Watches {
         let id = self.next;
         self.next += 1;
         self.scales.push(ScaleWatch { id, target, scale });
+        self.shown_dirty |= shown_bit::SCALE;
         id
     }
 }

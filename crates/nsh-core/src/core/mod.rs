@@ -1015,6 +1015,9 @@ struct Node {
     wants_fixed: bool,
     /// A view made an overlay by `position: fixed` (`overlay.rs` `fix_view`).
     fixed_view: bool,
+    /// A scale watch follows it or an element in it (`watch.rs`
+    /// `note_scale_watched`).
+    scale_watched: bool,
     /// The built-in bar of the scroll view it is in (`scrollbars.rs`): laid
     /// out on its own over the viewport, not one of the view's children
     /// for their classes.
@@ -1642,6 +1645,7 @@ impl Node {
             position_used: 0,
             wants_fixed: false,
             fixed_view: false,
+            scale_watched: false,
             decoration: false,
             ring_inside: false,
             class_pointer: crate::props::PointerEvents::Auto,
@@ -2509,6 +2513,9 @@ pub struct Core<M: TextEngine> {
     reorder_batch: Option<ReorderBatch>,
     track_tree_order: bool,
     tree_order_changed: bool,
+    /// Whether a scroll view was ever zoomed: until then every view shows
+    /// at the scale 1.
+    zoomed: bool,
     /// Tree order only once a `zIndex` restacks a view
     /// ([`Core::set_tree_order_on_restack`]).
     tree_order_on_restack: bool,
