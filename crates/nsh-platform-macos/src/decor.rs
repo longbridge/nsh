@@ -264,12 +264,16 @@ impl Decor {
             // SAFETY: an immutable Core Animation constant.
             animation.setCalculationMode(unsafe { kCAAnimationDiscrete });
             animation.setDuration(decoded.duration);
+            // The view may enter its window later. Until then Core Animation
+            // takes the animation for ended, and the next commit of any
+            // thread (a GPU view's frame) would remove it.
+            animation.setRemovedOnCompletion(false);
             if decoded.plays == 0 {
                 animation.setRepeatCount(f32::INFINITY);
             } else {
                 animation.setRepeatCount(decoded.plays as f32);
-                // Leave the last frame on the model layer when Core Animation
-                // removes the animation. Tint masks still use the first frame.
+                // The model layer holds the last frame, which shows once the
+                // animation ended. Tint masks still use the first frame.
                 quiet(|| {
                     // SAFETY: each value is an IOSurface or a CGImage, valid layer contents.
                     unsafe { layer.setContents(values.last().map(|frame| &**frame)) };

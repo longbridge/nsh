@@ -37,7 +37,9 @@
   Animated images: iOS decodes up to 600 frames into an animated `UIImage` (frames repeated by their delays' common
   divisor) played by a discrete `CAKeyframeAnimation` on `contents` (a tinted animated image shows its first frame).
   On macOS the keyframe animation uses ImageIO's total play count for GIF and WebP. For finite playback the model layer
-  holds the last frame so removing the animation leaves it visible. Android
+  holds the last frame, which shows once the animation ended. Both keep the animation on the layer
+  (`removedOnCompletion` is `NO`): Core Animation removes any other from a layer in no window with the next commit, also
+  with one of another thread, and the image would stand still once its view enters a window. Android
   (API 28+) uses `ImageDecoder` → `AnimatedImageDrawable`, not cached (each view plays its own copy; no blur); a GIF below
   API 30 (from API 26) plays from a `Movie` of its own (see the pitfall in `pitfalls.md`). Out of sight (its parent not
   shown or wholly off screen) an Android animated image pauses at the frame it reached when it asks for the next, and
