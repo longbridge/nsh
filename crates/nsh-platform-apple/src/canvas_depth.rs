@@ -423,30 +423,89 @@ fn narrow(
     Ok(())
 }
 
+/// How many pixels [`narrow_row`] converts at a time.
+const RUN: usize = 16;
+
 /// Half-float `[r, g, b, a]` pixels as 8-bit `[b, g, r, a]` ones.
 fn narrow_row(from: &[[u16; 4]], to: &mut [[u8; 4]]) {
-    for (to, &[r, g, b, a]) in to.iter_mut().zip(from) {
-        *to = [byte(b), byte(g), byte(r), byte(a)];
+    let (from, from_rest) = from.as_chunks::<RUN>();
+    let (to, to_rest) = to.as_chunks_mut::<RUN>();
+    for (to, from) in to.iter_mut().zip(from) {
+        *to = bytes_of(from);
+    }
+    for (to, from) in to_rest.iter_mut().zip(from_rest) {
+        *to = pixel(*from);
     }
 }
 
+fn pixel([r, g, b, a]: [u16; 4]) -> [u8; 4] {
+    [byte(b), byte(g), byte(r), byte(a)]
+}
+
+/// [`pixel`] of each.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "fp16")))]
+fn bytes_of(run: &[[u16; 4]; RUN]) -> [[u8; 4]; RUN] {
+    run.map(pixel)
+}
+
+/// [`pixel`] of each, with the processor's own conversion to fixed point
+/// (every Mac with Apple silicon has it; iOS 15 still runs on phones without).
+#[cfg(all(target_arch = "aarch64", target_feature = "fp16"))]
+fn bytes_of(run: &[[u16; 4]; RUN]) -> [[u8; 4]; RUN] {
+    use std::arch::aarch64::*;
+
+    /// [`byte`] of eight channels.
+    #[target_feature(enable = "neon,fp16")]
+    fn bytes(halves: uint16x8_t) -> uint8x8_t {
+        let fixed = vcvtq_n_u16_f16::<16>(vreinterpretq_f16_u16(halves));
+        let up = vshrq_n_u16::<8>(vqaddq_u16(fixed, vdupq_n_u16(255)));
+        vrsubhn_u16(fixed, up)
+    }
+
+    #[target_feature(enable = "neon,fp16")]
+    fn all(run: &[[u16; 4]; RUN]) -> [[u8; 4]; RUN] {
+        const BGRA: [u8; 16] = [2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
+        let mut out = [[0; 4]; RUN];
+        for (from, to) in run.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            // SAFETY: four pixels each: 16 half floats read, 16 bytes
+            // written.
+            unsafe {
+                let from = from.as_ptr().cast::<u16>();
+                let four = vcombine_u8(bytes(vld1q_u16(from)), bytes(vld1q_u16(from.add(8))));
+                let four = vqtbl1q_u8(four, vld1q_u8(BGRA.as_ptr()));
+                vst1q_u8(to.as_mut_ptr().cast(), four);
+            }
+        }
+        out
+    }
+
+    // SAFETY: compiled only for targets whose processors all have both.
+    unsafe { all(run) }
+}
+
 /// A half float (its bits) from 0 to 1 as 0 to 255, rounded; others cut to
-/// that range. Without branches, so rows are converted several pixels at a
-/// time.
+/// that range ([`within_one`]).
+///
+/// Rounded from its first 16 binary places, as the processor's instructions
+/// of [`bytes_of`] do, so every target gives the same bytes. That is the
+/// nearest byte but for four values: 0x1805 to 0x1807 and 0x1e07, at most
+/// 0.002 above the middle of two, give the lower one.
 #[inline(always)]
 fn byte(half: u16) -> u8 {
     let half = u32::from(within_one(half));
     // The exponent and fraction in a float's place; the exponents' biases
     // differ by 112.
     let value = f32::from_bits(half << 13) * f32::from_bits((127 + 112) << 23);
-    (value * 255.0 + 0.5) as u8
+    let fixed = ((value * 65536.0) as u32).min(0xffff);
+    // 255 / 256 of it, rounded in the last 8 places.
+    ((fixed - (fixed + 255).min(0xffff) / 256 + 128) >> 8) as u8
 }
 
-/// A half float (its bits) cut to 0 to 1.
+/// A half float (its bits) cut to 0 to 1; NaN is 0.
 #[inline(always)]
 fn within_one(half: u16) -> u16 {
-    // Ordered as integers from +0 to 1 (0x3c00); negative ones are negative.
-    (half as i16).clamp(0, 0x3c00) as u16
+    // Past infinity (0x7c00) are NaN and what is negative.
+    if half > 0x7c00 { 0 } else { half.min(0x3c00) }
 }
 
 #[cfg(test)]
@@ -693,6 +752,53 @@ mod tests {
             assert_eq!(byte(half), want, "{half:#06x}");
         }
         assert!((0..0x3c00u16).all(|h| byte(h) <= byte(h + 1)), "in order");
+        // All others, against exact arithmetic.
+        let value = |h: u16| {
+            let (exponent, fraction) = (i32::from(h >> 10 & 0x1f), f64::from(h & 0x3ff));
+            match exponent {
+                0 => fraction * 2f64.powi(-24),
+                e => (1024.0 + fraction) * 2f64.powi(e - 25),
+            }
+        };
+        let off: Vec<u16> = (0..=0x3c00)
+            .filter(|h| f64::from(byte(*h)) != (value(*h) * 255.0).round())
+            .collect();
+        assert_eq!(off, [0x1805, 0x1806, 0x1807, 0x1e07]);
+        for h in off {
+            let above = (value(h) * 255.0).fract() - 0.5;
+            assert!((0.0..0.002).contains(&above), "{h:#06x}: {above}");
+        }
+        assert!((0x3c00..=0x7c00).all(|h| byte(h) == 255), "over 1");
+        assert!((0x7c01..=0xffff).all(|h| byte(h) == 0), "NaN, negative");
+    }
+
+    #[test]
+    fn a_run_of_pixels_is_converted_as_one_is() {
+        for first in (0..=u16::MAX).step_by(RUN * 4) {
+            let run = std::array::from_fn(|i| {
+                std::array::from_fn(|c| first.wrapping_add((i * 4 + c) as u16))
+            });
+            assert_eq!(bytes_of(&run), run.map(pixel), "from {first:#06x}");
+        }
+    }
+
+    #[test]
+    fn rows_of_every_width_are_converted_to_their_ends() {
+        let from: Vec<[u16; 4]> = (0..40u16)
+            .map(|i| std::array::from_fn(|c| 0x3000 + i * 71 + c as u16 * 13))
+            .collect();
+        for width in 0..=RUN * 2 + 1 {
+            // From any pixel: rows start where they do.
+            for first in 0..4 {
+                let mut to = [[7; 4]; 40];
+                narrow_row(&from[first..first + width], &mut to[first..first + width]);
+                for (i, to) in to.iter().enumerate() {
+                    let inside = (first..first + width).contains(&i);
+                    let want = if inside { pixel(from[i]) } else { [7; 4] };
+                    assert_eq!(*to, want, "{width} pixels from {first}, pixel {i}");
+                }
+            }
+        }
     }
 
     #[test]
