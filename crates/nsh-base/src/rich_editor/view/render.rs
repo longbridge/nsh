@@ -3640,12 +3640,14 @@ mod tests {
     use super::*;
     use crate::rich_editor::extensions::starter;
 
+    /// What a press of [`Late`] does, given whether the block is shown.
+    type Act = Box<dyn FnOnce(Signal<bool>)>;
+
     thread_local! {
         /// [`Late`]'s colors, and how often what reads them ran.
         static LATE: RefCell<Option<Rc<LateColors>>> = const { RefCell::new(None) };
         static READ: Cell<usize> = const { Cell::new(0) };
-        /// What a press of [`Late`] does.
-        static PRESSED: RefCell<Option<Box<dyn FnOnce(Signal<bool>)>>> = const { RefCell::new(None) };
+        static PRESSED: RefCell<Option<Act>> = const { RefCell::new(None) };
     }
 
     #[component]
@@ -3719,7 +3721,7 @@ mod tests {
         });
         let button = button.expect("the button");
         type Core = nsh_core::Core<nsh_core::ApproxTextEngine>;
-        let press = |core: &mut Core, act: Box<dyn FnOnce(Signal<bool>)>| {
+        let press = |core: &mut Core, act: Act| {
             PRESSED.set(Some(act));
             core.component_event(button, EventKind::Press, &EventPayload::None);
             core.run_component_tasks();
