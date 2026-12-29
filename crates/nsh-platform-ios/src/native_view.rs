@@ -1604,13 +1604,9 @@ impl NshView {
         self.ivars().props.borrow().context_menu.clone()
     }
 
-    /// Link destination and touch context menu metadata carried by the view
-    /// (`ViewProps::href` + `ViewProps::link_menu`).
-    pub(crate) fn link_menu(&self) -> Option<(Arc<str>, nsh_core::LinkMenu)> {
-        let props = self.ivars().props.borrow();
-        let menu = props.link_menu.as_deref()?;
-        let href = props.href.as_ref().filter(|href| !href.trim().is_empty())?;
-        Some((href.clone(), menu.clone()))
+    /// Where the view goes as a link (`ViewProps::href`).
+    pub(crate) fn href(&self) -> Option<Arc<str>> {
+        self.ivars().props.borrow().href.clone()
     }
 
     /// The view is a text that continues the one before it
@@ -1628,7 +1624,7 @@ impl NshView {
     /// The line of its area's document the text shows
     /// (`ViewProps::document_line`).
     pub(crate) fn document_line(&self) -> Option<u32> {
-        self.ivars().props.borrow().document_line()
+        self.ivars().props.borrow().document_line
     }
 
     /// Every line the selectable view shows, when it mounts only those in

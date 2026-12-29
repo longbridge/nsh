@@ -111,7 +111,7 @@ impl SelectionTexts for Texts {
     }
 
     fn document_line(&self, i: usize) -> Option<u32> {
-        self.views[i].state().props().document_line()
+        self.views[i].state().props().document_line
     }
 
     fn range_bounds(&self, i: usize, range: Range<u32>) -> Option<Bounds<Points>> {

@@ -255,7 +255,7 @@ impl SelectionTexts for Texts {
     }
 
     fn document_line(&self, i: usize) -> Option<u32> {
-        self.views[i].state().props.document_line()
+        self.views[i].state().props.document_line
     }
 
     fn marker(&self, i: usize) -> Option<&str> {

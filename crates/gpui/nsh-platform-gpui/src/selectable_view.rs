@@ -168,7 +168,7 @@ impl SelectionTexts for AreaTexts {
     }
 
     fn document_line(&self, i: usize) -> Option<u32> {
-        self.texts[i].view.state().props.document_line()
+        self.texts[i].view.state().props.document_line
     }
 }
 

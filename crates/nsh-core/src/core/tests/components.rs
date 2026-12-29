@@ -9060,8 +9060,8 @@ fn a_links_href_is_in_its_blocks_text_as_metadata() {
         [(5, 13), (17, 21)]
     );
     assert_eq!(
-        t.link_hrefs.iter().collect::<Vec<_>>(),
-        [&crate::LinkHref::new(0, "https://example.com/a")]
+        t.link_hrefs,
+        [crate::LinkHref::new(0, "https://example.com/a")]
     );
     assert_eq!(t.link_href(0), Some("https://example.com/a"));
     assert_eq!(t.link_href(1), None);
@@ -9074,8 +9074,8 @@ fn a_links_href_is_in_its_blocks_text_as_metadata() {
     assert!(c.component_event(this, EventKind::Press, &EventPayload::None));
     let t = text(&c.commit().unwrap()).expect("mounted again");
     assert_eq!(
-        t.link_hrefs.iter().collect::<Vec<_>>(),
-        [&crate::LinkHref::new(0, "https://example.com/b")]
+        t.link_hrefs,
+        [crate::LinkHref::new(0, "https://example.com/b")]
     );
     assert_eq!(c.text_engine.prepares.get(), prepares);
     assert_eq!(c.text_engine.layouts.get(), layouts);
@@ -9083,96 +9083,8 @@ fn a_links_href_is_in_its_blocks_text_as_metadata() {
     assert!(c.component_event(this, EventKind::Press, &EventPayload::None));
     let t = text(&c.commit().unwrap()).expect("mounted again");
     assert_eq!(t.links.len(), 2);
-    assert!(t.link_hrefs.is_empty());
+    assert_eq!(t.link_hrefs, []);
     assert_eq!(c.text_engine.layouts.get(), layouts);
-}
-
-/// A link with a touch menu around one without, one with the menu after it,
-/// and a linked view. A press on the last link takes the menus away.
-#[component]
-fn LinksWithATouchMenu() -> impl IntoElement {
-    let menus = signal(true);
-    view().child(dynamic(move || {
-        let menu = std::sync::Arc::new(crate::LinkMenu {
-            owner: 7,
-            items: None,
-        });
-        let link = |label: &'static str, url: &'static str| {
-            let link = text(label).on_press(move |_: &()| menus.set(false));
-            if menus.get() {
-                link.__link_menu(url.into(), menu.clone())
-            } else {
-                link.__link_href(Some(SharedString::from(url)))
-            }
-        };
-        let image = view().w(px(10.)).h(px(10.));
-        view()
-            .child(
-                text("")
-                    .child(
-                        link("outer ", "/outer").child(
-                            text("inner")
-                                .on_press(|_: &()| {})
-                                .__link_href(Some(SharedString::from("/inner"))),
-                        ),
-                    )
-                    .child(link(" last", "/last")),
-            )
-            .child(if menus.get() {
-                image.__link_menu("/image".into(), menu.clone())
-            } else {
-                image.__link_href(Some(SharedString::from("/image")))
-            })
-    }))
-}
-
-#[test]
-fn a_texts_links_share_one_touch_menu_and_name_those_without_it() {
-    let mut c = core();
-    c.mount_root(&crate::element::Root::new::<LinksWithATouchMenu>(|| ()));
-    let shown = |batch: &MountBatch| {
-        let text = batch.items.iter().find_map(|i| match i {
-            MountItem::Text { text, .. } => Some(text.clone()),
-            _ => None,
-        });
-        let image = batch.items.iter().find_map(|i| match i {
-            MountItem::ViewProps { props, .. } if props.href.as_deref() == Some("/image") => {
-                Some(props.link_menu.is_some())
-            }
-            _ => None,
-        });
-        (text.expect("the paragraph"), image.expect("the image"))
-    };
-    let (t, image) = shown(&c.commit().unwrap());
-    let link = |url: &str| t.link_hrefs.iter().find(|h| &*h.href == url).unwrap();
-    assert_eq!(t.link_hrefs.iter().count(), 3);
-    assert_eq!(t.link_hrefs.menu().map(|menu| menu.owner), Some(7));
-    assert_eq!(
-        ["/outer", "/inner", "/last"].map(|url| link(url).has_menu),
-        [true, false, true]
-    );
-    assert!(image);
-
-    // Without the menu, each keeps where it goes.
-    let last = t.links[link("/last").link as usize].node;
-    assert!(c.component_event(last, EventKind::Press, &EventPayload::None));
-    let (t, image) = shown(&c.commit().unwrap());
-    assert_eq!(
-        (t.link_hrefs.iter().count(), t.link_hrefs.menu()),
-        (3, None)
-    );
-    assert!(t.link_hrefs.iter().all(|h| !h.has_menu));
-    assert!(!image);
-}
-
-#[test]
-fn a_views_document_line_reads_back_as_set() {
-    let mut props = crate::ViewProps::default();
-    assert_eq!(props.document_line(), None);
-    for line in [Some(0), Some(41), None] {
-        props.set_document_line(line);
-        assert_eq!(props.document_line(), line);
-    }
 }
 
 /// A sentence whose link has a hint (as `nsh-base` gives a link its

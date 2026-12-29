@@ -420,10 +420,10 @@ pub struct AttributedText {
     /// (`nsh-base`'s `TextView` gives its links their URL), by the link's
     /// index there. It changes nothing drawn or laid out; a platform that
     /// makes links hyperlinks takes it (the web draws a link's characters
-    /// as an `<a href>`), and iOS the links' touch menu with it. Hidden: it
-    /// is not yet a stable part of the core's API.
+    /// as an `<a href>`). Hidden: only the web reads it so far, so it is
+    /// not yet a stable part of the core's API.
     #[doc(hidden)]
-    pub link_hrefs: LinkHrefs,
+    pub link_hrefs: Vec<LinkHref>,
     /// Nested `<Text>` spans with a `testID` (they may nest). Platforms
     /// draw nothing from them. Tests name a span by its id.
     pub test_ids: Vec<SpanTestId>,
@@ -794,57 +794,6 @@ pub struct SpanTestId {
     pub test_id: Arc<str>,
 }
 
-/// Where a text's links go, and the touch menu they have on iOS
-/// (`AttributedText::link_hrefs`). The menu is an entry of the list, before
-/// the links, so a text without one is no larger for it. Hidden, as that
-/// field is.
-#[doc(hidden)]
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct LinkHrefs(Vec<LinkEntry>);
-
-#[derive(Debug, Clone, PartialEq)]
-enum LinkEntry {
-    /// Only the first entry, and never the only one.
-    Menu(Arc<crate::props::LinkMenu>),
-    Link(LinkHref),
-}
-
-impl LinkHrefs {
-    /// Adds a link, with its touch menu if it has one. The links of a text
-    /// are all of one `TextView`, which has one menu.
-    pub(crate) fn push(&mut self, mut href: LinkHref, menu: Option<&Arc<crate::props::LinkMenu>>) {
-        if let Some(menu) = menu {
-            href.has_menu = true;
-            if self.menu().is_none() {
-                self.0.insert(0, LinkEntry::Menu(menu.clone()));
-            }
-        }
-        self.0.push(LinkEntry::Link(href));
-    }
-
-    /// The links that go somewhere.
-    pub fn iter(&self) -> impl Iterator<Item = &LinkHref> {
-        self.0.iter().filter_map(|entry| match entry {
-            LinkEntry::Link(href) => Some(href),
-            LinkEntry::Menu(_) => None,
-        })
-    }
-
-    /// Whether no link goes anywhere.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// The touch menu of the links with [`LinkHref::has_menu`]; `None` when
-    /// none has it.
-    pub fn menu(&self) -> Option<&crate::props::LinkMenu> {
-        match self.0.first() {
-            Some(LinkEntry::Menu(menu)) => Some(menu),
-            _ => None,
-        }
-    }
-}
-
 /// Where a link of a text goes (`AttributedText::link_hrefs`). Hidden, as
 /// that field is.
 #[doc(hidden)]
@@ -855,8 +804,6 @@ pub struct LinkHref {
     pub link: u32,
     /// Its span's `href`: a URL or a path of the app's, as a `Link`'s.
     pub href: Arc<str>,
-    /// Whether it has the touch menu, [`LinkHrefs::menu`].
-    pub has_menu: bool,
 }
 
 impl LinkHref {
@@ -865,7 +812,6 @@ impl LinkHref {
         Self {
             link,
             href: href.into(),
-            has_menu: false,
         }
     }
 }

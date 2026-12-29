@@ -4366,10 +4366,6 @@ pub enum Prop {
     /// (`AttributedText::link_hrefs`).
     /// Set by the link components, never by JS.
     Href(Option<Arc<str>>),
-    /// Internal: `Href` with the link's touch context menu, for iOS's root
-    /// link menu.
-    #[doc(hidden)]
-    LinkMenu(Option<(Arc<str>, Arc<crate::props::LinkMenu>)>),
     /// `panActivation`: the view's touch responder waits for a pan that the
     /// platform activates past an offset on one axis (and fails past one on
     /// the other), deciding on the main thread so the scroll views around

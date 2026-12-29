@@ -1,7 +1,7 @@
 //! Non-style view properties: touch handling, accessibility, gesture values
 //! and layout animations.
 
-use std::{num::NonZeroU32, sync::Arc};
+use std::sync::Arc;
 
 use crate::{
     element::PropEnum,
@@ -535,10 +535,6 @@ pub struct ViewProps {
     /// span's (`TextView`'s links) goes into its block's text instead
     /// (`AttributedText::link_hrefs`).
     pub href: Option<Arc<str>>,
-    /// Internal ([`Prop::LinkMenu`]): touch link context menu metadata carried on
-    /// a `TextView` link for iOS's root `UIContextMenuInteraction`.
-    #[doc(hidden)]
-    pub link_menu: Option<Arc<LinkMenu>>,
     /// `panActivation`: the view's touch responder waits for a pan the
     /// platform recognizes.
     pub pan_activation: Option<PanActivation>,
@@ -615,12 +611,9 @@ pub struct ViewProps {
     #[doc(hidden)]
     pub selection_document: Option<crate::selection::SelectionDocument>,
     /// The line of its area's `selection_document` the text shows
-    /// ([`crate::selection::DocumentLine::id`]), counted from one: so it and
-    /// its absence take four bytes, and these props, which every node with
-    /// any allocates, stay an allocation step smaller. Read with
-    /// [`Self::document_line`].
+    /// ([`crate::selection::DocumentLine::id`]).
     #[doc(hidden)]
-    pub document_line: Option<NonZeroU32>,
+    pub document_line: Option<u32>,
     /// `ios={{ scrollEdgeElement }}`: the scroll view the view floats
     /// over and the edge of it the view sits at. Resolved by the core from
     /// the element the app names; `None` when it names none or that element
@@ -655,45 +648,7 @@ pub struct ScrollEdgeElement {
     pub edge: ScrollEdge,
 }
 
-/// Internal: an item of a [`LinkMenu`].
-#[doc(hidden)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LinkMenuItem {
-    /// Which it is, as `TextView`'s `contextMenu` names it.
-    pub id: Arc<str>,
-    /// What it shows.
-    pub label: Arc<str>,
-    /// Restricts it to links with one of these schemes (`linkSchemes`).
-    pub schemes: Option<Arc<[Arc<str>]>>,
-}
-
-/// Internal: touch link context menu metadata carried on a `TextView` link
-/// (inline span or linked image) for iOS's root `UIContextMenuInteraction`.
-#[doc(hidden)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LinkMenu {
-    /// Registered `TextView` link-menu handler id (`EventKind::Menu` on
-    /// `ROOT_ID` with `{ id, item, url }`), surviving document edits/recycles
-    /// while the menu is open.
-    pub owner: u32,
-    /// The `TextView`'s items, the same for all its links (which of them a
-    /// link shows, its URL decides when the menu opens), or `None` for the
-    /// default Open Link / Copy Link entries.
-    pub items: Option<Arc<[LinkMenuItem]>>,
-}
-
 impl ViewProps {
-    /// The line of its area's `selection_document` the text shows.
-    #[doc(hidden)]
-    pub fn document_line(&self) -> Option<u32> {
-        self.document_line.map(|line| line.get() - 1)
-    }
-
-    /// Sets [`Self::document_line`].
-    pub(crate) fn set_document_line(&mut self, line: Option<u32>) {
-        self.document_line = line.map(|line| NonZeroU32::MIN.saturating_add(line));
-    }
-
     /// Whether a view with these props is a stop of the keyboard focus
     /// (Tab and Shift+Tab reach it; it hears `onFocus` / `onBlur` and takes
     /// the `focus:` styles), given whether it `takes_presses` (listens for

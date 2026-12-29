@@ -1,7 +1,7 @@
 use std::{cell::RefCell, sync::Arc};
 
 use nsh_core::{
-    AttributedText, Bounds, LinkMenu, Points, TextLayout, TextLink,
+    AttributedText, Bounds, Points, TextLayout, TextLink,
     transition::{Recolor, TextColor},
 };
 use nsh_platform_apple::core_text::{
@@ -932,24 +932,14 @@ impl TextView {
         text.link_at(u32::try_from(index).ok()?).copied()
     }
 
-    /// Whether any link span in this text carries touch link menu metadata.
-    pub(crate) fn has_link_menu(&self) -> bool {
-        self.ivars()
-            .text
-            .borrow()
-            .as_ref()
-            .is_some_and(|t| t.link_hrefs.menu().is_some())
-    }
-
-    /// The innermost link span with a non-blank `href` and touch link menu
-    /// metadata under `point` (view coordinates), together with its URL, menu
-    /// metadata, and the `AttributedText` snapshot it belongs to.
-    pub(crate) fn link_with_menu_at(
-        &self,
-        point: CGPoint,
-    ) -> Option<(TextLink, Arc<str>, LinkMenu, Arc<AttributedText>)> {
+    /// The innermost link under `point` (view coordinates) that goes
+    /// somewhere (`AttributedText::link_hrefs`), where it goes, and the text
+    /// it is of.
+    pub(crate) fn href_at(&self, point: CGPoint) -> Option<(TextLink, Arc<str>, Arc<AttributedText>)> {
         let text = self.ivars().text.borrow().clone()?;
-        let menu = text.link_hrefs.menu()?;
+        if text.link_hrefs.is_empty() {
+            return None;
+        }
         let layout = self.ivars().layout.borrow();
         let (layout, content) = layout.as_ref()?;
         let layout = layout.downcast::<CoreTextLayout>()?;
@@ -958,21 +948,13 @@ impl TextView {
             point.y - content.origin.y.0 as CGFloat,
         ))?;
         let index = u32::try_from(index).ok()?;
-        let entry_for = |link_index: usize| {
-            text.link_hrefs
-                .iter()
-                .find(|h| h.link as usize == link_index)
-                .filter(|h| h.has_menu && !h.href.trim().is_empty())
-        };
-        let (i, link) = text
-            .links
+        let (link, href) = text
+            .link_hrefs
             .iter()
-            .enumerate()
-            .filter(|(i, l)| index >= l.start && index < l.end && entry_for(*i).is_some())
-            .min_by_key(|(_, l)| l.end - l.start)?;
-        let href = entry_for(i)?.href.clone();
-        let menu = menu.clone();
-        Some((*link, href, menu, text))
+            .filter_map(|h| Some((*text.links.get(h.link as usize)?, h.href.clone())))
+            .filter(|(l, _)| index >= l.start && index < l.end)
+            .min_by_key(|(l, _)| l.end - l.start)?;
+        Some((link, href, text))
     }
 
     fn has_text(&self) -> bool {

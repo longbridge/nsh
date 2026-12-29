@@ -1027,7 +1027,7 @@ impl Screen {
                 view.selection_margins = props.selection_margins;
                 view.selection_document
                     .clone_from(&props.selection_document);
-                view.document_line = props.document_line();
+                view.document_line = props.document_line;
                 view.pan_activation = props.pan_activation;
                 view.pointer_events = props.pointer_events;
                 view.hit_slop = props.hit_slop;

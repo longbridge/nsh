@@ -2010,29 +2010,12 @@ impl<M: TextEngine> Core<M> {
             Prop::Href(value) => {
                 let value = value.filter(|href| !href.is_empty());
                 let props = node.props.get_or_insert_default();
-                if props.href != value || props.link_menu.is_some() {
+                if props.href != value {
                     props.href = value;
-                    props.link_menu = None;
                     flags |= dirty::VIEW_PROPS;
                     // A span's is recorded in its block's text (`link_hrefs`).
                     if node.kind == Kind::Text && node.inline {
                         rebuild_span = true;
-                    }
-                }
-            }
-            Prop::LinkMenu(value) => {
-                let (href, menu) = value.unzip();
-                let href = href.filter(|href| !href.is_empty());
-                let props = node.props.get_or_insert_default();
-                if props.href != href || props.link_menu != menu {
-                    props.href = href;
-                    props.link_menu = menu;
-                    // Inline spans carry link menus inside their block's
-                    // `AttributedText::link_hrefs` rather than as mounted views.
-                    if node.kind == Kind::Text && node.inline {
-                        rebuild_span = true;
-                    } else {
-                        flags |= dirty::VIEW_PROPS;
                     }
                 }
             }
@@ -2328,8 +2311,8 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::DocumentLine(line) => {
                 let props = node.props.get_or_insert_default();
-                if props.document_line() != line {
-                    props.set_document_line(line);
+                if props.document_line != line {
+                    props.document_line = line;
                     flags |= dirty::VIEW_PROPS;
                 }
             }
