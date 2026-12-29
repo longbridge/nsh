@@ -1506,7 +1506,10 @@ impl<M: TextEngine> Core<M> {
                             })
                             .flatten();
                         let layout = match shared {
-                            Some(layout) => layout,
+                            Some(layout) => {
+                                cache.laid_shared += 1;
+                                layout
+                            }
                             None => {
                                 let prepared = prepared_of(engine, cache, cx);
                                 let layout = engine.layout(&prepared, box_size);

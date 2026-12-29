@@ -3603,8 +3603,8 @@ fn cells_shown_again_prepare_nothing() {
 
 /// Texts changed together (a list's rows taking other items) are prepared
 /// in one batch before their new sizes are looked at, and are laid out as
-/// an engine preparing each on its own lays them out. A text whose size is
-/// known (rows moved by one) is not in a batch.
+/// an engine preparing each on its own lays them out. Texts whose sizes are
+/// known (rows moved by one) go in one batch for their final layouts.
 #[test]
 fn changed_texts_prepared_in_one_batch() {
     let run = |batches: bool| {
@@ -3679,8 +3679,7 @@ fn changed_texts_prepared_in_one_batch() {
     assert_eq!(seen, expected);
     assert_eq!(prepares, one_by_one, "each text prepared once");
     assert_eq!(none, [0usize; 0]);
-    // None for the texts that moved: their sizes are known.
-    assert_eq!(batched, [10, 10]);
+    assert_eq!(batched, [10, 10, 10]);
 }
 
 /// An engine that prepares in batches gets a page's new texts in one batch
