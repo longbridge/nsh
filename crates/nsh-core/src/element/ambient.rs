@@ -869,7 +869,8 @@ pub(crate) fn updater_host() -> Option<std::sync::Arc<dyn crate::runtime::Update
 
 /// The file the app's log lines are written to (TS: `process.logFile`): a
 /// packaged desktop app's rolling log, `logs/app.log` in the app's data
-/// directory, for a diagnostics report or an "Open logs folder" command
+/// directory (on Linux in its state directory, `~/.local/state/<app id>`),
+/// for a diagnostics report or an "Open logs folder" command
 /// (older files beside it are `app.1.log`, `app.2.log`, ...). `None` where
 /// the lines go to the platform's log only: development hosts, embedding
 /// apps, mobile, the web.

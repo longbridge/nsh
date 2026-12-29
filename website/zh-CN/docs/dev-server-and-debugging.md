@@ -257,19 +257,21 @@ Studio 会显示），Linux 应用写入标准错误。在 Android 上，Rust �
 
 #### 桌面上的日志文件和级别
 
-打包后的 macOS、Windows、Linux 应用除了写入平台日志，还把日志写到它数据目录下的文件 `logs/app.log`。应用可以用 `nsh.json` 的 `logDir` 另选目录（见[项目结构](./project-structure.md)），下表是默认位置：
+打包后的 macOS、Windows、Linux 应用除了写入平台日志，还把日志写到文件 `logs/app.log`。这个文件在应用的数据目录下，Linux 上则在状态目录下，备份应用数据时不会带上新写的日志。应用可以用 `nsh.json` 的 `logDir` 另选目录；设置了 `dataDir` 的应用，日志在所有系统上都在该目录的 `logs` 中（见[项目结构](./project-structure.md)）。下表是默认位置：
 
 | 平台 | 日志文件 |
 |---|---|
 | macOS | `~/Library/Application Support/<应用 id>/logs/app.log` |
 | Windows | `%APPDATA%\<应用 id>\logs\app.log` |
-| Linux | `$XDG_DATA_HOME/<应用 id>/logs/app.log`（`~/.local/share/<应用 id>/logs/app.log`） |
+| Linux | `$XDG_STATE_HOME/<应用 id>/logs/app.log`（`~/.local/state/<应用 id>/logs/app.log`） |
 
 每一行依次是 UTC 时间、级别、target 和消息：`2026-11-12T08:30:05.123Z INFO  js: signed in`。文件到 5 MB 时改名为
 `app.1.log`，再开始新的 `app.log`；保留之前的三个文件（`app.1.log` 到 `app.3.log`）。文件写不进去时，应用照常运行。
 
 Rust 中的 `log_file()`、TSX 中的 `process.logFile` 给出这个文件的路径，应用可以把它附进诊断报告，或者提供“打开日志文件夹”；
-日志只写入平台日志时（开发宿主、嵌入应用、移动端、Web）为 `None`（`null`）。
+日志只写入平台日志时（开发宿主、嵌入应用、移动端、Web）为 `None`（`null`）。TSX 应用用 `fs` 读这个文件，或者打开、
+在文件管理器中显示它时，`fs.read` [权限](../modules/standard-modules.md)要包含它所在的目录。`${dataDir}` 不包含 Linux
+上的默认位置；`${homeDir}/.local/state/<应用 id>/logs` 包含，但 `XDG_STATE_HOME` 指向其他目录时除外，Flatpak 中就是这样。
 
 ```tsx tabs
 import process from "process";
