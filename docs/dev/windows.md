@@ -307,7 +307,8 @@ when the pixel scale changes.
   field, a focusable custom view (`keyboard::is_stop`), or an eligible visible inline text link (`TextLink::focus_stop`
   via `text::visible_link_stops`, immediately after its owning text view in document order, excluding links hidden or
   truncated away by `numberOfLines`) — (a scroll view's content as it is on screen,
-  `nsh_core::scroll::reading_order`: a list's recycled cells are not in their rows' order) within
+  `nsh_core::scroll::reading_order`: a list's recycled cells are not in their rows' order; from the right
+  where it is laid out right to left, `ViewProps::right_to_left`) within
   `navigation::focus_scope` (the newest dialog of the window the input is in, else the surface); a field's text is
   selected as in Windows' dialogs, a custom view reports its focus and scrolls into view, and a focused inline link
   scrolls its own box into view (`scroll::reveal_rect`), draws a rounded accent focus ring over its trimmed line
