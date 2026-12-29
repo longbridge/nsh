@@ -29,7 +29,7 @@ test("Editor pastes the seed and cuts back to the same test clipboard", async ()
   await app.keyboard.press("mod+a");
   await app.keyboard.press("mod+x");
   await app.waitUntil(() => app.clipboard() === "onemock");
-  await app.press("id:field");
+  await app.type("id:field", "");
   await app.keyboard.press("mod+v");
   await app.waitUntil(() => app.value("id:field") === "onemock");
 });
@@ -48,7 +48,7 @@ test("a native paste reports HTML and cutting its text replaces the test item", 
   const app = await open("./Edit.tsx");
   await app.press("id:write");
   await app.waitUntil(() => app.clipboard() === "bold");
-  await app.press("id:area");
+  await app.type("id:area", "");
   await app.keyboard.press("mod+v");
   await app.waitFor("HTML: [<b>bold</b>]");
   await app.waitUntil(() => app.value("id:area") === "bold");

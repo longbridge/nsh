@@ -459,29 +459,19 @@ fn menu_backspace(window: &NSWindow, flags: NSEventModifierFlags) -> Option<Reta
 /// Resolve a test shortcut only after bindings and raw key capture. The
 /// system password editor bypasses the usual NSH input actions.
 pub(crate) fn secure_shortcut(surface: &Surface, event: &NSEvent) -> bool {
-    use nsh_core::keymap::Key;
-    use objc2::sel;
-
     let flags = event.modifierFlags();
-    let m = crate::input::modifiers(flags);
-    if (m.holds_shortcut() || flags.contains(NSEventModifierFlags::Function))
+    if (crate::input::modifiers(flags).holds_shortcut()
+        || flags.contains(NSEventModifierFlags::Function))
         && let Some(window) = event.window(surface.mtm)
         && crate::window::root_in(surface, &window).is_some()
         && let Some(responder) = crate::popup::focus_window(&window).firstResponder()
+        && let Some(action) = NSApplication::sharedApplication(surface.mtm)
+            .mainMenu()
+            .and_then(|menu| menu_item(&menu, event))
+            .filter(|item| item.target().is_none())
+            .and_then(|item| item.action())
     {
-        return crate::text_input::secure_clipboard(&responder, || {
-            let app = NSApplication::sharedApplication(surface.mtm);
-            if let Some(item) = app.mainMenu().and_then(|menu| menu_item(&menu, event)) {
-                return item.action();
-            }
-            // Fields also accept standard shortcuts without an Edit menu.
-            match crate::keymap::keystroke(event)?.key {
-                Key::Char('v') if m.cmd && !m.ctrl && (!m.alt || m.shift) => Some(sel!(paste:)),
-                Key::Char('c') if m.cmd && !m.ctrl && !m.alt && !m.shift => Some(sel!(copy:)),
-                Key::Char('x') if m.cmd && !m.ctrl && !m.alt && !m.shift => Some(sel!(cut:)),
-                _ => None,
-            }
-        });
+        return crate::text_input::secure_clipboard(&responder, action);
     }
     false
 }
