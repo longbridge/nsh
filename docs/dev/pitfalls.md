@@ -1341,12 +1341,15 @@ Things that were found the hard way. Read the section of the area you change bef
 - **GTK delivers pointer events by allocation**, ignoring NSH's clipping (`overflow: hidden` in `snapshot`), `hidden`
   and `pointerEvents`: a hosted widget (a web view's page) gets clicks and wheels outside what is drawn of it unless
   the root's capture controller stops them (`input.rs`'s `shields_page`).
-- **A popup is placed after every batch** (`popup::sync`), whatever changed: what it measures there, an open menu costs
-  every update of the window. The room round its frame takes in what each view of the overlay draws and where its
-  transforms put it (`popup::drawn`, one walk, as on macOS), so it is measured again only once something in it changed:
-  the views lose their `measured` mark up to the overlay (`NshView::unmeasure`, from `state_mut` and as a view's parent
-  changes). The room grows in steps of 16 points and never shrinks while the popup is open, as each new one resizes its
-  surface and adds a rule to the popups' one style sheet (`popup::shadow_class`), which restyles the display.
+- **A popup is placed after every batch** (`popup::sync`, on Linux and macOS), whatever changed: what it measures there,
+  an open menu costs every update of the window. The room round its frame takes in what each view of the overlay draws
+  and where its transforms put it, so each view keeps what it was measured to draw (`nsh_core::overlay::room`). One
+  whose state changes is noted (`Mark::touch`, from `state_mut`) and compared after the batch (`room::settle`): a color
+  ends there, another area has the views above it measured again from what their other children kept. A view that comes
+  or goes has its parent measured again (`room::children_changed`). State written around `state_mut` would be missed.
+  On Linux the room grows in steps of 16 points and never shrinks while the popup is open, as each new one resizes its
+  surface and adds a rule to the popups' one style sheet (`popup::shadow_class`), which restyles the display. It ends
+  at the longer side of the display (on macOS at the screen's, side by side), past which nothing of it shows.
 - **GTK sizes a window only as it shows it, and drops the size while it is hidden**: a window maps, and may take the
   focus, a frame before it has a size (its width reads 0 until then), and showing it again need not allocate the
   root again when its size is the one it had. The main window's state reads it shown once it is sized

@@ -47,7 +47,11 @@ use std::{
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
-use nsh_core::{Bounds, NodeId, PointerEvents, Points, geometry::point};
+use nsh_core::{
+    Bounds, NodeId, PointerEvents, Points,
+    geometry::point,
+    overlay::room::{self, Area, Drawn},
+};
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
     msg_send,
@@ -83,6 +87,12 @@ thread_local! {
     static SPARES: RefCell<Vec<Spare>> = const { RefCell::new(Vec::new()) };
     /// The last [`Spare::id`] given.
     static LAST_SPARE: Cell<u64> = const { Cell::new(0) };
+    /// The views in popups whose state changed since they were last looked
+    /// at ([`settle`]).
+    static TOUCHED: RefCell<Vec<NshView>> = const { RefCell::new(Vec::new()) };
+    /// How many views were looked at for their popups' room.
+    #[cfg(test)]
+    static LOOKED: Cell<usize> = const { Cell::new(0) };
     /// See [`refocusing`].
     static REFOCUSING: Cell<bool> = const { Cell::new(false) };
 }
@@ -146,6 +156,8 @@ fn click_through(view: &NshView) -> bool {
 /// given the visible area of its window's screen, the overlays marked shown
 /// beyond their root view get a panel and those no longer marked lose it.
 pub(crate) fn sync(surface: &Surface) {
+    // Also when no popup is left to place.
+    settle();
     let mut roots = vec![surface.root.clone()];
     roots.extend(crate::window::roots(surface));
     tell_areas(surface, &roots);
@@ -480,6 +492,8 @@ fn close(popup: &Rc<Popup>, spare: bool) {
         make_first_responder(&popup.owner, Some(popup.root.ns()));
     }
     OPEN.with_borrow_mut(|o| o.retain(|p| !Rc::ptr_eq(p, popup)));
+    settle();
+    room::forget(&popup.view);
     // Back in its root view while it stays (the mark gone, overlays kept
     // in the window), or out of every view (hidden).
     if holds(&popup.host, &popup.view) {
@@ -539,7 +553,13 @@ fn drop_spares(gone: impl Fn(&Spare) -> bool) {
 /// it, the overlay's view into it.
 fn place(popup: &Popup) {
     let frame = popup.view.state().frame;
-    let [left, top, right, bottom] = margin(&popup.view);
+    let mut room = margin(&popup.view);
+    if room.iter().any(|side| *side > SHORTEST_SCREEN)
+        && let Some(screen) = popup.owner.screen()
+    {
+        room = on_screen(room, screen.frame());
+    }
+    let [left, top, right, bottom] = room;
     let area = NSRect::new(
         NSPoint::new(
             frame.origin.x.0 as f64 - left,
@@ -551,15 +571,15 @@ fn place(popup: &Popup) {
         ),
     );
     let in_window = popup.root.ns().convertRect_toView(area, None);
-    let on_screen = popup.owner.convertRectToScreen(in_window);
-    if popup.panel.frame() != on_screen {
-        popup.panel.setFrame_display(on_screen, true);
+    let to = popup.owner.convertRectToScreen(in_window);
+    if popup.panel.frame() != to {
+        popup.panel.setFrame_display(to, true);
     }
     // The host's coordinates are the root view's over the panel: the
     // overlay keeps its frame.
     popup
         .host
-        .setFrame(NSRect::new(NSPoint::new(0.0, 0.0), on_screen.size));
+        .setFrame(NSRect::new(NSPoint::new(0.0, 0.0), to.size));
     popup.host.setBoundsOrigin(area.origin);
     if !holds(&popup.host, &popup.view) {
         popup.host.addSubview(popup.view.ns());
@@ -584,106 +604,124 @@ fn is_panel(panel: &NSPanel, window: &NSWindow) -> bool {
 /// shadow), and room for motion, or more when a transform moves them further
 /// (a drag preview centred on the pointer is half its width out).
 fn margin(view: &NshView) -> [f64; 4] {
+    settle();
     let (w, h) = {
         let s = view.state();
         (s.frame.size.width.0, s.frame.size.height.0)
     };
-    let drawn = drawn(view);
-    let rest = sides(drawn.rest, w, h);
-    let [left, top, right, bottom] = drawn.moved;
+    let drawn = room::drawn(view);
+    let rest = sides(sides_of(drawn.rest), w, h);
+    let [left, top, right, bottom] = sides_of(drawn.moved);
     let moved = [-left, -top, right - w, bottom - h];
     std::array::from_fn(|i| rest[i].max((moved[i].max(0.0) as f64).ceil()))
 }
 
+/// `room` ([`margin`]) for a panel on a screen of `frame`: no more to a side
+/// than the screen is long that way. What is further from the overlay is past
+/// the screen's edge, wherever the overlay is on it, and a view a transform
+/// takes away for a while would have a panel of any size made for it.
+fn on_screen(room: [f64; 4], frame: NSRect) -> [f64; 4] {
+    let (w, h) = (frame.size.width, frame.size.height);
+    let most = [w, h, w, h];
+    std::array::from_fn(|i| room[i].min(most[i]))
+}
+
+/// No screen is shorter: only more room than this is held to the screen's
+/// ([`on_screen`]), which AppKit is not asked for otherwise.
+const SHORTEST_SCREEN: f64 = 400.0;
+
 /// The room past each side of a `w` × `h` frame for what draws over
 /// `drawn` (`[left, top, right, bottom]` in the frame's coordinates), and
 /// for motion.
-fn sides(drawn: Area, w: f32, h: f32) -> [f64; 4] {
+fn sides(drawn: [f32; 4], w: f32, h: f32) -> [f64; 4] {
     let [left, top, right, bottom] = drawn;
     [-left, -top, right - w, bottom - h].map(|past| (past.max(0.0) as f64 + MOTION_ROOM).ceil())
 }
 
-/// `[left, top, right, bottom]` in a view's coordinates.
-type Area = [f32; 4];
-
-/// `a` and `b` in one.
-fn union(a: Area, b: Area) -> Area {
-    [
-        a[0].min(b[0]),
-        a[1].min(b[1]),
-        a[2].max(b[2]),
-        a[3].max(b[3]),
-    ]
+/// `[left, top, right, bottom]` as an [`Area`], and back.
+fn area([left, top, right, bottom]: [f32; 4]) -> Area {
+    Area {
+        top: Points(top),
+        right: Points(right),
+        bottom: Points(bottom),
+        left: Points(left),
+    }
 }
 
-/// What a view and its shown views draw: their frames, out by their shadows
-/// and outlines.
-struct Drawn {
-    /// With every view at its frame.
-    rest: Area,
-    /// Where the transforms of the views in it put them.
-    moved: Area,
+fn sides_of(area: Area) -> [f32; 4] {
+    [area.left.0, area.top.0, area.right.0, area.bottom.0]
 }
 
-/// Measures what `view` draws, both ways in one walk of its views.
-fn drawn(view: &NshView) -> Drawn {
-    let (area, clips) = {
-        let s = view.state();
+/// Notes `view`, whose state changes and which a popup measured
+/// ([`room::Mark::touch`]), for [`settle`].
+pub(crate) fn touched(view: &NshView) {
+    TOUCHED.with_borrow_mut(|touched| touched.push(view.clone()));
+}
+
+/// Looks at what the views in popups that changed since the last time draw.
+fn settle() {
+    room::settle(TOUCHED.take());
+}
+
+impl room::View for NshView {
+    fn mark(&self) -> &room::Mark {
+        self.measured()
+    }
+
+    fn look(&self) -> room::Look {
+        #[cfg(test)]
+        LOOKED.set(LOOKED.get() + 1);
+        let s = self.state();
         let (w, h) = (s.frame.size.width.0, s.frame.size.height.0);
-        let mut area = [0.0, 0.0, w, h];
+        let mut own = area([0.0, 0.0, w, h]);
         let outline = s.style().outline;
         if outline.is_visible() {
             let o = (outline.offset + outline.width).0.max(0.0);
-            area = [
-                area[0].min(-o),
-                area[1].min(-o),
-                area[2].max(w + o),
-                area[3].max(h + o),
-            ];
+            own = room::union(own, area([-o, -o, w + o, h + o]));
         }
         if let Some(e) = &s.style().effects {
             for b in e.box_shadows.iter().filter(|b| !b.inset && b.is_visible()) {
                 let reach = b.spread.0 + 1.5 * b.blur.0.max(0.0);
-                area = [
-                    area[0].min(b.offset_x.0 - reach),
-                    area[1].min(b.offset_y.0 - reach),
-                    area[2].max(w + b.offset_x.0 + reach),
-                    area[3].max(h + b.offset_y.0 + reach),
+                let shadow = [
+                    b.offset_x.0 - reach,
+                    b.offset_y.0 - reach,
+                    w + b.offset_x.0 + reach,
+                    h + b.offset_y.0 + reach,
                 ];
+                own = room::union(own, area(shadow));
             }
         }
-        (area, s.clips())
-    };
-    let mut all = Drawn {
-        rest: area,
-        moved: area,
-    };
-    if clips {
-        return all;
+        room::Look {
+            own,
+            clips: s.clips(),
+            hidden: s.style().hidden,
+        }
     }
-    for child in view.child_views() {
-        let (origin, transform) = {
-            let s = child.state();
-            if s.style().hidden {
-                continue;
-            }
-            (s.frame.origin, s.transform())
-        };
-        let inner = drawn(&child);
-        let at = |[left, top, right, bottom]: Area| {
-            let (x, y) = (origin.x.0, origin.y.0);
-            [left + x, top + y, right + x, bottom + y]
-        };
-        let moved = transform.map_or(inner.moved, |m| mapped(&m, inner.moved));
-        all.rest = union(all.rest, at(inner.rest));
-        all.moved = union(all.moved, at(moved));
+
+    fn in_parent(&self, drawn: Drawn) -> Drawn {
+        let s = self.state();
+        let (x, y) = (s.frame.origin.x.0, s.frame.origin.y.0);
+        let at =
+            |[left, top, right, bottom]: [f32; 4]| area([left + x, top + y, right + x, bottom + y]);
+        let (rest, moved) = (sides_of(drawn.rest), sides_of(drawn.moved));
+        Drawn {
+            rest: at(rest),
+            moved: at(s.transform().map_or(moved, |m| mapped(&m, moved))),
+        }
     }
-    all
+
+    fn parent(&self) -> Option<Self> {
+        self.parent_view()
+    }
+
+    fn each_child(&self, f: &mut dyn FnMut(&Self)) {
+        self.child_views().iter().for_each(f);
+    }
 }
 
 /// The bounds of `area` through `m` (row vectors); `area` as it is through
 /// a perspective.
-fn mapped(m: &nsh_core::Matrix, area: Area) -> Area {
+fn mapped(m: &nsh_core::Matrix, area: [f32; 4]) -> [f32; 4] {
     let m = &m.0;
     if m[3] != 0.0 || m[7] != 0.0 {
         return area;
@@ -1691,26 +1729,118 @@ mod tests {
         assert_eq!(margin(&overlay), still);
     }
 
-    /// What measuring an open menu of many rows adds to every batch.
+    /// A menu of `rows` rows (nodes from 10), each of a label and an icon,
+    /// in a root view, with view 9 beside it: that one, the overlay, the
+    /// rows, and the root.
+    fn menu(rows: u32) -> (NshView, NshView, Vec<NshView>, NshView) {
+        // SAFETY: detached views, on this thread alone.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let root = NshView::mounted(mtm, 1, nsh_core::ViewKind::View);
+        let beside = place_in(&root, 9, [0.0, 0.0, 20.0, 20.0]);
+        let overlay = place_in(&root, 2, [30.0, 40.0, 200.0, 100.0]);
+        let rows = (0..rows).map(|i| {
+            let row = place_in(&overlay, 10 + i * 3, [0.0, i as f32 * 20.0, 200.0, 20.0]);
+            place_in(&row, 11 + i * 3, [20.0, 2.0, 150.0, 16.0]);
+            place_in(&row, 12 + i * 3, [2.0, 2.0, 16.0, 16.0]);
+            row
+        });
+        let rows = rows.collect();
+        (beside, overlay, rows, root)
+    }
+
+    /// A batch looks at the views that changed in an open popup, and where
+    /// one draws over another area now, at those above it, whose other views
+    /// keep theirs.
+    #[test]
+    fn a_popup_is_measured_again_only_where_it_changed() {
+        let (beside, overlay, rows, _root) = menu(10);
+        let looked = || {
+            LOOKED.set(0);
+            margin(&overlay);
+            let looked = LOOKED.get();
+            let kept = room::drawn(&overlay);
+            room::forget(&overlay);
+            assert_eq!(kept, room::drawn(&overlay), "as measured whole");
+            looked
+        };
+        let moved = |view: &NshView, x: f32| view.state_mut().frame.origin.x = Points(x);
+        assert_eq!(looked(), 1 + 10 * 3);
+        assert_eq!(looked(), 0, "nothing changed");
+        moved(&beside, 5.0);
+        assert_eq!(looked(), 0, "a view beside it moved");
+        rows[1].state_mut().style_box_mut().background_color = nsh_core::Color(0x3366_99ff);
+        assert_eq!(looked(), 1, "a row's color");
+        moved(&rows[1].child_views()[0], 30.0);
+        assert_eq!(looked(), 1, "it moved in its row");
+        moved(&rows[1], -30.0);
+        assert_eq!(looked(), 1, "past the overlay's edge");
+        // Which it alone reached: the overlay looks at its rows again.
+        moved(&rows[1], 0.0);
+        assert_eq!(looked(), 2, "and back");
+        rows[2].state_mut().style_box_mut().hidden = true;
+        assert_eq!(looked(), 3, "a row hid");
+        rows[2].state_mut().style_box_mut().hidden = false;
+        assert!(looked() > 0, "it shows again");
+        let more = place_in(&rows[3], 901, [0.0, 0.0, 400.0, 9.0]);
+        assert_eq!(looked(), 3, "a view more");
+        more.unparent();
+        assert_eq!(looked(), 2, "it left");
+        // Closed, its views note no change any more.
+        room::forget(&overlay);
+        moved(&rows[1], 0.0);
+        assert!(TOUCHED.with_borrow(Vec::is_empty));
+    }
+
+    #[test]
+    fn a_popups_room_ends_with_the_screen() {
+        let screen = rect(100.0, 0.0, 1440.0, 900.0);
+        let near = [60.0, 48.0, 600.0, 72.0];
+        assert_eq!(on_screen(near, screen), near);
+        assert_eq!(
+            on_screen([2000.0, 2000.0, 1440.0, 899.0], screen),
+            [1440.0, 900.0, 1440.0, 899.0]
+        );
+    }
+
+    /// What measuring an open menu of many rows adds to a batch: one that
+    /// changed a view beside it, a row's color, and where a row is.
     #[test]
     #[ignore = "a benchmark: run in release with --ignored --nocapture"]
-    fn bench_measuring_a_long_menu() {
-        for rows in [20, 200, 1000] {
-            let overlay = overlay();
-            for i in 0..rows {
-                let row = place_in(&overlay, 10 + i * 3, [0.0, i as f32 * 20.0, 200.0, 20.0]);
-                place_in(&row, 11 + i * 3, [20.0, 2.0, 150.0, 16.0]);
-                place_in(&row, 12 + i * 3, [2.0, 2.0, 16.0, 16.0]);
-            }
-            let mut times: Vec<_> = (0..200)
-                .map(|_| {
-                    let started = std::time::Instant::now();
-                    std::hint::black_box(margin(&overlay));
-                    started.elapsed()
-                })
-                .collect();
-            times.sort();
-            println!("{rows} rows: {:?}", times[times.len() / 2]);
+    fn bench_batches_beside_and_in_a_long_menu() {
+        for count in [20, 200, 1000] {
+            let (beside, overlay, rows, _root) = menu(count);
+            let row = &rows[rows.len() / 2];
+            margin(&overlay);
+            // The even ones, which take back what the odd ones do.
+            let time = |change: &dyn Fn(u32)| {
+                let mut times: Vec<_> = (0..4000)
+                    .map(|i| {
+                        change(i);
+                        let started = std::time::Instant::now();
+                        std::hint::black_box(margin(&overlay));
+                        started.elapsed()
+                    })
+                    .step_by(2)
+                    .collect();
+                times.sort();
+                times[times.len() / 2]
+            };
+            let moves =
+                |view: &NshView, i: u32| view.state_mut().frame.origin.x = Points((i % 2) as f32);
+            let beside = time(&|i| moves(&beside, i));
+            let color = time(&|i| {
+                row.state_mut().style_box_mut().background_color = nsh_core::Color(i % 2);
+            });
+            // Among the others, and back from past them all.
+            let within = time(&|i| {
+                let y = (count / 2) as f32 * 20.0 + (i % 2) as f32;
+                row.state_mut().frame.origin.y = Points(y);
+            });
+            let back = time(&|i| moves(row, i));
+            println!(
+                "{count} rows: beside {beside:?}, a row's color {color:?}, \
+                 a row moves {within:?}, back from the edge {back:?}"
+            );
         }
     }
 
