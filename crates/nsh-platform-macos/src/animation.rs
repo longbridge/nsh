@@ -12,7 +12,7 @@ use nsh_core::{
     scroll::MovedBars,
 };
 
-use crate::mount::Mounter;
+use crate::{mount::Mounter, view::Moved};
 
 /// The surface's [`Animator`], writing into this backend's views.
 #[derive(Default)]
@@ -93,7 +93,12 @@ impl UiAnimation {
                     Update::Move { redraw, .. } | Update::Restyle { redraw } => {
                         if let Update::Move { recolor, .. } = update {
                             any_moved = true;
-                            view.moved_among(&mounter.views, !recolor);
+                            let changed = if recolor {
+                                Moved::Any
+                            } else {
+                                Moved::Transform
+                            };
+                            view.moved_among(&mounter.views, changed);
                             if view.scroll_count() > 0 {
                                 bars.bound_moved(view.id());
                             }

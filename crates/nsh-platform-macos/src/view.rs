@@ -796,6 +796,16 @@ pub(crate) struct Ivars {
     weakly_held: Cell<bool>,
 }
 
+/// What changed of a view that moves ([`NshView::moved_among`]).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Moved {
+    /// Its place alone, as with the rows of a list.
+    Origin,
+    /// Its transform, maybe its place and opacity too: no color or size.
+    Transform,
+    Any,
+}
+
 /// How many scroll views a subtree has; the id of a single one, as rows
 /// mostly have, in the same room, so that finding it takes no walk.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -4813,7 +4823,7 @@ impl NshView {
         if prev > 0.0
             && zoom == 1.0
             && raster_zoom(prev) == raster_zoom(own)
-            && self.ivars().scrolls.get() == 0
+            && self.ivars().scrolls.get() == Scrolls(0)
             && self.all_children_unscaled_leaves()
         {
             self.ivars().sharpened.set(scale);
@@ -5064,25 +5074,26 @@ impl NshView {
 
     /// [`NshView::moved`] with its parent looked up in `views`, which costs
     /// less than the weak reference, for the paths that move many views.
-    /// `only` when nothing but its place or its transform changed, as with the
-    /// rows of a list: its decoration, which neither shapes, is not compared
-    /// again.
-    pub(crate) fn moved_among(&self, views: &FxHashMap<NodeId, NshView>, only: bool) {
+    /// What `changed` leaves as it was is not compared again.
+    pub(crate) fn moved_among(&self, views: &FxHashMap<NodeId, NshView>, changed: Moved) {
         crate::shader::ui_changing(self);
+        let leaf = self.is_leaf_layer();
+        let (plain, decorated, live) = {
+            let s = self.state();
+            let plain = !leaf && s.kind == ViewKind::View;
+            (plain, s.decor().is_some(), s.live.is_some())
+        };
+        let shows = !plain || live || changed != Moved::Origin;
         match self.parent_id().and_then(|id| views.get(&id)) {
-            Some(parent) => self.place_in(Some(parent)),
+            Some(parent) => self.place_in(Some(parent), shows),
             None => self.place(),
         }
-        if !self.is_leaf_layer() {
-            let (decorated, scales) = {
-                let s = self.state();
-                (s.decor().is_some(), s.live.is_some())
-            };
-            if !only || !decorated {
+        if !leaf {
+            if changed == Moved::Any || !decorated {
                 crate::decor::apply(self);
             }
             // Only a move in progress scales; what ends it puts it back.
-            if !only || scales {
+            if changed == Moved::Any || live {
                 self.scale_content();
             }
         }
@@ -5240,10 +5251,12 @@ impl NshView {
     /// Places the view at its frame (with its parent's mirroring and its
     /// shift) and sets its layer's transform, opacity and visibility.
     pub(crate) fn place(&self) {
-        self.place_in(self.parent_view().as_ref());
+        self.place_in(self.parent_view().as_ref(), true);
     }
 
-    fn place_in(&self, parent: Option<&NshView>) {
+    /// [`NshView::place`] with its parent at hand; without `shows` its opacity
+    /// and visibility are as they were last placed.
+    fn place_in(&self, parent: Option<&NshView>, shows: bool) {
         let rect = self.placed_rect_in(parent);
         self.ivars().layer_shifted.set(false);
         let leaf = self.is_leaf_layer();
@@ -5293,7 +5306,7 @@ impl NshView {
                 }
             }
         }
-        self.set_layer_geometry();
+        self.place_layer(shows);
     }
 
     /// Shows its shift (a sticky cell's) by its layer's position alone,
@@ -5382,6 +5395,13 @@ impl NshView {
     /// layer-backed view's anchor, position and transform when it moves the
     /// view or attaches it: this runs again after each.
     fn set_layer_geometry(&self) {
+        self.place_layer(true);
+    }
+
+    /// [`NshView::set_layer_geometry`]. Without `shows`, only its
+    /// frame's origin changed since it was last placed: AppKit leaves the
+    /// opacity and visibility of a view it moves as they are.
+    fn place_layer(&self, shows: bool) {
         if let Some(b) = &*self.ivars().cell_box.borrow() {
             let size = self.view_frame().size;
             if b.bounds().size != size {
@@ -5426,19 +5446,17 @@ impl NshView {
             }
             return;
         };
-        let (transform, opacity, hidden) = {
+        let (transform, shown) = {
             // AppKit may attach the view while its state is being changed
             // (mounting): that change places it again.
             let Ok(s) = self.0.ivars().state.try_borrow() else {
                 return;
             };
-            (
-                s.transform(),
-                s.opacity(),
-                // A hidden NSView (a screen under the top one) keeps its
-                // layer hidden too.
-                s.style().hidden || crate::decor::backface_away(&s) || self.ns().isHidden(),
-            )
+            // A hidden NSView (a screen under the top one) keeps its layer
+            // hidden too.
+            let hidden =
+                || s.style().hidden || crate::decor::backface_away(&s) || self.ns().isHidden();
+            (s.transform(), shows.then(|| (s.opacity(), hidden())))
         };
         // Each place writes them again, mostly to the same values: only
         // changes are written, as each write is a property Core Animation
@@ -5451,6 +5469,10 @@ impl NshView {
         if layer.position() != origin {
             layer.setPosition(origin);
         }
+        // AppKit gives a layer no transform but the identity.
+        if !shows && transform.is_none() {
+            return;
+        }
         let before = layer.transform();
         let t = transform.as_ref().map_or(IDENTITY, ca_transform);
         // Unrelated spinners must not rescan a long list's deferred rows.
@@ -5461,12 +5483,14 @@ impl NshView {
         if before != t {
             layer.setTransform(t);
         }
-        let opacity = opacity.clamp(0.0, 1.0);
-        if layer.opacity() != opacity {
-            layer.setOpacity(opacity);
-        }
-        if layer.isHidden() != hidden {
-            layer.setHidden(hidden);
+        if let Some((opacity, hidden)) = shown {
+            let opacity = opacity.clamp(0.0, 1.0);
+            if layer.opacity() != opacity {
+                layer.setOpacity(opacity);
+            }
+            if layer.isHidden() != hidden {
+                layer.setHidden(hidden);
+            }
         }
         if self.is_leaf_layer()
             && self

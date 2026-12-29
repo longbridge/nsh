@@ -14,7 +14,11 @@ use nsh_core::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::{sight::Sights, surface::Surface, view::NshView};
+use crate::{
+    sight::Sights,
+    surface::Surface,
+    view::{Moved, NshView},
+};
 
 /// The views of a surface.
 pub(crate) struct Mounter {
@@ -1062,7 +1066,12 @@ impl Mounter {
                     }
                     crate::sight::moved();
                 } else {
-                    view.moved_among(&self.views, old.size == frame.size);
+                    let changed = if old.size == frame.size {
+                        Moved::Origin
+                    } else {
+                        Moved::Any
+                    };
+                    view.moved_among(&self.views, changed);
                 }
                 crate::transition::frame_changed(
                     surface,
