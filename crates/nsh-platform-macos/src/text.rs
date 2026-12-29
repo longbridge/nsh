@@ -9863,9 +9863,9 @@ mod frame_measure {
                     assert_eq!(size.height.0, height, "{at}");
                     // In the measured frame, and typeset again.
                     for _ in 0..2 {
-                        let laid = lay_out(&p, Size::new(Points(130.0), size.height));
+                        let laid = lay_out(p.as_core(), Size::new(Points(130.0), size.height));
                         assert_eq!(laid.lines.len(), shown, "{at}");
-                        *p.typesetting.lock().unwrap() = Typesetting::default();
+                        *p.as_core().typesetting.lock().unwrap() = Typesetting::default();
                     }
                 }
             }
