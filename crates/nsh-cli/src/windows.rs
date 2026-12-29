@@ -407,6 +407,11 @@ fn installer(
     let arch = crate::msix::arch(&paths.exe).unwrap_or("x64");
     let script = inno_script(&InnoApp {
         name,
+        publisher: config
+            .windows
+            .publisher_display_name
+            .as_deref()
+            .unwrap_or(name),
         id,
         version,
         // Relative to the script, which Inno Setup resolves from its own
@@ -533,6 +538,8 @@ fn esc(value: &str) -> String {
 /// What the installer script is made of.
 struct InnoApp<'a> {
     name: &'a str,
+    /// Who publishes the app, as Settings › Apps shows it.
+    publisher: &'a str,
     id: &'a str,
     version: &'a str,
     /// The packaged directory, relative to the script, installed as is.
@@ -563,6 +570,12 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     s.push_str(&format!("AppName={name}\n"));
     s.push_str(&format!("AppVersion={}\n", esc(app.version)));
     s.push_str(&format!("AppVerName={name} {}\n", esc(app.version)));
+    // Company names have quotes (`ООО "Ромашка"`). A directive keeps those in
+    // its value as they are and loses only a pair around the whole.
+    s.push_str(&format!(
+        "AppPublisher=\"{}\"\n",
+        app.publisher.replace('{', "{{")
+    ));
     s.push_str(&format!("DefaultDirName={{autopf}}\\{dir_name}\n"));
     s.push_str(&format!("DefaultGroupName={dir_name}\n"));
     s.push_str("DisableProgramGroupPage=yes\n");
@@ -1329,6 +1342,7 @@ mod tests {
     fn installer_scripts_install_per_user_and_upgrade_by_id() {
         let script = inno_script(&InnoApp {
             name: "Hopper {Lab}",
+            publisher: r#"Example "Lab" {Inc}"#,
             id: "com.example.hopper",
             version: "1.2.0",
             source: "Hopper {Lab}",
@@ -1340,6 +1354,7 @@ mod tests {
         });
         assert!(script.contains("AppId=com.example.hopper\n"));
         assert!(script.contains("AppName=Hopper {{Lab}\n"));
+        assert!(script.contains("AppPublisher=\"Example \"Lab\" {{Inc}\"\n"));
         assert!(script.contains("PrivilegesRequired=lowest\n"));
         assert!(script.contains(r"DefaultDirName={autopf}\Hopper {{Lab}"));
         assert!(script.contains(r#"Source: "Hopper {{Lab}\*""#));
@@ -1354,6 +1369,7 @@ mod tests {
     fn installer_scripts_emit_arm64_for_arm64_executables() {
         let script = inno_script(&InnoApp {
             name: "Hopper",
+            publisher: "Example",
             id: "com.example.hopper",
             version: "1.0.0",
             source: "Hopper",
@@ -1372,6 +1388,7 @@ mod tests {
     fn installer_scripts_keep_the_display_name_and_use_the_output_stem() {
         let script = inno_script(&InnoApp {
             name: "My?App",
+            publisher: "Example",
             id: "com.example.myapp",
             version: "1.0.0",
             source: "MyApp",
@@ -1427,6 +1444,7 @@ mod tests {
     fn installer_scripts_delete_stale_optional_files_before_installing() {
         let script = inno_script(&InnoApp {
             name: "Hopper",
+            publisher: "Example",
             id: "com.example.hopper",
             version: "1.0.0",
             source: "Hopper",
@@ -1510,6 +1528,7 @@ mod tests {
         }
         let script = inno_script(&InnoApp {
             name: "Hopper",
+            publisher: "Example",
             id: "com.example.hopper",
             version: "1.0.0",
             source: "Hopper",
@@ -1526,6 +1545,7 @@ mod tests {
     fn uninstalling_removes_the_notification_registration() {
         let script = inno_script(&InnoApp {
             name: "Hopper",
+            publisher: "Example",
             id: "com.example.o'hare",
             version: "1.0.0",
             source: "Hopper",
@@ -1554,6 +1574,7 @@ mod tests {
     fn uninstalling_removes_the_login_item_that_starts_this_installation() {
         let script = inno_script(&InnoApp {
             name: "O'Hare {Lab}",
+            publisher: "Example",
             id: "com.example.o'hare",
             version: "1.0.0",
             source: "O'Hare {Lab}",

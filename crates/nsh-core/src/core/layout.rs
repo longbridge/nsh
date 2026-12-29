@@ -1001,6 +1001,18 @@ impl<M: TextEngine> Core<M> {
         if found.len() < 2 {
             return;
         }
+        if self.text_engine.stopping() {
+            // One empty text for the batch: a call to the platform for each
+            // adds up.
+            let empty = Rc::new(self.text_engine.prepare(&AttributedText::default()));
+            for (node, _) in found {
+                if let Some(LeafContext::Text(t)) = self.layout.get_node_context_mut(node) {
+                    t.prepared = Some(empty.clone());
+                    self.measure_cache.record_prepared(node);
+                }
+            }
+            return;
+        }
         if found.len() < MIN_BATCH {
             let heavy_bytes: usize = found
                 .iter()
