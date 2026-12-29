@@ -9653,14 +9653,19 @@ mod tests {
         input.send(EM_SETSEL, 0, 2);
         assert!(input.with_editor(Editor::has_notes).unwrap());
         assert!(open(&surface, &view));
-        let events: Vec<_> = surface
-            .take_events()
-            .into_iter()
-            .filter(|(id, _, _)| *id == view.id())
-            .map(|(_, kind, _)| kind)
-            .collect();
+        let mut events = surface.take_events();
+        events.retain(|(id, _, _)| *id == view.id());
         stopped(&surface);
-        assert_eq!(events, [EventKind::SelectionChange, EventKind::ContextMenu]);
+
+        let [
+            (_, EventKind::SelectionChange, EventPayload::Map(range)),
+            (_, EventKind::ContextMenu, _),
+        ] = events.as_slice()
+        else {
+            panic!("expected SelectionChange before ContextMenu, got {events:?}");
+        };
+        assert!(range.contains(&("start", PayloadValue::Number(0.0))));
+        assert!(range.contains(&("end", PayloadValue::Number(2.0))));
     }
 
     #[test]
