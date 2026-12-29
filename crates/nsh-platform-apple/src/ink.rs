@@ -16,8 +16,8 @@ use objc2_core_foundation::{
     CGPoint, CGRect,
 };
 use objc2_core_text::{
-    CTFont, CTFontOrientation, CTLine, CTLineBoundsOptions, CTRun, CTRunStatus,
-    kCTFontAttributeName, kCTRunDelegateAttributeName,
+    CTFont, CTFontOrientation, CTFontSymbolicTraits, CTLine, CTLineBoundsOptions, CTRun,
+    CTRunStatus, kCTFontAttributeName, kCTRunDelegateAttributeName,
 };
 use rustc_hash::FxHashMap;
 
@@ -227,6 +227,16 @@ impl InkDescents {
                     indices = index_buffer.as_ptr();
                 }
                 let size = font.size();
+                // A picture (an emoji) drawn at another size blurs over its
+                // edge.
+                let edge = if font
+                    .symbolic_traits()
+                    .contains(CTFontSymbolicTraits::TraitColorGlyphs)
+                {
+                    1.0 / scale
+                } else {
+                    0.0
+                };
                 let font = self.font(&font);
                 let mut known = lock(&font.glyphs);
                 for k in 0..count as usize {
@@ -244,7 +254,7 @@ impl InkDescents {
                         known.insert(glyph, ink[0]);
                         ink[0]
                     });
-                    most = most.max(baseline + f64::from(ink));
+                    most = most.max(baseline + f64::from(ink) + edge);
                 }
             }
         }
@@ -293,7 +303,7 @@ const HEAVIEST: u16 = 700;
 /// font and those it falls back to, which reach `descent` and are `size` at
 /// most: their descent, which holds the glyphs of Latin, Chinese, Japanese and
 /// Korean text, or a quarter of the size for an emoji, which the system draws
-/// larger in small text. Glyphs of other scripts can pass it (Thai's lower
+/// larger in small text, and a blurred edge. Glyphs of other scripts can pass it (Thai's lower
 /// vowels, `ģ`, a box drawing line), by less than the font's size.
 fn glyph_reach(text: &str, descent: CGFloat, size: CGFloat) -> CGFloat {
     let within = |c: char| {
@@ -321,7 +331,7 @@ fn glyph_reach(text: &str, descent: CGFloat, size: CGFloat) -> CGFloat {
     if text.is_ascii() || text.chars().all(within) {
         descent
     } else if text.chars().all(|c| within(c) || emoji(c)) {
-        descent.max(size / 4.0)
+        descent.max(size / 4.0 + 1.0)
     } else {
         descent.max(size)
     }
@@ -487,8 +497,9 @@ impl FixedLine {
             // Never 0, which says that no line needs a look.
             Some(known) => Reach {
                 past: known.max(CGFloat::MIN_POSITIVE),
-                // A cut line's glyphs may not tell their characters.
-                known: text.max_lines == 0,
+                // A cut line's glyphs may not tell their characters, and ASCII
+                // ones are as fast to look at.
+                known: text.max_lines == 0 && !ascii,
             },
             None => unknown(reach),
         }
@@ -540,8 +551,7 @@ pub fn ink_overhang<'a>(
     scale: CGFloat,
     inks: &InkDescents,
 ) -> CGFloat {
-    // SAFETY: a valid string.
-    let text = reach.known.then(|| unsafe { text.string() }).flatten();
+    let text = reach.known.then(|| text.string()).flatten();
     // Where the next line starts in `text`, as long as they follow each other:
     // one cut by its box may be made of another string.
     let mut next = 0;
@@ -901,7 +911,7 @@ mod tests {
             assert_eq!(glyph_reach(text, 3.4, 16.0), 3.4, "{text}");
         }
         for text in ["👨‍👩‍👧🇨🇳", "Hi 😀"] {
-            assert_eq!(glyph_reach(text, 3.4, 16.0), 4.0, "{text}");
+            assert_eq!(glyph_reach(text, 3.4, 16.0), 5.0, "{text}");
         }
         for text in ["ç", "Ģ", "ผู้", "عيج", "│"] {
             assert_eq!(glyph_reach(text, 3.4, 16.0), 16.0, "{text}");
