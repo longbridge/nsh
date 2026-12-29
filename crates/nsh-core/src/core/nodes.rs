@@ -498,8 +498,8 @@ impl<M: TextEngine> Core<M> {
             let next = siblings.get(i + 1).map(|&c| self.nodes[c as usize].id);
             (self.nodes[parent as usize].id, next)
         });
-        if !in_place && made.is_some() {
-            self.unmake(id);
+        if !in_place && let Some(made) = made {
+            self.unmake(id, made);
         }
         if !in_place && parent != NO_KEY {
             self.unlink_placement(key);
@@ -605,8 +605,8 @@ impl<M: TextEngine> Core<M> {
                     child: id,
                     before,
                 });
-            } else if made.is_some() {
-                self.unmake(id);
+            } else if let Some(made) = made {
+                self.unmake(id, made);
             }
         } else if let Some((parent, before)) = at {
             let _ = self.insert(parent, id, before);
@@ -687,23 +687,24 @@ impl<M: TextEngine> Core<M> {
             (from..)
                 .zip(&self.mount[from..])
                 .filter_map(|(at, m)| match m {
-                    MountItem::Create { id, .. } => Some((*id, at)),
+                    MountItem::Create { id, .. } => Some((*id, at as u32)),
                     _ => None,
                 }),
         );
         retags.seen = self.mount.len();
-        let made = retags.made.get(&id).copied();
+        let made = retags.made.get(&id).map(|&at| at as usize);
         self.retagging(self.mount.len() - from);
         made
     }
 
     /// The `Create` and `Insert` made view `id` has so far go, with the
     /// others' in one pass ([`Self::drop_retagged`]).
-    fn unmake(&mut self, id: NodeId) {
+    fn unmake(&mut self, id: NodeId, made: usize) {
         let then = self.mount.len();
         let retags = self.retags.get_or_insert_default();
         retags.made.remove(&id);
         retags.unmade.insert(id, then);
+        retags.gone.push(made as u32);
     }
 
     /// Drops the `Create` and `Insert` items of the views unmade
@@ -718,16 +719,20 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         let unmade = std::mem::take(&mut retags.unmade);
+        let mut gone = std::mem::take(&mut retags.gone);
+        gone.sort_unstable();
+        let mut gone = gone.into_iter().peekable();
         let goes = |id: NodeId, i: usize| unmade.get(&id).is_some_and(|&then| i < then);
         self.put_below_there(&goes);
         let mut at = 0;
         self.mount.retain(|m| {
             let i = at;
             at += 1;
-            let (MountItem::Create { id, .. } | MountItem::Insert { child: id, .. }) = m else {
-                return true;
-            };
-            !goes(*id, i)
+            match m {
+                MountItem::Create { .. } => gone.next_if_eq(&(i as u32)).is_none(),
+                MountItem::Insert { child, .. } => !goes(*child, i),
+                _ => true,
+            }
         });
         // The items that stay moved: they are looked at again.
         let retags = self.retags.get_or_insert_default();

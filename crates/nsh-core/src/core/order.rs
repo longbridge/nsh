@@ -245,6 +245,10 @@ impl<M: TextEngine> Core<M> {
                 && goes(b, i)
                 && !goes(child, i)
             {
+                if self.is_last_there(parent, child) {
+                    self.set_before(i, None);
+                    continue;
+                }
                 last = Some(parent);
                 if parents.insert(parent)
                     && let Ok(key) = self.key(parent)
@@ -310,6 +314,24 @@ impl<M: TextEngine> Core<M> {
                 siblings.take_out(at);
             }
         }
+    }
+
+    /// Whether no made view stands after `child` in `parent`, found without
+    /// looking at the siblings: as the text before a tooltip in a row, it is
+    /// put last, whatever was there at its item.
+    fn is_last_there(&mut self, parent: NodeId, child: NodeId) -> bool {
+        let (Ok(parent), Ok(child)) = (self.key(parent), self.key(child)) else {
+            return false;
+        };
+        self.flush_detached_node(parent);
+        let node = &self.nodes[parent as usize];
+        parent != self.root
+            && node.kind != Kind::Modal
+            && node.list.is_none()
+            && !node.has_ranked_children()
+            && (node.created_end as usize)
+                .checked_sub(1)
+                .is_some_and(|at| node.children.get(at) == Some(&child))
     }
 
     /// Mount item `i`, an insert, puts its view below `below`.

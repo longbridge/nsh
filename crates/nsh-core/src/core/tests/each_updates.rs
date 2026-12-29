@@ -1562,6 +1562,36 @@ fn many_component_roots_toggled_at_once_find_their_places_in_one_pass() {
     }
 }
 
+/// Rows of a [`Tip`], a [`ParentList`] and a text, [`MANY`] of them.
+#[component]
+fn ListRows() -> impl IntoElement {
+    view().children((0..MANY.with(Cell::get)).map(|_| {
+        Holder::element(HolderProps {
+            children: Children::default(),
+        })
+        .child(Tip::element(TipProps {}))
+        .child(ParentList::element(()))
+        .child(text("text"))
+    }))
+}
+
+/// A list that takes its parent's viewport as it mounts leaves what tips
+/// before it left behind for the end of the round, not a pass for each list.
+#[test]
+fn many_lists_in_their_parents_viewport_mount_after_tips_in_one_pass() {
+    let work = |many: usize| {
+        MANY.with(|m| m.set(many));
+        let mut c = core();
+        c.mount_root(&Root::new::<ListRows>(|| ()));
+        let batch = c.commit().expect("a batch");
+        mounted_in_tree_order(&c, &batch);
+        c.components.retag_work.get()
+    };
+    let (few, many) = (work(50), work(200));
+    // Four times the rows: about four times the work.
+    assert!(many <= 5 * few, "{few} for 50 rows, {many} for 200");
+}
+
 /// More [`Rooted`]s in a list's row than a turn makes views.
 #[component]
 fn LongRow() -> impl IntoElement {

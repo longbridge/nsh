@@ -2213,13 +2213,15 @@ impl ApplyError {
 #[derive(Default)]
 struct Retags {
     /// The views whose `Create` is among the items looked at, and where.
-    made: rustc_hash::FxHashMap<NodeId, usize>,
+    made: rustc_hash::FxHashMap<NodeId, u32>,
     /// The items looked at.
     seen: usize,
     /// The views that took another kind and left their place, or wait to be
     /// made again, with the number of items then: their `Create` and
     /// `Insert` before that go.
     unmade: rustc_hash::FxHashMap<NodeId, usize>,
+    /// Where the `Create`s that go are.
+    gone: Vec<u32>,
     /// Last `(parent, pos)` looked up during in-place retags: sequential
     /// sibling retags find their index in O(1) without allocating a map.
     last_pos: Option<(Key, usize)>,
