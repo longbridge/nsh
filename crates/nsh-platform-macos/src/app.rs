@@ -1547,6 +1547,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     options.notifications = true;
     options.handoff |= nsh_platform_apple::handoff::declared();
     let mtm = MainThreadMarker::new().expect("run_app must be called on the main thread");
+    nsh_platform_apple::http_store::guard_shared_cache();
     if options.headless {
         options.background = true;
         nsh_platform_apple::headless::enable(mtm);
