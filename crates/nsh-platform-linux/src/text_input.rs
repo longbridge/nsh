@@ -3740,7 +3740,9 @@ mod tests {
             assert!(crate::gtk_test::wait_until(
                 || adjustment.page_size() == 40.0
             ));
-            assert_eq!(adjustment.value(), 0.0);
+            // A scroll that a frame had begun can leave a fraction of a pixel.
+            let top = |value: f64| value < 1.0;
+            assert!(top(adjustment.value()), "{}", adjustment.value());
 
             // The box is as high as it gets.
             buffer.set_text("one\ntwo\nthree");
@@ -3748,7 +3750,7 @@ mod tests {
             assert!(crate::gtk_test::wait_until(|| adjustment.upper() == 60.0));
             scroll();
             area.place(40.0);
-            assert_eq!(adjustment.value(), 0.0, "it starts at the top");
+            assert!(top(adjustment.value()), "{}", adjustment.value());
             assert!(crate::gtk_test::wait_until(|| adjustment.value() > 15.0));
             settings.set_gtk_enable_animations(animated);
             window.destroy();
