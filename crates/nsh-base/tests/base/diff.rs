@@ -4294,7 +4294,7 @@ fn a_culled_diff_numbers_every_line_it_scrolls_to() {
     );
 }
 
-#[derive(Clone, Default, PartialEq, Props)]
+#[derive(Clone, PartialEq, Props)]
 struct StopsProps {
     patch: Option<SharedString>,
 }
@@ -4325,7 +4325,7 @@ fn Stops(props: StopsProps) -> impl IntoElement {
 
 /// The presses of Tab from the top until the view after the diff has the
 /// focus, and the labels of the diff's buttons.
-fn stops(props: StopsProps, shown: &str) -> (usize, Vec<String>) {
+fn tab_stops(props: StopsProps, shown: &str) -> (usize, Vec<String>) {
     let mut config = EngineConfig {
         viewport: Size::new(px(900.0), px(900.0)),
         ..EngineConfig::new(nsh_testing::windowed_root_with::<Stops>(move || {
@@ -4359,7 +4359,7 @@ fn stops(props: StopsProps, shown: &str) -> (usize, Vec<String>) {
 /// (#8659).
 #[test]
 fn the_marks_of_hidden_lines_are_the_only_stops_and_have_names() {
-    let (presses, buttons) = stops(StopsProps::default(), "line ten");
+    let (presses, buttons) = tab_stops(StopsProps::default(), "line ten");
     assert_eq!(buttons, ["Show 6 hidden lines", "Show 7 hidden lines"]);
     assert_eq!(presses, 3, "the two marks, then the view after the diff");
 }
@@ -4370,7 +4370,7 @@ fn the_marks_of_hidden_lines_are_the_only_stops_and_have_names() {
 fn a_patchs_hunk_headers_are_no_stops() {
     let patch = "--- a/a\n+++ b/a\n@@ -10,2 +10,2 @@ fn main() {\n a\n-b\n+c\n";
     let patch = Some(patch.into());
-    let (presses, buttons) = stops(StopsProps { patch }, "fn main() {");
+    let (presses, buttons) = tab_stops(StopsProps { patch }, "fn main() {");
     assert!(buttons.is_empty(), "{buttons:?}");
     assert_eq!(presses, 1);
 }
