@@ -12909,6 +12909,55 @@ test("another link, or one drawn as another element, has a new element; the link
   });
 });
 
+test("a link keeps its element as links come and go before it", () => {
+  drawnText(({ draw, links }) => {
+    const words = { 9: "first", 10: "guide", 11: "notes" };
+    // Each link in a run of its own, named by its place among the links.
+    const drawn = (...nodes) => {
+      draw(nodes.map((node, i) => [i * 50, 0, words[node], 1, i * 5, [[0, 5, i]]]), nodes.map((node) => [node, ["onPress"], 1]));
+      assert.deepEqual(links().map((part) => [part._link.node, part.textContent]), nodes.map((node) => [node, words[node]]));
+      return links();
+    };
+    const [guide, notes] = drawn(10, 11);
+    const more = drawn(9, 10, 11);
+    assert.ok(more[1] === guide && more[2] === notes, "after a new link");
+    const [last] = drawn(11);
+    assert.ok(last === notes, "after links that went");
+  });
+});
+
+test("a run whose links hold other characters is drawn as a new text is", () => {
+  const link = (node) => [node, ["onPress"], 1, `https://example.com/${node}`];
+  const run = (text, parts, join = 0) => [0, 0, text, 0, 0, parts, null, null, false, null, join];
+  const base = [run("one two six", [[0, 3, 0], [4, 7, 1]])];
+  /** What a text shows once it was drawn as each of `runs`. */
+  const shown = (...drawings) => {
+    let page;
+    drawnText(({ text, draw }) => {
+      for (const runs of drawings) draw(runs, [link(10), link(11)]);
+      const read = (node) => node.nodeType === 3 ? node.data
+        : [node.localName, node._link?.node ?? null, node.getAttribute("href"), ...node.childNodes.map(read)];
+      page = text.childNodes.map(read);
+    });
+    return page;
+  };
+  for (const [what, runs] of Object.entries({
+    "the words beside its links": [run("one two ten", [[0, 3, 0], [4, 7, 1]])],
+    "where a link starts": [run("one two six", [[1, 3, 0], [4, 7, 1]])],
+    "where a link ends": [run("one two six", [[0, 3, 0], [4, 6, 1]])],
+    "which link it is": [run("one two six", [[0, 3, 1], [4, 7, 0]])],
+    "fewer links": [run("one two six", [[0, 3, 0]])],
+    "more links": [run("one two six", [[0, 3, 0], [4, 7, 1], [8, 11, 1]])],
+    "none": [run("one two six", null)],
+    "a line more, with a link": [...base, run("ten more", [[0, 3, 1]])],
+    "joined to the run before it": [run("one two six", [[0, 3, 0], [4, 7, 1]], 1)],
+  })) {
+    assert.notDeepEqual(shown(runs), shown(base), what);
+    assert.deepEqual(shown(base, runs), shown(runs), what);
+    assert.deepEqual(shown(runs, base), shown(base), `${what}, and back`);
+  }
+});
+
 test("a link's kept element has what the link says now", () => {
   const whole = [[0, 0, "the guide, notes", 0, 0, [[0, 9, 0], [11, 16, 1]]]];
   const split = [[0, 0, "the guide", 1, 0, [[0, 9, 0]]], [60, 0, ", notes", 0, 9, [[2, 7, 1]]]];
@@ -15391,8 +15440,8 @@ test("cursive edge joiners wrap DOM runs and links while keeping aria-label and 
     "قطار",
     [[0, 2, 0], [2, 4, 1]],
     [
-      { node: 20, events: new Set(["onPress"]), address: "https://site.test/a" },
-      { node: 21, events: new Set(["onPress"]), address: null },
+      { node: 20, events: new Set(["onPress"]), presses: true, address: "https://site.test/a" },
+      { node: 21, events: new Set(["onPress"]), presses: true, address: null },
     ],
     3,
   );
@@ -15408,7 +15457,7 @@ test("cursive edge joiners wrap DOM runs and links while keeping aria-label and 
     runMidLink,
     "قطار",
     [[1, 3, 0]],
-    [{ node: 22, events: new Set(["onPress"]), address: "https://site.test/b" }],
+    [{ node: 22, events: new Set(["onPress"]), presses: true, address: "https://site.test/b" }],
     3,
   );
   assert.equal(runMidLink.textContent, "\u200dقطار\u200d");
