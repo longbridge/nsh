@@ -225,8 +225,9 @@ define_class!(
 
         #[unsafe(method(supportedInterfaceOrientations))]
         fn supported_interface_orientations(&self) -> UIInterfaceOrientationMask {
-            // UIKit raises an exception when the app declares none of the
-            // orientations returned: such a setting changes nothing.
+            // UIKit's documentation says it raises an exception when the app
+            // declares none of the orientations returned (iOS 27.0 ignores
+            // them): such a setting changes nothing.
             if let Some(mask) = crate::system::page_orientations()
                 && mask.intersects(
                     UIApplication::sharedApplication(self.mtm())
