@@ -1406,6 +1406,14 @@ Things that were found the hard way. Read the section of the area you change bef
   AppKit deliver its drags, as GPUI's `start_window_move` does.
   Non-activating panels move this way too, with another app in front as well (macOS 27.2), also when `isMovable` is
   false. Above the menu bar's level (`aboveDock`) the window server lets any window go over the menu bar.
+- **`performWindowDragWithEvent:` drags from where the pointer is when it is called**, not from the location of the
+  event it is given (macOS 27.0): with the main thread busy for 350 ms at the press, a window stayed 107 pt behind a
+  200 pt drag to its end (#8527). `chrome::catch_up_with_pointer` first moves the window by what the pointer covered
+  since the press, less the slop and what the menu bar cuts off. That move must not be flushed before the native drag,
+  which would then start from the old place again, and a pointer that never moves again leaves the window back at its
+  old place on the release (`chrome::LateDrag`). `NSEvent::mouseLocation()` is where the pointer is now, not where the
+  press went down, so a drag that takes it as its start (`input::resize_window` did) loses the same distance
+  (`input::ScreenPress`).
 
 - **A view's display link follows the window to another screen but keeps the frame rates it was asked for**: one
   resumed while the window was on a 60 Hz screen (range 60–60) and kept running by a looping animation or the
