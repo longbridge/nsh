@@ -764,6 +764,34 @@ fn a_slide_that_rests_with_the_last_stays_when_the_scroll_arrives() {
     }
 }
 
+/// Once the scroll to the last slide arrived, End has nowhere to go, and a
+/// slide added before it keeps it in place, at once.
+#[test]
+fn the_last_slide_stays_for_end_and_as_slides_are_added() {
+    let mut app = start(
+        HarnessProps {
+            per_view: 3,
+            ..HarnessProps::default()
+        },
+        false,
+    );
+    let content = content_of(&app.take());
+    app.press_button("Go to 5");
+    app.wait_for("text:index:4").unwrap();
+    rest(&mut app, content, 200.0);
+    app.press_key("tab").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("end").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    app.wait_for("text:index:4").unwrap();
+    app.wait_for("text:changes:1").unwrap();
+    app.take();
+    app.press("text:Prepend").unwrap();
+    app.wait_for("text:Slide 6").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    assert_eq!(scrolls(&app.take()), [(300.0, false)]);
+}
+
 /// An app that keeps its slide among those hears of the swipe away only:
 /// not of the spring back, nor of a drag back that was on when it answered.
 #[test]
