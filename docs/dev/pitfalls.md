@@ -905,7 +905,12 @@ Things that were found the hard way. Read the section of the area you change bef
   ends itself, so a blur over a `<Scroll>` that recorded it into the picture snapped a held drag past the top back
   on every frame (#7323). `ScrollBox`'s scroll views draw into a backdrop's picture without their edge effects
   (`ScrollBox.drawWithoutEdgeEffects`): the blur shows the rows unstretched, and the stretch stays on screen.
-  `tests/scroll-stretch-backdrop/run.py` checks it on a device or emulator (API 31+).
+  `tests/scroll-stretch-backdrop/run.py` checks it on a device or emulator (API 31+). Drawing a scroll view into a
+  backdrop's software picture also invokes `computeScroll()` from `View.draw` once per backdrop layer before the
+  frame's real draw, advancing `OverScroller` multiple times per VSync (and multiplying fling speed or causing
+  large single-frame jumps on OEM scrollers that step per `computeScrollOffset()` call). `ScrollBox`'s `VScroll`,
+  `HScroll` and `ZScroll` return early from `computeScroll()` while `Backdrop.recording` is true
+  (`ScrollBox.recordingBackdrop`).
 - **Android, covered `StackBox` screens and pop transitions**: HWUI drops the display list of a RenderNode no longer
   drawn, and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible`
   calls `invalidateSelf`. `Decor.setVisible` does not invalidate (#519), and `StackBox` slides both screens as

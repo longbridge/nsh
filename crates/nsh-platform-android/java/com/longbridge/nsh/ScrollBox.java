@@ -548,13 +548,22 @@ final class ScrollBox extends FrameLayout implements Node {
     }
 
     /**
+     * Whether a backdrop is recording the window ({@link Backdrop#recording}). A recording draws this view
+     * before the frame's own draw; stepping {@code computeScroll()} during it would advance a fling once per
+     * backdrop layer in the same frame and mutate scroll offsets mid-pre-draw.
+     */
+    private static boolean recordingBackdrop() {
+        // Backdrop needs API 31; checking first keeps older systems from loading it.
+        return Build.VERSION.SDK_INT >= 31 && Backdrop.recording;
+    }
+
+    /**
      * Whether `canvas` is a backdrop's picture ({@link Backdrop#recording} in software). Android 12's stretch
      * ({@link android.widget.EdgeEffect}) draws only into a render node's canvas: drawn anywhere else it ends
      * itself, so a blur over the scroll view recording it each frame would snap a held overscroll back (#7323).
      */
     private static boolean inPicture(Canvas canvas) {
-        // Backdrop needs API 31; checking first keeps older systems from loading it.
-        return Build.VERSION.SDK_INT >= 31 && Backdrop.recording && !canvas.isHardwareAccelerated();
+        return recordingBackdrop() && !canvas.isHardwareAccelerated();
     }
 
     /**
@@ -822,6 +831,9 @@ final class ScrollBox extends FrameLayout implements Node {
         private float sheetDownX, sheetDownY, sheetStartY, sheetDragY, sheetVelocity;
         private boolean sheetScrollStarted, sheetMoved, sheetTookTail;
 
+        /** {@link #computeScroll} was skipped for a backdrop recording and must run on the frame's own draw. */
+        private boolean deferredScroll;
+
         VScroll(Context context) {
             super(context);
             glide = new Glide(context);
@@ -977,6 +989,10 @@ final class ScrollBox extends FrameLayout implements Node {
 
         @Override
         public void computeScroll() {
+            if (recordingBackdrop()) {
+                if (glide.running() || isDirty()) deferredScroll = true;
+                return;
+            }
             super.computeScroll();
             int y = glide.step(getScrollY());
             if (y != Integer.MIN_VALUE) {
@@ -1016,6 +1032,10 @@ final class ScrollBox extends FrameLayout implements Node {
                 super.draw(canvas);
                 drawing = false;
             }
+            if (deferredScroll) {
+                deferredScroll = false;
+                invalidate();
+            }
             frames++;
         }
 
@@ -1043,6 +1063,8 @@ final class ScrollBox extends FrameLayout implements Node {
     private final class HScroll extends HorizontalScrollView {
         /** Its flings ({@link Glide}). */
         final Glide glide;
+        /** {@link #computeScroll} was skipped for a backdrop recording and must run on the frame's own draw. */
+        private boolean deferredScroll;
 
         HScroll(Context context) {
             super(context);
@@ -1113,6 +1135,10 @@ final class ScrollBox extends FrameLayout implements Node {
 
         @Override
         public void computeScroll() {
+            if (recordingBackdrop()) {
+                if (glide.running() || isDirty()) deferredScroll = true;
+                return;
+            }
             super.computeScroll();
             int x = glide.step(getScrollX());
             if (x != Integer.MIN_VALUE) {
@@ -1148,6 +1174,10 @@ final class ScrollBox extends FrameLayout implements Node {
                 stretching = false;
                 super.draw(canvas);
                 drawing = false;
+            }
+            if (deferredScroll) {
+                deferredScroll = false;
+                invalidate();
             }
             frames++;
         }
@@ -2340,11 +2370,27 @@ final class ScrollBox extends FrameLayout implements Node {
             zoomAnimation.start();
         }
 
+        /** {@link #computeScroll} was skipped for a backdrop recording and must run on the frame's own draw. */
+        private boolean deferredScroll;
+
         @Override
         public void computeScroll() {
+            if (recordingBackdrop()) {
+                if (!glide.isFinished() || isDirty()) deferredScroll = true;
+                return;
+            }
             if (glide.computeScrollOffset()) {
                 scrollTo(glide.getCurrX(), glide.getCurrY());
                 postInvalidateOnAnimation();
+            }
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            super.draw(canvas);
+            if (deferredScroll) {
+                deferredScroll = false;
+                invalidate();
             }
         }
 
