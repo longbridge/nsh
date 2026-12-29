@@ -18,7 +18,7 @@ use std::{
 
 use gtk4::{self as gtk, gdk, glib, prelude::*};
 use nsh_core::{
-    Bounds, NodeId, Point, Points,
+    Bounds, NodeId, Point, Points, Size,
     desktop::{WindowAttributes, WindowLevel, Workspaces},
     geometry::{point, size},
 };
@@ -1257,6 +1257,27 @@ pub(crate) fn window_origins(window: &gtk::Window) -> Option<(Point<Points>, Poi
             let gtk = x11.read_extents(xid, x11.atom_gtk_frame_extents);
             let at = |net| visible_origin_from_client((dest_x, dest_y), net, gtk, scale);
             Some((at(net), at(FrameExtentsPx::default())))
+        })
+    })
+    .flatten()
+}
+
+/// What the window manager's frame adds to `window`'s size, in logical points.
+pub(crate) fn frame_margins(window: &gtk::Window) -> Option<Size<Points>> {
+    let surface = window.surface()?;
+    let scale = window_scale(window);
+    X11::with(|x11| {
+        x11.with_error_trap(|| {
+            // SAFETY: valid realized GDK X11 surface.
+            let xid = unsafe { (x11.surface_xid)(surface.as_ptr().cast::<c_void>()) };
+            if xid == 0 {
+                return None;
+            }
+            let net = x11.read_extents(xid, x11.atom_net_frame_extents);
+            Some(size(
+                Points((net.left + net.right) as f32 / scale),
+                Points((net.top + net.bottom) as f32 / scale),
+            ))
         })
     })
     .flatten()

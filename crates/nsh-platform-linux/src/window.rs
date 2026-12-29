@@ -366,11 +366,67 @@ struct Normal {
     bounds: Option<Bounds<Points>>,
     /// Where its visible frame starts, on X11: `None` until it is known, and
     /// always on Wayland. GTK does not keep it and a window manager may pick
-    /// another each time the window shows, so it is applied on every map and
-    /// after every size the app gives ([`settle`]).
+    /// another each time the window shows, so it is applied after every size
+    /// the app gives ([`settle`]) and when the window shows ([`put_back`]).
     place: Option<Point<Points>>,
     /// The window is still on its way to `place`.
     due: bool,
+    /// How it was hidden, unless the app gave it a place since.
+    hidden: Option<Hidden>,
+}
+
+/// How a window was hidden, for whether it goes back to its place.
+#[derive(Debug, Clone, Copy)]
+struct Hidden {
+    /// Neither maximized nor in full screen.
+    normal_mode: bool,
+    /// Its size, with the window manager's frame.
+    size: Size<Points>,
+    /// The display most of it was on.
+    display: Option<Bounds<Points>>,
+}
+
+impl Hidden {
+    /// Whether the window goes back to `place` on `displays`: it was there in
+    /// the normal mode, and the display it was on is still there or all of it
+    /// is on another.
+    fn returns_to(&self, place: Point<Points>, displays: &[Display]) -> bool {
+        self.normal_mode
+            && displays.iter().any(|d| {
+                let area = d.visible_bounds;
+                let end = |at: Point<Points>, size: Size<Points>| {
+                    (at.x.0 + size.width.0, at.y.0 + size.height.0)
+                };
+                let (right, bottom) = end(place, self.size);
+                let (area_right, area_bottom) = end(area.origin, area.size);
+                self.display == Some(d.bounds)
+                    || (place.x.0 >= area.origin.x.0
+                        && place.y.0 >= area.origin.y.0
+                        && right <= area_right
+                        && bottom <= area_bottom)
+            })
+    }
+}
+
+/// The bounds of the display most of a window of `size` at `place` is on.
+fn display_under(
+    place: Point<Points>,
+    size: Size<Points>,
+    displays: &[Display],
+) -> Option<Bounds<Points>> {
+    let overlap = |d: &Display| {
+        let side = |at: f32, len: f32, from: f32, max: f32| {
+            ((at + len).min(from + max) - at.max(from)).max(0.0)
+        };
+        let (o, s) = (d.bounds.origin, d.bounds.size);
+        side(place.x.0, size.width.0, o.x.0, s.width.0)
+            * side(place.y.0, size.height.0, o.y.0, s.height.0)
+    };
+    displays
+        .iter()
+        .filter(|d| overlap(d) > 0.0)
+        .max_by(|a, b| overlap(a).total_cmp(&overlap(b)))
+        .map(|d| d.bounds)
 }
 
 /// How a window gets to its place, and how a move from outside becomes one.
@@ -1487,7 +1543,7 @@ fn hide(surface: &Surface, id: NodeId) {
     }) else {
         return;
     };
-    leaving(surface, id);
+    hiding(surface, id, &window);
     window.set_visible(false);
 }
 
@@ -1746,6 +1802,7 @@ fn update_header(surface: &Rc<Surface>, id: NodeId) {
             }
         };
         if window.is_realized() {
+            leaving(surface, id);
             crate::chrome::set_titlebar(&window, titlebar.as_ref());
         } else {
             window.set_titlebar(titlebar.as_ref());
@@ -2436,6 +2493,7 @@ fn place(
     with_place(surface, id, |normal, settling| {
         normal.place = Some(origin);
         normal.due = true;
+        normal.hidden = None;
         settling.restart();
         if now && mapped {
             settling.moves = 1;
@@ -2449,14 +2507,25 @@ fn place(
 }
 
 /// Window `id` maps: a window manager may place it anew, so it goes back to
-/// its place. Whether it has one.
+/// its place. Whether it does. The window manager keeps the say over a window
+/// hidden maximized or in full screen (GTK may bring it back in the normal
+/// mode at that size) and over one whose display is gone.
 fn put_back(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window) -> bool {
-    let place = with_place(surface, id, |normal, _| normal.place).flatten();
+    let Some(normal) = with_place(surface, id, |normal, _| *normal) else {
+        return false;
+    };
+    let place = normal.place.filter(|&place| {
+        normal
+            .hidden
+            .is_none_or(|hidden| hidden.returns_to(place, &displays()))
+    });
+    with_place(surface, id, |normal, settling| {
+        normal.due = place.is_some();
+        normal.hidden = None;
+        settling.frames = 0;
+        settling.since = Some(Instant::now());
+    });
     if let Some(origin) = place {
-        with_place(surface, id, |_, settling| {
-            settling.frames = 0;
-            settling.since = Some(Instant::now());
-        });
         self::place(surface, id, window, origin, false);
     }
     place.is_some()
@@ -3124,21 +3193,46 @@ fn rested(surface: &Rc<Surface>, id: NodeId) {
     }
 }
 
-/// Window `id` is about to hide: where it was moved to last is its place.
-fn leaving(surface: &Surface, id: NodeId) {
-    let moving = with_place(surface, id, |normal, settling| {
+/// Window `id` is about to hide, or to map again: its place is where it is,
+/// also when the move there has not been reported yet.
+pub(crate) fn leaving(surface: &Surface, id: NodeId) {
+    if !crate::x11::active() {
+        return;
+    }
+    let known = with_place(surface, id, |normal, settling| {
         // One still due keeps its timer: a close may be refused.
-        let moving = settling.rest.is_some() && !normal.due;
-        if moving {
+        let known = !normal.due && (normal.place.is_some() || settling.rest.is_some());
+        if known {
             settling.stop_rest();
         }
-        moving
+        known
     });
-    if moving == Some(true)
+    if known == Some(true)
         && let Some(surface) = Surface::by_key(surface.key())
     {
         rested(&surface, id);
     }
+}
+
+/// Window `id` hides: in the normal mode it goes back to its place as it
+/// shows again ([`put_back`]).
+fn hiding(surface: &Surface, id: NodeId, window: &gtk::Window) {
+    if !window.is_mapped() || !crate::x11::active() {
+        return;
+    }
+    leaving(surface, id);
+    let normal_mode = in_normal_mode(window);
+    let margins = crate::x11::frame_margins(window).unwrap_or_default();
+    let inner = current_window_size(window);
+    let size = size(inner.width + margins.width, inner.height + margins.height);
+    let displays = displays();
+    with_place(surface, id, |normal, _| {
+        normal.hidden = normal.place.map(|place| Hidden {
+            normal_mode,
+            size,
+            display: display_under(place, size, &displays),
+        });
+    });
 }
 
 /// Follows the main window's state (once per window: `chrome`'s watch).
@@ -3306,7 +3400,7 @@ pub(crate) fn main_request(surface: &Rc<Surface>, request: &WindowRequest) {
             }
         }
         WindowRequest::Hide => {
-            leaving(surface, ROOT_ID);
+            hiding(surface, ROOT_ID, &window);
             window.set_visible(false);
             lost_key(surface, &window);
         }
@@ -4410,11 +4504,16 @@ mod tests {
                     let state = state_of(&window, view.upcast_ref(), &mut Normal::default())
                         .expect("a size");
                     let (frame, content) = (state.bounds, state.content_bounds);
-                    let border = content.origin.x;
+                    let border = Points(-super::frame(&window).expect("a size").x());
                     assert!(border > Points(0.0), "{what}: a border");
                     assert_eq!(content.size.width + border + border, frame.size.width);
                     if let Some(kept) = options.placement {
-                        assert_eq!(state.placement, kept, "{what}, start {start}");
+                        // A window manager may still be placing it.
+                        assert_eq!(state.placement.mode, kept.mode, "{what}, start {start}");
+                        assert_eq!(
+                            state.placement.bounds.size, kept.bounds.size,
+                            "{what}, start {start}"
+                        );
                     }
                     options.placement = Some(state.placement);
                     let (width, height) = (Some(Points(300.0)), Some(Points(200.0)));
@@ -6106,6 +6205,209 @@ mod tests {
                     let kept = state().map(|state| state.placement.bounds.origin);
                     if ![now, kept].iter().all(|o| o.is_some_and(|o| near(o, at))) {
                         failed.push(format!("{case}: at {now:?}, kept {kept:?}, not {at:?}"));
+                    }
+                    if is_main {
+                        clear(&surface);
+                        window.set_child(gtk::Widget::NONE);
+                        window.destroy();
+                    } else {
+                        removed(&surface, &view);
+                    }
+                }
+            }
+            assert!(failed.is_empty(), "{}", failed.join("\n"));
+        });
+    }
+
+    #[test]
+    fn a_hidden_window_returns_only_to_a_display() {
+        let display = |x: f32, width: f32, height: f32| {
+            let bounds = Bounds::new(
+                point(Points(x), Points(0.0)),
+                size(Points(width), Points(height)),
+            );
+            Display::new(DisplayId(x as u64), bounds, bounds, x == 0.0)
+        };
+        let at = |x: f32, y: f32| point(Points(x), Points(y));
+        let window = size(Points(300.0), Points(200.0));
+        let two = [display(0.0, 1280.0, 800.0), display(1280.0, 1280.0, 800.0)];
+        let small = [display(0.0, 800.0, 600.0)];
+        for (place, then, returns) in [
+            // Nothing changed, also half off the screen.
+            (at(900.0, 250.0), &two[..], true),
+            (at(-150.0, 700.0), &two[..], true),
+            // The other display went.
+            (at(900.0, 250.0), &two[..1], true),
+            (at(1400.0, 250.0), &two[..1], false),
+            // The display got smaller.
+            (at(400.0, 250.0), &small[..], true),
+            (at(600.0, 250.0), &small[..], false),
+            (at(400.0, 450.0), &small[..], false),
+            (at(-10.0, 250.0), &small[..], false),
+            (at(400.0, 250.0), &[][..], false),
+        ] {
+            let mut hidden = Hidden {
+                normal_mode: true,
+                size: window,
+                display: display_under(place, window, &two),
+            };
+            assert_eq!(hidden.returns_to(place, then), returns, "{place:?}");
+            hidden.normal_mode = false;
+            assert!(!hidden.returns_to(place, then), "{place:?}, maximized");
+        }
+        assert_eq!(display_under(at(5000.0, 0.0), window, &two), None);
+    }
+
+    /// GTK takes a window down to change its title bar: it stays where it is.
+    #[test]
+    fn a_new_title_bar_keeps_the_place() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let near = |a: Point<Points>, b: Point<Points>| {
+                (a.x.0 - b.x.0).abs() <= 1.0 && (a.y.0 - b.y.0).abs() <= 1.0
+            };
+            let id = 4106;
+            let view = NshView::new(id, nsh_core::ViewKind::View);
+            let mut opened = OpenWindow::default();
+            opened.options.id = "title bar".into();
+            opened.options.default_size = Some(size(Points(300.0), Points(200.0)));
+            opened.options.default_position =
+                Some(WindowPosition::At(point(Points(200.0), Points(150.0))));
+            opened.options.attributes = WindowAttributes::for_kind(WindowKind::Normal);
+            open(&surface, &view, &opened);
+            show_first(&surface, id);
+            let window = gtk_window(&surface, id).expect("opened window");
+            let rests = || {
+                with_place(&surface, id, |normal, settling| {
+                    !normal.due && settling.rest.is_none()
+                })
+                .unwrap()
+            };
+            assert!(crate::gtk_test::wait_until(rests));
+            // Moved from outside, not at rest yet as the title bar changes.
+            let at = point(Points(330.0), Points(170.0));
+            crate::x11::external_move_for_test(&window, at);
+            assert!(crate::gtk_test::wait_until(|| {
+                crate::x11::window_origin(&window).is_some_and(|now| near(now, at))
+            }));
+            for style in [
+                TitleBarStyle::Hidden,
+                TitleBarStyle::Default,
+                TitleBarStyle::Hidden,
+            ] {
+                let mut bar = TitleBarOptions::default();
+                bar.style = style;
+                let mut diff = WindowAttributes::default();
+                diff.title_bar = Some(bar);
+                set_attributes(&surface, id, &diff);
+                let until = Instant::now() + Duration::from_millis(100);
+                crate::gtk_test::wait_until(|| Instant::now() >= until);
+                assert!(crate::gtk_test::wait_until(rests), "{style:?}: no rest");
+                let now = crate::x11::window_origin(&window);
+                assert!(
+                    now.is_some_and(|now| near(now, at)),
+                    "{style:?}: at {now:?}, not {at:?}"
+                );
+            }
+            removed(&surface, &view);
+        });
+    }
+
+    /// A window hidden maximized or in full screen, or whose display went
+    /// while it was hidden, is all on the screen when it shows again.
+    #[test]
+    fn a_window_shown_again_is_on_the_screen() {
+        crate::gtk_test::run(|| {
+            // Without a window manager nothing maximizes or places a window.
+            if !crate::x11::has_wm_for_test() {
+                return;
+            }
+            let surface = crate::gtk_test::surface();
+            let wait = |ms: u64| {
+                let until = Instant::now() + Duration::from_millis(ms);
+                crate::gtk_test::wait_until(|| Instant::now() >= until);
+            };
+            let screen = displays()[0].bounds.size;
+            let first = point(Points(200.0), Points(150.0));
+            let mut failed = Vec::new();
+            let modes = [
+                WindowMode::Maximized,
+                WindowMode::FullScreen,
+                WindowMode::Normal,
+            ];
+            for (is_main, hidden_bar) in [(false, false), (false, true), (true, false)] {
+                for mode in modes {
+                    let case = format!("main {is_main}, hidden bar {hidden_bar}, {mode:?}");
+                    let id = if is_main { ROOT_ID } else { 4105 };
+                    let view = NshView::new(4105, nsh_core::ViewKind::View);
+                    let window = if is_main {
+                        let window = gtk::Window::new();
+                        window.set_default_size(300, 200);
+                        window.set_child(Some(&surface.root));
+                        watch_main(&surface, &window);
+                        launch_place(&surface, Some(first));
+                        window.present();
+                        window
+                    } else {
+                        let mut opened = OpenWindow::default();
+                        opened.options.id = "shown again".into();
+                        opened.options.default_size = Some(size(Points(300.0), Points(200.0)));
+                        opened.options.default_position = Some(WindowPosition::At(first));
+                        opened.options.attributes = WindowAttributes::for_kind(WindowKind::Normal);
+                        if hidden_bar {
+                            let mut bar = TitleBarOptions::default();
+                            bar.style = TitleBarStyle::Hidden;
+                            opened.options.attributes.title_bar = Some(bar);
+                        }
+                        open(&surface, &view, &opened);
+                        show_first(&surface, id);
+                        gtk_window(&surface, id).expect("opened window")
+                    };
+                    let ask = |r: &WindowRequest| match is_main {
+                        true => main_request(&surface, r),
+                        false => request(&surface, id, r),
+                    };
+                    let rests = || {
+                        with_place(&surface, id, |normal, settling| {
+                            !normal.due && settling.rest.is_none()
+                        })
+                        .unwrap()
+                    };
+                    assert!(crate::gtk_test::wait_until(rests), "{case}: no rest");
+                    if mode != WindowMode::Normal {
+                        ask(&WindowRequest::SetMode(mode));
+                        assert!(crate::gtk_test::wait_until(|| !in_normal_mode(&window)));
+                        wait(200);
+                    }
+                    if mode == WindowMode::Normal {
+                        ask(&WindowRequest::SetBounds(nsh_core::desktop::WindowFrame {
+                            x: Some(screen.width - Points(30.0)),
+                            y: Some(first.y),
+                            width: None,
+                            height: None,
+                            animated: None,
+                        }));
+                        assert!(crate::gtk_test::wait_until(rests), "{case}: no rest");
+                    }
+                    ask(&WindowRequest::Hide);
+                    wait(100);
+                    if mode == WindowMode::Normal {
+                        // As if it was on a display to the right, now gone.
+                        with_place(&surface, id, |normal, _| {
+                            normal.hidden.as_mut().expect("hidden").display = None;
+                        });
+                    }
+                    ask(&WindowRequest::Show);
+                    wait(600);
+                    let at = crate::x11::window_origin(&window).expect("a place");
+                    let whole = current_window_size(&window);
+                    let (right, bottom) = (at.x.0 + whole.width.0, at.y.0 + whole.height.0);
+                    if at.x.0 < -1.0
+                        || at.y.0 < -1.0
+                        || right > screen.width.0 + 1.0
+                        || bottom > screen.height.0 + 1.0
+                    {
+                        failed.push(format!("{case}: {whole:?} at {at:?}"));
                     }
                     if is_main {
                         clear(&surface);
