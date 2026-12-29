@@ -1968,9 +1968,9 @@ fn traits(props: &ViewProps) -> UIAccessibilityTraits {
             AccessibilityRole::Image => UIAccessibilityTraitImage,
             AccessibilityRole::KeyboardKey => UIAccessibilityTraitKeyboardKey,
             AccessibilityRole::Text => UIAccessibilityTraitStaticText,
-            AccessibilityRole::Adjustable | AccessibilityRole::Spinbutton => {
-                UIAccessibilityTraitAdjustable
-            }
+            AccessibilityRole::Adjustable
+            | AccessibilityRole::Spinbutton
+            | AccessibilityRole::Splitter => UIAccessibilityTraitAdjustable,
             AccessibilityRole::Header | AccessibilityRole::ColumnHeader => {
                 UIAccessibilityTraitHeader
             }
@@ -2126,6 +2126,7 @@ mod tests {
             adjustable
         );
         assert_eq!(traits_of(AccessibilityRole::Adjustable, &[]), adjustable);
+        assert_eq!(traits_of(AccessibilityRole::Splitter, &[]), adjustable);
         // UIKit has no text field trait to give a text box.
         assert_eq!(traits_of(AccessibilityRole::Textbox, &[]), 0);
         // UIKit has no status trait to give a status element.

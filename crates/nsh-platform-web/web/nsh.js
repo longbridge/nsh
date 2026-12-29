@@ -143,12 +143,12 @@ const CARET_STYLE = [
 const ARIA_ROLES = {
   none: null, header: "heading", image: "img", imagebutton: "button", keyboardkey: "button", adjustable: "slider",
   search: "searchbox", textbox: "textbox", text: null, summary: "status", togglebutton: "button",
-  dropdownlist: "combobox",
+  dropdownlist: "combobox", splitter: "separator",
 };
 
 /** The roles ARIA allows `aria-valuenow`, `aria-valuetext`, `aria-valuemin`
  * and `aria-valuemax` on (ARIA 1.2, range widgets). */
-const RANGE_ROLES = new Set(["slider", "scrollbar", "spinbutton", "progressbar", "meter"]);
+const RANGE_ROLES = new Set(["slider", "scrollbar", "spinbutton", "progressbar", "meter", "separator"]);
 
 /** Reconcile accessibility props with the element's current attributes. */
 function setAriaAttribute(el, name, value) {
@@ -6544,7 +6544,12 @@ class Player {
     const range = RANGE_ROLES.has(role);
     set("aria-valuemin", range ? min : null);
     set("aria-valuemax", range ? max : null);
-    set("aria-valuenow", range ? now : null);
+    // ARIA 1.2 requires `aria-valuenow` on a focusable `separator`; default to
+    // 0 when no numeric value was provided (such as a standalone resize handle).
+    const valueNow = range
+      ? (now ?? (role === "separator" && el.tabIndex >= 0 ? 0 : null))
+      : null;
+    set("aria-valuenow", valueNow);
     set("aria-valuetext", range ? text : null);
     // Any other role's value (a combo box's, a button's) describes it
     // (`valueNode`); an input's field holds its own.

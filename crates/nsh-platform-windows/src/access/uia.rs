@@ -3273,6 +3273,9 @@ fn control_type(c: Control) -> UIA_CONTROLTYPE_ID {
         Control::Image => UIA_ImageControlTypeId,
         Control::Text | Control::Heading | Control::Timer => UIA_TextControlTypeId,
         Control::Slider => UIA_SliderControlTypeId,
+        // W3C Core-AAM 1.2 maps focusable ARIA `separator` to UIA Thumb
+        // (supports RangeValue and keyboard focus); localized as "splitter".
+        Control::Splitter => UIA_ThumbControlTypeId,
         Control::Status => UIA_StatusBarControlTypeId,
         Control::Alert
         | Control::RadioGroup
@@ -3562,6 +3565,7 @@ mod tests {
         assert_eq!(control_type(Control::Dialog), UIA_PaneControlTypeId);
         assert_eq!(control_type(Control::AlertDialog), UIA_PaneControlTypeId);
         assert_eq!(control_type(Control::TabPanel), UIA_PaneControlTypeId);
+        assert_eq!(control_type(Control::Splitter), UIA_ThumbControlTypeId);
         assert_eq!(control_type(Control::Table), UIA_TableControlTypeId);
         assert_eq!(control_type(Control::Grid), UIA_DataGridControlTypeId);
         assert_eq!(control_type(Control::Row), UIA_DataItemControlTypeId);
