@@ -143,9 +143,7 @@ pub(crate) fn package(
     let dir = crate::package::output_dir(options.out, name);
     let step = ui::Step::start(format!("packaging {}", ui::path(&dir)));
 
-    if dir.exists() {
-        fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
-    }
+    crate::output_dir::remove(options.out, &dir)?;
     let asset_base = options.asset_url.map(asset_url).transpose()?;
     // The files' URLs are absolute under `web.base`: the page is served at
     // every route of the app, with no `<base href>` ([`page`]).

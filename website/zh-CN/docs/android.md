@@ -53,8 +53,19 @@ APK 用 SDK 的 build tools 构建，不需要 Gradle；除非传入发布用的
 
 NSH 以 16 KB ELF 对齐构建 `libnsh.so`。发布版 APK 中的原生库经过压缩，由 Android 在安装应用时解出；开发版 APK 和 App Bundle
 中的原生库不压缩，按 16 KB ZIP 边界存放。
-release APK 中的 `libnsh.so` 不带符号表和调试信息。完整的库位于运行时旁的 `symbols/<abi>/libnsh.so`（Rust 应用的在
-`.nsh/rust/android-rust-release/symbols/<abi>/`）：把它交给 `ndk-stack`，或作为原生调试符号上传到 Play Console，即可还原原生崩溃堆栈。
+
+TSX 应用的 `libnsh.so` 只包含应用导入的 `nsh/base` 部分：`nsh package` 用预先编好的目标文件（`android-link-kit`
+[组件](./installation.md#组件)）重新链接 nsh 的发布版库，去掉其余部分。这一步只要几秒，不需要 Rust 或 NDK；第一次打包时会下载该组件。
+如果链接失败，应用会使用包含全部部分的预编译库。
+
+release APK 中的 `libnsh.so` 不带符号表和调试信息。要还原原生崩溃堆栈，把完整的库交给 `ndk-stack`，或作为原生调试符号上传到 Play Console：
+
+| 应用 | 完整的库 |
+|---|---|
+| TSX | `.nsh/android/symbols/<abi>/libnsh.so` |
+| 使用预编译库的 TSX | nsh 的 `runtime/android/release/symbols/<abi>/libnsh.so`，来自 `android-symbols` 组件 |
+| 带 Rust crate 的 TSX | `.nsh/rust/android-release/symbols/<abi>/libnsh.so` |
+| Rust | `.nsh/rust/android-rust-release/symbols/<abi>/libnsh.so` |
 
 ## 上传到 Google Play
 
