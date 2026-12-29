@@ -538,6 +538,7 @@ impl<'a, 'input> References<'a, 'input> {
             ..Keys::default()
         };
         let mut names: Vec<SheetName> = Vec::new();
+        let mut inherits = false;
         let mut rule = 0;
         for &style in styles {
             let text = style_text(style);
@@ -545,6 +546,7 @@ impl<'a, 'input> References<'a, 'input> {
             if !self.sheet_names(&text, &mut names) {
                 return Styled::Unknown;
             }
+            inherits |= may_inherit(&text);
             let mut next = kept;
             if next == names.len() {
                 continue;
@@ -582,6 +584,22 @@ impl<'a, 'input> References<'a, 'input> {
         if self.unsure {
             return Styled::Unknown;
         }
+        if inherits {
+            // What an element inherits may be named anywhere, one that a resource
+            // holds too. A value can name several filters.
+            if (self.resources.iter()).any(|of| of.kind == ResourceKind::Filter) {
+                return Styled::Unknown;
+            }
+            keys.has_all = true;
+            let all = 0..self.resources.len() as u32;
+            names = all
+                .map(|resource| SheetName {
+                    at: 0,
+                    resource,
+                    rule,
+                })
+                .collect();
+        }
         if names.is_empty() {
             return Styled::Nothing;
         }
@@ -597,9 +615,8 @@ impl<'a, 'input> References<'a, 'input> {
     }
 
     /// Adds the resources that the stylesheet `text` may name to `names`.
-    /// `false` if it may have an element inherit one, or has more than are
-    /// looked for. It is not read as CSS: what looks like a value counts
-    /// anywhere.
+    /// `false` if it has more than are looked for. It is not read as CSS: what
+    /// looks like a value counts anywhere.
     fn sheet_names(&mut self, text: &str, names: &mut Vec<SheetName>) -> bool {
         let bytes = text.as_bytes();
         let is_hash = |byte| byte == b'#';
@@ -625,7 +642,7 @@ impl<'a, 'input> References<'a, 'input> {
                 Mention::Long => return false,
             }
         }
-        !may_inherit(text)
+        true
     }
 
     /// The resource that has the id `id`, whatever it is.
@@ -656,21 +673,25 @@ impl<'a, 'input> References<'a, 'input> {
         })
     }
 
-    /// How many resources draw an element that has one of the `keys` or have one
-    /// themselves, and whether any does the latter. `None` if that is not all there
-    /// is to it: such an element inherits one of `names` or passes it on. Also
-    /// `None` for what is not looked into: an `<feImage>`, a `<use>` of a `<use>`,
-    /// and more elements than take a time linear in the document.
+    /// How many resources draw an element that has one of the `keys` or inherits by
+    /// the word, or are one themselves, and whether any is. `None` if that is not
+    /// all there is to it: such an element inherits a pattern or passes it on. If
+    /// it does a marker, all resources count, as any may have a shape that gets it.
+    /// Also `None` for what is not looked into: an `<feImage>` of such an element,
+    /// a `<use>` of a `<use>`, and more elements than take a time linear in the
+    /// document.
     fn styled_resources(
         &mut self,
         keys: &mut Keys<'_>,
         names: &[SheetName],
     ) -> Option<(u64, bool)> {
         // Those around a resource pass these on to what it holds.
-        let is_inherited = names.iter().any(|name| {
-            let kind = self.resources[name.resource as usize].kind;
-            matches!(kind, ResourceKind::Marker | ResourceKind::Pattern)
-        });
+        let mut names_any = |of| {
+            let mut names = names.iter();
+            names.any(|name| self.resources[name.resource as usize].kind == of)
+        };
+        let has_patterns = names_any(ResourceKind::Pattern);
+        let is_inherited = has_patterns || names_any(ResourceKind::Marker);
         // For a time linear in the document. A small one may look at more.
         let left = Cell::new(self.doc.descendants().len() + 256);
         let mut is_unstyled = |node: Node<'_, '_>| {
@@ -693,11 +714,16 @@ impl<'a, 'input> References<'a, 'input> {
                             take(attribute.value().len() / 64);
                             !(keys.has_ids && keys.has("#", attribute.value()))
                         }
-                        _ => true,
+                        // It may have what a rule names for one around it.
+                        "style" => {
+                            take(attribute.value().len() / 64);
+                            !may_have_inherit(attribute.value().as_bytes())
+                        }
+                        _ => attribute.value() != "inherit",
                     })
         };
         let mut around = None;
-        let (mut styled, mut on_resources) = (0, false);
+        let (mut styled, mut on_resources, mut passes_on) = (0, false, false);
         for index in 0..self.resources.len() {
             let resource = self.resources[index].node;
             // Most resources are next to each other.
@@ -706,41 +732,54 @@ impl<'a, 'input> References<'a, 'input> {
                 && parent != around
                 && !(resource.ancestors().skip(1)).all(|node| left.get() > 0 && is_unstyled(node))
             {
-                return None;
+                if has_patterns || left.get() == 0 {
+                    return None;
+                }
+                passes_on = true;
             }
             around = parent;
             let mut is_styled = false;
             for node in resource.descendants() {
                 let tag = node.tag_name().name();
                 if !is_unstyled(node) {
-                    if is_inherited {
+                    if has_patterns {
                         return None;
                     }
                     is_styled = true;
                     on_resources |= ResourceKind::of(tag).is_some();
                 }
-                if tag == "feImage" || left.get() == 0 {
+                let is_image = tag == "feImage";
+                if is_image && is_inherited || left.get() == 0 {
                     return None;
                 }
-                if tag != "use" {
+                if tag != "use" && !is_image {
                     continue;
                 }
-                let first = href(node, tag).and_then(|id| self.named(id).first.checked_sub(1));
-                let Some(target) = first.and_then(|first| self.target(first)) else {
+                let named = href(node, tag).map(|id| self.named(id));
+                let place = named.map_or(0, |of| if is_image { of.last() } else { of.first });
+                let target = place.checked_sub(1).and_then(|place| self.target(place));
+                let Some(target) = target else {
                     continue;
                 };
                 for node in target.descendants() {
                     is_styled |= !is_unstyled(node);
+                    if is_image && is_styled {
+                        return None;
+                    }
                     let tag = node.tag_name().name();
                     if matches!(tag, "use" | "feImage") || left.get() == 0 {
                         return None;
                     }
                 }
-                if is_styled && is_inherited {
+                if is_styled && has_patterns {
                     return None;
                 }
             }
             styled += u64::from(is_styled);
+            passes_on |= is_styled && is_inherited;
+        }
+        if passes_on {
+            styled = self.resources.len() as u64;
         }
         Some((styled, on_resources))
     }
@@ -1176,6 +1215,12 @@ pub(super) fn attribute<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
         .map(|attribute| attribute.value())
 }
 
+/// The most vertices that [`vertex_bound`] gives for a shape in `doc`.
+pub(super) fn most_vertices(doc: &Document<'_>) -> u32 {
+    let vertices = (doc.descendants()).map(|node| vertex_bound(node, node.tag_name().name()));
+    vertices.max().unwrap_or(0)
+}
+
 /// An upper bound on the vertices a shape has, for counting middle markers:
 /// the length of its path data or points list, as counting characters cannot
 /// overrun the number of vertices. 0 for an element no marker is drawn on.
@@ -1259,11 +1304,8 @@ pub(super) fn filter_iris(value: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Whether what looks like a value in the stylesheet `text` may be `inherit`,
-/// for a clip path, a mask or a filter.
-fn may_inherit(text: &str) -> bool {
-    // Few have the word, and this is several bytes at a time.
-    let bytes = text.as_bytes();
+/// Whether the word `inherit` may be in `bytes`: that takes several at a time.
+fn may_have_inherit(bytes: &[u8]) -> bool {
     let has_word = bytes.windows(33).step_by(32).any(|near| {
         let pairs = near.iter().zip(&near[1..]);
         0 != pairs.fold(0, |found, (&first, &second)| {
@@ -1271,18 +1313,24 @@ fn may_inherit(text: &str) -> bool {
         })
     });
     let rest = &bytes[bytes.len().saturating_sub(1) / 32 * 32..];
-    if !has_word && !rest.windows(2).any(|pair| pair == b"nh") {
-        return false;
-    }
-    text.match_indices(':').any(|(at, _)| {
-        // simplecss leaves out spaces of any kind here. There may be a comment
-        // on both sides.
-        let value = text[at + 1..].trim_start();
-        let name = bytes[..at].trim_ascii_end();
-        let own: [&[u8]; 4] = [b"clip-path", b"mask", b"filter", b"/"];
-        (value.starts_with("inherit") || value.starts_with('/'))
-            && own.iter().any(|own| name.ends_with(own))
-    })
+    has_word || rest.windows(2).any(|pair| pair == b"nh")
+}
+
+/// Whether what looks like a value in the stylesheet `text` may be `inherit`,
+/// for a clip path, a mask or a filter.
+fn may_inherit(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    // Few have the word.
+    may_have_inherit(bytes)
+        && text.match_indices(':').any(|(at, _)| {
+            // simplecss leaves out spaces of any kind here. There may be a comment
+            // on both sides.
+            let value = text[at + 1..].trim_start();
+            let name = bytes[..at].trim_ascii_end();
+            let own: [&[u8]; 4] = [b"clip-path", b"mask", b"filter", b"/"];
+            (value.starts_with("inherit") || value.starts_with('/'))
+                && own.iter().any(|own| name.ends_with(own))
+        })
 }
 
 /// What a `#` in a stylesheet starts.
@@ -1818,14 +1866,9 @@ mod tests {
             ("a{color:#a;mask:url(b)}", Some("")),
             ("a{src:url(data:abcdefgh)}a{mask:url(#a)}", Some("a")),
             (&format!("a{{mask:url(#{long})}}"), None),
-            ("a{mask : inherit}", None),
-            ("a{mask:\u{3000}inherit}", None),
-            ("a{clip-path/**/:/**/inherit}", None),
-            ("a{color:inherit;mask:none}", Some("")),
             // In a chunk of its own, and across two.
             (&format!("{}a{{mask:url(#a)}}", " ".repeat(90)), Some("a")),
             (&format!("{long}{{mask:url(#a)}}"), Some("a")),
-            (&format!("{long}{{mask:inherit}}"), None),
         ] {
             let body = r#"<mask id="a"/><mask id="b"/><mask id="d)e"/>"#;
             let named = read(body, |references| {
@@ -1838,6 +1881,22 @@ mod tests {
                 is_read.then(|| names.iter().map(id).collect::<Vec<_>>().join(" "))
             });
             assert_eq!(named.as_deref(), ids, "{sheet}");
+        }
+    }
+
+    #[test]
+    fn svg_references_look_for_inherit_in_a_stylesheet() {
+        let long = "x".repeat(64);
+        for (sheet, expected) in [
+            ("a{mask : inherit}", true),
+            ("a{mask:\u{3000}inherit}", true),
+            ("a{clip-path/**/:/**/inherit}", true),
+            ("a{color:inherit;mask:none}", false),
+            // In a chunk of its own, and across two.
+            (&format!("{long}{{mask:inherit}}"), true),
+            (&format!("{}a{{mask:inherit}}", &long[..23]), true),
+        ] {
+            assert_eq!(may_inherit(sheet), expected, "{sheet}");
         }
     }
 
@@ -1882,6 +1941,8 @@ mod tests {
             (&["*{fill:url(#p)}"], None),
             (&[".x{mask:url(#b)}", ".in{mask:url(#a)}"], Some("a b *")),
             (&[".x{fill:url(#p)}", ".in{mask:url(#a)}"], None),
+            // What is inherited may be named anywhere, a pattern too.
+            (&[".x{mask:inherit}"], None),
         ] {
             let sheets: String = sheets
                 .iter()

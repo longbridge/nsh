@@ -63,7 +63,7 @@ use self::{
     nesting::Nesting,
     references::{
         Cut, Element, Expanded, Link, References, Resource, ResourceKind, SheetName, Styled,
-        Target, layout_cost,
+        Target, layout_cost, most_vertices,
     },
     sniff::sniff_text,
 };
@@ -715,12 +715,22 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 chars = chars.saturating_add(times.saturating_mul(most.chars));
                 layouts = times.saturating_mul(most.layout).saturating_add(layouts);
             }
+            let marker = &mut most[ResourceKind::Marker as usize];
+            if *levels > 1 && marker.nodes > 0 {
+                // Any that is drawn may be a shape, which has it at each vertex
+                // and both ends.
+                let times = u64::from(most_vertices(doc)) + 2;
+                marker.nodes = marker.nodes.saturating_mul(times);
+                marker.chars = marker.chars.saturating_mul(times);
+                marker.layout = marker.layout.saturating_mul(times);
+            }
             for _ in 1..*levels {
                 if total.again > layers::MAX_VISITS.into() {
                     break;
                 }
                 // What the level before it draws, at most.
-                drawn = drawn.saturating_mul(most.iter().map(|most| most.nodes).sum());
+                let nodes = most.iter().map(|most| most.nodes);
+                drawn = drawn.saturating_mul(nodes.fold(0, u64::saturating_add));
                 total.again = total.again.saturating_add(drawn);
                 for most in &most {
                     chars = chars.saturating_add(drawn.saturating_mul(most.chars));

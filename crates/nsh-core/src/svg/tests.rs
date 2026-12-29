@@ -2672,6 +2672,47 @@ fn svg_safety_text_of_a_class_is_counted_for_each_element() {
 }
 
 #[test]
+fn svg_safety_text_that_resources_inherit_is_counted() {
+    // A mask inherits what a rule names for the group around it, and what it
+    // draws inherits that in turn: ten times as much text for each mask.
+    let doc = |masks: usize, value: &str| {
+        let mut sheet = String::new();
+        let mut body = String::new();
+        for at in 1..masks {
+            sheet += &format!(".c{at}{{mask:url(#m{})}}", at + 1);
+            let rects = format!(r#"<rect width="5" height="5" {value}/>"#).repeat(10);
+            body += &format!(r#"<g class="c{at}"><mask id="m{at}" {value}>{rects}</mask></g>"#);
+        }
+        let text = format!(r#"<text y="9">{}</text>"#, "a".repeat(100));
+        body += &format!(r#"<mask id="m{masks}">{text}</mask>"#);
+        format!(
+            r#"{OPEN}<style>{sheet}</style>{body}<rect width="5" height="5" mask="url(#m1)"/></svg>"#
+        )
+    };
+    for value in [r#"mask="inherit""#, r#"style="mask: inherit""#] {
+        assert_eq!(check(&doc(2, value)), Ok(true), "{value}");
+        let refused = Err(Error::TooMuchText);
+        assert_eq!(check(&doc(5, value)), refused, "{value}");
+    }
+}
+
+#[test]
+fn svg_safety_markers_of_shapes_in_a_marker_are_counted() {
+    // A rule names a marker for a path that another marker draws: usvg has one at
+    // each of its points, for each point of the line.
+    let doc = |points: usize| {
+        let line = "1,2 ".repeat(20);
+        let text = format!(r#"<text y="9">{}</text>"#, "a".repeat(100));
+        format!(
+            r#"{OPEN}<style>.k{{marker-mid:url(#b)}}</style><marker id="a"><path class="k" d="M0 0{}"/></marker><marker id="b">{text}</marker><polyline marker-mid="url(#a)" points="{line}"/></svg>"#,
+            "h1".repeat(points)
+        )
+    };
+    assert_eq!(check(&doc(2)), Ok(true));
+    assert_eq!(check(&doc(100)), Err(Error::TooMuchText));
+}
+
+#[test]
 fn svg_safety_filters_a_stylesheet_lists_are_counted() {
     // usvg converts each of the list, also one that it has again.
     let doc = |times: usize| {
