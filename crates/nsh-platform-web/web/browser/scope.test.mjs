@@ -1,17 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { configureAPIs } from "./scope.js";
 
-test("desktop menus, tray and global shortcuts retain their off-platform behavior", async () => {
+const native = name => readFile(new URL(`../../../nsh-js/src/${name}`, import.meta.url), "utf8");
+
+test("desktop tray and global shortcuts retain their off-platform behavior", async () => {
   const desktop = {};
   const modules = { exports: new Map([["nsh/desktop", desktop]]) };
   configureAPIs({}, modules, {}, () => true, { titleBar: () => ({ height: 0 }) });
   assert.equal(desktop.isAvailable, false);
-  desktop.Menu.setApplicationMenu([]);
-  desktop.Menu.setDockMenu([]);
-  desktop.Menu.setMenuBar("autoHide");
-  desktop.Menu.perform("copy");
-  assert.equal(await desktop.Menu.popup([]), undefined);
   desktop.Tray.set({ tooltip: "Gallery", menu: [] });
   desktop.Tray.set(null);
   let pressed = false;
@@ -80,12 +78,36 @@ test("a tab's icon is the props a TabBar reads, whatever else it is given", () =
   assert.deepEqual(Icon(), {});
 });
 
-test("each shader view is a component of its own tag", () => {
-  const nsh = {};
-  const rt = { element: tag => ({ tag }), spread: (node, props) => { node.props = Object.keys(props); }, insert: (node, children) => { node.children = children(); } };
-  configureAPIs(nsh, { exports: new Map() }, { rt }, () => true, { titleBar: () => ({ height: 0 }) });
-  assert.deepEqual(nsh.ShaderEffect({ progress: 1, children: "inside" }), { tag: "shadereffect", props: ["progress", "children"], children: "inside" });
-  assert.equal(nsh.ShaderTransition({}).tag, "shadertransition");
-  assert.equal(nsh.ScreenEffect({}).tag, "screeneffect");
-  assert.equal(nsh.ScreenTransition({}).tag, "screentransition");
+test("nsh has every element component of the native backends, with children where they take them", async () => {
+  const source = await native("modules.rs") + await native("platform_modules.rs");
+  const declared = Object.fromEntries([...source.matchAll(/host_component\(cx, "(\w+)", (true|false)\)/g)].map(m => [m[1], m[2] === "true"]));
+  // `InputAccessoryView` is iOS's, and renders nothing here.
+  assert.equal(declared.inputaccessory, true);
+  delete declared.inputaccessory;
+  assert.equal(declared.view, true);
+  assert.equal(declared.video, false);
+  const nsh = {}, served = {};
+  const rt = { element: tag => ({ tag }), spread() {}, insert: (node, children) => { node.children = children(); } };
+  configureAPIs(nsh, { exports: new Map() }, { rt }, () => true, {});
+  for (const name of ["View", "Text", "Scroll", "Overlay", "Image", "WebView", "Video", "Shader", "ShaderEffect", "ShaderTransition", "ScreenEffect", "ScreenTransition"]) {
+    const node = nsh[name]({ children: "inside" });
+    assert.equal(node.tag, name.toLowerCase());
+    served[node.tag] = node.children === "inside";
+  }
+  assert.deepEqual(served, declared);
+});
+
+test("the menu functions of the desktops do nothing", async () => {
+  const source = await native("desktop.rs");
+  const start = source.lastIndexOf("\n}\n", source.indexOf(`c"setApplicationMenu", set_application_menu`));
+  const made = source.slice(start + 3, source.indexOf("\n}\n", start + 3));
+  const names = [...made.matchAll(/JS_SetPropertyStr\(cx, o, c"(\w+)"/g)].map(m => m[1]);
+  assert.ok(names.includes("setApplicationMenu") && names.includes("setDockMenu"), JSON.stringify(names));
+  const desktop = {};
+  configureAPIs({}, { exports: new Map([["nsh/desktop", desktop]]) }, {}, () => true, {});
+  for (const name of names) assert.equal(typeof desktop.Menu[name], "function", name);
+  assert.equal(desktop.Menu.setDockMenu([{ label: "New Window" }]), undefined);
+  assert.equal(desktop.Menu.setMenuBar("autoHide"), undefined);
+  assert.equal(desktop.Menu.perform("copy"), undefined);
+  assert.equal(await desktop.Menu.popup([]), undefined);
 });

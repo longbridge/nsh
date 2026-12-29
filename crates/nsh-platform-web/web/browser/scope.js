@@ -61,8 +61,10 @@ export function configureAPIs(nsh, modules, dom, active, env, page = {}) {
     Tray: { set() {} },
     GlobalShortcut: { register: () => Promise.resolve(false), unregister() {}, unregisterAll() {} },
   });
+  // They ignore `children`, as nsh-js's `host_component`s of these tags do.
+  const childless = new Set(["webview", "video", "screeneffect", "screentransition"]);
   for (const [name, tag] of Object.entries({View:"view",Text:"text",Scroll:"scroll",Overlay:"overlay",Image:"image",WebView:"webview",Video:"video",Shader:"shader",ShaderEffect:"shadereffect",ShaderTransition:"shadertransition",ScreenEffect:"screeneffect",ScreenTransition:"screentransition"})) {
-    const Component = props => {const node = dom.rt.element(tag);dom.rt.spread(node,props);if ("children" in props) dom.rt.insert(node,()=>props.children);return node;};
+    const Component = props => {const node = dom.rt.element(tag);dom.rt.spread(node,props);if ("children" in props && !childless.has(tag)) dom.rt.insert(node,()=>props.children);return node;};
     nsh[name] = Object.assign(Component, nsh[name]);
   }
   nsh.nativeComponent = (name, spec = {}) => (props = {}) => {

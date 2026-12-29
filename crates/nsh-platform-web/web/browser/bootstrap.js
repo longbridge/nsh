@@ -7378,6 +7378,12 @@
 				unregisterAll() {}
 			}
 		});
+		const childless = /* @__PURE__ */ new Set([
+			"webview",
+			"video",
+			"screeneffect",
+			"screentransition"
+		]);
 		for (const [name, tag] of Object.entries({
 			View: "view",
 			Text: "text",
@@ -7395,7 +7401,7 @@
 			const Component = (props) => {
 				const node = dom.rt.element(tag);
 				dom.rt.spread(node, props);
-				if ("children" in props) dom.rt.insert(node, () => props.children);
+				if ("children" in props && !childless.has(tag)) dom.rt.insert(node, () => props.children);
 				return node;
 			};
 			nsh[name] = Object.assign(Component, nsh[name]);

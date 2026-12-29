@@ -129,6 +129,7 @@ nsh/base DiffView
 nsh/base DockArea
 nsh/base Document
 nsh/base Editor
+nsh/base EmojiPicker
 nsh/base HardBreak
 nsh/base Heading
 nsh/base Highlight
