@@ -34,15 +34,6 @@ test("a press outside the input takes the keys from it", async () => {
   expect(app.value("id:field")).toBe("a");
 });
 
-// At 400 pt wide the row's center (200, 88) lies under the expanded macOS
-// monitor. The macOS job runs this press both with and without --fps.
-test("a press under the FPS panel reaches the app once", async () => {
-  const app = await open("./fixtures/smoke-press-blur.tsx", { ...desktop, width: 400 });
-  await app.press("id:row");
-  await app.waitFor("text:shortcut: 0 rows: 1");
-  expect(app.texts()).toContain("shortcut: 0 rows: 1");
-});
-
 const same = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((byte, i) => byte === b[i]);
 
 test("an effect shows what is typed in its inputs", async () => {

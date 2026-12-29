@@ -99,8 +99,9 @@ jobs:
         run: ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target macos
       - name: Run the smoke set in AppKit windows off the screen
         run: ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target macos --headless
-      - name: Repeat the covered press with the performance monitor visible
-        run: ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target macos --headless --fps -v --filter "a press under the FPS panel"
+      # In the 500 pt window the row's center (250, 88) is under the FPS panel.
+      - name: Repeat the press under the FPS panel
+        run: ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target macos --headless --fps -v --filter "a press outside the input"
       # The default keymap with AppKit's key input: the platform's defaults,
       # an app's rebinding and unbinding (Windows and Linux run it in their
       # examples jobs).
