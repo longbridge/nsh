@@ -1957,6 +1957,11 @@ pub enum KeyboardType {
     /// keyboard (the closest it has).
     #[prop(rename = "numbers-and-punctuation")]
     NumbersAndPunctuation,
+    /// Letters and digits of the Latin alphabet (`ascii-capable`): codes,
+    /// commands. An input method that composes (Pinyin, Kana) shows its
+    /// Latin layout.
+    #[prop(rename = "ascii-capable")]
+    AsciiCapable,
     /// E-mail addresses (`email-address`).
     #[prop(rename = "email-address")]
     Email,
