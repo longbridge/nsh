@@ -505,6 +505,11 @@ pub struct ViewProps {
     /// recycles its cells, so in the tree they are not in their rows'
     /// order. Scroll views read their content so without it.
     pub screen_order: Option<crate::geometry::Axis>,
+    /// A horizontal scroll view laid out right to left: its content is read
+    /// from the right. Its children's frames count from the left either way
+    /// (a list's from its start). Set by the core.
+    #[doc(hidden)]
+    pub right_to_left: bool,
     /// The `disabled` prop. `accessibility.state.disabled` says it too, but
     /// also what the app only tells assistive technologies
     /// (`accessibilityState`). Set by the core.

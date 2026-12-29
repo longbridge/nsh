@@ -16,11 +16,20 @@ mod access;
 mod app_directory;
 mod cache;
 mod error;
+#[cfg(not(all(feature = "shader", feature = "link-gates")))]
 #[cfg_attr(not(feature = "shader"), path = "gpu_off.rs")]
 pub mod gpu;
 // Where shader frames go: read back, or on surfaces the backend shows.
 #[cfg(feature = "shader")]
 mod frames;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[allow(unreachable_pub, dead_code, unused_imports)]
+#[path = "gpu_off.rs"]
+mod gpu_off;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[allow(unreachable_pub, dead_code, unused_imports)]
+#[path = "gpu.rs"]
+mod gpu_real;
 mod host_channel;
 mod host_profile;
 mod local_storage;
@@ -30,9 +39,23 @@ pub mod logging;
 pub mod net;
 pub mod perf;
 mod script;
+#[cfg(not(all(feature = "shader", feature = "link-gates")))]
 #[cfg_attr(not(feature = "shader"), path = "shader_off.rs")]
 pub mod shader;
 mod shader_frame;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[doc(hidden)]
+pub mod shader_gates;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+pub use shader_gates::{gpu, shader};
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[allow(unreachable_pub, dead_code, unused_imports)]
+#[path = "shader_off.rs"]
+mod shader_off;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[allow(unreachable_pub, dead_code, unused_imports)]
+#[path = "shader.rs"]
+mod shader_real;
 #[cfg(all(feature = "shader", any(target_vendor = "apple", windows)))]
 #[cfg_attr(windows, path = "shader_surfaces_windows.rs")]
 mod shader_surfaces;
@@ -419,6 +442,9 @@ pub struct Bundle {
     /// What launches the app again ([`Bundle::launcher`]).
     #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
     pub(crate) launcher: Option<Arc<updates::Launcher>>,
+    /// Counts the app a launch picked until its engine starts.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    pub(crate) picked: updates::Picked,
     /// What runs the app's launcher in this bundle's place
     /// ([`Bundle::with_relaunch`]).
     relaunch: Option<Relaunch>,
@@ -678,6 +704,8 @@ impl Bundle {
             requirements: None,
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
             launcher: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            picked: updates::Picked::default(),
             relaunch: None,
         }
     }
@@ -711,6 +739,8 @@ impl Bundle {
             requirements: None,
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
             launcher: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            picked: updates::Picked::default(),
             relaunch: None,
         }
     }
@@ -805,9 +835,9 @@ impl Bundle {
     /// for a platform whose apps cannot start themselves again (iOS,
     /// Android): called on the main thread for `restartToPackage`, it stops
     /// this app's engine first and then picks what runs, as the updates of a
-    /// running app are its engine's. Not called while another engine of this
-    /// process runs from the same updates. Without it a downloaded package
-    /// runs from the app's next start.
+    /// running app are its engine's. Not called while another app of this
+    /// process runs from the same updates, or is about to. Without it a
+    /// downloaded package runs from the app's next start.
     #[doc(hidden)]
     pub fn with_relaunch(mut self, relaunch: impl Fn() + Send + Sync + 'static) -> Self {
         self.relaunch = Some(Relaunch(Arc::new(move || {
@@ -2094,6 +2124,7 @@ impl EnvironmentPins {
         }
         if let Some(scale) = self.font_scale.filter(|s| s.is_finite() && *s > 0.0) {
             environment.font_scale = scale;
+            environment.font_curve = None;
         }
         if let Some(safe_area) = self.safe_area {
             environment.safe_area = safe_area;
@@ -2250,9 +2281,10 @@ fn data_dir(config: &EngineConfig) -> Option<std::path::PathBuf> {
     })
 }
 
-/// Counts the engine of `config` among those that run from its app's
-/// updates, and has the app launched again in its place only while it is the
-/// one ([`Bundle::with_relaunch`]).
+/// Counts the engine of `config` among the apps that run from the same
+/// updates (from its launch on, when one picked it), and has the app
+/// launched again in its place only while it is the one
+/// ([`Bundle::with_relaunch`]).
 #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
 fn runs_from_updates(config: &mut EngineConfig) -> Option<updates::Running> {
     let updates = data_dir(config)?.join(updates::DIR);
@@ -2265,7 +2297,7 @@ fn runs_from_updates(config: &mut EngineConfig) -> Option<updates::Running> {
             !updates::shared(&updates) && relaunch()
         })));
     }
-    Some(updates::Running::from(updates))
+    Some(bundle.picked.start(updates))
 }
 
 /// The context for Rust code, with the app's native directories resolved
@@ -2509,6 +2541,8 @@ enum Message {
     CallerEvent(String, nsh_core::JsonValue),
     /// The embedding app's answer to call `.0` (`host.call`).
     HostReply(u64, Result<nsh_core::JsonValue, String>),
+    /// What the test's function for call `.0` of a stand-in threw.
+    ModuleFakeThrew(u64, Box<nsh_core::element::Exception>),
     /// The embedding app's answer to call `.0` the core made
     /// ([`nsh_core::element::host_call`], and JS's calls without a
     /// channel of their own).
@@ -4058,7 +4092,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         core.set_audio(config.audio.clone());
         core.set_window_backend(config.windows.clone());
         core.set_login_item(config.login_item.clone());
-        core.set_font_scale(app_env.font_scale);
+        core.set_font_scaling(font_scaling(&app_env));
         core.set_class_environment(class_environment(&app_env));
         core.set_header_heights(config.header_heights.0, config.header_heights.1);
         if let Some(source) = sink.header_heights_source() {
@@ -4209,7 +4243,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             mouse_moves: Vec::new(),
             mouse_moved: None,
             key_path: Vec::new(),
-            sets_seen: FxHashMap::default(),
+            sets_seen: SetsSeen::default(),
             resized: None,
             roots_resized: Vec::new(),
             screen: ScreenLengths {
@@ -5643,8 +5677,8 @@ struct State<M: TextEngine> {
     /// The views a key transition reaches: the core fills it, and the
     /// engine notifies each (a buffer reused between events).
     key_path: Vec<NodeId>,
-    /// [`keep_last_sets`]'s buffer, reused.
-    sets_seen: FxHashMap<(u8, NodeId, u32), usize>,
+    /// [`keep_last_sets`]'s buffers, reused.
+    sets_seen: SetsSeen,
     /// The viewport size a resize set this turn ([`MountSink::resized`]).
     resized: Option<Size<Points>>,
     /// The roots [`EngineControl::set_root_size`] sized this turn, each
@@ -6771,6 +6805,7 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         dark: env.color_scheme == ColorScheme::Dark,
         accent_color: env.accent_color,
         font_scale: env.font_scale,
+        font_curve: env.font_curve,
         reduce_motion: env.reduce_motion,
         screen_reader: env.screen_reader,
         reads_active_descendants: env.reads_active_descendants,
@@ -6813,6 +6848,11 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
 /// found no GPU (`unavailable`: [`EngineControl::shaders_unavailable`]).
 fn drawn_shaders(env: &mut Environment, unavailable: bool) {
     env.shaders &= env.cell.is_none() && !unavailable && !shader::no_gpu();
+}
+
+/// How the environment's text size grows text of each size.
+fn font_scaling(env: &Environment) -> nsh_core::platform::FontScaling {
+    nsh_core::platform::FontScaling::new(env.font_scale, env.font_curve)
 }
 
 /// What class variants read from the environment.
@@ -6925,16 +6965,17 @@ fn apply_environment<M: TextEngine>(
     // The app's language and text size (`set_locale`, `set_font_scale`)
     // over the platform's, an embedding app's included.
     state.app_environment.apply(&mut env);
-    // The language the app picked lays it out in its direction, as the
-    // user's own would. An embedding app's language does not: the direction
-    // stays the system's there.
-    if let Some(locale) = state.app_environment.locale {
-        env.rtl = locale.right_to_left();
-    }
+    // The language the app picked lays it out in its direction, else the
+    // one of the user's its text shows in. An embedding app's language does
+    // not: the direction stays the system's there.
+    env.rtl = match state.app_environment.locale {
+        Some(locale) => locale.right_to_left(),
+        None => state.core.lays_out_rtl(&env),
+    };
     // The app's points: the platform's divided by the UI scale.
     let env = env.at_ui_scale();
     let scaled = set_ui_scale(state, env.ui_scale);
-    state.core.set_font_scale(env.font_scale);
+    state.core.set_font_scaling(font_scaling(&env));
     state.core.set_class_environment(class_environment(&env));
     state.core.set_safe_area(insets(&env));
     let window = env.window;
@@ -7602,6 +7643,11 @@ fn handle_in_app_points<M: TextEngine>(
                 script.host_reply(id, result);
             }
         }
+        Message::ModuleFakeThrew(id, exception) => {
+            if let Some(script) = script {
+                script.throw_module_fake(id, &exception);
+            }
+        }
         Message::CoreHostReply(id, result) => state.core.answer_host(
             id,
             result.map_err(nsh_core::host_channel::HostError::Failed),
@@ -7688,11 +7734,12 @@ fn trace_phases(phases: &nsh_core::CommitPhases) -> String {
 fn trace_work(work: &nsh_core::WorkCounts) -> String {
     format!(
         "work: layouts {} computed / {} cached, texts {} measured / {} cached, \
-         class styles {} resolved / {} cached, {} list cells bound",
+         {} typeset, class styles {} resolved / {} cached, {} list cells bound",
         work.layouts,
         work.layout_cache_hits,
         work.text_measures,
         work.text_cache_hits,
+        work.text_prepares,
         work.style_cache_misses,
         work.style_cache_hits,
         work.list_binds,
@@ -7737,44 +7784,67 @@ fn extend_frame(frame: &mut Vec<nsh_core::MountItem>, items: Vec<nsh_core::Mount
 /// the paced ones) relay and restyle the same cells. Frames apart from
 /// each other by a layout animation are all kept: the platform animates
 /// each with the one before it (a list's rows set where they showed, then
-/// slide: `nsh_core`'s `list_motion.rs`). A view focused in between keeps
-/// what was last set before its focus too: a platform may refuse a focus to
-/// a view without an area, or one that takes no focus yet, and nothing asks
-/// again once the later item places it. Once per turn, with `last` the
-/// reused buffer.
-fn keep_last_sets(
-    frame: &mut Vec<nsh_core::MountItem>,
-    last: &mut FxHashMap<(u8, NodeId, u32), usize>,
-) {
-    use nsh_core::{Command, MountItem};
+/// slide: `nsh_core`'s `list_motion.rs`). But an animation that goes on
+/// after something was applied at once is still the one before. A view
+/// focused in between keeps what was last set before its focus too: a
+/// platform may refuse a focus to a view without an area, or one that takes
+/// no focus yet, and nothing asks again once the later item places it. Once
+/// per turn, with `seen` the reused buffers.
+fn keep_last_sets(frame: &mut Vec<nsh_core::MountItem>, seen: &mut SetsSeen) {
+    use nsh_core::{Command, LayoutAnimation, MountItem};
+    let SetsSeen { last, replaced } = seen;
     last.clear();
-    let mut before_focus = Vec::new();
-    let mut repeated = false;
-    let mut run = 0;
+    replaced.clear();
+    // The run of items under one layout animation, by number, and the one
+    // it interrupts to apply something at once.
+    let mut run = (0, None);
+    let mut interrupted = None;
+    let mut runs = 0;
     for (k, item) in frame.iter().enumerate() {
-        run += matches!(item, MountItem::LayoutAnimation(_)) as u32;
-        if let Some(key) = sets_whole(item, run) {
-            repeated |= last.insert(key, k).is_some();
+        if let MountItem::LayoutAnimation(animation) = item {
+            let animation = Some(*animation);
+            let goes_on = interrupted.take().filter(|&(_, a)| a == animation);
+            let next = goes_on.unwrap_or_else(|| {
+                runs += 1;
+                (runs, animation)
+            });
+            if animation == Some(LayoutAnimation::default()) {
+                interrupted = Some(run);
+            }
+            run = next;
+        } else if let Some(key) = sets_whole(item, run.0) {
+            replaced.extend(last.insert(key, k));
         } else if let MountItem::Command {
             id,
             command: Command::Focus | Command::FocusInPlace,
         } = *item
         {
             // Its frame, style and events: what a focus depends on.
-            let sets = [(0, id, run), (2, id, 0), (4, id, 0)];
-            before_focus.extend(sets.iter().filter_map(|key| last.remove(key)));
+            let around = interrupted.unwrap_or(run);
+            for key in [(0, id, run.0), (0, id, around.0), (2, id, 0), (4, id, 0)] {
+                last.remove(&key);
+            }
         }
     }
-    if !repeated {
+    if replaced.is_empty() {
         return;
     }
-    let (mut k, mut run) = (0, 0);
-    frame.retain(|item| {
+    replaced.sort_unstable();
+    let mut replaced = replaced.drain(..).peekable();
+    let mut k = 0;
+    frame.retain(|_| {
         k += 1;
-        run += matches!(item, MountItem::LayoutAnimation(_)) as u32;
-        sets_whole(item, run)
-            .is_none_or(|key| last.get(&key) == Some(&(k - 1)) || before_focus.contains(&(k - 1)))
+        replaced.next_if_eq(&(k - 1)).is_none()
     });
+}
+
+/// What [`keep_last_sets`] works with.
+#[derive(Default)]
+struct SetsSeen {
+    /// The last item that sets each part ([`sets_whole`]), by its place.
+    last: FxHashMap<(u8, NodeId, u32), usize>,
+    /// The items a later one replaces.
+    replaced: Vec<usize>,
 }
 
 /// The part of a view an item sets whole, and the view: of two such items
@@ -8353,6 +8423,33 @@ mod tests {
             })
             .collect();
         assert_eq!(frames, [50.0, 20.0]);
+
+        // Frames of two rounds under one animation are of one move, with
+        // what applied at once between them.
+        let moved = |update, between: Vec<MountItem>| -> Vec<(u32, f32)> {
+            let mut frame = vec![animation(update), at(4, 50.0)];
+            super::extend_frame(&mut frame, between);
+            super::extend_frame(&mut frame, vec![animation(update), at(4, 20.0)]);
+            super::keep_last_sets(&mut frame, &mut Default::default());
+            frame
+                .iter()
+                .filter_map(|m| match m {
+                    MountItem::Frame { id, frame } => Some((*id, frame.origin.y.0)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let applied = || vec![animation(None), at(6, 9.0), at(6, 0.0)];
+        assert_eq!(moved(eased, applied()), [(6, 0.0), (4, 20.0)]);
+        // An animation set again is another move, and so is one that equals
+        // nothing (an app's `NaN`).
+        assert_eq!(moved(eased, Vec::new()), [(4, 50.0), (4, 20.0)]);
+        let not_a_number = eased.map(|t| nsh_core::LayoutTransition {
+            duration_ms: f32::NAN,
+            ..t
+        });
+        let frames = moved(not_a_number, applied());
+        assert_eq!(frames, [(4, 50.0), (6, 0.0), (4, 20.0)]);
     }
 
     #[test]
@@ -8378,7 +8475,7 @@ mod tests {
             command: Command::Focus,
         };
         // Each item as its view, and where its frame is (`None`: events,
-        // or the focus).
+        // the focus, or a layout animation).
         let kept = |mut frame: Vec<MountItem>| -> Vec<(char, u32, f32)> {
             super::keep_last_sets(&mut frame, &mut Default::default());
             frame
@@ -8387,6 +8484,7 @@ mod tests {
                     MountItem::Frame { id, frame } => ('f', *id, frame.origin.y.0),
                     MountItem::Events { id, .. } => ('e', *id, 0.0),
                     MountItem::Command { id, .. } => ('c', *id, 0.0),
+                    MountItem::LayoutAnimation(_) => ('a', 0, 0.0),
                     _ => unreachable!(),
                 })
                 .collect()
@@ -8424,6 +8522,15 @@ mod tests {
             kept(frame),
             [('f', 4, 2.0), ('e', 4, 0.0), ('c', 4, 0.0), ('c', 4, 0.0)]
         );
+        // Also what an animation set that goes on after the focus.
+        let [at_once, eased] = [Default::default(), nsh_core::LayoutAnimation::LINEAR];
+        let mut frame = vec![MountItem::LayoutAnimation(eased)];
+        frame.extend(set(4, 1.0));
+        frame.extend([MountItem::LayoutAnimation(at_once), focus(4)]);
+        frame.push(MountItem::LayoutAnimation(eased));
+        frame.extend(set(4, 2.0));
+        let frames: Vec<_> = kept(frame).into_iter().filter(|m| m.0 == 'f').collect();
+        assert_eq!(frames, [('f', 4, 1.0), ('f', 4, 2.0)]);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

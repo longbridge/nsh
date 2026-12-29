@@ -11,7 +11,8 @@ use std::{
 use nsh_base::{
     DataTableApi, DataTableCell, DataTableCellPosition, DataTableCellRange, DataTableColumn,
     DataTableColumnGroup, DataTableColumnMove, DataTableRows, DataTableSelection, DataTableSort,
-    DataTableSortDirection, data_table, resize_handle,
+    DataTableSortDirection, ScrollbarLook, ScrollbarTheme, data_table, dialog, popover,
+    resize_handle,
 };
 use nsh_core::{
     Command, Cursor, MountItem, NodeId, Size,
@@ -255,6 +256,87 @@ fn android_reads_the_rows_in_the_scroll_view_over_them() {
             "{os:?}: the hit layer"
         );
     }
+}
+
+/// [`Quotes`] with a view in each cell that sets `pointerEvents`.
+#[component]
+fn QuotesWithPointerEvents() -> impl IntoElement {
+    quotes_table().render_cell(|cell: &DataTableCell| {
+        view()
+            .flex_row()
+            .child(text(cell.text.clone()))
+            .child(view().size(px(10.0)).pointer_events(PointerEvents::Auto))
+    })
+}
+
+/// A view in a cell that sets `pointerEvents` has the rows' layer mount
+/// `box-none`, and the views under it values of their own, so Android keeps
+/// each of them as a view: a screen reader finds nothing in one without an
+/// area.
+#[test]
+fn android_reads_the_rows_beside_a_view_with_pointer_events_in_a_cell() {
+    #[derive(Default)]
+    struct Seen {
+        parents: HashMap<NodeId, NodeId>,
+        areas: HashMap<NodeId, bool>,
+        rows: Vec<NodeId>,
+        group: Option<(NodeId, PointerEvents)>,
+    }
+    let viewport = Size::new(px(600.0), px(300.0));
+    let mut app = Headless::start(EngineConfig {
+        viewport,
+        environment: Environment {
+            window: viewport,
+            os: Os::Android,
+            ..Environment::default()
+        },
+        ..EngineConfig::new(nsh_testing::windowed_root::<QuotesWithPointerEvents>())
+    })
+    .unwrap();
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let into = seen.clone();
+    app.observe(move |_, batch| {
+        let mut seen = into.lock().unwrap();
+        for item in &batch.items {
+            match item {
+                MountItem::Insert { parent, child, .. } => {
+                    seen.parents.insert(*child, *parent);
+                }
+                MountItem::Frame { id, frame, .. } => {
+                    let area = frame.size.width.0 > 0.0 && frame.size.height.0 > 0.0;
+                    seen.areas.insert(*id, area);
+                }
+                MountItem::ViewProps { id, props } => match props.accessibility.role {
+                    AccessibilityRole::Row => seen.rows.push(*id),
+                    AccessibilityRole::RowGroup => seen.group = Some((*id, props.pointer_events)),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait_for("AAPL").unwrap();
+    let seen = seen.lock().unwrap();
+    let (group, pointer_events) = seen.group.expect("the rows' layer");
+    assert_eq!(pointer_events, PointerEvents::BoxNone);
+    let mut in_group = 0;
+    for row in &seen.rows {
+        let mut above = Vec::new();
+        let mut view = *row;
+        while let Some(&parent) = seen.parents.get(&view) {
+            above.push(parent);
+            view = parent;
+        }
+        let Some(end) = above.iter().position(|view| *view == group) else {
+            continue;
+        };
+        in_group += 1;
+        for view in &above[..end] {
+            assert_ne!(seen.areas.get(view), Some(&false), "above row {row}");
+        }
+    }
+    assert!(in_group >= 2, "the body rows: {in_group}");
 }
 
 #[test]
@@ -4185,4 +4267,168 @@ fn a_selection_given_before_its_column_applies_once_it_is_there() {
     app.press("Load").unwrap();
     app.press("Ask").unwrap();
     app.wait_for("Selected Some(1)").unwrap();
+}
+
+/// What stands beside the button in each cell of [`CellNeighbors`].
+const NEIGHBORS: [&str; 5] = ["not-set", "none", "auto", "box-none", "scroll"];
+
+/// A scroll view whose bar has a look of its own, which the core draws in
+/// views that set `pointerEvents` themselves.
+fn styled_scroll() -> impl IntoElement {
+    let mut look = ScrollbarLook::default();
+    look.thumb_class = Some("bg-gray-500".into());
+    let mut theme = ScrollbarTheme::default();
+    theme.vertical = Some(look);
+    scroll()
+        .size(px(24.0))
+        .scrollbar(theme)
+        .child(view().size(px(24.0)))
+}
+
+/// A view beside a button that does not overlap it, as `neighbor` says.
+fn neighbor(neighbor: &str) -> AnyElement {
+    let beside = view().size(px(24.0));
+    match neighbor {
+        "none" => beside.pointer_events(PointerEvents::None).into_element(),
+        "auto" => beside.pointer_events(PointerEvents::Auto).into_element(),
+        "box-none" => beside.pointer_events(PointerEvents::BoxNone).into_element(),
+        "scroll" => styled_scroll().into_element(),
+        _ => beside.into_element(),
+    }
+}
+
+/// A table of one row with a column for each of [`NEIGHBORS`]: its cell has
+/// a button and that neighbor beside it.
+#[component]
+fn CellNeighbors() -> impl IntoElement {
+    let heard = signal(String::from("nothing"));
+    let entered = signal(String::from("nothing"));
+    let columns: Vec<_> = NEIGHBORS
+        .iter()
+        .map(|key| {
+            let mut c = column(key);
+            c.width = Some(px(110.0));
+            c
+        })
+        .collect();
+    view()
+        .child(
+            data_table()
+                .h(px(160.0))
+                .columns(columns)
+                .data(DataTableRows::new(1).texts("not-set", ["1"]))
+                .render_cell(move |cell: &DataTableCell| {
+                    let key = NEIGHBORS[cell.column as usize];
+                    view()
+                        .flex_row()
+                        .on_mouse_enter(move |_: &MouseEvent| entered.set(key.to_owned()))
+                        .on_mouse_leave(move |_: &MouseEvent| entered.set("nothing".into()))
+                        .child(
+                            view()
+                                .test_id(&format!("button-{key}"))
+                                .size(px(24.0))
+                                .on_press(move || heard.set(format!("button {key}"))),
+                        )
+                        .child(neighbor(key))
+                })
+                .on_row_press(move |_: &nsh_base::DataTablePress| heard.set("row".into())),
+        )
+        .child(view().test_id("out").h(px(20.0)))
+        .child(text(move || format!("Pressed {}", heard.get())))
+        .child(text(move || format!("Entered {}", entered.get())))
+}
+
+/// #8598: a view that sets `pointerEvents` in a cell left the rest of the
+/// cell without the presses and hovers the hit layer passes on.
+#[test]
+fn a_cells_button_takes_its_press_whatever_pointer_events_the_view_beside_it_sets() {
+    let mut app = desktop(EngineConfig::new(
+        nsh_testing::windowed_root::<CellNeighbors>(),
+    ));
+    let mut heard = Vec::new();
+    for key in NEIGHBORS {
+        app.press(&format!("id:button-{key}")).unwrap();
+        app.settle();
+        heard.push((
+            key,
+            app.screen().count(&format!("Pressed button {key}")) == Ok(1),
+        ));
+    }
+    assert!(heard.iter().all(|(_, pressed)| *pressed), "{heard:?}");
+}
+
+#[test]
+fn a_cells_views_hear_the_mouse_whatever_pointer_events_a_view_in_it_sets() {
+    let mut app = desktop(EngineConfig::new(
+        nsh_testing::windowed_root::<CellNeighbors>(),
+    ));
+    let mut heard = Vec::new();
+    for key in NEIGHBORS {
+        app.hover(&format!("id:button-{key}")).unwrap();
+        app.settle();
+        heard.push((key, app.screen().count(&format!("Entered {key}")) == Ok(1)));
+        app.hover("id:out").unwrap();
+        app.settle();
+        assert_eq!(app.screen().count("Entered nothing"), Ok(1), "left {key}");
+    }
+    assert!(heard.iter().all(|(_, entered)| *entered), "{heard:?}");
+}
+
+/// A table whose cell opens a popover, or a dialog, with a button beside a
+/// scroll view with a bar of its own look.
+fn cell_popup(in_dialog: bool) -> impl IntoElement {
+    let heard = signal("nothing");
+    view()
+        .child(
+            data_table()
+                .h(px(160.0))
+                .columns(vec![column("a")])
+                .data(DataTableRows::new(1).texts("a", ["1"]))
+                .render_cell(move |_: &DataTableCell| {
+                    let content = view()
+                        .flex_row()
+                        .child(
+                            view()
+                                .test_id("inside")
+                                .size(px(24.0))
+                                .on_press(move || heard.set("inside")),
+                        )
+                        .child(styled_scroll());
+                    if in_dialog {
+                        dialog().label("Details").child(content).into_element()
+                    } else {
+                        popover()
+                            .default_open(true)
+                            .trigger(view().size(px(20.0)))
+                            .child(content)
+                            .into_element()
+                    }
+                }),
+        )
+        .child(text(move || format!("Pressed {}", heard.get())))
+}
+
+#[component]
+fn CellPopover() -> impl IntoElement {
+    cell_popup(false)
+}
+
+#[component]
+fn CellDialog() -> impl IntoElement {
+    cell_popup(true)
+}
+
+/// #8598: what a cell opens shows over the table, not under its hit layer,
+/// so its views take the pointer themselves.
+#[test]
+fn a_popup_a_cell_opens_takes_presses_beside_a_view_with_pointer_events_of_its_own() {
+    for config in [
+        EngineConfig::new(nsh_testing::windowed_root::<CellPopover>()),
+        EngineConfig::new(nsh_testing::windowed_root::<CellDialog>()),
+    ] {
+        let mut app = desktop(config);
+        app.wait_for("id:inside").unwrap();
+        app.press("id:inside").unwrap();
+        app.wait_for("Pressed inside").unwrap();
+    }
 }

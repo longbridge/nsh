@@ -205,6 +205,13 @@ impl Handlers {
         self.by_node.entry(node).or_default().push((kind, listener));
     }
 
+    /// Drops `listener` from node `node`'s.
+    fn remove_listener(&mut self, node: NodeId, listener: &Listener<EventPayload>) {
+        if let Some(handlers) = self.by_node.get_mut(&node) {
+            handlers.retain(|(_, l)| !l.ptr_eq(listener));
+        }
+    }
+
     /// Drops node `node`'s handlers.
     pub(super) fn remove(&mut self, node: NodeId) {
         self.by_node.remove(&node);
@@ -1680,6 +1687,9 @@ pub(super) struct Components {
     /// The text size the app asked for (`Some(None)`: the user's again),
     /// for the engine ([`Core::apply_environment_requests`]).
     pub(super) font_scale_request: Option<Option<f32>>,
+    /// The app's new translations show its text in a language of the other
+    /// direction, for the engine ([`Core::apply_environment_requests`]).
+    direction_request: bool,
     /// The language of the app's text last sent to an iOS or Android
     /// platform ([`Command::TextLocale`]).
     text_locale: Option<crate::platform::Locale>,
@@ -1717,6 +1727,9 @@ pub(super) struct Components {
     /// Elements to measure once this commit is laid out
     /// ([`crate::element::ElementRef::measure`]).
     pub(super) measures: Vec<(NodeId, AnswerSlot<Option<crate::Measurement>>)>,
+    /// The nodes that listen to an event only for listeners refs added
+    /// ([`Core::listen_by_ref`]).
+    pub(super) ref_listening: Vec<(NodeId, EventKind)>,
     /// Lists to tell where their viewports start once this commit is laid
     /// out ([`crate::element::ElementRef::measure_scroll_position`]).
     pub(super) scroll_positions: Vec<(NodeId, AnswerSlot<Option<crate::ListScrollPosition>>)>,
@@ -1888,6 +1901,7 @@ impl Default for Components {
             url_requests: Vec::new(),
             locale_request: None,
             font_scale_request: None,
+            direction_request: false,
             text_locale: None,
             shaping_locale: Environment::default().locale,
             asks_quit: false,
@@ -1920,6 +1934,7 @@ impl Default for Components {
             next_fetch: 1,
             animations: FxHashMap::default(),
             measures: Vec::new(),
+            ref_listening: Vec::new(),
             scroll_positions: Vec::new(),
             transition_times: Vec::new(),
             text_contents: Vec::new(),
@@ -2245,16 +2260,9 @@ impl<M: TextEngine> Core<M> {
     pub fn set_translations(&mut self, translations: crate::i18n::Translations) {
         let _entered = self.components.runtime.enter();
         let stored = crate::element::global::<crate::i18n::Translations>();
-        let env = self.components.environment;
-        let before =
-            crate::i18n::text_locale(&stored.get(), env.locale, env.locale_settings.languages);
+        let before = stored.get_untracked();
         stored.set(translations);
-        if crate::i18n::text_locale(&stored.get(), env.locale, env.locale_settings.languages)
-            != before
-        {
-            self.localize_platform();
-            self.update_shaping_locale();
-        }
+        self.translations_changed(&before);
     }
 
     /// Merges `map` into this surface's translations and updates menus if the
@@ -2275,18 +2283,49 @@ impl<M: TextEngine> Core<M> {
         self.set_translations(next);
     }
 
-    /// Re-localizes menus when translations updated in place changed the
-    /// selected language.
+    /// Re-localizes menus, and asks for the direction again, when
+    /// translations updated in place changed the selected language.
     fn translations_changed(&mut self, before: &crate::i18n::Translations) {
         let _entered = self.components.runtime.enter();
         let current = crate::element::global::<crate::i18n::Translations>().get_untracked();
         let env = self.components.environment;
-        if crate::i18n::text_locale(&current, env.locale, env.locale_settings.languages)
-            != crate::i18n::text_locale(before, env.locale, env.locale_settings.languages)
-        {
+        let shown = crate::i18n::text_locale(&current, env.locale, env.locale_settings.languages);
+        if shown != crate::i18n::text_locale(before, env.locale, env.locale_settings.languages) {
             self.localize_platform();
             self.update_shaping_locale();
         }
+        // Without translations the platform's direction counts again.
+        let turns = if current.locales().is_empty() {
+            !before.locales().is_empty()
+        } else {
+            shown.right_to_left() != env.rtl
+        };
+        if turns {
+            self.components.direction_request = true;
+        }
+    }
+
+    /// Whether the app is laid out right to left where the platform reports
+    /// `env`: as the language its text shows in is written. The platform's
+    /// `rtl` is that of the user's first language, which an app may have no
+    /// translations for: on an Arabic device, one in English and Chinese
+    /// shows its English, left to right. A page's own direction stands
+    /// whatever the language. So does an `rtl` that is not that of the
+    /// user's first language (the system's beside an embedding app's
+    /// language, a test's), and that of an app without translations, which
+    /// says nothing of its language.
+    #[doc(hidden)]
+    pub fn lays_out_rtl(&self, env: &crate::platform::Environment) -> bool {
+        let languages = env.locale_settings.languages;
+        if env.explicit_direction || languages.first().right_to_left() != env.rtl {
+            return env.rtl;
+        }
+        let _entered = self.components.runtime.enter();
+        let translations = crate::element::global::<crate::i18n::Translations>().get_untracked();
+        if translations.locales().is_empty() {
+            return env.rtl;
+        }
+        crate::i18n::text_locale(&translations, env.locale, languages).right_to_left()
     }
 
     /// Updates the resolved shaping locale and relayouts existing text and
@@ -2347,12 +2386,14 @@ impl<M: TextEngine> Core<M> {
 
     /// Drains both app overrides together. Even a reset to the previous
     /// value needs a report: JS may have shown another value this turn.
+    /// Also `true` when new translations change the layout direction
+    /// ([`Self::lays_out_rtl`]).
     #[doc(hidden)]
     pub fn apply_environment_requests(
         &mut self,
         app: &mut crate::platform::HostEnvironment,
     ) -> bool {
-        let mut requested = false;
+        let mut requested = std::mem::take(&mut self.components.direction_request);
         if let Some(locale) = self.take_locale_request() {
             app.locale = locale;
             requested = true;
@@ -9519,11 +9560,74 @@ impl<M: TextEngine> Core<M> {
         false
     }
 
+    /// Adds a ref's `listener` of `kind` to node `id`, or takes it off
+    /// ([`crate::element::ElementRef::listen_mouse_move`]).
+    fn listen_by_ref(
+        &mut self,
+        id: NodeId,
+        kind: EventKind,
+        listener: Listener<EventPayload>,
+        on: bool,
+    ) {
+        let id = self.base_of(id);
+        let listening = &mut self.components.ref_listening;
+        let entry = listening.iter().position(|&(n, k)| n == id && k == kind);
+        let host = self.key(id).ok().zip(self.host_of(id));
+        let inst = host.and_then(|(_, host)| self.components.instances.get_mut(&host));
+        let (Some((key, host)), Some(inst)) = (host, inst) else {
+            // The node may be gone by the time its listener is.
+            if let Some(entry) = entry {
+                self.components.ref_listening.swap_remove(entry);
+            }
+            return;
+        };
+        if on {
+            inst.handlers.push(id, kind, listener);
+            if self.nodes[key as usize].events.contains(kind) {
+                return;
+            }
+            if entry.is_none() {
+                self.components.ref_listening.push((id, kind));
+            }
+        } else {
+            inst.handlers.remove_listener(id, &listener);
+            let Some(entry) = entry else {
+                return;
+            };
+            // Another ref's is still there, or the node's own.
+            if inst.handlers.of(id).iter().any(|(k, _)| *k == kind) {
+                return;
+            }
+            self.components.ref_listening.swap_remove(entry);
+        }
+        let op = if id == host {
+            // A listener the app gives the component, or takes back,
+            // meanwhile leaves the root's own.
+            if let Some(root) = inst.root.as_mut() {
+                root.events.set(kind, on);
+            }
+            self.host_listen(id, kind)
+        } else {
+            Op::Listen {
+                id,
+                event: kind,
+                enabled: on,
+            }
+        };
+        let _ = self.apply_op(op);
+    }
+
     fn apply_action(&mut self, action: Action) {
         match action {
             Action::Command(id, command) => {
                 let _ = self.apply_op(Op::Command { id, command });
             }
+            Action::Listen {
+                id,
+                kind,
+                listener,
+                on,
+            } => self.listen_by_ref(id, kind, listener, on),
             // Answered as the command leaves for the platform
             // (`Core::take_commands`) or when the platform reports it.
             Action::WriteClipboard(command, answer) => {
@@ -10661,9 +10765,18 @@ impl<M: TextEngine> Core<M> {
                 if binding < crate::element::keys::FIRST_ID {
                     return false;
                 }
+                // Escape during a drag and drop cancels it; nothing hears
+                // it once the drag is over.
+                if binding == super::overlay::DRAG_ESCAPE_BINDING {
+                    if let Some(window) = self.drag.escape_window() {
+                        self.cancel_drag_in(window);
+                    }
+                    return true;
+                }
                 // Escape in a window showing an overlay listening to
-                // `onCancel`: that window's top one hears it.
-                // A drag and drop going on there is cancelled first.
+                // `onCancel`: that window's top one hears it. A drag that
+                // started there since the key was matched is cancelled
+                // first.
                 if let Some(window) = self.escape_window(binding) {
                     if !self.cancel_drag_in(window) {
                         self.overlay_cancel(window, false);
@@ -11224,7 +11337,7 @@ impl<M: TextEngine> Core<M> {
         let overlay = self.overlay_key_bindings();
         if keys.suspended > 0 {
             // A shortcut recorder has the focus: every key is its own,
-            // apart from a popup's Escape.
+            // apart from a popup's Escape and a drag's.
             return Arc::new(crate::keymap::Keymap::new(overlay));
         }
         if keys.list.is_empty() && overlay.is_empty() {
@@ -11238,9 +11351,9 @@ impl<M: TextEngine> Core<M> {
             keys.bindings(desktop, |owner| self.host_and_window_of_owner(owner))
         };
         drop(keys);
-        // The overlays' Escape ids, counting down from `u32::MAX` by window
-        // ([`super::overlay::escape_binding`]), stay above the views', which
-        // count up from 2^31.
+        // The Escape ids of a drag (`u32::MAX`) and of the overlays, counting
+        // down below it by window ([`super::overlay::escape_binding`]), stay
+        // above the views', which count up from 2^31.
         debug_assert!({
             let highest_view = views.iter().chain(&typed).map(|v| v.id).max();
             overlay.iter().all(|o| highest_view < Some(o.id))
@@ -11248,7 +11361,7 @@ impl<M: TextEngine> Core<M> {
         // JS's first, then the views', where the newest that may fire wins:
         // a focused component's keys win over the app's. Bindings
         // `OverFocused::Always` come after both, so they win over the components';
-        // the overlays' Escape (a popup closing) stays last.
+        // the overlays' Escape (a popup closing) and a drag's stay last.
         let js = self.components.js_keymap.bindings();
         let bindings = js
             .iter()

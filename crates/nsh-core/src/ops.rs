@@ -296,7 +296,7 @@ events! {
     AuxClick = "onAuxClick": "A non-primary mouse button was pressed and released within the press slop without an existing action taking either transition, bubbling from the nearest live shared ancestor after `onMouseUp` (payload: [`EventPayload::AuxClick`]; desktops, the terminal and the web).",
     MediaSession = "onMediaSession" as "": "The user pressed a system media control (root only; payload: `action`, [`crate::media_session::ACTION`]).",
     TextInput = "onTextInput": "Text committed into a focused view that listens with `onTextInput`: an input method's result string, and the characters a key types directly (payload: `text`). Text inputs report edits as `onChangeText` instead. Raised only while the view holds the focus; nothing while it composes.",
-    FileDragOver = "onFileDragOver": "A drag of local files or web links moved over its drop destination, or a modifier key changed while it rests there (payload: [`EventPayload::Mouse`]; at most one per frame; desktops and the Web).",
+    FileDragOver = "onFileDragOver": "A drag of local files or web links moved over its drop destination, or a modifier key changed while it rests there (payload: [`EventPayload::Mouse`]; at most one per frame; desktops, Android and the Web).",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -4296,7 +4296,8 @@ pub enum Prop {
     /// unfocuses), `"newline"` (inserts a line break; multiline inputs
     /// only). Default: `"blurAndSubmit"` for one line, `"newline"` for
     /// several. A multiline input that submits still takes line breaks
-    /// from Shift+Return or Option / Alt+Return on desktops.
+    /// from Shift+Return or Option / Alt+Return on hardware keyboards,
+    /// and on Android those the on-screen keyboard types.
     #[prop(js = "submitBehavior", on = INPUT)]
     SubmitBehavior(Option<SubmitBehavior>),
     /// `pasteBehavior`: what a paste does: `"insert"` (default) inserts its
@@ -4662,8 +4663,10 @@ pub enum Prop {
     DocumentLine(Option<u32>),
     /// The view's children take its own position among its siblings
     /// (`first:`, `last:`, `odd:`, `even:`, `only:`), not theirs among
-    /// its children: a node that only wraps its content. Set by
-    /// components (`Element::__pass_position`), never by JS.
+    /// its children: a node that only wraps its content. In a text it is
+    /// aligned and copied as its one child is, whose percentages are of the
+    /// text's width. Set by components (`Element::__pass_position`), never
+    /// by JS.
     PassPosition(bool),
     /// The view's `onContextMenu` is a fallback: a secondary click on it
     /// goes to the nearest view around it that listens, when one does,

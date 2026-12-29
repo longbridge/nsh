@@ -644,7 +644,7 @@ struct Compiler<'a, 's> {
 }
 
 /// Whether `e` is `import.meta.url`.
-fn is_import_meta_url(e: &Expression<'_>) -> bool {
+pub(crate) fn is_import_meta_url(e: &Expression<'_>) -> bool {
     let Expression::StaticMemberExpression(m) = e else {
         return false;
     };

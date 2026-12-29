@@ -74,7 +74,11 @@ holding a JS function (`HostInput::callback`) asked once per drag with `Callback
 source is its JSON (`HostInput::json`), carried in `EventPayload::Drag`. `dragPreview` is an overlay the core makes
 inside the source, as for `tooltip`, hidden until the drag (`OverlayProp::DragPreview`, which Rust's `drag_preview`
 sets on its own overlay). Destinations are hit tested from the last layout on every move and every ~16 ms tick, which
-also steps the scroll view or list near whose edge the pointer is.
+also steps the scroll view or list near whose edge the pointer is. Both skip what the views around it clip under the
+pointer (`Core::shows_at`): each clip counts where it is drawn, translations and sticky pinning included, and not at all
+where the core cannot tell (a scale, a rotation, an animated value, a mirrored list's rows). While a drag goes on, the
+core binds Escape in its window with every combination of modifiers, over the app's, the views' and the overlays'
+bindings.
 
 ## WebView downloads
 
@@ -157,7 +161,7 @@ Some callbacks are questions the system wants answered on the spot (may this
 text change, may the back button pop, may the sheet close, may this gesture begin, may the web view navigate): they are
 answered natively from props mounted beforehand, never by asking JS (blocking the main thread drops frames, can deadlock
 and reorders fast input). Events tell JS afterwards. Existing answers: input `maxLength` (`shouldChangeCharactersIn`,
-`InputFilter`), `submitBehavior` (`textFieldShouldReturn`, `textView:shouldChangeTextInRange:`, Android's `OnEditorActionListener` and input connection, AppKit's `doCommandBySelector:`), `popOnSwipe` / `popOnBack` (`gestureRecognizerShouldBegin`,
+`InputFilter`), `submitBehavior` (`textFieldShouldReturn`, `textView:shouldChangeTextInRange:`, Android's `OnEditorActionListener`, AppKit's `doCommandBySelector:`), `popOnSwipe` / `popOnBack` (`gestureRecognizerShouldBegin`,
 `navigationBar:shouldPopItem:`, Android `wantsBack()`: the `OnBackInvokedCallback` registration, or, where the window dispatches the back key instead (below 13, `enableOnBackInvokedCallback` off), taking the key in `NshView`'s unhandled key listener, before the activity's `onBackPressed`), `closeOnEscape` / `closeOnBackdropPress` / `closeOnSwipe`
 (`presentationControllerShouldDismiss`, the dialog's back; on Android also a keyboard's Escape that nothing in the
 dialog's window took, `ModalHost`'s `onKeyDown`), `pan` / `pinch` / `hitSlop` / the `pointerEvents` style /
@@ -242,13 +246,19 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   when no scroll view (nor a multiline field on Windows / GPUI, nor a hosted widget scrolling itself on Linux / macOS)
   is nearer or is the listener itself, and, when its `panActivation` names one axis (`PanActivation::axis`), the
   wheel goes along that axis or Ctrl is held (`input::wheel_along`); otherwise the scroll views around it take it. A listening scroll view, or a listener around one, only observes. One scroll
-  keeps its target (`input::WheelLatch`). On macOS, Windows and Linux, and within a GPUI surface, a mouse notch
-  at least 10 points from the first starts a new scroll under the pointer. Call `WheelLatch::retarget` before
-  routing the notch and release the scroll view latch too. Smaller movements keep the target until the axis
-  changes or the notches pause (`WHEEL_LATCH`). Touchpad gestures including momentum and precise steps keep
-  their target across pointer moves, as do consecutive notches on the web. A listener that comes under the
-  pointer during the same scroll only observes it. There is no
-  `preventDefault`: events reach JS after the fact, so the rule is what is mounted, as with `onContextMenu`. Linux
+  stays where it went, as a scroll view's does (`input::WheelLatch`, every backend's `wheel_event`): the view that
+  hears its first move, whether it takes the scroll or observes it, hears the rest of it whatever moves under the
+  pointer (rows of the list it scrolls), a trackpad gesture through the system's momentum (macOS, GPUI), steps while
+  they keep coming (`WHEEL_LATCH`; mouse notches along their axis, a touchpad's whichever way they turn; Linux until
+  the touchpad scroll stops). On macOS, Windows and Linux, and within a GPUI surface, a mouse notch at least 10 points
+  from the first starts a new scroll under the pointer. Call `WheelLatch::retarget` before routing the notch and
+  release the scroll view latch too. Smaller movements keep the target. Touchpad gestures including momentum and
+  precise steps keep it wherever the pointer goes, as do consecutive notches on the web. A scroll a scroll view has
+  started is not taken over by a listener that comes under the pointer meanwhile, which observes it only if no view
+  heard it before. Steps nothing scrolls by go to the listener under the pointer, one by one, until one takes them. A
+  view that leaves the tree hears no more of the scroll, though a removal animation still shows it
+  (`WheelLatch::removed`), and the next one found observes the rest. There is no `preventDefault`: events reach JS
+  after the fact, so the rule is what is mounted, as with `onContextMenu`. Linux
   `scroll_event`, macOS `scroll_event` (momentum included; a gesture going on still ends), Windows `input::wheel`
   (`WM_MOUSEWHEEL` notches as lines of 16 points), GPUI `events.rs` (GPUI's `ScrollDelta` unit), the web `nsh.js`
   `wheelEvent` (`DOM_DELTA_PAGE` as points of the viewport's height), Android `Mounter.wheel` (a mouse's `ACTION_SCROLL`
@@ -410,9 +420,11 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   platform reports the span's node `FOCUSED` (`set_states`, so `focus:` and `focus-within` follow) and `Focus` /
   `Blur`, and Return presses it (`PressDown` / `PressUp` / `Press` to the span, as a click on its characters). The
   headless driver walks links (`Screen::tab_stops`), the TUI, the web (`linkStops`, the browser's ring on the link's
-  elements) and Android too (`Mounter.moveFocus`: the text has Android's focus and `TextBox.focusedLink` is the link,
-  drawn in the highlight color as Android's own texts draw theirs); macOS, Windows, Linux and GPUI follow in a later
-  change, drawing their focus cue over the link's rects.
+  elements), Android (`Mounter.moveFocus`: the text has Android's focus and `TextBox.focusedLink` is the link, drawn in
+  the highlight color as Android's own texts draw theirs) and Windows (`keyboard::focus_link`: `Keyboard` holds the
+  owning text view and link node, `DrawnText::focused_link` paints a rounded accent focus ring over the link's trimmed
+  line rects, and UI Automation exposes the link's keyboard-focusable and focused state); macOS, Linux and GPUI follow
+  in a later change, drawing their focus cue over the link's rects.
   A ref's `focus()` on a stop moves the keyboard focus to it as Tab does (`focus:`, `onFocus`; a popup gives it back to
   its trigger), and `blur()` takes it off: `Command::Focus` / `Blur` reach the platforms for any view, and AppKit makes
   the view first responder (`input::focus_control`, past a field that edits), the browser focuses the element with
@@ -422,7 +434,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   root's (`dismiss_keyboard`) ends any editing. On macOS a web view has the focus while its page does
   (`native::focused_web`), so its `blur()` takes the keyboard back from the page, and its `focus()` makes the
   `WKWebView` the first responder (`input::focus_page`; `focusable={false}` keeps it out): one asked for before the
-  `WKWebView` is made waits for it, unless a later `focus()`, `blur()` or `dismiss_keyboard`, or the user, moves the focus first (`native::WaitingFocus`). Linux grabs the
+  `WKWebView` is made waits for it, unless a later `focus()`, `blur()` or `dismiss_keyboard`, or the user, moves the focus first (`native::WaitingFocus`). A page that takes the
+  keyboard by itself, as from a click, is a focus of its web view too, which `focus-within`, `onFocusIn` and `onFocusOut` around it hear: the
+  `WKWebView`s are of a subclass that reports it (`native::web_view_class`). Linux grabs the
   stop's widget (`key_focus::focus`), Android requests the native focus on a managed stop
   (`Mounter.focusManaged`, focusable in touch mode for that session), and keeps a request for a view not shown yet (a
   page in the batch that pushes it or under its transition shader, a dialog's content before its window shows) until
@@ -467,7 +481,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (`MountItem::Overflow`, in the view's coordinates, from the layout frames and the descendants' `hitSlop`, only
   when it changes; clipping views, scroll views, lists and stacks have none). When a view is made after layout
   (a paced list row, culled content or a command for it) or reclaimed, the same batch updates the hit areas of its
-  ancestors, as it does when hit slop changes without layout (`Core::flush_overflow`). A child's slop reaching out of its parent
+  ancestors, as it does when hit slop changes without layout, or a relayout boundary laid out on its own covers another
+  area (`Core::flush_overflow`). A child's slop reaching out of its parent
   so takes touches through every view around it that does not clip; siblings keep their order (the topmost first). `NshView`'s `hitTest` looks in its subviews when the point is outside its
   bounds (and hit slop) but in that area, and never returns the view itself there; Android's `Box` delivers the touch
   (and the rest of the gesture) to the child whose area holds it, which passes it on to its children only, and the touch
@@ -525,7 +540,15 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   finger's path, so it would take a 1.5:1 diagonal before the gate saw 10 points sideways. Android: the root's
   `TouchTracker` decides on each move before the views below see it and, on activation, blocks the `ScrollBox`es
   around (`gateBlocked`) and disallows their
-  interception; a scroll view that intercepts first (past its touch slop) wins as before. The gated `Box` takes the
+  interception; a scroll view that intercepts first (past its touch slop) wins as before, and one inside a non-edge
+  pan that can still move for the drag along the pan's axis (`TouchTracker.innerScrollTakes`) wins too when one quick
+  move passes its slop and the pan's offset together: the gate fails. An edge pan goes before the scroll views inside:
+  from a finger down at its edge until the gate decides, those that scroll along its axis wait (`ScrollBox.gateWaits`),
+  then scroll the whole drag if it fails, and come to rest if it activates (a page caught turning); a second finger ends
+  the wait. The tracker decides an edge pan also when nothing on the finger's path listens to touches (a drawer with
+  only `onPanStart`); without an edge, such a view's pan is left to `Box.panStarts`, after the scroll views inside. A
+  scroll view inside that the activation blocks also gives up the touch it claimed on the down (`ScrollBox.letGo`), or
+  the gated `Box` could not intercept the drag for its own pan. The gated `Box` takes the
   touches that go down on it, so a scroll view it lies over (a sibling under it) never gets them, and hands a tap
   (no activation, within the touch slop) to the nearest pressable `Box` around it. Web: `nsh.js` defers its
   drag scrolling while the gate is undecided. The activation travels with the touches (`TouchEvent::activated`; the
@@ -566,8 +589,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `accessibilityLevel` (`aria-level`: a heading's level, a tree item's depth). Per platform: macOS a toggle is
   `AXCheckBox` / `AXToggle` with its pressed value, `region` / `navigation` are `AXGroup` with WebKit's landmark
   subroles, a tree is a list of static-text items (as options: AppKit's outline rows need its rows and columns) with
-  their disclosure level, `current` and a heading's level are not exposed (AppKit has no attribute for the first, and a
-  heading's value is its text, which VoiceOver reads), `invalid` is WebKit's `AXInvalid` attribute, which the view
+  their disclosure level, a heading's level is its value, a number, as WebKit's and Chromium's are, and its text
+  then its label (without a level its text is its value, as static text's), `current` is not exposed
+  (AppKit has no attribute for it), `invalid` is WebKit's `AXInvalid` attribute, which the view
   answers itself (`view.rs`); iOS a pressed toggle carries the selected trait (UIKit's toggle
   trait is iOS 17's), mixed, `current` and `invalid` are spoken in the value (an input's `invalid` in the hint, its value
   being its text: with VoiceOver's hints turned off it is not spoken), `group` / `region` / `navigation` / `tree` /
@@ -914,7 +938,8 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   against what the view draws: the box around its children with its padding and border, along an axis its style leaves
   `auto` (a wrapper its parent stretches); the element that takes a component's slot goes by its own box, whether a
   TSX or a Rust app passed it (`Core::content_anchor`: the slot's holder is that wrapper). The anchor's frame is
-  `Core::measure`'s (scroll offsets and zoom applied, transforms not), so the overlay follows it as it scrolls and moves:
+  where `Core::measure` places it, as large as the zoom of the scroll views around it shows it (scroll offsets and zoom
+  applied, transforms not), so the overlay follows it as it scrolls, zooms and moves:
   `place_overlays` places anchored overlays again at the end of every commit (after the lists and the scroll offsets
   the platform reported). `onPosition` reports where it went (`placement`, the frame as `bounds`, `available`:
   the room on that side, what a menu may grow to). An overlay whose max size along its side is the `available` it was

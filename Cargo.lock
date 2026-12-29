@@ -3839,7 +3839,10 @@ version = "0.11.1"
 dependencies = [
  "log",
  "nsh-base",
+ "nsh-core",
  "nsh-engine",
+ "nsh-extra",
+ "nsh-js",
  "nsh-platform-apple",
  "nsh-platform-ios",
 ]
@@ -3862,7 +3865,6 @@ dependencies = [
  "brotli",
  "flate2",
  "futures-util",
- "getrandom 0.4.4",
  "icu_normalizer",
  "libc",
  "log",
@@ -3893,6 +3895,8 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-engine",
+ "nsh-extra",
+ "nsh-js",
  "nsh-platform-linux",
  "serde_json",
 ]
@@ -3916,6 +3920,8 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-engine",
+ "nsh-extra",
+ "nsh-js",
  "nsh-platform-apple",
  "nsh-platform-macos",
  "serde_json",
@@ -4121,6 +4127,7 @@ dependencies = [
  "crc32c",
  "crc32fast",
  "flate2",
+ "getrandom 0.4.4",
  "hmac",
  "log",
  "md-5",
@@ -4237,6 +4244,8 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-engine",
+ "nsh-extra",
+ "nsh-js",
  "nsh-platform-windows",
  "serde_json",
 ]
@@ -8345,6 +8354,15 @@ dependencies = [
  "nsh-core",
  "nsh-gpu",
  "serde_json",
+]
+
+[[package]]
+name = "web-random-fixture"
+version = "0.11.1"
+dependencies = [
+ "getrandom 0.3.4",
+ "getrandom 0.4.4",
+ "nsh-core",
 ]
 
 [[package]]

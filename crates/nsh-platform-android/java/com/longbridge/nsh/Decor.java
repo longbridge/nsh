@@ -552,8 +552,11 @@ final class Decor extends Drawable {
         int kind;
         float angle;
         boolean right, bottom, circle;
-        /** Radial: 0 closest side, 1 closest corner, 2 farthest side, 3 farthest corner. */
+        /** Radial: 0 closest side, 1 closest corner, 2 farthest side, 3 farthest corner, 4 explicit radii. */
+        static final int RADII = 4;
         int size;
+        private float radiusX, radiusY;
+        private boolean fractionX, fractionY;
         float x = 0.5f, y = 0.5f;
         int[] colors;
         /** Fractions of the gradient line, placed by {@link #resolve} when {@link #units} is set. */
@@ -568,6 +571,23 @@ final class Decor extends Drawable {
         float[] drawnPositions;
         /** What {@link #drawnColors} and {@link #drawnPositions} were placed for. */
         private float placedLine = Float.NaN, placedReach = Float.NaN;
+
+        /** The radial geometry in `encode.rs`'s `gradients`. Only explicit sizes carry two lengths. */
+        void readRadial(java.nio.ByteBuffer b, float density) {
+            circle = b.getInt() != 0;
+            size = b.getInt();
+            x = b.getFloat();
+            y = b.getFloat();
+            if (size != RADII) return;
+            fractionX = b.getInt() == 1;
+            radiusX = b.getFloat() * (fractionX ? 1 : density);
+            fractionY = b.getInt() == 1;
+            radiusY = b.getFloat() * (fractionY ? 1 : density);
+        }
+
+        // Keep both axes at least half a pixel for the shader and its scale, even for a zero radius.
+        float radiusX(float width) { return Math.max(0.5f, fractionX ? radiusX * width : radiusX); }
+        float radiusY(float height) { return Math.max(0.5f, fractionY ? radiusY * height : radiusY); }
 
         /** Most stops {@link #place} repeats a gradient's into, as the core's `MAX_UNROLLED_STOPS`. */
         private static final int MAX_UNROLLED_STOPS = 16384;
@@ -628,33 +648,32 @@ final class Decor extends Drawable {
                     tiledColors[c * n + k] = colors[k];
                 }
             }
-            int inside = 0;
-            for (float p : tiled) if (p > 0 && p < reach) inside++;
+            // Repeated stops round to a hair beside where they are: the next period that starts at
+            // the end is not to show there.
+            float hair = reach * 1e-6f;
+            int from = 0, to = 0;
+            while (from < m && tiled[from] <= hair) from++;
+            while (to < m && tiled[to] < reach - hair) to++;
+            int inside = to - from;
             drawnColors = new int[inside + 2];
             drawnPositions = new float[inside + 2];
-            drawnColors[0] = colorAt(tiledColors, tiled, 0);
-            int j = 1;
-            for (int i = 0; i < m; i++) {
-                if (tiled[i] <= 0 || tiled[i] >= reach) continue;
-                drawnColors[j] = tiledColors[i];
-                drawnPositions[j++] = tiled[i] / reach;
-            }
-            drawnColors[j] = colorAt(tiledColors, tiled, reach);
-            drawnPositions[j] = 1;
+            drawnColors[0] = colorAt(tiledColors, tiled, 0, from);
+            System.arraycopy(tiledColors, from, drawnColors, 1, inside);
+            for (int i = 0; i < inside; i++) drawnPositions[i + 1] = tiled[from + i] / reach;
+            drawnColors[inside + 1] = colorAt(tiledColors, tiled, reach, to);
+            drawnPositions[inside + 1] = 1;
         }
 
         /**
-         * The color at {@code t} of ascending stops: between the stops around it (at a hard edge,
-         * two stops at one position, the later one's).
+         * The color at {@code t} of ascending stops, between the last one before {@code next} and that
+         * one. At a hard edge (two stops at one position) that is the color on the inside: the later
+         * one's at the start of the line, the earlier one's at its end.
          */
-        private static int colorAt(int[] colors, float[] positions, float t) {
-            int i = positions.length - 1;
-            while (i >= 0 && positions[i] > t) i--;
-            if (i < 0) return colors[0];
-            if (i + 1 < positions.length && positions[i + 1] > positions[i]) {
-                return mix(colors[i], colors[i + 1], (t - positions[i]) / (positions[i + 1] - positions[i]));
-            }
-            return colors[i];
+        private static int colorAt(int[] colors, float[] positions, float t, int next) {
+            if (next == 0) return colors[0];
+            if (next == positions.length) return colors[next - 1];
+            float before = positions[next - 1], part = (t - before) / (positions[next] - before);
+            return mix(colors[next - 1], colors[next], Math.max(0, Math.min(1, part)));
         }
 
         /** {@code a} mixed with {@code b} by {@code t} (0: a) with premultiplied alpha, as CSS mixes. */
@@ -719,12 +738,14 @@ final class Decor extends Drawable {
      * What `view` draws behind it from `fx`: on API 33 and later the glass
      * material, which blurs by its own deviation in place of
      * `backdropFilter`'s blur (as on iOS); else `backdropFilter`'s blur.
+     * {@code night}: the appearance shown is dark, which regular glass follows.
      */
-    void setBackdrop(android.view.View view, Effects fx, float density) {
+    void setBackdrop(android.view.View view, Effects fx, float density, boolean night) {
         if (android.os.Build.VERSION.SDK_INT < 31) return;
         boolean glassy = fx.glass != 0 && android.os.Build.VERSION.SDK_INT >= 33;
         if (glassy) {
-            if (glass == null) glass = new Glass(view);
+            if (glass == null) glass = new Glass(view, night);
+            else glass.setNight(night);
             glass.set(fx.glass, fx.hasGlassTint ? fx.glassTint : 0, fx.glassInteractive, density);
         } else if (glass != null) {
             glass.release();
@@ -1262,12 +1283,16 @@ final class Decor extends Drawable {
                 float ax = g.x * w, ay = g.y * h;
                 float dx, dy;
                 switch (g.size) {
+                    case Gradient.RADII:
+                        dx = g.radiusX(w);
+                        dy = g.radiusY(h);
+                        break;
                     case 0: dx = Math.min(ax, w - ax); dy = Math.min(ay, h - ay); break;
                     case 2: dx = Math.max(ax, w - ax); dy = Math.max(ay, h - ay); break;
                     case 1: dx = Math.min(ax, w - ax) * 1.4142135f; dy = Math.min(ay, h - ay) * 1.4142135f; break;
                     default: dx = Math.max(ax, w - ax) * 1.4142135f; dy = Math.max(ay, h - ay) * 1.4142135f;
                 }
-                if (g.circle) {
+                if (g.circle && g.size != Gradient.RADII) {
                     float r = g.size == 0 ? Math.min(dx, dy) : g.size == 2 ? Math.max(dx, dy)
                             : (float) Math.hypot(dx / 1.4142135f, dy / 1.4142135f);
                     dx = dy = r;

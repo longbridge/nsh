@@ -1577,6 +1577,10 @@ impl<M: TextEngine> Core<M> {
                     self.columns.clear();
                     flags |= dirty::SCROLL;
                     let rtl = node.rtl;
+                    if rtl {
+                        // Whether it is read from the right.
+                        flags |= dirty::VIEW_PROPS;
+                    }
                     if let Some(list) = node.list.as_mut() {
                         list.set_mirrored(horizontal && rtl);
                         list.set_horizontal(horizontal);
@@ -2255,8 +2259,8 @@ impl<M: TextEngine> Core<M> {
             Prop::CopyText(value) => {
                 if node.rare().copy_text != value {
                     node.set_rare(value, |r| &mut r.copy_text);
-                    // Its block's text holds it; a render's content's is
-                    // its placeholder's (`Core::attachment_copy_text`).
+                    // Its block's text holds it, also of a view shown in an
+                    // attachment (`Core::attachment_copy_text`).
                     copy_text_changed = true;
                 }
             }

@@ -82,6 +82,9 @@ pub mod svg;
 #[path = "svg_off.rs"]
 pub mod svg;
 #[doc(hidden)]
+#[cfg(any(windows, test))]
+pub mod system_proxy;
+#[doc(hidden)]
 pub mod words;
 
 /// Expanded by `asset!`/`assets!` for an SVG file: fails the build when the

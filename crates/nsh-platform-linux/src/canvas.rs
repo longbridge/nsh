@@ -210,7 +210,7 @@ pub(crate) fn reveal() {
 
 /// Whether some of `view` may show: false only when it lies wholly
 /// outside a clipping ancestor (a scroll view, `overflow: hidden`) or the
-/// window.
+/// window, whose edges an overlay in a popup of its own is not clipped to.
 ///
 /// Its box is carried up one widget at a time: a shared element's move
 /// draws its children scaled ([`crate::view::ViewState::content_scale`])
@@ -224,7 +224,7 @@ pub(crate) fn in_sight(view: &NshView) -> bool {
             return true;
         };
         b = m.transform_bounds(&b);
-        at = ancestor;
+        let below = std::mem::replace(&mut at, ancestor);
         let Some(a) = at.downcast_ref::<NshView>() else {
             continue;
         };
@@ -247,7 +247,8 @@ pub(crate) fn in_sight(view: &NshView) -> bool {
         }
         let (w, h) = (a.width() as f32, a.height() as f32);
         if b.x() >= w || b.y() >= h || b.x() + b.width() <= 0.0 || b.y() + b.height() <= 0.0 {
-            return false;
+            // Asked only here: this runs for each canvas on every draw.
+            return root && crate::popup::any_open() && crate::popup::shows(&below);
         }
     }
     true
@@ -981,7 +982,7 @@ fn draw_panned(
                     started.elapsed().as_secs_f64() * 1000.0
                 );
                 if tx.send(strips).is_ok() {
-                    glib::MainContext::default().invoke(move || {
+                    crate::surface::run_on_main(move || {
                         if let Some(view) = weak.upgrade() {
                             view.queue_draw();
                         }
@@ -1379,7 +1380,7 @@ impl TextCache {
         layout.set_font_description(Some(&crate::text::main_font_description(
             &font.text_style(),
         )));
-        layout.set_text(text);
+        layout.set_text(&crate::text::sanitize_nul(text));
         // `fontVariantNumeric` (tabular figures in charts...), as the text
         // engine sets OpenType features.
         if font.variant.0 != 0 {
@@ -3202,6 +3203,15 @@ mod tests {
             assert!(card.state().clips());
             assert!(in_sight(&near), "a canvas scaled into the bounds shows");
             assert!(!in_sight(&far), "a canvas scaled below the bounds does not");
+        });
+    }
+
+    #[test]
+    fn text_cache_handles_interior_nul() {
+        crate::gtk_test::run(|| {
+            let mut cache = TextCache::default();
+            let layout = cache.layout(&Arc::from("a\0b"), &CanvasFont::default());
+            assert_eq!(layout.text().as_str(), "a\u{fffd}b");
         });
     }
 }

@@ -59,7 +59,7 @@
 - **Loading and memory** (`nsh_core::image`, the design in `image-loading-design.md`; Linux, Windows, macOS, the terminal and
   GPUI: iOS and Android keep their own loaders, above). One loader per process (`image::loader`) reads every view's, canvas's, `getSize` / `prefetch`'s and `element::svg`'s bytes: a
   `Location` (`http(s)`, a file, `asset:/` by the surface's `AssetBase` — the dev server, a directory, or
-  `Directories` looked in in order — or the engine's `Assets` reader, bytes in memory) named by one source key (`Location::key`; a file outside `AssetBase` stamps its cache key with its size and modification time, and its cache entries stay bound to that key until a dedicated `nsh-image-stat` check thread — separate from the download slots — finds a new size or mtime, retires the old L3/L4 entries, and swaps in the reloaded picture. Nothing watches files: a file is looked at when a view mounts or loads its picture. A picture whose bytes are in L3 but not decoded at the size asked for goes through that thread too, not a download slot. Already-mounted views keep their picture until mounted or reloaded again, one-shot loads — canvas bitmaps, menu/tray/notification icons, and placeholders — and uncached macOS filtered variants answer with the cached file while scheduling a passive metadata check so a change made just before the load is picked up on the next load, iOS and Android keep their own native loaders and do not get this check, and an in-place rewrite with the exact same byte size and modification time is not detected); one read per key in flight, later requests waiting on it; reads
+  `Directories` looked in in order — or the engine's `Assets` reader, bytes in memory) named by one source key (`Location::key`; a file outside `AssetBase` stamps its cache key with its size, modification time and change time (`st_ctime`, NTFS's `ChangeTime`: a file put in its place with the same size and modification time counts as another), and its cache entries stay bound to that key until a dedicated `nsh-image-stat` check thread — separate from the download slots — finds a new size or time, retires the old L3/L4 entries, and swaps in the reloaded picture. Nothing watches files: a file is looked at when a view mounts or loads its picture. A picture whose bytes are in L3 but not decoded at the size asked for goes through that thread too, not a download slot. Already-mounted views keep their picture until mounted or reloaded again, one-shot loads — canvas bitmaps, menu/tray/notification icons, and placeholders — and uncached macOS filtered variants answer with the cached file while scheduling a passive metadata check so a change made just before the load is picked up on the next load, and iOS and Android keep their own native loaders and do not get this check); one read per key in flight, later requests waiting on it; reads
   and downloads on their own threads apart from decodes, both highest `Priority` first (`Visible`, `Normal`, `Prefetch`; `Ticket::set_priority` moves
   a waiting one); the download itself is a `Transport` (`Context::transport`, else the process's
   `set_transport`, else ureq with feature `loader`): macOS sets an `NSURLSession` one and builds without ureq (the system's proxies,
@@ -280,7 +280,8 @@
   Every backend answers once with the root `Pick` event, `EventPayload::Picked { id, files }`, the bytes in
   `ImageData` (no base64 anywhere); the core cuts the list to the limit and fills in sizes, types and file extensions
   from the bytes (`PickedFile::fill_in`, `imagesize`), and `nsh-js` makes each a `File` over a `Blob` sharing those
-  bytes, so `URL.createObjectURL(file)` shows it in an `Image` and `fetch` / `FormData` upload it without a copy in JS.
+  bytes, so `URL.createObjectURL(file)` shows it in an `Image` and `fetch` sends it as a body without a copy in memory
+  (`HttpBody::Shared`, which a `Network` must not copy whole); a `FormData` with it is encoded into bytes of its own.
   An embedder's `PickerBackend` (`EngineConfig::picker`) answers in place of the platform: no command is sent.
 - **Picked files** (`Picker.pickFiles`, `nsh_core::picker::FilePickRequest`): `Command::PickFiles` with a limit and the
   `file_dialog::FileFilter`s offered, gated by the same `picker` capability and answered by the same `Pick` event. The
@@ -367,7 +368,10 @@
   most `svg::MAX_TEXT_CHARS` (64 Ki) characters as usvg expands `<use>`, `<tref>` and resource references (each
   reference counts what it copies; a clip path, mask, pattern, marker or filter lays out its text where it is used,
   and a marker once per vertex), and it is nested at most 1024 elements deep: usvg lays out and outlines every glyph
-  while parsing, before the layer estimate runs. usvg and resvg recurse into nested elements and references, and a
+  while parsing, before the layer estimate runs. The count visits an element at each place it is drawn, so what an
+  element refers to is read from its attributes at the first visits only and then kept (`svg/references.rs`), and the
+  steps are limited too (`MAX_STEPS`): do not read attributes or look at ancestors at each visit.
+  usvg and resvg recurse into nested elements and references, and a
   stack overflow ends the process, so `svg/nesting.rs` first bounds how deep: over 48 levels a document is drawn on a
   thread with a stack for them (GCD workers have 512 KiB), over 32 Ki it is refused. The bound may count too much but
   must never count too little: anything that could be a reference is one. The system font database is scanned only

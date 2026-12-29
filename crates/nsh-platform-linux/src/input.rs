@@ -1119,10 +1119,10 @@ fn context_menu_hop(state: &crate::view::ViewState) -> input::ContextMenuHop {
 /// A wheel by `(dx, dy)` (`lines`: notches, else points) at `(x, y)` (root
 /// coordinates), `step` of its scroll: the nearest view around the one
 /// under it that listens to `onWheel` hears it ([`input::wheel_listener`]),
-/// and one scroll stays where it went ([`WheelLatch`]: a view that took it
-/// keeps it while it keeps coming, a touchpad scroll until it stops; a
-/// scroll going on in a scroll view is only observed). Returns whether
-/// that view takes the wheel, so nothing scrolls natively.
+/// and one scroll stays where it went ([`WheelLatch`]: the view that heard
+/// it first hears it while it keeps coming, a touchpad scroll until it
+/// stops; a scroll going on in a scroll view is only observed). Returns
+/// whether that view takes the wheel, so nothing scrolls natively.
 #[allow(clippy::too_many_arguments)]
 fn wheel_event(
     surface: &Rc<Surface>,
@@ -1814,9 +1814,15 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
 /// Focuses `widget` or the first focusable widget inside it. A text
 /// field keeps its selection and caret, as a click into it does: its
 /// `grab_focus` selects all its text (`gtk-entry-select-on-focus`), which
-/// the keys typed next would replace.
+/// the keys typed next would replace. A web view's page takes it itself:
+/// WebKitGTK keeps a `GtkTextView` of its own in there, whose keys the page
+/// never hears.
 fn focus_native(widget: &gtk::Widget) {
     crate::text_input::choose_focus(widget);
+    if crate::native::page_of(widget).as_ref() == Some(widget) {
+        widget.grab_focus();
+        return;
+    }
     if let Some(text) = text_inside(widget)
         && focus_text(&text)
     {
@@ -3645,12 +3651,8 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
     {
         input.latch.borrow_mut().take();
     }
-    if input.wheel_listener.borrow().taker().is_some_and(inside) {
-        input.wheel_listener.borrow_mut().clear();
-    }
-    if input.pinch_listener.borrow().taker().is_some_and(inside) {
-        input.pinch_listener.borrow_mut().clear();
-    }
+    input.wheel_listener.borrow_mut().removed(inside);
+    input.pinch_listener.borrow_mut().removed(inside);
     let keys: Vec<Key> = input
         .pointers
         .borrow()

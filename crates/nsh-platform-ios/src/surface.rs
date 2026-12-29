@@ -171,6 +171,11 @@ impl Keyboard {
         }
     }
 
+    /// Whether the keyboard is still on its way at `now`.
+    fn moving(self, now: f64) -> bool {
+        matches!(self, Self::Transitioning { until, .. } if now < until)
+    }
+
     fn settle(self, guide_inset: impl FnOnce() -> f32) -> Self {
         match self {
             Self::Hidden => Self::Hidden,
@@ -293,7 +298,7 @@ define_class!(
                 .map(|r| r.engine.control());
             if let Some(control) = control {
                 control.resize(viewport);
-                if !self.reconcile_keyboard(false) {
+                if !self.reconcile_keyboard() {
                     self.publish_environment();
                 }
                 return;
@@ -805,7 +810,7 @@ impl RootView {
             // (`nsh_platform_apple::web_download`).
             webview_requests: true,
             // wgpu on Metal, in builds with it, until it finds no GPU.
-            shaders: nsh_engine::shader::LINKED,
+            shaders: nsh_engine::shader::linked(),
             // No file dialogs, file manager or trash (Catalyst included):
             // the default, so the core answers those requests.
             ..Environment::default()
@@ -1088,11 +1093,15 @@ impl RootView {
                 name.isEqualToString(UIKeyboardWillHideNotification),
             )
         };
-        if completed && self.ivars().keyboard.get().0 == Keyboard::Hidden {
+        let start = objc2_quartz_core::CACurrentMediaTime();
+        let current = self.ivars().keyboard.get().0;
+        // A movement ends before its time when another takes its place, which
+        // UIKit announces next: the keyboard is not at rest. In the simulator
+        // the first one of a process is replaced as it starts.
+        if completed && (current == Keyboard::Hidden || current.moving(start)) {
             return;
         }
 
-        let start = objc2_quartz_core::CACurrentMediaTime();
         let info = note.userInfo();
         let get = |key| info.as_ref().and_then(|info| info.objectForKey(key));
         // SAFETY: UIKit documents these user info keys and their value types
@@ -1140,7 +1149,7 @@ impl RootView {
         if completed {
             if frame.is_none() || target.is_some() {
                 self.layoutIfNeeded();
-                self.reconcile_keyboard(true);
+                self.reconcile_keyboard();
             } else {
                 self.publish_keyboard(
                     Keyboard::Hidden,
@@ -1190,10 +1199,10 @@ impl RootView {
         }
     }
 
-    fn reconcile_keyboard(&self, completed: bool) -> bool {
+    fn reconcile_keyboard(&self) -> bool {
         let (keyboard, duration) = self.ivars().keyboard.get();
         let now = objc2_quartz_core::CACurrentMediaTime();
-        if !completed && matches!(keyboard, Keyboard::Transitioning { until, .. } if now < until) {
+        if keyboard.moving(now) {
             return false;
         }
         let settled = keyboard.settle(|| {
@@ -1867,8 +1876,9 @@ impl Drop for Surface {
     }
 }
 
-/// Whether the user's first language is written right to left (as React
-/// Native decides; the app's own localizations do not matter).
+/// Whether the user's first language is written right to left. The engine
+/// lays out an app that has no translations in it in the direction of the
+/// one it shows (`Core::lays_out_rtl`).
 fn preferred_language_rtl() -> bool {
     use objc2_foundation::{NSLocale, NSLocaleLanguageDirection};
     NSLocale::preferredLanguages()

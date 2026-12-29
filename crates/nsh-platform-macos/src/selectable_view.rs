@@ -586,7 +586,9 @@ pub(crate) fn down(
     let active = selection_slot.get_or_insert_with(|| Active::new(area));
     let clicks = clicks.max(1) as u32;
     active.over_press = over_press;
-    active.dragging.set(clicks > 1 || shift);
+    // A word or an extended selection over a press target still lets the
+    // press through: only a drag past the slop takes it.
+    active.dragging.set(!over_press && (clicks > 1 || shift));
     // Content may have changed since the last batch looked.
     active.model.texts_changed(&texts);
     active
@@ -1248,6 +1250,121 @@ mod tests {
             assert_eq!(selected(), None, "{case}");
             assert!(!crate::text::can_copy(&surface), "{case}");
             drop(held);
+        }
+    }
+
+    /// A double, triple or Shift click over a press target, in a
+    /// `<View selectable>` or a selectable `<Text>`, selects as elsewhere
+    /// and still lets `onPress` through: only a drag past the slop takes the
+    /// press, and goes on by what the click selected.
+    #[test]
+    fn clicks_over_a_press_target_select_and_let_the_press_through() {
+        let _lock = lock_detached();
+        let engine = crate::text::CoreTextEngine::default();
+        const AREA: u32 = 300;
+        const TEXT: u32 = 301;
+
+        for in_area in [true, false] {
+            let surface = mounted_surface(300.0, 80.0);
+            let mut area_props = Box::<ViewProps>::default();
+            area_props.selectable_view = in_area;
+            let mut text_item = make_row_text(&engine, TEXT, "click button label", 300.0);
+            if let MountItem::Text { text, .. } = &mut text_item {
+                Arc::make_mut(text).selectable = (!in_area).then_some(true);
+            }
+            let items = vec![
+                MountItem::Create {
+                    id: AREA,
+                    kind: ViewKind::View,
+                },
+                frame_item(AREA, 0.0, 0.0, 300.0, 80.0),
+                MountItem::ViewProps {
+                    id: AREA,
+                    props: area_props,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: AREA,
+                    before: None,
+                },
+                MountItem::Create {
+                    id: TEXT,
+                    kind: ViewKind::Text,
+                },
+                frame_item(TEXT, 0.0, 0.0, 300.0, 40.0),
+                MountItem::Insert {
+                    parent: AREA,
+                    child: TEXT,
+                    before: None,
+                },
+                text_item,
+            ];
+            apply_batch(&surface, &MountBatch { items });
+            let area = surface.mounter.borrow().views[&AREA].clone();
+            let text = surface.mounter.borrow().views[&TEXT].clone();
+
+            for (x, clicks, shift, selected) in [
+                (12.0, 1, false, None),
+                (12.0, 2, false, Some("click")),
+                (12.0, 3, false, Some("click button label")),
+                (290.0, 1, true, Some("click button label")),
+            ] {
+                if in_area {
+                    down(&surface, &area, x, 10.0, clicks, shift, true);
+                    assert!(
+                        !up(&surface),
+                        "area over_press clicks={clicks} shift={shift} must not cancel press"
+                    );
+                } else {
+                    crate::text::selection_down(
+                        &surface,
+                        Some(&text),
+                        x,
+                        10.0,
+                        clicks,
+                        shift,
+                        true,
+                    );
+                    assert!(
+                        !crate::text::selection_up(&text),
+                        "text over_press clicks={clicks} shift={shift} must not cancel press"
+                    );
+                }
+                assert_eq!(
+                    crate::text::selection_text(&surface).as_deref(),
+                    selected,
+                    "in_area={in_area} over_press clicks={clicks} shift={shift}"
+                );
+            }
+
+            // Dragging past SLOP_PRESS (10pt) over a press target still selects.
+            if in_area {
+                down(&surface, &area, 12.0, 10.0, 2, false, true);
+                assert!(drag(&surface, &area, 40.0, 0.0, 52.0, 10.0));
+                assert!(up(&surface));
+            } else {
+                crate::text::selection_down(&surface, Some(&text), 12.0, 10.0, 2, false, true);
+                assert!(crate::text::selection_drag(&text, 40.0, 0.0, 52.0, 10.0));
+                assert!(crate::text::selection_up(&text));
+            }
+            assert!(
+                crate::text::selection_text(&surface).is_some(),
+                "in_area={in_area} dragging past SLOP_PRESS must still select"
+            );
+
+            // Without a press target underneath, double-click still word-selects.
+            if in_area {
+                down(&surface, &area, 12.0, 10.0, 2, false, false);
+                assert!(up(&surface));
+            } else {
+                crate::text::selection_down(&surface, Some(&text), 12.0, 10.0, 2, false, false);
+                assert!(crate::text::selection_up(&text));
+            }
+            assert_eq!(
+                crate::text::selection_text(&surface).as_deref(),
+                Some("click"),
+                "in_area={in_area} non-press double-click must still select the word"
+            );
         }
     }
 

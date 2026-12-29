@@ -1514,6 +1514,78 @@ fn font_scale_scales_text_that_allows_it() {
     assert_eq!(size(4), None, "text without font scaling is unchanged");
 }
 
+/// The system's font curve (Android 14 on) grows each text by its own size,
+/// its line height with it.
+#[test]
+fn a_font_curve_grows_each_text_by_its_size() {
+    let mut c = core();
+    let sized = |size: f32| {
+        [
+            ("fontSize", StyleValue::Number(size)),
+            ("lineHeight", StyleValue::Number(size * 2.0)),
+        ]
+    };
+    let mut ops = styled_boxed_text(2, "small", &sized(14.0));
+    ops.extend(styled_boxed_text(12, "large", &sized(24.0)));
+    ops.extend(styled_boxed_text(22, "capped", &sized(24.0)));
+    ops.push(Op::SetProp {
+        id: 22,
+        prop: Prop::MaxFontSizeMultiplier(1.25),
+    });
+    ops.extend(styled_boxed_text(32, "fixed", &sized(24.0)));
+    ops.push(Op::SetProp {
+        id: 32,
+        prop: Prop::AllowFontScaling(false),
+    });
+    // A smaller and a larger span in the first text.
+    for (id, size, text) in [(40, 8.0, "tiny"), (42, 24.0, "big")] {
+        ops.extend([
+            Op::Create { id, tag: Tag::Text },
+            style_op(id, &[("fontSize", StyleValue::Number(size))]),
+            Op::CreateText {
+                id: id + 1,
+                text: text.into(),
+            },
+            Op::Insert {
+                parent: id,
+                child: id + 1,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    c.set_font_scaling(crate::platform::FontScaling::new(
+        2.0,
+        Some([16.0, 20.0, 24.0, 26.0, 30.0, 34.0, 36.0, 38.0, 100.0].map(Points)),
+    ));
+    let batch = c.commit().unwrap();
+    let fonts = |id| {
+        batch.items.iter().find_map(|i| match i {
+            MountItem::Text { id: i, text, .. } if *i == id => Some(
+                text.spans
+                    .iter()
+                    .map(|s| (s.style.font_size.0, s.style.line_height.0))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+    };
+    // The spans' lines are the text's, never taller than it grows them.
+    assert_eq!(
+        fonts(2),
+        Some(vec![(26.0, 52.0), (16.0, 52.0), (36.0, 42.0)])
+    );
+    assert_eq!(fonts(12), Some(vec![(36.0, 72.0)]));
+    assert_eq!(fonts(22), Some(vec![(30.0, 60.0)]));
+    assert_eq!(fonts(32), None, "text without font scaling is unchanged");
+}
+
 /// A label that follows app state goes alone, not with all the view's
 /// props; any other change (or the first props) sends them all.
 #[test]
@@ -2884,6 +2956,53 @@ impl TextEngine for SpacedEngine {
     }
 }
 
+#[test]
+fn fitted_labels_keep_their_font_when_the_box_snaps_down() {
+    for ratio in [2.0, 1.0] {
+        for leading in ["leading-[17px]", "", "leading-[18.75px]"] {
+            let mut c = Core::new(crate::text::ApproxTextEngine, size_pt(320.0, 480.0));
+            at_ratio(&mut c, ratio);
+            for id in [2, 4, 6, 8] {
+                apply(
+                    &mut c,
+                    vec![
+                        Op::Create { id, tag: Tag::Text },
+                        class_op(id, &format!("text-[14px] line-clamp-1 {leading}")),
+                        Op::SetProp {
+                            id,
+                            prop: Prop::AdjustsFontSizeToFit(true),
+                        },
+                        Op::CreateText {
+                            id: id + 1,
+                            text: "Title".into(),
+                        },
+                        Op::Insert {
+                            parent: id,
+                            child: id + 1,
+                            before: None,
+                        },
+                        Op::Insert {
+                            parent: ROOT_ID,
+                            child: id,
+                            before: None,
+                        },
+                    ],
+                );
+            }
+            let batch = c.commit().unwrap();
+            let sizes: Vec<_> = batch
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    MountItem::Text { text, .. } => Some(text.spans[0].style.font_size.0),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(sizes, [14.0; 4], "{ratio}x {leading}");
+        }
+    }
+}
+
 /// A core with one text fitted to its box, committed: the scale its font is
 /// drawn at, and the texts prepared for it.
 fn fitted_scale(words: &str, class: &str, min: f32) -> (f32, u64) {
@@ -3013,7 +3132,9 @@ fn fitted_as_bisected(engine: SpacedEngine) {
                         let fits = |scale: f32| {
                             let all = measure(scale, 0);
                             let shown = measure(scale, lines).height;
-                            all.height <= room.min(shown) + px(0.5)
+                            // The core is at 1x: a box may be a pixel short.
+                            all.height <= room + px(1.0)
+                                && all.height <= shown + px(0.5)
                                 && all.width <= px(width as f32 + 0.5)
                         };
                         let (mut low, mut high) = (min, 1.0);

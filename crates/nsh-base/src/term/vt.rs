@@ -13,7 +13,7 @@ use vte::{Params, Parser, Perform};
 
 use super::emulator::{
     TerminalColor, TerminalCursor, TerminalEmulator, TerminalEmulatorEvent, TerminalLine,
-    TerminalModes, TerminalRun, TerminalSize, TerminalStyle,
+    TerminalModes, TerminalMouseTracking, TerminalRun, TerminalSize, TerminalStyle,
 };
 
 /// How much of a character a cell holds.
@@ -268,6 +268,8 @@ struct State {
     last: Option<char>,
     auto_wrap: bool,
     modes: TerminalModes,
+    /// What the program tracks of the mouse, and whether in SGR form.
+    mouse: (Option<TerminalMouseTracking>, bool),
     events: Vec<TerminalEmulatorEvent>,
 }
 
@@ -303,6 +305,7 @@ impl VtEmulator {
                 last: None,
                 auto_wrap: true,
                 modes: TerminalModes::default(),
+                mouse: (None, false),
                 events: Vec::new(),
             },
         }
@@ -629,9 +632,23 @@ impl State {
                 25 => self.cursor_visible = on,
                 2004 => self.modes.bracketed_paste = on,
                 47 | 1047 | 1049 => self.alternate(on, p[0] == 1049),
-                _ => {}
+                mode => self.track_mouse(mode, on),
             }
         }
+    }
+
+    /// Apart from the modes programs set with every frame.
+    #[cold]
+    fn track_mouse(&mut self, mode: u16, on: bool) {
+        use TerminalMouseTracking::{Drag, Move, Press};
+        match mode {
+            1000 => self.mouse.0 = on.then_some(Press),
+            1002 => self.mouse.0 = on.then_some(Drag),
+            1003 => self.mouse.0 = on.then_some(Move),
+            1006 => self.mouse.1 = on,
+            _ => return,
+        }
+        self.modes.mouse_tracking = self.mouse.0.filter(|_| self.mouse.1);
     }
 
     fn alternate(&mut self, on: bool, save_cursor: bool) {
@@ -1147,6 +1164,27 @@ mod tests {
         let mut t = term(5, 2);
         t.feed(b"shell\x1b[?1049h\x1b[2Jvim\x1b[?1049l");
         assert_eq!(screen(&t)[0], "shell");
+    }
+
+    #[test]
+    fn modes_say_which_mouse_events_the_program_tracks() {
+        use TerminalMouseTracking::{Drag, Move, Press};
+        let mut t = term(5, 2);
+        for (output, tracked) in [
+            // Only the SGR form is encoded.
+            ("\x1b[?1000h", None),
+            ("\x1b[?1006h", Some(Press)),
+            ("\x1b[?1002h", Some(Drag)),
+            ("\x1b[?1003h", Some(Move)),
+            ("\x1b[?1049h", Some(Move)),
+            ("\x1b[?1006l", None),
+            ("\x1b[?1006h\x1b[?1003l", None),
+            ("\x1b[?1002;1006h", Some(Drag)),
+            ("\x1bc", None),
+        ] {
+            t.feed(output.as_bytes());
+            assert_eq!(t.modes().mouse_tracking, tracked, "{output:?}");
+        }
     }
 
     #[test]

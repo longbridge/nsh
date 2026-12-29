@@ -1171,6 +1171,34 @@ fn replace_advances_past_a_zero_length_match_at_the_new_caret() {
 }
 
 #[test]
+fn replace_skips_an_empty_match_left_by_a_non_empty_one() {
+    let mut app = start_regex_search("one  \n二", "[ ]*$");
+    app.press("id:search").unwrap();
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Sel 0:3-0:5");
+    app.press("id:suffix").unwrap();
+    see(&mut app, "Sel 1:1");
+    app.press("id:suffix").unwrap();
+    see(&mut app, "Sel 0:4");
+    see(&mut app, "one!");
+    see(&mut app, "二!");
+
+    // Deleting the spaces also leaves an empty match at the line end.
+    let mut app = start_regex_search("one  \n二 ", "[ ]*$");
+    app.press("id:search").unwrap();
+    app.press("id:find-next").unwrap();
+    app.press("id:empty").unwrap();
+    see(&mut app, "Sel 1:1-1:2");
+
+    // A non-empty match starting where the replacement ends is next.
+    let mut app = start_regex_search("xxx", "x");
+    app.press("id:search").unwrap();
+    app.press("id:find-next").unwrap();
+    app.press("id:suffix").unwrap();
+    see(&mut app, "Sel 0:1-0:2");
+}
+
+#[test]
 fn find_next_and_previous_step_through_zero_length_regex_matches() {
     let mut app = start_regex_search("one\ntwo\nthree", "^");
     app.press("id:search").unwrap();
@@ -2026,6 +2054,15 @@ fn rows_follow_the_user_s_text_size() {
     app.wait(std::time::Duration::from_millis(200)).unwrap();
     let pitch = row_top(&app, "beta") - row_top(&app, "alpha");
     assert_eq!(pitch, 25.0);
+    // A curve that grows text of this size less than the scale says.
+    app.set_environment("fontCurve", |env| {
+        env.font_scale = 2.0;
+        env.font_curve = Some([12.0, 15.0, 18.0, 21.0, 27.0, 30.0, 32.0, 34.0, 100.0].map(px));
+    })
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(200)).unwrap();
+    let pitch = row_top(&app, "beta") - row_top(&app, "alpha");
+    assert_eq!(pitch, 30.0);
 }
 
 #[test]

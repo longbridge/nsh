@@ -869,6 +869,80 @@ fn a_layout_animation_does_not_carry_into_a_list_that_updates() {
     }
 }
 
+/// A region (4) that closes with a scoped layout animation above a group (6)
+/// that only positions its head (8) and what is under it (10), so it gets no
+/// view where a platform flattens: the group goes up by 598.5 device pixels,
+/// which rounds the head to another height, and still the head moves once,
+/// with the animation (#8628).
+#[test]
+fn a_flattened_group_below_a_closing_region_moves_with_it() {
+    let mut c = core();
+    at_ratio(&mut c, 2.625);
+    let mut ops = Vec::new();
+    for (id, parent, height, drawn) in [
+        (2, 1, None, true),
+        (4, 2, Some(228.0), true),
+        (6, 2, None, false),
+        (8, 6, Some(44.0), true),
+        (10, 6, Some(44.0), true),
+    ] {
+        ops.push(Op::Create { id, tag: Tag::View });
+        let mut style = Vec::new();
+        if let Some(height) = height {
+            style.push(("height", StyleValue::Number(height)));
+        }
+        if drawn {
+            style.push(("backgroundColor", StyleValue::Str("#222222")));
+        }
+        ops.push(style_op(id, &style));
+        ops.push(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let mut flattener = crate::flatten::Flattener::new();
+    flattener.rewrite(&mut c.commit().unwrap());
+    assert!(flattener.is_flat(6));
+    let spring = crate::LayoutTransition::new(
+        crate::LayoutCurve::FittedSpring { damping_ratio: 1.0 },
+        265.0,
+    );
+    apply(
+        &mut c,
+        vec![
+            style_op(4, &[("height", StyleValue::Number(0.0))]),
+            Op::Command {
+                id: 4,
+                command: Command::LayoutAnimation(crate::LayoutAnimation {
+                    update: Some(spring),
+                    ..Default::default()
+                }),
+            },
+        ],
+    );
+    let head = |items: &[MountItem]| {
+        let mut current = None;
+        let mut head = Vec::new();
+        for item in items {
+            match item {
+                MountItem::LayoutAnimation(a) => current = a.update,
+                MountItem::Frame { id: 8, frame } => {
+                    head.push((frame.origin.y.0, frame.size.height.0 * 2.625, current));
+                }
+                _ => {}
+            }
+        }
+        head
+    };
+    let mut batch = c.commit().unwrap();
+    // In the group it only rounds to another height, at once.
+    assert_eq!(head(&batch.items), [(0.0, 116.0, None)]);
+    flattener.rewrite(&mut batch);
+    assert_eq!(head(&batch.items), [(0.0, 116.0, Some(spring))]);
+}
+
 #[test]
 fn a_layout_animation_on_the_root_still_animates_every_frame() {
     let frames = scoped_layout_commit(true);
@@ -3086,8 +3160,8 @@ fn aspect_ratio_follows_the_flexed_size() {
 }
 
 /// What is sized by a percentage of an item that `aspectRatio` sizes, what
-/// its content adds to it, and how wide a column around it is; the sizes
-/// are Chrome's.
+/// its content adds to it, how wide a column around it is, and what is left
+/// of both by a minimum or a maximum; the sizes are Chrome's.
 #[test]
 fn aspect_ratio_items_and_what_is_in_and_around_them() {
     use StyleValue::{Number as N, Str as S};
@@ -3269,6 +3343,92 @@ fn aspect_ratio_items_and_what_is_in_and_around_them() {
             vec![of(3.0, 3.0)],
         )),
         &[(800.0, 200.0), (400.0, 200.0), (3.0, 3.0)],
+    );
+
+    // Of a size across with a minimum or a maximum, the ratio is of what
+    // they leave: for the item, and for the container it is in.
+    let around = |child| {
+        let style = [("width", N(240.0)), ("alignSelf", S("flex-start"))];
+        view(&style, vec![child])
+    };
+    let (wide, most) = (("width", N(640.0)), ("maxWidth", N(150.0)));
+    let held = [wide, ("maxWidth", S("100%")), ratio(1.5)];
+    check(
+        "a width held to its maximum",
+        around(view(&held, vec![view(&fill, vec![])])),
+        &[(240.0, 160.0), (240.0, 160.0), (240.0, 160.0)],
+    );
+    check(
+        "an image held to its maximum",
+        around(image((30.0, 90.0), &held)),
+        &[(240.0, 160.0), (240.0, 160.0)],
+    );
+    check(
+        "a percentage held to its maximum",
+        around(view(
+            &[("width", S("100%")), most, ratio(1.5)],
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 100.0), (150.0, 100.0), (3.0, 3.0)],
+    );
+    check(
+        "a width held to its minimum",
+        around(view(
+            &[("width", N(90.0)), ("minWidth", N(150.0)), ratio(1.5)],
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 100.0), (150.0, 100.0), (3.0, 3.0)],
+    );
+    check(
+        "a maximum of the content box",
+        around(view(
+            &[
+                wide,
+                most,
+                ("boxSizing", S("content-box")),
+                ("padding", N(10.0)),
+                ratio(1.5),
+            ],
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 120.0), (170.0, 120.0), (3.0, 3.0)],
+    );
+    check(
+        "a maximum of an item with no basis",
+        around(view(&[wide, most, flex, ratio(1.5)], vec![of(3.0, 3.0)])),
+        &[(240.0, 100.0), (150.0, 100.0), (3.0, 3.0)],
+    );
+    // Nor is what the ratio has no say in taken from them.
+    let margin = ("margin", N(5.0));
+    let far = [wide, ("maxWidth", N(640.0)), ("maxHeight", N(90.0))];
+    check(
+        "a maximum height, with margins",
+        around(view(
+            &[&far[..], &[flex, margin, ratio(2.0)]].concat(),
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 100.0), (640.0, 90.0), (3.0, 3.0)],
+    );
+    let least = [("width", N(40.0)), ("minWidth", N(150.0))];
+    let basis = [("flexGrow", N(1.0)), ("flexBasis", N(60.0))];
+    check(
+        "a basis, with margins",
+        around(view(
+            &[&least[..], &basis, &[margin, ratio(2.0)]].concat(),
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 70.0), (150.0, 60.0), (3.0, 3.0)],
+    );
+    let style = [
+        ("flexDirection", S("row")),
+        ("height", N(100.0)),
+        ("alignSelf", S("flex-start")),
+    ];
+    let held = [("height", N(640.0)), ("maxHeight", S("100%")), ratio(1.5)];
+    check(
+        "a height held to its maximum in a row",
+        view(&style, vec![view(&held, vec![view(&fill, vec![])])]),
+        &[(150.0, 100.0), (150.0, 100.0), (150.0, 100.0)],
     );
 }
 
