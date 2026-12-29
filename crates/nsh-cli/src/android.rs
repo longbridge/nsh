@@ -253,6 +253,13 @@ impl Sdk {
             .arg(library))
     }
 
+    /// The NDK's `ld.lld`, when an NDK is installed.
+    pub(crate) fn ndk_linker(&self) -> Option<PathBuf> {
+        let name = if cfg!(windows) { "ld.lld.exe" } else { "ld.lld" };
+        let lld = self.ndk_toolchain().ok()?.join("bin").join(name);
+        lld.is_file().then_some(lld)
+    }
+
     /// Writes `library` to `to` without its debug info, keeping its symbol
     /// table (the names in crash reports and backtraces): an app's or the
     /// development host's debug `libnsh.so`, whose debug info is most of it
@@ -699,9 +706,8 @@ pub(crate) fn build_apk(sdk: &Sdk, apk: &Apk<'_>, out: &Path) -> anyhow::Result<
 /// `bundleRelease`, without Gradle or bundletool.
 pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> anyhow::Result<()> {
     let work = out.with_extension(format!("{}-work", format.extension()));
-    if work.exists() {
-        fs::remove_dir_all(&work)?;
-    }
+    let dir = out.parent().context("output directory")?;
+    crate::output_dir::remove(dir, &work)?;
     fs::create_dir_all(&work)?;
 
     // The libraries first: a missing file stops the build early.
@@ -870,7 +876,7 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         write_bundle(&base, &unsigned, apk, &java, compressed)?;
         sign_bundle(&apk.signing, &unsigned)?;
         fs::rename(&unsigned, out)?;
-        fs::remove_dir_all(&work)?;
+        crate::output_dir::remove(dir, &work)?;
         return Ok(());
     }
 
@@ -885,7 +891,7 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         .arg(&aligned))?;
     sign(sdk, &apk.signing, &aligned)?;
     fs::rename(&aligned, out)?;
-    fs::remove_dir_all(&work)?;
+    crate::output_dir::remove(dir, &work)?;
     Ok(())
 }
 

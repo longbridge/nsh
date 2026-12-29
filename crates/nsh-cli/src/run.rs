@@ -1694,7 +1694,7 @@ fn prepare_macos_dev_host(
         return Ok(package_macos_dev(work, &host, name, id, sign, assets)?.1);
     }
     let rel_app = Path::new("macos").join(format!("{APP_NAME}.app"));
-    ensure_no_symlinks(work, &rel_app.join("Contents/Resources/nsh/assets"))?;
+    crate::output_dir::ensure_no_symlinks(work, &rel_app.join("Contents/Resources/nsh/assets"))?;
     let app = work.join(&rel_app);
     for ext in ["binary", "signing"] {
         let _ = fs::remove_file(app.with_extension(ext));
@@ -1755,8 +1755,8 @@ fn package_macos_dev_with(
         .and_then(|n| n.to_str())
         .context("the host's file name")?;
     let rel_app = Path::new("macos").join(format!("{APP_NAME}.app"));
-    ensure_no_symlinks(work, &rel_app.join("Contents/MacOS"))?;
-    ensure_no_symlinks(work, &rel_app.join("Contents/Resources"))?;
+    crate::output_dir::ensure_no_symlinks(work, &rel_app.join("Contents/MacOS"))?;
+    crate::output_dir::ensure_no_symlinks(work, &rel_app.join("Contents/Resources"))?;
     let app = work.join(&rel_app);
     let contents = app.join("Contents");
     fs::create_dir_all(contents.join("MacOS"))?;
@@ -1873,7 +1873,7 @@ pub(crate) fn package_ios_with(
     sign: impl FnOnce(&Path, &[crate::app_extensions::Embedded], &Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<PathBuf> {
     let rel_app = Path::new(dir).join(format!("{APP_NAME}.app"));
-    ensure_no_symlinks(work, &rel_app)?;
+    crate::output_dir::ensure_no_symlinks(work, &rel_app)?;
     let app = work.join(&rel_app);
     fs::create_dir_all(&app)?;
     // The signature seals the Info.plist, localized strings and registered
@@ -1951,7 +1951,7 @@ fn sync_dev_host_assets(
     assets: &[crate::build::Asset],
     before_mutate: impl FnOnce() -> std::io::Result<()>,
 ) -> anyhow::Result<bool> {
-    ensure_no_symlinks(base, rel_assets)?;
+    crate::output_dir::ensure_no_symlinks(base, rel_assets)?;
     let assets_dir = base.join(rel_assets);
     let mut expected = std::collections::BTreeMap::new();
     for asset in assets {
@@ -2008,25 +2008,6 @@ fn sync_dev_host_assets(
         return Err(err);
     }
     Ok(true)
-}
-
-fn ensure_no_symlinks(base: &Path, rel: &Path) -> anyhow::Result<()> {
-    let mut cur = base.to_path_buf();
-    for comp in rel.components() {
-        cur.push(comp);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                bail!(
-                    "refusing symlink in development host path: {}",
-                    cur.display()
-                );
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-            Err(err) => return Err(err).with_context(|| format!("read {}", cur.display())),
-        }
-    }
-    Ok(())
 }
 
 fn relative_asset_path(path: &str) -> anyhow::Result<PathBuf> {
@@ -2612,7 +2593,7 @@ fn android_env_extras(
 
 /// `text` as one word of a POSIX shell's command line: `adb shell` joins its
 /// arguments into a line the device's shell parses again.
-fn shell_quote(text: &str) -> String {
+pub(crate) fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 

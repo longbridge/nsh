@@ -4,6 +4,20 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Grid lines hashed by their number (`nsh-core` `style.rs`, 2026-12-29, Apple M3, release without LTO, against
+`eae78e111`): Rust styles that differ only in a grid line, as the cells of a `TextView` table do, all hashed alike, so
+each lookup of a cell's lowered style compared it with those of the rows before. "Rust styles hashed by their values"
+below left these out; lines and spans now hash their number and name. Opening a six-column Markdown table
+(`nsh test --trace`, the commit that mounts it, medians of nine alternating runs; and the instructions of the whole
+headless process per opening and closing):
+
+| Rows | Commit before | After | Instructions before | After | Mount items |
+|---:|---:|---:|---:|---:|---:|
+| 250 | 45.9 ms | 23.6 ms | 599 M | 261 M | 12,822 |
+| 1,000 | 297 ms | 97.8 ms | 6,108 M | 1,657 M | 51,072 |
+
+As many Markdown paragraphs or TSX buttons take the same instructions as before (within 1%).
+
 macOS ASCII text shaping/glyph-stamp rasterization, parallel multi-script pre-measurement, paint-only reactive style
 patching, leaf-layer frame caching, `CADisplayLink` frame-pacing grace, IOSurface pool & layout-cache memory bounds,
 and pure-Rust binary trimming (`nsh-core`

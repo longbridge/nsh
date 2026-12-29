@@ -1088,7 +1088,10 @@ pub enum TestStep {
     /// Waits until a view matches, or none does (`app.waitFor`). On a
     /// manual clock ([`TestEnvironment::clock`]) the wait moves it, a
     /// display frame at a time, looking after each frame, by `timeout_ms`
-    /// at most, and fails once as much real time passed too.
+    /// at most, and fails once as much real time passed too. With a
+    /// `timeout_ms` of 0 it is one look: `app.waitFor` takes those, with
+    /// [`TestStep::NextChange`] or [`TestStep::NextFrame`] between two, so
+    /// the test's other steps take their turn.
     WaitFor {
         /// The view.
         selector: String,
@@ -1098,15 +1101,15 @@ pub enum TestStep {
         gone: bool,
     },
     /// Waits for the next batch, `timeout_ms` at most: what polling a
-    /// condition waits for between looks (`app.waitUntil`).
+    /// condition waits for between looks (`app.waitFor`, `app.waitUntil`).
     NextChange {
         /// Milliseconds at most.
         timeout_ms: u64,
     },
     /// What polling a condition waits for between looks on a manual clock
-    /// (`app.waitUntil`): moves the clock by `ms` (a display frame), then
-    /// waits for the next batch a moment; as [`TestStep::NextChange`] on
-    /// the system's clock.
+    /// (`app.waitFor`, `app.waitUntil`): moves the clock by `ms` (a display
+    /// frame), then waits for the next batch a moment; as
+    /// [`TestStep::NextChange`] on the system's clock.
     NextFrame {
         /// Milliseconds the clock moves by.
         ms: u64,

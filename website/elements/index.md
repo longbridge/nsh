@@ -532,6 +532,10 @@ instead. The platform decides this as the button goes down, from what is mounted
 and nothing has to be cancelled. A `disabled` view leaves the click to the nearest enabled listener around it. On
 touchscreens, a long press opens menus: handle `onLongPress` with the same function.
 
+On Windows, a focused `Input` reports any pending selection change through `onSelectionChange` before calling
+`onContextMenu`. This applies to right-clicks, Shift+F10 and the Menu key. Use the latest selection to decide
+whether to enable Copy or Cut.
+
 Every component takes `onContextMenu` too (`<Button onContextMenu>`, `button().on_context_menu(..)`), with the same
 `ContextMenuEvent` for its root. A component that shows a menu of its own there (a `ContextMenu` trigger) keeps the
 event. `DataTable` and `Editor` have an `onContextMenu` of their own, which reports the row and column, or the

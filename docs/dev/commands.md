@@ -51,6 +51,7 @@ echo 'await app.screenshot("a.png"); await app.press("label:Navigation"); await 
 ./target/debug/nsh package examples/gallery --target web --run             # a static site (files named by content), served on this machine
 ./target/debug/nsh package examples/gallery --target ios-simulator --run   # installable app (.app / .ipa / .apk)
 cargo xtask android [--release] [--dev]                                            # Android runtime into target/android/<profile>[-dev]
+cargo xtask android --release --link-kits [--abi <abi>]                            # the same with the link kits `nsh package` links an app's library from (minutes per ABI); package with them through `NSH_RUNTIME`, as a checkout's `nsh` builds the runtime again without
 cargo xtask android-embed [--no-dev] [--abi <abi>]                                 # nsh.aar and nsh-dev.aar into dist/nsh/embed/android
 cargo xtask android-embed --runtime <crate>                                        # the same with an embedding app's own UI sets (docs/dev/embedding.md)
 cargo xtask dist                                                                   # the distribution in dist/nsh

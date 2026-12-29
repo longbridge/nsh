@@ -1568,6 +1568,7 @@ pub(crate) fn show_context_menu_span(
 /// listens excepted: [`menu_area`]). True when a view
 /// heard it.
 pub(crate) fn show_context_menu(surface: &Rc<Surface>, view: &NshView) -> bool {
+    crate::text_input::flush_focused_in(surface, crate::app_window::window_of(surface, view));
     surface.chrome.context_area.take();
     let menu_area = menu_area(view);
     let app_menu = menu_area.is_some();
@@ -1627,6 +1628,7 @@ fn context_menu_for(
     modifiers: Modifiers,
     pointer_type: nsh_core::PointerType,
 ) -> bool {
+    crate::text_input::flush_focused_in(surface, surface.input_root().id());
     if crate::system::context_menu(surface, x, y) {
         return true;
     }

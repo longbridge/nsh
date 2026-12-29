@@ -36,7 +36,13 @@ The prebuilt runners have everything, and on macOS (arm64), iOS (arm64 device & 
 `nsh-extra` also package through this sub-second Link Kit when the installed runner's kit contains the requested
 `nsh_part_extra_*` gates. `nsh-ios-app` gates them via Mach-O aliases in
 `crates/nsh-ios-app/build.rs`, and `nsh package --target ios` / `ios-simulator` relinks via `runner_link::Os::Ios`
-(reusing `macos-linker`) whenever an iOS link kit (`nsh-ios-app.link/`) sits beside the prebuilt runner. `nsh package`
+(reusing `macos-linker`) whenever an iOS link kit (`nsh-ios-app.link/`) sits beside the prebuilt runner. Android's release `libnsh.so` has a kit per ABI
+(`runtime/android/release/link/<abi>/`, the component `android-link-kit`): its gates are `src/gates.rs` and `build.rs`
+of `nsh-platform-android` (`link-gates`), without `nsh-extra`'s modules, and `package.rs` `link_android_libraries`
+links each ABI the package takes with this machine's `rust-lld`, once stripped for the package and once whole for
+`.nsh/android/symbols/<abi>/`, both with one build ID. rustc exports every `#[no_mangle]` function of a `cdylib`, and
+the linker keeps what is exported, so `script/link-kit.js` takes the gates' parts out of the kit's version script.
+`nsh package`
 (Linux, macOS, Windows, Android, iOS) builds a release runner with only the Cargo
 features the app can reach (`crates/nsh-cli/src/native_features.rs`, on the gates of `linked_gates`) for apps with Rust
 crates and for cross-architecture macOS builds (`--arch`, `package.rs` `trimmed_runner`), linking with fat LTO over one
