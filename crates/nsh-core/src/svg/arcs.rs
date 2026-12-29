@@ -130,12 +130,25 @@ fn is_large_path(data: &str) -> bool {
     let is_very_far = LazyCell::new(|| {
         (has_power && (is_far || has_long_power(data))) || (is_far && has_whole::<9, 72>(data))
     });
-    // Those of short data are read as fast as this looks for all of it.
-    let is_short = is_far && data.len() <= LOT;
-    if !is_short && !(*is_very_far || has_small(data) || adds_up(data)) {
+    // A few are read faster than this looks for all of it: a line that is nearly
+    // straight may be written as an arc of a large radius.
+    let are_few = is_far && has_few_arcs(data);
+    if !are_few && !(*is_very_far || has_small(data) || adds_up(data)) {
         return false;
     }
     !has_small_arcs(data, 0x20, || *is_very_far)
+}
+
+/// Whether no more than seven letters start arcs.
+fn has_few_arcs(data: &[u8]) -> bool {
+    let mut rest = data;
+    for _ in 0..8 {
+        let Some(at) = find(rest, b'a', 0x20) else {
+            return true;
+        };
+        rest = &rest[at + 1..];
+    }
+    false
 }
 
 /// Whether there is an arc, and an exponent that is not negative. Most data has no
@@ -841,6 +854,22 @@ mod tests {
             &format!(r#"<path d="M0 0{short}"/>"#),
             &format!(r#"<path d="M0 0{few}"/>"#),
         ]);
+    }
+
+    #[test]
+    fn svg_few_arcs_are_counted() {
+        for (count, are_few) in [(0, true), (7, true), (8, false), (20, false)] {
+            let data = format!("M9 9{}", "l1 1A1 1 0 0 1 9 9".repeat(count));
+            assert_eq!(has_few_arcs(data.as_bytes()), are_few, "{count}");
+        }
+        for (arc, is_large) in [
+            ("a1e30 1e30 0 1 1 9 9", true),
+            ("A1000000 .00001 0 1 1 1000000 9", true),
+            ("a125706.698 125706.698 0 01-6 -3", false),
+        ] {
+            let data = format!("M0 0{}{arc}", "l1 1".repeat(200));
+            assert_eq!(is_large_path(&data), is_large, "{arc}");
+        }
     }
 
     #[test]
