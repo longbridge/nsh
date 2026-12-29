@@ -327,7 +327,7 @@ maps to what:
 | gpui-base | NSH |
 |---|---|
 | `transition()` / `Transition` (keyed target value, duration, delay, easing, reversal from the sampled value) | Style transitions (`transition*`, Tailwind `transition-*`), which start from what is on screen; `AnimatedValue::timing` for values |
-| `spring()` / `Spring` (velocity kept across a target change) | `spring` (a new spring or decay without a velocity continues with the value's current velocity, a `timing`'s included: its curve's slope, `Driver::Timing`) |
+| `spring()` / `Spring` (velocity kept across a target change) | `spring` (a new spring or decay without a velocity continues with the value's current velocity, a `timing`'s included: its curve's slope at its last frame, worked out once as it is taken over and not on its frames, `Running::timing_velocity`) |
 | `Keyframes<T>` / `Keyframe` / `animate_keyframes` | `keyframes` (`AnimatedValue::keyframes`, `Animation::keyframes`, `Animated.keyframes`, motions' tracks) |
 | `Discrete<T>` | A keyframe segment with `Easing::Steps(1, …)` (`JumpEnd` switches at the end of the segment, `JumpStart` at its start) |
 | `Timing` (iterations, `PlaybackDirection`, `SignedDuration` delay) | `KeyframeTiming` (iterations or endless, the four directions, a delay). Negative delays (starting part-way) are not supported |

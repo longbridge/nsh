@@ -1680,6 +1680,10 @@ impl Graph {
         else {
             return false;
         };
+        // A timing's is not kept with its frames.
+        if let Some(moving) = running.as_ref().and_then(Running::timing_velocity) {
+            *velocity = moving;
+        }
         let mut new = Running::new(animation, driver, *value, *velocity);
         // Replacing one in motion, it goes on from that one's last frame,
         // where `value` and `velocity` were taken: started on the next
@@ -1949,8 +1953,11 @@ impl Graph {
         {
             if !preserve_velocity {
                 *velocity = 0.0;
-            } else if *velocity != 0.0 {
-                preserved = true;
+            } else {
+                if let Some(moving) = running.as_ref().and_then(Running::timing_velocity) {
+                    *velocity = moving;
+                }
+                preserved = *velocity != 0.0;
             }
             if let Some(old) = running.take() {
                 finished.push(Finished {

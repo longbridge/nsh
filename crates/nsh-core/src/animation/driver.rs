@@ -164,7 +164,41 @@ impl Running {
         }
     }
 
-    /// Advances to `now` (seconds). Returns `(value, velocity, finished)`.
+    /// How fast a timing moved at its last step (units per second), for the
+    /// animation that replaces it on the way: its curve's slope there, solved
+    /// once as it is interrupted rather than on every frame ([`Running::step`]
+    /// says 0). `None` for a spring or a decay, whose steps say their
+    /// velocity, and before the first step.
+    pub(crate) fn timing_velocity(&self) -> Option<f32> {
+        let Driver::Timing {
+            to,
+            duration_ms,
+            easing,
+            delay_ms,
+            ..
+        } = self.driver
+        else {
+            return None;
+        };
+        let t = (self.last? - self.start?).max(0.0) as f32;
+        let t_ms = t * 1000.0 - delay_ms;
+        // It stands still while it waits, and once it is there.
+        if t_ms < 0.0 || t_ms >= duration_ms {
+            return Some(0.0);
+        }
+        let linear = t_ms / duration_ms;
+        // Where the curve overflows it moves linearly, as in `advance`.
+        let slope = if ease(easing, linear).is_finite() {
+            ease_slope(easing, linear)
+        } else {
+            1.0
+        };
+        let velocity = (to - self.from) * slope / (duration_ms / 1000.0);
+        Some(finite_or(velocity, 0.0))
+    }
+
+    /// Advances to `now` (seconds). Returns `(value, velocity, finished)`,
+    /// with no velocity for a timing ([`Running::timing_velocity`] has it).
     /// A value that is not finite ends the animation (the parameters are
     /// checked when it starts; this is for numbers that overflow on the
     /// way, such as a velocity near `f32::MAX`): a timing or spring at its
@@ -218,17 +252,12 @@ impl Running {
                 let linear = t_ms / duration_ms;
                 // A curve that overflows (`poly` of a negative power near
                 // 0) moves linearly there, keeping the duration.
-                let p = ease(easing, linear);
-                let (p, slope) = if p.is_finite() {
-                    (p, ease_slope(easing, linear))
-                } else {
-                    (linear, 1.0)
-                };
-                let travel = to - self.from;
-                // What replaces it on the way goes on as fast as it moves;
-                // one that ended is at rest.
-                let velocity = travel * slope / (duration_ms / 1000.0);
-                (self.from + travel * p, finite_or(velocity, 0.0), false)
+                let p = Some(ease(easing, linear))
+                    .filter(|p| p.is_finite())
+                    .unwrap_or(linear);
+                // Its velocity takes the curve's slope, which only what
+                // interrupts it needs: [`Running::timing_velocity`].
+                (self.from + (to - self.from) * p, 0.0, false)
             }
             Driver::Spring {
                 to,
@@ -545,7 +574,7 @@ pub fn sample_driver(driver: Driver, from: f32, step: f64, max: usize) -> Vec<f3
 
 /// Displacement and velocity of a damped spring after `t` seconds, from
 /// displacement `x0` and velocity `v0`.
-pub(crate) fn spring(x0: f32, v0: f32, k: f32, c: f32, m: f32, t: f32) -> (f32, f32) {
+fn spring(x0: f32, v0: f32, k: f32, c: f32, m: f32, t: f32) -> (f32, f32) {
     let (x0, v0, k, c, m, t) = (
         x0 as f64,
         v0 as f64,
@@ -839,21 +868,23 @@ mod tests {
                     delay_ms: 50.0,
                     frame_rate: None,
                 };
-                Running::new(1, driver, 20.0, 0.0)
-                    .starting_at(0.0)
-                    .step(ms / 1000.0)
+                let mut r = Running::new(1, driver, 20.0, 0.0).starting_at(0.0);
+                assert_eq!(r.timing_velocity(), None, "not stepped yet");
+                let (value, velocity, done) = r.step(ms / 1000.0);
+                assert_eq!(velocity, 0.0, "a frame does not work the slope out");
+                (value, r.timing_velocity(), done)
             };
             for ms in [90.0, 170.0, 240.0, 330.0, 430.0] {
                 let measured = (at(ms + 2.0).0 - at(ms - 2.0).0) / 0.004;
-                let (_, velocity, _) = at(ms);
+                let velocity = at(ms).1.expect("a timing's velocity");
                 assert!(
                     (velocity - measured).abs() < 2.0 + 0.02 * measured.abs(),
                     "{easing:?} at {ms} ms: {velocity}, measured {measured}"
                 );
             }
             // It stands still while it waits, and once it is there.
-            assert_eq!(at(30.0), (20.0, 0.0, false));
-            assert_eq!(at(451.0), (100.0, 0.0, true));
+            assert_eq!(at(30.0), (20.0, Some(0.0), false));
+            assert_eq!(at(451.0), (100.0, Some(0.0), true));
         }
     }
 
@@ -1195,7 +1226,8 @@ mod tests {
             };
             assert!(out_of_range(&driver), "{driver:?}");
             let mut r = Running::new(1, driver, 0.0, 0.0).starting_at(0.0);
-            assert_eq!(r.step(0.5), (0.5, 1.0, false), "{easing:?}");
+            assert_eq!(r.step(0.5), (0.5, 0.0, false), "{easing:?}");
+            assert_eq!(r.timing_velocity(), Some(1.0), "{easing:?}");
             assert_eq!(r.step(1.0), (1.0, 0.0, true), "{easing:?}");
         }
         let decay = |velocity, deceleration, clamp, bounce| Driver::Decay {

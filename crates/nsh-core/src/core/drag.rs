@@ -19,7 +19,7 @@
 //! [`DRAG_SLOP`] (on a desktop any press's), a finger's once it moves after
 //! a long press, so a click
 //! is still a press, a right click still opens a menu and a swipe still
-//! scrolls. A finger's starts with a light haptic. The drag then takes the gesture: the press under it ends with
+//! scrolls. The drag then takes the gesture: the press under it ends with
 //! no `onPress` ([`Core::cancel_press`]), a Rust responder lets go and the
 //! native scroll views around stop taking it ([`super::touch::Side::Drag`]).
 //!
@@ -74,8 +74,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{Core, Key, Kind, NO_KEY, measure::valid, touch::Side};
 use crate::{
-    Command, EventKind, EventPayload, Haptic, HapticImpact, NodeId, Op, PointerType, Prop, ROOT_ID,
-    Tag, TextEngine, TouchEvent, TouchPhase, TouchPoint,
+    Command, EventKind, EventPayload, NodeId, Op, PointerType, Prop, ROOT_ID, Tag, TextEngine,
+    TouchEvent, TouchPhase, TouchPoint,
     drag::{self, CanDrop, DragEvent, DragValue},
     element::{
         JsEvent,
@@ -260,15 +260,7 @@ impl<M: TextEngine> Core<M> {
                 if pending.pointer == PointerType::Touch && !held && !desktop {
                     return;
                 }
-                let lifted = pending.pointer == PointerType::Touch && !desktop;
                 self.start_drag(pending, p, touch);
-                // Nothing under the finger shows that it holds the view now.
-                if lifted && self.drag.active.is_some() {
-                    self.commands.push((
-                        ROOT_ID,
-                        Command::Haptic(Haptic::Impact(HapticImpact::Light)),
-                    ));
-                }
             }
             TouchPhase::End | TouchPhase::Cancel => {
                 let lifted = |finger: u32| touch.points.iter().any(|p| p.changed && p.id == finger);
