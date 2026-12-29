@@ -1228,6 +1228,11 @@ fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
             kind: kind.clone(),
         })
     });
+    // Leave the covered drop target now, even if the pointer rests. Keep
+    // the offer so DragOver can pick a target again after dismissal.
+    if let Some(root) = window_root(surface, window) {
+        crate::file_drop::invalidate_subtree(surface, &root);
+    }
     // Suspend any focused background text field so RichEdit/TSF has one active
     // editor in `window` while the modal dialog shows.
     crate::text_input::suspend_for_dialog(surface, window);
