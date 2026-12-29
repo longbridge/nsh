@@ -4378,7 +4378,8 @@ mod tests {
                     assert_eq!(runs(&surface, x, &[], 'k'), None);
                     assert_eq!(runs(&surface, x, &[shift], 'k'), None);
                     frames();
-                    assert_eq!(text(&editor), "akK");
+                    let typed = crate::text_input::current_text(&view(&surface, 2));
+                    assert_eq!(typed.as_deref(), Some("akK"));
                     // A key that types nothing keeps its binding.
                     let f5 = crate::xtest::key_keysym(nsh_core::keymap::Key::F(5));
                     assert!(x.key(f5, true));
