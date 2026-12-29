@@ -2706,25 +2706,40 @@ unsafe fn stop_collection(
 
 /// Canvas gradient stops as Direct2D's: reversed (offset 1 - t) when
 /// `reversed`, then moved into `inner..1`; stops at one offset are kept
-/// apart by a hair so hard stops stay hard (in order).
+/// apart by a hair so hard stops stay hard (in order) while remaining
+/// within `0..=1` so `D2D1_EXTEND_MODE_CLAMP` preserves the end color.
 fn gradient_stops(
     stops: &[(Percentage, Color)],
     reversed: bool,
     inner: f64,
 ) -> Vec<D2D1_GRADIENT_STOP> {
-    let inner = inner as f32;
     let mut out: Vec<(f32, Color)> = if reversed {
-        stops.iter().rev().map(|&(o, c)| (1.0 - o.0, c)).collect()
+        stops
+            .iter()
+            .rev()
+            .map(|&(o, c)| ((inner + (1.0 - f64::from(o.0)) * (1.0 - inner)) as f32, c))
+            .collect()
     } else {
-        stops.iter().map(|&(o, c)| (o.0, c)).collect()
+        stops
+            .iter()
+            .map(|&(o, c)| ((inner + f64::from(o.0) * (1.0 - inner)) as f32, c))
+            .collect()
     };
     let mut last = f32::NEG_INFINITY;
     for (o, _) in &mut out {
-        *o = inner + *o * (1.0 - inner);
         if *o <= last {
             *o = last + 1e-5;
         }
         last = *o;
+    }
+    if out.last().is_some_and(|(o, _)| *o > 1.0) {
+        let mut next = 1.0_f32;
+        for (o, _) in out.iter_mut().rev() {
+            if *o > next {
+                *o = next.max(0.0);
+            }
+            next = (*o - 1e-5).max(0.0);
+        }
     }
     out.into_iter()
         .map(|(position, c)| D2D1_GRADIENT_STOP {
@@ -3000,8 +3015,8 @@ struct Radial {
     /// The outer circle.
     center: Pt,
     radius: f64,
-    /// From the center to the gradient's origin (the inner circle's
-    /// center).
+    /// From the outer center to the gradient's origin (the external homothetic
+    /// center of the two circles when strictly nested).
     offset: Pt,
     /// Where the inner circle falls (0..1 of the radius): stops move into
     /// `inner..1`.
@@ -3011,29 +3026,62 @@ struct Radial {
     reversed: bool,
 }
 
-/// Canvas `createRadialGradient(x0, y0, r0, x1, y1, r1)` as close as
-/// Direct2D allows: exact when the inner circle is a point or the circles
-/// are concentric; otherwise the inner circle's center is the origin and
-/// its radius moves the stops. `None` when it paints nothing.
+/// Canvas `createRadialGradient(x0, y0, r0, x1, y1, r1)` as Direct2D's
+/// single-ellipse radial brush: exact for every strictly nested pair of
+/// circles (`hypot(dx, dy) + r_in < r_out`) by placing the gradient origin at
+/// their external homothetic center so every interpolated circle matches
+/// Canvas 2D; tangent or non-nested circles clamp the origin inside the outer
+/// circle. `None` when it paints nothing.
 fn radial([x0, y0, r0, x1, y1, r1]: [f32; 6]) -> Option<Radial> {
+    if ![x0, y0, r0, x1, y1, r1].into_iter().all(f32::is_finite) {
+        return None;
+    }
     let (mut inner, mut outer) = (
-        (x0 as f64, y0 as f64, r0 as f64),
-        (x1 as f64, y1 as f64, r1 as f64),
+        (f64::from(x0), f64::from(y0), f64::from(r0)),
+        (f64::from(x1), f64::from(y1), f64::from(r1)),
     );
     let reversed = inner.2 > outer.2;
     if reversed {
         std::mem::swap(&mut inner, &mut outer);
     }
-    if outer.2 <= 0.0 || inner.2 < 0.0 || !outer.2.is_finite() {
+    if outer.2 <= 0.0 || inner.2 < 0.0 {
         return None;
     }
-    let mut offset = (inner.0 - outer.0, inner.1 - outer.1);
-    // Direct2D's origin must stay inside the ellipse.
-    let len = offset.0.hypot(offset.1);
-    let max = outer.2 * 0.999;
-    if len > max {
-        offset = (offset.0 * max / len, offset.1 * max / len);
-    }
+    let (dx, dy) = (inner.0 - outer.0, inner.1 - outer.1);
+    let dr = outer.2 - inner.2;
+    let offset = if dx == 0.0 && dy == 0.0 {
+        if dr == 0.0 {
+            // Identical circles paint nothing per Canvas 2D.
+            return None;
+        }
+        (0.0, 0.0)
+    } else {
+        let len = dx.hypot(dy);
+        // Direct2D requires the gradient origin to stay strictly inside the
+        // outer ellipse (`|offset| < radius` in `f32`).
+        let max = outer.2 * 0.999;
+        let clamped = || ((dx / len) * max, (dy / len) * max);
+        if len < dr {
+            // Strictly nested (`d + r_in < r_out`): the homothetic center
+            // `outer + (inner - outer) / (1 - r_in / r_out)` places every
+            // Direct2D level set `s = inner + (1 - inner) * t` on the exact
+            // Canvas 2D circle `(1 - t) * c_in + t * c_out` with radius
+            // `(1 - t) * r_in + t * r_out`.
+            let o = if inner.2 == 0.0 {
+                (dx, dy)
+            } else {
+                ((dx * outer.2) / dr, (dy * outer.2) / dr)
+            };
+            let (fx, fy) = (o.0 as f32 / outer.2 as f32, o.1 as f32 / outer.2 as f32);
+            if fx * fx + fy * fy < 1.0 {
+                o
+            } else {
+                clamped()
+            }
+        } else {
+            clamped()
+        }
+    };
     Some(Radial {
         center: (outer.0, outer.1),
         radius: outer.2,
@@ -3533,6 +3581,11 @@ mod tests {
 
     /// What `lists` draw on a transparent 100 × 60 bitmap, as BGRA bytes.
     pub(super) fn pixels(gfx: &Gfx, lists: &[&ID2D1CommandList]) -> Vec<u8> {
+        pixels_sized(gfx, lists, (100, 60))
+    }
+
+    /// What `lists` draw on a transparent `w` × `h` bitmap, as BGRA bytes.
+    fn pixels_sized(gfx: &Gfx, lists: &[&ID2D1CommandList], (w, h): (u32, u32)) -> Vec<u8> {
         use windows::Win32::Graphics::{
             Direct2D::{
                 Common::{
@@ -3544,7 +3597,6 @@ mod tests {
             },
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
         };
-        let (w, h) = (100, 60);
         let props = |options: D2D1_BITMAP_OPTIONS| D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -3611,12 +3663,26 @@ mod tests {
         }
     }
 
-    /// Records `ops` with `args` on a transparent bitmap.
+    /// Records `ops` with `args` on a transparent 100 × 60 bitmap.
     fn recorded(gfx: &Gfx, ops: &[CanvasOp], args: &[Option<AnimationValue>]) -> Vec<u8> {
+        recorded_sized(gfx, ops, args, (100, 60))
+    }
+
+    /// Records `ops` with `args` on a transparent `size` bitmap.
+    fn recorded_sized(
+        gfx: &Gfx,
+        ops: &[CanvasOp],
+        args: &[Option<AnimationValue>],
+        size: (u32, u32),
+    ) -> Vec<u8> {
         let images = FxHashMap::default();
         let mut text = TextCache::default();
         let list = record(gfx, ops, 0, args, &images, &mut text).unwrap();
-        pixels(gfx, &[&list])
+        pixels_sized(gfx, &[&list], size)
+    }
+
+    fn pixel_at(data: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+        data[(y * width + x) * 4..][..4].try_into().unwrap()
     }
 
     fn alpha_at(data: &[u8], x: usize, y: usize) -> u8 {
@@ -4263,22 +4329,81 @@ mod tests {
         assert_eq!(r.center, (20.0, 10.0));
         assert_eq!(r.offset, (-10.0, 0.0));
         assert_eq!((r.radius, r.inner, r.reversed), (30.0, 0.0, false));
-        // Concentric circles move the stops.
+        // Zero end radius reverses and keeps the exact offset.
+        let r = radial([60.0, 50.0, 40.0, 40.0, 50.0, 0.0]).unwrap();
+        assert_eq!(r.center, (60.0, 50.0));
+        assert_eq!(r.offset, (-20.0, 0.0));
+        assert_eq!((r.radius, r.inner, r.reversed), (40.0, 0.0, true));
+        // Concentric circles move the stops with zero offset.
         let r = radial([0.0, 0.0, 10.0, 0.0, 0.0, 40.0]).unwrap();
+        assert_eq!(r.offset, (0.0, 0.0));
         assert_eq!(r.inner, 0.25);
+        assert!(!r.reversed);
         // A larger first circle runs backwards.
         let r = radial([0.0, 0.0, 40.0, 0.0, 0.0, 10.0]).unwrap();
-        assert!(r.reversed && r.radius == 40.0 && r.inner == 0.25);
-        // The origin stays inside.
+        assert!(r.reversed && r.radius == 40.0 && r.inner == 0.25 && r.offset == (0.0, 0.0));
+        // Strictly nested off-center circles use the external homothetic
+        // center so every level set s = inner + (1 - inner) * t matches
+        // Canvas 2D's circle `(1 - t) * c_in + t * c_out`.
+        let r = radial([40.0, 50.0, 10.0, 60.0, 50.0, 40.0]).unwrap();
+        assert_eq!(r.center, (60.0, 50.0));
+        assert_eq!((r.radius, r.inner, r.reversed), (40.0, 0.25, false));
+        assert!(close(r.offset, (-80.0 / 3.0, 0.0)));
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let s = r.inner + (1.0 - r.inner) * t;
+            let level_center = (
+                r.center.0 + (1.0 - s) * r.offset.0,
+                r.center.1 + (1.0 - s) * r.offset.1,
+            );
+            let want_center = (40.0 + 20.0 * t, 50.0);
+            assert!(close(level_center, want_center), "t={t}: {level_center:?}");
+            assert!((s * r.radius - (10.0 + 30.0 * t)).abs() < 1e-12);
+        }
+        // Reversed off-center circles share the same homothetic center.
+        let r = radial([60.0, 50.0, 40.0, 40.0, 50.0, 10.0]).unwrap();
+        assert_eq!(r.center, (60.0, 50.0));
+        assert_eq!((r.radius, r.inner, r.reversed), (40.0, 0.25, true));
+        assert!(close(r.offset, (-80.0 / 3.0, 0.0)));
+        // Diagonal off-center nested circles.
+        let r = radial([38.0, 34.0, 10.0, 50.0, 50.0, 40.0]).unwrap();
+        assert!(close(r.offset, (-16.0, -64.0 / 3.0)));
+        assert!(r.offset.0.hypot(r.offset.1) < r.radius);
+        // Strictly nested circles very close to tangent are not clamped.
+        let r = radial([30.015625, 50.0, 10.0, 60.0, 50.0, 40.0]).unwrap();
+        assert!(close(r.offset, (-29.984375 * 40.0 / 30.0, 0.0)));
+        assert!(r.offset.0.abs() > r.radius * 0.999 && r.offset.0.abs() < r.radius);
+        // Tangent, non-nested and non-concentric equal-radius circles clamp
+        // the origin strictly inside the outer circle without NaN/Inf.
         let r = radial([100.0, 0.0, 0.0, 0.0, 0.0, 10.0]).unwrap();
         assert!(r.offset.0 < 10.0 && r.offset.0 > 9.9);
+        for circles in [
+            [30.0, 50.0, 10.0, 60.0, 50.0, 40.0],
+            [10.0, 50.0, 15.0, 60.0, 50.0, 40.0],
+            [30.0, 50.0, 20.0, 70.0, 50.0, 20.0],
+        ] {
+            let r = radial(circles).unwrap();
+            assert!(r.offset.0.is_finite() && r.offset.1.is_finite());
+            let len = r.offset.0.hypot(r.offset.1);
+            assert!(
+                len < r.radius && len > r.radius * 0.99,
+                "{circles:?}: {r:?}"
+            );
+        }
+        // Degenerate zero, identical, negative and non-finite circles paint nothing.
         assert_eq!(radial([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), None);
+        assert_eq!(radial([40.0, 50.0, 0.0, 60.0, 50.0, 0.0]), None);
+        assert_eq!(radial([50.0, 50.0, 20.0, 50.0, 50.0, 20.0]), None);
+        assert_eq!(radial([40.0, 50.0, -5.0, 60.0, 50.0, 40.0]), None);
+        assert_eq!(radial([f32::NAN, 50.0, 10.0, 60.0, 50.0, 40.0]), None);
+        assert_eq!(radial([40.0, 50.0, 10.0, 60.0, 50.0, f32::INFINITY]), None);
     }
 
     #[test]
     fn gradient_stops_convert() {
         let red = Color(0xff0000ff);
+        let green = Color(0x00ff00ff);
         let blue = Color(0x0000ffff);
+        let yellow = Color(0xffff00ff);
         let stops =
             [(0.0, red), (0.5, red), (0.5, blue), (1.0, blue)].map(|(o, c)| (Percentage(o), c));
         let s = gradient_stops(&stops, false, 0.0);
@@ -4297,6 +4422,271 @@ mod tests {
         assert_eq!(s[0].color.b, 1.0);
         assert_eq!(s[1].position, 1.0);
         assert_eq!(s[1].color.r, 1.0);
+        // Reversed hard stops (including boundary duplicates) stay strictly
+        // ordered inside 0..=1 so outer clamping preserves the start stop.
+        let stops = [
+            (0.0, yellow),
+            (0.0, red),
+            (0.5, red),
+            (0.5, green),
+            (1.0, green),
+            (1.0, blue),
+        ]
+        .map(|(o, c)| (Percentage(o), c));
+        let s = gradient_stops(&stops, true, 0.25);
+        assert_eq!(s.len(), 6);
+        assert!(s.windows(2).all(|w| w[0].position < w[1].position));
+        assert!(s[0].position == 0.25 && s[0].color.b == 1.0);
+        assert!(s[5].position == 1.0 && s[5].color.r == 1.0 && s[5].color.g == 1.0);
+    }
+
+    /// Exact Canvas 2D parameter `t` for a two-circle radial gradient at `p`.
+    fn canvas_radial_t([x0, y0, r0, x1, y1, r1]: [f64; 6], (px, py): Pt) -> Option<f64> {
+        let (cdx, cdy, dr) = (x1 - x0, y1 - y0, r1 - r0);
+        let (pdx, pdy) = (px - x0, py - y0);
+        let a = cdx * cdx + cdy * cdy - dr * dr;
+        let b = pdx * cdx + pdy * cdy + r0 * dr;
+        let c = pdx * pdx + pdy * pdy - r0 * r0;
+        let ok = |t: f64| r0 + t * dr >= 0.0;
+        if a.abs() < 1e-9 {
+            if b.abs() < 1e-12 {
+                return None;
+            }
+            let t = c / (2.0 * b);
+            return ok(t).then_some(t);
+        }
+        let disc = b * b - a * c;
+        if disc < 0.0 {
+            return None;
+        }
+        let s = disc.sqrt();
+        let (t1, t2) = ((b + s) / a, (b - s) / a);
+        let (hi, lo) = if t1 > t2 { (t1, t2) } else { (t2, t1) };
+        if ok(hi) {
+            Some(hi)
+        } else if ok(lo) {
+            Some(lo)
+        } else {
+            None
+        }
+    }
+
+    fn radial_gradient([x0, y0, r0, x1, y1, r1]: [f32; 6], stops: &[(f32, u32)]) -> CanvasGradient {
+        stops.iter().fold(
+            CanvasGradient::radial(
+                point(Points(x0), Points(y0)),
+                Points(r0),
+                point(Points(x1), Points(y1)),
+                Points(r1),
+            ),
+            |g, &(o, c)| g.add_color_stop(Percentage(o), Color(c)),
+        )
+    }
+
+    fn render_radial(
+        gfx: &Gfx,
+        circles: [f32; 6],
+        stops: &[(f32, u32)],
+        size: (u32, u32),
+    ) -> Vec<u8> {
+        let g = radial_gradient(circles, stops);
+        let ops = [
+            CanvasOp::FillStyle(Paint::Gradient(Arc::new(g))),
+            CanvasOp::FillRect([0.0, 0.0, size.0 as f32, size.1 as f32].map(Num::Const)),
+        ];
+        recorded_sized(gfx, &ops, &[], size)
+    }
+
+    /// Asserts that a red-to-blue radial gradient rendered by Direct2D matches
+    /// Canvas 2D's analytical `t` across every sampled pixel of `100 x 100`.
+    fn assert_radial_matches_canvas(gfx: &Gfx, circles: [f32; 6]) {
+        const RED: u32 = 0xff0000ff;
+        const BLUE: u32 = 0x0000ffff;
+        let data = render_radial(gfx, circles, &[(0.0, RED), (1.0, BLUE)], (100, 100));
+        let c64 = circles.map(f64::from);
+        for y in (2..100).step_by(3) {
+            for x in (2..100).step_by(3) {
+                let t = canvas_radial_t(c64, (x as f64 + 0.5, y as f64 + 0.5))
+                    .unwrap()
+                    .clamp(0.0, 1.0);
+                let want_b = (t * 255.0).round() as u8;
+                let want_r = ((1.0 - t) * 255.0).round() as u8;
+                let px = pixel_at(&data, 100, x, y);
+                assert_eq!(px[1], 0, "{circles:?} at ({x},{y}): {px:?}");
+                assert_eq!(px[3], 255, "{circles:?} at ({x},{y}): {px:?}");
+                assert!(
+                    px[0].abs_diff(want_b) <= 3 && px[2].abs_diff(want_r) <= 3,
+                    "{circles:?} at ({x},{y}): got {px:?}, want B={want_b} R={want_r} (t={t:.4})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn off_center_radial_gradients_match_canvas_pixels() {
+        let Ok(gfx) = gfx::get() else {
+            // No Direct3D device, not even WARP.
+            return;
+        };
+        const RED: [u8; 4] = [0, 0, 255, 255];
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        const BLUE: [u8; 4] = [255, 0, 0, 255];
+        const YELLOW: [u8; 4] = [0, 255, 255, 255];
+
+        // Smooth gradients across every nested configuration: off-center,
+        // reversed, diagonal, concentric, zero start radius, zero end radius.
+        for circles in [
+            [40.0, 50.0, 10.0, 60.0, 50.0, 40.0],
+            [60.0, 50.0, 40.0, 40.0, 50.0, 10.0],
+            [38.0, 34.0, 10.0, 50.0, 50.0, 40.0],
+            [50.0, 50.0, 15.0, 50.0, 50.0, 40.0],
+            [40.0, 50.0, 0.0, 60.0, 50.0, 40.0],
+            [60.0, 50.0, 40.0, 40.0, 50.0, 0.0],
+        ] {
+            assert_radial_matches_canvas(&gfx, circles);
+        }
+
+        // Hard-stop ring verification for `(40, 50, 10, 60, 50, 40)`:
+        // inner circle at `(40, 50) r=10` (NOT `(45, 50)`), intermediate ring
+        // at `(50, 50) r=25`, outer circle at `(60, 50) r=40`.
+        let forward_stops = [
+            (0.0, 0xff0000ff),
+            (0.0, 0x00ff00ff),
+            (0.5, 0x00ff00ff),
+            (0.5, 0x0000ffff),
+            (1.0, 0x0000ffff),
+            (1.0, 0xffff00ff),
+        ];
+        let forward = render_radial(
+            &gfx,
+            [40.0, 50.0, 10.0, 60.0, 50.0, 40.0],
+            &forward_stops,
+            (100, 100),
+        );
+        for (x, y) in [(40, 50), (32, 50), (48, 50), (40, 42), (40, 58)] {
+            assert_eq!(pixel_at(&forward, 100, x, y), RED, "inner ({x},{y})");
+        }
+        for (x, y) in [
+            (27, 50),
+            (52, 50),
+            (72, 50),
+            (40, 38),
+            (40, 62),
+            (50, 27),
+            (50, 72),
+        ] {
+            assert_eq!(pixel_at(&forward, 100, x, y), GREEN, "mid-in ({x},{y})");
+        }
+        for (x, y) in [(23, 50), (77, 50), (95, 50), (50, 22), (50, 77)] {
+            assert_eq!(pixel_at(&forward, 100, x, y), BLUE, "mid-out ({x},{y})");
+        }
+        for (x, y) in [(15, 50), (60, 5), (60, 95)] {
+            assert_eq!(pixel_at(&forward, 100, x, y), YELLOW, "outer ({x},{y})");
+        }
+
+        // Reversed `(60, 50, 40, 40, 50, 10)`: inner circle gets end-stop
+        // color, exterior gets start-stop color, and hard stops match the
+        // exact same circles in reverse order.
+        let reversed_stops = [
+            (0.0, 0xffff00ff),
+            (0.0, 0xff0000ff),
+            (0.5, 0xff0000ff),
+            (0.5, 0x00ff00ff),
+            (1.0, 0x00ff00ff),
+            (1.0, 0x0000ffff),
+        ];
+        let reversed = render_radial(
+            &gfx,
+            [60.0, 50.0, 40.0, 40.0, 50.0, 10.0],
+            &reversed_stops,
+            (100, 100),
+        );
+        for (x, y) in [(40, 50), (32, 50), (48, 50), (40, 42), (40, 58)] {
+            assert_eq!(pixel_at(&reversed, 100, x, y), BLUE, "rev inner ({x},{y})");
+        }
+        for (x, y) in [(27, 50), (52, 50), (72, 50), (50, 27), (50, 72)] {
+            assert_eq!(
+                pixel_at(&reversed, 100, x, y),
+                GREEN,
+                "rev mid-in ({x},{y})"
+            );
+        }
+        for (x, y) in [(23, 50), (77, 50), (95, 50), (50, 22), (50, 77)] {
+            assert_eq!(pixel_at(&reversed, 100, x, y), RED, "rev mid-out ({x},{y})");
+        }
+        for (x, y) in [(15, 50), (60, 5), (60, 95)] {
+            assert_eq!(
+                pixel_at(&reversed, 100, x, y),
+                YELLOW,
+                "rev outer ({x},{y})"
+            );
+        }
+
+        // Stroke path uses the same brush geometry.
+        let c = Num::Const;
+        let stroke_ops = [
+            CanvasOp::StrokeStyle(Paint::Gradient(Arc::new(radial_gradient(
+                [40.0, 50.0, 10.0, 60.0, 50.0, 40.0],
+                &forward_stops,
+            )))),
+            CanvasOp::LineWidth(c(10.0)),
+            CanvasOp::BeginPath,
+            CanvasOp::Path(PathOp::MoveTo(c(10.0), c(50.0))),
+            CanvasOp::Path(PathOp::LineTo(c(90.0), c(50.0))),
+            CanvasOp::Stroke(None),
+        ];
+        let stroked = recorded_sized(&gfx, &stroke_ops, &[], (100, 100));
+        assert_eq!(pixel_at(&stroked, 100, 32, 50), RED);
+        assert_eq!(pixel_at(&stroked, 100, 52, 50), GREEN);
+        assert_eq!(pixel_at(&stroked, 100, 77, 50), BLUE);
+        assert_eq!(pixel_at(&stroked, 100, 15, 50), YELLOW);
+
+        // Degenerate zero-radius and identical-circle gradients paint nothing
+        // consistently across `paints_nothing` and `brush`.
+        for degenerate in [
+            [40.0, 50.0, 0.0, 60.0, 50.0, 0.0],
+            [50.0, 50.0, 0.0, 50.0, 50.0, 0.0],
+            [50.0, 50.0, 20.0, 50.0, 50.0, 20.0],
+        ] {
+            let paint = Paint::Gradient(Arc::new(radial_gradient(
+                degenerate,
+                &[(0.0, 0xff0000ff), (1.0, 0x0000ffff)],
+            )));
+            assert!(paints_nothing(&State::default(), &[], Some(&paint)));
+            let ops = [
+                CanvasOp::FillStyle(paint),
+                CanvasOp::FillRect([0.0, 0.0, 100.0, 100.0].map(Num::Const)),
+            ];
+            assert!(
+                recorded_sized(&gfx, &ops, &[], (100, 100))
+                    .iter()
+                    .all(|&b| b == 0),
+                "elided {degenerate:?}"
+            );
+            SKIP_PAINTS.with(|skip| skip.set(false));
+            let unelided = recorded_sized(&gfx, &ops, &[], (100, 100));
+            SKIP_PAINTS.with(|skip| skip.set(true));
+            assert!(unelided.iter().all(|&b| b == 0), "brush {degenerate:?}");
+        }
+
+        // Tangent, non-nested, and non-concentric equal-radius gradients clamp
+        // cleanly and fill every pixel opaquely without Direct2D errors.
+        for clamped in [
+            [30.0, 50.0, 10.0, 60.0, 50.0, 40.0],
+            [10.0, 50.0, 15.0, 60.0, 50.0, 40.0],
+            [30.0, 50.0, 20.0, 70.0, 50.0, 20.0],
+        ] {
+            let data = render_radial(
+                &gfx,
+                clamped,
+                &[(0.0, 0xff0000ff), (1.0, 0x0000ffff)],
+                (100, 100),
+            );
+            assert!(
+                data.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
+                "clamped {clamped:?}"
+            );
+        }
     }
 
     #[test]

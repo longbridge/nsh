@@ -134,6 +134,9 @@ step, the details only when something fails. Every command prints through it:
   `• Mac Catalyst connected, build 1`, and a host that cannot run the app as one `warn` line
   (`warn Android Emulator: its host has no gallery/native (it was built for another app): nsh run examples/gallery-rs
   --target android installs this app's host`; "Dev server" below).
+- Text from hosts (device names, log lines, why a step failed) is made fit for a terminal as the dev server receives it
+  (`crates/nsh-dev/src/terminal.rs`): lines, tabs and an app's colors stay, other control sequences go. Log lines and
+  the test results pass through it as well, since they quote what apps show. What a test's query gives stays exact.
 - Verbose (`-v` / `--verbose` on any command, or `NSH_VERBOSE=1`; an app's headless runner forwards its debug lines then): no spinner,
   and everything as it comes: every log line with its level and target, cargo's and the hosts' output.
 
@@ -528,10 +531,10 @@ views that report it:
   display frame (or the longest `pause`) per tick and the app's time between steps (`Headless.touch_at`, a `wait`).
   Native agents reject it for now.
   On a real target `TestStep::DragAndHold` / `Drop` reach `Native::drag_and_hold` / `drop_at`
-  (Linux with default timing, and iOS). `DragOptions.hold` is total milliseconds before movement, 100 by default;
-  optional `TestStep::hold_ms` keeps old messages unchanged when omitted. Rust callers pass
+  (Linux and Windows with default timing, iOS and Android). `DragOptions.hold` is total milliseconds before movement,
+  100 by default; optional `TestStep::hold_ms` keeps old messages unchanged when omitted. Rust callers pass
   `nsh_testing::DragOptions` (`hold: Option<Duration>`) to `Headless::drag` / `drag_and_hold` and `Native::drag` /
-  `drag_and_hold`. Headless and iOS honour custom timing; other agents refuse custom timing
+  `drag_and_hold`. Headless, iOS and Android honour custom timing; the other agents with the step refuse it
   (`agent::refuse_custom_drag`) before putting a new pointer down. The headless hold advances display frames and dispatches the
   press's long-press deadline from the original down. iOS keeps its synthesized finger down until `drop_at`,
   which lifts it at rest, as a finger held still does: a gesture it moved ends with no speed left. On iOS a drag that
@@ -765,9 +768,10 @@ Only the engine of a test file serves it: an app's bundle cannot import it (the 
   own (`StubNetwork` from `options.network`, or `UreqNetwork` for `"live"`, behind a `RecordingNetwork` for
   `app.requests()`; `EngineConfig::refuse_connections` set to `failure::refuse_connections` unless `"live"`, so `net`
   sockets and both WebSocket APIs fail with `ERR_NSH_TEST_NETWORK` after their capability checks, as `System::
-  check_connection` says; `MemoryStorage` seeded with `options.storage`; the viewport, safe area, color scheme, locale,
-  reduced motion and OS), on a blocking thread; `App`'s async methods are the driver's steps, run there too, and its
-  synchronous ones (`texts`, `shows`, `value`) read the screen after `catch_up`. A route's JS function stays on the
+  check_connection` says; `MemoryStorage` seeded with `options.storage`; a `DataDir` (`data_dir.rs`) as
+  `EngineConfig::data_dir`, but on the web, which `Headless` keeps until its engine stopped; the viewport, safe area,
+  color scheme, locale, reduced motion and OS), on a blocking thread; `App`'s async methods are the driver's steps, run
+  there too, and its synchronous ones (`texts`, `shows`, `value`) read the screen after `catch_up`. A route's JS function stays on the
   VM: its `StubHandler` sends the request and its `StubReply` over a channel (`RouteServer`), and `serve` answers them
   while the step that is waiting on the blocking thread runs (`open`, each step, `waitUntil`), so a request made in a
   step is answered within it, when its function answers within 2 s (`ANSWER_WAIT`, the headless driver's own limit). The
