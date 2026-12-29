@@ -41,7 +41,7 @@ pub(crate) fn stop_requested() -> bool {
 
 pub(crate) struct Session {
     // Dropped only after the command's hosts, server and forwarding rules.
-    _owner: File,
+    _owner: LockFile,
 }
 
 impl Session {
@@ -250,7 +250,7 @@ fn host_token_in(dir: &Path, app: &Path) -> anyhow::Result<String> {
     fs::create_dir_all(dir).context("create development session directory")?;
     // Two of the app's sessions starting at once agree on one token.
     let held = open(&dir.join("host-tokens.lock"))?;
-    held.lock().context("lock the apps' host tokens")?;
+    held.0.lock().context("lock the apps' host tokens")?;
     let path = host_token_file(dir, app);
     if let Some(token) = kept_host_token(&path) {
         return Ok(token);
@@ -356,18 +356,30 @@ fn port_is_free(host: Ipv4Addr, port: u16) -> bool {
     std::net::TcpListener::bind((host, port)).is_ok()
 }
 
-fn open(path: &Path) -> anyhow::Result<File> {
+/// Unlocked when dropped. Closing the file is not enough: a program that
+/// another thread is starting has it open too until it runs, and with it the
+/// lock.
+struct LockFile(File);
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn open(path: &Path) -> anyhow::Result<LockFile> {
     File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(path)
+        .map(LockFile)
         .with_context(|| format!("open development session lock {}", path.display()))
 }
 
-fn lock(file: &File) -> anyhow::Result<bool> {
-    match file.try_lock() {
+fn lock(file: &LockFile) -> anyhow::Result<bool> {
+    match file.0.try_lock() {
         Ok(()) => Ok(true),
         Err(TryLockError::WouldBlock) => Ok(false),
         Err(TryLockError::Error(e)) => Err(e).context("lock development session"),
@@ -406,8 +418,10 @@ mod tests {
         let held = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = held.local_addr().unwrap().port();
         assert!(!port_is_free(Ipv4Addr::LOCALHOST, port));
-        drop(held);
-        assert!(port_is_free(Ipv4Addr::LOCALHOST, port));
+        // Not `port` with `held` closed: a program that another test is
+        // starting may have the socket open too until it runs.
+        let mut others = (1024..port).rev();
+        assert!(others.any(|port| port_is_free(Ipv4Addr::LOCALHOST, port)));
     }
 
     /// An address no machine has (TEST-NET-1) is refused before any port is
@@ -498,7 +512,9 @@ mod tests {
         assert!(error.to_string().contains("timed out"));
         assert!(stop.exists());
         assert!(!lock(&open(&dir.0.join("8790.lock")).unwrap()).unwrap());
-        // OS ownership is released even when the stop file survives.
+        // OS ownership is released even when the stop file survives, and with
+        // the file still open in a program that another thread is starting.
+        let _starting = old._owner.0.try_clone().unwrap();
         drop(old);
         let (new, _) = Session::in_dir(&dir.0, 8790, WAIT).unwrap();
         assert!(!stop.exists());
