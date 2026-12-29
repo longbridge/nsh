@@ -63,3 +63,12 @@ test("a GPU view is a gpuview with its renderer's name, props and events, and it
     ["insert", "gpuview", "Pulses: 0"],
   ]);
 });
+
+test("setSupportedOrientations does nothing and refuses what is no list of orientations", () => {
+  const modules = { exports: new Map() };
+  configureAPIs({}, modules, {}, () => true, {});
+  const { setSupportedOrientations } = modules.exports.get("nsh/mobile");
+  assert.equal(setSupportedOrientations(["landscape", "portrait-upside-down"]), undefined);
+  assert.equal(setSupportedOrientations([]), undefined);
+  for (const bad of [["sideways"], ["landscape", "sideways"], [1], new Array(1), "landscape", undefined]) assert.throws(() => setSupportedOrientations(bad), TypeError);
+});

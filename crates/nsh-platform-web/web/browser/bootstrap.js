@@ -7434,6 +7434,16 @@
 		};
 		const mobile = modules.exports.get("nsh/mobile") ?? {};
 		mobile.InputAccessoryView = () => null;
+		mobile.setSupportedOrientations = (orientations) => {
+			const names = [
+				"portrait",
+				"portrait-upside-down",
+				"landscape",
+				"landscape-left",
+				"landscape-right"
+			];
+			if (!Array.isArray(orientations) || ![...orientations].every((name) => names.includes(name))) throw new TypeError("setSupportedOrientations: expected a list of orientation names");
+		};
 		modules.exports.set("nsh/mobile", mobile);
 		const base = modules.exports.get("nsh/base");
 		if (base) base.Input = (props) => {

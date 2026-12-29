@@ -3020,6 +3020,96 @@ fn the_page_shown_decides_the_orientations() {
     }
 }
 
+const APP_ORIENTATIONS: &str = r#"
+import { mount, View } from "nsh";
+import { createNavStack, NavPage, NavStack } from "nsh/base";
+import { setSupportedOrientations } from "nsh/mobile";
+
+const stack = createNavStack<"home" | "viewer">(["home"]);
+const steps = [
+  () => setSupportedOrientations(["landscape"]),
+  () => stack.push("viewer"),
+  () => {
+    // Under a page that decides: kept for when the page goes.
+    setSupportedOrientations(["portrait", "landscape-left"]);
+    // What is no list of orientations throws and changes nothing.
+    for (const wrong of [["sideways"], ["landscape", "sideways"], [1], "landscape", undefined]) {
+      let refused = false;
+      try {
+        setSupportedOrientations(wrong as never);
+      } catch (e) {
+        refused = e instanceof TypeError;
+      }
+      if (!refused) throw new Error(`accepted ${wrong}`);
+    }
+    stack.pop();
+  },
+  () => setSupportedOrientations([]),
+];
+let step = 0;
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <View onPress={() => steps[step++]()} />
+    <NavStack state={stack} style={{ flex: 1 }}>
+      {(route) => (
+        <NavPage ios={{ supportedOrientations: route === "viewer" ? ["portrait"] : undefined }}>
+          <View />
+        </NavPage>
+      )}
+    </NavStack>
+  </View>
+));
+"#;
+
+/// `setSupportedOrientations` decides while no page shown sets its own, is
+/// kept under one that does, and `[]` gives back the app's.
+#[test]
+fn the_app_decides_the_orientations_under_the_pages() {
+    use nsh_core::{ModalConfig as M, platform::Os};
+
+    let (engine, rx) = start_in(
+        APP_ORIENTATIONS,
+        Environment {
+            os: Os::Ios,
+            ..Environment::default()
+        },
+    );
+    let orientation = |item: &MountItem| match item {
+        MountItem::Command {
+            id: ROOT_ID,
+            command: Command::Orientations(bits),
+        } => Some(*bits),
+        _ => None,
+    };
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let next = first
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the step trigger");
+    let landscape = M::LANDSCAPE_LEFT | M::LANDSCAPE_RIGHT;
+    for expected in [landscape, M::PORTRAIT, M::PORTRAIT | M::LANDSCAPE_LEFT, 0] {
+        engine
+            .control()
+            .dispatch_event(next, EventKind::Press, EventPayload::None);
+        let batches = until(&rx, |batch| {
+            batch.items.iter().any(|item| orientation(item).is_some())
+        });
+        let sent: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(orientation)
+            .collect();
+        assert_eq!(sent, [expected]);
+    }
+}
+
 const BACK: &str = r#"import { mount, signal, Text } from "nsh";
 import { BackHandler } from "nsh/mobile";
 

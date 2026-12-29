@@ -201,6 +201,9 @@ pub(crate) enum Action {
     /// The distance overlays without a `margin` keep from the window's
     /// edges ([`crate::element::set_snap_to_window_margin`]).
     SnapToWindowMargin(crate::geometry::Points),
+    /// The orientations the screen may take while no page sets its own
+    /// ([`crate::mobile::set_supported_orientations`]).
+    Orientations(u8),
     /// Chooses the application menu's item `id`, as the platform reports
     /// a choice of its menu bar ([`super::desktop::choose_application_menu_item`]).
     ChooseMenuItem(u32),
