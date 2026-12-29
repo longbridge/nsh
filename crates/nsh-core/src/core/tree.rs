@@ -758,7 +758,7 @@ impl<M: TextEngine> Core<M> {
                     self.put_back.push(id);
                 }
                 self.note_created_child(parent, child, pos);
-                if self.hold_hidden_modal(child) {
+                if child_kind == Kind::Modal && self.hold_hidden_modal(child) {
                     if was_attached {
                         self.mount.push(MountItem::Remove { id });
                     }

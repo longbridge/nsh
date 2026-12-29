@@ -142,10 +142,14 @@ impl<M: TextEngine> Core<M> {
     /// Forgets the nodes put back, clearing in `keys` those alone: the
     /// buffer is as long as the tree is large.
     fn end_put_back(&mut self, mut keys: Keys) {
-        for &id in &self.put_back {
-            if let Ok(key) = self.key(id) {
-                keys.remove(key);
+        if self.put_back.len() < keys.0.len() {
+            for &id in &self.put_back {
+                if let Ok(key) = self.key(id) {
+                    keys.remove(key);
+                }
             }
+        } else {
+            keys.0.fill(0);
         }
         self.put_back.clear();
         self.put_back_keys = keys;
@@ -203,10 +207,14 @@ impl<M: TextEngine> Core<M> {
             .collect();
         // A view whose children changed does not carry a size change into
         // them: those that gained or lost a child are dropped from `resized`.
+        let mut last = None;
         for item in &self.mount {
+            // Rows put in one by one name the same parent, looked up once.
             if let MountItem::Insert { parent, .. } = item
+                && last != Some(*parent)
                 && let Ok(key) = self.key(*parent)
             {
+                last = Some(*parent);
                 restructured.push(key);
             }
         }
@@ -216,14 +224,21 @@ impl<M: TextEngine> Core<M> {
         resized.sort_unstable();
         resized.dedup();
         if !scopes.is_empty() {
-            let items = std::mem::take(&mut self.mount);
+            let cells_appeared = !self.list_motion.appeared().is_empty();
+            let mut items = std::mem::take(&mut self.mount).into_iter();
             let mut out = Vec::with_capacity(items.len() + 2);
             // What the platform animates the next frame with.
             let mut current = None;
-            for item in items {
-                if let MountItem::Frame { id, .. } = item {
-                    let wanted = self.key(id).ok().and_then(|key| {
-                        if self.within(key, NO_KEY, self.list_motion.appeared()) {
+            loop {
+                let mut wanted = current;
+                // The items are moved a run at a time, up to the next frame
+                // that animates otherwise.
+                let run = items.as_slice().iter().position(|item| {
+                    let MountItem::Frame { id, .. } = item else {
+                        return false;
+                    };
+                    wanted = self.key(*id).ok().and_then(|key| {
+                        if cells_appeared && self.within(key, NO_KEY, self.list_motion.appeared()) {
                             return None;
                         }
                         scopes
@@ -231,15 +246,19 @@ impl<M: TextEngine> Core<M> {
                             .find(|s| self.moves(s, key, &resized, &put_back))
                             .map(|s| s.transition)
                     });
-                    if wanted != current {
-                        out.push(MountItem::LayoutAnimation(LayoutAnimation {
-                            update: wanted,
-                            ..LayoutAnimation::default()
-                        }));
-                        current = wanted;
-                    }
-                }
-                out.push(item);
+                    wanted != current
+                });
+                let Some(run) = run else {
+                    out.extend(items);
+                    break;
+                };
+                out.extend(items.by_ref().take(run));
+                out.push(MountItem::LayoutAnimation(LayoutAnimation {
+                    update: wanted,
+                    ..LayoutAnimation::default()
+                }));
+                out.extend(items.next());
+                current = wanted;
             }
             // Close any open scoped run so a later commit merged into the same
             // engine frame (such as list cell binds) does not inherit it.
