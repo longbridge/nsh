@@ -727,64 +727,79 @@ impl<M: TextEngine> Core<M> {
                 // An attachment, laid out by `update_attachments`.
                 _ => {
                     if let Some(l) = child.layout {
-                        let (size, margin) = self.attachment_box(l);
-                        let size = crate::geometry::size_pt(
-                            (size.width + margin.horizontal_axis_sum()).max(0.0),
-                            (size.height + margin.vertical_axis_sum()).max(0.0),
-                        );
-                        let in_line = parts.in_line.next().expect("attachment of the text");
-                        debug_assert_eq!(in_line.key, c);
-                        if let Some(baseline) = in_line.baseline {
-                            // From the top of its margin box.
-                            let baseline = baseline + Points(margin.top);
-                            parts
-                                .alignments
-                                .set_baseline(out.len_utf16(), Some(baseline));
-                        }
-                        let align = self.attachment_align(in_line);
-                        if let Some(copy) = self.attachment_copy_text(in_line) {
-                            out.copy_texts.push(crate::text::AttachmentCopyText::new(
-                                out.len_utf16(),
-                                copy.clone(),
-                            ));
-                        }
-                        // A baseline shift (`sub`, `super`, a length) is
-                        // resolved here, where the font around it is known,
-                        // and added to the shift of the spans it is in.
-                        let shift = align
-                            .baseline_shift(style.font_size, style.approx_line_height())
-                            .map(|own| own + style.baseline_shift)
-                            .unwrap_or(style.baseline_shift);
-                        let align = if is_baseline_shift(align) {
-                            crate::style::VerticalAlign::Baseline
-                        } else {
-                            align
-                        };
-                        // Negative margins can put its own baseline outside
-                        // its margin box, where engines stop: the rest is a
-                        // shift.
-                        let shift = match in_line.baseline {
-                            Some(b)
-                                if align == VerticalAlign::Baseline
-                                    && (margin.top < 0.0 || margin.bottom < 0.0) =>
-                            {
-                                let b = b.0 + margin.top;
-                                shift + Points(b - b.clamp(0.0, size.height.0))
-                            }
-                            _ => shift,
-                        };
-                        parts.alignments.set_shift(out.len_utf16(), shift);
-                        // Engines shift it by its alignments' shift alone:
-                        // its placeholder's run is not shifted again.
-                        let style = ResolvedTextStyle {
-                            baseline_shift: Points::ZERO,
-                            ..style
-                        };
-                        parts.alignments.push(out, size, align, style);
+                        self.collect_attachment(c, l, &style, out, parts);
                     }
                 }
             }
         }
+    }
+
+    /// The attachment `key`, laid out in `l`, as a placeholder in the text
+    /// `out`. Apart from [`Self::collect_text`], which every text goes
+    /// through: few have views in them.
+    #[inline(never)]
+    fn collect_attachment(
+        &self,
+        key: Key,
+        l: LayoutId,
+        style: &ResolvedTextStyle,
+        out: &mut AttributedText,
+        parts: &mut TextAttachments<'_>,
+    ) {
+        let (size, margin) = self.attachment_box(l);
+        let size = crate::geometry::size_pt(
+            (size.width + margin.horizontal_axis_sum()).max(0.0),
+            (size.height + margin.vertical_axis_sum()).max(0.0),
+        );
+        let in_line = parts.in_line.next().expect("attachment of the text");
+        debug_assert_eq!(in_line.key, key);
+        if let Some(baseline) = in_line.baseline {
+            // From the top of its margin box.
+            let baseline = baseline + Points(margin.top);
+            parts
+                .alignments
+                .set_baseline(out.len_utf16(), Some(baseline));
+        }
+        let align = self.attachment_align(in_line);
+        if let Some(copy) = self.attachment_copy_text(in_line) {
+            out.copy_texts.push(crate::text::AttachmentCopyText::new(
+                out.len_utf16(),
+                copy.clone(),
+            ));
+        }
+        // A baseline shift (`sub`, `super`, a length) is
+        // resolved here, where the font around it is known,
+        // and added to the shift of the spans it is in.
+        let shift = align
+            .baseline_shift(style.font_size, style.approx_line_height())
+            .map(|own| own + style.baseline_shift)
+            .unwrap_or(style.baseline_shift);
+        let align = if is_baseline_shift(align) {
+            crate::style::VerticalAlign::Baseline
+        } else {
+            align
+        };
+        // Negative margins can put its own baseline outside
+        // its margin box, where engines stop: the rest is a
+        // shift.
+        let shift = match in_line.baseline {
+            Some(b)
+                if align == VerticalAlign::Baseline
+                    && (margin.top < 0.0 || margin.bottom < 0.0) =>
+            {
+                let b = b.0 + margin.top;
+                shift + Points(b - b.clamp(0.0, size.height.0))
+            }
+            _ => shift,
+        };
+        parts.alignments.set_shift(out.len_utf16(), shift);
+        // Engines shift it by its alignments' shift alone:
+        // its placeholder's run is not shifted again.
+        let style = ResolvedTextStyle {
+            baseline_shift: Points::ZERO,
+            ..*style
+        };
+        parts.alignments.push(out, size, align, style);
     }
 
     /// Where attachment `a` sits in its line (`verticalAlign`): as it says
