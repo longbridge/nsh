@@ -1265,11 +1265,14 @@ fn set_menu_tokens(tokens: &nsh_core::element::Tokens) {
 /// The batch is applied: overlays stay over views mounted on the root.
 pub(crate) fn end_batch(surface: &Surface) {
     let root = &surface.root;
-    let Some(last) = root.last_child() else {
-        return;
-    };
     SYSTEM.with(|s| {
         let s = s.borrow();
+        if s.overlays.is_empty() {
+            return;
+        }
+        let Some(last) = root.last_child() else {
+            return;
+        };
         if s.overlays.iter().any(|o| o.widget == last) {
             return;
         }

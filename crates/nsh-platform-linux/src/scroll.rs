@@ -313,7 +313,15 @@ fn bar_shift(
         }
         (state.resting_frame().size, s.horizontal, s.bar_shift)
     };
-    let shift = shared::visible_bar_shift(size, sight(size), horizontal);
+    // Out of sight along the scroll view, it is where it will come into sight:
+    // moves along it leave the bar alone ([`crate::mount::Mounter`]).
+    let mut sight = sight(size);
+    if horizontal {
+        (sight.origin.x, sight.size.width) = (Points(0.0), size.width);
+    } else {
+        (sight.origin.y, sight.size.height) = (Points(0.0), size.height);
+    }
+    let shift = shared::visible_bar_shift(size, sight, horizontal);
     Some((shift, placed))
 }
 
@@ -323,17 +331,17 @@ struct BarsInSight<'a> {
     views: &'a FxHashMap<NodeId, NshView>,
     /// The views around the bar looked at last, the root first, each with the
     /// part of its plane that will be in sight: left, top, right, bottom.
-    /// `None` under a transform or zoom, where only the whole way up counts.
-    around: Vec<(NodeId, &'a NshView, Option<[f32; 4]>)>,
-    up: Vec<(NodeId, &'a NshView)>,
+    /// `None` under a rotation or the like, where only the whole way up counts.
+    around: Vec<(NodeId, &'a NshView, Sight)>,
 }
+
+type Sight = Option<[f32; 4]>;
 
 impl<'a> BarsInSight<'a> {
     fn new(views: &'a FxHashMap<NodeId, NshView>) -> Self {
         Self {
             views,
-            around: Vec::new(),
-            up: Vec::new(),
+            around: Vec::with_capacity(8),
         }
     }
 
@@ -355,46 +363,44 @@ impl<'a> BarsInSight<'a> {
     }
 
     /// What the views around `view` leave in sight, in its coordinates.
-    fn sight(&mut self, view: &NshView) -> Option<[f32; 4]> {
-        // Up to one that was around the last bar too.
-        let mut shared = 0;
-        let mut next = view.parent_id();
-        self.up.clear();
-        while let Some(id) = next {
-            if let Some(at) = self.around.iter().rposition(|(v, ..)| *v == id) {
-                shared = at + 1;
-                break;
-            }
-            // Gone from the tree and still shown on its way out: not here.
-            let parent = self.views.get(&id)?;
-            self.up.push((id, parent));
-            next = parent.parent_id();
-        }
-        self.around.truncate(shared);
-        while let Some((id, v)) = self.up.pop() {
-            let mut sight = self.sight_in(v);
-            let state = v.state();
-            if let Some([left, top, right, bottom]) = &mut sight
-                && state.clips()
-            {
-                let size = state.size_at(true);
-                (*left, *top) = (left.max(0.0), top.max(0.0));
-                (*right, *bottom) = (right.min(size.width.0), bottom.min(size.height.0));
-            }
-            self.around.push((id, v, sight));
-        }
-        self.sight_in(view)
-    }
-
-    /// The part in sight of the last of `around`, in its child `child`'s
-    /// coordinates.
-    fn sight_in(&self, child: &NshView) -> Option<[f32; 4]> {
-        let Some((_, parent, sight)) = self.around.last() else {
+    fn sight(&mut self, view: &NshView) -> Sight {
+        let Some(parent) = view.parent_id() else {
             return Some([f32::MIN, f32::MIN, f32::MAX, f32::MAX]);
         };
-        let [left, top, right, bottom] = (*sight)?;
-        let ((x, y), zoom, own) = child.state().place_in(&parent.state(), true);
-        (zoom == 1.0 && own.is_none()).then_some([left - x, top - y, right - x, bottom - y])
+        let (parent, sight) = self.inside(parent)?;
+        let [left, top, right, bottom] = sight?;
+        let ([x, y], [sx, sy]) = view.state().resting_scale_in(&parent.state())?;
+        if sx <= 0.0 || sy <= 0.0 {
+            return None;
+        }
+        Some([
+            (left - x) / sx,
+            (top - y) / sy,
+            (right - x) / sx,
+            (bottom - y) / sy,
+        ])
+    }
+
+    /// View `id` and the part of its plane in sight. `None` for one gone from
+    /// the tree and still shown on its way out: it is not in `views`.
+    fn inside(&mut self, id: NodeId) -> Option<(&'a NshView, Sight)> {
+        if let Some(at) = self.around.iter().rposition(|(v, ..)| *v == id) {
+            self.around.truncate(at + 1);
+            let (_, view, sight) = self.around[at];
+            return Some((view, sight));
+        }
+        let view = self.views.get(&id)?;
+        let mut sight = self.sight(view);
+        let state = view.state();
+        if let Some([left, top, right, bottom]) = &mut sight
+            && state.clips_at(true)
+        {
+            let size = state.size_at(true);
+            (*left, *top) = (left.max(0.0), top.max(0.0));
+            (*right, *bottom) = (right.min(size.width.0), bottom.min(size.height.0));
+        }
+        self.around.push((id, view, sight));
+        Some((view, sight))
     }
 }
 
@@ -448,13 +454,21 @@ fn pin_bars_under(surface: &Surface, moved: &[NodeId]) {
         if let Some(bars) = surface.moved_bars.borrow().few(moved.len()) {
             bars.iter().filter_map(view).for_each(look);
         } else {
-            let mut around: Vec<&NshView> = moved.iter().filter_map(view).collect();
-            MovedBars::outermost(moved, &mut around, |v| v.id(), |v| view(&v.parent_id()?));
-            for view in around {
-                if view.state().scroll.is_some() {
-                    look(view);
+            let mut look_under = |around: &NshView| {
+                if let Some(only) = around.sole_scroll().and_then(|id| view(&id)) {
+                    return look(only);
                 }
-                visit_nested_scrolls(view, &mut look);
+                if around.state().scroll.is_some() {
+                    look(around);
+                }
+                visit_nested_scrolls(around, &mut look);
+            };
+            if let [id] = moved {
+                view(id).into_iter().for_each(look_under);
+            } else {
+                let mut around: Vec<&NshView> = moved.iter().filter_map(view).collect();
+                MovedBars::outermost(moved, &mut around, |v| v.id(), |v| view(&v.parent_id()?));
+                around.into_iter().for_each(&mut look_under);
             }
         }
     }
@@ -1799,6 +1813,56 @@ mod tests {
                 ),
             }]);
             assert_eq!(shift(), (-90.0, 0.0), "clipped more");
+            // Scaled, the shared way up finds what the whole way up does.
+            let mut transform = Transform::IDENTITY;
+            for (kind, value) in [
+                (TransformKind::TranslateX, 120.0),
+                (TransformKind::Scale, 1.5),
+                (TransformKind::TranslateXFraction, 0.1),
+                (TransformKind::ScaleX, 0.9),
+            ] {
+                let _ = transform.push(kind, value);
+            }
+            batch(&[MountItem::ViewStyle {
+                id: 4,
+                style: Box::new(ViewStyle {
+                    transform,
+                    ..ViewStyle::default()
+                }),
+            }]);
+            let list = crate::gtk_test::view(&surface, 6);
+            assert!(
+                BarsInSight::new(&surface.mounter.borrow().views)
+                    .sight(&list)
+                    .is_some()
+            );
+            let sight = list.resting_visible_bounds();
+            let edge = (sight.origin.x + sight.size.width).0 - 390.0;
+            assert!((-389.0..-91.0).contains(&edge), "{edge}");
+            assert!((shift().0 - edge).abs() < 0.01, "{} {edge}", shift().0);
+            // Out of sight below, an upright bar is where it comes into sight.
+            let list_at = |y: f32| MountItem::Frame {
+                id: 6,
+                frame: crate::gtk_test::frame(0.0, y, 390.0, 300.0),
+            };
+            batch(&[at(0.0, 0.0), list_at(400.0)]);
+            assert_eq!(shift(), (-90.0, 0.0), "below");
+            batch(&[list_at(100.0)]);
+            assert_eq!(shift(), (-90.0, 0.0), "in sight");
+            // The bar of a horizontal list follows a move down.
+            batch(&[MountItem::ScrollConfig {
+                id: 6,
+                horizontal: true,
+                scrollbar_visible: true,
+                replaced: false,
+                scroll_value: None,
+                pull_value: None,
+                keyboard_dismiss: nsh_core::KeyboardDismissMode::default(),
+                mirrored: false,
+            }]);
+            assert_eq!(shift(), (0.0, -100.0), "along the bottom");
+            batch(&[list_at(50.0)]);
+            assert_eq!(shift(), (0.0, -50.0), "moved up");
         });
     }
 }
