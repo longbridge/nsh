@@ -474,7 +474,7 @@ Backspace, Delete, select all).
 
 Images are blocks, as in Tiptap: `<p>a</p><img src="a.png"><p>b</p>` keeps its image between the paragraphs. JSON, HTML
 and Markdown that have an image inside a paragraph read as the text before it, the image, and the text after it; a
-linked image loses its link. `RichImage.configure({ inline: true })`, or
+linked image loses its link. An image's `width` and `height` are read from HTML and written back by `getHTML()`. `RichImage.configure({ inline: true })`, or
 `StarterKit.configure({ image: { inline: true } })`, makes images part of the text around them. In Rust it is
 `kit::image().configure(json!({ "inline": true }))`.
 
