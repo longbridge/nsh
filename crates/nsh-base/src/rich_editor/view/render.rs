@@ -2143,6 +2143,7 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
     let highlighted: Signal<Option<(String, Tokens)>> = signal(None);
     let pending: Rc<RefCell<Option<String>>> = Rc::default();
     let detected: Detected = Rc::default();
+    let block = Owner::current();
     let content = computed(move || {
         inline_rv.deco_rev.get();
         let it = item.get();
@@ -2167,7 +2168,14 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
             start,
             &decorations,
             head.zip(composition.as_deref()),
-            &code_tokens(&inline_rv, &it.node, highlighted, &pending, &detected),
+            &code_tokens(
+                &inline_rv,
+                &it.node,
+                &block,
+                highlighted,
+                &pending,
+                &detected,
+            ),
             |n| inline_rv.leaf_text(n),
         );
         if let Some(geo) = inline_rv.geo.borrow_mut().texts.get_mut(&id) {
@@ -2240,10 +2248,13 @@ type Detected = Rc<RefCell<Option<(String, Option<String>)>>>;
 /// and the block has a language (its own, else the extension's
 /// `detect_language` or `default_language`): those that cost little now
 /// (as `TextView`'s code blocks), the rest set in `highlighted` from off
-/// the engine thread.
+/// the engine thread, by a task of `block`, the block's owner: the caller's
+/// would end as it runs again, and `pending` keep the code from being asked
+/// for once more.
 fn code_tokens(
     rv: &Rv,
     node: &Node,
+    block: &Owner,
     highlighted: Signal<Option<(String, Tokens)>>,
     pending: &Rc<RefCell<Option<String>>>,
     detected: &Detected,
@@ -2305,7 +2316,7 @@ fn code_tokens(
                     *pending.borrow_mut() = Some(code.clone());
                     let (language, code, pending) =
                         (language.to_owned(), code.clone(), pending.clone());
-                    spawn(async move {
+                    let highlight = async move {
                         let tokens =
                             crate::text_view::highlight::tokens_later(language, code.clone()).await;
                         if pending.borrow().as_deref() == Some(code.as_str()) {
@@ -2314,7 +2325,8 @@ fn code_tokens(
                         if let Some(tokens) = tokens {
                             highlighted.set(Some((code, tokens)));
                         }
-                    });
+                    };
+                    block.run(|| spawn(highlight));
                 }
                 // Until the new ones come, the last tokens of this block
                 // before what changed (typing does not flash it plain).

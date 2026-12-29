@@ -271,3 +271,57 @@ fn the_detected_language_comes_before_the_default_one() {
     let (keyword, string) = settled_pair(&mut app, "let x", "\"s\"", STAYS_PLAIN);
     assert_eq!(keyword, string);
 }
+
+/// An editor alone: what the harness writes out of a long document would push
+/// its other texts out of the window.
+#[component]
+fn Alone(props: HarnessProps) -> impl IntoElement {
+    let session = props.session.clone().expect("a session");
+    view().child(text("Ready")).child(
+        view()
+            .test_id("editor")
+            .w(px(600.0))
+            .h(px(400.0))
+            .child(rich_editor().editor(session).size_full()),
+    )
+}
+
+/// Code highlighted off the engine thread gets its colors though its text is
+/// made again meanwhile (the document changes while an input method composes).
+#[test]
+fn code_whose_text_is_made_again_while_it_is_highlighted_is_highlighted() {
+    let doc = json!({"type": "doc", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "ab"}]},
+        {"type": "codeBlock", "attrs": {"language": "rust"},
+         "content": [{"type": "text", "text": "struct"}]},
+    ]});
+    let session = session(doc);
+    let shown = session.clone();
+    let config = EngineConfig::new(nsh_testing::windowed_root_with::<Alone>(move || {
+        HarnessProps {
+            session: Some(shown.clone()),
+        }
+    }));
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Ready");
+    let plain = color(&mut app, "ab");
+    assert_ne!(settled_color(&mut app, "struct", plain, HIGHLIGHTED), plain);
+    app.type_text("id:editor", "").unwrap();
+    compose(&mut app, true, "x");
+    let insert = |text: &str, at: usize| {
+        let mut tr = session.state().tr();
+        tr.insert_text(text, Some(at), Some(at));
+        session.dispatch(tr).unwrap();
+    };
+    // Too much to highlight at once.
+    let code: String = (0..2000)
+        .map(|i| format!("fn again_{i}() {{ let ok = {i}; }}\n"))
+        .collect();
+    insert(&code, 5);
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(2));
+        insert("c", 1);
+    }
+    let last = "fn again_1999";
+    assert_ne!(settled_color(&mut app, last, plain, HIGHLIGHTED), plain);
+}
