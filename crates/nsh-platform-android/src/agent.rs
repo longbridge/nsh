@@ -265,27 +265,6 @@ impl AndroidNative {
         Ok(())
     }
 
-    /// Node `id`'s bounds as `method` of `TestAgent.java` gives its view's.
-    fn view_bounds(&self, method: &str, id: NodeId) -> Option<Bounds<Points>> {
-        // A layout-only node has no view (`nsh_core::flatten`): its frame is
-        // at an offset in its host's.
-        let (view, at, size) = match self.host.upgrade() {
-            Some(host) => host
-                .flattener
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .resolve(id),
-            None => (id, None, None),
-        };
-        let b = self.floats(method, "(Lcom/longbridge/nsh/NshView;I)[F", Some(view))?;
-        let d = self.density.get();
-        let (x, y) = (Points(b[0] / d), Points(b[1] / d));
-        Some(match (at, size) {
-            (Some(at), Some(size)) => Bounds::new(point(x + at.x, y + at.y), size),
-            _ => Bounds::new(point(x, y), Size::new(Points(b[2] / d), Points(b[3] / d))),
-        })
-    }
-
     fn floats(&self, method: &str, sig: &str, id: Option<NodeId>) -> Option<Vec<f32>> {
         self.call(|env, class, view| {
             let mut args = vec![JValue::Object(view)];
@@ -310,11 +289,63 @@ impl Native for AndroidNative {
     }
 
     fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
-        self.view_bounds("bounds", id)
+        // A layout-only node has no view (`nsh_core::flatten`): its frame is
+        // at an offset in its host's.
+        let (view, at, size) = match self.host.upgrade() {
+            Some(host) => host
+                .flattener
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resolve(id),
+            None => (id, None, None),
+        };
+        let d = self.density.get();
+        // Java places the box: the host's transforms move and scale it too.
+        // A negative width is the whole view.
+        let part = match (at, size) {
+            (Some(at), Some(size)) => [at.x.0, at.y.0, size.width.0, size.height.0].map(|v| v * d),
+            _ => [0.0, 0.0, -1.0, -1.0],
+        };
+        let b = self.call(|env, class, host| {
+            let mut args = vec![JValue::Object(host), JValue::Int(view as i32)];
+            args.extend(part.map(JValue::Float));
+            let sig = "(Lcom/longbridge/nsh/NshView;IFFFF)[F";
+            let array = env.call_static_method(class, "bounds", sig, &args)?.l()?;
+            if array.is_null() {
+                return Ok(None);
+            }
+            let mut out = [0.0; 4];
+            env.get_float_array_region(&JFloatArray::from(array), 0, &mut out)?;
+            Ok(Some(out))
+        })?;
+        Some(Bounds::new(
+            point(Points(b[0] / d), Points(b[1] / d)),
+            Size::new(Points(b[2] / d), Points(b[3] / d)),
+        ))
     }
 
     fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
-        self.view_bounds("layoutBounds", id)
+        // A layout-only node has no view (`nsh_core::flatten`): its frame is
+        // at an offset in its host's.
+        let (view, at, size) = match self.host.upgrade() {
+            Some(host) => host
+                .flattener
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resolve(id),
+            None => (id, None, None),
+        };
+        let b = self.floats(
+            "layoutBounds",
+            "(Lcom/longbridge/nsh/NshView;I)[F",
+            Some(view),
+        )?;
+        let d = self.density.get();
+        let (x, y) = (Points(b[0] / d), Points(b[1] / d));
+        Some(match (at, size) {
+            (Some(at), Some(size)) => Bounds::new(point(x + at.x, y + at.y), size),
+            _ => Bounds::new(point(x, y), Size::new(Points(b[2] / d), Points(b[3] / d))),
+        })
     }
 
     fn scroll_room(&self, id: NodeId, horizontal: bool) -> Option<(Points, Points)> {
