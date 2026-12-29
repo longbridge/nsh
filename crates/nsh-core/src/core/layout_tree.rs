@@ -338,6 +338,9 @@ impl<C> LayoutTree<C> {
 
     /// [`Self::share`], with the set of [`Self::shared`] the style is in
     /// ([`NOT_SHARED`] for the default style) and whether it was there.
+    ///
+    /// Inlined, as a call copies the style once more.
+    #[inline(always)]
     fn share_in(&mut self, style: Style) -> (Rc<Style>, u8, bool) {
         if *self.default_style == style {
             return (self.default_style.clone(), NOT_SHARED, true);
@@ -787,6 +790,19 @@ impl<C> LayoutTree<C> {
         n.shared_set = shared_set;
         n.misses = misses;
         true
+    }
+
+    /// Lays `node` out in `direction`. Its style is not compared with the
+    /// new one, as in [`Self::set_style`]: they differ there alone.
+    pub(crate) fn set_direction(&mut self, node: NodeId, direction: taffy::Direction) {
+        let style = &self.nodes[key(node)].style;
+        if style.direction != direction {
+            let mut style = Style::clone(style);
+            style.direction = direction;
+            let (style, shared_set, _) = self.share_in(style);
+            self.apply_shared_style(node, style);
+            self.nodes[key(node)].shared_set = shared_set;
+        }
     }
 
     /// Replaces `node`'s style with an already-shared `Rc<Style>`, fast-pathing
