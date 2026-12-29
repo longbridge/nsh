@@ -6109,7 +6109,7 @@ fn map_of(view: &NshView, host: &NshView) -> Option<[[f64; 3]; 3]> {
                 ],
             );
         }
-        let frame = at.ns().frame();
+        let frame = at.view_frame();
         total = mul(
             &total,
             &[

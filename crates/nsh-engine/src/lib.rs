@@ -7353,7 +7353,15 @@ fn handle_in_app_points<M: TextEngine>(
                     *view == id && *kind == event
                 };
                 match state.mouse_moves.iter_mut().find(same) {
-                    Some((_, _, pending)) => *pending = payload,
+                    Some((_, _, pending)) => {
+                        // The mouse moved, if it did in one of the two.
+                        if let EventPayload::Mouse(before) = pending
+                            && let EventPayload::Mouse(mouse) = &mut payload
+                        {
+                            mouse.at_rest &= before.at_rest;
+                        }
+                        *pending = payload;
+                    }
                     None => state.mouse_moves.push((id, event, payload)),
                 }
                 return true;

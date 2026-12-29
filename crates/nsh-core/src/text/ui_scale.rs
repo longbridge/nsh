@@ -231,6 +231,40 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
         self.inner.prepare_batch(&requests)
     }
 
+    fn prepare_batch_for_widths(
+        &self,
+        texts: &[PrepareRequest<'_>],
+        widths: &[Option<Points>],
+    ) -> Vec<Self::Prepared> {
+        if self.stopping() {
+            return self.prepare_batch(texts);
+        }
+        let Some(s) = self.scaled() else {
+            return self.inner.prepare_batch_for_widths(texts, widths);
+        };
+        let owned: Vec<_> = texts
+            .iter()
+            .map(|t| {
+                (
+                    t.text.ui_scaled(s),
+                    t.alignments.ui_scaled(s),
+                    scaled_options(t.options, s),
+                )
+            })
+            .collect();
+        let requests: Vec<_> = owned
+            .iter()
+            .map(|(text, alignments, options)| PrepareRequest {
+                text,
+                alignments,
+                options,
+            })
+            .collect();
+        let scaled_widths: Vec<Option<Points>> = widths.iter().map(|w| w.map(|p| p * s)).collect();
+        self.inner
+            .prepare_batch_for_widths(&requests, &scaled_widths)
+    }
+
     fn prepares_in_batches(&self) -> bool {
         self.inner.prepares_in_batches()
     }
