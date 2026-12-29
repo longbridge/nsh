@@ -685,6 +685,7 @@ fn initial_environment() -> Environment {
 pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::ExitCode {
     if unregistering(std::env::args_os().skip(1)) {
         crate::notifications::unregister(&options.app_id);
+        crate::linking::unregister(&options.app_id, &options.schemes, &options.file_types);
         return std::process::ExitCode::SUCCESS;
     }
     wait_for_replaced_process();
@@ -731,7 +732,8 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
 /// Whether the app was started with
 /// [`UNREGISTER_ARG`](nsh_core::notifications::windows_registry::UNREGISTER_ARG),
 /// which an installer passes from its uninstall step: the app then removes
-/// its notification registration and exits without opening a window.
+/// what it registered (notifications, links and file types) and exits without
+/// opening a window.
 fn unregistering(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
     args.any(|arg| arg == nsh_core::notifications::windows_registry::UNREGISTER_ARG)
 }
