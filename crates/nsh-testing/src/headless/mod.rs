@@ -2070,6 +2070,7 @@ impl Headless {
         // Frames on a manual clock come at once: the limit is its time too.
         let clock_end = self.clock.now() + limit;
         let mut last = Instant::now();
+        let mut reported = self.reported;
         loop {
             if self.clock.is_manual() && self.clock.now() >= clock_end {
                 return false;
@@ -2079,6 +2080,16 @@ impl Headless {
                 Pumped::Error | Pumped::Exited => return true,
                 Pumped::Timeout => {
                     let now = Instant::now();
+                    // The wait can end on the frame that ends an animation,
+                    // before the engine ran what its end sets off.
+                    if self.reported != reported && now < end {
+                        reported = self.reported;
+                        self.flush(end);
+                        if self.drain() {
+                            last = Instant::now();
+                        }
+                        continue;
+                    }
                     // Paused, a native animation holds its values.
                     let animating = self.animator.finishing() && !self.clock_paused;
                     if !animating && now >= last + quiet {
@@ -3933,6 +3944,7 @@ pub fn print_batch(out: &mut dyn Write, step: &str, batch: &MountBatch) {
 mod tests {
     use nsh_core::{
         KeyCapture, WheelDelta,
+        animation::KeyframeTiming,
         element::{Root, input},
         keymap::{Keystroke, When},
         platform::{Idiom, Os},
@@ -3994,6 +4006,37 @@ mod tests {
         assert!(!app.quiet(QUIET, limit));
         assert!(started.elapsed() >= limit);
         assert!(app.animator.finishing());
+    }
+
+    /// A card that fades out a while after it mounts and leaves the tree
+    /// once faded.
+    #[component]
+    fn FadesAway() -> impl IntoElement {
+        let shown = signal(true);
+        let card = motion();
+        set_timeout(Duration::from_millis(200), move || {
+            spawn(async move {
+                let fade = MotionPreset::FadeOut
+                    .spec()
+                    .timing(|_| KeyframeTiming::new(600.0));
+                card.play(fade).await;
+                shown.set(false);
+            });
+        });
+        view().child(when(shown, move || {
+            view().bind_motion(&card).child(text("Card"))
+        }))
+    }
+
+    #[test]
+    fn a_quiet_app_has_run_what_the_end_of_an_animation_sets_off() {
+        let mut app =
+            Headless::start(EngineConfig::new(crate::windowed_root::<FadesAway>())).unwrap();
+        app.first_render().unwrap();
+        // Longer than until the fade starts and shorter than the fade: the
+        // wait ends with the frame that ends it.
+        assert!(app.idle(Duration::from_millis(400)).unwrap());
+        assert!(!app.screen().shows("Card"));
     }
 
     #[test]

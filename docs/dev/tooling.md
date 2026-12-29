@@ -595,7 +595,9 @@ the engine run what the step sent (`EngineControl::flush`, again while the batch
 waits until the app is quiet for 100 ms and no native animation runs that ends by itself (2 s at most); on a manual
 clock it asks instead of waiting (below). On the system clock, once the quiet window has passed and a finite native
 animation still runs, `Headless::quiet_deadline` lets the driver sleep until the next animation frame, a batch or
-the wait's limit. This keeps the engine from being flushed repeatedly between frames. Native animations that loop forever (a
+the wait's limit. This keeps the engine from being flushed repeatedly between frames. When an animation ended
+meanwhile, `Headless::quiet` flushes the engine once more, so what the end sets off (a dialog unmounting after its
+exit) is applied before the step returns. Native animations that loop forever (a
 spinner: a loop without `iterations`, `Graph::is_finishing`) run in the background: their values move with the app's
 time, and no step or wait waits for them, as a browser's test runner does not wait for an infinite CSS animation. It fails, with the texts on screen (bounded to `nsh_testing::SCREEN_TEXT_LIMIT` characters of rendered output), when it cannot be taken, and when the app threw meanwhile
 (`MountSink::report`: an exception that escaped a callback, a bundle that did not load, a stopped VM; an asset's
