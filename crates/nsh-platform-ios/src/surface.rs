@@ -1138,6 +1138,11 @@ impl RootView {
         // says where that keyboard is.
         let unplaced = frame.is_none_or(|frame| frame.size.height <= 0.0);
         if showing {
+            if unplaced {
+                // Until it is tracked, the notified frame, empty here, stands
+                // in for the guide: the first keyboard of the process.
+                self.track_keyboard_guide();
+            }
             let inset = docked_guide_inset(
                 self.bounds(),
                 self.keyboard_guide(),

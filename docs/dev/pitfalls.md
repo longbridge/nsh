@@ -464,11 +464,6 @@ Things that were found the hard way. Read the section of the area you change bef
   delegate when the stack is created can be overwritten. Bind the current recognizer in `didShow`, after UIKit has
   configured the screen, so hidden headers use NSH's mounted `popOnSwipe` / `popOnBack` policy too. Verify the gesture
   with real system edge input; the in-process test agent does not start UIKit's interactive pop.
-- **A page popped by code is on screen after its nodes are gone**: the pop animates over a third of a second, while the
-  batch that removed the page deletes its views at once. Taking them out of the controller's view showed the
-  controller's own white, and a terminal's or a canvas' content went first. `mount.rs` leaves the views of a page that
-  is leaving where they are (`Mounter::left`), forgets their ids, and drops them after `didShow`
-  (`release_left`).
 - **A page is smaller than its controller's view for a moment**: UIKit gives that view its size at once (a stack that
   grows as the keyboard goes away), the core gives the page its own at the next layout. The strip between shows the
   controller's background, so an opaque `backgroundColor` of the page is that view's too (`ScreenHost::set_background`).
