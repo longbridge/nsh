@@ -3166,6 +3166,8 @@ fn package_android(
         }
         runtime => runtime?,
     };
+    let linked = link_android_libraries(options, config, built, &runtime, &abis);
+    let runtime = linked.unwrap_or(runtime);
     // A Rust app has no bundle: `AppActivity` runs its root (the
     // manifest's `com.longbridge.nsh.RUST`).
     let mut assets = Vec::new();
@@ -3373,6 +3375,112 @@ fn may_make_web_view(
 fn opens_webkit(runner: &[u8]) -> bool {
     const LIBRARY: &[u8] = b"libwebkitgtk-6.0.so";
     runner.windows(LIBRARY.len()).any(|w| w == LIBRARY)
+}
+
+/// The Android runtime of a TSX app without Rust crates: the prebuilt one with
+/// each ABI's `libnsh.so` linked again from its link kit
+/// ([`crate::runner_link`]), only the parts the app uses. `None`, the prebuilt
+/// runtime as it is, with every part: for an app with a library of its own, a
+/// development session, a runtime without kits, or when linking fails.
+fn link_android_libraries(
+    options: &PackageOptions<'_>,
+    config: &AppConfig,
+    built: &crate::build::Built,
+    prebuilt: &Path,
+    abis: &[String],
+) -> Option<PathBuf> {
+    use crate::runner_link::{self, Os};
+    if options.development {
+        return None;
+    }
+    let nsh_dir = nsh_bundler::app_dir::config_dir_of(options.entry).join(".nsh/android");
+    // No library of an earlier package, of other ABIs or parts, nor symbols
+    // that are not this package's.
+    let clear = || -> anyhow::Result<()> {
+        for old in ["linked", "symbols"].map(|name| nsh_dir.join(name)) {
+            if old.exists() {
+                fs::remove_dir_all(&old).with_context(|| format!("remove {}", old.display()))?;
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = clear() {
+        ui::warn(format!(
+            "could not remove an earlier package's library: {e:#}"
+        ));
+    }
+    if crate::rust_app::current().is_some() {
+        return None;
+    }
+    let uses = built.native_use.as_ref()?;
+    let kits = match runtime::android_link_kits(prebuilt) {
+        Ok(kits) => kits?,
+        Err(e) => {
+            ui::warn(format!(
+                "could not add the link kits, so the app has the prebuilt library, with every part: {e:#}"
+            ));
+            return None;
+        }
+    };
+    let gates = crate::native_features::part_gates(
+        Some(uses),
+        &config.features,
+        Default::default(),
+        PackageTarget::Android,
+    );
+    if let Err(e) = runner_link::ensure_linker(Os::Android, &kits) {
+        ui::warn(format!("could not add the library's linker: {e:#}"));
+    }
+    let step = ui::Step::start("linking the library with the parts the app imports");
+    let link = || -> anyhow::Result<(PathBuf, Vec<String>)> {
+        let dir = nsh_dir.join("linked");
+        fs::create_dir_all(&dir)?;
+        fs::copy(prebuilt.join("classes.dex"), dir.join("classes.dex"))?;
+        let left_out = std::thread::scope(|scope| {
+            let links: Vec<_> = abis
+                .iter()
+                .map(|abi| {
+                    let (dir, kits, gates, nsh_dir) = (&dir, &kits, &gates, &nsh_dir);
+                    scope.spawn(move || {
+                        let library = dir.join("lib").join(abi).join("libnsh.so");
+                        let symbols = nsh_dir.join("symbols").join(abi).join("libnsh.so");
+                        for file in [&library, &symbols] {
+                            fs::create_dir_all(file.parent().context("library directory")?)?;
+                        }
+                        runner_link::link_android(&kits.join(abi), gates, &library, &symbols)
+                            .with_context(|| format!("link libnsh.so for {abi}"))
+                    })
+                })
+                .collect();
+            let mut left_out = Vec::new();
+            for link in links {
+                left_out = link
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("linking a library panicked"))??;
+            }
+            anyhow::Ok(left_out)
+        })?;
+        Ok((dir, left_out))
+    };
+    match link() {
+        Ok((dir, left_out)) => {
+            step.done(format!(
+                "linked the library without {} parts",
+                left_out.len()
+            ));
+            ui::debug(format!("left out: {}", left_out.join(", ")));
+            Some(dir)
+        }
+        Err(e) => {
+            step.done("kept the prebuilt library");
+            // One ABI may have linked.
+            let _ = clear();
+            ui::warn(format!(
+                "the app's own library did not link, so it has the prebuilt one, with every part: {e:#}"
+            ));
+            None
+        }
+    }
 }
 
 /// A directory `<out>/<stem>` ([`output_stem`]): the release runner as
