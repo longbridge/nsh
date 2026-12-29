@@ -2087,7 +2087,9 @@ fn purpose(config: &InputConfig) -> (gtk::InputPurpose, gtk::InputHints) {
         (false, KeyboardType::Default) => gtk::InputPurpose::FreeForm,
         (false, KeyboardType::Number) => gtk::InputPurpose::Digits,
         (false, KeyboardType::Decimal | KeyboardType::Numeric) => gtk::InputPurpose::Number,
-        (false, KeyboardType::NumbersAndPunctuation | KeyboardType::AsciiCapable) => gtk::InputPurpose::FreeForm,
+        (false, KeyboardType::NumbersAndPunctuation | KeyboardType::AsciiCapable) => {
+            gtk::InputPurpose::FreeForm
+        }
         (false, KeyboardType::Email) => gtk::InputPurpose::Email,
         (false, KeyboardType::Phone) => gtk::InputPurpose::Phone,
         (false, KeyboardType::Url) => gtk::InputPurpose::Url,
