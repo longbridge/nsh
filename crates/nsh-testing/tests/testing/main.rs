@@ -168,6 +168,30 @@ fn a_test_sees_the_notifications_an_app_closes() {
 }
 
 #[test]
+fn wait_until_looks_once_more_before_it_gives_up() {
+    use std::time::{Duration, Instant, SystemTime};
+
+    use nsh_core::time::Clock;
+    use nsh_engine::{Bundle, EngineConfig};
+    use nsh_testing::Headless;
+
+    for clock in [Clock::default(), Clock::manual(SystemTime::UNIX_EPOCH)] {
+        let bundle = Bundle::source("import 'nsh';".to_owned());
+        let mut config = EngineConfig::new(bundle);
+        config.clock = clock;
+        let mut app = Headless::start(config).unwrap();
+        // What comes to hold while the app draws nothing, after a manual
+        // clock has moved by the whole timeout.
+        let timeout = Duration::from_secs(1);
+        let started = Instant::now();
+        app.wait_until("half the timeout", timeout, |_| {
+            started.elapsed() >= timeout / 2
+        })
+        .unwrap();
+    }
+}
+
+#[test]
 fn headless_runs_play_the_platform_s_part() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],

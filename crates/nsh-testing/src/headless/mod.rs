@@ -2760,6 +2760,11 @@ impl Headless {
             let over =
                 Instant::now() >= deadline && clock_end.is_none_or(|end| self.clock.now() >= end);
             if over {
+                // Not every change brings a batch (a native animation's,
+                // or what `done` reads besides the screen).
+                if done(&self.screen) {
+                    break;
+                }
                 return Err(format!(
                     "{}; {}",
                     failure::never_happened(what, timeout),
