@@ -588,5 +588,7 @@ fn continuous_rings_reuse_geometry_until_the_outline_changes() {
     card.state_mut().style.outline.offset = Points(3.0);
     assert_eq!(draw(), (1, 1));
     card.state_mut().style.continuous_corners = false;
-    assert_eq!(draw(), (0, 2));
+    // Only the non-uniform border still builds a circular ring geometry; the
+    // uniform solid outline uses Direct2D's native DrawRoundedRectangle.
+    assert_eq!(draw(), (0, 1));
 }
