@@ -133,12 +133,12 @@ define_class!(
                 };
             ivars.deeper_long.replace(deeper_long);
             ivars.start.set(touch.locationInView(Some(&view)));
-            ivars.start_in_window.set(touch.locationInView(None));
+            ivars.start_in_window.set(crate::touch::in_window(&touch));
             // SAFETY: UIEvent's `modifierFlags` (iOS 13.4), a
             // UIKeyModifierFlags (NSInteger).
             let modifiers: isize = unsafe { msg_send![event, modifierFlags] };
             ivars.at.set(PressAt {
-                in_window: touch.locationInView(None),
+                in_window: crate::touch::in_window(&touch),
                 modifiers,
                 clicks: touch.tapCount().max(1) as u32,
             });
@@ -189,7 +189,7 @@ define_class!(
             // row cannot make PressRecognizer and selectable_view disagree.
             let dragged = if touch.r#type() == objc2_ui_kit::UITouchType::IndirectPointer {
                 let start = self.ivars().start_in_window.get();
-                let wp = touch.locationInView(None);
+                let wp = crate::touch::in_window(&touch);
                 (wp.x - start.x).hypot(wp.y - start.y) > CGFloat::from(PRESS_SLOP.0)
             } else {
                 let start = self.ivars().start.get();
@@ -361,7 +361,7 @@ impl PressRecognizer {
     fn track(&self, touch: &UITouch) {
         let at = self.ivars().at.get();
         self.ivars().at.set(PressAt {
-            in_window: touch.locationInView(None),
+            in_window: crate::touch::in_window(touch),
             ..at
         });
     }
