@@ -18,6 +18,11 @@ headless process per opening and closing):
 
 As many Markdown paragraphs or TSX buttons take the same instructions as before (within 1%).
 
+DataTable plain text copies (`nsh-base` `data_table/data.rs`, 2026-12-29, Apple M5, against `eb705aec5`).
+Writing each number directly into the output buffer took the median commit for `copy()` on a selected
+column of 100,000 integers (0 through 99,999) from 19.28 ms to 14.87 ms. Both sent one clipboard command
+(one op, one mount item, 65 nodes). Seven alternating pairs of headless debug `nsh test --trace` runs.
+
 macOS ASCII text shaping/glyph-stamp rasterization, parallel multi-script pre-measurement, paint-only reactive style
 patching, leaf-layer frame caching, `CADisplayLink` frame-pacing grace, IOSurface pool & layout-cache memory bounds,
 and pure-Rust binary trimming (`nsh-core`
