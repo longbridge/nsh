@@ -3796,10 +3796,10 @@ impl Agent {
             let clock_left = moved.map(|moved| timeout.saturating_sub(moved));
             let left = timeout.saturating_sub(started.elapsed());
             if left.is_zero() && clock_left.is_none_or(|l| l.is_zero()) {
-                let what = if gone { "gone" } else { "showing" };
+                let what = crate::failure::waited_for(selector, gone);
                 return Err(format!(
                     "{}; {}",
-                    crate::failure::never_happened(&format!("`{selector}` {what}"), timeout),
+                    crate::failure::never_happened(&what, timeout),
                     self.on_screen()
                 ));
             }
@@ -6282,6 +6282,56 @@ mod tests {
             Ok(())
         }
         fn quit(&self) {}
+    }
+
+    /// `nsh/test`'s `waitFor` looks with it, so the test's other steps take
+    /// their turn between two looks.
+    #[test]
+    fn a_wait_of_no_time_is_one_look() {
+        let model = Arc::new(Model::default());
+        let mut environment = nsh_dev::protocol::TestEnvironment::default();
+        environment.clock = Some(0.0);
+        model.set_up(Vec::new(), false, environment, Arc::new(|_| {}));
+        let mut config = EngineConfig::new(crate::windowed_root::<Tally>());
+        model.set_up_engine(&mut config);
+        let clock = config.clock.clone();
+        let (engine, batches) = crate::start(config).unwrap();
+        model.engine_started(engine.control());
+        let feeding = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                feeding.apply(&batch);
+            }
+        });
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(Fake(engine.control(), Arc::default(), Some(model.clone()))),
+        );
+        let ok = StepOutcome::Done {
+            value: serde_json::Value::Null,
+        };
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        let before = clock.now();
+        let look = |selector: &str, gone| {
+            agent.take(TestStep::WaitFor {
+                selector: selector.into(),
+                timeout_ms: 0,
+                gone,
+            })
+        };
+        assert_eq!(look("Add", false), ok);
+        assert_eq!(look("Remove", true), ok);
+        assert_eq!(
+            look("Remove", false),
+            StepOutcome::Failed {
+                message: "`Remove` showing never happened in 0 ms; \
+                          on screen: [\"Count: 0\", \"Add\"]"
+                    .into()
+            }
+        );
+        // It leaves the manual clock to `NextFrame`.
+        assert_eq!(clock.now(), before);
+        drop(engine);
     }
 
     #[test]

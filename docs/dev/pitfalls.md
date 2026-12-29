@@ -531,6 +531,8 @@ Things that were found the hard way. Read the section of the area you change bef
   the modals the app still shows that went along. A dismissal still waiting for another transition to end counts as
   leaving too. A modal also leaves with the subtree it is in, not only when its own node is removed, and reports its
   close (`onClose`) once gone, also when its node was released in the same batch (as JS does when the app closes it).
+  That batch deletes its content before UIKit starts to move it, so `Mounter::keep_leaving_modals` keeps the views until
+  the modal is gone; without it an empty sheet slides down. `tests/sheet/Leaving.test.tsx` checks it (`nsh test --target ios`).
 
 - **iOS, presses near the top of the window**: UIKit attaches tap recognizers to the window that skip `UIControl`s, and a
   press is a gesture recognizer, not a control. On iOS 26+ the window's `_UIDoubleTapInteraction` (a single-tap
@@ -1066,6 +1068,11 @@ Things that were found the hard way. Read the section of the area you change bef
   brought back the ones a host had hidden. The dialog hides the navigation bar where the app's window does
   (`SystemUi.matchNavigationBar`), and the status bar too until the app sets its own (`Mounter.dialogBarHidden`).
   `tests/dialog-bars/run.py` checks both on a device or emulator.
+- **Android, the status bar an app leaves**: it is set on the host activity's window, so an app that stopped left it
+  there. `HostStatusBar` keeps the host's own from before the first app that sets one, by window, and gives it back with
+  the last. An app that replaces another keeps the old one until its first batch (`Mounter.settleLeft`): given back as
+  the old app stops, it would flash on every reload. `tests/host-status-bar/run.py` checks this on a device or emulator,
+  above and below API 30.
 - **Android, inputs**: `EditText` reconfiguration (input type, filters, single line) sets the same text again and fires
   `afterTextChanged`: only text that differs from the last known one counts as an edit, or JS values are rejected as stale.
   Soft keyboards edit through the input connection (`KeyConnection`: composing text, commits, deletes), hardware keys arrive

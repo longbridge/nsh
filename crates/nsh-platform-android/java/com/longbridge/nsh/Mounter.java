@@ -102,6 +102,11 @@ final class Mounter {
     private int barStyle = -1;
     private boolean barHidden;
     /**
+     * The status bar ({@link #barStyle}) or the {@link #appearance} is still that of the app this one replaced: it
+     * stays until this one's first batch ({@link #settleLeft}), so the same app loaded again shows no other in between.
+     */
+    private boolean barLeft, appearanceLeft;
+    /**
      * The activity's system bars are the app's (an app on its own, {@link NshView#ownSystemBars}): their default
      * follows the app's appearance. Embedded in another app's activity, its bars stay the host's until the app asks.
      */
@@ -118,15 +123,14 @@ final class Mounter {
     void applySystemBars() {
         // The page's full screen keeps the bars hidden; it applies them as it ends (webFullScreen).
         if (fullScreenWeb != null) return;
-        int style = Math.max(barStyle, 0);
         boolean night = night();
         if (ownsSystemBars) {
             android.app.Activity activity = SystemUi.activity(context);
             DevActivity.windowBackground(activity, night);
             DevActivity.systemBars(activity, night);
         }
-        if (barStyle >= 0 || ownsSystemBars) SystemUi.statusBar(context, style, barHidden, night);
-        for (ModalHost m : shownModals) m.systemBars(style, dialogBarHidden(), night);
+        if (barStyle >= 0 || ownsSystemBars) showStatusBar(false);
+        for (ModalHost m : shownModals) m.systemBars(dialogBarStyle(), dialogBarHidden(), night);
     }
 
     /**
@@ -134,7 +138,64 @@ final class Mounter {
      * which the host may have hidden it over.
      */
     private boolean dialogBarHidden() {
+        if (barLeft) return HostStatusBar.hiddenWithout(this);
         return barStyle >= 0 ? barHidden : SystemUi.statusBarHidden(host);
+    }
+
+    private int dialogBarStyle() {
+        return barLeft ? 0 : Math.max(barStyle, 0);
+    }
+
+    /** The activity's status bar as the app asked for it; {@code asks}: it asks now. */
+    private void showStatusBar(boolean asks) {
+        if (ownsSystemBars) SystemUi.statusBar(context, Math.max(barStyle, 0), barHidden, night());
+        else HostStatusBar.set(this, asks);
+    }
+
+    /** Whether the status bar the app asked for has dark icons. */
+    boolean statusBarDark() {
+        return SystemUi.darkIcons(Math.max(barStyle, 0), night());
+    }
+
+    boolean statusBarHidden() {
+        return barHidden;
+    }
+
+    /** The app has no status bar any more: the host's comes back. */
+    private void giveBackStatusBar() {
+        barLeft = false;
+        if (barStyle < 0 || ownsSystemBars) return;
+        HostStatusBar.giveBack(this);
+        barStyle = -1;
+        barHidden = false;
+    }
+
+    /**
+     * What the app before left and this one has not asked for goes: after its first batch, or with the fatal error
+     * that comes instead.
+     */
+    void settleLeft() {
+        // The appearance first: it sets the dialogs' bars, as they are once the app before has none (`barLeft`).
+        if (appearanceLeft) {
+            appearanceLeft = false;
+            if (appearance != 0) appearance(0);
+        }
+        if (barLeft) giveBackStatusBar();
+    }
+
+    /** The app's appearance: 0 the system's, 1 light, 2 dark. */
+    private void appearance(int value) {
+        appearance = value;
+        for (int i = 0; i < views.size(); i++) {
+            View v = views.valueAt(i);
+            if (v instanceof ComponentBox && ((ComponentBox) v).component instanceof TabBarComponent) {
+                ((TabBarComponent) ((ComponentBox) v).component).appearanceChanged();
+            }
+            if (v instanceof StackBox.ScreenBox) ((StackBox.ScreenBox) v).appearanceChanged();
+            if (v instanceof WebBox) ((WebBox) v).appearanceChanged();
+        }
+        glassAppearance();
+        applySystemBars();
     }
 
     /** The appearance shown changed (the system's, or the app's): glass takes its material for it. */
@@ -783,17 +844,8 @@ final class Mounter {
                     break;
                 }
                 case APPEARANCE: {
-                    appearance = b.getInt();
-                    for (int i = 0; i < views.size(); i++) {
-                        View v = views.valueAt(i);
-                        if (v instanceof ComponentBox && ((ComponentBox) v).component instanceof TabBarComponent) {
-                            ((TabBarComponent) ((ComponentBox) v).component).appearanceChanged();
-                        }
-                        if (v instanceof StackBox.ScreenBox) ((StackBox.ScreenBox) v).appearanceChanged();
-                        if (v instanceof WebBox) ((WebBox) v).appearanceChanged();
-                    }
-                    glassAppearance();
-                    applySystemBars();
+                    appearanceLeft = false;
+                    appearance(b.getInt());
                     break;
                 }
                 case LAYOUT_DIRECTION: {
@@ -1069,6 +1121,7 @@ final class Mounter {
         staleValues.clear();
         if (!unsizedImages.isEmpty()) loadUnsizedImages();
         finishNavigation();
+        settleLeft();
         // After the stacks changed: a page this batch takes out of one at once takes its views down with it, and
         // they need no still.
         if (!freezing.isEmpty()) freezeDeleted();
@@ -1244,9 +1297,10 @@ final class Mounter {
      * its native components hear {@link NshComponent#destroy} now, and its
      * web views and videos end, since no {@code DELETE} follows for them. Those already deleted are not told
      * again: one still shown in a page that leaves heard it as it was
-     * deleted ({@link #delete}).
+     * deleted ({@link #delete}). {@code replaced}: another app takes over, and until its first batch the host's
+     * status bar does not show.
      */
-    void destroyComponents() {
+    void destroyComponents(boolean replaced) {
         Notifications.forget(this);
         // A page's orientations go with the app, and so does a focus
         // request still waiting (no `DELETE` ends it).
@@ -1269,6 +1323,14 @@ final class Mounter {
                 ((ScrollBox) v).unmounted = true;
                 unkeyScroll((ScrollBox) v);
             }
+        }
+        // After the web views: a page's full screen that ends shows the app's bar again.
+        if (ownsSystemBars) return;
+        if (replaced) {
+            barLeft = barStyle >= 0;
+            appearanceLeft = true;
+        } else {
+            giveBackStatusBar();
         }
     }
 
@@ -3484,7 +3546,7 @@ final class Mounter {
                 modal.show();
                 shownModals.remove(modal);
                 shownModals.add(modal);
-                modal.statusBar(Math.max(barStyle, 0), dialogBarHidden(), night());
+                modal.statusBar(dialogBarStyle(), dialogBarHidden(), night());
             } else {
                 modal.dismiss();
                 shownModals.remove(modal);
@@ -3561,6 +3623,7 @@ final class Mounter {
         } else if (fullScreenWeb == web) {
             fullScreenWeb = null;
             applySystemBars();
+            HostStatusBar.forgetUnused(this);
         } else {
             return;
         }
@@ -4443,9 +4506,10 @@ final class Mounter {
                 b.getInt(); // animated: the system animates bar changes
                 barStyle = style;
                 barHidden = hidden;
+                barLeft = false;
                 // Applied as a page's full screen ends (webFullScreen).
                 if (fullScreenWeb != null) break;
-                SystemUi.statusBar(context, style, hidden, night());
+                showStatusBar(true);
                 for (ModalHost m : shownModals) m.statusBar(style, hidden, night());
                 break;
             }
