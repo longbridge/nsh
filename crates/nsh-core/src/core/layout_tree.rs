@@ -1873,6 +1873,17 @@ where
             if from_height {
                 view.tree.nodes[key(node)].asks_parent = true;
                 reads_width &= known;
+            } else if n.reads_parent.width
+                && !known
+                && view
+                    .tree
+                    .layout_parent(node)
+                    .is_some_and(|p| view.node(p).style.display == Display::Flex)
+            {
+                // This item's own width-reading percentages cannot resolve
+                // until its flex parent's width is known; skipping here avoids
+                // speculative passes during the parent's horizontal measure.
+                reads_width = false;
             }
         }
         let space = inputs.available_space.width.into_option();
@@ -2536,28 +2547,67 @@ where
             if !reads.height {
                 input.parent_size.height = None;
             }
+            if input.run_mode == RunMode::ComputeSize
+                && input.known_dimensions.height.is_some()
+                && !input.known_dimensions_are_definite.height
+                && (n.children.is_empty() || !self.widths_in(node).def_height())
+            {
+                input.known_dimensions_are_definite.height = true;
+            }
         }
         input
     }
 
     /// The items in `node` that read the width of the box they are in, the
-    /// boxes inside each other counted up to [`WIDTHS_IN`]. What is in a
-    /// node of a fixed size does not count ([`fixed`]): a change in there
-    /// leaves the caches above it, and so this count. A node that is a
-    /// relayout boundary only in a parent of a definite size (`flex: 1`)
-    /// counts: the count matters for boxes sized by their content.
+    /// boxes inside each other counted up to [`WIDTHS_IN`], and whether a
+    /// `ComputeSize` layout of `node` can depend on
+    /// `known_dimensions_are_definite.height`. What is in a node of a fixed
+    /// size does not count ([`fixed`]): a change in there leaves the caches
+    /// above it, and so this count. A node that is a relayout boundary only
+    /// in a parent of a definite size (`flex: 1`) counts: the count matters
+    /// for boxes sized by their content.
     fn widths_in(&self, node: NodeId) -> Widths {
         if let Some(found) = self.node(node).cache.widths_in.get() {
             return found;
         }
+        let n = self.node(node);
+        let style = &n.style;
+        let has_children = !n.children.is_empty();
+        let flex = style.display == Display::Flex;
+        let column = flex && !is_row(style.flex_direction);
         let mut under = 0;
+        let mut def_height = has_children
+            && style.display != Display::None
+            && (!flex || style.flex_wrap != FlexWrap::NoWrap || style.aspect_ratio.is_some());
         for child in self.child_ids(node) {
-            if !fixed(&self.node(child).style, &self.node(node).style) {
+            let child_node = self.node(child);
+            let child_style = &child_node.style;
+            if flex
+                && !child_style.position.is_out_of_flow()
+                && child_style.display != Display::None
+            {
+                let basis = child_style.flex_basis.into_raw();
+                def_height |= child_node.reads_parent.height
+                    || child_style.aspect_ratio.is_some()
+                    || (column
+                        && !matches!(
+                            basis.tag(),
+                            CompactLength::LENGTH_TAG | CompactLength::AUTO_TAG
+                        ));
+            }
+            if !fixed(child_style, style) {
                 let inner = self.widths_in(child);
                 under = under.max(inner.under() + u8::from(inner.own()));
+                if flex && !child_style.position.is_out_of_flow() {
+                    def_height |= inner.def_height();
+                }
             }
         }
-        let widths = Widths::new(self.items_read_width(node).0, under.min(WIDTHS_IN));
+        let widths = Widths::new(
+            self.items_read_width(node).0,
+            under.min(WIDTHS_IN),
+            def_height,
+        );
         self.node(node).cache.widths_in.set(Some(widths));
         widths
     }

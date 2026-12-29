@@ -2726,6 +2726,228 @@ fn nested_boxes_with_percentages_do_not_multiply_layouts() {
     }
 }
 
+/// Default stretched wrappers (including `width: "100%"` ones) around nested
+/// content-sized boxes do not count towards `WIDTHS_IN`, and still keep layout
+/// counts at or below `main`'s while boxes within the limit hold their heights.
+#[test]
+fn default_wrappers_around_nested_boxes_do_not_multiply_layouts() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let long = "a reply that is long enough to wrap to more than one line at every nested width";
+    let run = |rows: u32, boxes: u32| -> (u64, Vec<(f32, f32)>) {
+        let mut c = core();
+        let mut ops = vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("width", number(300.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ];
+        let mut next_id: NodeId = 3;
+        let mut first_row = Vec::new();
+        for r in 0..rows {
+            let mut parent = 2;
+            for w in 0..4 {
+                let id = next_id;
+                next_id += 1;
+                ops.push(Op::Create { id, tag: Tag::View });
+                if w % 2 == 1 {
+                    ops.push(style_op(id, &[("width", text("100%"))]));
+                }
+                ops.push(Op::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                });
+                parent = id;
+            }
+            for _ in 0..boxes {
+                let id = next_id;
+                let tid = next_id + 1;
+                let sid = next_id + 2;
+                next_id += 3;
+                ops.extend([
+                    Op::Create { id, tag: Tag::View },
+                    style_op(
+                        id,
+                        &[("alignSelf", text("flex-start")), ("maxWidth", text("82%"))],
+                    ),
+                    Op::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    Op::Create {
+                        id: tid,
+                        tag: Tag::Text,
+                    },
+                    Op::CreateText {
+                        id: sid,
+                        text: long.into(),
+                    },
+                    Op::Insert {
+                        parent: tid,
+                        child: sid,
+                        before: None,
+                    },
+                    Op::Insert {
+                        parent: id,
+                        child: tid,
+                        before: None,
+                    },
+                ]);
+                if r == 0 {
+                    first_row.push((id, tid));
+                }
+                parent = id;
+            }
+        }
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        let heights = first_row
+            .into_iter()
+            .map(|(b, t)| {
+                (
+                    frame_of(&batch, b).unwrap().size.height.0,
+                    frame_of(&batch, t).unwrap().size.height.0,
+                )
+            })
+            .collect();
+        (c.layout.computed, heights)
+    };
+    // Bounds match `main` before default wrappers stopped counting towards
+    // `WIDTHS_IN` (for 1..=4 boxes) and stay bounded past the limit.
+    for (boxes, rows, max_layouts) in [
+        (1, 200, 3_204),
+        (2, 200, 6_204),
+        (3, 100, 5_404),
+        (4, 50, 4_454),
+        (8, 1, 350),
+        (12, 1, 1_050),
+    ] {
+        let (layouts, heights) = run(rows, boxes);
+        assert!(
+            layouts <= max_layouts,
+            "{boxes} nested boxes x {rows} rows under 4 wrappers: {layouts} > {max_layouts}"
+        );
+        // Up to 4 boxes (3 percentage-reading containers <= WIDTHS_IN), each
+        // box must hold its own text plus its nested child without overflow.
+        if boxes <= 4 {
+            for i in 0..heights.len() {
+                let expected = heights[i].1 + heights.get(i + 1).map_or(0.0, |&(h, _)| h);
+                assert_eq!(
+                    heights[i].0, expected,
+                    "{boxes} boxes, level {i}: height {} != expected {expected}",
+                    heights[i].0
+                );
+            }
+        }
+    }
+}
+
+/// Normalizing `known_dimensions_are_definite.height` in `View::keyed` must
+/// still distinguish definite vs indefinite heights whenever a subtree can
+/// observe them (such as percentage-height children or wrapping columns).
+#[test]
+fn definite_height_cache_key_is_kept_when_descendant_reads_height() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    // Percentage-height child inside a content-sized column whose parent has
+    // definite height (from root): must match a fresh layout when resized.
+    let run_percent = |inner_heights: &[f32]| -> Bounds<Points> {
+        let mut c = core();
+        let mut ops = vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("alignSelf", text("flex-start"))]),
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("width", number(60.0)), ("height", text("50%"))]),
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ];
+        let mut frame = None;
+        for &h in inner_heights {
+            ops.push(style_op(
+                4,
+                &[("width", number(60.0)), ("height", number(h))],
+            ));
+            apply(&mut c, std::mem::take(&mut ops));
+            if let Some(batch) = c.commit() {
+                frame = frame_of(&batch, 3).or(frame);
+            }
+        }
+        frame.unwrap()
+    };
+    assert_eq!(run_percent(&[100.0, 200.0]), run_percent(&[200.0]));
+    assert_eq!(run_percent(&[200.0, 100.0]), run_percent(&[100.0]));
+    // In a content-sized column inside ROOT_ID, `3` has height: 50% of 200 -> 100.
+    assert_eq!(run_percent(&[200.0]).size.height.0, 100.0);
+
+    // Wrapping column: `collect_flex_lines` wraps only when its known height
+    // is definite, so `def_height` must stay true.
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(
+            2,
+            &[
+                ("flexWrap", text("wrap")),
+                ("height", number(100.0)),
+                ("alignSelf", text("flex-start")),
+            ],
+        ),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    for id in [3, 4] {
+        ops.extend([
+            Op::Create { id, tag: Tag::View },
+            style_op(id, &[("width", number(40.0)), ("height", number(60.0))]),
+            Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    // Two 60pt items wrap into two 40pt columns inside the 100pt-tall container.
+    assert_eq!(frame_of(&batch, 2).unwrap().size.width.0, 80.0);
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x.0, 40.0);
+}
+
 /// Only boxes whose size can reach a container count towards the ones nested
 /// in it: past a few it leaves the percentages out, and a change in a box of
 /// a fixed size does not lay the container out again to notice.
