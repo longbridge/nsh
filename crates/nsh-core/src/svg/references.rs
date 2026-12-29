@@ -162,6 +162,8 @@ pub(super) enum Styled {
         /// The most of them that one element leads to, each drawn by the one
         /// before: 1 if a stylesheet names none for what a resource draws.
         levels: u64,
+        /// Whether a resource may itself have one of them, as an element has.
+        on_resources: bool,
     },
     /// Any resource, for any element.
     Unknown,
@@ -585,9 +587,10 @@ impl<'a, 'input> References<'a, 'input> {
         }
         match self.styled_resources(&mut keys, &names) {
             // usvg may draw one in itself again, but not a third time.
-            Some(styled) => Styled::Drawn {
+            Some((styled, on_resources)) => Styled::Drawn {
                 names,
                 levels: 2 * styled + 1,
+                on_resources,
             },
             None => Styled::Unknown,
         }
@@ -653,12 +656,16 @@ impl<'a, 'input> References<'a, 'input> {
         })
     }
 
-    /// How many resources draw an element that has one of the `keys`. `None` if
-    /// that is not all there is to it: such an element inherits one of `names`
-    /// or passes it on, or is a resource itself. Also `None` for what is not
-    /// looked into: an `<feImage>`, a `<use>` of a `<use>`, and more elements than
-    /// take a time linear in the document.
-    fn styled_resources(&mut self, keys: &mut Keys<'_>, names: &[SheetName]) -> Option<u64> {
+    /// How many resources draw an element that has one of the `keys` or have one
+    /// themselves, and whether any does the latter. `None` if that is not all there
+    /// is to it: such an element inherits one of `names` or passes it on. Also
+    /// `None` for what is not looked into: an `<feImage>`, a `<use>` of a `<use>`,
+    /// and more elements than take a time linear in the document.
+    fn styled_resources(
+        &mut self,
+        keys: &mut Keys<'_>,
+        names: &[SheetName],
+    ) -> Option<(u64, bool)> {
         // Those around a resource pass these on to what it holds.
         let is_inherited = names.iter().any(|name| {
             let kind = self.resources[name.resource as usize].kind;
@@ -672,7 +679,8 @@ impl<'a, 'input> References<'a, 'input> {
             // A copy has all of these read again.
             let take = |read: usize| left.set(left.get().saturating_sub(read));
             take(1 + tag.len() / 64 + attributes.len() / 16);
-            !(keys.has_tags && keys.has(tag, ""))
+            !(keys.has_all && node.is_element())
+                && !(keys.has_tags && keys.has(tag, ""))
                 && attributes
                     .into_iter()
                     .all(|attribute| match attribute.name() {
@@ -689,7 +697,7 @@ impl<'a, 'input> References<'a, 'input> {
                     })
         };
         let mut around = None;
-        let mut styled = 0;
+        let (mut styled, mut on_resources) = (0, false);
         for index in 0..self.resources.len() {
             let resource = self.resources[index].node;
             // Most resources are next to each other.
@@ -705,10 +713,11 @@ impl<'a, 'input> References<'a, 'input> {
             for node in resource.descendants() {
                 let tag = node.tag_name().name();
                 if !is_unstyled(node) {
-                    if is_inherited || ResourceKind::of(tag).is_some() {
+                    if is_inherited {
                         return None;
                     }
                     is_styled = true;
+                    on_resources |= ResourceKind::of(tag).is_some();
                 }
                 if tag == "feImage" || left.get() == 0 {
                     return None;
@@ -733,7 +742,7 @@ impl<'a, 'input> References<'a, 'input> {
             }
             styled += u64::from(is_styled);
         }
-        Some(styled)
+        Some((styled, on_resources))
     }
 
     /// Whether an element around `node`, where that is written, names a marker
@@ -1436,6 +1445,8 @@ struct Keys<'a> {
     /// Whether a class matters: there is no key for one otherwise.
     has_classes: bool,
     is_sorted: bool,
+    /// Whether a selector without a key may match any element.
+    has_all: bool,
     has_ids: bool,
     has_tags: bool,
 }
@@ -1448,35 +1459,59 @@ impl<'a> Keys<'a> {
         let bytes = selectors.as_bytes();
         // Where the last key is, and whether a name after a space starts one.
         let (mut start, mut end, mut starts) = (0, 0, true);
-        for at in 0..=bytes.len() {
-            match SELECTOR[usize::from(*bytes.get(at).unwrap_or(&b','))] {
+        // Whether a part without a key was last, and if that is a pseudo-class.
+        let (mut is_part, mut is_pseudo) = (false, false);
+        let mut at = 0;
+        while at <= bytes.len() {
+            let byte = *bytes.get(at).unwrap_or(&b',');
+            match SELECTOR[usize::from(byte)] {
+                Sign::Name if is_part && !starts => {
+                    if !is_pseudo {
+                        return false;
+                    }
+                }
                 Sign::Name => {
                     if starts {
-                        (start, starts) = (at, false);
+                        (start, starts, is_part) = (at, false, false);
                     }
                     end = at + 1;
                 }
                 // Another combinator than a space has to have a name after it.
                 Sign::Space => starts = true,
-                Sign::Combinator => (start, end, starts) = (at, 0, true),
-                Sign::Key => (start, end, starts) = (at, 0, false),
+                Sign::Combinator => (start, end, starts, is_part) = (at, 0, true, false),
+                Sign::Key => (start, end, starts, is_part) = (at, 0, false, false),
+                Sign::Part => {
+                    // It narrows what the key before it matches, if there is one.
+                    if starts {
+                        (start, end, starts) = (at, at, false);
+                    }
+                    (is_part, is_pseudo) = (true, byte == b':');
+                    if byte == b'[' {
+                        let Some(length) = attribute_part(&bytes[at + 1..]) else {
+                            return false;
+                        };
+                        at += length;
+                    }
+                }
                 Sign::Comma => {
                     let Some(last) = selectors.get(start..end) else {
                         return false;
                     };
                     if last.is_empty() {
-                        return false;
-                    }
-                    let is_class = last.as_bytes()[0] == b'.';
-                    if !is_class || self.has_classes {
+                        if !is_part {
+                            return false;
+                        }
+                        self.has_all = true;
+                    } else if self.has_classes || last.as_bytes()[0] != b'.' {
                         self.has_ids |= last.as_bytes()[0] == b'#';
                         self.has_tags |= !last.starts_with(['#', '.']);
                         self.keys.push(key(last));
                     }
-                    (start, end, starts) = (at + 1, 0, true);
+                    (start, end, starts, is_part) = (at + 1, 0, true, false);
                 }
                 Sign::Other => return false,
             }
+            at += 1;
         }
         true
     }
@@ -1494,6 +1529,28 @@ impl<'a> Keys<'a> {
     }
 }
 
+/// The length of the part of a selector that `bytes` begins with, after its `[`,
+/// up to and with the `]`. `None` if it is not surely one: what follows a `,` may
+/// be a selector if simplecss cannot read the part, and a string can hold a `]`.
+fn attribute_part(bytes: &[u8]) -> Option<usize> {
+    let mut signs = bytes.iter().enumerate();
+    let mut open = None;
+    loop {
+        match signs.next()? {
+            (at, b']') if open.is_none() => return Some(at + 1),
+            (_, b',' | b'[' | b']' | b'\\') => return None,
+            (at, &byte @ (b'"' | b'\'')) => match open {
+                None => open = Some(byte),
+                Some(open) if open == byte && bytes.get(at + 1) == Some(&b']') => {
+                    return Some(at + 2);
+                }
+                _ => return None,
+            },
+            _ => {}
+        }
+    }
+}
+
 /// What a byte is in a selector.
 #[derive(Clone, Copy)]
 enum Sign {
@@ -1502,6 +1559,8 @@ enum Sign {
     Combinator,
     /// What a class or an id starts with.
     Key,
+    /// What starts a part that has no key: `*`, `[` or `:`.
+    Part,
     Comma,
     Other,
 }
@@ -1515,6 +1574,7 @@ const SELECTOR: [Sign; 256] = {
             b' ' | b'\t' | b'\n' | b'\r' | b'\x0C' => Sign::Space,
             b'>' | b'+' => Sign::Combinator,
             b'.' | b'#' => Sign::Key,
+            b'*' | b'[' | b':' => Sign::Part,
             b',' => Sign::Comma,
             _ => Sign::Other,
         };
@@ -1807,7 +1867,19 @@ mod tests {
             (&[".x{mask:url(#b)}", ".y{fill:url(#p)}"], Some("b p")),
             (&[".x{mask:url(#b)}", "g{mask:url(#a)}"], Some("a b")),
             (&[".x{mask:url(#b)}", "g path{mask:url(#a)}"], Some("a b *")),
-            (&[".x{mask:url(#b)}", "*{mask:url(#a)}"], None),
+            (&["*{mask:url(#a)}"], Some("a *")),
+            (&["g :first-child{mask:url(#a)}"], Some("a *")),
+            (&["g [class='a b']{mask:url(#a)}"], Some("a *")),
+            (&["path:first-child{mask:url(#a)}"], Some("a *")),
+            (&["g:first-child, .x[y]{mask:url(#a)}"], Some("a")),
+            (&["g [x] .x:first-child{mask:url(#a)}"], Some("a")),
+            (&["[x=']']{mask:url(#a)}"], None),
+            // `.in` has a mask by the first, and `.x` by the second.
+            (&[".x[x,.in,y]{mask:url(#a)}"], None),
+            (&[".x[x=\"] .y[y\"]{mask:url(#a)}"], None),
+            (&["[x{mask:url(#a)}"], None),
+            (&["g:lang(x){mask:url(#a)}"], None),
+            (&["*{fill:url(#p)}"], None),
             (&[".x{mask:url(#b)}", ".in{mask:url(#a)}"], Some("a b *")),
             (&[".x{fill:url(#p)}", ".in{mask:url(#a)}"], None),
         ] {
@@ -1823,7 +1895,7 @@ mod tests {
                     .collect();
                 match references.styled(&styles) {
                     Styled::Nothing => Some(String::new()),
-                    Styled::Drawn { names, levels } => {
+                    Styled::Drawn { names, levels, .. } => {
                         let resource = |name: &SheetName| name.resource as usize;
                         let nodes = names
                             .iter()
@@ -1831,7 +1903,7 @@ mod tests {
                         let ids: std::collections::BTreeSet<_> =
                             nodes.filter_map(|node| node.attribute("id")).collect();
                         // With a `*` if they may be in one another.
-                        let nested = (levels == 3).then_some("*");
+                        let nested = (levels > 1).then_some("*");
                         Some(ids.into_iter().chain(nested).collect::<Vec<_>>().join(" "))
                     }
                     Styled::Unknown => None,

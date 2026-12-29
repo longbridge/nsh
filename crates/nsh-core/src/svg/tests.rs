@@ -2631,13 +2631,16 @@ fn svg_safety_text_of_a_class_is_counted_for_each_element() {
         format!(r#"<rect class="{class}" width="5" height="5"/>"#).repeat(times)
     };
     // The others have a rule that names no resource.
-    let doc = |times| {
-        let sheet = "<style>.k{mask:url(#m)}.l{fill:red}</style>";
+    let doc = |selector, times| {
+        let sheet = format!("<style>{selector}{{mask:url(#m)}}.l{{fill:red}}</style>");
         let rects = classes("k", times) + &classes("l", 100);
         format!("{OPEN}{sheet}{mask}{rects}</svg>")
     };
-    assert_eq!(check(&doc(65)), Ok(true));
-    assert_eq!(check(&doc(66)), Err(Error::TooMuchText));
+    for selector in [".k", "[class=k]", "* > rect[class=k]"] {
+        assert_eq!(check(&doc(selector, 65)), Ok(true), "{selector}");
+        let refused = Err(Error::TooMuchText);
+        assert_eq!(check(&doc(selector, 66)), refused, "{selector}");
+    }
     // The elements in a clip path that a class names have a class themselves.
     let doc = |outer, inner| {
         let sheet = "<style>.k{mask:url(#m)}.c{clip-path:url(#c)}</style>";
@@ -2649,6 +2652,23 @@ fn svg_safety_text_of_a_class_is_counted_for_each_element() {
     };
     assert_eq!(check(&doc(5, 13)), Ok(true));
     assert_eq!(check(&doc(6, 11)), Err(Error::TooMuchText));
+    // Each mask names the next for itself and for what it draws, so usvg draws
+    // that twice as often.
+    let doc = |masks: usize| {
+        let mut body = String::from("<style>.k{mask:url(#m1)}");
+        for at in 1..masks {
+            body += &format!("#m{at},.c{at}{{mask:url(#m{})}}", at + 1);
+        }
+        body += "</style>";
+        for at in 1..masks {
+            let rect = classes(&format!("c{at}"), 1);
+            body += &format!(r#"<mask id="m{at}">{rect}</mask>"#);
+        }
+        let last = mask.replace(r#""m""#, &format!(r#""m{masks}""#));
+        format!("{OPEN}{body}{last}{}</svg>", classes("k", 1))
+    };
+    assert_eq!(check(&doc(7)), Ok(true));
+    assert_eq!(check(&doc(12)), Err(Error::TooMuchText));
 }
 
 #[test]

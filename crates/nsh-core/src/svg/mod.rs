@@ -623,6 +623,9 @@ struct Styles {
 
 struct TextScan<'a, 'input> {
     references: References<'a, 'input>,
+    /// Whether a resource that is converted counts as an element of what it
+    /// draws, as rules may name others for it.
+    counts_resources: bool,
     /// The referenced elements being expanded, as [`Target::Id`], to end a
     /// cycle.
     visiting: Vec<u32>,
@@ -638,6 +641,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
     fn of(references: References<'a, 'input>) -> Self {
         Self {
             references,
+            counts_resources: false,
             visiting: Vec::new(),
             cut: usize::MAX,
             counted: 0,
@@ -656,6 +660,9 @@ impl<'a, 'input> TextScan<'a, 'input> {
         doc: &'a roxmltree::Document<'input>,
         styled: &Styled,
     ) -> Option<Result<bool, Error>> {
+        if let Styled::Drawn { on_resources, .. } = styled {
+            self.counts_resources = *on_resources;
+        }
         let mut total = match self.document(doc) {
             Ok(total) => total,
             // It may add up more than is drawn, which matters only here.
@@ -666,7 +673,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         };
         let mut chars = u64::from(total.chars);
         let mut layouts = 0;
-        if let Styled::Drawn { names, levels } = styled {
+        if let Styled::Drawn { names, levels, .. } = styled {
             let mut most = [Styles::default(); 5];
             // A rule, and what its filters add up to: a value can name several.
             let mut filters = (0, 0u64);
@@ -1091,7 +1098,10 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 return Err(Error::TooManyNodes);
             }
             scan.references.unsure |= scan.references.is_painted_around(node);
-            let mut body = Expansion::default();
+            let mut body = Expansion {
+                again: scan.counts_resources.into(),
+                ..Expansion::default()
+            };
             if let Some(linked) = scan.references.linked(index) {
                 body.add(scan.resource_body(linked, depth + 4)?)?;
             }
