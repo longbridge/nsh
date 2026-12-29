@@ -85,6 +85,8 @@ struct HandleDrag {
     /// The scroll offset at the grant (the text moves under the finger as
     /// it scrolls).
     scroll: Points,
+    /// The zoom at the grant.
+    scale: f32,
 }
 
 /// The insertion handle being dragged.
@@ -96,6 +98,8 @@ struct CaretDrag {
     origin: Point<Points>,
     /// The scroll offset at the grant.
     scroll: Points,
+    /// The zoom at the grant.
+    scale: f32,
     /// The finger went past the slop: it drags (else, lifted, it tapped).
     moved: bool,
     /// The finger went down on the caret's line, which the handle covers,
@@ -505,6 +509,7 @@ impl Rv {
             anchor: Point::new(b.origin.x + px(HANDLE_WIDTH / 2.0), b.origin.y + line / 2.0),
             origin: page,
             scroll: self.scroll_y.get_untracked(),
+            scale: self.scale(),
             moved: false,
             on_line,
             double,
@@ -526,7 +531,7 @@ impl Rv {
             self.close_edit_menu();
         }
         let scrolled = self.scroll_y.get_untracked() - drag.scroll;
-        let moved = (page - drag.origin) * self.scale().recip();
+        let moved = (page - drag.origin) * drag.scale.recip();
         let at = drag.anchor + moved + Point::new(px(0.0), scrolled);
         let Some(Hit::Text(pos, side)) = self.hit(at) else {
             return;
@@ -813,6 +818,7 @@ impl Rv {
             anchor: Point::new(caret.origin.x, caret.origin.y + caret.size.height / 2.0),
             origin: page,
             scroll: self.scroll_y.get_untracked(),
+            scale: self.scale(),
         });
         self.touch.bump();
     }
@@ -823,7 +829,7 @@ impl Rv {
             return;
         };
         let scrolled = self.scroll_y.get_untracked() - drag.scroll;
-        let moved = (page - drag.origin) * self.scale().recip();
+        let moved = (page - drag.origin) * drag.scale.recip();
         let at = drag.anchor + moved + Point::new(px(0.0), scrolled);
         let Some(Hit::Text(pos, _)) = self.hit(at) else {
             return;

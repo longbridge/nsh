@@ -614,6 +614,62 @@ fn a_handle_held_past_the_edge_keeps_scrolling() {
     assert!(after < before - px(100.0), "{before:?}, then {after:?}");
 }
 
+/// A zoom while a finger holds a handle does not move what the finger went
+/// over: its way counts by the zoom it took the handle at.
+#[test]
+fn a_held_handle_goes_by_the_zoom_it_was_taken_at() {
+    let held = |app: &mut Headless, handle: nsh_core::NodeId, down: Point<Points>, way: Points| {
+        let control = app.engine().control();
+        let page = app.screen().id("id:page").unwrap();
+        let zooms = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            control.zoom(page, 2.0);
+        });
+        let to = |way: Points| TouchAction::Move {
+            position: Point::new(down.x + way, down.y),
+        };
+        app.touch(&[TouchPointer::new(
+            1,
+            vec![
+                TouchAction::Down {
+                    target: format!("view:{handle}"),
+                    position: Some(down),
+                },
+                to(way * 0.5),
+                TouchAction::Pause {
+                    duration: Some(Duration::from_millis(900)),
+                },
+                to(way),
+                TouchAction::Up,
+            ],
+        )])
+        .unwrap();
+        zooms.join().unwrap();
+        app.idle(Duration::from_millis(100)).unwrap();
+    };
+    let advance = |app: &Headless| char_point(app, LINE, 1).x - char_point(app, LINE, 0).x;
+
+    let mut app = start_zoomed(session(paragraphs(&[LINE])), Os::Ios, Idiom::Phone);
+    let at = char_point(&app, LINE, 7);
+    app.long_press_at(&format!("text:{LINE}"), at).unwrap();
+    let (handle, bounds) = end_handle(&app);
+    let down = Point::new(bounds.size.width * 0.5, bounds.size.height * 0.5);
+    let way = advance(&app) * 6.0;
+    held(&mut app, handle, down, way);
+    assert_eq!(numbers::<2>(&app, "Sel "), [7.0, 17.0], "a selection's end");
+
+    let mut app = start_zoomed(session(paragraphs(&[LINE])), Os::Android, Idiom::Phone);
+    let at = char_point(&app, LINE, 2);
+    app.press_at(&format!("text:{LINE}"), at).unwrap();
+    let (knob, handle) = super::touch::caret_handle(&app).expect("the handle");
+    let [caret, _] = numbers::<2>(&app, "Sel ");
+    let down = knob.origin - handle.bounds.origin
+        + Point::new(knob.size.width * 0.5, knob.size.height * 0.5);
+    let way = advance(&app) * 6.0;
+    held(&mut app, handle.id, down, way);
+    assert_eq!(numbers::<2>(&app, "Sel "), [caret + 6.0; 2], "the caret");
+}
+
 /// The handle at a touch selection's end: its knob is below its line, in a
 /// slot of the handle.
 fn end_handle(app: &Headless) -> (nsh_core::NodeId, Bounds<Points>) {
