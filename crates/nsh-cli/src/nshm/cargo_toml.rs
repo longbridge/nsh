@@ -2,7 +2,7 @@
 //! line `nsh add` writes (from crates.io at the resolved version, from Git
 //! at the locked commit, or from a directory), and the crate's features.
 
-use std::{fs, path::Path};
+use std::path::Path;
 
 use anyhow::{Context as _, bail};
 
@@ -193,16 +193,8 @@ fn toml_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 /// The features of the crate in `dir`, as Cargo reads them: its
 /// `[features]` and the optional dependencies no feature names as
 /// `dep:<name>`, in whichever form its manifest writes them.
-///
-/// Of nsh's own nshm, the names in `[features]`: Cargo cannot load the copy
-/// installed from nsh's repository, which is without the crates it depends on
-/// there.
 pub(crate) fn crate_features(dir: &Path) -> anyhow::Result<Vec<String>> {
     let manifest = dir.join("Cargo.toml");
-    let package = rust_app::package_name(&manifest)?;
-    if rust_app::OWN_NSHM.contains(&package.as_str()) {
-        return Ok(feature_table(&fs::read_to_string(&manifest)?));
-    }
     let output = rust_app::cargo_command()
         .args([
             "metadata",
@@ -223,11 +215,12 @@ pub(crate) fn crate_features(dir: &Path) -> anyhow::Result<Vec<String>> {
     }
     let metadata: serde_json::Value =
         serde_json::from_slice(&output.stdout).context("cargo metadata's output")?;
+    let package = rust_app::package_name(&manifest)?;
     Ok(features_of(&metadata, &package))
 }
 
 /// The names in the `[features]` of the manifest `text`, sorted.
-fn feature_table(text: &str) -> Vec<String> {
+pub(crate) fn feature_table(text: &str) -> Vec<String> {
     let mut in_features = false;
     let mut names = Vec::new();
     for (t, _) in entries(text) {

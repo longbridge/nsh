@@ -541,7 +541,7 @@ fn cached_commit(repo: &Path, rev: &str) -> Option<String> {
 
 /// The directory of nsh's own nshm `name` ([`rust_app::OWN_NSHM`]) in a
 /// repository of nsh that `origin` is: `crates/<name>`.
-fn own_crate(name: &str, origin: &Origin) -> Option<String> {
+pub(super) fn own_crate(name: &str, origin: &Origin) -> Option<String> {
     (matches!(origin, Origin::Git { .. }) && rust_app::OWN_NSHM.contains(&name))
         .then(|| format!("crates/{name}"))
 }
@@ -1213,9 +1213,7 @@ mod tests {
     }
 
     /// nsh's own nshm from a repository of nsh: its crate, with the
-    /// workspace manifest it takes its version from and nothing else, and
-    /// its features, which Cargo cannot list without the `nsh-core` it
-    /// depends on.
+    /// workspace manifest it takes its version from and nothing else.
     #[test]
     fn nshs_own_nshm_installs_its_crate_from_nshs_repository() {
         if git(None, &["--version"]).is_err() {
@@ -1229,17 +1227,12 @@ mod tests {
         }
         fs::write(
             repo.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"0.6.0\"\n\n\
-             [workspace.dependencies]\nnsh-core = { path = \"crates/nsh-core\" }\n",
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"0.6.0\"\n",
         )
         .unwrap();
         fs::write(
             repo.join("crates/nsh-extra/Cargo.toml"),
-            "[package]\nname = \"nsh-extra\"\nversion.workspace = true\n\n\
-             [features]\n# The share sheet.\nshare = [\n  \"dep:tokio\", # its channel\n]\n\
-             camera = [\"dep:tokio\"]\n\n\
-             [dependencies]\nnsh-core.workspace = true\n\
-             tokio = { version = \"1\", optional = true }\n",
+            "[package]\nname = \"nsh-extra\"\nversion.workspace = true\n",
         )
         .unwrap();
         fs::write(repo.join("crates/nsh-extra/src/lib.rs"), "").unwrap();
@@ -1274,10 +1267,6 @@ mod tests {
         assert!(root.join("Cargo.toml").is_file());
         assert!(!root.join("crates/nsh-core").exists());
         assert!(!root.join("website").exists());
-        assert_eq!(
-            super::super::cargo_toml::crate_features(&installed).unwrap(),
-            ["camera", "share"]
-        );
         // Installed: the same directory, without Git.
         assert_eq!(
             net.install("nsh-extra", &origin, &candidates[0]).unwrap(),
