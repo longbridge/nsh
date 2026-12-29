@@ -301,6 +301,8 @@ Things that were found the hard way. Read the section of the area you change bef
   glyphs can have less ascent or descent than its Latin ellipsis, even in one style. A measurement that skips
   truncating must bound both the rest of the source line and the marked token. A font containing U+2026 can
   supply the token's metrics without a new line; a missing glyph or a run delegate needs the actual token.
+  A line a frame set to a fixed `lineHeight` can be lower than its own fonts, so what is cut from it is
+  compared with its runs.
   When growth is computed, `truncated_line_growth` reuses `Prepared`'s framesetter for the set line and
   already-resolved run fonts in `line_slot` (unless an unused source font still elevates the line), avoiding
   fresh CoreText variation-fallback framesetters (~300 µs each on intermediate weights and weight 900).

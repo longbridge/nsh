@@ -1588,9 +1588,12 @@ pub unsafe fn truncated_line_growth(
     shown: &CTLine,
     cache: Option<&mut Option<Box<TruncationGrowthCache>>>,
 ) -> (CGFloat, CGFloat) {
-    // Most truncated lines keep only fonts the set line has.
+    // Most truncated lines keep only fonts the set line has. A line of a frame
+    // is as tall as the paragraph's `lineHeight`, so its runs tell too.
     // SAFETY: valid lines.
-    if !unsafe { reaches_past(shown, set) } {
+    if unsafe {
+        !reaches_past(shown, set) || !metrics_reach_past(line_bounds(shown), run_bounds(set))
+    } {
         return (0.0, 0.0);
     }
     // SAFETY: valid lines and source.
@@ -1755,6 +1758,35 @@ unsafe fn line_bounds(line: &CTLine) -> (CGFloat, CGFloat, CGFloat) {
     // SAFETY: valid line and out pointers.
     unsafe { line.typographic_bounds(&mut ascent, &mut descent, &mut leading) };
     (ascent, descent, leading)
+}
+
+/// The largest ascent, descent and leading of `line`'s runs: its fonts' own,
+/// also where a frame set `line` to a fixed `lineHeight`.
+///
+/// # Safety
+///
+/// `line` must be a valid CoreText line.
+unsafe fn run_bounds(line: &CTLine) -> (CGFloat, CGFloat, CGFloat) {
+    let mut largest: (CGFloat, CGFloat, CGFloat) = (0.0, 0.0, 0.0);
+    // SAFETY: the line's own run array (of CTRuns) and valid out pointers.
+    unsafe {
+        let runs = line.glyph_runs();
+        for i in 0..runs.count() {
+            let run = &*runs.value_at_index(i).cast::<CTRun>();
+            let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
+            let whole = CFRange {
+                location: 0,
+                length: 0,
+            };
+            run.typographic_bounds(whole, &mut ascent, &mut descent, &mut leading);
+            largest = (
+                largest.0.max(ascent),
+                largest.1.max(descent),
+                largest.2.max(leading),
+            );
+        }
+    }
+    largest
 }
 
 fn metrics_reach_past(
