@@ -7,8 +7,8 @@ use std::{
     collections::HashMap,
     fs,
     io::{self, Read as _},
-    path::Path,
-    sync::atomic::{AtomicU64, Ordering},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use nsh_package::VerifiedPackage;
@@ -32,15 +32,47 @@ pub(crate) fn intact(dir: &Path, at: &[&str], package: &VerifiedPackage) -> bool
         }
     }
     let assets = by_path(package);
-    let mut found = 0;
+    let mut found = Vec::with_capacity(assets.len());
     let only_these = files(&root, |path, file| {
-        let same = assets
-            .get(path)
-            .is_some_and(|data| holds(file, data).unwrap_or(false));
-        found += usize::from(same);
-        same
+        let Some(data) = assets.get(path) else {
+            return false;
+        };
+        found.push((file.to_owned(), *data));
+        true
     });
-    only_these && found == assets.len()
+    only_these && found.len() == assets.len() && all_hold(&found)
+}
+
+/// Whether each file holds its data. An app starts only once this is known,
+/// and most of the time goes into waiting for the disk, so several files are
+/// read at once.
+fn all_hold(files: &[(PathBuf, &[u8])]) -> bool {
+    /// Less than this is read faster than threads start.
+    const ALONE: usize = 256 * 1024;
+    const THREADS: usize = 4;
+
+    let next = AtomicUsize::new(0);
+    let same = AtomicBool::new(true);
+    let work = || {
+        while same.load(Ordering::Relaxed)
+            && let Some((file, data)) = files.get(next.fetch_add(1, Ordering::Relaxed))
+        {
+            if !holds(file, data).unwrap_or(false) {
+                same.store(false, Ordering::Relaxed);
+            }
+        }
+    };
+    let total: usize = files.iter().map(|(_, data)| data.len()).sum();
+    std::thread::scope(|scope| {
+        if total > ALONE {
+            for _ in 1..THREADS.min(files.len()) {
+                // Without a thread the others read its files.
+                let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+            }
+        }
+        work();
+    });
+    same.into_inner()
 }
 
 /// Writes the assets of `package` to `dir/assets` and marks `dir`

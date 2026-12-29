@@ -243,6 +243,41 @@ fn a_package_accepted_once_healthy_lets_the_app_go_back_before() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Enough assets to be read on several threads: a changed byte in any one of
+/// them is found.
+#[test]
+fn a_change_in_any_of_many_assets_is_found() {
+    let dir = std::env::temp_dir().join(format!("nsh-package-many-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let root = SecretKey::generate().unwrap();
+    let release = SecretKey::generate().unwrap();
+    let cert = certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
+    let mut trust = TrustStore::new();
+    trust.add_root(root.public());
+    let app = App {
+        id: "com.example.counter".into(),
+        name: "Counter".into(),
+        version: "1.0.0".into(),
+        build: 1,
+    };
+    let data = |i: u8| vec![i; 100_000];
+    let contents = (0..12).fold(Contents::new(app, "0;"), |contents, i| {
+        contents.asset(format!("{i}.bin"), data(i))
+    });
+    let bytes = build(&contents, &release, &cert).unwrap();
+    let open = || nsh_engine::verify_package(&trust, &bytes, &dir, &host()).unwrap();
+    let assets = open().assets;
+    for i in 0..12 {
+        let file = assets.join(format!("{i}.bin"));
+        let mut changed = data(i);
+        changed[99_999] ^= 1;
+        std::fs::write(&file, changed).unwrap();
+        open();
+        assert_eq!(std::fs::read(&file).unwrap(), data(i), "{i}.bin");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What is in a package's assets directory is what its package holds each
 /// time it is opened, whatever was written there since it was extracted.
 #[test]
