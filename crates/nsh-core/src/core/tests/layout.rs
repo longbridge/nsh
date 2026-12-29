@@ -2027,7 +2027,7 @@ fn grid_auto_tracks_stretch_unless_aligned() {
 
 #[test]
 fn prose_respects_responsive_widths_and_inherited_font_updates() {
-    let mut c = Core::new(SizedEngine, size_pt(2000.0, 480.0));
+    let mut c = Core::any(SizedEngine, size_pt(2000.0, 480.0));
     for (id, tag, classes, parent) in [
         (2, Tag::View, "text-[20px]", ROOT_ID),
         (3, Tag::Text, "max-w-prose w-full h-[10px]", 2),
