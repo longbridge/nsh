@@ -5998,7 +5998,7 @@
 
 //#endregion
 //#region ../nsh-platform-web/web/browser/keymap.js
-	const ACTION_IDS = 4026531840;
+	const ACTION_IDS = 1 << 30;
 	function createKeymap(invoke, reactive, dom, platform, wake, hot) {
 		let next = 1, entries = [], handlers = [];
 		let made = false;

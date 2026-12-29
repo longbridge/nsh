@@ -5,7 +5,8 @@
 // are Rust's action keymap, as on native, which a page has only when the app
 // uses them (`nsh_feature_keymap`); JS keeps the `onAction` handlers. The
 // newest handler of the action a key runs gets `{ action, args, keystroke }`.
-const ACTION_IDS = 0xf0000000;
+// From `1 << 31` the ids are Rust's own shortcuts, which JS never hears.
+const ACTION_IDS = 1 << 30;
 
 export function createKeymap(invoke, reactive, dom, platform, wake, hot) {
   let next = 1, entries = [], handlers = [];

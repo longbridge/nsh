@@ -44,6 +44,9 @@ test("the keys of the actions with a handler reach the table, and the newest han
   const newer = keymap.onAction("demo::New", event => seen.push(event));
   const [[text, id]] = tables.at(-1);
   assert.equal(text, "cmd+n");
+  // Above the handlers of `keymap.bind`, below Rust's own shortcuts: the core
+  // keeps the keys of ids from `1 << 31` from JS.
+  assert.ok(id >= 1 << 30 && id < 2 ** 31);
   key(id);
   assert.deepEqual(seen, [{ action: "demo::New", args: { levels: 1 }, keystroke: "cmd+n" }]);
   newer(); newer();

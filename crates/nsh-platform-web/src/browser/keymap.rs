@@ -19,8 +19,9 @@ use super::{
 };
 
 /// The first id of the bindings `keymap.js` sends for actions (its
-/// `ACTION_IDS`); the ids of `keymap.bind`'s handlers stay below it.
-const ACTION_IDS: u32 = 0xf000_0000;
+/// `ACTION_IDS`), as on native: the ids of `keymap.bind`'s handlers stay
+/// below it, and those of Rust's own shortcuts start at `1 << 31`.
+const ACTION_IDS: u32 = 1 << 30;
 
 type ActionsFn = fn(&Bindings, u32, &Args) -> Result<Value, PropError>;
 
