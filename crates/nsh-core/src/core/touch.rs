@@ -68,7 +68,7 @@ impl TouchState {
 
 impl TouchState {
     pub(super) fn responder_node(&self) -> Option<NodeId> {
-        self.responder.map(|(_, node)| node)
+        self.responder.map(|(node, _)| node)
     }
 }
 

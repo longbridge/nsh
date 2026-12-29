@@ -2869,7 +2869,8 @@ where
 }
 
 /// Computes a frozen container's own box without laying out its children,
-/// keeping its previous content size when an axis is not definite.
+/// keeping its previous content size when unconstrained while allowing
+/// min-content and narrower definite probes to shrink cleanly.
 fn compute_frozen_layout(style: &Style, inputs: LayoutInput, prev: &Layout) -> LayoutOutput {
     let prev_content = Size {
         width: (prev.size.width
@@ -2885,13 +2886,20 @@ fn compute_frozen_layout(style: &Style, inputs: LayoutInput, prev: &Layout) -> L
             - prev.border.bottom)
             .max(0.0),
     };
+    let resolve =
+        |known: Option<f32>, available: AvailableSpace, prev: f32| match (known, available) {
+            (Some(value), _) => value,
+            (None, AvailableSpace::MinContent) => 0.0,
+            (None, AvailableSpace::Definite(limit)) => prev.min(limit),
+            (None, AvailableSpace::MaxContent) => prev,
+        };
     taffy::compute_leaf_layout(
         inputs,
         style,
         |_, _| 0.0,
-        |known, _available| Size {
-            width: known.width.unwrap_or(prev_content.width),
-            height: known.height.unwrap_or(prev_content.height),
+        |known, available| Size {
+            width: resolve(known.width, available.width, prev_content.width),
+            height: resolve(known.height, available.height, prev_content.height),
         },
     )
 }

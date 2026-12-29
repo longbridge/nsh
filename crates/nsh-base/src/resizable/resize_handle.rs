@@ -171,6 +171,13 @@ pub(crate) fn band(
             }
         });
     }
+    // External interruptions (e.g. a group's main-axis resize) reset `state`
+    // directly to Idle without going through `end_active`.
+    effect(move || {
+        if !state.get().is_active() && live_resize.replace(false) {
+            nsh_core::element::set_live_resize(false);
+        }
+    });
     let finish = {
         let end_active = end_active.clone();
         move |e: &ResponderEvent| {

@@ -638,3 +638,306 @@ fn bench_resizable_and_dock_live_drag() {
         Axis::Vertical,
     );
 }
+
+fn has_text_containing(batches: &[nsh_core::MountBatch], needle: &str) -> bool {
+    batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .any(|item| match item {
+            MountItem::Text { text, .. } => text.text.contains(needle),
+            _ => false,
+        })
+}
+
+fn find_panel_frame_near_text(
+    batches: &[nsh_core::MountBatch],
+    label: &str,
+) -> Option<nsh_core::Bounds<nsh_core::Points>> {
+    let mut frames = std::collections::HashMap::<u32, nsh_core::Bounds<nsh_core::Points>>::new();
+    let mut parents = std::collections::HashMap::<u32, u32>::new();
+    let mut target = None;
+    for item in batches.iter().flat_map(|b| &b.items) {
+        match item {
+            MountItem::Text { id, text, .. } if text.text == label => target = Some(*id),
+            MountItem::Frame { id, frame } => {
+                frames.insert(*id, *frame);
+            }
+            MountItem::Insert { parent, child, .. } => {
+                parents.insert(*child, *parent);
+            }
+            _ => {}
+        }
+    }
+    let mut cur = target?;
+    while let Some(&p) = parents.get(&cur) {
+        if let Some(&f) = frames.get(&p)
+            && f.size.height.0 > 0.0
+        {
+            return Some(f);
+        }
+        cur = p;
+    }
+    None
+}
+
+#[test]
+fn nested_vertical_group_recovers_draggability_after_cramping() {
+    use nsh_core::{TouchPhase, geometry::Axis};
+    let app = r#"import { mount, signal, Text, View } from "nsh";
+import { Button, ResizablePanel, ResizablePanelGroup } from "nsh/base";
+
+const outerHeight = signal(226);
+const topHeight = signal(0);
+const bottomHeight = signal(0);
+const resizedCount = signal(0);
+
+mount(() => (
+  <View style={{ width: 600, height: 600 }}>
+    <Button onPress={() => outerHeight.set(400)}>
+      <Text>Grow</Text>
+    </Button>
+    <View style={{ width: 400, height: outerHeight(), overflow: "hidden" }}>
+      <ResizablePanelGroup
+        axis="vertical"
+        style={{ flex: 1, gap: 6 }}
+        onResize={({ sizes }) => {
+          resizedCount.update((n) => n + 1);
+          topHeight.set(Math.round(sizes[0]));
+          bottomHeight.set(Math.round(sizes[1]));
+        }}
+      >
+        <ResizablePanel minSize={120}>
+          <Text>Top</Text>
+        </ResizablePanel>
+        <ResizablePanel minSize={120}>
+          <Text>Bottom</Text>
+        </ResizablePanel>
+      </ResizablePanelGroup>
+    </View>
+    <Text>{`Sizes ${topHeight()} ${bottomHeight()} count=${resizedCount()}`}</Text>
+  </View>
+));
+"#;
+    let (engine, rx) = start_with(
+        app,
+        Environment {
+            os: Os::MacOs,
+            window: nsh_core::Size::new(
+                nsh_core::geometry::px(600.0),
+                nsh_core::geometry::px(600.0),
+            ),
+            ..Environment::default()
+        },
+        None,
+        None,
+    );
+    let mut batches = until(&rx, |b| shows(b, "Sizes 0 0 count=0"));
+    batches.extend(crate::components::settle(&rx));
+
+    // At 226px with 6px gap (220px available) and two minSize=120 panels,
+    // min_scale pins both panels at exactly 110px with 0px slack.
+    let (_handle, cramped_frame, path) = find_divider(&batches, Axis::Vertical);
+    let start_x = cramped_frame.origin.x.0 + 100.0;
+    let start_y = cramped_frame.origin.y.0 + 4.0;
+    engine.control().dispatch_event(
+        nsh_core::ROOT_ID,
+        EventKind::Touch,
+        touch_on(&path, TouchPhase::Start, start_x, start_y, 0.0),
+    );
+    engine.control().dispatch_event(
+        nsh_core::ROOT_ID,
+        EventKind::Touch,
+        touch_on(&path, TouchPhase::Move, start_x, start_y + 40.0, 16.0),
+    );
+    engine.control().dispatch_event(
+        nsh_core::ROOT_ID,
+        EventKind::Touch,
+        touch_on(&path, TouchPhase::End, start_x, start_y + 40.0, 32.0),
+    );
+    let cramped_drag = crate::components::settle(&rx);
+    assert!(
+        !has_text_containing(&cramped_drag, "count=1"),
+        "cramped group should have zero slack to resize"
+    );
+
+    // Growing the container back above sum(minSize) + gap restores draggability.
+    let grow_btn = find_button_by_label(&batches, "Grow").expect("Grow button");
+    engine
+        .control()
+        .dispatch_event(grow_btn, EventKind::Press, EventPayload::None);
+    let grown = crate::components::settle(&rx);
+    batches.extend(grown);
+    let (_handle, grown_frame, path) = find_divider(&batches, Axis::Vertical);
+    let start_x = grown_frame.origin.x.0 + 100.0;
+    let start_y = grown_frame.origin.y.0 + 4.0;
+    engine.control().dispatch_event(
+        nsh_core::ROOT_ID,
+        EventKind::Touch,
+        touch_on(&path, TouchPhase::Start, start_x, start_y, 100.0),
+    );
+    engine.control().dispatch_event(
+        nsh_core::ROOT_ID,
+        EventKind::Touch,
+        touch_on(&path, TouchPhase::Move, start_x, start_y + 50.0, 116.0),
+    );
+    engine.control().dispatch_event(
+        nsh_core::ROOT_ID,
+        EventKind::Touch,
+        touch_on(&path, TouchPhase::End, start_x, start_y + 50.0, 132.0),
+    );
+    let drag_after_grow = crate::components::settle(&rx);
+    assert!(
+        has_text_containing(&drag_after_grow, "count=1"),
+        "inner handle should resize again after container grows past minSize sum: {:?}",
+        collect_stats(&drag_after_grow)
+    );
+    let all: Vec<_> = batches.into_iter().chain(drag_after_grow).collect();
+    let top_frame = find_panel_frame_near_text(&all, "Top").expect("Top panel frame");
+    assert!(
+        top_frame.size.height.0 > 200.0,
+        "expected Top panel to grow past half height after +50 drag, got {top_frame:?}"
+    );
+}
+
+#[test]
+fn external_container_resize_releases_live_resize_freeze() {
+    use nsh_core::{TouchPhase, geometry::Axis};
+    let app = r#"import { mount, Scroll, Text, View } from "nsh";
+import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
+
+const PARAS = Array.from(
+  { length: 30 },
+  (_, i) => `Paragraph ${i + 1}: Wrapping long text inside a scrolled pane to verify live resize cleanup on external container resize.`,
+);
+
+mount(() => (
+  <View class="w-full h-[700px] overflow-hidden">
+    <ResizablePanelGroup axis="horizontal" class="size-full">
+      <ResizablePanel size={300} minSize={120}>
+        <Scroll style={{ flex: 1 }}>
+          <View style={{ padding: 8, gap: 6 }}>
+            <Text>LeftPane</Text>
+            {PARAS.map((p) => (
+              <Text style={{ fontSize: 12 }}>{p}</Text>
+            ))}
+          </View>
+        </Scroll>
+      </ResizablePanel>
+      <ResizablePanel minSize={120}>
+        <Scroll style={{ flex: 1 }}>
+          <View style={{ padding: 8, gap: 6 }}>
+            <Text>RightPane</Text>
+            {PARAS.map((p) => (
+              <Text style={{ fontSize: 12 }}>{p}</Text>
+            ))}
+          </View>
+        </Scroll>
+      </ResizablePanel>
+    </ResizablePanelGroup>
+  </View>
+));
+"#;
+    let mut config = crate::components::app_config(
+        app,
+        Environment {
+            os: Os::Ios,
+            window: nsh_core::Size::new(
+                nsh_core::geometry::px(1000.0),
+                nsh_core::geometry::px(700.0),
+            ),
+            ..Environment::default()
+        },
+        None,
+        None,
+    );
+    config.viewport = nsh_core::Size::new(
+        nsh_core::geometry::px(1000.0),
+        nsh_core::geometry::px(700.0),
+    );
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let engine = nsh_engine::Engine::start(
+        config,
+        || nsh_core::ApproxTextEngine,
+        crate::ChannelSink(tx),
+    )
+    .unwrap();
+    let mut initial = until(&rx, |b| shows(b, "RightPane"));
+    initial.extend(crate::components::settle(&rx));
+    let (_handle, frame, path) = find_divider(&initial, Axis::Horizontal);
+    let start_x = frame.origin.x.0 + 4.0;
+    let start_y = frame.origin.y.0 + 100.0;
+
+    // Begin a drag and move so live_resize becomes active and scroll children freeze.
+    engine.control().dispatch_event(
+        nsh_core::ROOT_ID,
+        EventKind::Touch,
+        touch_on(&path, TouchPhase::Start, start_x, start_y, 0.0),
+    );
+    engine.control().dispatch_event(
+        nsh_core::ROOT_ID,
+        EventKind::Touch,
+        touch_on(&path, TouchPhase::Move, start_x + 40.0, start_y, 16.0),
+    );
+    let drag_batches = crate::components::settle(&rx);
+    let drag_stats = collect_stats(&drag_batches);
+    assert!(drag_stats.frame_items > 0, "drag moved frames");
+    assert_eq!(
+        drag_stats.text_items, 0,
+        "scroll text should stay frozen during active drag: {drag_stats:?}"
+    );
+
+    // Interrupt the drag externally via a window/container main-axis resize before TouchPhase::End.
+    engine.control().resize(nsh_core::Size::new(
+        nsh_core::geometry::px(820.0),
+        nsh_core::geometry::px(700.0),
+    ));
+    let interrupted_batches = crate::components::settle(&rx);
+    let interrupted_stats = collect_stats(&interrupted_batches);
+    assert!(
+        interrupted_stats.text_items > 0,
+        "expected external container resize to release live_resize and settle scroll text: {interrupted_stats:?}"
+    );
+
+    // A subsequent TouchPhase::End after external interruption must be a safe no-op.
+    engine.control().dispatch_event(
+        nsh_core::ROOT_ID,
+        EventKind::Touch,
+        touch_on(&path, TouchPhase::End, start_x + 40.0, start_y, 64.0),
+    );
+    let _ = crate::components::settle(&rx);
+
+    // A fresh drag after interruption should still freeze and settle cleanly.
+    let mut all = initial;
+    all.extend(drag_batches);
+    all.extend(interrupted_batches);
+    let (_handle, frame2, path2) = find_divider(&all, Axis::Horizontal);
+    let x2 = frame2.origin.x.0 + 4.0;
+    let y2 = frame2.origin.y.0 + 100.0;
+    engine.control().dispatch_event(
+        nsh_core::ROOT_ID,
+        EventKind::Touch,
+        touch_on(&path2, TouchPhase::Start, x2, y2, 100.0),
+    );
+    engine.control().dispatch_event(
+        nsh_core::ROOT_ID,
+        EventKind::Touch,
+        touch_on(&path2, TouchPhase::Move, x2 + 30.0, y2, 116.0),
+    );
+    let drag2_batches = crate::components::settle(&rx);
+    let drag2_stats = collect_stats(&drag2_batches);
+    assert!(drag2_stats.frame_items > 0, "second drag moved frames");
+    assert_eq!(
+        drag2_stats.text_items, 0,
+        "second drag should still freeze scroll text: {drag2_stats:?}"
+    );
+    engine.control().dispatch_event(
+        nsh_core::ROOT_ID,
+        EventKind::Touch,
+        touch_on(&path2, TouchPhase::End, x2 + 30.0, y2, 132.0),
+    );
+    let end2_batches = crate::components::settle(&rx);
+    assert!(
+        collect_stats(&end2_batches).text_items > 0,
+        "second drag should settle scroll text on TouchPhase::End"
+    );
+}
