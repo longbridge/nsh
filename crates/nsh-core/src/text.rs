@@ -3433,56 +3433,6 @@ pub fn font_family(data: &[u8]) -> Result<String, String> {
         .ok_or_else(|| "the font has no family name".to_owned())
 }
 
-/// Which of its family's faces a font is, as CSS's `@font-face` has to say
-/// it for the browser to choose between them.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FontFace {
-    /// The weights it covers: its `wght` axis for a variable font, else its
-    /// one OS/2 weight (400 without the table) twice. A single weight pins a
-    /// variable font's axis, so every weight would draw at the default
-    /// instance.
-    pub weight: (u16, u16),
-    /// OS/2 says so, or the `post` italic angle is not 0.
-    pub italic: bool,
-}
-
-impl FontFace {
-    /// That of the font file `data`, a WOFF or WOFF2 one's of the font it
-    /// holds.
-    pub fn read(data: &[u8]) -> Result<Self, String> {
-        let data = font_data(data)?;
-        let font = parse_font(&data).map_err(|e| format!("not a font: {e}"))?;
-        Ok(Self::of(&font))
-    }
-
-    /// That of `font`.
-    pub fn of(font: &skrifa::FontRef<'_>) -> Self {
-        use skrifa::{
-            MetadataProvider as _,
-            raw::{TableProvider as _, tables::os2::SelectionFlags},
-        };
-        let os2 = font.os2();
-        let weight = os2.as_ref().map_or(400, |os2| os2.us_weight_class());
-        let axis = font
-            .axes()
-            .iter()
-            .find(|a| a.tag() == skrifa::Tag::new(b"wght"))
-            .map(|a| {
-                let end = |v: f32| v.round().clamp(1.0, 1000.0) as u16;
-                (end(a.min_value()), end(a.max_value()))
-            })
-            .filter(|(lo, hi)| lo < hi);
-        Self {
-            weight: axis.unwrap_or((weight, weight)),
-            italic: os2.is_ok_and(|os2| os2.fs_selection().contains(SelectionFlags::ITALIC))
-                || font
-                    .post()
-                    .is_ok_and(|post| post.italic_angle() != skrifa::raw::types::Fixed::ZERO),
-        }
-    }
-}
-
 /// `data`'s first font, if it has the tables every font does.
 fn parse_font(data: &[u8]) -> Result<skrifa::FontRef<'_>, String> {
     use skrifa::raw::TableProvider as _;

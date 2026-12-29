@@ -247,7 +247,7 @@ pub use crate::{
     },
     text::{
         ATTACHMENT_CHAR, Affinity, ApproxTextEngine, AttachmentAlignments, AttachmentCopyText,
-        AttributedText, BackgroundBox, FontExtent, FontFace, LinePiece, LinkHref, PrepareRequest,
+        AttributedText, BackgroundBox, FontExtent, LinePiece, LinkHref, PrepareRequest,
         ResolvedTextStyle, SpanTestId, TextAttachment, TextBackground, TextEngine, TextGeometry,
         TextLayout, TextLine, TextLink, TextOptions, TextPosition, TextSpan, font_data,
         font_family, keep_font,

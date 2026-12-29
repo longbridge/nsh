@@ -960,7 +960,7 @@ fn say(s: &str) {
         let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
         let run = crate::web::BindgenRun::next_to(&out.join("nsh.wasm"), version.clone()).unwrap();
         let (published, published_glue) =
-            crate::web::link(&linkable, &keep, &[gate], Some(&run), None).unwrap();
+            crate::web::link(&linkable, &keep, &[gate], Some(&run)).unwrap();
         let published_glue = published_glue.expect("a glue");
         assert_eq!(published_glue, out.join("nsh-main-bindgen.js"));
         let [side] = &published.sides[..] else {

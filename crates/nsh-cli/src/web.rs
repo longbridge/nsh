@@ -39,7 +39,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context as _, anyhow, bail};
+use anyhow::{Context as _, bail};
 use nsh_core::element::description::{ExportKind, PartDescription, SetDescription};
 use sha2::{Digest as _, Sha256};
 
@@ -201,10 +201,10 @@ pub(crate) fn package(
             && (plan.main.iter().any(|g| g == EMOJI_GATE) || plan.lazy().contains(&EMOJI_GATE));
         let (split, glue) = if shared {
             let (keep, lazy) = shared_split(&exports);
-            link(&linkable, &keep, &lazy, bindgen.as_ref(), options.symbols)?
+            link(&linkable, &keep, &lazy, bindgen.as_ref())?
         } else {
             let app = app_split(built, &plan, &linkable, &exports)?;
-            link_app(&linkable, app, bindgen.as_ref(), options.symbols)?
+            link_app(&linkable, app, bindgen.as_ref())?
         };
         for side in &split.sides {
             let file = side_file_name(&side.gates);
@@ -281,14 +281,9 @@ pub(crate) fn package(
     } = modules;
     let mut assets = serde_json::Map::new();
     let mut fonts = Vec::new();
-    let mut lazy_fonts = serde_json::Map::new();
     let mut publish_asset = |path: String, bytes: &[u8]| -> anyhow::Result<()> {
         let url = site.add(&format!("assets/{path}"), bytes)?;
         if is_font(&path) {
-            if is_lazy_font(&path, &config.web.lazy_fonts) {
-                let face = font_face(bytes).map_err(|e| anyhow!("{path}: {e}"))?;
-                lazy_fonts.insert(path.clone(), face);
-            }
             fonts.push(path.clone());
         }
         assets.insert(path, url.into());
@@ -321,7 +316,6 @@ pub(crate) fn package(
         Some(icon) => Icons::write(&site, icon)?,
         None => Icons::default(),
     };
-    fonts.retain(|font| !lazy_fonts.contains_key(font));
     let (fonts, chunk_fonts) = font_loads(&fonts, &built.code, &built.chunks);
     let appearance = Appearance::of(config);
     fs::write(
@@ -350,9 +344,6 @@ pub(crate) fn package(
     }
     if !locales.is_empty() {
         app["locales"] = locales.into();
-    }
-    if !lazy_fonts.is_empty() {
-        app["lazyFonts"] = lazy_fonts.into();
     }
     if let Some(glue) = &glue {
         app["glue"] = glue.as_str().into();
@@ -610,14 +601,13 @@ fn link_app(
     linkable: &[u8],
     app: AppSplit<'_>,
     bindgen: Option<&BindgenRun>,
-    symbols: Option<&Path>,
 ) -> anyhow::Result<(prune::split::Split, Option<PathBuf>)> {
     let AppSplit {
         mut keep,
         mut lazy,
         with_shaders,
     } = app;
-    let (mut split, glue) = link(linkable, &keep, &lazy, bindgen, symbols)?;
+    let (mut split, glue) = link(linkable, &keep, &lazy, bindgen)?;
     let has_side = |gate: &str| split.sides.iter().any(|s| s.gate.as_deref() == Some(gate));
     if with_shaders.is_empty() || !has_side(SHADER_GATE) {
         return Ok((split, glue));
@@ -625,7 +615,7 @@ fn link_app(
     if !with_shaders.iter().all(|gate| has_side(gate)) {
         lazy.retain(|gate| *gate != SHADER_GATE);
         keep.push(SHADER_GATE);
-        return link(linkable, &keep, &lazy, bindgen, symbols);
+        return link(linkable, &keep, &lazy, bindgen);
     }
     for side in &mut split.sides {
         if side
@@ -814,13 +804,9 @@ pub(crate) fn link(
     keep: &[&str],
     lazy: &[&str],
     bindgen: Option<&BindgenRun>,
-    symbols: Option<&Path>,
 ) -> anyhow::Result<(prune::split::Split, Option<PathBuf>)> {
     let mut split = split::split(linkable, keep, lazy, bindgen.is_some())?;
     let Some(run) = bindgen else {
-        if symbols.is_some() {
-            bail!("--symbols needs a runtime with wasm-bindgen glue");
-        }
         return Ok((split, None));
     };
     let input = run.out.join(format!("{}-split.wasm", run.name));
@@ -832,10 +818,6 @@ pub(crate) fn link(
     let processed = fs::read(&output).with_context(|| format!("read {}", output.display()));
     let main = processed.and_then(|processed| {
         split::check_processed(&split.main, &processed)?;
-        if let Some(path) = symbols {
-            fs::write(path, prune::symbols(&processed)?)
-                .with_context(|| format!("write {}", path.display()))?;
-        }
         prune::unlinked(&processed)
     });
     match main {
@@ -2681,29 +2663,6 @@ fn url_path(path: &str) -> String {
     out
 }
 
-/// Whether nsh.json `web.lazyFonts` lists the font at `path`, itself or a
-/// directory it is in.
-fn is_lazy_font(path: &str, lazy: &[String]) -> bool {
-    lazy.iter().any(|entry| {
-        let entry = entry.trim_start_matches("./");
-        path == entry || (entry.ends_with('/') && path.starts_with(entry))
-    })
-}
-
-/// The `FontFace` descriptors of the font file `data`: the browser chooses
-/// between the files of a family by them before it has any.
-fn font_face(data: &[u8]) -> Result<serde_json::Value, String> {
-    let face = nsh_core::FontFace::read(data)?;
-    let (lightest, boldest) = face.weight;
-    let weight = if lightest < boldest {
-        format!("{lightest} {boldest}")
-    } else {
-        lightest.to_string()
-    };
-    let style = if face.italic { "italic" } else { "normal" };
-    Ok(serde_json::json!({ "weight": weight, "style": style }))
-}
-
 /// When the page fetches each font (`fonts`, paths): those only chunks
 /// register (`font("asset:/<path>")` in their code, as the bundler writes
 /// font imports) come with the chunk that needs them, by chunk id; the
@@ -3158,49 +3117,6 @@ mod tests {
     use nsh_core::element::Registry;
 
     use super::*;
-
-    #[test]
-    fn lazy_fonts_are_files_or_directories() {
-        let lazy = ["fonts/samples/".to_owned(), "./fonts/Brand.ttf".to_owned()];
-        assert!(is_lazy_font("fonts/samples/Fira.ttf", &lazy));
-        assert!(is_lazy_font("fonts/Brand.ttf", &lazy));
-        assert!(!is_lazy_font("fonts/samples-ui/Fira.ttf", &lazy));
-        assert!(!is_lazy_font("fonts/Body.ttf", &lazy));
-    }
-
-    /// The files of one family differ in weight and style only: the browser
-    /// chooses between them by what the page says of each.
-    #[test]
-    fn a_lazy_font_says_its_weight_and_style() {
-        let regular =
-            include_bytes!("../../nsh-platform-windows/tests/fonts/Inter-Regular-Subset.ttf");
-        // The font with another OS/2 weight class and italic flag.
-        let face = |weight: u16, italic: bool| {
-            let mut data = regular.to_vec();
-            let u16_at = |data: &[u8], at| u16::from_be_bytes([data[at], data[at + 1]]);
-            let tables = usize::from(u16_at(&data, 4));
-            let record = (0..tables)
-                .map(|i| 12 + 16 * i)
-                .find(|&at| data[at..at + 4] == *b"OS/2")
-                .unwrap();
-            let os2 =
-                u32::from_be_bytes(data[record + 8..record + 12].try_into().unwrap()) as usize;
-            data[os2 + 4..os2 + 6].copy_from_slice(&weight.to_be_bytes());
-            let selection = (u16_at(&data, os2 + 62) & !1) | u16::from(italic);
-            data[os2 + 62..os2 + 64].copy_from_slice(&selection.to_be_bytes());
-            font_face(&data).unwrap()
-        };
-        let says =
-            |weight: &str, style: &str| serde_json::json!({ "weight": weight, "style": style });
-        assert_eq!(font_face(regular).unwrap(), says("400", "normal"));
-        assert_eq!(face(700, false), says("700", "normal"));
-        assert_eq!(face(400, true), says("400", "italic"));
-        assert_eq!(face(700, true), says("700", "italic"));
-        // A variable font covers its axis.
-        let variable = include_bytes!("../../../examples/gallery/fonts/RobotoFlex-Subset.ttf");
-        assert_eq!(font_face(variable).unwrap(), says("400 700", "normal"));
-        assert!(font_face(b"not a font").is_err());
-    }
 
     #[test]
     fn a_language_is_published_with_the_texts_it_falls_back_to() {
@@ -3828,7 +3744,7 @@ mod tests {
         ]);
         let exports = prune::exports(&wasm).unwrap();
         let app = app_split(&tsx, &plan, &wasm, &exports).unwrap();
-        let (split, _) = link_app(&wasm, app, None, None).unwrap();
+        let (split, _) = link_app(&wasm, app, None).unwrap();
         let main = prune::exports(&split.main).unwrap();
         let has = |name: &str| main.iter().any(|e| e == name);
         assert!(has(&gate("Main")) && has(APP_PARTS_GATE));
@@ -3939,7 +3855,7 @@ mod tests {
                 lazy: vec![NAMED, LATER, SHADER_GATE],
                 with_shaders: vec![NAMED, LATER],
             };
-            let (split, _) = link_app(&wasm, app, None, None).unwrap();
+            let (split, _) = link_app(&wasm, app, None).unwrap();
             let main = prune::exports(&split.main).unwrap();
             // The page runs both gates before the app starts.
             assert_eq!(main.iter().any(|e| e == NAMED), reached);

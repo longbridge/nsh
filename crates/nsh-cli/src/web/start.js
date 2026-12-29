@@ -131,8 +131,6 @@ try {
       data: app.data,
       sides: app.sides,
       locales,
-      // nsh.json `web.lazyFonts`: downloaded when text first shows in them.
-      lazyFonts: app.lazyFonts,
       // A side module the head's script requested (the entry's).
       prefetched: (url) => (requested.has(url) ? take(url) : undefined),
       // nsh.json `web.history`; without it the player's default.

@@ -245,9 +245,6 @@ build to the same file) and takes `nsh.js` from the crate.
   the runtime's own images (`image_bytes`, `svgInColor`, `Clipboard.readImage`) are `blob:` / `data:` URLs, so the
   policy `nsh package` prints adds `img-src 'self' blob: data:`;
   transitive entry fonts load before startup and dynamic imports prepare the requested chunk's font dependencies.
-  Fonts `nsh.json` `web.lazyFonts` lists (`web::is_lazy_font`) are neither: `app.lazyFonts` has the weight and style of
-  each (`web::font_face`), `player.lazyFont` adds it as a `FontFace` with a URL, which the browser downloads when text
-  first shows in that face, and text is measured again then.
   The browser loads static dependencies, module cycles and dynamic chunks itself. No bytecode or hardening
   bytecode ships in a browser package. An app with a Rust crate of
   its own gets a runtime of its own ("Apps with Rust components"). `--run` serves the directory with `nsh_dev::SiteServer` (the cache headers a CDN should send) and

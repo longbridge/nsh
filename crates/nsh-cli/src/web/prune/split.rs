@@ -934,28 +934,13 @@ fn data_section(segments: &[(u32, Vec<u8>)]) -> Vec<u8> {
     section
 }
 
-/// A `name` custom section of the functions' names `funcs` (subsection 1,
-/// sorted by index) and the globals' (subsection 7) of `section`, the
-/// module's own one, which the main module keeps as they are.
-fn name_section(section: Option<&[u8]>, funcs: &[(u32, &str)]) -> anyhow::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    put_name(&mut out, "name");
-    if !funcs.is_empty() {
-        let mut contents = Vec::new();
-        put_uleb(&mut contents, funcs.len() as u64);
-        for (func, name) in funcs {
-            put_uleb(&mut contents, (*func).into());
-            put_name(&mut contents, name);
-        }
-        out.push(1);
-        put_uleb(&mut out, contents.len() as u64);
-        out.extend_from_slice(&contents);
-    }
-    let Some(section) = section else {
-        return Ok(out);
-    };
+/// The `name` custom section `section` (its contents) with only its
+/// globals' names (subsection 7), which the main module keeps as they are.
+fn global_names(section: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut reader = wasmparser::BinaryReader::new(section, 0);
-    reader.read_string()?;
+    let mut out = Vec::new();
+    let name = reader.read_string()?;
+    put_name(&mut out, name);
     while !reader.eof() {
         let id = reader.read_u8()?;
         let size = reader.read_var_u32()? as usize;
@@ -1026,20 +1011,18 @@ fn write_main(
     }
     let mut out = Vec::with_capacity(module.wasm.len() / 2);
     out.extend_from_slice(&module.wasm[..8]);
-    let mut globals = None;
     for (id, range, name) in &module.sections {
         let mut section = Vec::new();
         match id {
             // What wasm-bindgen reads: the features the module was built
             // with (it uses externrefs when it has reference types), and
             // the globals' names (it finds the stack pointer by its name).
-            // The functions' names are added below.
+            // The functions' names no longer match their indices.
             0 if bindgen && *name == "target_features" => {
                 section.extend_from_slice(&module.wasm[range.clone()]);
             }
             0 if bindgen && *name == "name" => {
-                globals = Some(&module.wasm[range.clone()]);
-                continue;
+                section = global_names(&module.wasm[range.clone()])?;
             }
             0 if dropped_custom(name) => continue,
             3 => {
@@ -1123,20 +1106,6 @@ fn write_main(
             _ => section.extend_from_slice(&module.wasm[range.clone()]),
         }
         put_section(&mut out, *id, &section);
-    }
-    // The functions' names, the symbol table's by their new indices, reach
-    // wasm-bindgen's output: the package's symbols (`prune::symbols`). They
-    // are dropped with this section from what it publishes.
-    if bindgen {
-        let mut names: Vec<(u32, &str)> = module
-            .func_names
-            .iter()
-            .filter(|(func, _)| remap[*func as usize] != u32::MAX)
-            .map(|&(func, name)| (remap[func as usize], name))
-            .collect();
-        names.sort_unstable();
-        names.dedup_by_key(|(func, _)| *func);
-        put_section(&mut out, 0, &name_section(globals, &names)?);
     }
     Ok(out)
 }

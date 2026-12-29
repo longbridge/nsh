@@ -32,12 +32,9 @@
 // by default `nsh-<name>.bin` next to this file), `prepareChunk(id)` (a
 // promise for what chunk `id` needs once it
 // runs, such as fonts for `readAsset`; awaited with the chunk's download),
-// `lazyFonts` (the imported fonts the browser downloads when text first shows
-// in them, not before the app starts: by path, the `weight` and `style` of
-// each, as `FontFace` takes them), `locales` (the translations of a bundle
-// that has none itself, a file per language: `tables`, those the page fetched
-// already, `load(tag)`, a promise of another one, and `chosen(tag)`, told what
-// `setLocale` set),
+// `locales` (the translations of a bundle that has none itself, a file per
+// language: `tables`, those the page fetched already, `load(tag)`, a promise
+// of another one, and `chosen(tag)`, told what `setLocale` set),
 // `prefetched(url)` (a response promise the page already requested for a
 // side module's `url`, taken instead of fetching it again, or undefined),
 // `dark`, `idiom` ("phone", "pad" or "desktop" instead of the one the
@@ -3912,21 +3909,6 @@ class Player {
       });
     };
     settle();
-  }
-
-  /**
-   * Whether the page fetches the font at `uri` when text first shows in it
-   * (`options.lazyFonts`), not before the app starts: the browser downloads
-   * it then, and text is measured again once it is there.
-   */
-  lazyFont(uri, family) {
-    const path = uri.replace(/^asset:\/+/, ""), fonts = this.options.lazyFonts;
-    if (!fonts || !Object.hasOwn(fonts, path)) return false;
-    const { weight, style } = fonts[path];
-    const face = new FontFace(family, `url(${JSON.stringify(this.asset(uri))})`, { weight, style, display: "swap" });
-    document.fonts.add(face);
-    face.loaded.then(() => this.fontLoading(Promise.resolve()), (err) => console.warn("[nsh] font failed to load:", err));
-    return true;
   }
 
   // Running -------------------------------------------------------------

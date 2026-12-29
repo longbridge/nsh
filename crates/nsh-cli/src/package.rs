@@ -1571,11 +1571,6 @@ pub(crate) struct WebConfig {
     /// dev server's; by default only where the app is the whole page, not
     /// in an iframe.
     pub(crate) history: Option<bool>,
-    /// Imported fonts the page does not wait for: files, or directories
-    /// ending in `/`, relative to `nsh.json`. Each is downloaded when text
-    /// first shows in it.
-    #[serde(default)]
-    pub(crate) lazy_fonts: Vec<String>,
 }
 
 /// Options of `nsh package`.
@@ -1618,8 +1613,6 @@ pub(crate) struct PackageOptions<'a> {
     pub(crate) asset_url: Option<&'a str>,
     /// The web: package the shared runtime (`--shared-runtime`).
     pub(crate) shared_runtime: bool,
-    /// The web: where to write the runtime's function names (`--symbols`).
-    pub(crate) symbols: Option<&'a Path>,
     /// A development build for `nsh run`. Android: the APK is debuggable,
     /// so `AppActivity` takes the environment `nsh run` passes it.
     pub(crate) development: bool,
@@ -5882,7 +5875,6 @@ pub(crate) mod tests {
                 device: None,
                 asset_url: None,
                 shared_runtime: false,
-                symbols: None,
                 development: false,
             })
             .unwrap_err();
@@ -5925,7 +5917,6 @@ pub(crate) mod tests {
             device: None,
             asset_url: None,
             shared_runtime: false,
-            symbols: None,
             development: false,
         };
         let error = |options| package(options).unwrap_err().to_string();
@@ -6014,7 +6005,6 @@ pub(crate) mod tests {
             device: Some("emulator-5554"),
             asset_url: None,
             shared_runtime: false,
-            symbols: None,
             development: false,
         };
         for target in [
@@ -8913,7 +8903,6 @@ pub(crate) mod tests {
             device: None,
             asset_url: None,
             shared_runtime: false,
-            symbols: None,
             development: false,
         };
         // Default packaging uses the prebuilt runtime / link kit for every target.

@@ -907,6 +907,27 @@ struct LineBox {
     above: f32,
 }
 
+/// The `font-weight` range a face covers: its `wght` axis for a variable
+/// font, else its one OS/2 weight. A single-value `FontFace` descriptor pins
+/// a variable font's `wght` axis, so every requested weight would draw at the
+/// default instance.
+fn weight_range(font: &skrifa::FontRef<'_>) -> (u16, u16) {
+    use skrifa::MetadataProvider as _;
+    let weight = font_weight(font);
+    font.axes()
+        .iter()
+        .find(|a| a.tag() == skrifa::Tag::new(b"wght"))
+        .map(|a| {
+            let (lo, hi) = (
+                a.min_value().round().clamp(1.0, 1000.0),
+                a.max_value().round().clamp(1.0, 1000.0),
+            );
+            (lo as u16, hi as u16)
+        })
+        .filter(|(lo, hi)| lo < hi)
+        .unwrap_or((weight, weight))
+}
+
 #[cfg(test)]
 impl Prepared {
     /// Whether it was prepared as an edit of a recent text ([`Base`]).
@@ -2837,9 +2858,8 @@ impl TextEngine for WebTextEngine {
         let family = font_name(&font, skrifa::raw::types::NameId::TYPOGRAPHIC_FAMILY_NAME)
             .or_else(|| font_name(&font, skrifa::raw::types::NameId::FAMILY_NAME))
             .ok_or("the font has no family name")?;
-        let face = nsh_core::FontFace::of(&font);
-        let (min, max) = face.weight;
-        ffi::register_font(&family, data, min, max, face.italic);
+        let (min, max) = weight_range(&font);
+        ffi::register_font(&family, data, min, max, font_is_italic(&font));
         // Widths measured with a fallback font are stale now (and again
         // when the face finishes loading: `nsh_fonts_loaded`).
         self.clear_caches();
@@ -2895,6 +2915,23 @@ fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Opti
         })
         .find_map(|r| r.string(name.string_data()).ok())
         .map(|s| s.chars().collect())
+}
+
+/// A font's OS/2 weight class (400 without the table).
+fn font_weight(font: &skrifa::FontRef<'_>) -> u16 {
+    use skrifa::raw::TableProvider as _;
+    font.os2().map_or(400, |os2| os2.us_weight_class())
+}
+
+/// Whether a font is italic: OS/2 says so, or its `post` italic angle is
+/// not 0.
+fn font_is_italic(font: &skrifa::FontRef<'_>) -> bool {
+    use skrifa::raw::{TableProvider as _, tables::os2::SelectionFlags};
+    font.os2()
+        .is_ok_and(|os2| os2.fs_selection().contains(SelectionFlags::ITALIC))
+        || font
+            .post()
+            .is_ok_and(|post| post.italic_angle() != skrifa::raw::types::Fixed::ZERO)
 }
 
 #[cfg(test)]
