@@ -607,11 +607,7 @@ pub fn line_underlines(line: &CTLine) -> Vec<Option<RunUnderline>> {
             if thickness <= 0.0 {
                 thickness = underline_thickness(&font);
             }
-            let shift = attributes
-                .get(objc2_core_text::kCTBaselineOffsetAttributeName)
-                .and_then(|n| n.downcast::<objc2_core_foundation::CFNumber>().ok())
-                .and_then(|n| n.as_cgfloat())
-                .unwrap_or(0.0);
+            let shift = baseline_shift(attributes);
             let below = if offset.is_nan() {
                 underline_below(&font, thickness)
             } else {
@@ -1760,8 +1756,20 @@ unsafe fn line_bounds(line: &CTLine) -> (CGFloat, CGFloat, CGFloat) {
     (ascent, descent, leading)
 }
 
-/// The largest ascent, descent and leading of `line`'s runs: its fonts' own,
-/// also where a frame set `line` to a fixed `lineHeight`.
+/// How far a run with these attributes is raised above the baseline. A line's
+/// typographic bounds include it, a run's do not.
+fn baseline_shift(attributes: &CFDictionary<CFString, CFType>) -> CGFloat {
+    // SAFETY: an immutable CoreText key.
+    attributes
+        .get(unsafe { objc2_core_text::kCTBaselineOffsetAttributeName })
+        .and_then(|n| n.downcast::<objc2_core_foundation::CFNumber>().ok())
+        .and_then(|n| n.as_cgfloat())
+        .unwrap_or(0.0)
+}
+
+/// How far `line`'s runs reach above and below its baseline, and their largest
+/// leading: by their fonts' own metrics, also where a frame set `line` to a
+/// fixed `lineHeight`.
 ///
 /// # Safety
 ///
@@ -1779,9 +1787,10 @@ unsafe fn run_bounds(line: &CTLine) -> (CGFloat, CGFloat, CGFloat) {
                 length: 0,
             };
             run.typographic_bounds(whole, &mut ascent, &mut descent, &mut leading);
+            let shift = baseline_shift(run.attributes().cast_unchecked());
             largest = (
-                largest.0.max(ascent),
-                largest.1.max(descent),
+                largest.0.max(ascent + shift),
+                largest.1.max(descent - shift),
                 largest.2.max(leading),
             );
         }
@@ -3997,6 +4006,60 @@ mod tests {
                     let growth = truncated_line_growth(&framesetter, source, &set, &shown, None);
                     assert_eq!(growth, (0.0, 0.0), "end_size={end_size} mode={mode:?}");
                 }
+            }
+        }
+    }
+
+    /// A raised word reaches less far below the baseline than its font, a
+    /// lowered one less far above: the end that a head ellipsis keeps can reach
+    /// further than the line it replaces.
+    #[test]
+    fn a_kept_end_reaches_past_a_shifted_start() {
+        use objc2_core_foundation::CFNumber;
+        use objc2_core_text::{CTLineTruncationType, kCTBaselineOffsetAttributeName};
+
+        let big = system_font_size_weight(40.0, 400);
+        let small = system_font_size_weight(17.0, 400);
+        for shift in [20.0, -30.0] {
+            let (attr, whole) = set_in("Shifted start, then a plain end", &small);
+            let start = CFRange {
+                location: 0,
+                length: 7,
+            };
+            let offset = CFNumber::new_cgfloat(shift);
+            // SAFETY: a valid attributed string, ranges and attributes.
+            unsafe {
+                let attributes: [(_, &CFType); 2] = [
+                    (kCTFontAttributeName, &big),
+                    (kCTBaselineOffsetAttributeName, &offset),
+                ];
+                for (key, value) in attributes {
+                    CFMutableAttributedString::set_attribute(
+                        Some(&attr),
+                        start,
+                        Some(key),
+                        Some(value),
+                    );
+                }
+                let source: &CFAttributedString = &attr;
+                let framesetter = CTFramesetter::with_attributed_string(source);
+                let typesetter = framesetter.typesetter();
+                let set = typesetter.line(start);
+                let token = ellipsis_token(source, whole.length - 1);
+                let shown = typesetter
+                    .line(whole)
+                    .truncated_line(100.0, CTLineTruncationType::Start, Some(&token))
+                    .expect("a truncated line");
+                let growth = truncated_line_growth(&framesetter, source, &set, &shown, None);
+                assert_eq!(
+                    growth,
+                    reference_truncated_line_growth(source, &set, &shown),
+                    "raised by {shift}"
+                );
+                assert!(
+                    growth.0.max(growth.1) > 3.0,
+                    "raised by {shift}: {growth:?}"
+                );
             }
         }
     }
