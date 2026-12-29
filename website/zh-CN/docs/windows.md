@@ -86,7 +86,7 @@ JRSoftware.InnoSetup`）会把它编译成 `.nsh\out\<Name>-setup.exe`。安装�
 `%LOCALAPPDATA%\Programs\<Name>`，添加开始菜单快捷方式（带应用 id，任务栏和通知都用它），并在“已安装的应用”中添加可卸载它的条目。
 它的 AppId 就是应用 id，所以新版本的安装程序会先关闭应用，再原地升级已安装的版本；升级和卸载都会保留应用的数据，只有 `nsh.json` `windows.removeOnUninstall` 列出的除外：它们是应用数据目录
 （`%APPDATA%\<id>`，或 `"dataDir"`）里的路径，卸载程序会删掉，比如应用解压或缓存在那里的文件
-（`"windows": { "removeOnUninstall": ["engine"] }`）。卸载程序会删除
+（`"windows": { "removeOnUninstall": ["engine"] }`）。卸载程序会把被卸载的这个副本的目录从用户的 `PATH` 中去掉，并删除
 应用的[登录项](../modules/nsh-desktop.md#登录时打开)，前提是它启动的正是被卸载的这个副本。卸载程序还会删除应用的通知注册（AppUserModelID，以及点通知时启动应用的类），设置里不再列出应用，点旧通知也不会去启动已删除的
 可执行文件；`nsh.json` 里用被卸载的这个副本打开的[链接](../modules/nsh.md#urlscheme)和文件类型（`schemes`、`fileTypes`）也会删除。应用正在运行时，卸载程序会像升级那样先关闭它：应用不能拖延或拒绝，所以要在进入后台（`lifecycle()`）或退出（`Application.on("quit")`）时保存好内容。
 用其他安装器（Velopack、MSIX 工具或自己的安装器）时，在卸载步骤里先关闭应用，再用 `--nsh-unregister` 运行它：它会删除通知注册、链接和文件类型，然后退出，不打开窗口。`nsh.json`
