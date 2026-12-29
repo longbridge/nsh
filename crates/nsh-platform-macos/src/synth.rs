@@ -456,6 +456,36 @@ fn menu_backspace(window: &NSWindow, flags: NSEventModifierFlags) -> Option<Reta
     NSEvent::eventWithCGEvent(&event).filter(|event| event.windowNumber() == number)
 }
 
+/// Resolve a test shortcut only after bindings and raw key capture. The
+/// system password editor bypasses the usual NSH input actions.
+pub(crate) fn secure_shortcut(surface: &Surface, event: &NSEvent) -> bool {
+    use nsh_core::keymap::Key;
+    use objc2::sel;
+
+    let flags = event.modifierFlags();
+    let m = crate::input::modifiers(flags);
+    if (m.holds_shortcut() || flags.contains(NSEventModifierFlags::Function))
+        && let Some(window) = event.window(surface.mtm)
+        && crate::window::root_in(surface, &window).is_some()
+        && let Some(responder) = crate::popup::focus_window(&window).firstResponder()
+    {
+        return crate::text_input::secure_clipboard(&responder, || {
+            let app = NSApplication::sharedApplication(surface.mtm);
+            if let Some(item) = app.mainMenu().and_then(|menu| menu_item(&menu, event)) {
+                return item.action();
+            }
+            // Fields also accept standard shortcuts without an Edit menu.
+            match crate::keymap::keystroke(event)?.key {
+                Key::Char('v') if m.cmd && !m.ctrl && (!m.alt || m.shift) => Some(sel!(paste:)),
+                Key::Char('c') if m.cmd && !m.ctrl && !m.alt && !m.shift => Some(sel!(copy:)),
+                Key::Char('x') if m.cmd && !m.ctrl && !m.alt && !m.shift => Some(sel!(cut:)),
+                _ => None,
+            }
+        });
+    }
+    false
+}
+
 /// Whether a key equivalent took the key-down `event`: a Command key's, of
 /// `window`'s views, else the main menu's item for it (any modifiers, as in
 /// the key window), in the order the application tries them. A menu's
@@ -493,7 +523,7 @@ fn key_equivalent(window: &NSWindow, app: &NSApplication, event: &NSEvent) -> bo
 /// the key window's responders, and with none every item looks disabled
 /// once the menu has been validated; an item nothing answers does nothing
 /// when sent, and one the app disabled has an action nothing answers.
-pub(crate) fn menu_item(menu: &NSMenu, event: &NSEvent) -> Option<Retained<NSMenuItem>> {
+fn menu_item(menu: &NSMenu, event: &NSEvent) -> Option<Retained<NSMenuItem>> {
     let flags =
         event.modifierFlags() & (key_equivalent_modifiers() | NSEventModifierFlags::Function);
     let key = event

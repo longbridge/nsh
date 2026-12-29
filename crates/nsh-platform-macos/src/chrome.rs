@@ -1259,12 +1259,13 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::PerformMenuRole(
             role @ (MenuRole::Copy | MenuRole::Cut | MenuRole::Paste),
         ) if surface.test_clipboard().is_some() => {
+            let action = role_action(*role);
             if let Some(window) = crate::window::key_window(surface)
                 && let Some(responder) = crate::popup::focus_window(&window).firstResponder()
-                && !crate::text_input::secure_clipboard(&responder, *role == MenuRole::Paste)
+                && !crate::text_input::secure_clipboard(&responder, || Some(action))
             {
                 // SAFETY: a standard editing action with no sender.
-                unsafe { responder.tryToPerform_with(role_action(*role), None) };
+                unsafe { responder.tryToPerform_with(action, None) };
             }
         }
         DesktopCommand::PerformMenuRole(role) => perform(*role),

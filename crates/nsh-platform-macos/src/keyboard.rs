@@ -184,45 +184,10 @@ pub(crate) fn key_down(surface: &Surface, event: &NSEvent) -> bool {
     if capture_key_down(surface, event) {
         return true;
     }
-    // Only the system password editor bypasses our NSTextView actions.
+    // Test-only fallback after application bindings and raw key capture.
     #[cfg(feature = "dev")]
-    if (crate::input::modifiers(event.modifierFlags()).holds_shortcut()
-        || event
-            .modifierFlags()
-            .contains(NSEventModifierFlags::Function))
-        && surface.test_clipboard().is_some()
-        && let Some(window) = event.window(surface.mtm)
-        && crate::window::root_in(surface, &window).is_some()
-        && let Some(responder) = crate::popup::focus_window(&window).firstResponder()
-        && responder
-            .downcast_ref::<NSView>()
-            .is_some_and(crate::text_input::secure_editor)
-    {
-        use nsh_core::keymap::Key;
-        use objc2::sel;
-        let app = objc2_app_kit::NSApplication::sharedApplication(surface.mtm);
-        let paste = if let Some(item) = app
-            .mainMenu()
-            .and_then(|menu| crate::synth::menu_item(&menu, event))
-        {
-            match item.action() {
-                Some(action) if action == sel!(paste:) => true,
-                Some(action) if action == sel!(copy:) || action == sel!(cut:) => false,
-                _ => return false,
-            }
-        } else {
-            // A field can still take standard editing keys without an Edit menu.
-            let Some(stroke) = crate::keymap::keystroke(event) else {
-                return false;
-            };
-            let m = stroke.modifiers;
-            match stroke.key {
-                Key::Char('v') if m.cmd && !m.ctrl && (!m.alt || m.shift) => true,
-                Key::Char('c' | 'x') if m.cmd && !m.ctrl && !m.alt && !m.shift => false,
-                _ => return false,
-            }
-        };
-        return crate::text_input::secure_clipboard(&responder, paste);
+    if surface.testing() {
+        return crate::synth::secure_shortcut(surface, event);
     }
     false
 }

@@ -2800,21 +2800,19 @@ fn copy_input(text_view: &NSTextView, surface: Option<Rc<Surface>>, cut: bool) -
 /// A test supplies both the reported event and the native insertion.
 fn native_paste(text_view: &NSTextView, cx: Option<Ctx>, plain: bool) -> bool {
     let Some(cx) = cx else { return true };
-    if let Some(clipboard) = cx.surface.upgrade().and_then(|s| s.test_clipboard()) {
-        paste_clipboard(text_view, &cx, &*clipboard, plain);
+    if test_paste_from_clipboard(text_view, &cx, plain) {
         return false;
     }
     cx.pasting(&NSPasteboard::generalPasteboard())
 }
 
-fn paste_clipboard(
-    text_view: &NSTextView,
-    cx: &Ctx,
-    clipboard: &dyn nsh_core::clipboard::ClipboardBackend,
-    plain: bool,
-) {
+/// A test owns the action even when the clipboard is empty or the field is read-only.
+fn test_paste_from_clipboard(text_view: &NSTextView, cx: &Ctx, plain: bool) -> bool {
+    let Some(clipboard) = cx.surface.upgrade().and_then(|s| s.test_clipboard()) else {
+        return false;
+    };
     if !text_view.isEditable() {
-        return;
+        return true;
     }
     let mut paste = nsh_core::PasteEvent::default();
     if let Some(item) = clipboard.item() {
@@ -2827,35 +2825,37 @@ fn paste_clipboard(
         && let Some((_, bytes)) = nsh_core::platform::clipboard::decode_data_uri(&image.url)
     {
         paste.files.push(nsh_core::PastedFile::image(bytes));
-    } else {
-        return;
     }
     if !paste.is_empty() {
         paste_from(text_view, cx, &paste);
     }
+    true
 }
 
 /// AppKit owns the password editor, so its actions bypass our NSTextView
 /// overrides. Keep Copy and Cut private and only insert the test's text.
 #[cfg(feature = "dev")]
-pub(crate) fn secure_clipboard(responder: &NSResponder, paste: bool) -> bool {
-    let Some(editor) = responder.downcast_ref::<NSTextView>() else {
-        return responder.downcast_ref::<SecureField>().is_some();
-    };
-    let Some(delegate) = editor.delegate() else {
-        return false;
-    };
-    let object: &AnyObject = ProtocolObject::as_ref(&*delegate);
-    let Some(field) = object.downcast_ref::<SecureField>() else {
-        return false;
-    };
-    if paste
-        && let Some(cx) = field.ivars().get()
-        && let Some(clipboard) = cx.surface.upgrade().and_then(|s| s.test_clipboard())
+pub(crate) fn secure_clipboard(
+    responder: &NSResponder,
+    action: impl FnOnce() -> Option<Sel>,
+) -> bool {
+    let editor = responder.downcast_ref::<NSTextView>();
+    if !editor.is_some_and(|e| secure_editor(e))
+        && responder.downcast_ref::<SecureField>().is_none()
     {
-        paste_clipboard(editor, cx, &*clipboard, true);
+        return false;
     }
-    true
+    // Avoid searching the menu for shortcuts outside secure fields.
+    let Some(action) = action() else { return false };
+    if action == sel!(paste:) {
+        if let Some(editor) = editor
+            && let Some(cx) = field_ctx(editor)
+        {
+            test_paste_from_clipboard(editor, &cx, true);
+        }
+        return true;
+    }
+    action == sel!(copy:) || action == sel!(cut:)
 }
 
 /// A Select All in `text_view`, an editor's keyboard sink ([`is_idle_sink`]):
@@ -3148,7 +3148,7 @@ fn field_ctx_of(object: &AnyObject) -> Option<Ctx> {
 }
 
 /// The input of the field `editor` edits (its delegate, while it edits).
-fn field_ctx(editor: &FieldEditor) -> Option<Ctx> {
+fn field_ctx(editor: &NSTextView) -> Option<Ctx> {
     let delegate = editor.delegate()?;
     let object: &AnyObject = ProtocolObject::as_ref(&*delegate);
     field_ctx_of(object)
@@ -3866,7 +3866,7 @@ fn focus_pressed(text: &NSTextView) {
     }
 }
 
-pub(crate) fn secure_editor(view: &NSView) -> bool {
+fn secure_editor(view: &NSView) -> bool {
     view.downcast_ref::<NSTextView>()
         .and_then(|text| text.delegate())
         .is_some_and(|delegate| {
@@ -6946,12 +6946,9 @@ pub(crate) fn paste(view: &NshView) {
         return;
     };
     #[cfg(feature = "dev")]
-    if input
-        .cx
-        .surface
-        .upgrade()
-        .is_some_and(|s| s.test_clipboard().is_some())
-        && secure_clipboard(&editor, true)
+    if let Some(text) = editor.downcast_ref::<NSTextView>()
+        && secure_editor(text)
+        && test_paste_from_clipboard(text, &input.cx, true)
     {
         return;
     }
