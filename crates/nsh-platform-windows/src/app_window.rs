@@ -1811,6 +1811,16 @@ pub(crate) fn enter(surface: &Surface, id: NodeId) -> Option<InputRoot<'_>> {
     Some(InputRoot { surface, outer })
 }
 
+/// [`enter`] for window `id`, the main one too: the input then goes to
+/// its views wherever it went before. `None` when the window is gone.
+pub(crate) fn enter_any(surface: &Surface, id: NodeId) -> Option<InputRoot<'_>> {
+    if id == ROOT_ID {
+        let outer = surface.input_root.replace(None);
+        return Some(InputRoot { surface, outer });
+    }
+    enter(surface, id)
+}
+
 /// Restores the surface's input root when dropped ([`enter`]).
 pub(crate) struct InputRoot<'a> {
     surface: &'a Surface,
