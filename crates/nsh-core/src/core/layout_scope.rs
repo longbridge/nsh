@@ -59,14 +59,12 @@ impl<M: TextEngine> Core<M> {
     /// Node `id`'s change animates the frames it moves in the next commit
     /// with `transition`.
     pub(super) fn scope_layout_animation(&mut self, id: NodeId, transition: LayoutTransition) {
-        self.expect_layout_animation();
         self.scoped_layout.push((id, transition, false));
     }
 
     /// Node `id`'s own frame (and its subtree's) animates in the next
     /// commit with `transition`, and nothing it moves.
     pub(super) fn scope_frame_animation(&mut self, id: NodeId, transition: LayoutTransition) {
-        self.expect_layout_animation();
         self.scoped_layout.push((id, transition, true));
     }
 
@@ -88,48 +86,26 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The ops about to be applied animate a layout
-    /// ([`crate::TakenOps::animates_layout`]), maybe after what they insert.
-    #[doc(hidden)]
-    pub fn expect_layout_animation(&self) {
-        self.components.executor.layout_asked.set(true);
-    }
-
-    /// Node `key`, in no native view, is about to be put in one: noted
-    /// when it has a view already and this commit has a layout animation,
-    /// waiting or still in line.
-    #[inline]
-    pub(super) fn note_put_back(&mut self, key: Key) {
-        if self.components.executor.layout_asked.get() {
-            self.note_put_back_animated(key);
-        }
-    }
-
-    /// Out of line: every insert goes through [`Self::note_put_back`].
-    #[cold]
-    #[inline(never)]
-    fn note_put_back_animated(&mut self, key: Key) {
-        if self.nodes[key as usize].created {
-            self.put_back.push(key);
-        }
-    }
-
     /// Takes the nodes put back into the tree in this commit, sorted: those
     /// noted, but the ones that showed until it (it took them out and
     /// inserted them elsewhere), which move from where they were.
     fn take_put_back(&mut self) -> Vec<Key> {
-        let mut put_back = std::mem::take(&mut self.put_back);
-        if put_back.is_empty() {
-            return put_back;
+        if self.put_back.is_empty() {
+            return Vec::new();
         }
-        let mut taken_out: Vec<Key> = (self.mount.iter())
+        let mut taken_out: Vec<NodeId> = (self.mount.iter())
             .filter_map(|item| match item {
-                MountItem::Remove { id } => self.key(*id).ok(),
+                MountItem::Remove { id } => Some(*id),
                 _ => None,
             })
             .collect();
         taken_out.sort_unstable();
-        put_back.retain(|key| taken_out.binary_search(key).is_err());
+        // Not those released since: their keys may be other nodes' now.
+        let mut put_back: Vec<Key> = (self.put_back.iter())
+            .filter(|id| taken_out.binary_search(id).is_err())
+            .filter_map(|&id| self.key(id).ok())
+            .collect();
+        self.put_back.clear();
         put_back.sort_unstable();
         put_back
     }
@@ -139,13 +115,12 @@ impl<M: TextEngine> Core<M> {
     /// the others. Nothing while no scope waits, or when the batch animates
     /// all of its layout already.
     pub(super) fn split_scoped_frames(&mut self) {
-        self.components.executor.layout_asked.set(false);
         if self.scoped_layout.is_empty() {
             self.put_back.clear();
             return;
         }
         let requested = std::mem::take(&mut self.scoped_layout);
-        let mut put_back = self.take_put_back();
+        let put_back = self.take_put_back();
         let mut resized = std::mem::take(&mut self.resized);
         let mut restructured = std::mem::take(&mut self.restructured);
         if self
@@ -157,8 +132,6 @@ impl<M: TextEngine> Core<M> {
             self.resized = resized;
             restructured.clear();
             self.restructured = restructured;
-            put_back.clear();
-            self.put_back = put_back;
             return;
         }
         let scopes: Vec<Scope> = requested
@@ -234,8 +207,6 @@ impl<M: TextEngine> Core<M> {
         self.resized = resized;
         restructured.clear();
         self.restructured = restructured;
-        put_back.clear();
-        self.put_back = put_back;
     }
 
     /// Whether `scope`'s change moves the frame of `key`: `key` is in its

@@ -628,7 +628,6 @@ impl ElementRef {
     /// commit elsewhere does not. [`super::animate_layout`] animates the
     /// whole commit instead, and wins when both are asked for.
     pub fn animate_layout(&self, transition: LayoutTransition) {
-        self.reach(|_, executor| executor.layout_asked.set(true));
         self.send(Command::LayoutAnimation(LayoutAnimation {
             update: Some(transition),
             ..LayoutAnimation::default()

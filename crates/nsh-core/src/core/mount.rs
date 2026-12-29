@@ -69,14 +69,14 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Creates the native views of `key`'s subtree if needed, wiring up the
-    /// children in order.
-    pub(super) fn ensure_created(&mut self, key: Key) {
+    /// children in order. Whether it had its view already.
+    pub(super) fn ensure_created(&mut self, key: Key) -> bool {
         let has_attachments = self.attachment_blocks.contains(&key);
         let node = &mut self.nodes[key as usize];
         if node.created || node.layout.is_none() {
             // Put back, or moved: maybe to another window.
             self.smooth_stale |= self.smooth_windows;
-            return;
+            return node.created;
         }
         let was_opaque_overlay = node.is_overlay();
         let (parent, u, n) = (
@@ -255,7 +255,7 @@ impl<M: TextEngine> Core<M> {
         // The overlays its view hosts now (in it, or in its spans).
         self.queue_overlays_in(key, false);
         if !kind.is_container() {
-            return;
+            return false;
         }
         // Bottom to top: by `zIndex`, then in order.
         self.flush_detached_node(key);
@@ -268,8 +268,9 @@ impl<M: TextEngine> Core<M> {
             for (idx, &child) in children.iter().enumerate() {
                 let c = &self.nodes[child as usize];
                 if c.layout.is_some() && !c.is_overlay() && !self.hold_back(scope, child) {
-                    self.note_put_back(child);
-                    self.ensure_created(child);
+                    if self.ensure_created(child) {
+                        self.put_back.push(self.nodes[child as usize].id);
+                    }
                     if self.nodes[child as usize].created {
                         created_end = idx as u32 + 1;
                     }
@@ -290,8 +291,9 @@ impl<M: TextEngine> Core<M> {
             for (idx, child) in ordered {
                 let c = &self.nodes[child as usize];
                 if c.layout.is_some() && !c.is_overlay() && !self.hold_back(scope, child) {
-                    self.note_put_back(child);
-                    self.ensure_created(child);
+                    if self.ensure_created(child) {
+                        self.put_back.push(self.nodes[child as usize].id);
+                    }
                     let c = &self.nodes[child as usize];
                     if c.created && c.stack_rank() == (0, false) {
                         created_end = created_end.max(idx as u32 + 1);
@@ -311,6 +313,7 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         node.children = children;
         node.created_end = created_end;
+        false
     }
 
     /// Resets what `key`'s native view was last sent and returns what a new

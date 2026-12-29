@@ -908,15 +908,10 @@ unsafe extern "C" fn node_method(
     let js_cx = unsafe { Ctx::from_raw(std::ptr::NonNull::new_unchecked(cx)) };
     let value = unsafe { Value::from_raw(js_cx, argument) };
     match crate::protocol::decode_command(command, value) {
-        Ok(Some(command)) => {
-            let dom = dom(cx);
-            if matches!(command, nsh_core::Command::LayoutAnimation(_)) {
-                dom.shared.animates_layout.set(true);
-            }
-            dom.push(cx, Op::Command { id, command })
-                .err()
-                .unwrap_or(UNDEFINED)
-        }
+        Ok(Some(command)) => dom(cx)
+            .push(cx, Op::Command { id, command })
+            .err()
+            .unwrap_or(UNDEFINED),
         Ok(None) => UNDEFINED,
         Err(rquickjs::Error::Exception) => qjs::JS_EXCEPTION,
         Err(e) => throw_type(cx, &format!("nsh: {name}: {e}")),

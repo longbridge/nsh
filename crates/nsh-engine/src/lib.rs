@@ -203,13 +203,13 @@ const IDLE_GC_ANIMATING_CEILING: Duration = Duration::from_secs(300);
 const ANIMATING_GAP: Duration = Duration::from_millis(100);
 
 /// Appends what a host handed over to the engine's op queue and its runs,
-/// which move to where the ops now are. Whether they animate a layout.
+/// which move to where the ops now are.
 #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
 pub(crate) fn append_taken(
     out: &mut Vec<Op>,
     runs: &mut Vec<std::ops::Range<usize>>,
     taken: nsh_core::TakenOps,
-) -> bool {
+) {
     let base = out.len();
     runs.extend(taken.runs.into_iter().map(|r| base + r.start..base + r.end));
     if out.is_empty() {
@@ -217,7 +217,6 @@ pub(crate) fn append_taken(
     } else {
         out.extend(taken.ops);
     }
-    taken.animates_layout
 }
 
 /// How long the loop goes on taking messages already queued before it turns
@@ -6550,19 +6549,18 @@ impl<M: TextEngine> State<M> {
             // Without JS, lists bind nowhere (Rust components' lists bind in
             // the core).
             let binds = self.binds.drain(..);
-            let mut animates = false;
             if let Some(script) = script {
                 // What JS queued before this round (a timer, a handler) may
                 // change a list's items, and the core works out the overscan
                 // left to bind from the items it has: it applies those ops
                 // first, and the overscan waits for the next round, or a
                 // cell would be bound to an item that is gone.
-                animates |= script.take_ops(&mut self.ops, &mut self.op_runs);
+                script.take_ops(&mut self.ops, &mut self.op_runs);
                 let unapplied = !self.ops.is_empty();
                 for bind in binds {
                     script.bind_list(bind.list, &bind.binds);
                 }
-                animates |= script.take_ops(&mut self.ops, &mut self.op_runs);
+                script.take_ops(&mut self.ops, &mut self.op_runs);
                 let mut binds = Vec::new();
                 while frame && !unapplied && paced.left() && self.core.has_paced_list_binds() {
                     let start = Instant::now();
@@ -6572,7 +6570,7 @@ impl<M: TextEngine> State<M> {
                         paced.cells += bind.binds.len();
                         script.bind_list(bind.list, &bind.binds);
                     }
-                    animates |= script.take_ops(&mut self.ops, &mut self.op_runs);
+                    script.take_ops(&mut self.ops, &mut self.op_runs);
                     paced.ops += self.ops.len() - ops;
                     paced.time += start.elapsed();
                 }
@@ -6589,7 +6587,7 @@ impl<M: TextEngine> State<M> {
             // order with Rust components' events and calls' results.
             self.deliver_events(script);
             if let Some(script) = script {
-                animates |= script.take_ops(&mut self.ops, &mut self.op_runs);
+                script.take_ops(&mut self.ops, &mut self.op_runs);
             }
             if let Some(js_start) = js_start {
                 js += js_start.elapsed();
@@ -6599,9 +6597,6 @@ impl<M: TextEngine> State<M> {
             // A stop drops the rest of the ops, releasing what they hold
             // for Rust classes.
             let total = self.ops.len();
-            if animates {
-                self.core.expect_layout_animation();
-            }
             let mut ops = self.ops.drain(..).peekable();
             let mut runs = self.op_runs.drain(..).peekable();
             let mut run_end = 0;

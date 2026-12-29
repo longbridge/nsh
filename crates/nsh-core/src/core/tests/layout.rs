@@ -1092,6 +1092,8 @@ fn motions(c: &mut Core<FakeEngine>, ops: Vec<Op>) -> std::collections::BTreeMap
             _ => {}
         }
     }
+    // Whatever the commit had, what it noted goes with it.
+    assert!(c.put_back.is_empty());
     out
 }
 
@@ -1149,35 +1151,45 @@ fn an_animation_asked_for_after_an_insert_finds_what_it_put_back() {
         c
     };
     let mut c = out();
-    let ops = vec![put(2, 4, None), animate(2)];
-    c.expect_layout_animation();
-    let seen = motions(&mut c, ops);
+    let seen = motions(&mut c, vec![put(2, 4, None), animate(2)]);
     let expected = [(2, true), (6, false), (8, false), (10, false), (12, true)];
     assert_eq!(seen, expected.into());
-    assert!(c.put_back.is_empty());
 
     // Asked for a node that is gone: nothing animates, nothing stays.
     let mut c = out();
-    let ops = vec![put(2, 4, None), animate(98)];
-    c.expect_layout_animation();
-    for op in ops {
+    for op in [put(2, 4, None), animate(98)] {
         let _ = c.apply(op);
     }
     let seen = motions(&mut c, vec![]);
     assert!(seen.values().all(|animates| !animates), "{seen:?}");
-    assert!(c.put_back.is_empty() && !c.components.executor.layout_asked.get());
     // A move in the next commit animates as any other.
     let seen = motions(&mut c, vec![animate(2), put(4, 10, None)]);
     assert_eq!(seen, [(6, true), (8, true), (10, true)].into());
 
     // Asked for in one commit, put back in the next: as without asking.
     let mut c = out();
-    let ops = vec![animate(2)];
-    c.expect_layout_animation();
-    motions(&mut c, ops);
+    motions(&mut c, vec![animate(2)]);
     let seen = motions(&mut c, vec![put(2, 4, None)]);
     assert!(seen.values().all(|animates| !animates), "{seen:?}");
-    assert!(c.put_back.is_empty());
+}
+
+/// A view put back and released in one commit leaves nothing to the one
+/// that takes its place in the core: rows that move into that one animate.
+#[test]
+fn a_view_put_back_and_released_is_not_the_next_one() {
+    let mut c = region();
+    motions(&mut c, stacked(&[(20, 2, Some(10.0))]));
+    motions(&mut c, vec![take_out(2, 20)]);
+    let old = c.key(20).unwrap();
+    let mut ops = vec![animate(2), put(2, 20, Some(4)), Op::Release { id: 20 }];
+    ops.push(Op::Create {
+        id: 22,
+        tag: Tag::View,
+    });
+    ops.extend([put(2, 22, Some(4)), put(22, 10, None)]);
+    let seen = motions(&mut c, ops);
+    assert_eq!(c.key(22), Ok(old), "the key is used again");
+    assert_eq!(seen.get(&10), Some(&true), "{seen:?}");
 }
 
 /// What only moves in the tree animates as it did: in its parent, to

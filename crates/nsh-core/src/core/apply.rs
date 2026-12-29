@@ -25,9 +25,6 @@ pub struct TakenOps {
     pub ops: Vec<Op>,
     /// Ranges of `ops`, sorted and never overlapping, two ops or more each.
     pub runs: Vec<std::ops::Range<usize>>,
-    /// Whether one of `ops` is a layout animation: it may come after what
-    /// it animates ([`Core::expect_layout_animation`]).
-    pub animates_layout: bool,
 }
 
 impl PropRuns {

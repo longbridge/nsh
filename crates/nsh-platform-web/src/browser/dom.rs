@@ -785,9 +785,6 @@ impl Dom {
                 if let Some(command) =
                     protocol::decode_command(&name, compat::Value::new(args.index(2)?.clone()))?
                 {
-                    if matches!(command, nsh_core::Command::LayoutAnimation(_)) {
-                        self.bindings.animates_layout.set(true);
-                    }
                     self.bindings
                         .ops
                         .borrow_mut()
