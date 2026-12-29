@@ -1225,7 +1225,7 @@ pub(crate) struct Hooks {
 pub(crate) fn present(
     lb: Listbox,
     anchor: ElementRef,
-    width: Signal<Option<Points>>,
+    width: TriggerWidth,
     parts: Parts,
     hooks: Hooks,
 ) -> AnyElement {
@@ -1253,7 +1253,7 @@ pub(crate) fn present(
         parts.cover,
         frame,
         presence,
-        Rc::new(move |sheet, width| content(lb, width, sheet, parts, hooks.clone())),
+        Rc::new(move |sheet| content(lb, width, sheet, parts, hooks.clone())),
     )
 }
 

@@ -35,9 +35,11 @@ struct TriggerProps {
     least: Option<f32>,
 }
 
-/// A trigger 160 points wide in a scroll view (`id:page`) at (0, 0).
+/// A trigger 160 points wide in a scroll view (`id:page`) at (0, 0), its
+/// popup open until `id:toggle` closes it, and opens it again.
 #[component]
 fn Zoomed(props: TriggerProps) -> impl IntoElement {
+    let shown = signal(true);
     let least = props.least;
     let style = move |s: StyleRefinement| match least {
         Some(least) => s.min_w(px(least)),
@@ -48,19 +50,19 @@ fn Zoomed(props: TriggerProps) -> impl IntoElement {
         Which::Select => select()
             .items(|| vec![SelectItem::new("a", "A"), SelectItem::new("b", "B")])
             .cover(false)
-            .default_open(true)
+            .open(move || Some(shown.get()))
             .popup_style(style)
             .trigger(trigger())
             .into_element(),
         Which::Combobox => combobox()
             .items(|| vec![SelectItem::new("a", "A"), SelectItem::new("b", "B")])
-            .default_open(true)
+            .open(move || Some(shown.get()))
             .popup_style(style)
             .w(px(160.0))
             .h(px(24.0))
             .into_element(),
         Which::DatePicker => date_picker()
-            .default_open(true)
+            .open(move || Some(shown.get()))
             .popup_style(style)
             .trigger(trigger())
             .into_element(),
@@ -70,6 +72,12 @@ fn Zoomed(props: TriggerProps) -> impl IntoElement {
         .w(px(1000.0))
         .h(px(700.0))
         .child(view().flex_row().child(field))
+        .child(
+            view()
+                .test_id("toggle")
+                .h(px(20.0))
+                .on_press(move || shown.update(|shown| *shown = !*shown)),
+        )
 }
 
 fn start<C>(root: C) -> Headless
@@ -130,6 +138,12 @@ fn open(which: Which, least: Option<f32>) -> Headless {
     app
 }
 
+/// Closes the popup, or opens it.
+fn toggle(app: &mut Headless) {
+    app.press("id:toggle").unwrap();
+    app.idle(Duration::from_millis(400)).unwrap();
+}
+
 /// A zoom while a popup is open writes no signal in an effect, which the
 /// app would be warned of and could do nothing about.
 fn no_warning() {
@@ -154,6 +168,23 @@ fn a_popup_is_at_least_as_wide_as_its_zoomed_trigger_shows() {
         };
         for scale in [1.0, 2.0, 0.5, 2.0, 1.0] {
             zoom(&mut app, scale);
+            let shown: f32 = 160.0 * scale;
+            assert_eq!(popup_width(&app), shown.max(own), "{which:?} at {scale}");
+        }
+    }
+    no_warning();
+}
+
+/// A zoom while the popup is closed is the one it opens at.
+#[test]
+fn a_popup_opened_again_is_as_wide_as_its_trigger_shows_by_then() {
+    for which in ALL {
+        let mut app = open(which, None);
+        let own = popup_width(&app);
+        for scale in [2.0, 1.0, 3.0, 2.0] {
+            toggle(&mut app);
+            zoom(&mut app, scale);
+            toggle(&mut app);
             let shown: f32 = 160.0 * scale;
             assert_eq!(popup_width(&app), shown.max(own), "{which:?} at {scale}");
         }
