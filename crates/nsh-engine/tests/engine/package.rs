@@ -243,6 +243,117 @@ fn a_package_accepted_once_healthy_lets_the_app_go_back_before() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What is in a package's assets directory is what its package holds each
+/// time it is opened, whatever was written there since it was extracted.
+#[test]
+fn extracted_assets_are_checked_against_their_package() {
+    let dir = std::env::temp_dir().join(format!("nsh-package-assets-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (packages, elsewhere) = (dir.join("packages"), dir.join("elsewhere"));
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("dot.png"), b"theirs").unwrap();
+    let root = SecretKey::generate().unwrap();
+    let release = SecretKey::generate().unwrap();
+    let cert = certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
+    let mut trust = TrustStore::new();
+    trust.add_root(root.public());
+    let app = App {
+        id: "com.example.counter".into(),
+        name: "Counter".into(),
+        version: "1.0.0".into(),
+        build: 1,
+    };
+    let contents = Contents::new(app, "0;")
+        .asset("img/dot.png", vec![1, 2, 3])
+        .asset("a.txt", b"a".to_vec());
+    let bytes = build(&contents, &release, &cert).unwrap();
+    let open = || nsh_engine::verify_package(&trust, &bytes, &packages, &host()).unwrap();
+    let assets = open().assets;
+    let modified = |path: &str| {
+        std::fs::metadata(assets.join(path))
+            .and_then(|meta| meta.modified())
+            .unwrap()
+    };
+    let intact = |what: &str| {
+        assert_eq!(open().assets, assets, "{what}");
+        assert_eq!(
+            std::fs::read(assets.join("img/dot.png")).unwrap(),
+            [1, 2, 3],
+            "{what}"
+        );
+        assert_eq!(std::fs::read(assets.join("a.txt")).unwrap(), b"a", "{what}");
+        let mut names: Vec<_> = std::fs::read_dir(&assets)
+            .unwrap()
+            .chain(std::fs::read_dir(assets.join("img")).unwrap())
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a.txt", "dot.png", "img"], "{what}");
+    };
+
+    // Untouched, they are not written again.
+    let written = modified("a.txt");
+    intact("untouched");
+    assert_eq!(modified("a.txt"), written);
+
+    std::fs::write(assets.join("img/dot.png"), [3, 2, 1]).unwrap();
+    intact("other bytes of the same length");
+    std::fs::write(assets.join("a.txt"), b"longer").unwrap();
+    intact("another length");
+    std::fs::remove_file(assets.join("a.txt")).unwrap();
+    intact("a missing file");
+    std::fs::write(assets.join("img/more.png"), b"more").unwrap();
+    intact("a file the package has not");
+    std::fs::write(assets.join("img/more.png"), b"more").unwrap();
+    std::fs::remove_file(assets.with_file_name(".complete")).unwrap();
+    intact("one in a directory without its mark");
+    std::fs::remove_file(assets.join("a.txt")).unwrap();
+    std::fs::create_dir_all(assets.join("a.txt/x")).unwrap();
+    intact("a directory in a file's place");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let own = |path: &std::path::Path| {
+            !std::fs::symlink_metadata(path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        };
+        std::fs::remove_file(assets.join("img/dot.png")).unwrap();
+        symlink(elsewhere.join("dot.png"), assets.join("img/dot.png")).unwrap();
+        intact("a link in a file's place");
+        assert!(own(&assets.join("img/dot.png")));
+
+        // Links to what holds the same bytes too: it may change later.
+        let marked = assets.with_file_name(".complete");
+        for unmarked in [false, true] {
+            std::fs::rename(assets.join("img"), dir.join("aside")).unwrap();
+            symlink(dir.join("aside"), assets.join("img")).unwrap();
+            if unmarked {
+                std::fs::remove_file(&marked).unwrap();
+            }
+            intact("a link in a directory's place");
+            assert!(own(&assets.join("img")));
+            std::fs::remove_dir_all(dir.join("aside")).unwrap();
+        }
+
+        let package = assets.parent().unwrap();
+        std::fs::rename(package, dir.join("aside")).unwrap();
+        symlink(dir.join("aside"), package).unwrap();
+        intact("a link in the package's place");
+        assert!(own(package));
+
+        // The mark is not written through a link.
+        std::fs::remove_file(&marked).unwrap();
+        symlink(elsewhere.join("dot.png"), &marked).unwrap();
+        intact("a link in the mark's place");
+        assert!(own(&marked));
+    }
+    assert_eq!(std::fs::read(elsewhere.join("dot.png")).unwrap(), b"theirs");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn bytecode_files_are_refused_by_read() {
     let dir = std::env::temp_dir().join(format!("nsh-read-test-{}", std::process::id()));

@@ -37,6 +37,8 @@ mod local_storage;
 pub mod logging;
 #[cfg(feature = "net")]
 pub mod net;
+#[cfg(feature = "js-core")]
+mod package_assets;
 pub mod perf;
 mod script;
 #[cfg(not(all(feature = "shader", feature = "link-gates")))]
@@ -1039,11 +1041,11 @@ pub struct LoadedPackage {
 
 /// Verifies the package `bytes` with `trust` for a host that offers `host`
 /// (its [`host_profile()`]), writes its assets under `assets_root`
-/// (`<root>/<app id>/<package identity>/`, once per package) and records its
-/// build (older builds of the app are refused from now on):
-/// [`verify_package`], then [`accept_package`]. A package whose
-/// requirements `host` does not meet is refused before anything is written
-/// or accepted, its message naming every unmet one.
+/// (`<root>/<app id>/<package identity>/`; again only if they are no longer
+/// what the package has) and records its build (older builds of the app are
+/// refused from now on): [`verify_package`], then [`accept_package`]. A
+/// package whose requirements `host` does not meet is refused before
+/// anything is written or accepted, its message naming every unmet one.
 #[cfg(feature = "js-core")]
 pub fn load_package(
     trust: &mut nsh_package::TrustStore,
@@ -1110,10 +1112,11 @@ pub(crate) static UNPACKED: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub(crate) const COMPLETE: &str = ".complete";
 
 /// Writes the assets of `package`, already verified, under `assets_root`
-/// (`<root>/<app id>/<package identity>/`, once per package): the second half
-/// of [`verify_package`], for callers that check the verified header first
-/// (`updates::open`) and so verify once. What a failure leaves there is not
-/// [`COMPLETE`]; it is not deleted, as another process may be writing it.
+/// (`<root>/<app id>/<package identity>/`), unless they are there as the
+/// package has them: the second half of [`verify_package`], for callers that
+/// check the verified header first (`updates::open`) and so verify once.
+/// What a failure leaves there is not [`COMPLETE`]; it is not deleted, as
+/// another process may be writing it.
 #[cfg(feature = "js-core")]
 pub(crate) fn unpack_verified_package(
     package: nsh_package::VerifiedPackage,
@@ -1121,22 +1124,12 @@ pub(crate) fn unpack_verified_package(
 ) -> Result<LoadedPackage, UnpackError> {
     let bundle = Bundle::from_package(&package).map_err(UnpackError::Bundle)?;
     let dir = assets_root.join(&package.app.id).join(&package.sha256);
-    let done = dir.join(COMPLETE);
     let _unpacked = UNPACKED.lock().unwrap_or_else(|e| e.into_inner());
-    if !done.exists() {
-        let write = |path: &std::path::Path, data: &[u8]| {
-            path.parent()
-                .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|()| std::fs::write(path, data))
-                .map_err(|err| format!("{}: {err}", path.display()))
-        };
-        // Paths were checked (relative, no `..`) when the package was read.
-        package
-            .assets
-            .iter()
-            .try_for_each(|(path, data)| write(&dir.join("assets").join(path), data))
-            .and_then(|()| write(&done, b""))
-            .map_err(UnpackError::Write)?;
+    for dir in dir.parent().into_iter().chain([dir.as_path()]) {
+        package_assets::unlink(dir).map_err(UnpackError::Write)?;
+    }
+    if !package_assets::intact(&dir, &["assets"], &package) {
+        package_assets::write(&dir, &package).map_err(UnpackError::Write)?;
     }
     Ok(LoadedPackage {
         bundle,

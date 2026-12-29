@@ -2018,11 +2018,7 @@ fn unpack_extension(
     let assets_root = ensure_confined_dir(dir, &[ASSETS]).map_err(Refused::Unavailable)?;
     let base = assets_root.join(&package.sha256);
     reject_symlink(&base).map_err(Refused::Unavailable)?;
-    let done = base.join(crate::COMPLETE);
-    if let Ok(meta) = std::fs::symlink_metadata(&done)
-        && meta.file_type().is_file()
-        && !meta.file_type().is_symlink()
-    {
+    if crate::package_assets::intact(&base, &[EXTENSIONS_URL, &package.app.id], package) {
         return Ok(Some(base));
     }
 
@@ -3938,6 +3934,28 @@ mod tests {
         assert!(crate::verify_package(&trust, &bytes, &dir, &any_host()).is_err());
         assert!(unpacked.join("assets/b.txt").exists());
         assert!(!unpacked.join(crate::COMPLETE).exists());
+    }
+
+    #[test]
+    fn an_extensions_extracted_assets_are_checked_against_its_package() {
+        let keys = extension_keys(&["com.example.app.*"]);
+        let dir = temp("ext-assets");
+        let trust = keys.host((1, 4), None).trust(&dir).unwrap();
+        let bytes = keys.extension(Ext::default());
+        let package = trust.verify(&bytes, crate::BYTECODE_VERSION).unwrap();
+        let unpack = || {
+            unpack_extension(&package, &dir)
+                .unwrap_or_else(|_| panic!("refused"))
+                .unwrap()
+        };
+        let base = unpack();
+        let (_, data) = &package.assets[0];
+        let files = base.join(EXTENSIONS_URL).join(EXT);
+        put(&files, "a.txt", b"other");
+        put(&files, "more.txt", b"more");
+        assert_eq!(unpack(), base);
+        assert_eq!(&std::fs::read(files.join("a.txt")).unwrap(), data);
+        assert!(!files.join("more.txt").exists());
     }
 
     #[test]

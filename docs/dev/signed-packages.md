@@ -120,7 +120,8 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   copy (`nsh-trust.json.bak`), read when the first is damaged or missing. With both damaged the store does not open:
   starting over would accept what it refused.
 - `nsh_engine::load_package` verifies (the package's requirements against the host profile it is given included),
-  extracts the assets once per package to `<root>/<app id>/<sha256>/assets`,
+  extracts the assets to `<root>/<app id>/<sha256>/assets` (used again only while they are what the package holds,
+  `nsh-engine` `package_assets.rs`),
   accepts the build and returns the bundle (with the package's declared capabilities) and the asset directory: it is
   `verify_package` (all of that but accepting) then `accept_package`. Accepting after verifying is for hosts that run a
   new package and record it only once it proved healthy: `LoadedPackage::receipt` (`VerifiedPackage::receipt`, a
