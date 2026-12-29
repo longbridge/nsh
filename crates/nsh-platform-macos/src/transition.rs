@@ -442,7 +442,7 @@ impl Removals {
     /// `view` is about to go elsewhere, with what is in it.
     fn look_again_in(&self, view: &NshView) {
         let number = view.state().leaves_with.get();
-        if number == self.clear.get() || leaves(number) {
+        if number == self.clear.get() {
             self.look_again();
         }
     }
@@ -588,11 +588,6 @@ pub(crate) fn moving(surface: &Surface, view: &NshView, parent: Option<&NshView>
     if surface.removals.any() {
         moving_meanwhile(&surface.removals, view, parent);
     }
-}
-
-/// `view` is about to show elsewhere than in the view it is put in.
-pub(crate) fn moving_elsewhere(surface: &Surface, view: &NshView) {
-    surface.removals.look_again_in(view);
 }
 
 /// [`moving`] while a removal animates. Most views are in none that does.

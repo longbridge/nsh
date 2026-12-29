@@ -746,16 +746,12 @@ impl Mounter {
                     *moved |= view.is_within(child.ns());
                 }
                 match child.kind() {
-                    ViewKind::Modal => {
-                        crate::transition::moving_elsewhere(surface, child);
-                        return crate::navigation::present(surface, child);
-                    }
+                    ViewKind::Modal => return crate::navigation::present(surface, child),
                     ViewKind::HeaderItem => {
-                        crate::transition::moving_elsewhere(surface, child);
+                        crate::transition::moving(surface, child, Some(parent));
                         return crate::navigation::header_item(surface, parent, child);
                     }
                     ViewKind::InputAccessory => {
-                        crate::transition::moving_elsewhere(surface, child);
                         return crate::text_input::accessory(surface, parent, child);
                     }
                     _ => {}

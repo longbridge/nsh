@@ -417,7 +417,7 @@ impl Removals {
     /// `view` is about to go elsewhere, with what is in it.
     fn look_again_in(&self, view: &NshView) {
         let number = view.state().leaves_with.get();
-        if number == self.clear.get() || leaves(number) {
+        if number == self.clear.get() {
             self.look_again();
         }
     }
@@ -566,11 +566,6 @@ pub(crate) fn staying(surface: &Surface, view: &NshView) {
     if surface.removals.any() {
         surface.removals.stays(view);
     }
-}
-
-/// `view` is about to show elsewhere than in the view it is put in.
-pub(crate) fn moving_elsewhere(surface: &Surface, view: &NshView) {
-    surface.removals.look_again_in(view);
 }
 
 /// [`moving`] while a removal animates. Most views are in none that does.
@@ -1536,6 +1531,83 @@ mod tests {
             card.insert_before(&other, None::<&NshView>);
             batch(&surface, &[MountItem::Delete { id: 14 }]);
             assert!(has_parent(&last));
+        });
+    }
+
+    /// What leaves with a card goes with the panel that the card is handed to:
+    /// it is not in the card when the app puts that back, halfway, after the
+    /// end, or without the panel.
+    #[test]
+    fn what_leaves_with_a_view_is_handed_over_with_it() {
+        crate::gtk_test::run(|| {
+            for back in ["halfway", "after the end", "elsewhere"] {
+                let surface = self::surface();
+                let [panel, card, dot] = panel_to_remove(&surface);
+                let insert = |parent, child| MountItem::Insert {
+                    parent,
+                    child,
+                    before: None,
+                };
+                let fade = LayoutAnimation {
+                    delete: Some(nsh_core::LayoutTransition::new(
+                        nsh_core::LayoutCurve::Linear,
+                        100.0,
+                    )),
+                    ..Default::default()
+                };
+                batch(
+                    &surface,
+                    &[
+                        MountItem::LayoutAnimation(fade),
+                        MountItem::Remove { id: 11 },
+                        MountItem::Remove { id: 10 },
+                        MountItem::Delete { id: 12 },
+                    ],
+                );
+                for view in [&card, &panel] {
+                    step(&surface, view, 0.0);
+                }
+                assert!(has_parent(&dot), "{back}: the dot left early");
+                if back == "after the end" {
+                    for view in [&card, &panel] {
+                        step(&surface, view, 200.0);
+                    }
+                    assert!(!has_parent(&panel));
+                }
+                let items = if back == "elsewhere" {
+                    vec![insert(nsh_core::ROOT_ID, 11)]
+                } else {
+                    vec![insert(nsh_core::ROOT_ID, 10), insert(10, 11)]
+                };
+                batch(&surface, &items);
+                assert!(
+                    has_parent(&card) && !has_parent(&dot),
+                    "{back}: the dot is back"
+                );
+            }
+        });
+    }
+
+    /// A header item taken out and put back by one batch is there still, though
+    /// the panel its screen is in animates out.
+    #[test]
+    fn a_header_item_put_back_in_a_fading_view_stays() {
+        crate::gtk_test::run(|| {
+            let surface = self::surface();
+            panel_to_remove(&surface);
+            let insert = |parent, child| MountItem::Insert {
+                parent,
+                child,
+                before: None,
+            };
+            let kinds = [(13, 11, ViewKind::Screen), (14, 13, ViewKind::HeaderItem)];
+            let items = kinds
+                .map(|(id, parent, kind)| [MountItem::Create { id, kind }, insert(parent, id)]);
+            batch(&surface, &items.concat());
+            let item = view(&surface, 14);
+            fade_out(&surface, 10);
+            batch(&surface, &[MountItem::Remove { id: 14 }, insert(13, 14)]);
+            assert!(has_parent(&item));
         });
     }
 }

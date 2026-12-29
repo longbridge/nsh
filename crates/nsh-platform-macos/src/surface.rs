@@ -3338,6 +3338,56 @@ mod tests {
         assert!(last.has_parent());
     }
 
+    /// What leaves with a card goes with the panel that the card is handed to:
+    /// it is not in the card when the app puts that back, halfway, after the
+    /// end, or without the panel.
+    #[test]
+    fn what_leaves_with_a_view_is_handed_over_with_it() {
+        let _guard = detached_views_lock();
+        for back in ["halfway", "after the end", "elsewhere"] {
+            let (surface, [panel, card, dot]) = panel_to_remove();
+            let insert = |parent, child| MountItem::Insert {
+                parent,
+                child,
+                before: None,
+            };
+            let fade = LayoutAnimation {
+                delete: Some(nsh_core::LayoutTransition::new(
+                    nsh_core::LayoutCurve::Linear,
+                    100.0,
+                )),
+                ..Default::default()
+            };
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::LayoutAnimation(fade),
+                    MountItem::Remove { id: 11 },
+                    MountItem::Remove { id: 10 },
+                    MountItem::Delete { id: 12 },
+                ],
+            });
+            let now = objc2_quartz_core::CACurrentMediaTime();
+            surface.frame(now + 0.01, 0.01, true);
+            assert!(dot.has_parent(), "{back}: the dot left early");
+            if back == "after the end" {
+                for ms in [100.0, 300.0] {
+                    surface.frame(now + ms / 1000.0, 0.1, true);
+                }
+                assert!(!panel.has_parent());
+            }
+            let items = if back == "elsewhere" {
+                vec![insert(nsh_core::ROOT_ID, 11)]
+            } else {
+                vec![insert(nsh_core::ROOT_ID, 10), insert(10, 11)]
+            };
+            surface.apply(&MountBatch { items });
+            assert!(
+                card.has_parent() && !dot.has_parent(),
+                "{back}: the dot is back"
+            );
+        }
+    }
+
     #[test]
     fn a_held_animation_frame_skips_writes_and_input_sync() {
         let _guard = detached_views_lock();

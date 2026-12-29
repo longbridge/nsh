@@ -189,16 +189,12 @@ impl Mounter {
                     return;
                 };
                 match child.kind() {
-                    ViewKind::Modal => {
-                        crate::transition::moving_elsewhere(surface, child);
-                        return crate::navigation::present(surface, child);
-                    }
+                    ViewKind::Modal => return crate::navigation::present(surface, child),
                     ViewKind::HeaderItem => {
-                        crate::transition::moving_elsewhere(surface, child);
+                        crate::transition::moving(surface, child, Some(parent));
                         return crate::navigation::header_item(surface, parent, child);
                     }
                     ViewKind::InputAccessory => {
-                        crate::transition::moving_elsewhere(surface, child);
                         return crate::text_input::accessory(surface, parent, child);
                     }
                     _ => {}
@@ -224,17 +220,16 @@ impl Mounter {
                     crate::file_drop::invalidate(surface, *id);
                     crate::navigation::removing(surface, &view);
                     // A removal animation detaches the view when it ends.
-                    let animates = self.layout_animation.is_some() || surface.removals.any();
-                    if !(animates
-                        && crate::transition::removing(
-                            surface,
-                            &view,
-                            self.layout_animation.as_ref(),
-                        ))
-                    {
-                        if animates {
+                    let stays = if let Some(animation) = &self.layout_animation {
+                        let stays = crate::transition::removing(surface, &view, Some(animation));
+                        if !stays {
                             crate::transition::moving(surface, &view, None);
                         }
+                        stays
+                    } else {
+                        crate::transition::taken_out(surface, &view)
+                    };
+                    if !stays {
                         self.detach_batched(surface, &view);
                     }
                 }
