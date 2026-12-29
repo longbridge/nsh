@@ -5625,6 +5625,7 @@ expect Schema: doc,paragraph,text 0 doc
 expect Parse: 2 heading
 expect References: [Guide](/guide)
 expect Nested emphasis: Note[bold,italic]: save[bold]
+expect Beside CJK text: 注意：[bold]1~3天或5~7天[]
 expect Unicode spaces: true Plan bold
 expect Soft break: true bold true
 expect Marked punctuation: 点击[]“保存”[bold]继续[]
