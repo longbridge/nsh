@@ -3003,12 +3003,26 @@ mod first_baseline {
     /// A text of spans (content, size, italic, baseline shift) at a fixed
     /// `line_height`.
     fn tight(spans: &[(&str, f32, bool, f32)], line_height: f32, max_lines: u32) -> AttributedText {
+        let spans: Vec<Span> = (spans.iter())
+            .map(|&(content, size, italic, shift)| (content, size, italic, shift, 400, None))
+            .collect();
+        styled(&spans, line_height, max_lines)
+    }
+
+    /// (content, font size, italic, baseline shift, weight, family)
+    type Span<'a> = (&'a str, f32, bool, f32, u16, Option<&'a str>);
+
+    /// [`tight`] with a weight and a family for each span. Neighbors of one
+    /// style become one span, so they are told apart here.
+    fn styled(spans: &[Span], line_height: f32, max_lines: u32) -> AttributedText {
         let mut text = AttributedText::default();
-        for &(content, size, italic, shift) in spans {
+        for &(content, size, italic, shift, weight, family) in spans {
             text.push(
                 content,
                 ResolvedTextStyle {
                     font_size: Points(size),
+                    font_weight: weight,
+                    font_family: family.map(nsh_core::FontFamily::new),
                     line_height: Points(line_height),
                     italic,
                     baseline_shift: Points(shift),
@@ -3122,11 +3136,18 @@ mod first_baseline {
     /// of, as random ones showed them.
     #[test]
     fn rarely_lowered_glyphs_get_room() {
-        type Span = (&'static str, f32, bool, f32, u16, Option<&'static str>);
-        let one =
-            |content: &'static str, size: f32| -> Span { (content, size, false, 0.0, 400, None) };
+        let one = |content: &'static str, size: f32| -> Span<'static> {
+            (content, size, false, 0.0, 400, None)
+        };
         // (spans, line height, width, scale, box rounded up, locale)
-        type Case = (Vec<Span>, f32, Option<f32>, f64, bool, Option<&'static str>);
+        type Case = (
+            Vec<Span<'static>>,
+            f32,
+            Option<f32>,
+            f64,
+            bool,
+            Option<&'static str>,
+        );
         let cases: [Case; 8] = [
             // Lines of a fractional height.
             (vec![one("1234 Total", 11.0)], 8.5, None, 2.0, true, None),
@@ -3199,12 +3220,7 @@ mod first_baseline {
             ),
         ];
         for (spans, line_height, width, scale, up, locale) in cases {
-            let plain: Vec<_> = spans.iter().map(|s| (s.0, s.1, s.2, s.3)).collect();
-            let mut text = tight(&plain, line_height, 0);
-            for (span, &(.., weight, family)) in text.spans.iter_mut().zip(&spans) {
-                span.style.font_weight = weight;
-                span.style.font_family = family.map(nsh_core::FontFamily::new);
-            }
+            let mut text = styled(&spans, line_height, 0);
             text.locale = locale.and_then(nsh_core::platform::Locale::parse);
             let (ink, room, _) = under(&text, width, scale, up);
             assert!(ink <= room, "{spans:?} in {line_height}: {ink} of {room}");
@@ -3280,36 +3296,32 @@ mod first_baseline {
                 } else {
                     0.0
                 };
-                spans.push((WORDS[random(24) as usize], size, random(5) == 0, shift));
+                let weight = [400, 400, 100, 700, 800, 900][random(6) as usize];
+                // Some of these leave a gap between lines.
+                let family = match random(12) {
+                    0 => Some("Helvetica Neue"),
+                    1 => Some("Hiragino Sans"),
+                    2 => Some("Georgia"),
+                    _ => None,
+                };
+                let word = WORDS[random(24) as usize];
+                spans.push((word, size, random(5) == 0, shift, weight, family));
             }
             let width = (random(2) == 0).then(|| 40.0 + random(200) as f32);
             let max_lines = [0, 0, 1, 2][random(4) as usize];
             let scale = 1.0 + random(3) as f64;
             let up = random(2) == 0;
-            let mut text = tight(&spans, line_height, max_lines);
-            for span in &mut text.spans {
-                span.style.font_weight = [400, 400, 100, 700, 800, 900][random(6) as usize];
-                // Some of these leave a gap between lines.
-                span.style.font_family = match random(12) {
-                    0 => Some("Helvetica Neue"),
-                    1 => Some("Hiragino Sans"),
-                    2 => Some("Georgia"),
-                    _ => None,
-                }
-                .map(nsh_core::FontFamily::new);
-            }
+            let mut text = styled(&spans, line_height, max_lines);
             // Korean takes Chinese characters from its own font.
             text.locale = match random(6) {
                 0 => nsh_core::platform::Locale::parse("ko-KR"),
                 1 => nsh_core::platform::Locale::parse("ja-JP"),
                 _ => None,
             };
-            let weights: Vec<u16> = text.spans.iter().map(|s| s.style.font_weight).collect();
-            let families: Vec<_> = text.spans.iter().map(|s| s.style.font_family).collect();
             let language = text.locale;
             let (ink, room, over) = under(&text, width, scale, up);
             let of = format!(
-                "{case}: {spans:?} of {weights:?}, {families:?}, {language:?} in {line_height}, {width:?}, {max_lines} lines, {scale}x, {up}"
+                "{case}: {spans:?}, {language:?} in {line_height}, {width:?}, {max_lines} lines, {scale}x, {up}"
             );
             assert!(
                 ink <= room,
