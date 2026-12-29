@@ -140,7 +140,9 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Forgets the nodes put back, clearing in `keys` those alone: the
-    /// buffer is as long as the tree is large.
+    /// buffer is as long as the tree is large. With no fewer of them than
+    /// it has words, all of it: every bit set is one of theirs
+    /// ([`Self::take_put_back`]).
     fn end_put_back(&mut self, mut keys: Keys) {
         if self.put_back.len() < keys.0.len() {
             for &id in &self.put_back {

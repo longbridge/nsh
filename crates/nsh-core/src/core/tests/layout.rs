@@ -1204,6 +1204,32 @@ fn a_view_that_came_back_in_a_whole_animation_moves_in_the_next_commit() {
     assert_eq!(seen, [(6, true), (8, true), (10, true)].into());
 }
 
+/// However few or many views came back in a large tree, they move in the
+/// next commit: what notes them is cleared one by one while they are fewer
+/// than its words, and at once from there on.
+#[test]
+fn views_that_came_back_in_a_large_tree_move_in_the_next_commit() {
+    let rows: Vec<NodeId> = (0..200).map(|i| 100 + 2 * i).collect();
+    for count in [1, 3, 4, 5] {
+        let mut c = region();
+        let views: Vec<_> = rows.iter().map(|&id| (id, 4, Some(10.0))).collect();
+        motions(&mut c, stacked(&views));
+        let back = &rows[rows.len() - count..];
+        motions(&mut c, back.iter().map(|&id| take_out(4, id)).collect());
+        let mut ops = vec![animate(2)];
+        ops.extend(back.iter().map(|&id| put(4, id, Some(6))));
+        let seen = motions(&mut c, ops);
+        assert!(back.iter().all(|id| !seen[id]), "{count}: {seen:?}");
+        assert_eq!(
+            c.put_back_keys.0.len(),
+            4,
+            "the words the counts are around"
+        );
+        let seen = motions(&mut c, vec![animate(2), put(4, 8, Some(back[0]))]);
+        assert!(back.iter().all(|id| seen[id]), "{count}: {seen:?}");
+    }
+}
+
 /// A view that moves to another one it follows animates its own frame
 /// alone (`follow.rs`): not when it came back in the commit, itself or with
 /// what it is in, but when only something else did.
