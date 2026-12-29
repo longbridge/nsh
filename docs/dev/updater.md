@@ -217,7 +217,8 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
   the lock, letting `installAndRestart` finish the stage in `run_at_exit` (retrying briefly for async handle release)
   after the windows and views have been dropped. Locks held by other processes or of unknown ownership fail immediately
   (keeping the app open and the downloaded archive on disk) and include the other process names in the error when
-  Restart Manager reports them.
+  Restart Manager reports them. After the swap `uninstall_entry` writes the new version into the entry that
+  `nsh package`'s installer made in Settings › Apps, when that entry is of this installation.
 - **Restarting** is `Application.restart()`'s path, the one way an NSH app starts again: the app quits as the user's
   quit does (storage written, windows closed), and the new version starts only after this process has exited, so the
   two never run side by side. Everything that can refuse the new app (its id, its executable, its signature) is
