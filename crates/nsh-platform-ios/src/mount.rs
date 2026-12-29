@@ -10845,6 +10845,8 @@ mod tests {
     #[test]
     #[ignore = "requires a UIKit main-thread harness"]
     fn context_menu_preview_refreshes_on_text_size_image_and_stops_on_dismiss() {
+        use std::sync::Arc;
+
         use dispatch2::MainThreadBound;
         use nsh_core::{
             AttributedText, Bounds, ImageOptions, ImageSource, MountBatch, ResizeMode,
@@ -10852,7 +10854,6 @@ mod tests {
         };
         use objc2::msg_send;
         use objc2_ui_kit::UIWindow;
-        use std::sync::Arc;
 
         struct NoopSink;
         impl nsh_engine::MountSink for NoopSink {
