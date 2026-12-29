@@ -9,14 +9,14 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashSet;
 
-use super::{Core, Key, NO_KEY, Positional, ScalePlace, prop_bit};
+use super::{Core, Key, NO_KEY, Positional, prop_bit};
 use crate::{
     Measurement, NodeId, TextEngine,
     element::{
         ElementRef, RefTarget, ScrollEvent, caught, untracked,
         watch::{
-            FocusHandler, MeasureHandler, Order, OrderElements, OrderHandler, ScrollHandler,
-            Watches, shown_bit,
+            FocusHandler, MeasureHandler, Order, OrderElements, OrderHandler, ScalePlace,
+            ScrollHandler, Watches, shown_bit,
         },
     },
     geometry::{Points, Size},
@@ -77,28 +77,25 @@ impl<M: TextEngine> Core<M> {
     fn sync_shown_watches(&mut self) -> bool {
         let watches = &self.components.executor.watches;
         let dirty = std::mem::take(&mut watches.borrow_mut().shown_dirty);
-        #[cfg(test)]
         if dirty == 0 {
+            #[cfg(test)]
             self.check_scales_not_marked();
+            return false;
         }
-        dirty != 0 && self.sync_changed_shown_watches(dirty)
-    }
-
-    /// Out of line: most commits change neither.
-    #[inline(never)]
-    fn sync_changed_shown_watches(&mut self, dirty: u8) -> bool {
         let directed = dirty & shown_bit::DIRECTION != 0 && self.sync_direction_watches();
         // Until something is zoomed each scale is 1, which every watch knows.
-        let scaled = dirty & shown_bit::SCALE != 0 && self.zoomed && self.sync_scale_watches();
+        let scaled = dirty & shown_bit::SCALE != 0
+            && self.components.executor.watches.borrow().scales.zoomed
+            && self.sync_scale_watches();
         directed || scaled
     }
 
     /// The scale any watched element shows at may have changed: the scale
     /// watches look at the end of the round.
     pub(super) fn scales_changed(&mut self) {
+        let mut watches = self.components.executor.watches.borrow_mut();
         // Before the first zoom each is 1, wherever it is.
-        if self.zoomed {
-            let mut watches = self.components.executor.watches.borrow_mut();
+        if watches.scales.zoomed {
             watches.shown_dirty |= shown_bit::SCALE;
             watches.scales.mark_all();
         }
@@ -119,8 +116,12 @@ impl<M: TextEngine> Core<M> {
     /// watches with it, or comes back to where it was, in another order.
     #[inline(never)]
     pub(super) fn scale_watched_moves(&mut self, key: Key, place: ScalePlace) {
-        self.scale_moved.push((self.nodes[key as usize].id, place));
-        self.components.executor.watches.borrow_mut().shown_dirty |= shown_bit::SCALE;
+        let mut watches = self.components.executor.watches.borrow_mut();
+        watches
+            .scales
+            .moved
+            .push((self.nodes[key as usize].id, place));
+        watches.shown_dirty |= shown_bit::SCALE;
     }
 
     /// Where view `key` is, as far as the scale of what is in it goes.
@@ -130,11 +131,16 @@ impl<M: TextEngine> Core<M> {
         (around, node.is_overlay() || self.own_root_view(key))
     }
 
-    /// Has all scale watches look when a view of [`Self::scale_moved`] is
+    /// Has all scale watches look when a view of `ScaleWatches::moved` is
     /// still there, and elsewhere: which of them are in it is not known.
     pub(super) fn settle_scale_moved(&mut self) {
-        let released = std::mem::take(&mut self.scale_released);
-        let mut moved = std::mem::take(&mut self.scale_moved);
+        let (released, mut moved) = {
+            let scales = &mut self.components.executor.watches.borrow_mut().scales;
+            (
+                std::mem::take(&mut scales.released),
+                std::mem::take(&mut scales.moved),
+            )
+        };
         // Where each was as the round began. No node is written here: that
         // would have the page origins of all worked out again.
         moved.sort_by_key(|&(id, _)| id);
@@ -192,8 +198,9 @@ impl<M: TextEngine> Core<M> {
     /// Each scale watch that has nothing to look at knows its scale.
     #[cfg(test)]
     fn check_scales_not_marked(&self) {
-        for target in self.components.executor.watches.borrow().scales.refs() {
-            if self.zoomed && !target.scale_marked() {
+        let watches = self.components.executor.watches.borrow();
+        for target in watches.scales.refs() {
+            if watches.scales.zoomed && !target.scale_marked() {
                 let scale = self.scale_of(target);
                 for watch in target.scales().iter() {
                     assert_eq!(watch.last, scale, "a scale changed unmarked");
@@ -209,7 +216,8 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Tells the scale watches of the refs marked of a scale other than the
-    /// one they know; whether one ran.
+    /// one they know; whether one ran. Out of line: most commits have none.
+    #[inline(never)]
     fn sync_scale_watches(&mut self) -> bool {
         self.settle_scale_moved();
         #[cfg(test)]

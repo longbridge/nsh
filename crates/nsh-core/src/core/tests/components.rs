@@ -3920,9 +3920,9 @@ fn a_scale_watch_follows_zooms_retarget_and_detach_while_it_is_watched() {
         assert!(c.commit().is_none(), "settles in one batch");
     };
     // Nothing is looked at before the first zoom.
-    assert!(!core.zoomed);
+    assert!(!core.components.executor.watches.borrow().scales.zoomed);
     core.set_zoom(outer, 1.0);
-    assert!(!core.zoomed);
+    assert!(!core.components.executor.watches.borrow().scales.zoomed);
     core.set_zoom(outer, 2.0);
     shows(&mut core, "scale 2");
     // Back at 1 is told too, and so is a zoom after it.
@@ -4499,7 +4499,11 @@ fn rows_that_go_or_change_places_have_no_scale_watch_look() {
         scale_target(core, 0).scale_marked()
     };
     put(&mut core, pane, Some(first));
-    assert!(core.scale_moved.is_empty(), "nothing to settle");
+    let settled = |c: &Core<FakeEngine>| {
+        let watches = c.components.executor.watches.borrow();
+        watches.scales.moved.is_empty()
+    };
+    assert!(settled(&core), "nothing to settle");
     assert!(!looks(&mut core), "in another order");
     put(&mut core, pane, None);
     put(&mut core, pane, Some(first));

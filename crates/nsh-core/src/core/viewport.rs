@@ -409,7 +409,7 @@ impl<M: TextEngine> Core<M> {
             // It starts at 1, so the first change zooms something.
             if scroll.zoom != scale {
                 scroll.zoom = scale;
-                self.zoomed = true;
+                self.components.executor.watches.borrow_mut().scales.zoomed = true;
                 self.scales_changed();
             }
         }

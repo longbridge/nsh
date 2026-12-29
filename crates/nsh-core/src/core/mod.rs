@@ -234,11 +234,6 @@ mod dirty {
     pub(super) const DIRECTION: u32 = 1 << 23;
 }
 
-/// What a view is in, 0 for nothing, and whether it shows apart from it, at a
-/// scale of its own: while neither changes, what is around it and its zoom say
-/// the scale of what is in it.
-type ScalePlace = (NodeId, bool);
-
 /// What a node's props say in a bit each (`Node::prop_bits`).
 mod prop_bit {
     /// `panEnabled={false}`: its pan listeners and values are kept while
@@ -2558,16 +2553,6 @@ pub struct Core<M: TextEngine> {
     reorder_batch: Option<ReorderBatch>,
     track_tree_order: bool,
     tree_order_changed: bool,
-    /// Whether a scroll view was ever zoomed: until then every view shows
-    /// at the scale 1.
-    zoomed: bool,
-    /// The views that came, moved or went in this round with an element in
-    /// them whose scale is watched, in order, each with its place before
-    /// ([`Core::scale_place`]).
-    scale_moved: Vec<(NodeId, ScalePlace)>,
-    /// Whether one of them was released in this round: its id and its
-    /// parent's may be another view's now.
-    scale_released: bool,
     /// Tree order only once a `zIndex` restacks a view
     /// ([`Core::set_tree_order_on_restack`]).
     tree_order_on_restack: bool,

@@ -150,16 +150,29 @@ pub(crate) struct ScaleWatch {
     pub(crate) last: f32,
 }
 
+/// What a view is in, 0 for nothing, and whether it shows apart from it, at a
+/// scale of its own: while neither changes, what is around it and its zoom say
+/// the scale of what is in it.
+pub(crate) type ScalePlace = (NodeId, bool);
+
 /// The scale watches of a commit round's end. There may be one in each row of
 /// a long page, so what one row costs must not grow with them: the refs to
-/// look at are listed as something happens to them, not searched for.
+/// look at are listed as something happens to them, not searched for. All of
+/// it is here and not in the core, as only a page that zooms has a use for it.
 #[derive(Default)]
 pub(crate) struct ScaleWatches {
     /// Each watch's ref, oldest first.
     refs: Vec<(u32, RefTarget)>,
     /// Whether a scroll view was ever zoomed. Until then each scale is 1,
     /// which every watch knows, and there is nothing to list.
-    zoomed: bool,
+    pub(crate) zoomed: bool,
+    /// The views that came, moved or went in this round with an element in
+    /// them whose scale is watched, in order, each with its place before
+    /// (`Core::scale_place`).
+    pub(crate) moved: Vec<(NodeId, ScalePlace)>,
+    /// Whether one of them was released in this round: its id and its
+    /// parent's may be another view's now.
+    pub(crate) released: bool,
     /// Those to look at, each once ([`RefTarget::mark_scale`]).
     marked: Vec<RefTarget>,
 }
@@ -168,7 +181,6 @@ impl ScaleWatches {
     /// All look at the end of the round: a zoom changed, or what can change
     /// the scale of any.
     pub(crate) fn mark_all(&mut self) {
-        self.zoomed = true;
         for at in 0..self.refs.len() {
             let target = self.refs[at].1.clone();
             self.mark(&target);

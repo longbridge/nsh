@@ -1322,7 +1322,12 @@ impl<M: TextEngine> Core<M> {
             }
         }
         if node.prop_bits & prop_bit::SCALE_WATCHED != 0 {
-            self.scale_released = true;
+            self.components
+                .executor
+                .watches
+                .borrow_mut()
+                .scales
+                .released = true;
             // A child that stays is out of the tree now.
             for &child in &node.children {
                 let watched = self.nodes.get(child as usize);
