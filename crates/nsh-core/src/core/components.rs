@@ -1610,6 +1610,13 @@ pub(super) struct Components {
     /// they take over: a view with a shared element key, old or new, takes
     /// part in no matching ([`Core::match_child`]).
     pub(super) flipping: bool,
+    /// While an item's content is matched ([`Region::Item`]), down through
+    /// its nodes: what is pressable there reports a press going in and out,
+    /// listened to or not, so the core knows of one in progress
+    /// ([`Core::in_use`]). (Regions in it are made anew with the next item.)
+    ///
+    /// [`Region::Item`]: crate::element::flow::Region::Item
+    pub(super) in_item: bool,
     /// The parents nodes moved out of and into since the order watches
     /// last looked (`core/watch.rs`), as an app's keyed reorder moves its
     /// rows: only a watch whose elements share one of them (or an ancestor
@@ -1902,6 +1909,7 @@ impl Default for Components {
             merges: FxHashMap::default(),
             filling: None,
             flipping: false,
+            in_item: false,
             moved: Vec::new(),
             relinked: Vec::new(),
             placement_roots: Vec::new(),
@@ -5502,6 +5510,10 @@ impl<M: TextEngine> Core<M> {
             mask.set(*kind, true);
             inst.handlers.push(id, *kind, handler.clone());
         }
+        if self.components.in_item && crate::input::has_tap(mask) {
+            mask.set(EventKind::PressDown, true);
+            mask.set(EventKind::PressUp, true);
+        }
         // The responder hears the touches the platform reports.
         if let Some(responder) = &el.responder {
             mask.set(EventKind::Touch, true);
@@ -8777,6 +8789,7 @@ impl<M: TextEngine> Core<M> {
         // Before a cancelled press's release is dropped: it still ends the
         // span's press.
         self.span_state(id, kind);
+        self.note_press(id, kind);
         // A cancelled press's release reaches no one, JS included.
         if self.drop_cancelled_press(id, kind, payload) {
             return true;

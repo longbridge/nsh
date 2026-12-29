@@ -99,9 +99,10 @@ longer: the slots are as many as it ever held, and one more of them gives every 
 view. In a table that was taller, which has slots to spare, a scroll of several rows at once has the row more.
 
 What a drawn cell holds is its row's (by its index in the data): signals, an input's draft, the focus. In JS the
-content is made for each row. A Rust closure's content is matched with the last row's (`Renderer::render_into`), so
-views known to only show something are updated in place, and any other content (`holds_state`, `renderer.rs`) is made
-anew.
+content is made for each row. A Rust closure's content is matched with the last row's (`Renderer::render_into`,
+`Region::Item`), so views known to only show something or to listen are updated in place. It is made anew when it holds
+something itself (`holds_state`, `renderer.rs`), or the focus, a press or a finger is in it as another row takes the slot
+(`Core::in_use`, `touch.rs`).
 
 `onScroll` and `scrollOffset()` use the body's logical offsets (`Geo.cx`, `Geo.cy`).
 `Dt::report` reads the same geometry for visible ranges, content and viewport sizes,

@@ -57,6 +57,8 @@ pub(crate) struct TouchState {
     /// ([`Command::CancelPress`]): its release reports nothing, and it
     /// shows no `active:` styles, until the next press begins.
     pub(super) cancelled: Option<NodeId>,
+    /// The views that reported a press going in and not out yet.
+    down: Vec<NodeId>,
 }
 
 impl TouchState {
@@ -423,6 +425,44 @@ impl<T: TextEngine> Core<T> {
             self.nodes[key as usize].states &= !crate::tailwind::state::PRESSED;
             self.states_changed(key);
         }
+    }
+
+    /// A press went in or out of view `id`.
+    pub(super) fn note_press(&mut self, id: NodeId, kind: EventKind) {
+        if !matches!(kind, EventKind::PressDown | EventKind::PressUp) {
+            return;
+        }
+        let mut down = std::mem::take(&mut self.components.touch.down);
+        // (A view removed while it is pressed reports no end.)
+        down.retain(|&other| other != id && self.key(other).is_ok());
+        if kind == EventKind::PressDown {
+            down.push(id);
+        }
+        self.components.touch.down = down;
+    }
+
+    /// Whether the keyboard focus, a press or a finger a listener follows
+    /// is on view `outer` or a view inside it.
+    pub(super) fn in_use(&self, outer: NodeId) -> bool {
+        let touch = &self.components.touch;
+        if self.focus.is_none() && touch.down.is_empty() && touch.paths.is_empty() {
+            return false;
+        }
+        let Ok(outer) = self.key(outer) else {
+            return false;
+        };
+        let within = |id: NodeId| self.key(id).is_ok_and(|key| self.is_within(key, outer));
+        let focused = match self.focus {
+            // Reported since the chain was worked out.
+            Some((_, id)) if self.focus_moved => within(id),
+            Some(_) => {
+                self.nodes[outer as usize].states & crate::tailwind::state::FOCUS_WITHIN != 0
+            }
+            None => false,
+        };
+        focused
+            || touch.down.iter().any(|&id| within(id))
+            || (touch.paths.iter().flat_map(|(_, path)| path)).any(|&(id, _)| within(id))
     }
 
     /// Whether view `key` is inside the view whose press was cancelled.

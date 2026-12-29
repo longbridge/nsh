@@ -1,0 +1,222 @@
+//! What draws one item, then another ([`Renderer::render_into`], a table's
+//! cells): its views are updated in place, unless the focus, a press or a
+//! finger is in them.
+
+use std::cell::RefCell;
+
+use super::*;
+use crate::{
+    TouchEvent, TouchPhase, TouchPoint,
+    element::{Renderer, Root, SignalEquals, input, signal_with},
+    geometry::point,
+    prelude::*,
+    tailwind::state::FOCUSED,
+};
+
+thread_local! {
+    static ITEM: Cell<Option<Signal<u32>>> = const { Cell::new(None) };
+    /// How often its content was made.
+    static DRAWN: Cell<u64> = const { Cell::new(0) };
+    /// The items whose handlers ran.
+    static HEARD: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+fn heard() -> Vec<u32> {
+    HEARD.with(RefCell::take)
+}
+
+/// Shows an item: a button and what follows touches, beside a text field
+/// for item 5.
+#[component]
+fn DrawnItem() -> impl IntoElement {
+    let item = signal_with(12u32, SignalEquals::Never);
+    ITEM.set(Some(item));
+    let render = Renderer::new(|&item: &u32| {
+        let hear = move || HEARD.with_borrow_mut(|heard| heard.push(item));
+        view()
+            .children((item == 5).then(|| input()))
+            .child(view().test_id("button").on_press(hear))
+            .child(
+                view()
+                    .test_id("touched")
+                    .on_touch(move |_: &TouchEvent| hear()),
+            )
+    });
+    view()
+        .child(Renderer::render_into(view(), move || {
+            let item = item.get();
+            DRAWN.set(DRAWN.get() + 1);
+            Some((
+                render.clone(),
+                "cell".into(),
+                item.into(),
+                item,
+                DRAWN.get(),
+            ))
+        }))
+        .child(view().test_id("outside").on_press(|| {}))
+}
+
+fn named(c: &Core<FakeEngine>, test_id: &str) -> NodeId {
+    let is = |node: &Node| {
+        (node.props.as_ref()).is_some_and(|props| props.test_id.as_deref() == Some(test_id))
+    };
+    (c.nodes.iter())
+        .find(|(_, node)| is(node))
+        .map(|(_, node)| node.id)
+        .unwrap()
+}
+
+fn shown() -> Core<FakeEngine> {
+    let mut c = core();
+    c.mount_root(&Root::of::<DrawnItem>());
+    c.commit().unwrap();
+    heard();
+    c
+}
+
+fn show(c: &mut Core<FakeEngine>, item: u32) {
+    let shown = ITEM.get().unwrap();
+    {
+        let _entered = c.components.runtime.enter();
+        shown.set(item);
+    }
+    // (Nothing to mount when the views only take other listeners.)
+    c.commit();
+}
+
+fn press(c: &mut Core<FakeEngine>, id: NodeId, kinds: &[EventKind]) {
+    for &kind in kinds {
+        c.component_event(id, kind, &EventPayload::None);
+    }
+}
+
+#[test]
+fn another_item_takes_the_views_of_the_last_one() {
+    let mut c = shown();
+    let button = named(&c, "button");
+    show(&mut c, 27);
+    assert_eq!(named(&c, "button"), button);
+    press(&mut c, button, &[EventKind::PressDown, EventKind::PressUp]);
+    press(&mut c, button, &[EventKind::Press]);
+    assert_eq!(heard(), [27]);
+    // The focus and a press elsewhere.
+    let outside = named(&c, "outside");
+    c.set_states(outside, FOCUSED);
+    press(&mut c, outside, &[EventKind::PressDown]);
+    show(&mut c, 42);
+    show(&mut c, 57);
+    assert_eq!(named(&c, "button"), button);
+}
+
+#[test]
+fn a_press_ends_with_the_item_it_began_on() {
+    let mut c = shown();
+    let pressed = named(&c, "button");
+    // The platform is asked for what tells of a press in progress.
+    let key = c.key(pressed).unwrap();
+    assert!(c.nodes[key as usize].events.contains(EventKind::PressDown));
+    assert!(c.nodes[key as usize].events.contains(EventKind::PressUp));
+    press(&mut c, pressed, &[EventKind::PressDown]);
+    show(&mut c, 27);
+    assert_ne!(named(&c, "button"), pressed);
+    press(&mut c, pressed, &[EventKind::PressUp, EventKind::Press]);
+    assert_eq!(heard(), [0; 0]);
+    // Over: the next item takes the views again.
+    let now = named(&c, "button");
+    show(&mut c, 42);
+    assert_eq!(named(&c, "button"), now);
+    press(&mut c, now, &[EventKind::Press]);
+    assert_eq!(heard(), [42]);
+}
+
+/// An item shown and replaced, or drawn again, before the commit: the views
+/// shown are still those of the one before.
+#[test]
+fn runs_before_the_commit_are_told_from_what_is_shown() {
+    let write = |c: &mut Core<FakeEngine>, items: [u32; 2]| {
+        let (shown, drawn) = (ITEM.get().unwrap(), DRAWN.get());
+        for item in items {
+            let _entered = c.components.runtime.enter();
+            shown.set(item);
+        }
+        assert_eq!(DRAWN.get(), drawn + 2);
+        c.commit();
+    };
+    let mut c = shown();
+    let button = named(&c, "button");
+    press(&mut c, button, &[EventKind::PressDown]);
+    write(&mut c, [27, 27]);
+    assert_ne!(named(&c, "button"), button);
+    // Item 5 held a draft: not what is shown last, nor what comes.
+    show(&mut c, 5);
+    let button = named(&c, "button");
+    write(&mut c, [27, 42]);
+    assert_ne!(named(&c, "button"), button);
+    // Back where it was: nothing left.
+    let button = named(&c, "button");
+    press(&mut c, button, &[EventKind::PressDown]);
+    write(&mut c, [27, 42]);
+    assert_eq!(named(&c, "button"), button);
+}
+
+#[test]
+fn the_focus_does_not_go_to_another_item() {
+    // Told before the commit that shows the item, and in it.
+    for committed in [true, false] {
+        let mut c = shown();
+        let button = named(&c, "button");
+        c.set_states(button, FOCUSED);
+        if committed {
+            c.commit();
+        }
+        show(&mut c, 27);
+        let now = named(&c, "button");
+        assert_ne!(now, button);
+        assert!(c.key(button).is_err());
+        show(&mut c, 42);
+        assert_eq!(named(&c, "button"), now);
+    }
+}
+
+#[test]
+fn a_finger_moves_on_the_item_it_went_down_on() {
+    let mut c = shown();
+    let touched = named(&c, "touched");
+    let touch = |phase| {
+        EventPayload::Touch(Box::new(TouchEvent {
+            phase,
+            timestamp: 0.0,
+            modifiers: Default::default(),
+            activated: None,
+            points: vec![TouchPoint {
+                id: 7,
+                target: touched,
+                path: match phase {
+                    TouchPhase::Start => vec![touched],
+                    _ => Vec::new(),
+                },
+                page: point(px(1.0), px(1.0)),
+                location: point(px(1.0), px(1.0)),
+                changed: true,
+                pointer_type: crate::PointerType::Touch,
+                pressure: 0.5,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                coalesced: Vec::new(),
+                eraser: false,
+                barrel: false,
+            }],
+        }))
+    };
+    c.component_event(ROOT_ID, EventKind::Touch, &touch(TouchPhase::Start));
+    assert_eq!(heard(), [12]);
+    show(&mut c, 27);
+    assert_ne!(named(&c, "touched"), touched);
+    c.component_event(ROOT_ID, EventKind::Touch, &touch(TouchPhase::Move));
+    c.component_event(ROOT_ID, EventKind::Touch, &touch(TouchPhase::End));
+    assert_eq!(heard(), [0; 0]);
+    let now = named(&c, "touched");
+    show(&mut c, 42);
+    assert_eq!(named(&c, "touched"), now);
+}

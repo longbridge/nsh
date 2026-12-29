@@ -1135,6 +1135,63 @@ fn what_a_drawn_cell_holds_leaves_with_its_row() {
     }
 }
 
+/// Cells with a button: which row's has the focus, which was pressed.
+#[component]
+fn ButtonRows() -> impl IntoElement {
+    let focused = signal(None);
+    let opened = signal(Vec::new());
+    view()
+        .child(
+            data_table()
+                .test_id("table")
+                .h(px(200.0))
+                .row_height(px(28.0))
+                .columns(vec![column("a")])
+                .data(DataTableRows::new(400).texts("a", (0..400).map(|i| format!("row{i}"))))
+                .render_cell(move |cell: &DataTableCell| {
+                    let row = cell.row;
+                    view()
+                        .on_focus(move || focused.set(Some(row)))
+                        .on_press(move || opened.update(|rows| rows.push(row)))
+                        .child(text(cell.text.clone()))
+                }),
+        )
+        .child(text(move || format!("Focused {:?}", focused.get())))
+        .child(text(move || format!("Opened {:?}", opened.get())))
+}
+
+/// The focus is not on the row that takes the slot of the focused one.
+#[test]
+fn the_focus_in_a_drawn_cell_leaves_with_its_row() {
+    for step in [9.0, 60.0, 150.0] {
+        let mut app = start::<ButtonRows>();
+        app.wait_for("row0").unwrap();
+        app.wheel("id:table", point(px(0.0), px(280.0))).unwrap();
+        app.wait_for("row12").unwrap();
+        for _ in 0..40 {
+            if app.shows("Focused Some(12)") {
+                break;
+            }
+            app.press_key("tab").unwrap();
+        }
+        app.wait_for("Focused Some(12)").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("Opened [12]").unwrap();
+        for turn in 1..=(1200.0 / step) as usize {
+            app.wheel("id:table", point(px(0.0), px(step))).unwrap();
+            let first = ((280.0 + step * turn as f32) / 28.0) as usize + 3;
+            app.wait_for(&format!("row{first}")).unwrap();
+            // Row 12's own while it is in reach, then no row's.
+            app.press_key("enter").unwrap();
+        }
+        let opened = app.screen().texts();
+        let opened = opened.iter().find(|text| text.starts_with("Opened"));
+        let rows = opened.unwrap().trim_start_matches("Opened ");
+        let rows: Vec<u32> = serde_json::from_str(rows).unwrap();
+        assert!(rows.iter().all(|&row| row == 12), "{step} points: {rows:?}");
+    }
+}
+
 /// The table's renderer draws the cells of columns without their own.
 #[component]
 fn ColumnRendererOverTable() -> impl IntoElement {
