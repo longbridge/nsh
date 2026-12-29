@@ -427,28 +427,33 @@ impl ElementRef {
         rtl.read_only()
     }
 
-    /// How large the element carrying the ref shows, as a scale of the size
-    /// it is laid out at: the zoom of the scroll views around it. `on_layout`
-    /// and [`Self::measure`] give the layout size, which a zoom leaves as it
-    /// is; what is made as large as the element shows multiplies by this.
-    /// 1 without an element. Followed until the current owner is disposed.
+    /// Watches how large the element carrying the ref shows, as a scale of
+    /// the size it is laid out at: the zoom of the scroll views around it, 1
+    /// without an element. `on_layout` and [`Self::measure`] give the layout
+    /// size, which a zoom leaves as it is; what is made as large as the
+    /// element shows multiplies by this.
+    ///
+    /// `known` is the scale the caller goes by now. `handler` hears each one
+    /// that differs from what it knows, in the batch that changes it, until
+    /// the current owner is disposed.
     #[doc(hidden)]
-    pub fn shown_scale(&self) -> ReadSignal<f32> {
-        let scale = signal(1.0);
+    pub fn watch_shown_scale(&self, known: f32, handler: impl Fn(f32) + 'static) {
         if let Some(target) = self.target()
             && let Some(executor) = target.0.executor.upgrade()
         {
             target.0.watched.update(|bits| bits | shown_bit::SCALE);
             let watches = executor.watches.clone();
-            let id = watches.borrow_mut().add_scale(target, scale);
+            let id = watches
+                .borrow_mut()
+                .add_scale(target, known, Rc::new(handler));
             let weak = Rc::downgrade(&watches);
             cleanup(move || {
                 if let Some(watches) = weak.upgrade() {
-                    watches.borrow_mut().scales.retain(|watch| watch.id != id);
+                    let removed = watches.borrow_mut().remove_scale(id);
+                    drop(removed);
                 }
             });
         }
-        scale.read_only()
     }
 
     /// The mouse's moves over the element carrying the ref, as

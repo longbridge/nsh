@@ -131,12 +131,18 @@ pub(crate) struct DirectionWatch {
     pub(crate) rtl: Signal<Option<bool>>,
 }
 
+/// A scale watch's handler: the scale its element shows at now.
+pub(crate) type ScaleHandler = Rc<dyn Fn(f32)>;
+
 /// How large the node carrying an element ref shows, as a scale of its
 /// layout size.
 pub(crate) struct ScaleWatch {
     pub(crate) id: u32,
     pub(crate) target: RefTarget,
-    pub(crate) scale: Signal<f32>,
+    /// Hears a scale other than the last.
+    pub(crate) handler: ScaleHandler,
+    /// What the watching view goes by.
+    pub(crate) last: f32,
 }
 
 /// The views' watches, oldest first.
@@ -289,12 +295,24 @@ impl Watches {
         id
     }
 
-    pub(crate) fn add_scale(&mut self, target: RefTarget, scale: Signal<f32>) -> u32 {
+    pub(crate) fn add_scale(&mut self, target: RefTarget, last: f32, handler: ScaleHandler) -> u32 {
         let id = self.next;
         self.next += 1;
-        self.scales.push(ScaleWatch { id, target, scale });
+        self.scales.push(ScaleWatch {
+            id,
+            target,
+            handler,
+            last,
+        });
         self.shown_dirty |= shown_bit::SCALE;
         id
+    }
+
+    /// Removes scale watch `id`; returns it so it is dropped outside the
+    /// borrow.
+    pub(crate) fn remove_scale(&mut self, id: u32) -> Option<ScaleWatch> {
+        let i = self.scales.iter().position(|w| w.id == id)?;
+        Some(self.scales.remove(i))
     }
 }
 

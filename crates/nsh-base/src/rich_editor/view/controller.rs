@@ -947,12 +947,10 @@ impl Rv {
         });
         // A zoom moves the content on the page without a layout.
         let rv = self.clone();
-        let scale = self.content.shown_scale();
-        effect(move || {
-            let scale = scale.get();
-            if rv.placing.scale.replace(scale) != scale {
-                untracked(|| rv.place());
-            }
+        let known = self.placing.scale.get();
+        self.content.watch_shown_scale(known, move |scale| {
+            rv.placing.scale.set(scale);
+            rv.place();
         });
         // The viewport getting shorter (the software keyboard lifted over
         // the page, a window resized) can leave the caret below what shows:

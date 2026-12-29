@@ -3886,7 +3886,8 @@ fn ScaleProbe() -> impl IntoElement {
         .child(when(
             move || stage.get() != 3,
             move || {
-                let scale = target.shown_scale();
+                let scale = signal(1.0_f32);
+                target.watch_shown_scale(1.0, move |shown| scale.set(shown));
                 text(move || format!("scale {}", scale.get()))
             },
         ))
@@ -3983,8 +3984,9 @@ fn Watched() -> impl IntoElement {
             1 => second,
             _ => return,
         };
-        let scale = carrier.shown_scale();
-        effect(move || SCALES.with_borrow_mut(|heard| heard.push(scale.get())));
+        carrier.watch_shown_scale(1.0, |scale| {
+            SCALES.with_borrow_mut(|heard| heard.push(scale));
+        });
     });
     view().child(page(&first)).child(page(&second))
 }
@@ -4002,7 +4004,7 @@ fn two_pages() -> (Core<FakeEngine>, [[NodeId; 3]; 2]) {
     let scrolls = core.nodes.iter().filter(|(_, n)| n.scroll.is_some());
     let pages: Vec<_> = scrolls.map(|(_, n)| page(n)).collect();
     let pages = pages.try_into().expect("two scroll views");
-    assert_eq!(SCALES.take(), [1.0]);
+    assert!(SCALES.take().is_empty(), "it knows of 1");
     (core, pages)
 }
 
@@ -4058,7 +4060,7 @@ fn a_scale_watch_starts_in_a_zoomed_view_with_nothing_mounted() {
         let _entered = core.components.runtime.enter();
         DIRECTION_STAGE.get().unwrap().set(1);
     }
-    assert_eq!(heard(&mut core), [1.0, 3.0]);
+    assert_eq!(heard(&mut core), [3.0]);
 }
 
 #[test]

@@ -414,8 +414,8 @@ impl Ed {
         // own hit layer may let pointer events through: keep the origin
         // from the watch, in the batch that moves it.
         let shown = self.hooks.shown.clone();
-        let scale = self.hooks.outer.shown_scale();
-        effect(move || shown.scale.set(scale.get()));
+        let outer = self.hooks.outer;
+        outer.watch_shown_scale(shown.scale.get(), move |scale| shown.scale.set(scale));
         let ed = self.clone();
         watch_measure(
             move || ed.hooks.outer.node(),

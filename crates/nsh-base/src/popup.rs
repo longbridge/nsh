@@ -1130,9 +1130,11 @@ fn presented(
             cover.shown.set(false);
         }
         // Followed only while it is there.
+        let scale = signal(1.0);
+        anchor.watch_shown_scale(1.0, move |shown| scale.set(shown));
         let width = TriggerWidth {
             laid: width,
-            scale: anchor.shown_scale(),
+            scale: scale.read_only(),
         };
         let content = content(sheet, width);
         let cancel = {

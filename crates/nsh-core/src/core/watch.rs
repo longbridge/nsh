@@ -15,8 +15,8 @@ use crate::{
     element::{
         ElementRef, ScrollEvent, caught, untracked,
         watch::{
-            FocusHandler, MeasureHandler, Order, OrderElements, OrderHandler, ScaleWatch,
-            ScrollHandler, shown_bit,
+            FocusHandler, MeasureHandler, Order, OrderElements, OrderHandler, ScrollHandler,
+            shown_bit,
         },
     },
     geometry::{Points, Size},
@@ -84,7 +84,7 @@ impl<M: TextEngine> Core<M> {
     #[inline(never)]
     fn sync_changed_shown_watches(&mut self, dirty: u8) -> bool {
         let directed = dirty & shown_bit::DIRECTION != 0 && self.sync_direction_watches();
-        // Until something is zoomed each scale is the 1 its watch starts at.
+        // Until something is zoomed each scale is 1, which every watch knows.
         let scaled = dirty & shown_bit::SCALE != 0 && self.zoomed && self.sync_scale_watches();
         directed || scaled
     }
@@ -144,36 +144,42 @@ impl<M: TextEngine> Core<M> {
         changed
     }
 
-    /// As [`Self::sync_direction_watches`], for how large elements show.
+    /// Tells the scale watches of a scale other than the one they know;
+    /// whether one ran.
     fn sync_scale_watches(&mut self) -> bool {
         let watches = self.components.executor.watches.clone();
-        let watches = watches.borrow();
-        if watches.scales.is_empty() {
-            return false;
-        }
-        let carrier = |core: &Self, watch: &ScaleWatch| core.key(watch.target.node()?).ok();
+        let keys: Vec<_> = watches
+            .borrow()
+            .scales
+            .iter()
+            .map(|watch| watch.target.node().and_then(|id| self.key(id).ok()))
+            .collect();
         // All first: a note makes the page origins below stale.
-        for watch in &watches.scales {
-            if let Some(key) = carrier(self, watch) {
-                self.note_scale_watched(key);
+        for &key in keys.iter().flatten() {
+            self.note_scale_watched(key);
+        }
+        let mut changed = Vec::new();
+        for (watch, key) in watches.borrow_mut().scales.iter_mut().zip(keys) {
+            let scale = key.map_or(1.0, |key| self.shown_scale(key));
+            if std::mem::replace(&mut watch.last, scale) != scale {
+                changed.push((watch.id, watch.handler.clone(), scale));
             }
         }
         let _entered = self.components.runtime.enter();
-        let updates: Vec<_> = watches
-            .scales
-            .iter()
-            .filter_map(|watch| {
-                let scale = carrier(self, watch).map_or(1.0, |key| self.shown_scale(key));
-                let before = untracked(|| watch.scale.try_get())?;
-                (before != scale).then_some((watch.scale, scale))
-            })
-            .collect();
-        drop(watches);
-        let changed = !updates.is_empty();
-        for (signal, scale) in updates {
-            signal.try_set(scale);
+        let mut ran = false;
+        for (id, handler, scale) in changed {
+            // Removed by an earlier handler (its owner went): it hears
+            // nothing more.
+            if !watches.borrow().scales.iter().any(|w| w.id == id) {
+                continue;
+            }
+            if let Err(message) = caught(|| handler(scale)) {
+                log::error!(target: "js", "a scale watch failed: {message}");
+            }
+            self.apply_actions();
+            ran = true;
         }
-        changed
+        ran
     }
 
     /// Measures the measure watches' elements and tells the handlers of
