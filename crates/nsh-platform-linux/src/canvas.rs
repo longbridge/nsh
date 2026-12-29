@@ -210,7 +210,7 @@ pub(crate) fn reveal() {
 
 /// Whether some of `view` may show: false only when it lies wholly
 /// outside a clipping ancestor (a scroll view, `overflow: hidden`) or the
-/// window.
+/// window, whose edges an overlay in a popup of its own is not clipped to.
 ///
 /// Its box is carried up one widget at a time: a shared element's move
 /// draws its children scaled ([`crate::view::ViewState::content_scale`])
@@ -224,7 +224,7 @@ pub(crate) fn in_sight(view: &NshView) -> bool {
             return true;
         };
         b = m.transform_bounds(&b);
-        at = ancestor;
+        let below = std::mem::replace(&mut at, ancestor);
         let Some(a) = at.downcast_ref::<NshView>() else {
             continue;
         };
@@ -247,7 +247,8 @@ pub(crate) fn in_sight(view: &NshView) -> bool {
         }
         let (w, h) = (a.width() as f32, a.height() as f32);
         if b.x() >= w || b.y() >= h || b.x() + b.width() <= 0.0 || b.y() + b.height() <= 0.0 {
-            return false;
+            // Asked only here: this runs for each canvas on every draw.
+            return root && crate::popup::any_open() && crate::popup::shows(&below);
         }
     }
     true

@@ -4296,7 +4296,8 @@ pub enum Prop {
     /// unfocuses), `"newline"` (inserts a line break; multiline inputs
     /// only). Default: `"blurAndSubmit"` for one line, `"newline"` for
     /// several. A multiline input that submits still takes line breaks
-    /// from Shift+Return or Option / Alt+Return on desktops.
+    /// from Shift+Return or Option / Alt+Return on hardware keyboards,
+    /// and on Android those the on-screen keyboard types.
     #[prop(js = "submitBehavior", on = INPUT)]
     SubmitBehavior(Option<SubmitBehavior>),
     /// `pasteBehavior`: what a paste does: `"insert"` (default) inserts its

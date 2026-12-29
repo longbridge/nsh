@@ -896,6 +896,19 @@ chain for a game. A premultiplied composition swap chain avoids that detection
 on affected systems. Without a backdrop or transparency, `app_window::background`
 still clears to the opaque theme color and the system backdrop stays off.
 
+A menu bar is not part of that composition: the system, and `chrome::draw_menu_bar` in the
+dark theme, draw it with GDI into the redirection bitmap, so without one its strip shows
+what is behind the window. A normal window that opens with a menu bar and without
+transparency or a backdrop is therefore made with its redirection bitmap, under the same
+composition (`chrome::opens_with_bar`; the bitmap costs 4 bytes a pixel, so other windows
+go without). The batch that opens the window decides, also when it sets the menu after the
+window, as an effect does. Windows ignores a later change of the style: the bar of a window
+that opened before the app had any menu, or with a hidden title bar or a backdrop, stays
+empty, which `update_bar` warns of. A window with the bitmap that gets a backdrop later has
+its frame extended over the client area and that area cleared (`shell::set_material`), so
+the backdrop shows; the bar keeps its text in the dark theme only, as the system's own black
+text has no alpha there.
+
 ## Local file drops
 
 Views listening to `onFileDrop` register an OLE `IDropTarget` for their surface
