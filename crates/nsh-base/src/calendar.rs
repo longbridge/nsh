@@ -1332,18 +1332,6 @@ impl Grid {
         self.focus_asked.update(|n| *n += 1);
     }
 
-    /// Waits no longer for the focus of `cell` if this round moved to it: the
-    /// round ends it as no stop, or a further key passed it.
-    fn forget_move(self, cell: usize) {
-        if self.moved.get() == Some((render_round(), cell)) {
-            self.moving.with(|cells| {
-                if cells.back() == Some(&cell) {
-                    cells.pop_back();
-                }
-            });
-        }
-    }
-
     /// Moves the keyboard to `day`, turning the months to it.
     fn move_to(self, day: NaiveDate) {
         batch(|| {
@@ -2566,6 +2554,21 @@ struct Cell {
     shown: Option<Memo<bool>>,
 }
 
+/// Waits no longer for the focus of `cell` if this round moved to it: the
+/// round ends it as no stop, or a further key passed it.
+///
+/// Not a method of [`Grid`]: each day's effect calls it, and would keep a
+/// copy of the whole of it.
+fn forget_move(moving: Stored<VecDeque<usize>>, moved: Stored<Option<(u64, usize)>>, cell: usize) {
+    if moved.get() == Some((render_round(), cell)) {
+        moving.with(|cells| {
+            if cells.back() == Some(&cell) {
+                cells.pop_back();
+            }
+        });
+    }
+}
+
 /// A day cell: the date at its place of its month's weeks, whichever month
 /// shows.
 fn day(grid: Grid, cell: Cell, changed: Rc<dyn Fn(Date)>) -> AnyElement {
@@ -2621,7 +2624,7 @@ fn day(grid: Grid, cell: Cell, changed: Rc<dyn Fn(Date)>) -> AnyElement {
     effect(move || {
         let stop = is_stop.get();
         if !stop || disabled.get() {
-            grid.forget_move(id);
+            forget_move(grid.moving, grid.moved, id);
         }
         if !stop || !laid_out.get() {
             return;
@@ -2638,7 +2641,7 @@ fn day(grid: Grid, cell: Cell, changed: Rc<dyn Fn(Date)>) -> AnyElement {
             let round = render_round();
             let passed = match grid.moved.get() {
                 Some((at, cell)) if at == round => {
-                    grid.forget_move(cell);
+                    forget_move(grid.moving, grid.moved, cell);
                     true
                 }
                 _ => false,
