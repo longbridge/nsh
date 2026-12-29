@@ -29,9 +29,9 @@ use crate::generations::Generations;
 const MOST_GLYPHS: usize = 1024;
 
 /// A font, equal to every other one of its name, size, weight, axes and slant:
-/// Core Text makes the fonts a line falls back to again for each line. It takes
-/// two that differ only in their features as equal, which pick other glyphs but
-/// draw each one alike.
+/// Core Text makes the fonts a line falls back to again for each line. Two that
+/// differ only in their features are equal too: a feature picks other glyphs,
+/// and what is kept is kept by glyph.
 #[derive(PartialEq, Eq, Hash)]
 struct Face(CFRetained<CTFont>);
 
@@ -923,6 +923,34 @@ mod tests {
             let again = inks.line(&line(text, &font, None), 0.0, 2.0, |_, _, _| false);
             assert_eq!(GLYPHS_MEASURED.with(std::cell::Cell::take), 0, "{text}");
             assert_eq!(first, again, "{text}");
+        }
+    }
+
+    /// Fonts that differ only in their size, or only in their optical size, keep
+    /// depths of their own, whichever comes first.
+    #[test]
+    fn sizes_and_axes_keep_their_own_depths() {
+        let font = |size: CGFloat, optical: CGFloat| {
+            let font = system_font(size, 0.0);
+            // SAFETY: a valid font, and a numeric axis with its value.
+            unsafe {
+                let axis = CFNumber::new_i32(i32::from_be_bytes(*b"opsz"));
+                let descriptor = font.font_descriptor().copy_with_variation(&axis, optical);
+                font.copy_with_attributes(0.0, std::ptr::null(), Some(&descriptor))
+            }
+        };
+        let depth = |inks: &InkDescents, font: &CTFont| {
+            inks.line(&line("gjpqy", font, None), 0.0, 2.0, |_, _, _| false)
+                .expect("ink")
+        };
+        let fonts = [font(16.0, 17.0), font(16.0, 28.0), font(17.0, 17.0)];
+        let own = [0, 1, 2].map(|i| depth(&InkDescents::default(), &fonts[i]));
+        assert!(own[0] != own[1] && own[0] != own[2], "{own:?}");
+        for order in [[0, 1, 2], [2, 1, 0]] {
+            let inks = InkDescents::default();
+            for i in order {
+                assert_eq!(depth(&inks, &fonts[i]), own[i], "{i} of {order:?}");
+            }
         }
     }
 
