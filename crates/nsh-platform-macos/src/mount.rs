@@ -1061,7 +1061,7 @@ impl Mounter {
                 // viewport.
                 if old.size != frame.size {
                     crate::access::scroll_bar::moved(view);
-                    crate::scroll::resized(surface, view);
+                    crate::scroll::resized(surface, view, old.size);
                 }
                 match view.kind() {
                     ViewKind::Stack => crate::navigation::stack_resized(surface, view),
