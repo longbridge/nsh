@@ -220,8 +220,8 @@ twice before anything leaves the app: the URL (`check_url`: absolute, at most 16
 characters, never `javascript:`, `vbscript:`, `data:`, `blob:`, `file:`, `about:` or `asset:`, which run code or
 reach the app's own data rather than another app, and no scheme of one letter, which is a Windows path (`C:/…`)
 that `ShellExecuteW` would run as the program or script it names; on Windows also none of the system's own schemes for
-folders, searches and help, `REFUSED_ON_WINDOWS`, and its backend opens only a scheme whose class has the `URL Protocol`
-value, since `ShellExecuteW` reads any other as a name of the shell's; a web address needs a host) and the `openUrl` capability
+folders, searches and help, `REFUSED_ON_WINDOWS`, and its backends (Win32, GPUI) open only a scheme whose class has the
+`URL Protocol` value, since `ShellExecuteW` reads any other as a name of the shell's; a web address needs a host) and the `openUrl` capability
 (`Capabilities::open_url`: `true`, every scheme, or `{ "schemes": [...] }`; `Access::allows_open_url`), in the
 module's call (its promise rejects: a `TypeError` for the URL, `ERR_ACCESS_DENIED` for the capability) and again in
 the core for Rust callers (`false`, logged once). The embedding app's URL
