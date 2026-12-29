@@ -143,8 +143,8 @@ pub(crate) type CellMarks = (
 );
 pub(crate) type RowMarks = (Option<usize>, Option<usize>);
 
-/// The handle of a table: its props, signals and state, shared. Every
-/// closure and memo of a cell, row and title keeps one, some 1,800 in a
+/// The handle of a table: its props, signals and state, shared. Most
+/// closures and memos of a cell, row and title keep one, some 1,800 in a
 /// window of 20 columns, so it is a pointer rather than the fields.
 #[derive(Clone)]
 pub(crate) struct Dt(Rc<Table>);
