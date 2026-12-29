@@ -8,16 +8,25 @@
 
 use nsh_core::prelude::*;
 
+/// What [`ready`] tells a view when formulas load later: none where they
+/// are linked in, so a view pays nothing for it.
+pub(super) fn loaded() -> Option<Signal<bool>> {
+    cfg!(all(feature = "math", target_arch = "wasm32")).then(|| signal(false))
+}
+
 /// Whether formulas can be typeset now. Where they load later, a call that
 /// finds them missing starts loading and sets `loaded` when that is over
 /// (reading it here makes the caller's row again then).
 #[cfg(all(feature = "math", target_arch = "wasm32"))]
-pub(super) fn ready(loaded: Signal<bool>) -> bool {
+pub(super) fn ready(loaded: Option<Signal<bool>>) -> bool {
     use std::sync::Arc;
 
     if ENGINE.get().is_some() && FONTS.get().is_some() {
         return true;
     }
+    let Some(loaded) = loaded else {
+        return false;
+    };
     loaded.get();
     spawn(async move {
         // The page runs the gate before it hands over the fonts.
@@ -30,7 +39,7 @@ pub(super) fn ready(loaded: Signal<bool>) -> bool {
 }
 
 #[cfg(not(all(feature = "math", target_arch = "wasm32")))]
-pub(super) fn ready(_loaded: Signal<bool>) -> bool {
+pub(super) fn ready(_loaded: Option<Signal<bool>>) -> bool {
     true
 }
 

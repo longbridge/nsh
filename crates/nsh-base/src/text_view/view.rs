@@ -674,7 +674,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     });
     let plugins = Rc::new(plugins);
     let row_plugins = plugins.clone();
-    let math_loaded = signal(false);
+    let math_loaded = super::formula::loaded();
     let reported = Rc::new(std::cell::RefCell::new(Reported::default()));
     cx.methods(TextViewApi {
         document,
@@ -685,13 +685,25 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     });
     // The text outside links listens only when the items have some for it:
     // without a listener the platform's own menu shows there.
-    let text_menu = context_menu(
-        &props.context_menu.get_untracked(),
-        None,
-        cx,
-        TextViewLinks::Report,
-    );
+    let text_menu = props
+        .context_menu
+        .with_untracked(|items| context_menu(items, None, cx, TextViewLinks::Report));
     let link_menu = is_touch(os()).then(|| signal(LinkMenu::None));
+    let menu = move |shown: Signal<LinkMenu>| {
+        let held = match shown.get() {
+            LinkMenu::None => return None,
+            LinkMenu::Ready => None,
+            LinkMenu::Held(url, at) => Some((url, at)),
+        };
+        Some(crate::menu::link_menu(
+            props.link_menus,
+            held,
+            move |id, url| select_menu_item(cx, props.links.get_untracked(), id, Some(url)),
+            move || {
+                shown.set(LinkMenu::None);
+            },
+        ))
+    };
     view()
         .when_some(text_menu, |v, menu| v.on_context_menu(menu))
         .flex_col()
@@ -845,9 +857,12 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         ))
         .child(dynamic(move || {
             let notes = footnotes.get().0;
+            // The links' menu, here for its region: beside footnotes one of
+            // its own, so opening the menu does not make them again.
             if notes.is_empty() {
-                return None;
+                return Vec::from_iter(link_menu.and_then(menu).map(IntoElement::into_element));
             }
+            let menu = link_menu.map(|shown| dynamic(move || menu(shown)));
             let cx = Cx::read(
                 &props,
                 cx,
@@ -865,7 +880,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 .line_height(px(SMALL_SIZE * 1.6))
                 .text_color(move || theme().muted_foreground);
             let gap = is_terminal().then(|| view().h(crate::terminal::cell_height()));
-            Some(
+            let footnotes =
                 cx.part(footnotes.child(gap), Part::Footnotes)
                     .children(notes.iter().map(|note| {
                         let key = format!("f{}", note.index);
@@ -882,29 +897,9 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                                     false,
                                 )
                             }))
-                    })),
-            )
+                    }));
+            Vec::from_iter([Some(footnotes.into_element()), menu].into_iter().flatten())
         }))
-        .when_some(link_menu, |v, shown| {
-            v.child(dynamic(move || {
-                let held = match shown.get() {
-                    LinkMenu::None => return None,
-                    LinkMenu::Ready => None,
-                    LinkMenu::Held(url, at) => Some((url, at)),
-                };
-                let choose = move |id, url| {
-                    select_menu_item(cx, props.links.get_untracked(), id, Some(url));
-                };
-                Some(crate::menu::link_menu(
-                    props.link_menus,
-                    held,
-                    choose,
-                    move || {
-                        shown.set(LinkMenu::None);
-                    },
-                ))
-            }))
-        })
 }
 
 /// Whether a long press opens a link's menu on `os`, not a right click.
@@ -1004,7 +999,7 @@ struct Cx {
     render_image: Option<Renderer<InContext<Image, TextViewImageContext>>>,
     plugins: Rc<MarkdownPlugins>,
     /// Set when the formula typesetter finished loading (`formula.rs`).
-    math_loaded: Signal<bool>,
+    math_loaded: Option<Signal<bool>>,
     typed: TextViewParts,
     /// Whether the caret is placed in this run.
     caret_placed: Rc<std::cell::Cell<bool>>,
@@ -1025,11 +1020,10 @@ struct Cx {
     link: std::cell::RefCell<Option<LinkTo>>,
     highlighter: Option<CodeHighlighter>,
     links: TextViewLinks,
-    context_menu: Vec<TextViewMenuItem>,
-    /// `linkMenus`, on the desktops.
-    link_menus: Option<Vec<MenuButtonItem>>,
-    /// The menu of its links on iOS and Android, unless `linkMenus` is
-    /// empty.
+    /// `contextMenu` and `linkMenus`, read for a link: most blocks have none.
+    context_menu: Prop<Vec<TextViewMenuItem>>,
+    link_menus: Prop<Option<Vec<MenuButtonItem>>>,
+    /// The menu of its links on iOS and Android.
     link_menu: Option<Signal<LinkMenu>>,
     scope: Scope<TextViewEvent>,
     /// The texts holding search matches (`revealRange`).
@@ -1041,7 +1035,7 @@ impl Cx {
         props: &TextViewProps,
         scope: Scope<TextViewEvent>,
         plugins: Rc<MarkdownPlugins>,
-        math_loaded: Signal<bool>,
+        math_loaded: Option<Signal<bool>>,
         found: Found,
         link_menu: Option<Signal<LinkMenu>>,
     ) -> Self {
@@ -1071,19 +1065,9 @@ impl Cx {
             line: std::cell::Cell::new(BODY_SIZE * BODY_LINE),
             link: std::cell::RefCell::new(None),
             links: props.links.get(),
-            context_menu: match link_menu {
-                Some(_) => Vec::new(),
-                None => props.context_menu.get(),
-            },
-            link_menus: match link_menu {
-                Some(_) => None,
-                None => props.link_menus.get(),
-            },
-            link_menu: link_menu.filter(|_| {
-                props
-                    .link_menus
-                    .with(|items| items.as_ref().is_none_or(|items| !items.is_empty()))
-            }),
+            context_menu: props.context_menu,
+            link_menus: props.link_menus,
+            link_menu,
             scope,
             found,
         }
@@ -1104,6 +1088,15 @@ impl Cx {
         move |press: &PressEvent| press_link(scope, links, &url, press.modifiers)
     }
 
+    /// The menu of its links on iOS and Android, unless `linkMenus` is
+    /// empty.
+    fn touch_link_menu(&self) -> Option<Signal<LinkMenu>> {
+        self.link_menu.filter(|_| {
+            self.link_menus
+                .with(|items| items.as_ref().is_none_or(|items| !items.is_empty()))
+        })
+    }
+
     /// `el`, a link to `url`, with the link's menu.
     fn link_menu<E: Interactive>(&self, el: E, url: &SharedString) -> E {
         if !has_link_url(url) {
@@ -1112,11 +1105,11 @@ impl Cx {
         let os = os();
         if !is_touch(os) {
             let (scope, links) = (self.scope, self.links);
-            if let Some(items) = &self.link_menus {
+            if let Some(items) = self.link_menus.get() {
                 if items.is_empty() {
                     return el;
                 }
-                let (items, url) = (items.clone(), url.clone());
+                let url = url.clone();
                 return el.on_context_menu(move |e: &ContextMenuEvent| {
                     let url = url.clone();
                     let menu = desktop_items(&items, move |id| {
@@ -1125,10 +1118,12 @@ impl Cx {
                     drop(popup_menu_at(menu, e.page_position));
                 });
             }
-            let menu = context_menu(&self.context_menu, Some(url.clone()), scope, links);
+            let menu = self
+                .context_menu
+                .with(|items| context_menu(items, Some(url.clone()), scope, links));
             return el.when_some(menu, |el, menu| el.on_context_menu(menu));
         }
-        let Some(menu) = self.link_menu else {
+        let Some(menu) = self.touch_link_menu() else {
             return el;
         };
         // A `ContextMenu` around the view leaves the finger to the link.
@@ -1157,7 +1152,7 @@ impl Cx {
     /// goes for iOS, and hears a mouse's right click on Android.
     fn image_link_menu<E: Interactive>(&self, el: E, url: &SharedString) -> E {
         let el = self.link_menu(el, url);
-        match (os(), self.link_menu) {
+        match (os(), self.touch_link_menu()) {
             (Os::Ios, Some(_)) => el.__link_href(Reactive::Static(Some(url.clone()))),
             (Os::Android, Some(menu)) if has_link_url(url) => {
                 let url = url.clone();
@@ -3394,7 +3389,7 @@ fn context_menu(
     url: Option<SharedString>,
     scope: Scope<TextViewEvent>,
     links: TextViewLinks,
-) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
+) -> Option<impl Fn(&ContextMenuEvent) + Clone + use<>> {
     let items: Vec<_> = items
         .iter()
         .filter(|item| item.visible_for(url.as_deref()))

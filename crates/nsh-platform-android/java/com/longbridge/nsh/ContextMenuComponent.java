@@ -121,7 +121,10 @@ final class ContextMenuComponent implements NshComponent {
         boolean held = at != null;
         boolean atPoint = links && held;
         if (atPoint) {
-            anchor.getLayoutParams().width = 0;
+            FrameLayout.LayoutParams line = (FrameLayout.LayoutParams) anchor.getLayoutParams();
+            line.width = 0;
+            // From the left, also in a right-to-left view: the point is.
+            line.gravity = Gravity.TOP | Gravity.LEFT;
             anchor.setRight(anchor.getLeft());
             anchor.setTranslationX(inRoot(0));
             anchor.setTranslationY(inRoot(1));
