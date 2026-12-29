@@ -2619,8 +2619,12 @@ A mail app claims `mailto`, the scheme of the email addresses on web pages and i
 { "schemes": ["myapp", "mailto"] }
 ```
 
-Links such as `mailto:ada@example.com?subject=Hello` reach the same `open` listener. The user chooses which app opens
-them. Your app joins the apps to choose from, and the current one stays the default:
+Links such as `mailto:ada@example.com?subject=Hello` reach the same `open` listener. Any page can write such a link, with
+its own recipients, subject and text. Show the message for the user to review first, and let the user attach files and
+send it.
+
+The user chooses which app opens these links. Your app joins the apps to choose from, and the current one stays the
+default:
 
 | Platform | Where the user chooses the app |
 | --- | --- |
