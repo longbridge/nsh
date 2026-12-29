@@ -86,18 +86,18 @@ impl Editor {
     }
 
     /// The widget hosted in the view.
-    fn host(&self) -> gtk::Widget {
+    fn host(&self) -> &gtk::Widget {
         match self {
-            Editor::Line(_, Some(masked)) => masked.entry.clone().upcast(),
-            Editor::Line(t, None) => t.clone().upcast(),
-            Editor::Area { scroller, .. } => scroller.clone().upcast(),
+            Editor::Line(_, Some(masked)) => masked.entry.upcast_ref(),
+            Editor::Line(t, None) => t.upcast_ref(),
+            Editor::Area { scroller, .. } => scroller.upcast_ref(),
         }
     }
 
     /// The widget assistive technologies know as the text box.
     fn text_box(&self) -> gtk::Widget {
         match self {
-            Editor::Line(..) => self.host(),
+            Editor::Line(..) => self.host().clone(),
             Editor::Area { .. } => self.widget(),
         }
     }
@@ -1010,8 +1010,8 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
     view.state_mut().input = Some(input);
 }
 
-/// Adds the input's provider to `widget` (and so to its CSS subnodes,
-/// though not to child widgets).
+/// Adds `provider` to `widget` (and so to its CSS subnodes, though not to
+/// child widgets).
 #[allow(deprecated)] // Widget-scoped providers have no replacement.
 fn add_provider(widget: &impl IsA<gtk::Widget>, provider: &gtk::CssProvider) {
     widget
@@ -1036,7 +1036,11 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
         Editor::Line(t, masked) => {
             add_providers(t, input);
             if let Some(masked) = masked {
-                add_provider(&masked.entry, &input.provider);
+                // Clears the box GTK's theme draws around the line. Not in the
+                // sheet every input parses: `all` stands for every property.
+                let provider = gtk::CssProvider::new();
+                provider.load_from_string("entry { all: unset; }");
+                add_provider(&masked.entry, &provider);
             }
             let secret = masked.as_ref().map(|masked| masked.text.clone());
             let c = cx.clone();
@@ -1346,12 +1350,12 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
     let Some(input) = view.state().input.clone() else {
         return;
     };
-    let old = input.editor.borrow().clone();
-    let fits = match &old {
+    let fits = match &*input.editor.borrow() {
         Editor::Area { .. } => config.multiline,
         Editor::Line(_, masked) => !config.multiline && masked.is_some() == masks(config),
     };
     if !fits {
+        let old = input.editor.borrow().clone();
         let (text, (start, end), caret) = (old.text(), old.selection(), old.caret());
         let editor = new_editor(config);
         if let Some(cx) = input.cx.get() {
@@ -1374,7 +1378,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             place(view, &input);
             editor.focus();
         }
-        view.remove_native(&old.host());
+        view.remove_native(old.host());
         let waiting = input.auto_focus.borrow_mut().take();
         if let Some((widget, handler)) = waiting {
             widget.disconnect(handler);
@@ -1554,7 +1558,7 @@ fn place(view: &NshView, input: &InputState) {
                 .size
                 .height
                 .0
-                .max(min(&host))
+                .max(min(host))
                 .max(min(label.upcast_ref()));
             let rect = Bounds {
                 origin: Point::new(
@@ -1564,7 +1568,7 @@ fn place(view: &NshView, input: &InputState) {
                 size: Size::new(content.size.width, Points(height)),
             };
             view.set_native(label, rect);
-            view.set_native(&host, rect);
+            view.set_native(host, rect);
         }
         Editor::Area {
             scroller,
@@ -2165,8 +2169,7 @@ fn css(config: &InputConfig) -> String {
         .placeholder_color
         .map_or_else(|| format!("alpha({color}, 0.5)"), css_color);
     let mut css = format!(
-        "entry {{ all: unset; }}\n\
-         text, textview, textview > text, scrolledwindow, label.nsh-placeholder {{ \
+        "text, textview, textview > text, scrolledwindow, label.nsh-placeholder {{ \
          background: none; border: none; box-shadow: none; outline: none; padding: 0; \
          margin: 0; min-height: 0; min-width: 0; color: {color}; caret-color: {caret}; \
          -gtk-secondary-caret-color: {caret}; {font} }}\n\
@@ -3672,7 +3675,7 @@ mod tests {
                     assert!(crate::gtk_test::wait_until(|| {
                         widget.is_mapped() && widget.width() > 0
                     }));
-                    let pixels = pixels(&widget);
+                    let pixels = pixels(widget);
                     window.destroy();
                     pixels
                 };
