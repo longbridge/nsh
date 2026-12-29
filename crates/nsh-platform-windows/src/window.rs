@@ -123,9 +123,6 @@ const DISPATCH_CLASS: PCWSTR = w!("NshDispatcher");
 
 /// What a window's `GWLP_USERDATA` points to.
 struct WindowData {
-    /// True once `WM_NCCREATE` stored this `Rc<WindowData>` in `GWLP_USERDATA`
-    /// so `CreateWindowExW` failure knows whether `WM_NCDESTROY` owns the ref.
-    attached: Cell<bool>,
     surface: Weak<Surface>,
     /// Closing it ends the message loop when it is the last one.
     top_level: bool,
@@ -187,6 +184,39 @@ thread_local! {
     /// closure touches the thread-locals of the thread that owns its
     /// surface, so it must run on that one.
     static DISPATCHER: Cell<isize> = const { Cell::new(0) };
+    /// The data of the window [`create_with`] is making, until its
+    /// `WM_NCCREATE` takes it ([`attach`]). It waits here and not in
+    /// `lpCreateParams`: a message need not be this process's own, so no
+    /// address in it is taken for the window's data.
+    static CREATING: RefCell<Option<Rc<WindowData>>> = const { RefCell::new(None) };
+}
+
+/// Runs `create`, which makes one window of [`CLASS`], with `data` as that
+/// window's. The window releases its ref in `WM_NCDESTROY`; when no window
+/// took it, it is released here.
+fn create_with(
+    data: Rc<WindowData>,
+    create: impl FnOnce() -> windows::core::Result<HWND>,
+) -> windows::core::Result<HWND> {
+    let outer = CREATING.replace(Some(data));
+    let made = create();
+    let untaken = CREATING.replace(outer);
+    drop(untaken);
+    made
+}
+
+/// `WM_NCCREATE` of `hwnd`: the window takes the data waiting for it. One
+/// that has its data already is not being made: the message changes nothing.
+fn attach(hwnd: HWND) {
+    // SAFETY: a plain query of a window of this thread.
+    if unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } != 0 {
+        return;
+    }
+    if let Some(data) = CREATING.take() {
+        // SAFETY: a window of this thread and class: `WM_NCDESTROY` releases
+        // the ref stored here.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(data) as isize) };
+    }
 }
 
 pub(crate) fn instance() -> HINSTANCE {
@@ -273,7 +303,6 @@ pub(crate) fn create(
 ) -> windows::core::Result<HWND> {
     register_classes();
     let data = Rc::new(WindowData {
-        attached: Cell::new(false),
         surface: Rc::downgrade(surface),
         top_level: parent.is_none(),
         tracking: Cell::new(crate::chrome::Tracking::default()),
@@ -304,10 +333,8 @@ pub(crate) fn create(
         None => (WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0)),
         Some(_) => (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, WINDOW_EX_STYLE(0)),
     };
-    let raw = Rc::into_raw(data.clone());
-    // SAFETY: the class is registered; `raw` hands one `Rc` ref to the window
-    // (`WM_NCCREATE` stores it, `WM_NCDESTROY` releases it).
-    let hwnd = match unsafe {
+    // SAFETY: the class is registered and the title outlives the call.
+    let hwnd = create_with(data, || unsafe {
         CreateWindowExW(
             ex_style,
             CLASS,
@@ -320,18 +347,9 @@ pub(crate) fn create(
             parent,
             None,
             Some(instance()),
-            Some(raw as *const _),
+            None,
         )
-    } {
-        Ok(hwnd) => hwnd,
-        Err(err) => {
-            if !data.attached.get() {
-                // SAFETY: `WM_NCCREATE` did not run, so reclaim our `Rc` ref.
-                unsafe { drop(Rc::from_raw(raw)) };
-            }
-            return Err(err);
-        }
-    };
+    })?;
     surface.set_hwnd(hwnd);
     if transparent && parent.is_none() {
         // SetWindowPos can synchronously paint through WM_SIZE. Composition
@@ -412,7 +430,6 @@ pub(crate) fn create_app_window(
         ex |= WS_EX_NOREDIRECTIONBITMAP.0;
     }
     let data = Rc::new(WindowData {
-        attached: Cell::new(false),
         surface: Rc::downgrade(surface),
         top_level: false,
         tracking: Cell::new(crate::chrome::Tracking::default()),
@@ -434,10 +451,8 @@ pub(crate) fn create_app_window(
     });
     let title = attributes.title.clone().unwrap_or_default();
     let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
-    let raw = Rc::into_raw(data.clone());
-    // SAFETY: the class is registered; `raw` hands one `Rc` ref to the window
-    // (`WM_NCCREATE` stores it, `WM_NCDESTROY` releases it).
-    let hwnd = match unsafe {
+    // SAFETY: the class is registered and the title outlives the call.
+    let hwnd = create_with(data, || unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(ex),
             CLASS,
@@ -450,18 +465,9 @@ pub(crate) fn create_app_window(
             owner,
             None,
             Some(instance()),
-            Some(raw as *const _),
+            None,
         )
-    } {
-        Ok(hwnd) => hwnd,
-        Err(err) => {
-            if !data.attached.get() {
-                // SAFETY: `WM_NCCREATE` did not run, so reclaim our `Rc` ref.
-                unsafe { drop(Rc::from_raw(raw)) };
-            }
-            return Err(err);
-        }
-    };
+    })?;
     if ex & WS_EX_LAYERED.0 != 0 {
         crate::shell::opaque_layer(hwnd);
     }
@@ -1555,16 +1561,7 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_NCCREATE {
-        // SAFETY: `lparam` is the CREATESTRUCTW of this window; its
-        // `lpCreateParams` is the `Rc<WindowData>` pointer `create` handed off.
-        unsafe {
-            let cs = &*(lparam.0 as *const CREATESTRUCTW);
-            let ptr = cs.lpCreateParams as *const WindowData;
-            if let Some(d) = ptr.as_ref() {
-                d.attached.set(true);
-            }
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-        }
+        attach(hwnd);
     }
     let Some(data) = data(hwnd) else {
         // SAFETY: default handling.
@@ -5100,6 +5097,64 @@ mod tests {
             DestroyWindow(hwnd).unwrap();
         }
         assert!(surface_of(HWND::default()).is_none());
+    }
+
+    /// A window that has its data keeps it, whatever a later creation
+    /// message says.
+    #[test]
+    fn a_later_creation_message_keeps_the_windows_data() {
+        let surface = Surface::new(Default::default());
+        let hwnd = create(&surface, "NSH created once", (160, 120), None, false).unwrap();
+        let other = create(&surface, "NSH other", (160, 120), None, false).unwrap();
+        let (own, others) = (data(hwnd).unwrap(), data(other).unwrap());
+        // Another window's data, so that a window that took it is seen here
+        // and not by a crash.
+        let forged = CREATESTRUCTW {
+            lpCreateParams: Rc::as_ptr(&others) as *mut _,
+            ..Default::default()
+        };
+        // SAFETY: the test's own window; the structure outlives the call. The
+        // window's own data is put back whatever the message did.
+        let after = unsafe {
+            SendMessageW(
+                hwnd,
+                WM_NCCREATE,
+                None,
+                Some(LPARAM(&raw const forged as isize)),
+            );
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::as_ptr(&own) as isize)
+        };
+        assert_eq!(after, Rc::as_ptr(&own) as isize, "the window's data");
+        for hwnd in [hwnd, other] {
+            // SAFETY: destroys the test's own windows synchronously.
+            unsafe { DestroyWindow(hwnd).unwrap() };
+        }
+        assert_eq!(Rc::strong_count(&own), 1, "the window released its data");
+        assert_eq!(Rc::strong_count(&others), 1);
+    }
+
+    /// Data no window took is released, and the window being made around it
+    /// still gets its own.
+    #[test]
+    fn data_of_a_window_that_was_not_made_is_released() {
+        let surface = Surface::new(Default::default());
+        let hwnd = create(&surface, "NSH data", (160, 120), None, false).unwrap();
+        let outer = data(hwnd).expect("the window's data");
+        let count = Rc::strong_count(&outer);
+        let made = create_with(outer.clone(), || {
+            let inner = create_with(outer.clone(), || Err(windows::core::Error::empty()));
+            assert!(inner.is_err());
+            assert_eq!(
+                Rc::strong_count(&outer),
+                count + 1,
+                "only the outer one waits"
+            );
+            Err(windows::core::Error::empty())
+        });
+        assert!(made.is_err());
+        assert_eq!(Rc::strong_count(&outer), count);
+        // SAFETY: destroys the test's own window synchronously.
+        unsafe { DestroyWindow(hwnd).unwrap() };
     }
 
     #[test]
