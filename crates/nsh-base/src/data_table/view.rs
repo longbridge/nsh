@@ -28,7 +28,7 @@ use std::{
 };
 
 use nsh_core::{
-    TouchEvent, TouchPhase,
+    AccessibilityValue, TouchEvent, TouchPhase,
     element::{EventKind, EventPayload, Style, os},
     platform::Os,
     prelude::*,
@@ -2205,6 +2205,8 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
     let el = column_parts(
         view()
             .role(AccessibilityRole::ColumnHeader)
+            // Named by its content, it would say the sort button's name too.
+            .when(sortable && !custom, |v| v.label(dt.title(def)))
             .accessibility_state(move || AccessibilityState {
                 selected: selected.get(),
                 ..AccessibilityState::default()
@@ -2383,7 +2385,8 @@ fn title_content(
 
 /// The sort button at the end of a sortable title: its hit area and
 /// direction, pressing which asks for the next sort. The app styles it.
-/// Screen readers hear the column's title, and the direction as its value.
+/// Screen readers hear `Sort by` and the title, and the direction as its
+/// value.
 fn sort_button(
     dt: Dt,
     def: usize,
@@ -2400,7 +2403,7 @@ fn sort_button(
             .items_center()
             .justify_center()
             .role(AccessibilityRole::Button)
-            .label(dt.title(def))
+            .label(format!("Sort by {}", dt.title(def)))
             .accessibility_value(move || {
                 sorted.get().map(|direction| AccessibilityValue {
                     text: Some(

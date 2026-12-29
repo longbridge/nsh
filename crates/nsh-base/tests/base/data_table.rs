@@ -4992,10 +4992,10 @@ fn said(app: &Headless, role: AccessibilityRole) -> Vec<(String, String)> {
     found
 }
 
-/// The table's stop of Tab, its hit layer, says the table's name, in the one
-/// grid there is (#8659).
+/// The hit layer, the table's stop of Tab, is a row group with the table's
+/// name, in the one grid there is (#8659).
 #[test]
-fn the_stop_of_tab_says_the_tables_name() {
+fn the_hit_layer_is_a_row_group_with_the_tables_name() {
     let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<NamedSort>()));
     app.wait_for("Ada").unwrap();
     assert_eq!(app.screen().count("role:grid[Scores]"), Ok(1));
@@ -5011,10 +5011,13 @@ fn sort_buttons_say_their_column_and_direction_and_handles_nothing() {
     app.wait_for("Ada").unwrap();
     app.wait_for("id:resize:name").unwrap();
     assert!(said(&app, AccessibilityRole::Adjustable).is_empty());
+    let titles = said(&app, AccessibilityRole::ColumnHeader);
+    let titles: Vec<_> = titles.iter().map(|(label, _)| label.as_str()).collect();
+    assert_eq!(titles, ["Name", "Score"], "without the button's name");
     let expected = |direction: &str| {
         vec![
-            ("Name".to_owned(), direction.to_owned()),
-            ("Score".to_owned(), String::new()),
+            ("Sort by Name".to_owned(), direction.to_owned()),
+            ("Sort by Score".to_owned(), String::new()),
         ]
     };
     assert_eq!(said(&app, AccessibilityRole::Button), expected(""));

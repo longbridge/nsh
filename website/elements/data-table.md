@@ -209,7 +209,7 @@ number (`row` only) or a title (`column` only). Until the next press, the cell a
 
 Screen readers get a grid (named by `accessibilityLabel`) whose header and body rows hold their group labels,
 column headers and cells, the selected ones said to be selected. The table's stop of Tab says the table's name too. A sort
-button says its column's title, with `ascending` or `descending` as its value while the column is sorted. The resize
+button is named `Sort by` and its column's title, with `ascending` or `descending` as its value while the column is sorted. The resize
 handles only take a pointer's drag, so screen readers pass over them.
 
 ### Dragging a range of cells

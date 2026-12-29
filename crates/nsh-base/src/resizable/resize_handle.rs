@@ -186,10 +186,10 @@ pub(crate) fn band(
     };
     let band = view()
         .group()
+        .role(AccessibilityRole::Adjustable)
         // Assistive technologies cannot drag one kept to the pointer.
-        .map(|v| match use_context::<PointerOnly>() {
-            Some(_) => v.accessibility_elements_hidden(true),
-            None => v.role(AccessibilityRole::Adjustable),
+        .when(use_context::<PointerOnly>().is_some(), |v| {
+            v.accessibility_elements_hidden(true)
         })
         .map(|v| match axis {
             Axis::Horizontal => v.flex_row().w(extent).cursor(Cursor::ColResize),

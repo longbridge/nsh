@@ -230,7 +230,8 @@ text input edits or a control inside the table has the focus; a terminal binds t
 
 The hit layer is a `RowGroup` with the table's label: a grid may hold row groups, so the stop has a name without a
 second grid inside the first (on iOS and Android it is no element, `voice_over` and `rows_read_in_scroll`). A sort
-button has its column's title as its name and the direction as its value. `PointerOnly` hides the resize handles from
+button is named `Sort by` and its column's title, with the direction as its value; the title's cell then has a label of
+its own, as its content's name would hold the button's. `PointerOnly` hides the resize handles from
 assistive technologies, which cannot drag them.
 
 ### App-owned selection checkboxes
