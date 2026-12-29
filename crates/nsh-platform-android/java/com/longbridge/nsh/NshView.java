@@ -1155,7 +1155,9 @@ public class NshView extends FrameLayout {
 
     @Override
     public WindowInsets onApplyWindowInsets(WindowInsets insets) {
-        publishEnvironment(insets);
+        // The window's, not these: a parent that keeps clear of a bar (the decor view, above the navigation bar) takes
+        // it out of them, the keyboard's too, and {@link #gaps} would take it out again.
+        publishEnvironment(getRootWindowInsets());
         return super.onApplyWindowInsets(insets);
     }
 
@@ -1172,6 +1174,7 @@ public class NshView extends FrameLayout {
             density = d;
             mounter.setDensity(d);
         }
+        mounter.glassAppearance();
         // Out of a window ({@link #enterActivity} before its window comes) the view has no insets: they and the rest
         // of the environment go out as the window applies them.
         if (isAttachedToWindow()) publishEnvironment(getRootWindowInsets());
@@ -1678,6 +1681,8 @@ public class NshView extends FrameLayout {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        // The system's appearance may have changed while the view was in no window.
+        mounter.glassAppearance();
         firstLayoutInWindow = true;
         getViewTreeObserver().addOnTouchModeChangeListener(keyboardFocus);
         accessibility().addTouchExplorationStateChangeListener(screenReader);
@@ -1790,9 +1795,10 @@ public class NshView extends FrameLayout {
 
     /**
      * The performance monitor runs ({@code fps.rs}): the UI thread's work on the surface is timed and every display
-     * refresh closes a frame ({@link #perfFrame}). Nothing is timed while it is off.
+     * refresh closes a frame ({@link #perfFrame}). Nothing is timed while it is off. Written on the UI thread; the
+     * engine thread reads it as it hands over a batch ({@link #submit}).
      */
-    boolean measuring;
+    volatile boolean measuring;
 
     private final Choreographer.FrameCallback perfFrame = new Choreographer.FrameCallback() {
         @Override
@@ -1958,12 +1964,16 @@ public class NshView extends FrameLayout {
     }
 
     void submit(byte[] ops, Object[] objects, long seq) {
+        long sent = measuring ? System.nanoTime() : 0;
         toUi(() -> {
             if (handle == 0) return;
             long start = measuring ? System.nanoTime() : 0;
             mounter.apply(ops, objects, seq);
             if (start != 0 && measuring && handle != 0) {
-                Native.perfWork(handle, PERF_DRAIN, System.nanoTime() - start, true);
+                long drained = System.nanoTime() - start;
+                // A batch sent before the monitor started has no wait to tell.
+                if (sent != 0) Native.perfHop(handle, start - sent);
+                Native.perfWork(handle, PERF_DRAIN, drained, true);
             }
         });
     }

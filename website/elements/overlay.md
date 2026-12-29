@@ -122,6 +122,20 @@ limit its height:
 An overlay limited this way still chooses its side at its full size: when its content grows past the room below, or it
 opens again with that room still set, it goes above as soon as it fits there whole, and `available` tells the new room.
 
+An overlay is placed by its anchor's layout and the scrolling of the scroll views around it. Two things that move a view
+on screen do not count: a transform such as `translate`, on the anchor or on a view around it, and the shift of a stuck
+`sticky` view or sticky list row. The overlay opens where the anchor would be without them.
+
+To move an anchor, change its layout, for example `top` on an absolutely positioned view. If it has to move by a
+transform, pass `anchor` the `Bounds` where it is drawn instead of the view:
+
+- `measure()` leaves the transform out as well, so add the offset to its result yourself.
+  In a zoomed scroll view its size is the one before the zoom: multiply it by the `zoomScale` that `onScroll` reports,
+  and the offset too when the transform is inside that scroll view.
+- The overlay stays at those `Bounds`. Pass new ones when the view scrolls or moves.
+- A press on the view is then a press outside. A trigger that toggles the overlay closes it in `onPressOutside` and opens
+  it again in its own `onPress`.
+
 ## Dismissing
 
 An overlay reports what usually closes a popup and leaves the decision to you:

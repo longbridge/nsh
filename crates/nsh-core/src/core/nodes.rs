@@ -397,8 +397,13 @@ impl<M: TextEngine> Core<M> {
         {
             self.scrollbars_pending.push(key);
         }
-        if kind.is_root() && kind != Kind::Overlay {
-            self.add_root(key);
+        if kind.is_root() {
+            if matches!(kind, Kind::Overlay | Kind::Modal) {
+                self.nodes[key as usize].pointer_bits |= pointer_bit::APART;
+            }
+            if kind != Kind::Overlay {
+                self.add_root(key);
+            }
         }
         if kind == Kind::Input {
             self.measure_input(key);
@@ -516,6 +521,7 @@ impl<M: TextEngine> Core<M> {
         node.kind = kind;
         node.scroll = fresh.scroll;
         node.prop_bits &= !prop_bit::OWN_SMOOTH_WHEEL;
+        node.pointer_bits &= !pointer_bit::APART;
         node.list = fresh.list;
         node.input = fresh.input;
         node.root = fresh.root;

@@ -250,10 +250,13 @@
 - **`pointerEvents`** (the style key and the `pointer-events-*` classes) inherits `none` as CSS's `pointer-events`;
   `box-none` and `box-only`, React Native's, apply to the view alone (the views in it inherit `auto`): a view that is
   `none` by its own value or the nearest one above mounts `box-none` when a view inside it that sets another value is a
-  target, `none` at the top of what it blocks, and nothing below that (`classes.rs` `update_pointer_events`, run over
-  a region when a style or a class, an insert or a removal changes it; the node
-  keeps what it mounts, `class_pointer`, so only changes are sent; `pointer_none_classes` counts the views with
-  `none`, so apps without one skip it).
+  target, `none` at the top of what it blocks, and nothing below that. A popup or dialog inherits none of it from the
+  view that opens it, which its native view is not in. The native view of a popup in a dialog is in the dialog's, so a
+  dialog that is `none` itself mounts `box-none` while a popup is in it; one that is `box-only` blocks it.
+  `classes.rs` `update_pointer_events` runs over a region when a style or a class, an insert or a removal changes it;
+  the node keeps what it mounts, `class_pointer`, so only changes are sent, and what its own classes say in
+  `pointer_bits`, which the walks and hit tests read of every view they pass. `pointer_none_classes` counts the views
+  with `none`, so apps without one skip it.
 - **`currentColor`**: a border, an outline or a ring whose classes set a width and no color (`border`, `outline-2`,
   `ring`; preflight's `border: 0 solid`) is drawn in the node's text color: its inline style's, its classes', else the one
   it inherits, else black (`CurrentColor`, `Decl::CurrentColor`; such classes depend on `deps::CURRENT_COLOR`). Each node
@@ -671,14 +674,17 @@ Android has no system glass material, so `glassEffect` is drawn by NSH (`Glass.j
 `RuntimeShader` exists. It builds on the backdrop blur: the view gets a `Backdrop` blurred by the material's own
 deviation (regular 10 pt, clear 3 pt) in place of `backdropFilter`'s, still recorded small and stretched by its node.
 `Glass` draws that node at the view's full size into a second `RenderNode` whose render effect is an AGSL
-`RuntimeShaderEffect` (`Glass.SOURCE`), with the stretched blur as its `backdrop` input, so the shader runs at full
-resolution: the edge band refracts and gathers what is behind towards the center, the body takes the style's tint
-(regular whitens and resaturates, clear brightens) and `glassTintColor`, and a rim and an inner highlight follow the
-shape's signed distance. `Decor.draw` draws the glass node where it would draw the plain backdrop, clipped to the
-view's shape. The glass node only refers to the backdrop node, so it is recorded again only when its size changes;
-an effect copies the shader's uniforms when it is made, so it is made again when they change (size, corner radii,
-style, tint, density). The outline is the view's box, since nothing is drawn outside it. Below API 33 the view draws
-`backdropFilter`'s blur as before.
+`RuntimeShaderEffect`, with the stretched blur as its `backdrop` input, so the shader runs at full resolution: the edge
+band refracts and gathers what is behind towards the center, the body takes the style's tint (regular whitens and
+resaturates, clear brightens) and `glassTintColor`, and a rim and an inner highlight follow the shape's signed distance.
+`Decor.draw` draws the glass node where it would draw the plain backdrop, clipped to the view's shape. The glass node
+only refers to the backdrop node, so it is recorded again only when its size changes; an effect copies the shader's
+uniforms when it is made, so it is made again when they change (size, corner radii, style, tint, density). The dark
+appearance has its own body, in a shader of its own (`Glass.DARK`), so the light one is not slower for it: regular
+lifts dark content a little and holds light content back instead of whitening, a tint keeps its own lightness over it,
+and both materials brighten while held. `Mounter.glassAppearance` swaps the shader when the appearance shown changes
+(`setColorScheme`, or the system's). The outline is the view's box, since nothing is drawn outside it. Below API 33 the
+view draws `backdropFilter`'s blur as before.
 
 `interactive` never changes which view takes a touch. A touch the box or a view inside it took goes to `Glass.touch`
 (`Box.dispatchTouchEvent`), which holds the glass until its UP or CANCEL. One that none of them takes is left to the

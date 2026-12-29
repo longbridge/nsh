@@ -37,7 +37,9 @@
   Animated images: iOS decodes up to 600 frames into an animated `UIImage` (frames repeated by their delays' common
   divisor) played by a discrete `CAKeyframeAnimation` on `contents` (a tinted animated image shows its first frame).
   On macOS the keyframe animation uses ImageIO's total play count for GIF and WebP. For finite playback the model layer
-  holds the last frame so removing the animation leaves it visible. Android
+  holds the last frame, which shows once the animation ended. Both keep the animation on the layer
+  (`removedOnCompletion` is `NO`): Core Animation removes any other from a layer in no window with the next commit, also
+  with one of another thread, and the image would stand still once its view enters a window. Android
   (API 28+) uses `ImageDecoder` → `AnimatedImageDrawable`, not cached (each view plays its own copy; no blur); a GIF below
   API 30 (from API 26) plays from a `Movie` of its own (see the pitfall in `pitfalls.md`). Out of sight (its parent not
   shown or wholly off screen) an Android animated image pauses at the frame it reached when it asks for the next, and
@@ -280,7 +282,8 @@
   Every backend answers once with the root `Pick` event, `EventPayload::Picked { id, files }`, the bytes in
   `ImageData` (no base64 anywhere); the core cuts the list to the limit and fills in sizes, types and file extensions
   from the bytes (`PickedFile::fill_in`, `imagesize`), and `nsh-js` makes each a `File` over a `Blob` sharing those
-  bytes, so `URL.createObjectURL(file)` shows it in an `Image` and `fetch` / `FormData` upload it without a copy in JS.
+  bytes, so `URL.createObjectURL(file)` shows it in an `Image` and `fetch` sends it as a body without a copy in memory
+  (`HttpBody::Shared`, which a `Network` must not copy whole); a `FormData` with it is encoded into bytes of its own.
   An embedder's `PickerBackend` (`EngineConfig::picker`) answers in place of the platform: no command is sent.
 - **Picked files** (`Picker.pickFiles`, `nsh_core::picker::FilePickRequest`): `Command::PickFiles` with a limit and the
   `file_dialog::FileFilter`s offered, gated by the same `picker` capability and answered by the same `Pick` event. The

@@ -508,6 +508,57 @@ test('a right-to-left app scrolls and pins what the core placed from the left', 
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
+test('a cell held at the end of the viewport stays there until its place is in it, across as down', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-sticky-end-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; }</style>
+    <script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      try {
+        const style=document.createElement('style'); style.textContent=KEYFRAMES; document.head.append(style);
+        for (const dir of ['ltr','rtl']) for (const horizontal of [false,true]) for (const inner of [false,true]) {
+          const root=document.createElement('div'); root.className='nsh-root'; root.dir=dir; document.body.append(root);
+          const make=(id,kind,parent)=>{ const el=document.createElement('div'); el.className='nsh-v'; el._id=id; el._kind=kind; el._events=new Set(); parent.append(el); return el; };
+          const list=make(1,'scroll',root); list.classList.add('nsh-scroll'); list.style.scrollbarWidth='none'; list._horizontal=horizontal;
+          list._content=horizontal?[1000,300]:[300,1000];
+          const spacer=document.createElement('div'); spacer.className='nsh-spacer';
+          spacer.style.cssText='width:'+list._content[0]+'px;height:'+list._content[1]+'px;'; list.append(spacer);
+          // The cell in the content, or in a block of it from 500 on.
+          const block=make(3,'view',list), cell=make(2,'view',inner?block:list);
+          const player=Object.create(Player.prototype); player.root=root; player.views=new Map([list,cell,block].map((el)=>[el._id,el]));
+          const frame=(id,at,size)=>player.op_f(['f',id,...(horizontal?[at,0,size,300]:[0,at,300,size])]);
+          const check=(what,want)=>{ for (const [offset,at] of want) {
+            list[horizontal?'scrollLeft':'scrollTop']=offset;
+            const r=cell.getBoundingClientRect(), got=[horizontal?r.left:r.top,horizontal?r.top:r.left,r.width,r.height], all=[at,0,...(horizontal?[40,300]:[300,40])];
+            if (got.join()!==all.join()) throw Error([dir,horizontal?'across':'down',inner?'in a block':'in the content',what,'at',offset].join(' ')+': '+got+' for '+all);
+          } };
+          frame(1,0,200); frame(3,500,400); frame(2,inner?160:660,40);
+          // 10 from the end of the 200 long viewport: its place, 660, is there from 510 on; its block's start is from 350 on.
+          player.op_sticky(['sticky',1,[[2,510,inner?350:-150]]]);
+          const held=inner?[[0,500],[340,160],[360,150],[500,150],[520,140],[700,-40]]:[[0,150],[340,150],[500,150],[520,140],[700,-40]];
+          check('held',held);
+          frame(1,0,300); player.op_sticky(['sticky',1,[[2,410,inner?250:-250]]]);
+          check('in a longer viewport',inner?[[0,500],[240,260],[300,250],[420,240]]:[[0,250],[300,250],[420,240]]);
+          // Held at the start instead, then at the end again, then not at all.
+          frame(1,0,200); player.op_sticky(['sticky',1,[[2,660,860]]]);
+          check('at the start',[[0,660],[600,60],[700,0],[800,0]]);
+          player.op_sticky(['sticky',1,[[2,510,inner?350:-150]]]); check('held again',held);
+          player.op_sticky(['sticky',1,[]]); check('no longer sticky',[[0,660],[600,60],[700,-40]]);
+          root.remove();
+        }
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
 test('a horizontal right-to-left list starts at its right and scrolls to the left', { skip: !chromium }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-mirrored-browser-'));
   try {

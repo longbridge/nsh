@@ -178,7 +178,7 @@ fn headless_runs_play_the_platform_s_part() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 15);
+    assert_eq!(results.len(), 16);
 }
 
 #[test]
@@ -606,6 +606,20 @@ fn a_press_reaches_a_view_across_a_scroll_view_s_fold() {
 }
 
 #[test]
+fn a_focused_view_is_clear_of_the_content_inset() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/scroll-focus-inset");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 7);
+}
+
+#[test]
 fn wrapped_text_scroll_width() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],
@@ -787,6 +801,19 @@ fn an_input_that_selects_on_focus_selects_its_text_as_it_takes_the_focus() {
 }
 
 #[test]
+fn a_step_on_a_field_takes_the_focus_from_a_view_as_tab_does() {
+    let run = TestRun {
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/focus-events");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 5);
+}
+
+#[test]
 fn typing_replaces_the_range_an_app_selected() {
     let run = TestRun {
         compile: compiler(vec![nsh_base::registry()]),
@@ -815,7 +842,7 @@ fn an_edit_reports_its_caret_and_text_in_the_platform_s_order() {
 }
 
 #[test]
-fn escape_reaches_a_dialog_over_a_focused_field() {
+fn a_dialog_over_a_field_takes_escape_and_keeps_text_from_the_field() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],
         compile: compiler(vec![nsh_base::registry()]),
@@ -825,7 +852,7 @@ fn escape_reaches_a_dialog_over_a_focused_field() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 12);
+    assert_eq!(results.len(), 17);
 }
 
 #[test]
@@ -933,7 +960,7 @@ fn the_page_s_host_answers_the_apps_tests_open() {
         results.len()
     };
     assert_eq!(run(Some("host.js"), "Host.test.tsx"), 10);
-    assert_eq!(run(None, "NoHost.test.tsx"), 3);
+    assert_eq!(run(None, "NoHost.test.tsx"), 5);
     assert_eq!(run(Some("none.js"), "Broken.test.tsx"), 1);
 }
 
@@ -1114,6 +1141,62 @@ fn apps_run_under_the_capabilities_their_nsh_json_declares() {
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 1);
+}
+
+/// Each app opened headless has a data directory until it closes: its
+/// files are real, an image there reaches the platform, and the web has
+/// none (#8756).
+#[test]
+fn apps_have_a_data_directory_while_they_are_open() {
+    #[derive(Clone, Default)]
+    struct Trace(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Trace {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let trace = Trace::default();
+    let run = TestRun {
+        trace: Some(std::sync::Arc::new(std::sync::Mutex::new(Box::new(
+            trace.clone(),
+        )))),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/data-dir");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 5);
+
+    let trace = String::from_utf8(trace.0.lock().unwrap().clone()).unwrap();
+    let dirs: std::collections::BTreeSet<_> = trace
+        .split("\"data ")
+        .skip(1)
+        .filter_map(|text| text.split('"').next())
+        .filter(|dir| *dir != "null")
+        .collect();
+    assert_eq!(dirs.len(), 6, "{dirs:?}");
+    assert!(dirs.iter().all(|dir| !Path::new(dir).exists()), "{dirs:?}");
+    let mut lines = trace.lines();
+    let shown = lines.any(|item| item.contains("Image {") && item.contains("picture.png"));
+    assert!(shown, "the image did not reach the platform: {trace}");
+}
+
+#[test]
+fn an_app_that_fails_to_start_leaves_no_data_directory() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/data-dir");
+    let results = run_file(&test_run(None), &dir.join("Broken.test.tsx"), &mut |_| {}).unwrap();
+    let message = &results[0].failure.as_ref().unwrap().message;
+    let data = message
+        .split("data ")
+        .nth(1)
+        .and_then(|m| m.split(" end").next());
+    let data = Path::new(data.expect(message));
+    assert!(data.is_absolute(), "{message}");
+    assert!(!data.exists(), "{message}");
 }
 
 #[test]

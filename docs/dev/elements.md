@@ -161,7 +161,7 @@ Some callbacks are questions the system wants answered on the spot (may this
 text change, may the back button pop, may the sheet close, may this gesture begin, may the web view navigate): they are
 answered natively from props mounted beforehand, never by asking JS (blocking the main thread drops frames, can deadlock
 and reorders fast input). Events tell JS afterwards. Existing answers: input `maxLength` (`shouldChangeCharactersIn`,
-`InputFilter`), `submitBehavior` (`textFieldShouldReturn`, `textView:shouldChangeTextInRange:`, Android's `OnEditorActionListener` and input connection, AppKit's `doCommandBySelector:`), `popOnSwipe` / `popOnBack` (`gestureRecognizerShouldBegin`,
+`InputFilter`), `submitBehavior` (`textFieldShouldReturn`, `textView:shouldChangeTextInRange:`, Android's `OnEditorActionListener`, AppKit's `doCommandBySelector:`), `popOnSwipe` / `popOnBack` (`gestureRecognizerShouldBegin`,
 `navigationBar:shouldPopItem:`, Android `wantsBack()`: the `OnBackInvokedCallback` registration, or, where the window dispatches the back key instead (below 13, `enableOnBackInvokedCallback` off), taking the key in `NshView`'s unhandled key listener, before the activity's `onBackPressed`), `closeOnEscape` / `closeOnBackdropPress` / `closeOnSwipe`
 (`presentationControllerShouldDismiss`, the dialog's back; on Android also a keyboard's Escape that nothing in the
 dialog's window took, `ModalHost`'s `onKeyDown`), `pan` / `pinch` / `hitSlop` / the `pointerEvents` style /
@@ -223,17 +223,19 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   definition link): Linux from the root's key events, macOS from a local `flagsChanged` monitor (installed once a view
   hears mouse moves), Windows from the modifiers' `WM_KEYDOWN` / `WM_KEYUP`, GPUI from `on_modifiers_changed`, the web
   from `keydown` / `keyup` of `Control`, `Alt`, `Shift` and `Meta` (`nsh.js` `modifiersChanged`). The mouse leaving the
-  window (while no button is down on macOS) unhovers everything; on macOS and GPUI hover is picked again after every
-  batch (on macOS also after every scroll), so a view removed or moved from under a still mouse hears `onMouseLeave` and
-  one that arrives there `onMouseEnter`; on Linux and Windows that waits for the next mouse move. Content updates and
-  scrolling pick hover again without making up mouse moves; touches never hover, and touch and pen moves use the touch
-  APIs. The web uses the browser's `pointerenter` / `pointerleave` of mice (`nsh.js` `installMouse`) and the root's
-  `pointermove` (`mouseMoved`); iOS a `UIHoverGestureRecognizer` per view (iPad pointers, Mac Catalyst's mouse), Android
-  the view's hover listener (mice, styluses): there each view is tracked by the system, not along a chain. Android tells a
-  view the mouse enters before its parents (`ViewGroup.dispatchHoverEvent` sends a group's children the enter first),
-  and the views it enters before those it leaves, so `Mounter` gathers the calls of one dispatch (`hoverBegin` /
-  `hoverEnd`, around the outermost `Box`'s `dispatchHoverEvent`) and sends them as the desktops and the DOM order
-  them: the leaves, innermost first, then the enters, outermost first, then the moves. The engine
+  window (while no button is down on macOS) unhovers everything. Hover is picked again after every batch, on macOS and
+  Windows also after every scroll, and in a terminal at every draw; on Linux and the web by the motion GTK and the
+  browser make up after a layout. So a view removed or moved from under a still mouse hears `onMouseLeave` and one that
+  arrives there `onMouseEnter`, without a mouse move, and these events are marked `MouseEvent::at_rest` (the content
+  moved since the mouse did), which tooltips read (["Overlays"](#overlays)); a view with a tooltip
+  (`EventMask::first_move`) that arrived so is told the mouse's first move on it also when it does not listen to moves.
+  Touches never hover, and touch and pen moves use the touch APIs. The web uses the browser's `pointerenter` / `pointerleave` of mice (`nsh.js` `installMouse`)
+  and the root's `pointermove` (`mouseMoved`); iOS a `UIHoverGestureRecognizer` per view (iPad pointers, Mac Catalyst's
+  mouse), Android the view's hover listener (mice, styluses): there each view is tracked by the system, not along a
+  chain. Android tells a view the mouse enters before its parents (`ViewGroup.dispatchHoverEvent` sends a group's
+  children the enter first), and the views it enters before those it leaves, so `Mounter` gathers the calls of one
+  dispatch (`hoverBegin` / `hoverEnd`, around the outermost `Box`'s `dispatchHoverEvent`) and sends them as the desktops
+  and the DOM order them: the leaves, innermost first, then the enters, outermost first, then the moves. The engine
   merges moves (`State::mouse_moves`): the latest per view, delivered at most once per `MOUSE_MOVE_INTERVAL` (8 ms) and
   always before the next other event, so a view hears where the mouse went before it hears it leave; mice report up to
   1000 moves a second, and a crosshair needs one per frame.
@@ -481,7 +483,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (`MountItem::Overflow`, in the view's coordinates, from the layout frames and the descendants' `hitSlop`, only
   when it changes; clipping views, scroll views, lists and stacks have none). When a view is made after layout
   (a paced list row, culled content or a command for it) or reclaimed, the same batch updates the hit areas of its
-  ancestors, as it does when hit slop changes without layout (`Core::flush_overflow`). A child's slop reaching out of its parent
+  ancestors, as it does when hit slop changes without layout, or a relayout boundary laid out on its own covers another
+  area (`Core::flush_overflow`). A child's slop reaching out of its parent
   so takes touches through every view around it that does not clip; siblings keep their order (the topmost first). `NshView`'s `hitTest` looks in its subviews when the point is outside its
   bounds (and hit slop) but in that area, and never returns the view itself there; Android's `Box` delivers the touch
   (and the rest of the gesture) to the child whose area holds it, which passes it on to its children only, and the touch
@@ -588,8 +591,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `accessibilityLevel` (`aria-level`: a heading's level, a tree item's depth). Per platform: macOS a toggle is
   `AXCheckBox` / `AXToggle` with its pressed value, `region` / `navigation` are `AXGroup` with WebKit's landmark
   subroles, a tree is a list of static-text items (as options: AppKit's outline rows need its rows and columns) with
-  their disclosure level, `current` and a heading's level are not exposed (AppKit has no attribute for the first, and a
-  heading's value is its text, which VoiceOver reads), `invalid` is WebKit's `AXInvalid` attribute, which the view
+  their disclosure level, a heading's level is its value, a number, as WebKit's and Chromium's are, and its text
+  then its label (without a level its text is its value, as static text's), `current` is not exposed
+  (AppKit has no attribute for it), `invalid` is WebKit's `AXInvalid` attribute, which the view
   answers itself (`view.rs`); iOS a pressed toggle carries the selected trait (UIKit's toggle
   trait is iOS 17's), mixed, `current` and `invalid` are spoken in the value (an input's `invalid` in the hint, its value
   being its text: with VoiceOver's hints turned off it is not spoken), `group` / `region` / `navigation` / `tree` /
@@ -936,7 +940,8 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   against what the view draws: the box around its children with its padding and border, along an axis its style leaves
   `auto` (a wrapper its parent stretches); the element that takes a component's slot goes by its own box, whether a
   TSX or a Rust app passed it (`Core::content_anchor`: the slot's holder is that wrapper). The anchor's frame is
-  `Core::measure`'s (scroll offsets and zoom applied, transforms not), so the overlay follows it as it scrolls and moves:
+  where `Core::measure` places it, as large as the zoom of the scroll views around it shows it (scroll offsets and zoom
+  applied, transforms not), so the overlay follows it as it scrolls, zooms and moves:
   `place_overlays` places anchored overlays again at the end of every commit (after the lists and the scroll offsets
   the platform reported). `onPosition` reports where it went (`placement`, the frame as `bounds`, `available`:
   the room on that side, what a menu may grow to). An overlay whose max size along its side is the `available` it was
@@ -988,8 +993,14 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   touches (`Node::overlay_watched`'s `watch::HINT` bit, mounted with the events JS asked for, hover also while the view
   is disabled). `onMouseEnter` starts a task of the components' executor (`act_after`, `Action::Hint`) that wakes the
   engine after the delay; then the hint shows in the commit (`sync_overlays` leaves a hint the pointer has not asked
-  for out of its root view). `onMouseLeave`, a touch down whose path holds the anchor, or the hint leaving the view hide
-  it. Once the pointer showed a hint it moves on without waiting, so a toolbar's tools read in turn (`gpui-base`'s
+  for out of its root view). One of a mouse at rest (`MouseEvent::at_rest`: a scroll or an update brought the anchor
+  under it) starts none, as nobody points at the anchor: it waits in `Overlays::resting`, and the mouse's own next move
+  on it counts as its enter (Radix opens in `onPointerMove`, GPUI in its `MouseMoveEvent`). The platforms tell that move
+  to an anchor the content brought under the mouse whether or not it listens to moves (`nsh_core::input::MouseRest`; it
+  asks for it with its other events, `EventMask::first_move`), so one that a scroll takes through under the mouse mounts
+  nothing and starts nothing, and a view without a tooltip hears nothing more. `onMouseLeave`, a touch down
+  whose path holds the anchor, or the hint leaving the view hide it.
+  Once the pointer showed a hint it moves on without waiting, so a toolbar's tools read in turn (`gpui-base`'s
   `TooltipDefaults` grace period, Radix's `skipDelayDuration`): `onMouseLeave` of an anchor whose hint the pointer
   showed, in the view, starts the grace period (`Overlays::grace_from`, on the engine's clock), and `onMouseEnter`
   within the grace period (`HINT_GRACE_PERIOD`, 300 ms, fixed), or while another hint the pointer showed is
