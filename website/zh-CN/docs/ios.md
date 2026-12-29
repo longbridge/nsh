@@ -267,6 +267,8 @@ final class EmbedController: UIViewController {
     override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation {
         NshAppView.preferredStatusBarUpdateAnimation
     }
+    // `SystemBars.hide()` hides the home indicator too.
+    override var prefersHomeIndicatorAutoHidden: Bool { NshAppView.prefersHomeIndicatorAutoHidden }
 
     // 由显示中的页面决定方向（`supportedOrientations`）。
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
@@ -311,6 +313,7 @@ final class EmbedController: UIViewController {
 | `handle(_ name: String, _ handler:)` | 在主线程处理应用对 `name` 的调用（`host.call`）和投递（`host.post`）：`{ data, reply in … }`，或一个 `async throws` 函数 `{ data in … }`，其结果即调用的回答。 |
 | `removeHandler(_ name: String)` | 移除 `name` 的处理函数：应用对它的调用随即失败。 |
 | `static preferredStatusBarStyle`、`prefersStatusBarHidden`、`preferredStatusBarUpdateAnimation` | 正在运行的应用请求的状态栏设置（其页面和对话框的 `statusBar`、`nsh.json` 的默认值）：在宿主视图控制器的对应重写中返回它们。 |
+| `static prefersHomeIndicatorAutoHidden` | 正在运行的应用是否隐藏了系统栏（[`SystemBars.hide()`](../modules/nsh-mobile.md#systembars)）：在宿主视图控制器的对应重写中返回它，否则主屏幕指示条一直显示。 |
 | `static supportedInterfaceOrientations` | 显示中的页面请求的方向（`NavPage` 的 `supportedOrientations`）：在宿主视图控制器的对应重写中返回它，为 `nil` 时返回控制器自己的。 |
 
 > [!IMPORTANT]
@@ -522,8 +525,8 @@ try app.loadBundle(at: bundledURL)
 #endif
 ```
 
-在 Mac 上运行 `nsh dev App.tsx`。模拟器与 Mac 共享网络，所以 `127.0.0.1` 就能访问服务器；真机则使用 `nsh dev`
-打印的局域网地址（`devices on this network: ws://192.168.1.20:8790/ws`）。每次保存都会就地更新应用，日志显示在 `nsh dev`
+在 Mac 上运行 `nsh dev App.tsx`。模拟器与 Mac 共享网络，所以 `127.0.0.1` 就能访问服务器；真机则使用 `nsh dev --server-only`
+打印的局域网地址，连同其中的令牌（`devices on this network: ws://192.168.1.20:8790/ws?token=…`），同一应用的令牌保持不变。每次保存都会就地更新应用，日志显示在 `nsh dev`
 终端中，错误显示在应用上方。参见[开发服务器与调试](./dev-server-and-debugging.md)。
 
 > [!NOTE]
@@ -535,7 +538,8 @@ try app.loadBundle(at: bundledURL)
 - **线程。** `NshAppView` 隔离在 main actor 上。`NshTrust`、`NshPackage` 和 `NshComponentContext` 是线程安全的。JS
   引擎运行在自己的线程上；主线程从不等待它。
 - **状态栏。** 嵌入应用的页面和对话框（`statusBar`）会改变 `NshAppView.preferredStatusBarStyle` 等属性的返回值；宿主视图控制器必须像上面的示例那样转发它们。
-- **方向。** 页面的 `supportedOrientations` 会改变 `NshAppView.supportedInterfaceOrientations` 的返回值；宿主视图控制器像上面的示例那样转发它，屏幕按其控制器允许的方向转动。
+  `prefersHomeIndicatorAutoHidden` 也要转发，`SystemBars.hide()` 才能隐藏主屏幕指示条。
+- **方向。** 页面的 `supportedOrientations` 会改变 `NshAppView.supportedInterfaceOrientations` 的返回值；宿主视图控制器像上面的示例那样转发它，屏幕按其控制器允许的方向转动。应用停止后，其页面请求的方向随之失效，重新使用控制器自己的方向。
 - **安全区域。** 应用照常在 Rust 中使用 `safe_area()`，在 TSX 中在内边距里使用
   `env(safe-area-inset-*)` 或 [`nsh`](../modules/nsh.md#safe-area-and-keyboard) 的 `safeAreaInsets()`。放在你自己标题栏下方的 `NshAppView` 拿到的是适用于它自身的 insets，而不是整个窗口的。
 - **Mac Catalyst。** 同一个 framework 也可用于 Catalyst 应用。

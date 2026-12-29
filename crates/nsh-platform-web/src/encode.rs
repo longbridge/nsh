@@ -2124,6 +2124,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         }
         MountItem::Keymap(_)
         | MountItem::ProjectStates { .. }
+        | MountItem::Directions(_)
         | MountItem::Overflow { .. }
         | MountItem::AnimationBindings { .. }
         | MountItem::Animation(_) => {}
@@ -2451,9 +2452,12 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                 .str(format.mime())
                 .end();
         }
-        // A browser's bars are the browser's; the browser's own developer
-        // tools measure the page.
-        Command::StatusBar(_) | Command::PerfMonitor(_) | Command::PerfMonitorMode(_) => {}
+        // A browser's bars and the way its screen turns are the browser's;
+        // its own developer tools measure the page.
+        Command::StatusBar(_)
+        | Command::Orientations(_)
+        | Command::PerfMonitor(_)
+        | Command::PerfMonitorMode(_) => {}
         // The app's design tokens, for the platform's own controls (Linux's
         // menus, iOS's and Android's alerts). The page has none that take
         // them: the app's views already have them resolved in the core, and

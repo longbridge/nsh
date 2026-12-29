@@ -60,8 +60,16 @@ final class SystemUi {
      * open dialog's own window (which the bar follows while it is up).
      */
     static void statusBar(Window window, int style, boolean hidden, boolean night) {
-        if (window == null) return;
-        boolean darkIcons = style == 2 || (style == 0 && !night);
+        if (window != null) statusBar(window, darkIcons(style, night), hidden);
+    }
+
+    /** Whether a status bar of {@code style} has dark icons. */
+    static boolean darkIcons(int style, boolean night) {
+        return style == 2 || (style == 0 && !night);
+    }
+
+    /** The status bar while {@code window} is on top: dark icons or light, hidden or shown. */
+    static void statusBar(Window window, boolean darkIcons, boolean hidden) {
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController c = window.getInsetsController();
             if (c == null) return;
@@ -78,10 +86,57 @@ final class SystemUi {
         }
     }
 
+    /**
+     * The status bar {@code window} has: dark icons (1 or 0), hidden (1 or 0), and what a swipe does with a hidden one
+     * (API 30+).
+     */
+    static int[] statusBarOf(Window window) {
+        View decor = window.getDecorView();
+        // Set by the host's theme or its own flags, also on API 30+: the controller tells only what it was given itself.
+        boolean dark = LegacySystemBars.flags(decor, View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR) != 0;
+        if (Build.VERSION.SDK_INT < 30) {
+            boolean hidden = LegacySystemBars.flags(decor, View.SYSTEM_UI_FLAG_FULLSCREEN) != 0;
+            return new int[] {dark ? 1 : 0, hidden ? 1 : 0, 0};
+        }
+        WindowInsetsController c = window.getInsetsController();
+        if (c == null) return new int[] {dark ? 1 : 0, 0, 0};
+        dark |= (c.getSystemBarsAppearance() & WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS) != 0;
+        return new int[] {dark ? 1 : 0, statusBarHidden(decor) ? 1 : 0, c.getSystemBarsBehavior()};
+    }
+
+    /**
+     * Gives {@code window} the status bar it {@code had} ({@link #statusBarOf}) back from one with {@code darkIcons}
+     * and {@code hidden}: only what differs, as the host may have changed the rest since. {@code hid}: it was hidden
+     * meanwhile, which set what a swipe does.
+     */
+    static void restoreStatusBar(Window window, int[] had, boolean darkIcons, boolean hidden, boolean hid) {
+        boolean icons = darkIcons != (had[0] != 0), visibility = hidden != (had[1] != 0);
+        if (Build.VERSION.SDK_INT < 30) {
+            int light = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR, full = View.SYSTEM_UI_FLAG_FULLSCREEN;
+            LegacySystemBars.setFlags(window.getDecorView(), (had[0] != 0 ? light : 0) | (had[1] != 0 ? full : 0),
+                    (icons ? light : 0) | (visibility ? full : 0));
+            return;
+        }
+        WindowInsetsController c = window.getInsetsController();
+        if (c == null) return;
+        int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS;
+        if (icons) c.setSystemBarsAppearance(had[0] != 0 ? light : 0, light);
+        if (hid) c.setSystemBarsBehavior(had[2]);
+        if (!visibility) return;
+        if (had[1] != 0) c.hide(WindowInsets.Type.statusBars());
+        else c.show(WindowInsets.Type.statusBars());
+    }
+
     /** Whether the status bar is hidden over the window {@code view} is in. */
     static boolean statusBarHidden(View view) {
         if (Build.VERSION.SDK_INT >= 30) return hides(view, WindowInsets.Type.statusBars());
         return LegacySystemBars.statusBarHidden(view);
+    }
+
+    /** Whether the navigation bar is hidden over the window {@code view} is in. */
+    static boolean navigationBarHidden(View view) {
+        if (Build.VERSION.SDK_INT >= 30) return hides(view, WindowInsets.Type.navigationBars());
+        return LegacySystemBars.navigationBarHidden(view);
     }
 
     /**

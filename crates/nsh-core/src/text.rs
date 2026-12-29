@@ -1859,6 +1859,14 @@ pub trait TextEngine {
         true
     }
 
+    /// Rounds a multiline input's explicit `lineHeight` to the platform's
+    /// native line-height step so layout measurement matches what the native
+    /// editor draws without per-line spans.
+    #[doc(hidden)]
+    fn round_input_line_height(&self, line_height: Points) -> Points {
+        line_height
+    }
+
     /// Whether each line takes all that fits and [`TextEngine::measure`]'s
     /// width is the widest line's: a maximum width between that width and
     /// the one measured then breaks the lines at the same places, so the
@@ -2041,6 +2049,10 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
 
     fn supports_input_font_features(&self) -> bool {
         (**self).supports_input_font_features()
+    }
+
+    fn round_input_line_height(&self, line_height: Points) -> Points {
+        (**self).round_input_line_height(line_height)
     }
 
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -2880,7 +2892,7 @@ pub(crate) struct MeasureCache<P> {
     /// How many texts were prepared for typesetting where this cache was at
     /// hand ([`crate::WorkCounts::text_prepares`]).
     pub(crate) prepares: u64,
-    /// How many final layouts [`MeasureCache::laid_out`] gave
+    /// How many texts took a final layout from [`MeasureCache::laid_out`]
     /// ([`crate::WorkCounts::text_layout_shared`]).
     pub(crate) laid_shared: u64,
     /// Whether the text engine's work is timed (`Core::set_phase_timing`).
@@ -3328,14 +3340,12 @@ impl<P> MeasureCache<P> {
             if !fits(e) {
                 return None;
             }
-            self.laid_shared += 1;
             return Some(e.layout.clone());
         }
         let e = self.laid_previous.remove(&key)?;
         if !fits(&e) {
             return None;
         }
-        self.laid_shared += 1;
         let layout = e.layout.clone();
         self.insert_laid_key(key, e);
         Some(layout)

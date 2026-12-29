@@ -160,7 +160,9 @@ pub(crate) fn encode(
     };
     for item in batch.items {
         match item {
-            MountItem::TreeOrder(_) | MountItem::ProjectStates { .. } => {}
+            MountItem::TreeOrder(_)
+            | MountItem::ProjectStates { .. }
+            | MountItem::Directions(_) => {}
             MountItem::Create { id, kind } => {
                 e.int(CREATE);
                 e.int(id as i32);
@@ -2091,6 +2093,7 @@ fn input(e: &mut Encoded, c: &InputConfig) {
         KeyboardType::Url => 5,
         KeyboardType::Numeric => 6,
         KeyboardType::NumbersAndPunctuation => 7,
+        KeyboardType::AsciiCapable => 9,
     });
     e.int(match c.return_key {
         ReturnKeyType::Default => 0,
@@ -2175,6 +2178,7 @@ fn input(e: &mut Encoded, c: &InputConfig) {
         Some(axes) => e.string(axes),
         None => e.int(-1),
     }
+    e.float(s.line_height.0);
 }
 
 // --- Canvas drawings (`CanvasPainter.java`) ---------------------------------
@@ -3150,6 +3154,7 @@ mod tests {
         let config = InputConfig {
             style: ResolvedTextStyle {
                 letter_spacing: Points(2.5),
+                line_height: Points(24.0),
                 font_variant: FontVariant(FontVariant::TABULAR_NUMS | FontVariant::SMALL_CAPS),
                 ..ResolvedTextStyle::default()
             },
@@ -3198,31 +3203,38 @@ mod tests {
         assert_eq!(with_variant[7], 2.5f32.to_bits() as i32);
         let encoded = encode_for(config.clone());
         assert!(
-            matches!(&encoded.objects[with_variant[with_variant.len() - 2] as usize],
+            matches!(&encoded.objects[with_variant[with_variant.len() - 3] as usize],
             Obj::Str(s) if s == "'smcp' 1, 'tnum' 1")
         );
-        assert_eq!(with_variant.last(), Some(&-1));
+        assert_eq!(with_variant[with_variant.len() - 2], -1);
+        assert_eq!(with_variant.last(), Some(&(24.0f32.to_bits() as i32)));
 
         let mut explicit = config.clone();
+        explicit.style.line_height = Points(22.75);
         explicit.style.font_feature_settings =
             nsh_core::FontFeatureSettings::parse("'tnum' 0, 'ss01' 3").unwrap();
         explicit.style.font_variation_settings =
             nsh_core::FontVariationSettings::parse("'wdth' 75.5, 'GRAD' 150").unwrap();
         let ints = ints_for(explicit.clone());
         let objects = encode_for(explicit.clone()).objects;
-        assert!(matches!(&objects[ints[ints.len() - 2] as usize],
+        assert!(matches!(&objects[ints[ints.len() - 3] as usize],
             Obj::Str(s) if s == "'smcp' 1, 'ss01' 3, 'tnum' 0"));
-        assert!(matches!(&objects[*ints.last().unwrap() as usize],
+        assert!(matches!(&objects[ints[ints.len() - 2] as usize],
             Obj::Str(s) if s == "'GRAD' 150, 'wdth' 75.5"));
+        assert_eq!(ints.last(), Some(&(22.75f32.to_bits() as i32)));
 
         let mut reset = explicit;
         reset.style.letter_spacing = Points(0.0);
+        reset.style.line_height = Points(0.0);
         reset.style.font_variant = FontVariant(0);
         reset.style.font_feature_settings = Default::default();
         reset.style.font_variation_settings = Default::default();
         let reset_ints = ints_for(reset);
         assert_eq!(reset_ints[7], 0.0f32.to_bits() as i32);
-        assert_eq!(reset_ints[reset_ints.len() - 2..], [-1, -1]);
+        assert_eq!(
+            reset_ints[reset_ints.len() - 3..],
+            [-1, -1, 0.0f32.to_bits() as i32]
+        );
     }
 
     #[test]

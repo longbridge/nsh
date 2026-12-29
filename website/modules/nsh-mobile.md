@@ -566,7 +566,7 @@ Hides the system's bars around something that fills the screen, a video or a rem
 
 | Member | Rust | Description |
 |---|---|---|
-| `hide()` | `hide_system_bars()` | Android: hides the status and navigation bars; a swipe from the edge shows them for a moment. iOS: hides the status bar, and the home indicator while nothing is touched. The safe area follows what is hidden. |
+| `hide()` | `hide_system_bars()` | Android: hides the status and navigation bars; a swipe from the edge shows them for a moment. iOS: hides the status bar, and the home indicator while nothing is touched. The safe area follows what is hidden. In an app [embedded](../docs/ios.md) in a native one, the host's view controller returns `NshAppView.prefersStatusBarHidden` and `NshAppView.prefersHomeIndicatorAutoHidden`. |
 | `show()` | `show_system_bars()` | Shows them again, as the page shown and the app say. |
 
 It needs `"statusBar": true` in the `capabilities` of `nsh.json`, where the app has them. It is the app's, not a component's, and over the `statusBar` of [pages and dialogs](./nsh-base.md#status-bar) from `nsh/base`, which decides the status bar otherwise: undo it in an `onCleanup` where a screen sets it.

@@ -112,6 +112,7 @@ nsh component remove gpui
 | Component | Provides | Platforms |
 |---|---|---|
 | `android`, `android-symbols` | Android runtime (`--target android`) and crash symbols | All |
+| `android-link-kit` | Tree-shaking of packaged TSX apps for Android | All |
 | `ios` | iOS and Mac Catalyst runtimes (Intel Macs: simulator and Catalyst only via Xcode 16.4 / iOS 18 SDK; `nsh package --target ios` requires Apple silicon) | macOS |
 | `web` | Web runtime (`--target web`) | All |
 | `gpui`, `tui` | [GPUI](./gpui.md) and terminal (`--target tui`) dev hosts | All |

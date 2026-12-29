@@ -473,6 +473,11 @@ public final class NshAppView: UIView {
         nsh_status_bar_animation()
     }
 
+    /// Whether a running app hid the system's bars (`SystemBars.hide()`):
+    /// return it from the host view controller's
+    /// `prefersHomeIndicatorAutoHidden`.
+    public static var prefersHomeIndicatorAutoHidden: Bool { nsh_home_indicator_auto_hidden() }
+
     /// The orientations the page shown asked for, `nil` for the controller's own.
     public static var supportedInterfaceOrientations: UIInterfaceOrientationMask? {
         let mask = nsh_supported_orientations()

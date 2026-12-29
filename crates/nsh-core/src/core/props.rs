@@ -1297,7 +1297,9 @@ impl<M: TextEngine> Core<M> {
                 .run
                 .take()
                 .filter(|(_, since, d)| now.saturating_duration_since(*since) < *d);
-            if let (Some(before), true, true) = (before, layer.is_some(), ms > 0.0) {
+            if !self.class_env.reduce_motion
+                && let (Some(before), true, true) = (before, layer.is_some(), ms > 0.0)
+            {
                 let duration =
                     std::time::Duration::from_micros((f64::from(ms) * 1000.0).round() as u64);
                 match running {
@@ -1602,6 +1604,10 @@ impl<M: TextEngine> Core<M> {
                     if rtl {
                         // Whether it is read from the right.
                         flags |= dirty::VIEW_PROPS;
+                        if style::TELLS_DIRECTION {
+                            // Whether a list's cells go from the left.
+                            flags |= dirty::DIRECTION;
+                        }
                     }
                     if let Some(list) = node.list.as_mut() {
                         list.set_mirrored(horizontal && rtl);
@@ -1799,9 +1805,14 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::Columns(columns) => {
+                let rtl = node.rtl;
                 if let Some(list) = node.list.as_mut()
                     && list.set_columns(columns)
                 {
+                    if rtl && style::TELLS_DIRECTION {
+                        // Whether its cells go from the left.
+                        flags |= dirty::DIRECTION;
+                    }
                     // Its cells are laid out again at the new width, even
                     // when nothing else in the turn lays anything out.
                     self.needs_layout = true;
