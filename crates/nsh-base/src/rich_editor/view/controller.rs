@@ -640,7 +640,8 @@ pub(crate) struct Rv {
     autoscroll: Rc<RefCell<AutoScroll>>,
     /// Pending scrolling state and in-flight slot measurement count.
     scroll_wait: Rc<Cell<ScrollWait>>,
-    /// Component owner used to schedule post-layout `after_answer` scrolls.
+    /// The editor's owner, for the tasks and timers that outlive the effect
+    /// or the event that starts them.
     scroll_owner: Owner,
     /// The top-level block index range currently mounted by `doc_window`.
     pub(super) mounted_window: Rc<Cell<(usize, usize)>>,
@@ -838,20 +839,24 @@ impl Rv {
             rv.notified.get();
             let requests: Vec<ViewRequest> =
                 std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
+            // The tasks and timers a request starts are the editor's: this
+            // effect's would end as the next request runs it again.
             untracked(|| {
-                rv.sync_state();
-                for request in requests {
-                    match request {
-                        ViewRequest::Focus => rv.focus(),
-                        ViewRequest::Blur => rv.blur(),
-                        ViewRequest::DragBlock { pos, page } => {
-                            rv.drag_block(pos, page);
+                rv.scroll_owner.run(|| {
+                    rv.sync_state();
+                    for request in requests {
+                        match request {
+                            ViewRequest::Focus => rv.focus(),
+                            ViewRequest::Blur => rv.blur(),
+                            ViewRequest::DragBlock { pos, page } => {
+                                rv.drag_block(pos, page);
+                            }
+                            ViewRequest::DragTo(page) => rv.drag_to(page),
+                            ViewRequest::EndDrag => rv.release(),
+                            ViewRequest::Place => rv.place(),
                         }
-                        ViewRequest::DragTo(page) => rv.drag_to(page),
-                        ViewRequest::EndDrag => rv.release(),
-                        ViewRequest::Place => rv.place(),
                     }
-                }
+                })
             });
         });
         let rv = self.clone();
@@ -946,8 +951,7 @@ impl Rv {
         effect(move || {
             let scale = scale.get();
             if rv.placing.scale.replace(scale) != scale {
-                // Not this effect's: running again would end the measurement.
-                untracked(|| rv.scroll_owner.run(|| rv.place()));
+                untracked(|| rv.place());
             }
         });
         // The viewport getting shorter (the software keyboard lifted over
@@ -3695,7 +3699,8 @@ impl Rv {
     /// any pointer has been over the content. What is around the editor
     /// can move it (an outer scroll view, a sibling's layout) with no
     /// layout of its own, so each page query measures again; one
-    /// measurement is in flight at a time.
+    /// measurement is in flight at a time. It is the editor's, whoever asks:
+    /// an effect's would end as the effect runs again, `measuring` left set.
     pub(crate) fn place(&self) {
         if self.placing.measuring.replace(true) {
             return;
@@ -3703,7 +3708,7 @@ impl Rv {
         let content = self.content;
         let drag = self.drag.clone();
         let placing = self.placing.clone();
-        spawn(async move {
+        let measure = async move {
             let (measured, scale) = loop {
                 let asked = placing.scale.get();
                 let measured = content.measure().await;
@@ -3727,7 +3732,8 @@ impl Rv {
                     drag.map = noted.map(drag.scroll);
                 }
             }
-        });
+        };
+        self.scroll_owner.run(|| spawn(measure));
     }
 
     /// Starts moving the block at `pos` from the page point `page`
@@ -3738,7 +3744,7 @@ impl Rv {
         if !self.editable() {
             return false;
         }
-        let Some(noted) = self.placing.pointer.get() else {
+        let Some(map) = self.page_map() else {
             return false;
         };
         let state = self.session.state();
@@ -3770,12 +3776,9 @@ impl Rv {
         // on the table's left border) does not drag along.
         self.table_gesture.borrow_mut().take();
         self.set_pointer_selection(selection.clone(), false);
-        // The press is where the pointer is now; the scroll since the
-        // offset was noted moves the content under it.
-        let scrolled = self.placing.scrolled.get() - noted.scroll;
         *self.drag.borrow_mut() = Some(Drag {
             origin: DragOrigin::Anchor(pos),
-            map: noted.map(noted.scroll - scrolled),
+            map,
             scroll: self.scroll_y.get_untracked(),
             moving: Some(Moving {
                 slice: Slice::new(carried.content, 0, 0),

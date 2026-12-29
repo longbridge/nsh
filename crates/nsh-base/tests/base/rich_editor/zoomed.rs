@@ -289,25 +289,14 @@ fn a_touch_selection_follows_the_finger_at_every_zoom() {
         let plain = *plain_menu.get_or_insert(around);
         assert_near(&around, &plain, &format!("the menu at {scale}"));
         let advance = char_point(&app, LINE, 1).x - char_point(&app, LINE, 0).x;
-        let nodes = app.screen().layout_nodes();
-        let parent = |id| nodes.iter().find(|n| n.id == id).unwrap();
-        // The end's knob, below its line, in a slot of the handle.
-        let knob = nodes
-            .iter()
-            .filter(|n| n.bounds.size == Size::new(px(10.0), px(10.0)))
-            .max_by(|a, b| a.bounds.origin.y.0.total_cmp(&b.bounds.origin.y.0))
-            .expect("the end's knob");
-        let handle = parent(parent(knob.parent).parent);
-        let down = Point::new(
-            handle.bounds.size.width * 0.5,
-            handle.bounds.size.height * 0.5,
-        );
+        let (handle, bounds) = end_handle(&app);
+        let down = Point::new(bounds.size.width * 0.5, bounds.size.height * 0.5);
         let to = |chars: f32| Point::new(down.x + advance * (chars * scale), down.y);
         app.touch(&[TouchPointer::new(
             1,
             vec![
                 TouchAction::Down {
-                    target: format!("view:{}", handle.id),
+                    target: format!("view:{handle}"),
                     position: Some(down),
                 },
                 TouchAction::Move { position: to(2.0) },
@@ -520,4 +509,121 @@ fn a_moved_block_drops_where_the_pointer_is_at_every_zoom() {
             .collect();
         assert_eq!(now, ["two", "three", "one", "four", "five"], "at {scale}");
     }
+}
+
+/// Asked for boxes in each turn while what is around it zooms or scrolls, the
+/// editor answers with where its text shows once that ends: a request does
+/// not end the measurement the one before it began.
+#[test]
+fn an_editor_asked_each_turn_while_it_moves_has_its_boxes_where_its_text_shows() {
+    use crate::zoomed_popups::LateTurns;
+    const READ: usize = 0;
+
+    let start = || {
+        let session = lines();
+        LateTurns::start(&nsh_core::element::Root::new::<Zoomed>(move || {
+            HarnessProps {
+                session: Some(session.clone()),
+            }
+        }))
+    };
+    for committed in [false, true] {
+        for turns in [1, 2, 3, 8] {
+            let what = format!("{turns} turns, committed {committed}");
+            let mut app = start();
+            let plain: [f32; 9] = app.read(READ);
+            app.press_each_turn(READ, turns, committed, |core, page, turn| {
+                core.set_zoom(page, 1.0 + turn as f32 / 8.0);
+            });
+            let _: [f32; 9] = app.read(READ);
+            let now: [f32; 9] = app.read(READ);
+            let scale = 1.0 + turns as f32 / 8.0;
+            assert_near(&now, &at_zoom(plain, scale), &format!("zoomed, {what}"));
+
+            let mut app = start();
+            let mut want: [f32; 9] = app.read(READ);
+            app.press_each_turn(READ, turns, committed, |core, page, turn| {
+                core.set_scroll_offset(page, Point::new(px(0.0), px(turn as f32)), u32::MAX);
+            });
+            let _: [f32; 9] = app.read(READ);
+            let now: [f32; 9] = app.read(READ);
+            // The caret's top and the paragraph's.
+            want[1] -= turns as f32;
+            want[5] -= turns as f32;
+            assert_near(&now, &want, &format!("scrolled, {what}"));
+        }
+    }
+}
+
+/// A block an app's handle moves drops where the pointer is, the editor
+/// scrolled since it last knew where its content is.
+#[test]
+fn a_moved_block_drops_where_the_pointer_is_after_a_scroll() {
+    let texts: Vec<String> = (0..30).map(|i| format!("row {i}")).collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let session = session(paragraphs(&texts));
+    let mut app = start_zoomed(session.clone(), Os::Linux, Idiom::Desktop);
+    let top = |app: &Headless, text: &str| {
+        let line = app.screen().layout(&format!("text:{text}"));
+        line.unwrap().unwrap().bounds.origin.y
+    };
+    let before = top(&app, "row 6");
+    app.scroll("text:row 6", px(60.0)).unwrap();
+    app.idle(Duration::from_millis(300)).unwrap();
+    let scrolled = before - top(&app, "row 6");
+    assert!(scrolled > px(40.0), "scrolled by {scrolled:?}");
+    // Over the lower part of row 6, where it shows now.
+    let at = |y: Points| Point::new(px(60.0), y);
+    let row = session.state().doc().child(0).node_size();
+    let (from, over) = (
+        top(&app, "row 4") + px(5.0),
+        top(&app, "row 6") + (top(&app, "row 7") - top(&app, "row 6")) * 0.6,
+    );
+    // All in one turn: the editor measures no sooner than after it.
+    session.drag_block(row * 4, at(from));
+    session.drag_to(at(over));
+    session.end_drag();
+    app.idle(Duration::from_millis(100)).unwrap();
+    let doc = session.state().doc().clone();
+    let now: Vec<String> = (3..9).map(|i| doc.child(i).text_content()).collect();
+    assert_eq!(now, ["row 3", "row 5", "row 6", "row 4", "row 7", "row 8"]);
+}
+
+/// An app's handle held past the bottom scrolls the editor on, though the
+/// app says again where the pointer is.
+#[test]
+fn a_handle_held_past_the_edge_keeps_scrolling() {
+    let texts: Vec<String> = (0..60).map(|i| format!("row {i}")).collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let session = session(paragraphs(&texts));
+    let mut app = start_zoomed(session.clone(), Os::Linux, Idiom::Desktop);
+    let top = |app: &Headless| {
+        let line = app.screen().layout("text:row 5");
+        line.unwrap().unwrap().bounds.origin.y
+    };
+    let before = top(&app);
+    // The editor shows down to 370.
+    session.drag_block(0, Point::new(px(60.0), px(75.0)));
+    for _ in 0..3 {
+        session.drag_to(Point::new(px(60.0), px(368.0)));
+        app.idle(Duration::from_millis(20)).unwrap();
+    }
+    app.wait(Duration::from_millis(400)).unwrap();
+    let after = top(&app);
+    session.end_drag();
+    assert!(after < before - px(100.0), "{before:?}, then {after:?}");
+}
+
+/// The handle at a touch selection's end: its knob is below its line, in a
+/// slot of the handle.
+fn end_handle(app: &Headless) -> (nsh_core::NodeId, Bounds<Points>) {
+    let nodes = app.screen().layout_nodes();
+    let parent = |id| nodes.iter().find(|n| n.id == id).unwrap();
+    let knob = nodes
+        .iter()
+        .filter(|n| n.bounds.size == Size::new(px(10.0), px(10.0)))
+        .max_by(|a, b| a.bounds.origin.y.0.total_cmp(&b.bounds.origin.y.0))
+        .expect("the end's knob");
+    let handle = parent(parent(knob.parent).parent);
+    (handle.id, handle.bounds)
 }

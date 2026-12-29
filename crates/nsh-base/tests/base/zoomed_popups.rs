@@ -708,6 +708,31 @@ impl LateTurns {
         panic!("the app does not settle");
     }
 
+    /// Presses the button numbered `button` in each of `turns` turns, `step`
+    /// done to the page before it, then waits until all is quiet.
+    pub(crate) fn press_each_turn(
+        &mut self,
+        button: usize,
+        turns: usize,
+        committed: bool,
+        step: impl Fn(&mut Core<ApproxTextEngine>, NodeId, usize),
+    ) {
+        let (id, page) = (self.button(button), self.page.expect("the page"));
+        for turn in 1..=turns {
+            step(&mut self.core, page, turn);
+            if committed {
+                self.deliver();
+                self.commit();
+            }
+            self.core
+                .component_event(id, EventKind::Press, &EventPayload::None);
+            self.core.run_component_tasks();
+            self.deliver();
+            self.commit();
+        }
+        self.settle();
+    }
+
     fn deliver(&mut self) -> bool {
         let mut events = Vec::new();
         self.core.take_events(&mut events);
