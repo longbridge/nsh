@@ -530,8 +530,14 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
                                 .min_h(relative(1.0))
                                 .h(move || Length::from(px(strip_dt.geo().y.extent() as f32)))
                                 .element_ref(&hit_view)
-                                .when(rows_read_in_scroll() || voice_over(), |v| {
-                                    v.accessible(false)
+                                // The stop of Tab says the table's name; as a
+                                // group of its rows, which a grid may hold, it
+                                // is no second table inside it.
+                                .map(|v| match rows_read_in_scroll() || voice_over() {
+                                    true => v.accessible(false),
+                                    false => v
+                                        .role(AccessibilityRole::RowGroup)
+                                        .optional_label(dt.props.accessibility_label),
                                 })
                                 // A custom cell's own cursor (#4971).
                                 .cursor({
@@ -2377,6 +2383,7 @@ fn title_content(
 
 /// The sort button at the end of a sortable title: its hit area and
 /// direction, pressing which asks for the next sort. The app styles it.
+/// Screen readers hear the column's title, and the direction as its value.
 fn sort_button(
     dt: Dt,
     def: usize,
@@ -2393,6 +2400,19 @@ fn sort_button(
             .items_center()
             .justify_center()
             .role(AccessibilityRole::Button)
+            .label(dt.title(def))
+            .accessibility_value(move || {
+                sorted.get().map(|direction| AccessibilityValue {
+                    text: Some(
+                        match direction {
+                            DataTableSortDirection::Ascending => "ascending",
+                            DataTableSortDirection::Descending => "descending",
+                        }
+                        .into(),
+                    ),
+                    ..AccessibilityValue::default()
+                })
+            })
             .test_id(&id)
             .focusable(false)
             .on_press(move || dt.sort_next(def))

@@ -186,7 +186,11 @@ pub(crate) fn band(
     };
     let band = view()
         .group()
-        .role(AccessibilityRole::Adjustable)
+        // Assistive technologies cannot drag one kept to the pointer.
+        .map(|v| match use_context::<PointerOnly>() {
+            Some(_) => v.accessibility_elements_hidden(true),
+            None => v.role(AccessibilityRole::Adjustable),
+        })
         .map(|v| match axis {
             Axis::Horizontal => v.flex_row().w(extent).cursor(Cursor::ColResize),
             Axis::Vertical => v.flex_col().h(extent).cursor(Cursor::RowResize),
@@ -403,9 +407,10 @@ fn terminal_band(
 }
 
 /// Provided around a [`ResizeHandle`], it keeps the handle to the pointer:
-/// no stop of Tab in a terminal either (a table's column handles, which
-/// would otherwise put a stop per column after the table, as
-/// `gpui-component`'s table resizes with the mouse only).
+/// hidden from assistive technologies, and no stop of Tab in a terminal
+/// either (a table's column handles, which would otherwise put a stop per
+/// column after the table, as `gpui-component`'s table resizes with the
+/// mouse only).
 #[derive(Clone, Copy)]
 pub(crate) struct PointerOnly;
 
