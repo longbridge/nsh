@@ -1103,12 +1103,20 @@ mod imp {
                     // its last vertical measure, and an input's was taken
                     // before GTK applied its style sheet's font.
                     widget.measure(gtk::Orientation::Vertical, -1);
-                    widget.allocate(
-                        rect.size.width.0.ceil().max(0.0) as i32,
-                        rect.size.height.0.ceil().max(0.0) as i32,
-                        -1,
-                        Some(t),
-                    );
+                    let height = rect.size.height.0.ceil().max(0.0) as i32;
+                    let width = rect.size.width.0.ceil().max(0.0) as i32;
+                    let allocate = || widget.allocate(width, height, -1, Some(t));
+                    // An input's scrolled text; its hidden placeholder has no
+                    // height to compare.
+                    if widget.height() == height || !widget.is::<gtk::ScrolledWindow>() {
+                        allocate();
+                        continue;
+                    }
+                    let input = self.state.borrow().input.clone();
+                    match input {
+                        Some(input) => crate::text_input::allocate(&input, &widget, allocate),
+                        None => allocate(),
+                    }
                     continue;
                 }
                 // Popovers (context menus) size and place themselves, on
