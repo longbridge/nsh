@@ -456,6 +456,26 @@ fn menu_backspace(window: &NSWindow, flags: NSEventModifierFlags) -> Option<Reta
     NSEvent::eventWithCGEvent(&event).filter(|event| event.windowNumber() == number)
 }
 
+/// Resolve a test shortcut only after bindings and raw key capture. The
+/// system password editor bypasses the usual NSH input actions.
+pub(crate) fn secure_shortcut(surface: &Surface, event: &NSEvent) -> bool {
+    let flags = event.modifierFlags();
+    if (crate::input::modifiers(flags).holds_shortcut()
+        || flags.contains(NSEventModifierFlags::Function))
+        && let Some(window) = event.window(surface.mtm)
+        && crate::window::root_in(surface, &window).is_some()
+        && let Some(responder) = crate::popup::focus_window(&window).firstResponder()
+        && let Some(action) = NSApplication::sharedApplication(surface.mtm)
+            .mainMenu()
+            .and_then(|menu| menu_item(&menu, event))
+            .filter(|item| item.target().is_none())
+            .and_then(|item| item.action())
+    {
+        return crate::text_input::secure_clipboard(&responder, action);
+    }
+    false
+}
+
 /// Whether a key equivalent took the key-down `event`: a Command key's, of
 /// `window`'s views, else the main menu's item for it (any modifiers, as in
 /// the key window), in the order the application tries them. A menu's

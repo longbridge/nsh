@@ -787,7 +787,8 @@ all. Sockets and WebSockets connect on the host's network with `"live"`, and are
 the locale settings `localeSettings` names, `reducedMotion` and `safeArea`, when `open` gives them (a default value included), `fontScale` (1 unless it gives one) and `uiScale` hold whatever the platform reports,
 and a `colorScheme` it gives switches the system's appearance (`"light"` too); what it leaves out is the platform's, and the app's clipboard calls are served from the
 test's own clipboard (`clipboard` is its text at first, `app.clipboard()` and `app.clipboardItem()` read it), so the machine's clipboard stays
-as it was; a text input's own copy and paste use the system's. `host.params` reaches the app, `app.host.send` sends
+as it was. On macOS, Copy, Cut and Paste in Native Shell text inputs and editors share that test clipboard.
+On other native targets, text inputs can use the system clipboard. `host.params` reaches the app, `app.host.send` sends
 events, and the URLs the app opens are recorded for `app.openedUrls()` instead of being opened. `host.handlers` runs
 headless, where the test answers the app's calls. `open` checks its options against the target: `width` and
 `height` on iOS and Android, a `platform` of another kind of device (a phone's on a desktop or the web, a desktop's or

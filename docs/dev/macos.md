@@ -776,6 +776,11 @@ record --template 'Time Profiler' --attach <pid>`).
 
 ## Checking a change: `nsh test --target macos`
 
+A test surface keeps the same clipboard backend that the agent installs in the engine. Native inputs use it
+for Copy, Cut, Paste and Paste validation. Editor and RichEditor receive the resulting paste event through their
+keyboard sinks. Selectable text writes its plain text and HTML to that backend too. An empty test clipboard
+leaves the selection intact. Ordinary windows keep AppKit's clipboard behavior.
+
 The development host takes the steps of `nsh/test` tests (`docs/dev/tooling.md`, "On a real platform"): `agent.rs`
 implements `nsh_testing::agent::Native` on the main queue (`exec_sync`). For `app.layout` inside a scroll view,
 `layout_bounds` includes the native scroll offset and leaves out layer transforms. Pointer targeting includes
