@@ -2172,13 +2172,13 @@ final class Mounter {
         a.setStartDelay((long) fx.transitionDelay);
         a.setInterpolator(tween);
         Dynamic now = new Dynamic();
+        // Most transitions move no outline, and pay nothing for it in a frame.
+        final boolean outline = colors && from.colors[5] != fills[5] || starts[OUTLINE_WIDTH] != ends[OUTLINE_WIDTH];
         Runnable show = () -> {
             if (decor != null) {
-                boolean wasOutlineVisible = decor.hasVisibleOutline();
                 if (colors) {
                     decor.fill = tween.color(0);
                     for (int i = 0; i < 4; i++) decor.borderColors[i] = tween.color(1 + i);
-                    decor.outlineColor = tween.color(5);
                     filled(v);
                 }
                 if (shape) {
@@ -2189,7 +2189,6 @@ final class Mounter {
                         decor.radii[i] = radius;
                         decor.borderWidths[i] = Decor.snapWidth(Math.max(0, tween.value(WIDTHS + i)));
                     }
-                    decor.outlineWidth = Decor.snapWidth(Math.max(0, tween.value(OUTLINE_WIDTH)));
                     if (corners) {
                         // Not in the delay, which holds them still.
                         cornersChanged(v, decor, a.isRunning());
@@ -2198,8 +2197,12 @@ final class Mounter {
                     // animated shape (e.g. the press corner morph).
                     rippleMaskDirty(id);
                 }
-                if (v instanceof Box && decor.hasVisibleOutline() != wasOutlineVisible) {
-                    ((Box) v).updateClip();
+                if (outline) {
+                    boolean visible = decor.hasVisibleOutline();
+                    if (colors) decor.outlineColor = tween.color(5);
+                    if (shape) decor.outlineWidth = Decor.snapWidth(Math.max(0, tween.value(OUTLINE_WIDTH)));
+                    // It clips another way while it shows (`Box.outlinePathClip`).
+                    if (v instanceof Box && decor.hasVisibleOutline() != visible) ((Box) v).updateClip();
                 }
                 if (clip) {
                     for (int i = 0; i < clipNow.length; i++) clipNow[i] = tween.value(CLIP + i);
