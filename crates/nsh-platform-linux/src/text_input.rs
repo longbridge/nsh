@@ -3838,7 +3838,8 @@ mod tests {
             line.insert_text(&"é".repeat(40_000), &mut 5);
             let length = holds().0.chars().count();
             assert_eq!(length, usize::from(line.text_length()));
-            for text in ["••••", "sé€t"] {
+            // A masked line gives GTK the same four bullets each time.
+            for text in ["sé€t", "••••", "sé€t"] {
                 state.replace_text(text);
                 assert_eq!(holds(), (text.into(), (3, 3)));
             }
