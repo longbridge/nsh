@@ -10,9 +10,8 @@ pub mod audio;
 // compatible.
 #[doc(hidden)]
 pub mod background_clip;
-// Each side's part of a box whose border sides differ, for the backends'
-// rings, no API of apps': hidden from the docs, so it stays out of what NSH
-// keeps compatible.
+// The sides of borders that differ, for the backends' decorations, no API of
+// apps': hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]
 pub mod border_parts;
 // The colors the macOS and iOS canvases paint with, kept across replays, no
@@ -74,6 +73,11 @@ pub mod media_session;
 #[doc(hidden)]
 pub mod network;
 pub mod notifications;
+// Rounded boxes as Core Graphics paths, for the backends' decorations, no API
+// of apps': hidden from the docs, so it stays out of what NSH keeps
+// compatible.
+#[doc(hidden)]
+pub mod outline;
 // ImageIO's decoding and encoding of the images the macOS and iOS pickers
 // prepare, no API of apps': hidden from the docs, so it stays out of what
 // NSH keeps compatible.

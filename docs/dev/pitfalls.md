@@ -568,6 +568,11 @@ Things that were found the hard way. Read the section of the area you change bef
   so it vanished in one frame. `Mounter.leaving` keeps the slots deleted in a view that animates out (a nested stack
   with its page, shaders and GPU views drawing on, media paused) and takes them down when it ends. Meanwhile `retire`
   keeps touches, gestures, the focus and VoiceOver off it, as leaving the window did.
+- **iOS, a mask made anew while a resize animates**: UIKit animates the view's own layer, and `Decor::apply_along` moves
+  what is drawn at the view's size along with it, but only layers that were there before the resize. The masks of a
+  border's sides were made on every shaping: they took the new size at once and cut off the edge of a box that was
+  still shrinking. Keep the layer and give it the new path (`border_parts::set_mask`), with as many points in the same
+  order: Core Animation moves a path point by point, and between two paths that differ it shows neither shape.
 - **iOS, VoiceOver passes over everything in a view without an area or out of sight**, though the views in it overflow
   it and show: a view that only places absolute children (`DataTable`'s row origins) needs the size of what it holds;
   1 × 1 works only until it is scrolled away. It also stops at views an ancestor clips away
