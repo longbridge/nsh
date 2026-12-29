@@ -2359,14 +2359,13 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// What NSH says itself on the platform uses the same language
-    /// selection as the app's text: the menus it owns (macOS, Windows) and
+    /// selection as the app's text: the menus it owns (the desktops) and
     /// the screen reader's state words (iOS, Android).
     fn localize_platform(&mut self) {
         use crate::platform::Os;
         let _entered = self.components.runtime.enter();
         let env = self.components.environment;
-        let desktop = matches!(env.os, Os::MacOs | Os::Windows)
-            && env.idiom != crate::platform::Idiom::Terminal;
+        let desktop = env.os.is_desktop() && env.idiom != crate::platform::Idiom::Terminal;
         if !desktop && !matches!(env.os, Os::Ios | Os::Android) {
             return;
         }

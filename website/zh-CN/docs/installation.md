@@ -112,6 +112,7 @@ nsh component remove gpui
 | 组件 | 内容 | 适用平台 |
 |---|---|---|
 | `android`、`android-symbols` | Android 运行时（`--target android`）与崩溃符号 | 全平台 |
+| `android-link-kit` | 打包 Android 的 TSX 应用时按需裁剪 | 全平台 |
 | `ios` | iOS 与 Mac Catalyst 运行时（Intel Mac 仅含基于 Xcode 16.4 / iOS 18 SDK 的模拟器与 Catalyst，真机 `nsh package --target ios` 需 Apple silicon） | macOS |
 | `web` | Web 运行时（`--target web`） | 全平台 |
 | `gpui`、`tui` | [GPUI](./gpui.md) 与终端（`--target tui`）开发宿主 | 全平台 |
