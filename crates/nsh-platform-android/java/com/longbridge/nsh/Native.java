@@ -120,6 +120,7 @@ final class Native {
     static final int AUX_CLICK = 107;
     static final int MEDIA_SESSION = 108;
     static final int TEXT_INPUT = 109;
+    static final int FILE_DRAG_OVER = 110;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long
@@ -423,7 +424,8 @@ final class Native {
     static native void pointerInput(long handle);
 
     /**
-     * Mouse event {@code kind} ({@code onMouseEnter}, {@code onMouseMove}, {@code onMouseLeave}) of
+     * Mouse event {@code kind} ({@code onMouseEnter}, {@code onMouseMove}, {@code onMouseLeave}, or a drag's
+     * {@code onFileDragOver}) of
      * view {@code id}: the pointer at ({@code x}, {@code y}) in it and at ({@code pageX},
      * {@code pageY}) in its root view (dp), with no button down; {@code modifiers}: 1 Ctrl, 2 Alt,
      * 4 Shift, 8 Meta; {@code pointer}: what hovers (0 touch, 1 pen, 2 mouse, as {@link #touch}'s; -1 none, the
@@ -436,7 +438,7 @@ final class Native {
      * Which view hears a mouse wheel as {@code onWheel} ({@code nsh_core::input::WheelLatch}): {@code views} from the
      * one under the pointer outwards, {@code kinds} 1 listens, 2 scrolls natively, {@code pan} the
      * {@code panActivation} of the first that listens ({@link Mounter#panActivation}) or null; {@code alive}: the view
-     * that took the last one still shows and listens; {@code scrolled}: when a scroll view last moved by one (ms; -1
+     * that heard the last one still shows and listens; {@code scrolled}: when a scroll view last moved by one (ms; -1
      * never), along {@code scrolledHorizontal}. Returns the view, plus {@link #WHEEL_TAKEN} when it takes the wheel
      * and nothing scrolls; -1 for none.
      */
@@ -528,6 +530,9 @@ final class Native {
 
     /** The UI thread spent {@code nanos} on work of {@code kind} ({@code NshView.PERF_*}) while measuring. */
     static native void perfWork(long handle, int kind, long nanos, boolean changed);
+
+    /** A batch waited {@code nanos} for the UI thread after the engine thread handed it over, while measuring. */
+    static native void perfHop(long handle, long nanos);
 
     /** The display refreshed while measuring; {@code periodNanos}: its refresh period. */
     static native void perfVsync(long handle, long periodNanos);

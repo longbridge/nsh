@@ -94,6 +94,13 @@ const PATCH = `diff --git a/src/total.rs b/src/total.rs
 
 ## Files of a patch
 
+Use the paths from `files()` to address files. For a Git patch, `path` and `oldPath` omit Git's `a/` and `b/`
+prefixes. With `git diff --no-prefix`, a directory named `a` or `b` stays in the path; applying such a patch takes
+`git apply -p0`.
+
+The view lists every file that `git apply` would change. If the commit message of a `git format-patch` mail contains a
+complete diff, Git applies that diff too, so its files are listed with the others.
+
 A patch of several files shows each file under a header row: by default its path (`old → new` when renamed), its
 added and deleted line counts, and `▾`, and a press on it collapses the file to its header (`▸`) or expands it.
 `renderFileHeader` draws the headers the app's way (and shows one above a patch of a single file too), told the file
@@ -101,6 +108,14 @@ added and deleted line counts, and `▾`, and a press on it collapses the file t
 `"renamed"`, `"copied"`), `binary` (the patch shows no lines of it), `added`, `deleted`, `hunks`, `firstHunk` and
 `collapsed`. The app's header calls the ref's `toggleFile(path)`; `collapseFile` and `expandFile` set the state, and
 every change is reported with `onFileToggle({ file })`. A collapsed file stays collapsed while a new `patch` still has it.
+
+When Git reports a file change without a hunk, `DiffView` shows a one-line summary. For example,
+`Mode 100644 → 100755` means the file became executable. A rename or copy shows the similarity percentage
+when the patch supplies it, as in `Renamed (100%)`. The summary sits below the default header and collapses
+with the file. Without a header, it includes the path. Copying code skips the summary.
+
+The `fileHeader` styles apply only to the header. If you supply `renderFileHeader`, `DiffView` leaves out the
+summary so your header can describe the change.
 
 Changes count across files, in order: a file's changes are `firstHunk` to `firstHunk + hunks - 1`, which
 `goToHunk`, `renderHunkActions` and `hunks()` use (a `DiffHunk`'s `file` is its file's index and its lines count in

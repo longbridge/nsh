@@ -31,7 +31,9 @@ use objc2::{
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize, CGVector};
 use objc2_foundation::{NSCopying, NSString, NSValue, ns_string};
-use objc2_quartz_core::{CAAnimation, CABasicAnimation, CALayer, CAMediaTiming, CATransform3D};
+use objc2_quartz_core::{
+    CAAnimation, CABasicAnimation, CALayer, CAMediaTiming, CASpringAnimation, CATransform3D,
+};
 use objc2_ui_kit::{
     NSObjectUIAccessibility, UIActivityIndicatorView, UIActivityIndicatorViewStyle,
     UIControlEvents, UICubicTimingParameters, UIDevice, UIGestureRecognizer,
@@ -391,15 +393,20 @@ fn ui_insets(i: nsh_core::EdgeInsets) -> objc2_ui_kit::UIEdgeInsets {
 
 /// How the software keyboard last moved: what `LayoutCurve::Keyboard`
 /// follows.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct KeyboardMotion {
     /// UIKit's curve (`UIKeyboardAnimationCurveUserInfoKey`): 7, a spring
     /// UIKit has no name for, while the keyboard shows or hides.
     pub(crate) curve: isize,
     /// Seconds.
     pub(crate) duration: f64,
-    /// When the keyboard started to move (`CACurrentMediaTime`).
+    /// When the keyboard's notification came (`CACurrentMediaTime`).
     pub(crate) start: f64,
+    /// A view UIKit moves together with the keyboard
+    /// ([`crate::surface::mark_keyboard`]). From iOS 26 on the curve no longer
+    /// says how the keyboard moves: UIKit still answers 7 with the spring of
+    /// earlier versions.
+    pub(crate) marker: Option<Retained<UIView>>,
 }
 
 impl KeyboardMotion {
@@ -410,7 +417,17 @@ impl KeyboardMotion {
             curve: 0,
             duration,
             start: objc2_quartz_core::CACurrentMediaTime(),
+            marker: None,
         }
+    }
+
+    /// The keyboard's own animation, while it runs. Its begin time is 0
+    /// until the transaction the keyboard starts in is committed.
+    fn running(&self) -> Option<Retained<CASpringAnimation>> {
+        let layer = self.marker.as_ref()?.layer();
+        // SAFETY: a plain getter.
+        let animation = unsafe { layer.animationForKey(ns_string!("position")) }?;
+        animation.downcast().ok()
     }
 
     /// The options of a UIKit animation on this curve.
@@ -422,10 +439,10 @@ impl KeyboardMotion {
             | UIViewAnimationOptions::AllowUserInteraction
     }
 
-    /// Runs `f`, then starts the animations it added to `view`'s layer
-    /// when the keyboard started to move, so that they keep pace with it
-    /// however late they come (a batch from the engine thread arrives a
-    /// frame or more after the keyboard's notification).
+    /// Runs `f`, then gives the animations it added to `view`'s layer the
+    /// keyboard's spring and start, so that they keep pace with it however
+    /// late they come (a batch from the engine thread arrives a frame or
+    /// more after the keyboard's notification).
     fn aligned(&self, view: &UIView, f: impl FnOnce()) {
         let layer = view.layer();
         let animations = |layer: &CALayer| {
@@ -444,12 +461,20 @@ impl KeyboardMotion {
         };
         let before = animations(&layer);
         f();
-        let elapsed = objc2_quartz_core::CACurrentMediaTime() - self.start;
-        if !(elapsed > 0.0 && elapsed < self.duration) {
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        let running = self.running();
+        let (begin, duration) = running
+            .as_ref()
+            .map_or((self.start, self.duration), |keyboard| {
+                (keyboard.beginTime(), keyboard.duration())
+            });
+        // Not committed yet, the keyboard starts with what `f` added.
+        let committed = begin != 0.0;
+        if committed && now - begin >= duration {
             return;
         }
-        let begin = layer.convertTime_fromLayer(self.start, None);
-        let now = layer.convertTime_fromLayer(self.start + elapsed, None);
+        let local = |time| layer.convertTime_fromLayer(time, None);
+        let (begin, now) = (if committed { local(begin) } else { 0.0 }, local(now));
         for (key, animation) in animations(&layer) {
             if before
                 .iter()
@@ -461,6 +486,14 @@ impl KeyboardMotion {
             // SAFETY: CAAnimation conforms to NSCopying; `copy` returns a
             // new, mutable animation of the same class.
             let copy: Retained<CAAnimation> = unsafe { objc2::msg_send![&*animation, copy] };
+            if let Some(keyboard) = &running
+                && let Some(spring) = copy.downcast_ref::<CASpringAnimation>()
+            {
+                spring.setMass(keyboard.mass());
+                spring.setStiffness(keyboard.stiffness());
+                spring.setDamping(keyboard.damping());
+                spring.setDuration(keyboard.duration());
+            }
             crate::decor::dated_back(&copy, begin, now);
             // SAFETY: an immutable Core Animation constant.
             copy.setFillMode(unsafe { objc2_quartz_core::kCAFillModeBackwards });
@@ -502,7 +535,7 @@ fn laid_out_in_window(view: &UIView) -> CGRect {
 /// Moves the content of `view` up by `shift` (through its bounds' origin,
 /// so neither its frame nor a transform the app set changes) along
 /// `motion`, the keyboard's.
-fn set_pan(view: &UIView, shift: CGFloat, motion: KeyboardMotion, mtm: MainThreadMarker) {
+fn set_pan(view: &UIView, shift: CGFloat, motion: &KeyboardMotion, mtm: MainThreadMarker) {
     let target = view.retain();
     let block = block2::RcBlock::new(move || {
         let mut bounds = target.bounds();
@@ -565,7 +598,7 @@ fn set_bottom_inset(
     bottom: CGFloat,
     indicator: CGFloat,
     reveal: Option<CGRect>,
-    motion: KeyboardMotion,
+    motion: &KeyboardMotion,
     mtm: MainThreadMarker,
 ) {
     let target = scroll.retain();
@@ -1237,7 +1270,7 @@ impl Mounter {
         // keyboard now, or covered again. (Without focus, what moved stays
         // until the keyboard hides, to move back with it.)
         if !self.keyboard_pending && self.keyboard > 0.0 && self.focused.is_some() {
-            self.pan_for_keyboard(self.keyboard_motion);
+            self.pan_for_keyboard(&self.keyboard_motion.clone());
         }
         if backdrop_changed {
             self.follow_background();
@@ -2011,7 +2044,7 @@ impl Mounter {
                             });
                             animate(
                                 &t,
-                                self.keyboard_motion,
+                                &self.keyboard_motion,
                                 view,
                                 self.mtm,
                                 move || set_frame(&target, frame),
@@ -2036,7 +2069,7 @@ impl Mounter {
                     }
                     let image = matches!(s.native, Native::Image(_));
                     let view = view.retain();
-                    if s.decor.sized() || followed.is_some() {
+                    if s.decor.sized(frame.size) || followed.is_some() {
                         if moves {
                             self.decorate_along(id);
                         } else {
@@ -3113,8 +3146,8 @@ impl Mounter {
             self.focused = Some(id);
             // Moving between fields with the keyboard up.
             if self.keyboard > 0.0 {
-                self.avoid_keyboard(KeyboardMotion::now(0.25));
-                self.pan_for_keyboard(KeyboardMotion::now(0.25));
+                self.avoid_keyboard(&KeyboardMotion::now(0.25));
+                self.pan_for_keyboard(&KeyboardMotion::now(0.25));
             }
         } else if self.focused == Some(id) {
             self.focused = None;
@@ -3300,11 +3333,11 @@ impl Mounter {
     /// getting there as `motion` says.
     pub(crate) fn keyboard_changed(&mut self, height: f32, motion: KeyboardMotion) {
         self.keyboard = height;
-        self.keyboard_motion = motion;
+        self.keyboard_motion = motion.clone();
         if height <= 0.0 {
             // Hiding: what moved up comes back down with the keyboard.
-            self.avoid_keyboard(motion);
-            self.pan_for_keyboard(motion);
+            self.avoid_keyboard(&motion);
+            self.pan_for_keyboard(&motion);
         } else {
             // Showing: the app may make room for the keyboard itself, in
             // the batch it answers with ([`Mounter::keyboard_settled`]). A
@@ -3323,8 +3356,9 @@ impl Mounter {
     /// content moves up.
     pub(crate) fn keyboard_settled(&mut self) {
         if std::mem::take(&mut self.keyboard_pending) {
-            self.avoid_keyboard(self.keyboard_motion);
-            self.pan_for_keyboard(self.keyboard_motion);
+            let motion = self.keyboard_motion.clone();
+            self.avoid_keyboard(&motion);
+            self.pan_for_keyboard(&motion);
         }
     }
 
@@ -3362,12 +3396,39 @@ impl Mounter {
         Some(nsh_core::ROOT_ID)
     }
 
+    /// The view that clips input `id` when the input is an editor's sink:
+    /// the viewport the editor scrolls its caret in. Nothing of the editor
+    /// shows below it, while the sink, held at the viewport's last point
+    /// once its caret is scrolled out, reaches past it.
+    fn sink_viewport(&self, id: NodeId) -> Option<&UIView> {
+        let Native::Input(input) = &self.slot(id)?.native else {
+            return None;
+        };
+        if !input.is_sink() {
+            return None;
+        }
+        let mut view = input.view().superview();
+        while let Some(v) = view {
+            // A decorated parent holds its children in a view of its own.
+            if let Some(slot) = self.slot(v.tag() as NodeId)
+                && std::ptr::eq::<UIView>(slot.native.view(), &*v)
+            {
+                return slot.style.overflow_hidden.then(|| slot.native.view());
+            }
+            view = v.superview();
+        }
+        None
+    }
+
     /// Keeps the focused input clear of the keyboard when no scroll view
     /// holds it: moves the content of its screen (or modal, or the
     /// surface) up by what the keyboard still covers of it after the app
     /// laid out, with a margin, along `motion`; moves it back when the
     /// keyboard hides, the input loses focus, or the app made room itself.
-    fn pan_for_keyboard(&mut self, motion: KeyboardMotion) {
+    /// An editor's sink counts only as far as its viewport's end
+    /// ([`Self::sink_viewport`]): an editor above the keyboard stays where
+    /// it is, wherever its caret is scrolled to.
+    fn pan_for_keyboard(&mut self, motion: &KeyboardMotion) {
         let target = self.focused.filter(|_| self.keyboard > 0.0).and_then(|id| {
             let Some(Slot {
                 native: Native::Input(input),
@@ -3383,10 +3444,19 @@ impl Mounter {
             let view = self.slot(container)?.native.view();
             let rect = laid_out_in_window(input.editor_view());
             // Where it would be unmoved.
-            let bottom = rect.origin.y + rect.size.height + view.bounds().origin.y;
+            let end = |r: CGRect| r.origin.y + r.size.height + view.bounds().origin.y;
+            let mut bottom = end(rect);
+            let top = self.keyboard_top()?;
+            if let Some(viewport) = self.sink_viewport(id) {
+                let viewport = end(laid_out_in_window(viewport));
+                // The app made room, to within a rounded point.
+                if viewport <= top + 0.5 {
+                    return Some((container, 0.0));
+                }
+                bottom = bottom.min(viewport);
+            }
             let margin = 12.0;
-            let covered =
-                (bottom + margin - self.keyboard_top()?).clamp(0.0, self.keyboard as CGFloat);
+            let covered = (bottom + margin - top).clamp(0.0, self.keyboard as CGFloat);
             Some((container, covered))
         });
         if let Some((previous, _)) = self.panned
@@ -3413,7 +3483,7 @@ impl Mounter {
     /// Keeps the focused input visible: gives its scroll view a bottom inset
     /// as high as the part the keyboard covers, and scrolls to the input,
     /// both moving as the keyboard does.
-    fn avoid_keyboard(&mut self, motion: KeyboardMotion) {
+    fn avoid_keyboard(&mut self, motion: &KeyboardMotion) {
         let scroll = self.focused.and_then(|id| self.scroll_around(id));
         if let Some(previous) = self.avoiding.take()
             && (Some(previous) != scroll.as_ref().map(|(id, _)| *id) || self.keyboard <= 0.0)
@@ -4048,6 +4118,10 @@ impl Mounter {
             return;
         }
         s.tracked = states;
+        // The core forgets the states it no longer tracks, and no hover
+        // recognizer tells the end of one: left set, the next enter would be
+        // no change and the next press would report it.
+        s.states &= nsh_core::input::reported_states(states);
         let events = s.events;
         self.set_events(id, events);
     }
@@ -4171,6 +4245,7 @@ impl Mounter {
                 EventPayload::FileDropAt {
                     uris,
                     page_position,
+                    modifiers: Default::default(),
                 },
             );
         }
@@ -7313,7 +7388,7 @@ impl Mounter {
             );
             animate(
                 &t,
-                self.keyboard_motion,
+                &self.keyboard_motion,
                 view,
                 self.mtm,
                 move || {
@@ -7390,7 +7465,7 @@ impl Mounter {
         };
         animate(
             &t,
-            self.keyboard_motion,
+            &self.keyboard_motion,
             &view,
             self.mtm,
             move || match property {
@@ -8638,7 +8713,7 @@ fn apply_dynamic(slot: &mut Slot, animator: &Animator, force: bool) -> (bool, bo
 /// keyboard's curve, `keyboard` says how it moves.
 fn animate(
     t: &LayoutTransition,
-    keyboard: KeyboardMotion,
+    keyboard: &KeyboardMotion,
     view: &UIView,
     mtm: MainThreadMarker,
     f: impl Fn() + 'static,
@@ -9250,6 +9325,162 @@ mod tests {
         }
     }
 
+    /// The keyboard moves the page for an editor's sink only while the
+    /// editor's viewport is under it: an editor the app keeps above the
+    /// keyboard stays where it is when its caret is scrolled out, though the
+    /// sink then reaches past the viewport. One under the keyboard, and an
+    /// input the app draws, keep their margin above it.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn a_sink_moves_the_page_no_further_than_its_viewport() {
+        use dispatch2::MainThreadBound;
+        use nsh_core::{
+            InputConfig, MountBatch,
+            geometry::{Bounds, point, px, size},
+            prelude::*,
+        };
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: as in the tests above, all on this thread, no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        // In the window's place: the root is measured in it.
+        let host = UIView::new(mtm);
+        let root = UIView::new(mtm);
+        let whole = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(300.0, 400.0));
+        host.setFrame(whole);
+        root.setFrame(whole);
+        host.addSubview(&root);
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let mut mounter = Mounter::new(
+            mtm,
+            root.clone(),
+            &engine,
+            shared.clone(),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+
+        let (viewport, input) = (10, 11);
+        let frame = |id, y: f32, height: f32| MountItem::Frame {
+            id,
+            frame: Bounds::new(point(px(0.0), px(y)), size(px(300.0), px(height))),
+        };
+        let config = |sink: bool| {
+            let mut config = InputConfig::default();
+            config.multiline = true;
+            if sink {
+                config.caret_hidden = true;
+                config.style.color = nsh_core::Color::TRANSPARENT;
+            }
+            MountItem::Input {
+                id: input,
+                config: Box::new(config),
+            }
+        };
+        let mut clips = ViewStyle::default();
+        clips.overflow_hidden = true;
+        mounter.apply(MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: viewport,
+                    kind: ViewKind::View,
+                },
+                MountItem::Create {
+                    id: input,
+                    kind: ViewKind::Input,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: viewport,
+                    before: None,
+                },
+                MountItem::Insert {
+                    parent: viewport,
+                    child: input,
+                    before: None,
+                },
+                MountItem::ViewStyle {
+                    id: viewport,
+                    style: Box::new(clips),
+                },
+                config(true),
+                MountItem::InputContent {
+                    id: input,
+                    content: Bounds::new(point(px(0.0), px(0.0)), size(px(300.0), px(16.0))),
+                },
+                frame(viewport, 0.0, 300.0),
+                frame(input, 100.0, 16.0),
+            ],
+        });
+        // The keyboard's top is at 300, the viewport's end.
+        mounter.focused = Some(input);
+        // How far the keyboard moves the page from where it lies: with no
+        // window the keyboard's top is not measured in a page moved before.
+        let mut panned = |items: Vec<MountItem>| {
+            mounter.keyboard = 0.0;
+            mounter.pan_for_keyboard(&KeyboardMotion::now(0.0));
+            mounter.apply(MountBatch { items });
+            mounter.keyboard = 100.0;
+            mounter.pan_for_keyboard(&KeyboardMotion::now(0.0));
+            root.bounds().origin.y
+        };
+        assert_eq!(panned(vec![]), 0.0, "the caret is in sight");
+        assert_eq!(
+            panned(vec![frame(input, 299.0, 16.0)]),
+            0.0,
+            "scrolled out below: the sink is held at the viewport's end"
+        );
+
+        // An editor the app leaves under the keyboard shows its caret.
+        assert_eq!(
+            panned(vec![frame(viewport, 0.0, 400.0), frame(input, 340.0, 16.0)]),
+            68.0,
+            "with a margin while the viewport has it"
+        );
+        assert_eq!(
+            panned(vec![frame(viewport, 0.0, 340.0), frame(input, 324.0, 16.0)]),
+            52.0,
+            "the last line keeps the margin too"
+        );
+        assert_eq!(
+            panned(vec![frame(input, 339.0, 16.0)]),
+            52.0,
+            "scrolled out: no further than the viewport's end and the margin"
+        );
+        assert_eq!(
+            panned(vec![frame(viewport, 0.0, 300.0)]),
+            0.0,
+            "back once the app makes room"
+        );
+
+        // A field that shows its text keeps its margin.
+        assert_eq!(panned(vec![config(false), frame(input, 284.0, 16.0)]), 12.0);
+
+        drop(mounter);
+        drop(engine);
+        if let Ok(bound) = std::sync::Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
+    }
+
     /// A rich editor's sink answers accessibility clients from its
     /// editor's text, selection and selection's rects
     /// (`AccessibilityValue::text_selection`, nsh#5292): the value, the
@@ -9830,6 +10061,56 @@ mod tests {
         assert_eq!(before, Some(3), "the shared canvas and the view's two");
         assert_eq!(mounting, Some(3), "a borrowed mounter keeps its canvases");
         assert_eq!(after, Some(0));
+    }
+
+    /// What makes room for the keyboard moves on the spring UIKit moves the
+    /// keyboard on, from when it started, not on the one UIKit answers the
+    /// notified curve with.
+    #[test]
+    fn what_makes_room_moves_on_the_keyboards_own_spring() {
+        // SAFETY: the views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let key = ns_string!("position");
+        let spring = |mass, stiffness, damping, duration| {
+            let spring = CASpringAnimation::animationWithKeyPath(Some(key));
+            spring.setMass(mass);
+            spring.setStiffness(stiffness);
+            spring.setDamping(damping);
+            spring.setDuration(duration);
+            spring
+        };
+        let (marker, view) = (UIView::new(mtm), UIView::new(mtm));
+        let tree = crate::test_tree::TestTree::new();
+        tree.hold(&marker.layer());
+        tree.hold(&view.layer());
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        let motion = KeyboardMotion {
+            curve: 7,
+            duration: 0.25,
+            start: now,
+            marker: Some(marker.clone()),
+        };
+        // The keyboard's animation has no begin time in the transaction it
+        // starts with, and one later than the notification after that.
+        let keyboard = spring(1.0, 555.0, 47.0, 100.0);
+        for begin in [0.0, now + 0.02] {
+            keyboard.setBeginTime(begin);
+            marker.layer().addAnimation_forKey(&keyboard, Some(key));
+            motion.aligned(&view, || {
+                // What UIKit answers curve 7 with.
+                let asked = spring(3.0, 1000.0, 500.0, 0.5);
+                view.layer().addAnimation_forKey(&asked, Some(key));
+            });
+            // SAFETY: a plain getter.
+            let moves = unsafe { view.layer().animationForKey(key) }
+                .and_then(|a| a.downcast::<CASpringAnimation>().ok())
+                .expect("a spring");
+            assert_eq!(
+                (moves.mass(), moves.stiffness(), moves.damping()),
+                (1.0, 555.0, 47.0)
+            );
+            assert_eq!((moves.beginTime(), moves.duration()), (begin, 100.0));
+        }
     }
 
     #[test]

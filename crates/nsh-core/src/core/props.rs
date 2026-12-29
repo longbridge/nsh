@@ -244,6 +244,18 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether node `key` is a web view and `url` a `javascript:` address,
+    /// which is then reported as refused.
+    fn is_script_page(&mut self, key: Key, url: &str) -> bool {
+        let node = &self.nodes[key as usize];
+        let (id, kind) = (node.id, node.kind);
+        let script = kind == Kind::WebView && crate::access::is_script_address(url);
+        if script {
+            self.report_access_denied(id, SCRIPT_ADDRESS.into());
+        }
+        script
+    }
+
     /// `prop` with what the app may not reach removed: a refused image,
     /// video or web view source shows nothing and fails (`onError` with
     /// `code` `ERR_ACCESS_DENIED`).
@@ -260,6 +272,16 @@ impl<M: TextEngine> Core<M> {
                         Prop::Native(NativeProp::AllowNavigation(None))
                     }
                 }
+            }
+            // Whatever the app may reach: such an address is no page, and an
+            // app without capabilities is not checked below.
+            Prop::Native(NativeProp::Src(Some(url))) if self.is_script_page(key, &url) => {
+                Prop::Native(NativeProp::Src(None))
+            }
+            Prop::Native(NativeProp::Source(crate::WebSource::Uri(url)))
+                if self.is_script_page(key, &url) =>
+            {
+                Prop::Native(NativeProp::Source(crate::WebSource::None))
             }
             prop => prop,
         };
@@ -1577,6 +1599,10 @@ impl<M: TextEngine> Core<M> {
                     self.columns.clear();
                     flags |= dirty::SCROLL;
                     let rtl = node.rtl;
+                    if rtl {
+                        // Whether it is read from the right.
+                        flags |= dirty::VIEW_PROPS;
+                    }
                     if let Some(list) = node.list.as_mut() {
                         list.set_mirrored(horizontal && rtl);
                         list.set_horizontal(horizontal);
@@ -1622,7 +1648,16 @@ impl<M: TextEngine> Core<M> {
                         ScrollProp::Deceleration(r) => b.deceleration = r,
                         ScrollProp::Bounces(on) => b.bounces = on,
                         ScrollProp::ScrollsToTop(on) => b.scrolls_to_top = on,
-                        ScrollProp::SmoothWheel(on) => b.smooth_wheel = on,
+                        ScrollProp::SmoothWheel(on) => {
+                            b.smooth_wheel = on == Some(true);
+                            if on.is_some() {
+                                node.prop_bits |= prop_bit::OWN_SMOOTH_WHEEL;
+                            } else {
+                                // The window's again.
+                                node.prop_bits &= !prop_bit::OWN_SMOOTH_WHEEL;
+                                self.smooth_stale |= self.smooth_windows;
+                            }
+                        }
                         ScrollProp::WheelMomentum(on) => b.wheel_momentum = on,
                         ScrollProp::WheelLineHeight(h) => b.wheel_line_height = h.max(Points::ZERO),
                         ScrollProp::ContentInset(i) => b.content_inset = i,
@@ -1878,8 +1913,8 @@ impl<M: TextEngine> Core<M> {
                 flags |= dirty::PAN;
             }
             Prop::PanEnabled(enabled) => {
-                if node.pan_enabled != enabled {
-                    node.pan_enabled = enabled;
+                if (node.prop_bits & prop_bit::PAN_DISABLED == 0) != enabled {
+                    node.prop_bits ^= prop_bit::PAN_DISABLED;
                     flags |= dirty::PAN | dirty::EVENTS;
                 }
             }
@@ -2229,8 +2264,8 @@ impl<M: TextEngine> Core<M> {
             Prop::CopyText(value) => {
                 if node.rare().copy_text != value {
                     node.set_rare(value, |r| &mut r.copy_text);
-                    // Its block's text holds it; a render's content's is
-                    // its placeholder's (`Core::attachment_copy_text`).
+                    // Its block's text holds it, also of a view shown in an
+                    // attachment (`Core::attachment_copy_text`).
                     copy_text_changed = true;
                 }
             }

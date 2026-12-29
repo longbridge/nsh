@@ -217,7 +217,7 @@ build to the same file) and takes `nsh.js` from the crate.
   (`appId`: the `nsh.json` id, the page's `app.id`; a Rust app's root carries its own), without `limits`: a published
   app runs on its own, with none (`sandbox.md`); an app whose capabilities restrict `network`
   gets a CSP `connect-src` meta with `'self'` and explicit HTTP / WebSocket scheme, host and port sources
-  (`web::connect_src`; GET rules also admit their mapped `ws` / `wss` transport, and a host without a port uses
+  (`web::connect_src`, joined in one meta with the `frame-src` of the web views' hosts, `web::page_policy`; GET rules also admit their mapped `ws` / `wss` transport, and a host without a port uses
   `host:*`), as the browser follows redirects before NSH could check them. Relative URLs resolve against the page
   (`document.baseURI`, `nsh_set_base_url`) as it starts: the page's script resolves its `app` URLs (and the head's
   requests are keyed the same way), the `Player` its `assets`, `data` and `assetBase` and the app's relative
@@ -610,6 +610,9 @@ engine has nothing due.
 - **Local time** is the browser's own: app code runs on its engine. Rust's default zone is the page's
   (`nsh.time_zone`: `timeZoneName`, `format/mod.rs` `local_zone_name`).
 - `nsh-package` cannot generate keys there (no `getrandom`); verifying works.
+- **Random bytes** for the crates of an app come from the page: `random.rs` defines getrandom's custom backend (0.3 and
+  0.4), which the CLI selects for every web build, on `crypto.getRandomValues`. Every web runtime links this crate, so
+  a Rust app has it too (`tests/web/random`).
 
 ## Standard modules in the browser
 
@@ -660,6 +663,7 @@ first), `regional` (the locale's hour cycle and first day of the week from `Intl
 (`Intl.DateTimeFormat().resolvedOptions().timeZone`), `lifecycle` (`background` while `document.visibilityState` is
 `hidden` or the page is in the back / forward cache, from a `persisted` `pagehide` to a `persisted` `pageshow`, else
 `active` with the focus and `inactive` without), `rtl` (`<html dir>`, else the locale's script),
+`explicitDirection` (the page has a `<html dir>`, which stands whatever language the app shows),
 `reduceMotion`, `accentColor` (the `AccentColor` system color of a hidden probe in each `color-scheme`, `null` where
 the browser has none; read again with the rest), `fontScale` (the root font size / 16), `pixelRatio`, `safeArea` (`env(safe-area-inset-*)` read through a
 hidden probe element, clipped to the container) and `keyboard` (the container's part below `visualViewport`). The Rust
@@ -991,6 +995,9 @@ browsers' touches into what phones report:
   way to scroll, the mouse has the wheel, the keyboard and the scroll bar. Its drags go to pans, the responder system
   and selectable text (`pointerDown` only takes touches and pens in zoomable views, which pan themselves; a press
   elsewhere has its `mousedown` prevented, so it selects no page text).
+- **Selection of fields** (`selectionChanged`): reported on `select`, `keyup` and `pointerup`, and before an edit
+  (`beforeinput`, `compositionstart`), so that the core hears where a text goes before the text: a click in a selected
+  text moves the caret after its `pointerup`, a key before its `keyup`.
 - **Presses on fields**: a field takes its own presses (the caret, a selection, the focus are the browser's), and so
   does its input's padding around it, which gives the field the focus (`mouseDown`); only an `Input` that listens to
   presses hears them, after the focus the press gives, and no view around it does, as on Linux and Windows
@@ -1023,8 +1030,9 @@ browsers' touches into what phones report:
   the view scrolls or the mouse reaches its draggable thumb and fades 700 ms after.   The thumb runs along the part of the view the scroll views and clips around it leave in sight, so a horizontal
   scroll view taller than the vertical one it is in (an `Editor`'s lines) keeps its bar at the bottom of the
   viewport; unnested views skip ancestor layout reads (`_clips` tracked on style/create), and nested updates walk
-  only live scroll views (`scrolls`) with reads batched before writes. A built-in bar is translated to that same
-  visible part.
+  only live scroll views (`scrolls`) with reads batched before writes. That part is measured in the view's own layout
+  pixels (`barScale`), so a bar placed while a transform scales the view (a dialog zooming in) is on its edge once
+  the animation ends. A built-in bar is translated to that same visible part.
   Hovering content leaves its visibility and fade timer unchanged. Views along one axis with `scrollbar`, and
   horizontal ones always, have one. A mouse press within 12 px of the edge on the thumb, faded or not, drags it
   (`grabBar`: `onScrollDragStart` / `EndDrag`, snapping off while it is held, a snapping view then settles on the
@@ -1077,9 +1085,10 @@ browsers' touches into what phones report:
   size, which hides nothing in a browser, so such a view is no stop (`tabindex=-1` where the browser would stop at it
   without one: a link's `<a href>`, a `web={{ element }}` button), nor is an input's field there (`fieldStop`:
   `tabindex=-1` while its view or its content box has no area), as on macOS (`NshView::seen_by_keys`). A view that is
-  shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a view a `zIndex` moved after its siblings in the DOM, which keeps its place in the core's tree order (`MountItem::TreeOrder`, `op_tord`, #6276), for a shown overlay's content, which follows the view the core places it after (`tabAfter`, `overlayTab`, as `nsh_core::input::tab_order` does: a popover's content right after its trigger), and a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
+  shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a view a `zIndex` moved after its siblings in the DOM, which keeps its place in the core's tree order (`MountItem::TreeOrder`, `op_tord`, #6276), for a shown overlay's content, which follows the view the core places it after (`tabAfter`, `overlayTab`, as `nsh_core::input::tab_order` does: a popover's content right after its trigger; as the focus leaves the page, the stops the DOM still has on the way are `inert`, or the outermost scroll view around them, which a browser would stop at once it has no stop in it, and so are the scroll views without a stop that the tree has on its other side), and a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
   `screenOrder`): where the browser takes
-  `reading-flow` (Chromium), it is read in the order it is on screen (`orderReading`: `reading-order` on its children,
+  `reading-flow` (Chromium), it is read in the order it is on screen, from the right in a horizontal scroll view laid out
+  right to left (`ViewProps::right_to_left`) (`orderReading`: `reading-order` on its children,
   the DOM, which is also their paint order, left alone but in a selectable view as a selection starts, `orderSelecting`), as a list's recycled cells are not in their rows' order in it; `focus:` states follow the keyboard focus (`focus-visible:` while it shows, as the browser's `:focus-visible`), and
   they are all that shows it: as the desktop backends, the runtime draws no ring of its own; a popped page gives the focus back to what had it when the page was pushed
   (`screenGone`). A click never moves the focus (`mousedown` is prevented outside fields, selectable
@@ -1134,7 +1143,9 @@ browsers' touches into what phones report:
   sent with the request): a browser paints an iframe whose scheme differs from its document's opaque. Same-origin ancestor frames are elevated together; a cross-origin immediate
   host registers `hostPlayerFrame(iframe)` and accepts requests only from that frame's window through a
   transferred MessagePort. Install this host before loading the player. The last layer's removal, stop,
-  navigation or frame removal releases the host's size, focus, inert state and scroll lock. A host that
+  navigation or frame removal releases the host's size, focus, inert state and scroll lock. The host gives the
+  iframe the focus only when it does not have it: in Chrome, `focus()` on an iframe of another origin that has it
+  already takes it from the view inside, such as the alert's button (`click-browser.test.mjs`). A host that
   itself crosses another origin needs that outer embedder's cooperation; it cannot bypass that boundary.
   `Sheet` uses a web modal root around its existing overlays, with its own animation and close lifecycle.
   The documentation player enables viewport dialogs, so the website's iframe demos use this path.
@@ -1290,7 +1301,8 @@ browsers' touches into what phones report:
 - **File and link drops** (`installFileDrop`, `nsh_file_drop`, `event::file_drop`): drags whose `DataTransfer.types`
   include `Files` or `text/uri-list` (never plain text alone) are accepted with `dropEffect = "copy"` over the nearest
   `onFileDrop` destination. Because browsers hide drag data until the drop, hover acceptance of `text/uri-list` is
-  provisional and `onFileDragEnter` reports only file item MIME types and no links. A drop carrying `Files` takes the
+  provisional and `onFileDragEnter` reports only file item MIME types and no links. `onFileDragOver` sends `dragover`'s
+  `mouseEvent` when it differs from the last one sent. A drop carrying `Files` takes the
   file path and delivers files only (no links), because `DataTransfer` ties no URL to a file (an image dragged out of a
   page can offer both its `File` and URL); a drop without `Files` forwards non-comment lines of `text/uri-list` to
   Rust, where `event::file_drop` classifies them with `nsh_core::platform::web_link`. When a `text/uri-list` drop
@@ -1343,7 +1355,8 @@ as the scroll bar is; a shift set from `scroll` events would trail it by a frame
 range of travel, with no breadth across it, so it takes no pointer events, at `z-index: 5` above the other cells. The
 list isolates that z-index (`nsh-sticky`): as natively, a sticky cell never covers the views after the list, such as a
 bar the content scrolls under. The next sticky cell's track starts where it pushes the cell out, the last one's ends
-with the content, and a cell no longer sticky goes back to its frame. A `bottom` / `right` sticky cell's track instead
+with the content, and a cell no longer sticky goes back to its frame (a cell with the focus in it keeps it both ways:
+`placeFocused`, which also puts the offsets back where Chromium's `moveBefore` scrolled to the focus). A `bottom` / `right` sticky cell's track instead
 runs from its containing block's start to its place, led by a spacer to that place, and the cell sticks with
 `bottom` / `right`; its range travels backwards (`placeTrack`). Entering a track cancels any frame
 animation already running on the cell, so its content coordinates cannot override the sticky insets. The cells of a
@@ -1433,17 +1446,47 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
 - **Web views** are `<iframe>`s. HTML loads as `srcdoc` in a sandbox without `allow-same-origin` (an origin of its
   own: it cannot reach the player's page), after a bridge script (`webBridge`): the first message from the player
   carrying a random token hands it a `MessageChannel` port, over which `window.nsh.postMessage` reaches
-  `onMessage` and `injectJavaScript` and `goBack` / `goForward` run; the page's own `message` listeners never see that
-  message. The injected scripts are `<script>`s at the start and end (after a doctype). A URL loads as it is, keeping
+  `onMessage` and the ref's `postMessage` the page (the bridge dispatches it as a `message` event, whose `isTrusted` is `false` as on the native backends), and
+  `injectJavaScript` and `goBack` / `goForward` run; the page's own `message` listeners never see that
+  message. The frame may show another site's page by the time the app posts: only the HTML's bridge sends the token
+  back, and until it does what the app sends is kept (the last 1000), also from before the HTML has loaded. The injected scripts are `<script>`s at the start and end (after a doctype). A source that comes before
+  a first page has loaded gets a new `<iframe>` over the last one, which goes as the new page comes in (`op_web`):
+  Chrome drops a navigation that starts as the first page commits in a process of its own, and that page stays.
+  A URL loads as it is, keeping
   its origin unless it is the player's own (which must not reach it either); the browser hides what such a page
   does, so it only gets `postMessage` (`window.onmessage`) and load events with the URL it was given. `reload` loads
-  the frame again. Navigations inside a frame are not checked against the `webview` capability (the core checks the
-  source it is given). `focus()` on a web view that is no stop of Tab focuses the `<iframe>` (`focusPressable`): a page
-  of another origin cannot take the keyboard from the app on its own, and Chrome drops the page's focused element as
+  the frame again. The core checks the source it is given against the `webview` capability; the
+  published page's CSP `frame-src` (`web::frame_src`) holds navigations inside the frame to the same hosts. HTML
+  inherits that policy as every `srcdoc` does, so the frames nested in it are held to them too. No `frame-src` without
+  a declaration, with `"*"` or with `runtimeOrigin` (a static page cannot list an origin known at run time, and a later
+  policy can only narrow), nor on the development page or in a page that calls `createPlayer`. `allowNavigation` does
+  nothing here: a policy is the page's, not one frame's.
+  `web-view-hosts-browser.test.mjs` checks the packaged app `tests/web/web-view-hosts` in Chrome.
+  `focus()` on a web view that is no stop of Tab focuses the `<iframe>` (`focusPressable`): a page of another origin cannot take the keyboard from the app on its own, and Chrome drops the page's focused element as
   the focus leaves the frame, so the page puts its caret back in its window's `focus` event
   (`crates/nsh-platform-web/tests/web-focus`, `--target web` only). A page still loading hears no focus the frame
-  has already, so the frame gives it up and takes it again as the page loads (`webLoaded`): after a `focus()` that
-  came first, and when a new source or `reload` replaces the page that had the keyboard.
+  has already, so the frame gives it up and takes it again once the page is there (`webShown`; HTML says so with its
+  bridge's token, as a `load` may be of HTML replaced since): after a `focus()` that came first, and when a new
+  source or `reload` replaces the page that had the keyboard.
+  The frame has `allowfullscreen` and `allow="clipboard-write *"`, without which the browser refuses a page's
+  full-screen control and "Copy" button (`click-browser.test.mjs`). Both need the user's press in the page; reading the
+  clipboard is not given.
+  A page (or a `<video>`) that has the whole screen gives it up when a dialog or an alert opens outside it
+  (`leaveFullScreen`, also on a `fullscreenchange` that comes after): the browser draws the full-screen element over
+  the root and makes everything around it inert, a layer raised over it with `dialogs: "viewport"` included, which
+  shows and takes no press. The focus asked for meanwhile, and covering the page around the app (`coverHost`), wait
+  until the screen is left.
+  The HTML's bridge also tells the player what its page gets events of its own for: each press (`press`, placed in
+  the window and reported as `nsh_press_on_native`, so overlays hear `onPressOutside`; the page still gets the
+  click) and, while an overlay or a modal would close on it (`closes`, which the player sends ahead, `syncPages`,
+  as the key cannot wait for an answer), a plain Escape (`escape`: the overlay's or a drag's binding,
+  `nsh_overlay_escape`, else, for a modal, the app's own `escape` binding, else back). A page that forges one is not heard while it is
+  under a modal, nor its Escape while the keyboard is elsewhere. That Escape, its repeats and its release are kept
+  from the page, and the focus stays in it; otherwise the key is the page's, also when the app has an `escape`
+  binding of its own. A page without the bridge (another site's, or without scripts) reports nothing: the focus
+  moving into it from the app (the window's `blur`) counts as a press on its view, unless the player gave it
+  (`focusPage`), but once it has the focus neither a press in it nor Escape closes anything.
+  `crates/nsh-platform-web/tests/web-overlay` checks this in Chrome.
 - **Videos** are `<video>`s: `onLoadStart`, `onLoad` (`loadedmetadata`), `onProgress` on a timer at
   `progressUpdateInterval` while playing, `onBuffer` (`waiting` / `playing` / `canplay`), `onEnd`, `onError`; a
   deleted video is stopped (a detached media element plays on). `paused` is acted on when it changes or a new source

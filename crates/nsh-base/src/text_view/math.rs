@@ -674,10 +674,12 @@ mod tests {
         assert!(cache.get("overflow", false).is_some());
 
         let huge = "{".repeat(MAX_CACHED_TEX_LEN + 1);
-        let len_before = lock_cache().len();
         assert!(typeset(&huge, false).is_none());
-        assert_eq!(lock_cache().len(), len_before);
-        assert!(lock_cache().get(&huge, false).is_none());
+        // Other tests can cache formulas while this one is parsed.
+        // Check this key in both the display list and validity caches.
+        let mut shared = lock_cache();
+        assert!(shared.get(&huge, false).is_none());
+        assert!(shared.get_valid(&huge, false).is_none());
     }
 
     /// `cargo test --release -p nsh-base --features math --lib

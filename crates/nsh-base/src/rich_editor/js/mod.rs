@@ -1347,7 +1347,7 @@ impl RichEditorApi {
     }
 
     /// Selects text from `anchor` to `head` (a cursor at `anchor` without
-    /// one).
+    /// one), each kept inside the document's first and last text positions.
     pub(crate) fn set_text_selection(anchor: usize, head: Option<usize>) -> RichCommand {
         RichCommand {
             command: RichCommandName::SetTextSelection,

@@ -88,7 +88,11 @@ Input                        native gestures -> EngineControl::dispatch_event ->
 - **Networking**: requests go to the platform stack through `nsh_engine::Network`
   (NSURLSession, HttpURLConnection; ureq on Linux, on Windows and for `nsh test`), streaming both ways: the stack reports the response head,
   then body chunks as they arrive (`FetchEvent`), and JS can pause reading (back pressure); a streamed request body is
-  sent in chunks the stack asks for one at a time (`FetchEvent::BodyWanted`, chunked transfer encoding).
+  sent in chunks the stack asks for one at a time (`FetchEvent::BodyWanted`, chunked transfer encoding). A `Blob` or
+  `File` body goes to the stack as the bytes the app holds (`HttpBody::Shared`), which may be a file mapped into memory:
+  no stack copies them whole (Android's asks for them in parts, as they would not fit the Java heap). ureq
+  reads the environment's proxy only; on Windows `nsh_core::system_proxy` gives `nsh_engine::net` and the image
+  loader the one set in the system (`nsh test` does not use it).
 
 ## Layers
 

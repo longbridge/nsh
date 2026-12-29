@@ -149,21 +149,11 @@ impl Headless {
     pub fn press_char(&mut self, text: &str) -> Result<(), String> {
         self.step(format!("keyboard.type({text})"));
         self.input_with(nsh_core::platform::InputModality::Keyboard);
-        let window = self
-            .windows
-            .as_ref()
-            .and_then(|w| w.focused())
-            .unwrap_or(ROOT_ID);
-        let input = self
-            .screen
-            .focused()
-            .filter(|&view| self.screen.in_focus_scope(view));
+        let (input, _control, window, focus) = self.keymap_focus();
         let composing = input
             .and_then(|id| self.screen.input(id))
             .is_some_and(|i| i.composition.is_some());
         if !composing {
-            let mut focus = KeyFocus::default();
-            focus.editing = input.is_some();
             let taken =
                 self.send_typed(window, text, nsh_core::keymap::Modifiers::default(), focus);
             if !taken && let Some(id) = input {
@@ -234,7 +224,7 @@ impl Headless {
             self.input_with(nsh_core::platform::InputModality::Keyboard);
         }
         let (input, control, window, focus) = self.keymap_focus();
-        let editing = input.is_some();
+        let editing = focus.editing;
         let composing = input
             .and_then(|id| self.screen.input(id))
             .is_some_and(|i| i.composition.is_some());
@@ -514,7 +504,17 @@ impl Headless {
             .screen
             .focused()
             .filter(|&view| self.screen.in_focus_scope(view));
-        let editing = input.is_some();
+        // A focused custom view listening with `onTextInput` edits text as a
+        // field does, matching the platforms' keymaps (nsh#7275, nsh#8521).
+        let text_listener = input.is_none()
+            && self.delivers_raw_input()
+            && self.screen.key_focus().is_some_and(|view| {
+                self.screen.accepts_key_focus(view)
+                    && !self.screen.hosts_native(view)
+                    && self.screen.hears(view, EventKind::TextInput)
+                    && self.screen.in_focus_scope(view)
+            });
+        let editing = input.is_some() || text_listener;
         // The control with the keyboard focus, which Return and Space press
         // (a stop that takes no presses, a `focusable` chart, hears its keys
         // through the keymap only). Only one in the newest modal over its
@@ -860,18 +860,24 @@ impl Headless {
             ) else {
                 continue;
             };
+            // Between the content insets, where bars may float; the browser
+            // host keeps no room for them.
+            let inset = match self.environment.os {
+                Os::Web => Default::default(),
+                _ => scroll.behavior.content_inset,
+            };
             let (start, len, dim, offset) = if scroll.horizontal {
                 (
-                    target.origin.x - viewport.origin.x,
+                    target.origin.x - viewport.origin.x - inset.left,
                     target.size.width,
-                    viewport.size.width,
+                    viewport.size.width - inset.left - inset.right,
                     scroll.x,
                 )
             } else {
                 (
-                    target.origin.y - viewport.origin.y,
+                    target.origin.y - viewport.origin.y - inset.top,
                     target.size.height,
-                    viewport.size.height,
+                    viewport.size.height - inset.top - inset.bottom,
                     scroll.y,
                 )
             };

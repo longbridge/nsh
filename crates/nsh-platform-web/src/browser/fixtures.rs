@@ -187,6 +187,10 @@ pub(crate) extern "C" fn nsh_browser_test_file_drop_events() -> u32 {
         EventPayload::FileDropAt {
             uris,
             page_position: Point::new(Points(30.0), Points(40.0)),
+            modifiers: nsh_core::keymap::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
         },
         EventPayload::FileContents(Box::new(contents_with_links)),
         EventPayload::FileContents(Box::new(enter_contents)),

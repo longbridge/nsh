@@ -41,6 +41,7 @@ use crossbeam_channel::{Receiver, SendError, Sender};
 use nsh_core::host_channel::HostBridge;
 use nsh_core::{
     JsonValue,
+    element::Exception,
     host_channel::{HostError, HostInbox, HostRequest, ModuleFake, check_name},
 };
 
@@ -707,6 +708,24 @@ impl HostCall {
         if let Some(reply) = self.reply.take() {
             reply.reply(result);
         }
+    }
+
+    /// Fails the call of a stand-in ([`HostChannel::handle_module_fake`])
+    /// with what the test's function threw, as the module's own error would.
+    /// `nsh test`'s hook, not part of the embedding API.
+    #[doc(hidden)]
+    pub fn throw(mut self, exception: Exception) {
+        let Some(mut reply) = self.reply.take() else {
+            return;
+        };
+        // Only JS calls stand-ins: the core takes a message.
+        if reply.to_core {
+            return reply.reject(exception.message);
+        }
+        if let Some(tx) = reply.tx.take() {
+            let _ = tx.send(Message::ModuleFakeThrew(reply.id, Box::new(exception)));
+        }
+        reply.answered();
     }
 
     /// The reply alone, to answer from elsewhere (`None` for a post).

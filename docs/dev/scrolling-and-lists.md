@@ -71,10 +71,13 @@
   without a horizontal wheel moves a horizontal view with Shift + wheel, with the vertical wheel where nothing
   around it scrolls vertically (`scroll_target`), and with the keys, which pick their view as a wheel does
   (`key_scroll_view`) and move zoomed content along their own axis. A notched wheel moves as the platform's (at once
-  on macOS and Linux, a short glide on Windows) unless the view sets `smoothWheel`: then each notch glides on
+  on macOS, a short glide on Windows, a glide on Linux for whole notches) unless the view sets `smoothWheel`: then each notch glides on
   Chromium's curve (`nsh_core::scroll::wheel_glide`; `wheel_smooth` for the shared backends, macOS's `scroll.rs` for
   its own), a run of notches one motion, except where notches step through snap points or pages, zoom, or the system
-  reduces motion. `wheelMomentum` glides them with momentum in its place, under the same conditions (`Glide::notch`):
+  reduces motion. A view that does not set it follows its window's (`WindowAttributes::smooth_wheel`), which is how the
+  scroll views components make themselves get it: the core resolves it into the view's `ScrollBehavior`
+  (`Core::follow_smooth_wheel`), again when the window's changes or the view moves to another window, so the backends
+  know only the view's. `wheelMomentum` glides them with momentum in its place, under the same conditions (`Glide::notch`):
   a notch moves part of its way at once and decays over the rest, a run's speed lengthens its notches (`FEELS`), and
   a fast run coasts on for a time at its speed (`COAST_*`), critically damped, so the speed only falls after the last
   notch; a turn drops what is left, and a pause (`RUN_GAP`) starts a new run. Speeds and a run's length are in notches,
@@ -265,7 +268,10 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   earlier commit goes until a report shows it applied (`ScrollState::target`, by the platforms' count of applied
   scrolls), along each scroll view's axis and clamped to the range the platforms scroll over (the zoomed content widened by
   `contentInset`: `-inset.leading ..= content * zoom + inset.trailing - viewport`); a scroll view already where it would go
-  gets none, even at an offset outside that range (insets UIKit adds that the core does not know). `start` / `end` are
+  gets none, even at an offset outside that range (insets UIKit adds that the core does not know). `nearest` places the
+  view in what `contentInset` leaves of the viewport, as the scroll to a view that gets the focus does
+  (`scroll::reveal_focus_delta`); not on the web, whose host keeps no room for it, nor on Android, whose offsets count
+  from after the leading inset. `start` / `end` are
   physical along `horizontal` (left / right, RTL too). It walks the frames as `measure()` does: transforms and a `zoomTo`
   not reported yet are not taken into account. Lists are passed through (their offsets are their rows', `scrollToIndex`'s); platforms
   never see the command.

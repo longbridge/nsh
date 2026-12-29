@@ -439,7 +439,8 @@ A package on trial is healthy once it has run 10 seconds past its first frame wi
 still responding, or when the user quits the app before then. It then becomes `current.nshpkg`, and its build is
 recorded as accepted. It fails when its code does not load (an exception at the top level of a module, for example) or
 its VM is stopped (a memory or time limit): it is deleted, and the next start runs what ran before. A crash or a forced
-quit during the trial leaves `trying.nshpkg` behind, which the next start deletes. So does a UI that stops
+quit during the trial leaves `trying.nshpkg` behind, which the next start deletes. So does code that blocks for more
+than 200 ms when the user quits, in a `quit` listener for example, and has to be cut off. So does a UI that stops
 responding: the package never proves healthy, and once the app is ended the next start runs what ran before. An error
 thrown later, in an event handler for example, is reported as usual and does not end the trial.
 
@@ -454,7 +455,8 @@ fix: apps run it from the start after they downloaded it.
 Which keys an app trusts is fixed when it is built. To stop trusting a release key, for example one that leaked, make a
 new root, certify a new release key with it, and ship a new app build with only the new root in `"packages": { "roots" }`.
 That build runs none of the packages certified by the old root, those already installed included. Apps in the field
-trust the old root until they are updated to it.
+trust the old root until they are updated to it. Builds accepted under the old root no longer count for
+[rollback protection](#rollback-protection), except those an app built with NSH 0.11 or earlier accepted.
 
 OTA updates do not apply [revocation lists](./signed-packages.md#revoke-keys-and-packages): `nsh revoke` is for host
 apps that open packages with `NshTrust` and give it the list.

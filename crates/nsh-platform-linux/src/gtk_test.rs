@@ -68,6 +68,14 @@ pub(crate) fn run<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> 
                 let initialized = gtk::init().is_ok();
                 let _ = ready.send(initialized);
                 if initialized {
+                    // The test input methods in text_input stay registered
+                    // for the process. Even the lowest priority can put one
+                    // ahead of GTK's fallback. Keep GTK's choice before any
+                    // widgets exist. Changing it later resets their contexts.
+                    let im = gtk::IMMulticontext::new().context_id();
+                    gtk::Settings::default()
+                        .expect("GTK settings")
+                        .set_gtk_im_module(Some(&im));
                     for job in queue {
                         job();
                     }
@@ -259,6 +267,17 @@ pub(crate) fn wait_until(mut done: impl FnMut() -> bool) -> bool {
         }
     }
     true
+}
+
+/// [`wait_until`] while a paint is always due: a source at the frame clock's
+/// paint priority is ready at every turn of the loop, as the clock's own is
+/// while each frame takes longer than the refresh interval.
+pub(crate) fn wait_while_painting(done: impl FnMut() -> bool) -> bool {
+    let priority = glib::Priority::from(gtk::gdk::PRIORITY_REDRAW as i32);
+    let painting = glib::idle_add_local_full(priority, || glib::ControlFlow::Continue);
+    let done = wait_until(done);
+    painting.remove();
+    done
 }
 
 /// Flushes the engine again until it reports idle: a flush that ends while

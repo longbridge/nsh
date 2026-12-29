@@ -16,6 +16,18 @@ export function effectsMarkdown(effects: Effect[]): string {
   return `---\nurl: ${href('effects')}\n---\n\n# Effects\n\nMotion and visual effects built with Native Shell, each a runnable app with its source.\n\n${effectsIndex(effects)}`;
 }
 
+/** What "Copy prompt" copies: the effect's brief, and where an agent finds what else it needs. */
+export function effectPrompt(effect: Effect): string | undefined {
+  if (!effect.prompt) return undefined;
+  const links = [
+    `- Native Shell: one TSX file that imports only \`nsh\` and \`nsh/base\`. Its documentation, for agents: ${href('llms.txt')}`,
+    `- The complete source of this effect, to compare with or start from: ${href(`effects/${effect.id}.md`)}`,
+    `- The effect running: ${href(`effects/${effect.id}`)}`,
+  ];
+  if (effect.pictures.length > 0) links.push(`- The pictures it shows, credited with the source: ${effect.pictures.map((name) => `${SITE_URL}/effects/photos/${name}.webp`).join(' ')}`);
+  return `${effect.prompt}\n\n## Build with\n${links.join('\n')}\n`;
+}
+
 /** An effect's page: what the page says, then its source. */
 export function effectMarkdown(effect: Effect): string {
   const front = [

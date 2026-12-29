@@ -1,11 +1,45 @@
 //! Markdown text read into a tree by `markdown-rs`, around its faults.
 
+use std::sync::OnceLock;
+
 use markdown::{ParseOptions, mdast::Node};
+use regex::Regex;
 
 use crate::{
     mdast_tree::shift,
     text_view::markdown::container::{fence_closes, fence_opens, strip_containers},
 };
+
+/// Unicode punctuation as CommonMark counts it: the general categories P
+/// (punctuation) and S (symbols).
+pub(crate) fn is_punctuation(c: char) -> bool {
+    match c {
+        '\0'..='\x7F' => c.is_ascii_punctuation(),
+        // Chinese characters, kana and Hangul, which most runs are beside.
+        '\u{4E00}'..='\u{9FFF}'
+        | '\u{3041}'..='\u{3096}'
+        | '\u{30A1}'..='\u{30FA}'
+        | '\u{AC00}'..='\u{D7A3}' => false,
+        // The usual marks beside CJK text and all letters and digits (of which
+        // some in a circle or a square are symbols) without the pattern, which
+        // costs as much to compile as reading some hundred bytes of Markdown.
+        '\u{2010}'..='\u{2027}'
+        | '\u{3001}'..='\u{3003}'
+        | '\u{3008}'..='\u{3020}'
+        | '\u{FF01}'..='\u{FF0F}'
+        | '\u{FF1A}'..='\u{FF20}'
+        | '\u{FF3B}'..='\u{FF40}'
+        | '\u{FF5B}'..='\u{FF65}' => true,
+        '\u{24B6}'..='\u{24E9}' | '\u{1F130}'..='\u{1F189}' => is_in_pattern(c),
+        _ => !c.is_alphanumeric() && is_in_pattern(c),
+    }
+}
+
+fn is_in_pattern(c: char) -> bool {
+    static PUNCTUATION: OnceLock<Regex> = OnceLock::new();
+    let regex = PUNCTUATION.get_or_init(|| Regex::new(r"[\p{P}\p{S}]").expect("valid pattern"));
+    regex.is_match(c.encode_utf8(&mut [0; 4]))
+}
 
 /// `text` parsed by `markdown-rs`, without three of its faults:
 ///
@@ -830,6 +864,13 @@ mod tests {
         let mut options = ParseOptions::gfm();
         options.constructs.math_flow = true;
         options
+    }
+
+    #[test]
+    fn punctuation_is_what_the_pattern_says() {
+        for c in ('\0'..='\u{FFFF}').chain('\u{1F100}'..='\u{1F1FF}') {
+            assert_eq!(is_punctuation(c), is_in_pattern(c), "{c:?}");
+        }
     }
 
     /// The top-level blocks of `text`: each one's kind and source.

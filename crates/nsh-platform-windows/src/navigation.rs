@@ -637,10 +637,10 @@ struct ModalNav {
     /// gets it back when the modal closes, as a desktop dialog gives it
     /// back.
     restore: Option<NshView>,
-    /// A custom view of the window with the keyboard focus when it was
-    /// presented: it gets it back when the modal closes, if it is still a
-    /// shown, enabled stop of that window.
-    restore_focus: Option<NshView>,
+    /// A custom view or inline link of the window with the keyboard focus when
+    /// it was presented: it gets it back when the modal closes, if it is still
+    /// a shown, enabled stop of that window.
+    restore_focus: Option<crate::keyboard::FocusedStop>,
     /// The root view of the window of the app's own it is presented in
     /// (`ModalConfig::window`); `None`: the main window's.
     host: Option<NshView>,
@@ -1398,18 +1398,21 @@ impl Nav {
             crate::text_input::focus(&field);
             restored = true;
         }
-        // A custom view that had the focus gets it back too, if it is
-        // still a shown, enabled stop of a window no modal covers; a
-        // removed, disabled, hidden or replaced view restores nothing.
+        // A custom view or inline link that had the focus gets it back too, if
+        // it is still a shown, enabled stop of a window no modal covers; a
+        // removed, disabled, hidden or replaced stop restores nothing.
         if !restored
             && let Some(focus) = restore_focus
-            && focus.attached()
-            && crate::keyboard::is_stop(&focus)
-            && crate::text_input::focused_in(surface, crate::app_window::window_of(surface, &focus))
-                .is_none()
-            && is_ancestor(&scope, &focus)
+            && focus.view.attached()
+            && crate::keyboard::is_valid_stop(&focus)
+            && crate::text_input::focused_in(
+                surface,
+                crate::app_window::window_of(surface, &focus.view),
+            )
+            .is_none()
+            && is_ancestor(&scope, &focus.view)
         {
-            crate::keyboard::restore_control(surface, &focus);
+            crate::keyboard::restore_stop(surface, &focus);
         }
         match image {
             Some(picture) => {
@@ -1863,7 +1866,7 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
     // (the modal's own stops take the focus as Tab reaches them). It gets
     // the focus back when the modal closes, as the field does; another
     // window keeps its own focus throughout.
-    let focus = crate::keyboard::focused_in(surface, window);
+    let focus = crate::keyboard::focused_stop_in(surface, window);
     crate::keyboard::blur_window(surface, window);
     m.restore = field;
     m.restore_focus = focus;
@@ -1979,15 +1982,18 @@ pub(crate) fn release(surface: &Rc<Surface>, view: &NshView) {
     {
         crate::text_input::focus(&field);
     }
-    // As the field: a custom view of the window gets the keyboard focus
-    // back when the modal leaves for its own window.
+    // As the field: a custom view or inline link of the window gets the
+    // keyboard focus back when the modal leaves for its own window.
     if let Some(focus) = restore_focus
-        && focus.attached()
-        && crate::keyboard::is_stop(&focus)
-        && crate::text_input::focused_in(surface, crate::app_window::window_of(surface, &focus))
-            .is_none()
+        && focus.view.attached()
+        && crate::keyboard::is_valid_stop(&focus)
+        && crate::text_input::focused_in(
+            surface,
+            crate::app_window::window_of(surface, &focus.view),
+        )
+        .is_none()
     {
-        crate::keyboard::restore_control(surface, &focus);
+        crate::keyboard::restore_stop(surface, &focus);
     }
 }
 

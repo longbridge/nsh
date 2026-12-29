@@ -53,7 +53,9 @@ The table is a body, a hit layer over it and a header (`view.rs`), from the bott
 
 A press on a cell `renderCell` draws is passed on into it first (`Dt::press_with`): the cell's view, registered by
 row and column (`CustomCells`), gets `ElementRef::press_at` with the press, and the core presses the innermost view of
-the app's there that hears presses, with the commit's layout (`Core::press_target`). Only when none takes it does the
+the app's there that hears presses, with the commit's layout (`Core::press_target`). It counts the `pointerEvents` set
+inside the cell, never the body's own `none`, which a view with a value of its own in the cell would otherwise pass down
+to the views beside it (#8598). Only when none takes it does the
 press select and report `onRowPress`. That view gets `onPress`, not press states: the pointer stays on the hit layer.
 An input there takes the focus and the caret instead (`Command::FocusInPlace`, then `Command::SetSelectionAt`): the
 platform puts the caret where a press on the uncovered input would (the GPUI backend leaves it where the focus put it).
@@ -74,6 +76,13 @@ table reports.
 
 The fixed-column separator sits above each row background and below its cells, so app-supplied cell borders
 remain visible at the fixed boundary.
+
+While a column moves, the header keeps its title mounted as the touch responder even when it scrolls out of
+the column window. The body still recycles those cells. The drop line runs `Dt::watch_move` only during a drag,
+using the same edge ramp as tab drags, measured between the fixed columns. The pointer follows the gesture
+from its position at grant, not the moving title. Both the drop line and the drop use `Dt::move_target`
+with the current scroll offset. Releasing the drag, cancelling it or changing `columns` clears `column_drag`
+and stops the timer.
 
 Rows come from `RowWindow::following` (`window.rs`): the rows and columns in view and a few past each edge. The rows'
 and the scrolling columns' origins move by whole device pixels (`region`, `on_pixel`, `view.rs`). The rows and the
@@ -176,7 +185,12 @@ of 120 rows, formatting only the rows a new page brings.
 
 A range copy reads the supplied rows directly in display column order and writes empty fields for unloaded values.
 A rectangle uses the same 100,000-row limit as a column copy. It copies every selected column in each of the
-first 100,000 rows of the range.
+first 100,000 rows of the range. Multi-cell ranges up to 10,000 cells and 1 MiB of HTML (outside a terminal) write an
+HTML `<table style="white-space: pre-wrap;">` alongside TSV (`set_clipboard_item`) in one pass over `data` (empty
+cells as `<td></td>`, normal single-line cells as `<td>...</td>`, whitespace-only cells in `<p>`, and multiline cells
+in `<p><span>...<br style="mso-data-placement:same-cell">...</span></p>` so leading/trailing spaces, trailing breaks,
+and Excel multiline cells survive clipboard parsing). Ranges past either limit, single cells, 1×1 ranges, rows,
+columns, and terminals write plain text only; GPUI drops the HTML flavor and keeps plain text.
 
 ## Live data
 

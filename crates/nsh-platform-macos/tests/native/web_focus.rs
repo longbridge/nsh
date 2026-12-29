@@ -3,7 +3,8 @@
 //! `WKWebView` is there, it waits for it, and leaves the keyboard with a
 //! field that took it meanwhile or, after a `blur()` or
 //! `dismiss_keyboard()`, with the root. `focusable={false}` keeps the focus
-//! out; a `focusable` web view reports its focus and blur. Read from a real `AppView` in a
+//! out; a web view reports its focus and blur, also when AppKit gives its
+//! page the keyboard, as a click does. Read from a real `AppView` in a
 //! window.
 //!
 //! `NSH_WEB_FOCUS_CHECK_ONLY=1` runs this check alone.
@@ -40,7 +41,7 @@ static ACTION: AtomicU8 = AtomicU8::new(0);
 /// `focusable`.
 static MOUNT: AtomicU8 = AtomicU8::new(0);
 /// The keys the page heard, `loaded` as it loads, and the web view's
-/// `focus` and `blur` when it is `focusable`.
+/// `focus` and `blur`.
 static HEARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// It focuses nothing itself: WebKit would then take the keyboard for it as
@@ -112,13 +113,13 @@ fn Page() -> impl IntoElement {
                 .on_message(|data: &str| HEARD.lock().unwrap().push(data.into()))
                 .w(px(300.0))
                 .h(px(100.0));
-            if mount == 6 {
+            let page = if mount == 6 {
                 page.focusable(move || focusable.get())
-                    .on_focus(|| HEARD.lock().unwrap().push("focus".into()))
-                    .on_blur(|| HEARD.lock().unwrap().push("blur".into()))
             } else {
                 page
-            }
+            };
+            page.on_focus(|| HEARD.lock().unwrap().push("focus".into()))
+                .on_blur(|| HEARD.lock().unwrap().push("blur".into()))
         })
 }
 
@@ -186,6 +187,15 @@ fn focused(window: &NSWindow) -> &'static str {
 fn until_focused(app: &NSApplication, window: &NSWindow, what: &str, when: &str) {
     until(app, &format!("the focus is not on {what}: {when}"), || {
         focused(window) == what
+    });
+}
+
+/// Runs the loop until the web view's focus and blur are `want`, in order.
+fn until_reported(app: &NSApplication, want: &[&str], when: &str) {
+    until(app, &format!("not {want:?}: {when}"), || {
+        let heard = HEARD.lock().unwrap();
+        let focus = heard.iter().filter(|h| *h == "focus" || *h == "blur");
+        focus.eq(want)
     });
 }
 
@@ -276,6 +286,27 @@ pub(super) fn run() {
         type_key(app, window, "d", 2);
         until(app, "the page heard no key after the field", || heard("d"));
         assert!(!heard("s"), "a blurred page heard a key");
+
+        // AppKit moves the focus itself, as clicks into the page and the
+        // field do.
+        let page = window
+            .firstResponder()
+            .and_then(|r| r.downcast::<NSView>().ok())
+            .expect("the page");
+        let field = text_field(&window.contentView().unwrap()).expect("a field");
+        assert!(window.makeFirstResponder(Some(&field)));
+        pump(app, 200);
+        HEARD.lock().unwrap().clear();
+        assert!(window.makeFirstResponder(Some(&page)));
+        pump(app, 200);
+        until_reported(app, &["focus"], "a click into the page");
+        assert!(window.makeFirstResponder(Some(&field)));
+        pump(app, 200);
+        until_reported(
+            app,
+            &["focus", "blur"],
+            "a click from the page into a field",
+        );
     });
     // What moves the focus after a `focus()` that waits for its page wins.
     for (mount, holds) in [
@@ -294,14 +325,7 @@ pub(super) fn run() {
         });
     }
     with_page(6, |app, window| {
-        // The web view's focus and blur, in order.
-        let reports = |want: &[&str], when: &str| {
-            until(app, &format!("not {want:?}: {when}"), || {
-                let heard = HEARD.lock().unwrap();
-                let focus = heard.iter().filter(|h| *h == "focus" || *h == "blur");
-                focus.eq(want)
-            });
-        };
+        let reports = |want: &[&str], when: &str| until_reported(app, want, when);
         until_focused(app, window, "web", "focus() on a focusable one");
         type_key(app, window, "a", 0);
         until(app, "the page heard no key", || heard("a"));

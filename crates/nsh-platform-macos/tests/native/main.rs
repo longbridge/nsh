@@ -19,6 +19,8 @@ mod backdrop_text;
 #[cfg(target_os = "macos")]
 mod blur_focus;
 #[cfg(target_os = "macos")]
+mod canvas_arc_color;
+#[cfg(target_os = "macos")]
 mod canvas_bounds;
 #[cfg(target_os = "macos")]
 mod canvas_tiles;
@@ -26,6 +28,8 @@ mod canvas_tiles;
 mod caret_report;
 #[cfg(target_os = "macos")]
 mod clamped_scroll;
+#[cfg(target_os = "macos")]
+mod closed_popup_coords;
 #[cfg(target_os = "macos")]
 mod component_focus;
 #[cfg(target_os = "macos")]
@@ -46,6 +50,8 @@ mod editor_selection_copy;
 mod embedded_scroll;
 #[cfg(target_os = "macos")]
 mod fading_scroll;
+#[cfg(target_os = "macos")]
+mod file_drag;
 #[cfg(target_os = "macos")]
 mod file_panels;
 #[cfg(target_os = "macos")]
@@ -147,6 +153,10 @@ mod pan_input;
 #[cfg(target_os = "macos")]
 mod popover_input;
 #[cfg(target_os = "macos")]
+mod popover_key_window;
+#[cfg(target_os = "macos")]
+mod popup_focus_blur;
+#[cfg(target_os = "macos")]
 mod popup_key_appearance;
 #[cfg(target_os = "macos")]
 mod popup_menu_dispatch;
@@ -168,6 +178,8 @@ mod refresh_dismiss;
 mod reload_prompt;
 #[cfg(target_os = "macos")]
 mod removed_focus;
+#[cfg(target_os = "macos")]
+mod rgba_pages_bench;
 #[cfg(target_os = "macos")]
 mod scaled_input;
 #[cfg(target_os = "macos")]
@@ -295,8 +307,12 @@ fn main() {
         {
             if std::env::var_os("NSH_CARET_REPORT_CHECK_ONLY").is_some() {
                 caret_report::run();
+            } else if std::env::var_os("NSH_CLOSED_POPUP_COORDS_CHECK_ONLY").is_some() {
+                closed_popup_coords::run();
             } else if std::env::var_os("NSH_LAYOUT_ANIMATION_BENCH").is_some() {
                 layout_animation_bench::run();
+            } else if std::env::var_os("NSH_RGBA_PAGES_BENCH").is_some() {
+                rgba_pages_bench::run();
             } else if std::env::var_os("NSH_WINDOW_ESCAPE_CHECK_ONLY").is_some() {
                 window_escape::run();
             } else if std::env::var_os("NSH_TAP_FEEDBACK_CHECK_ONLY").is_some() {
@@ -347,6 +363,10 @@ fn main() {
                 screenshot_images::run();
                 #[cfg(not(feature = "dev"))]
                 panic!("screenshot_images needs --features dev");
+            } else if std::env::var_os("NSH_FILE_DRAG_CASE").is_some() {
+                file_drag::run_case();
+            } else if std::env::var_os("NSH_FILE_DRAG_CHECK_ONLY").is_some() {
+                file_drag::run();
             } else if std::env::var_os("NSH_USER_PRESSES_CASE").is_some() {
                 #[cfg(feature = "dev")]
                 user_presses::run_case();
@@ -485,6 +505,10 @@ fn main() {
                 glass_overlays::run();
             } else if std::env::var_os("NSH_POPOVER_INPUT_CHECK_ONLY").is_some() {
                 popover_input::run();
+            } else if std::env::var_os("NSH_POPOVER_KEY_WINDOW_CHECK_ONLY").is_some() {
+                popover_key_window::run();
+            } else if std::env::var_os("NSH_POPUP_FOCUS_BLUR_CHECK_ONLY").is_some() {
+                popup_focus_blur::run();
             } else if std::env::var_os("NSH_POPUP_KEY_APPEARANCE_CHECK_ONLY").is_some() {
                 popup_key_appearance::run();
             } else if std::env::var_os("NSH_OVERLAY_ABOVE_DOCK_CHECK_ONLY").is_some() {
@@ -578,6 +602,8 @@ fn main() {
                 embedded_scroll::run();
             } else if std::env::var_os("NSH_VIEW_SCALE_CHECK_ONLY").is_some() {
                 canvas_bounds::run_scale();
+            } else if std::env::var_os("NSH_CANVAS_ARC_COLOR_CHECK_ONLY").is_some() {
+                canvas_arc_color::run();
             } else if std::env::var_os("NSH_CANVAS_BOUNDS_CHECK_ONLY").is_some() {
                 canvas_bounds::run();
             } else if std::env::var_os("NSH_CANVAS_TILES_CHECK_ONLY").is_some() {
@@ -648,6 +674,7 @@ fn main() {
                 screenshot_images::run();
                 #[cfg(feature = "dev")]
                 user_presses::run();
+                file_drag::run();
                 window_dialog::run();
                 modal_fade::run();
                 modal_focus::run();
@@ -660,6 +687,7 @@ fn main() {
                 window_screen_effect::run();
                 #[cfg(feature = "shader")]
                 gpu_view::run();
+                canvas_arc_color::run();
                 canvas_bounds::run();
                 canvas_bounds::run_scale();
                 canvas_tiles::run();
@@ -723,6 +751,8 @@ fn main() {
                 shake_input::run();
                 pan_input::run();
                 popover_input::run();
+                popover_key_window::run();
+                popup_focus_blur::run();
                 popup_key_appearance::run();
                 overlay_above_dock::run();
                 overlay_menu_bar::run();
@@ -742,6 +772,7 @@ fn main() {
                 screen_density::run();
                 scroll_hover::run();
                 tooltip_hover::run();
+                closed_popup_coords::run();
                 cut_text::run();
                 tooltip_panel_reuse::run();
                 transition_hover::run();

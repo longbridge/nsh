@@ -73,6 +73,8 @@ addTranslations({
 });
 ```
 
+通过 `addTranslations` 加载固定 key 集合的包或模块，可以在 `declare module "nsh/i18n"` 中扩展 `interface Translations` 来声明这些 key（无参数用 `Record<never, never>`，带 `%{name}` 参数用 `{ name: string | number }`）。见[包中的翻译](../docs/i18n.md#translations-in-packages)。
+
 ## 文件
 
 `nsh.json` 旁边的 `locales/` 存放 rust-i18n 的文件：YAML、JSON 或 TOML，每种语言一个（`en.yml`、`app.zh-CN.yml`），或一个文件包含所有语言（`_version: 2`）。key 用点嵌套。见[翻译文件](../docs/i18n.md#翻译文件)。

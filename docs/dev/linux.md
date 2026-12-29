@@ -76,13 +76,13 @@ log carries too.
   widget: their border is drawn after the children and the widget (`ViewState::border_over_children`).
   A view's own content is clipped to its box even when its children are not. A text's shadow is drawn past that clip; if
   the clip hides some of the glyphs it goes around them, inside the shadow's node (`text::draw_shadowed`).
-- **One hop per commit.** The engine runs on its own thread (`nsh_engine::Engine`); its sink queues each commit and wakes
-  the main loop once (`MainContext::invoke_with_priority`), and the main thread applies every queued batch in order
+- **One hop per commit.** The engine runs on its own thread (`nsh_engine::Engine`); its sink queues each commit and
+  wakes the main loop once (`surface::run_on_main`), and the main thread applies every queued batch in order
   (`surface.rs`, `mount.rs`). The wake-up runs at `G_PRIORITY_HIGH_IDLE` (`DRAIN_PRIORITY`): after input, before the
-  frame clock lays out and paints. At the idle priority of a plain `invoke` it waits for a loop with nothing else to
-  do, and while frames cost more than a refresh the next paint is always due first, so the app would get no commit
-  and no frame. `invoke` closures must be `Send`, so they find their surface by key in a thread-local map; no globals
-  are shared between surfaces.
+  frame clock lays out and paints. At the idle priority of a plain `MainContext::invoke` it waits for a loop with
+  nothing else to do, and while frames cost more than a refresh the next paint is always due first, so the app would get
+  no commit and no frame. Whatever another thread hands to the main one goes this way, loaded images too. Its closures
+  must be `Send`, so they find their surface by key in a thread-local map; no globals are shared between surfaces.
 - **Resizes wait for the layout** (`Surface::await_layout`, as on Windows and macOS): when GTK allocates a window's root
   view a new size, in the layout phase of the frame that shows it, the main thread waits for the engine to report the
   root laid out at that size (`MountSink::resized`, `MountSink::root_resized`, which follow the batch of the turn that
@@ -178,7 +178,11 @@ reset discard the pending position, and notifications from a removed controller 
 Dropped `GFile`s whose URI passes `nsh_core::platform::web_link` go to `links`;
 other `GFile`s with absolute local paths (including GVfs FUSE mounts) are delivered as
 file URLs in `uris`, preserving filename escaping, with the drop point in the window's
-coordinates (`pagePosition`, `EventPayload::FileDropAt`). Browser anchor drags that offer
+coordinates (`pagePosition`, `EventPayload::FileDropAt`). GDK's drag events carry no modifier keys,
+so `onFileDragOver` and the drop read the seat keyboard's `modifier-state`, whose notification also tells a
+key change under a resting drag; the watch lasts while the drag is over a view that listens. A Wayland client
+without the keyboard focus is told no keys: the compositor turns those of another app's drag into its action. GDK keeps
+the keys it heard before the focus left, so without the focus the drag reports none. Browser anchor drags that offer
 only `text/x-moz-url` (UTF-16 `url\ntitle`, as Chromium sends on X11 and Wayland) are
 decoded by the registered deserializer and classified through `web_link` into `links`;
 other schemes are dropped. Drags with links send `EventPayload::FileContents` on entry
@@ -240,7 +244,9 @@ bubble back up. What NSH adds:
   are not child visible, and the views under the newest dialog cannot take the focus. Closing or releasing a dialog
   restores the prior keyboard focus inside its window when no other control has taken it and no newer modal remains
   above it; editor and rich-editor caret sinks reject pointer targeting (`can_target == false`) but still regain
-  keyboard focus, while hidden, zero-sized, disabled, dying or detached targets remain unfocused. A batch that hides
+  keyboard focus, while hidden, zero-sized, disabled, dying or detached targets remain unfocused. A web view's page that
+  had the keyboard gets it back itself (`navigation::Restore`), though the web view is no stop by default, unless
+  `focusable={false}` keeps it out. A batch that hides
   or disables a view around the focused one takes the focus from it as it ends (`key_focus::release_hidden_focus`), as
   on macOS and Windows; a text selection keeps its focus in a disabled region and ends in a hidden one. Tab passes by
   a stop, a field and a hosted widget at no size, which is how `display: none` lays them out. A removed view takes
