@@ -288,6 +288,10 @@ Things that were found the hard way. Read the section of the area you change bef
   has a `PressRecognizer` to report its pressed state, but yields the click to the nearest ancestor with press
   handlers. `handled_deeper` counts handlers and pressable text spans; a style-only recognizer ends as failed
   after reporting its state, so it does not compete with the ancestor's recognizer.
+- **iOS, a tap quicker than a scroll view's wait** (130 ms, `SCROLL_PRESS_DELAY`) reports its press down and up together
+  as the finger lifts, so its pressed look would be gone before a frame shows it. `PressRecognizer` keeps the look for the
+  rest of `TAP_FEEDBACK` (`release_states_after`, as macOS does for a trackpad's tap); the events are not held, and a
+  finger that left the view, scrolled or only hid the keyboard ends it at once (`tests/press_feedback`).
 
 - **UIFont and CTFont are toll-free bridged**: the text engine gets system fonts with `UIFont::systemFontOfSize_weight` and uses them as
   CTFonts (verified by rendering). CoreText attributes must use CT keys (colors are CGColors), not UIKit's NSForegroundColor.
