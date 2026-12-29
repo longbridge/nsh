@@ -453,6 +453,9 @@ pub(crate) struct Surface {
     /// test --target`), or a development session's (`nsh test --attach`).
     #[cfg(feature = "dev")]
     test_model: RefCell<Option<std::sync::Arc<nsh_testing::agent::Model>>>,
+    /// Shared with Core so native edit actions see the test's writes and vice versa.
+    #[cfg(feature = "dev")]
+    test_clipboard: RefCell<Option<std::sync::Arc<dyn nsh_core::clipboard::ClipboardBackend>>>,
     /// Whether a test drives the app (`nsh test --target`), not only an
     /// attached session's steps ([`Surface::testing`]).
     #[cfg(feature = "dev")]
@@ -659,6 +662,8 @@ impl Surface {
             #[cfg(feature = "dev")]
             test_model: RefCell::default(),
             #[cfg(feature = "dev")]
+            test_clipboard: RefCell::default(),
+            #[cfg(feature = "dev")]
             testing: Cell::new(false),
             #[cfg(feature = "dev")]
             held_by: Cell::new(0.0),
@@ -780,6 +785,7 @@ impl Surface {
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.test_model.borrow() {
             model.set_up_engine(&mut config);
+            self.test_clipboard.replace(config.clipboard.clone());
         }
         let (tx, rx) = crossbeam_channel::unbounded();
         self.raster_scrolls
@@ -1504,6 +1510,16 @@ impl Surface {
             || self.native.hosted_content_loading()
     }
 
+    /// Only a configured test session owns a private clipboard.
+    pub(crate) fn test_clipboard(
+        &self,
+    ) -> Option<std::sync::Arc<dyn nsh_core::clipboard::ClipboardBackend>> {
+        #[cfg(feature = "dev")]
+        return self.test_clipboard.borrow().clone();
+        #[cfg(not(feature = "dev"))]
+        None
+    }
+
     /// Keeps the model the agent's steps see of the app
     /// ([`nsh_testing::agent::Model`]): every batch applied and every error
     /// go to it from now on. `testing`: a test drives the app (`nsh test
@@ -1515,6 +1531,7 @@ impl Surface {
         model: Option<std::sync::Arc<nsh_testing::agent::Model>>,
         testing: bool,
     ) {
+        self.test_clipboard.replace(None);
         self.testing.set(testing && model.is_some());
         *self.test_model.borrow_mut() = model;
     }
@@ -2370,6 +2387,34 @@ mod tests {
         // every view on this thread.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         Surface::detached_for_tests(mtm, Environment::default())
+    }
+
+    /// A view that only says its direction (`MountItem::Directions`) stays a
+    /// leaf, as one that says nothing does.
+    #[test]
+    fn a_direction_leaves_a_view_a_leaf() {
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        let mut items = Vec::new();
+        for (id, parent) in [(10, nsh_core::ROOT_ID), (11, 10)] {
+            items.push(MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            });
+            items.push(MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+        }
+        surface.apply(&MountBatch { items });
+        let view = surface.mounter.borrow().views[&11].clone();
+        for rtl in [Some(true), Some(false), None] {
+            let items = vec![MountItem::Directions(vec![(11, rtl, false)])];
+            surface.apply(&MountBatch { items });
+            assert_eq!(view.state().right_to_left, rtl);
+            assert!(view.is_leaf_layer());
+        }
     }
 
     fn hide_bound_view(surface: &Rc<Surface>) {

@@ -5,12 +5,18 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::LazyLock,
-    time::Duration,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use crossbeam_channel::Receiver;
-use nsh_core::{ApproxTextEngine, MountBatch, Size, element::Registry, prelude::*};
+use nsh_core::{
+    ApproxTextEngine, AttributedText, MountBatch, Points, Size, TextEngine, TextLayout,
+    element::Registry, prelude::*,
+};
 use nsh_engine::{Bundle, Engine, EngineConfig, EngineContext, Environment};
 use tokio::sync::watch;
 
@@ -132,6 +138,15 @@ fn start_configured(
     ui_sets: Vec<Registry>,
     configure: impl FnOnce(&mut EngineConfig),
 ) -> (Engine, Receiver<MountBatch>) {
+    start_with_text(app, ui_sets, configure, ApproxTextEngine)
+}
+
+fn start_with_text(
+    app: &str,
+    ui_sets: Vec<Registry>,
+    configure: impl FnOnce(&mut EngineConfig),
+    text: impl TextEngine + Send + 'static,
+) -> (Engine, Receiver<MountBatch>) {
     static APPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "nsh-host-modules-{}-{}",
@@ -182,10 +197,7 @@ fn start_configured(
         data_dir: None,
     };
     configure(&mut config);
-    (
-        Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap(),
-        rx,
-    )
+    (Engine::start(config, || text, ChannelSink(tx)).unwrap(), rx)
 }
 
 const CALLS: &str = r#"import { mount, signal, Text } from "nsh";
@@ -487,4 +499,161 @@ fn tsx_reads_a_signal_rust_owns_and_hears_its_changes() {
     assert_eq!(shown(&rx, "note 0"), "note 0 none 0");
     assert_eq!(shown(&rx, "note 1 hello "), "note 1 hello 5");
     assert_eq!(shown(&rx, "note 1 hello again"), "note 1 hello again 11");
+}
+
+/// What the app saved, by the order it did.
+#[derive(Clone, Default)]
+struct Saves(Arc<Mutex<Vec<String>>>);
+
+impl Saves {
+    fn add(what: String) {
+        engine_context::<Saves>()
+            .unwrap()
+            .0
+            .lock()
+            .unwrap()
+            .push(what);
+    }
+}
+
+#[module]
+pub(crate) struct Disk;
+
+#[module]
+impl Disk {
+    /// As an op, which answers.
+    pub(crate) fn write(what: String, _cx: &mut ModuleCx) -> bool {
+        Saves::add(what);
+        true
+    }
+
+    /// As a task, after it waited.
+    pub(crate) async fn sync(what: String) {
+        timer(Duration::from_millis(5)).await;
+        Saves::add(what);
+    }
+}
+
+/// Takes a while over each of the app's `slow` texts, as a platform's
+/// engine does over a long one, and counts them.
+struct SlowText(Arc<AtomicUsize>);
+
+impl TextEngine for SlowText {
+    type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+    fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+        if text.text.starts_with("slow") {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ApproxTextEngine.prepare(text)
+    }
+
+    fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+        ApproxTextEngine.measure(prepared, max_width)
+    }
+
+    fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+        ApproxTextEngine.layout(prepared, size)
+    }
+}
+
+const SLOW_TEXTS: usize = 200;
+
+const TEXTS: &str = "<View>{texts().map((text) => <Text>{text}</Text>)}</View>";
+
+/// Drops the engine of an app running `script` and showing `view` as it
+/// lays out the `texts()`, 10 ms each, which `show()` sets: what the app
+/// saved.
+fn saved_by_an_app_dropped_in_a_long_turn(script: &str, view: &str) -> Vec<String> {
+    let app = format!(
+        r#"import {{ effect, List, mount, nativeModule, signal, Text, View }} from "nsh";
+import {{ Application }} from "nsh/desktop";
+
+interface DiskApi {{
+  write(what: string): Promise<boolean>;
+  sync(what: string): Promise<void>;
+}}
+const {{ Disk }} = nativeModule<{{ Disk: DiskApi }}>("host/disk");
+
+const texts = signal<string[]>([]);
+const show = () => texts.set(Array.from({{ length: {SLOW_TEXTS} }}, (_, i) => `slow ${{i}}`));
+{script}
+mount(() => {view});
+"#
+    );
+    let mut registry = Registry::ui_set("host/disk");
+    registry.module::<Disk>();
+    let saves = Saves::default();
+    let typeset = Arc::new(AtomicUsize::new(0));
+    let context = EngineContext::default().with(saves.clone());
+    let (engine, _rx) = start_with_text(
+        &app,
+        vec![registry],
+        |config| config.context = context,
+        SlowText(typeset.clone()),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while typeset.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(engine);
+    let typeset = typeset.load(Ordering::SeqCst);
+    assert!(
+        (1..SLOW_TEXTS).contains(&typeset),
+        "typeset {typeset} of {SLOW_TEXTS} texts"
+    );
+    saves.0.lock().unwrap().clone()
+}
+
+/// The turn is cut short before the listener runs, and its calls into Rust
+/// still are made, each after the one before it answered.
+#[test]
+fn a_quit_listener_saves_in_rust_after_a_turn_cut_short() {
+    let saved = saved_by_an_app_dropped_in_a_long_turn(
+        r#"Application.on("quit", async () => {
+  await Disk.write("first");
+  await Disk.write("second");
+  await Disk.sync("third");
+});
+setTimeout(show, 20);"#,
+        TEXTS,
+    );
+    assert_eq!(saved, ["first", "second", "third"]);
+}
+
+/// What an effect calls as the turn cut short begins to lay out is called
+/// to its end.
+#[test]
+fn an_effect_saves_in_rust_in_a_turn_cut_short() {
+    let saved = saved_by_an_app_dropped_in_a_long_turn(
+        r#"setTimeout(show, 20);
+effect(() => {
+  if (texts().length > 0) void save();
+});
+const save = async () => {
+  await Disk.write("first");
+  await Disk.write("second");
+};"#,
+        TEXTS,
+    );
+    assert_eq!(saved, ["first", "second"]);
+}
+
+/// Rows laid out without their texts have no height: a list seems to show
+/// other rows and to have come to its end, which the app does not hear.
+#[test]
+fn a_list_reports_no_rows_in_a_turn_cut_short() {
+    let saved = saved_by_an_app_dropped_in_a_long_turn(
+        r#"const rows = Array.from({ length: 30 }, (_, i) => i);
+const save = (what: string) => {
+  if (texts().length > 0) void Disk.write(what);
+};
+setTimeout(show, 100);"#,
+        r#"<List each={rows} estimatedItemSize={40} style={{ flex: 1 }}
+  onLoadMore={() => save("end")} onViewableItemsChange={() => save("viewable")}>
+  {(row) => <Text style={{ fontSize: 30 }}>{texts()[row()] ?? `row ${row()}`}</Text>}
+</List>"#,
+    );
+    assert!(saved.is_empty(), "{saved:?}");
 }
