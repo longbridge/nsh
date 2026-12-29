@@ -643,6 +643,24 @@ mod tests {
     }
 
     #[test]
+    fn a_first_operation_that_paints_is_in_every_band() {
+        // The index knows nothing of it.
+        let ops = [
+            square(0.0, 0.0, 5.0),
+            fill(0x1122_3380),
+            square(0.0, 900.0, 5.0),
+        ];
+        let bands = Cell::new(0);
+        let paint = |_: &CGContext, _: Depth, wanted: &dyn Fn(usize) -> bool| {
+            assert!(wanted(0), "band {}", bands.get());
+            assert_eq!(wanted(2), bands.get() == 3, "band {}", bands.get());
+            bands.set(bands.get() + 1);
+        };
+        in_bands(&ops, (8, 1000), 1.0, 250, paint).unwrap();
+        assert_eq!(bands.get(), 4);
+    }
+
+    #[test]
     fn a_band_reaches_past_wide_lines_and_shadows() {
         use nsh_core::geometry::px;
         assert_eq!(margin(&[], 2.0), 16);

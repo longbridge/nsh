@@ -281,6 +281,12 @@ mod tests {
             drawing.ops[1] = CanvasOp::Translate(Num::Const(x), Num::Const(y));
             // Turned too: what a paint reaches is not its own rectangle.
             drawing.ops[2] = CanvasOp::Rotate(Num::Const([0.0, 0.3, -0.2][r.below(3)]));
+            if r.below(2) == 0 {
+                // A paint before anything else, in no index.
+                let [x, y, w, h] =
+                    [450.0, 350.0, 400.0, 340.0].map(|m| Num::Const(r.within(0.0, m)));
+                drawing.ops.insert(0, CanvasOp::FillRect([x, y, w, h]));
+            }
             let size = ((900.0 * scale) as u32, (700.0 * scale) as u32);
             let job = |d: &Drawing| job(d.ops.clone(), size, scale);
             // Each on a new thread, without shadows cached by the last.
@@ -333,6 +339,27 @@ mod tests {
             [b, g, r].iter().all(|c| (126..=128).contains(c)),
             "{b} {g} {r}"
         );
+    }
+
+    #[test]
+    fn a_first_operation_that_paints_is_in_every_band() {
+        let c = Num::Const;
+        let (w, h) = (2048usize, 1536usize);
+        // Black, as nothing set a color yet, over all three bands; then
+        // half red over the left half.
+        let ops = vec![
+            CanvasOp::FillRect([c(0.0), c(0.0), c(2048.0), c(1536.0)]),
+            CanvasOp::FillStyle(Paint::Color(Color(0xff00_0080))),
+            CanvasOp::FillRect([c(0.0), c(0.0), c(1024.0), c(1536.0)]),
+        ];
+        let size = (w as u32, h as u32);
+        let bands = image_pixels(&job(ops.clone(), size, 1.0).paint().unwrap());
+        let whole = unculled(&job(ops, size, 1.0), false);
+        for y in 0..h {
+            let row = y * w * 4..(y + 1) * w * 4;
+            assert!(bands[row.clone()] == whole[row.clone()], "row {y}");
+            assert_eq!(bands[row.end - 4..row.end], [0, 0, 0, 255], "row {y}");
+        }
     }
 
     #[test]
