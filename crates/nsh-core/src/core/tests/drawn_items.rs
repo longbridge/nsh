@@ -34,7 +34,7 @@ fn DrawnItem() -> impl IntoElement {
     let render = Renderer::new(|&item: &u32| {
         let hear = move || HEARD.with_borrow_mut(|heard| heard.push(item));
         view()
-            .children((item == 5).then(|| input()))
+            .children((item == 5).then(input))
             .child(view().test_id("button").on_press(hear))
             .child(
                 view()
