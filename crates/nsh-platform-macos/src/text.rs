@@ -522,7 +522,7 @@ pub(super) struct CorePrepared {
     /// The furthest its glyphs can reach below a baseline, when that may pass
     /// a line of its fixed `lineHeight` (`ink::FixedLine::reach_past`; 0: they stay
     /// inside).
-    reach: CGFloat,
+    reach: nsh_platform_apple::ink::Reach,
 }
 
 #[derive(Default)]
@@ -635,7 +635,9 @@ pub(crate) struct CoreTextLayout {
 /// first sized, from the lines that layer draws.
 struct Overhang {
     /// [`CorePrepared::reach`].
-    reach: CGFloat,
+    reach: nsh_platform_apple::ink::Reach,
+    /// The text, whose lines hold it too.
+    string: CFRetained<CFMutableAttributedString>,
     /// Device pixels per point of the screen it is laid out for.
     scale: CGFloat,
     inks: std::sync::Arc<nsh_platform_apple::ink::InkDescents>,
@@ -659,6 +661,7 @@ impl CoreTextLayout {
             nsh_platform_apple::ink::ink_overhang(
                 self.lines.iter().map(|l| (&*l.line, l.origin.y)),
                 overhang.reach,
+                &overhang.string,
                 self.line_height,
                 self.height,
                 overhang.scale,
@@ -1938,7 +1941,7 @@ fn prepare_core_from_ascii(ascii: &ascii::AsciiPrepared) -> CorePrepared {
         underline_reach: 0.0,
         // `ascii::try_prepare` leaves texts with a fixed `lineHeight` to
         // `prepare_core`.
-        reach: 0.0,
+        reach: Default::default(),
     }
 }
 
@@ -2023,7 +2026,7 @@ fn prepare_core(
         let reach = line.reach_past(text, &engine.fonts.inks, |style| engine.fonts.get(style));
         (Some(up), shift, near, reach)
     } else {
-        (None, 0.0, false, 0.0)
+        (None, 0.0, false, Default::default())
     };
     CorePrepared {
         framesetter,
@@ -2374,8 +2377,9 @@ impl TextEngine for CoreTextEngine {
             tight,
             ascii: None,
             underline_reach: core.underline_reach,
-            overhang: (core.reach > 0.0).then(|| Overhang {
+            overhang: (core.reach.past > 0.0).then(|| Overhang {
                 reach: core.reach,
+                string: core.string.clone(),
                 scale: self.scale.get(),
                 inks: self.fonts.inks.clone(),
                 found: std::sync::OnceLock::new(),
@@ -6645,7 +6649,7 @@ mod tests {
                 );
                 let prepared = engine.prepare(&text);
                 assert_eq!(
-                    prepared.as_core().reach,
+                    prepared.as_core().reach.past,
                     0.0,
                     "{size}/{line_height} at {scale}x"
                 );
@@ -6678,7 +6682,7 @@ mod tests {
             for size in [16.0, 32.0] {
                 let of = format!("{content} at {size}");
                 let prepared = engine.prepare(&tight(&[(content, size, false, 0.0)], size, 0));
-                assert_eq!(prepared.as_core().reach > 0.0, may_pass, "{of}");
+                assert_eq!(prepared.as_core().reach.past > 0.0, may_pass, "{of}");
                 let layout = engine.layout(&prepared, engine.measure(&prepared, None));
                 let laid = layout
                     .downcast::<super::CoreTextLayout>()

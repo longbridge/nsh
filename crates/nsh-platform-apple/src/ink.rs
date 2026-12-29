@@ -12,7 +12,8 @@ use std::{
 
 use nsh_core::{AttributedText, ResolvedTextStyle};
 use objc2_core_foundation::{
-    CFDictionary, CFIndex, CFRange, CFRetained, CFString, CFType, CGFloat, CGPoint, CGRect,
+    CFAttributedString, CFDictionary, CFIndex, CFRange, CFRetained, CFString, CFType, CGFloat,
+    CGPoint, CGRect,
 };
 use objc2_core_text::{
     CTFont, CTFontOrientation, CTLine, CTLineBoundsOptions, CTRun, CTRunStatus,
@@ -156,7 +157,15 @@ impl InkDescents {
     /// with its baseline at `baseline`. A glyph between two device pixels
     /// (`scale` per point), by its line's baseline or its own place on it (a
     /// combining mark's), is drawn at the lower one, as CoreGraphics does.
-    fn line(&self, line: &CTLine, baseline: CGFloat, scale: CGFloat) -> Option<CGFloat> {
+    /// Those `inside` tells of, by the index of their character, the size of
+    /// their font and where their baseline is drawn, are not looked at.
+    fn line(
+        &self,
+        line: &CTLine,
+        baseline: CGFloat,
+        scale: CGFloat,
+        inside: impl Fn(CFIndex, CGFloat, CGFloat) -> bool,
+    ) -> Option<CGFloat> {
         #[cfg(test)]
         LINES_READ.with(|n| n.set(n.get() + 1));
         // One an `f32` left a hair past its pixel is on it.
@@ -211,9 +220,20 @@ impl InkDescents {
                     run.positions(all, NonNull::new_unchecked(position_buffer.as_mut_ptr()));
                     positions = position_buffer.as_ptr();
                 }
+                let (mut index_buffer, mut indices) = (Vec::new(), run.string_indices_ptr());
+                if indices.is_null() {
+                    index_buffer.resize(count as usize, 0);
+                    run.string_indices(all, NonNull::new_unchecked(index_buffer.as_mut_ptr()));
+                    indices = index_buffer.as_ptr();
+                }
+                let size = font.size();
                 let font = self.font(&font);
                 let mut known = lock(&font.glyphs);
                 for k in 0..count as usize {
+                    let baseline = drawn((*positions.add(k)).y);
+                    if inside(*indices.add(k), size, baseline) {
+                        continue;
+                    }
                     let glyph = *glyphs.add(k);
                     let ink = known.get(&glyph).copied().unwrap_or_else(|| {
                         let mut ink = [0.0];
@@ -224,7 +244,7 @@ impl InkDescents {
                         known.insert(glyph, ink[0]);
                         ink[0]
                     });
-                    most = most.max(drawn((*positions.add(k)).y) + f64::from(ink));
+                    most = most.max(baseline + f64::from(ink));
                 }
             }
         }
@@ -245,13 +265,6 @@ fn path_ink(line: &CTLine) -> Option<CGFloat> {
 thread_local! {
     /// How many lines had their glyphs read on this thread.
     static LINES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// The gap `font` asks for below its lines. CoreText adds it even at a fixed
-/// height, so a line in another font after one is lower in its box.
-fn line_gap(font: &CTFont) -> CGFloat {
-    // SAFETY: a valid font.
-    unsafe { font.leading() }
 }
 
 /// How far a Chinese or Japanese character reaches below the baseline
@@ -338,15 +351,20 @@ impl InkSpan<'_> {
         let size = style.font_size.0;
         let font = inks.font(&self.font);
         let mut most = f32::NEG_INFINITY;
-        if !system && !self.text.is_ascii() {
+        if self.text.is_ascii() {
+            for c in self.text.bytes() {
+                most = most.max(font.ascii(c, self.text));
+            }
+        } else if system {
+            for c in self.text.chars() {
+                most = most.max(if c.is_ascii() {
+                    font.ascii(c as u8, self.text)
+                } else {
+                    cjk_reach(c)? * size
+                });
+            }
+        } else {
             return None;
-        }
-        for c in self.text.chars() {
-            most = most.max(if c.is_ascii() {
-                font.ascii(c as u8, self.text)
-            } else {
-                cjk_reach(c)? * size
-            });
         }
         if most == f32::INFINITY {
             return None;
@@ -355,6 +373,17 @@ impl InkSpan<'_> {
         let most = if most.is_finite() { most } else { 0.0 };
         Some(CGFloat::from(most - style.baseline_shift.0))
     }
+}
+
+/// How far below a baseline the glyphs of a text can reach.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Reach {
+    /// The furthest, if that may pass the bottom of a line; 0 when all stay
+    /// inside.
+    pub past: CGFloat,
+    /// Each character's own furthest is known ([`cjk_reach`]), so that those
+    /// that stay inside need no look once typeset.
+    pub known: bool,
 }
 
 /// The lines a fixed `lineHeight` gives a text.
@@ -375,8 +404,7 @@ impl FixedLine {
         (pixels - pixels.round()).abs() > 1e-3
     }
 
-    /// The furthest the glyphs of `text` can reach below a baseline, if that
-    /// may pass the bottom of a line; 0 when all stay inside. A line with room
+    /// How far the glyphs of `text` can reach below a baseline. A line with room
     /// for its fonts asks nothing of its characters, and only what neither
     /// says is left to the typeset lines ([`ink_overhang`]).
     pub fn reach_past(
@@ -384,15 +412,15 @@ impl FixedLine {
         text: &AttributedText,
         inks: &InkDescents,
         font: impl Fn(&ResolvedTextStyle) -> CFRetained<CTFont>,
-    ) -> CGFloat {
+    ) -> Reach {
+        let unknown = |past| Reach { past, known: false };
         let (mut up, mut down, mut size) = (self.strut_ascent, 0.0 as CGFloat, 0.0 as CGFloat);
         let mut raised_between = false;
-        let (mut gap, mut named) = (false, false);
+        let (mut named, mut last) = (false, None);
         for span in &text.spans {
-            let font = font(&span.style);
+            let font = last.insert(font(&span.style));
             let shift = span.style.baseline_shift.0 as CGFloat;
             raised_between |= self.between_pixels(shift);
-            gap |= line_gap(&font) > 0.0;
             named |= span.style.font_family.is_some();
             // SAFETY: a valid font.
             let (ascent, descent) = unsafe { (font.ascent(), font.descent()) };
@@ -429,30 +457,46 @@ impl FixedLine {
             } else {
                 glyph_reach(&text.text, down, size)
             };
-        let ascii = text.text.is_ascii();
-        // Korean text takes Chinese characters from its own font too.
-        // After a gap, only the typeset lines tell their places.
-        if gap {
-            return reach;
+        // CoreText leaves the line gap a named font asks for below each of its
+        // lines, even at a fixed height, which lowers other fonts' glyphs in
+        // their boxes: only the typeset lines tell their places. This block
+        // rests on that gap alone.
+        // SAFETY: a valid font.
+        if named && (text.spans.iter()).any(|s| unsafe { font(&s.style).leading() } > 0.0) {
+            return unknown(reach);
         }
+        let ascii = text.text.is_ascii();
         // An attachment and some fallback fonts (up to 1.4 of their size tall)
         // lower a baseline too.
         let lowered = !ascii && self.height < size * 1.4;
         if !lowered && stays(reach) {
-            return 0.0;
+            return Reach::default();
         }
         // The fonts have no room, but most texts have no glyph that needs it.
-        match known_reach(text, inks, font).map(|known| known + slack) {
-            Some(known) if stays(known) => 0.0,
+        let known = match (&text.spans[..], last) {
+            ([span], Some(font)) => InkSpan {
+                text: &text.text,
+                font,
+                style: &span.style,
+            }
+            .reach(inks),
+            _ => known_reach(text, inks, font),
+        };
+        match known.map(|known| known + slack) {
+            Some(known) if stays(known) => Reach::default(),
             // Never 0, which says that no line needs a look.
-            Some(known) => known.max(CGFloat::MIN_POSITIVE),
-            None => reach,
+            Some(known) => Reach {
+                past: known.max(CGFloat::MIN_POSITIVE),
+                // A cut line's glyphs may not tell their characters.
+                known: text.max_lines == 0,
+            },
+            None => unknown(reach),
         }
     }
 }
 
-/// How far the characters of `text` reach below a baseline, if every span's
-/// are known ([`InkSpan::reach`]).
+/// How far the characters of a `text` of several spans reach below a baseline,
+/// if every span's are known ([`InkSpan::reach`]).
 fn known_reach(
     text: &AttributedText,
     inks: &InkDescents,
@@ -483,25 +527,49 @@ fn known_reach(
 /// How far glyphs reach below the bottom of a box `height` tall (0: none
 /// does), whose `lines` of a fixed `line_height` come top down, each with how
 /// far its baseline is above that bottom. A line's glyphs are looked at only
-/// where `reach` ([`FixedLine::reach_past`]) passes the bottom. Lines past a
+/// where `reach` ([`FixedLine::reach_past`]) passes the bottom, and where it is
+/// known by character only those of `text`, the lines' whole, that may. Lines past a
 /// box too short for them are not counted: it cuts them. `scale` is the screen's
 /// device pixels per point.
 pub fn ink_overhang<'a>(
     lines: impl IntoIterator<Item = (&'a CTLine, CGFloat)>,
-    reach: CGFloat,
+    reach: Reach,
+    text: &CFAttributedString,
     line_height: CGFloat,
     height: CGFloat,
     scale: CGFloat,
     inks: &InkDescents,
 ) -> CGFloat {
+    // SAFETY: a valid string.
+    let text = reach.known.then(|| unsafe { text.string() }).flatten();
+    // Where the next line starts in `text`, as long as they follow each other:
+    // one cut by its box may be made of another string.
+    let mut next = 0;
     // Half a line of slack: a box's height is rounded to device pixels.
     lines
         .into_iter()
         .enumerate()
         .take_while(|&(i, _)| (i as CGFloat + 0.5) * line_height <= height)
-        .map(|(_, (line, above))| (line, height - above))
-        .filter(|&(_, baseline)| (baseline * scale - 1e-3).ceil() / scale + reach > height + 0.01)
-        .filter_map(|(line, baseline)| Some(inks.line(line, baseline, scale)? - height))
+        .map(|(_, (line, above))| {
+            // SAFETY: a valid line.
+            let range = unsafe { line.string_range() };
+            let follows = range.location == next;
+            next = if follows { next + range.length } else { -1 };
+            (line, height - above, text.as_deref().filter(|_| follows))
+        })
+        .filter(|&(_, baseline, _)| {
+            (baseline * scale - 1e-3).ceil() / scale + reach.past > height + 0.01
+        })
+        .filter_map(|(line, baseline, text)| {
+            let inside = |at: CFIndex, size: CGFloat, baseline: CGFloat| {
+                text.filter(|text| (0..text.length()).contains(&at))
+                    // SAFETY: an index within the string.
+                    .and_then(|text| char::from_u32(unsafe { text.character_at_index(at) }.into()))
+                    .and_then(cjk_reach)
+                    .is_some_and(|reach| baseline + CGFloat::from(reach) * size <= height)
+            };
+            Some(inks.line(line, baseline, scale, inside)? - height)
+        })
         .filter(|&over| over > 0.01)
         .fold(0.0, CGFloat::max)
 }
@@ -734,7 +802,7 @@ mod tests {
                     let line = line(text, &font, None);
                     for _ in 0..2 {
                         // At a scale no glyph is between pixels in.
-                        match (inks.line(&line, 0.0, 1e4), path_ink(&line)) {
+                        match (inks.line(&line, 0.0, 1e4, |..| false), path_ink(&line)) {
                             (Some(a), Some(b)) => {
                                 assert!((a - b).abs() < 0.03, "{text} at {size}: {a}, {b}");
                             }
@@ -753,10 +821,12 @@ mod tests {
         let inks = InkDescents::default();
         let font = system_font(16.0, 0.0);
         let text = line("gjpqy", &font, None);
+        let any = attributed("gjpqy", &font, None, 0.0);
+        let unknown = |past| Reach { past, known: false };
         let read = |reach: CGFloat, baselines: &[CGFloat], height: CGFloat| {
             LINES_READ.with(|n| n.set(0));
             let lines = baselines.iter().map(|&y| (&*text, y));
-            let over = ink_overhang(lines, reach, 16.0, height, 2.0, &inks);
+            let over = ink_overhang(lines, unknown(reach), &any, 16.0, height, 2.0, &inks);
             (LINES_READ.with(std::cell::Cell::get), over)
         };
         assert_eq!(read(3.4, &[36.0, 20.0, 4.0], 48.0), (0, 0.0));
@@ -768,10 +838,53 @@ mod tests {
         assert_eq!(read(3.4, &[3.45], 16.0).0, 1);
         // A line of spaces draws nothing, wherever its baseline is.
         let blank = line(" ", &font, None);
-        let over = ink_overhang([(&*blank, -2.0)], 3.4, 16.0, 16.0, 2.0, &inks);
+        let over = ink_overhang(
+            [(&*blank, -2.0)],
+            unknown(3.4),
+            &any,
+            16.0,
+            16.0,
+            2.0,
+            &inks,
+        );
         assert_eq!(over, 0.0);
         // A box too short for the line cuts it.
         assert_eq!(read(3.4, &[-10.0], 4.0), (0, 0.0));
+    }
+
+    /// Of a text whose characters are known, only those that may pass the box
+    /// have their outlines read; of a line that is not the text's own, all.
+    #[test]
+    fn only_glyphs_that_may_pass_the_box_are_read() {
+        let font = system_font(16.0, 0.0);
+        let content = "国家，中文";
+        let own = line(content, &font, None);
+        let read = |known, of: &str| {
+            let inks = InkDescents::default();
+            let reach = Reach { past: 3.2, known };
+            let of = attributed(of, &font, None, 0.0);
+            let over = ink_overhang([(&*own, 2.0)], reach, &of, 16.0, 16.0, 2.0, &inks);
+            // SAFETY: a valid line of one run, in the font it fell back to.
+            let glyphs = unsafe {
+                let run = &*own.glyph_runs().value_at_index(0).cast::<CTRun>();
+                let attributes = run.attributes();
+                let attributes: &CFDictionary<CFString, CFType> = attributes.cast_unchecked();
+                let font = attributes.get(kCTFontAttributeName).expect("a font");
+                lock(
+                    &inks
+                        .font(&font.downcast::<CTFont>().expect("a CTFont"))
+                        .glyphs,
+                )
+                .len()
+            };
+            (glyphs, over)
+        };
+        let (all, over) = read(false, content);
+        assert_eq!(all, 5);
+        assert!(over > 0.4 && over < 0.8, "{over}");
+        assert_eq!(read(true, content), (1, over));
+        // Characters past the end of the string are not known.
+        assert_eq!(read(true, ""), (5, over));
     }
 
     /// Common text is within its fonts' descent; other scripts can pass it.
@@ -820,6 +933,7 @@ mod tests {
                 scale: 2.0,
             };
             line.reach_past(&text, &InkDescents::default(), |_| font.clone())
+                .past
         };
         let same = |_: &mut ResolvedTextStyle| {};
         for size in [16.0, 32.0] {

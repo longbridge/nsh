@@ -384,7 +384,7 @@ pub struct Prepared {
     /// `lineHeight` (`ink::FixedLine::reach_past`; 0: none passes its line). A
     /// line's own typographic bounds do not say: CoreText fits them to the
     /// height.
-    reach: CGFloat,
+    reach: nsh_platform_apple::ink::Reach,
     /// Attachments: placeholder offset (UTF-16) and how far its top is
     /// above the baseline (`TextAttachment::ascent`).
     attachments: Vec<(CFIndex, CGFloat)>,
@@ -1704,7 +1704,7 @@ fn prepare_options(
         let reach = line.reach_past(text, &engine.fonts.inks, |style| engine.fonts.get(style));
         (Some(up), shift, near, reach)
     } else {
-        (None, 0.0, false, 0.0)
+        (None, 0.0, false, Default::default())
     };
     Prepared {
         framesetter,
@@ -2126,10 +2126,11 @@ impl TextEngine for CoreTextEngine {
         // glyphs stay inside needs no overflow layer, whatever its fonts'
         // descents.
         let mut ink_bottom = underline_bottom;
-        if prepared.reach > 0.0 {
+        if prepared.reach.past > 0.0 {
             let over = nsh_platform_apple::ink::ink_overhang(
                 lines.iter().map(|line| (&*line.line, line.origin.y)),
                 prepared.reach,
+                &prepared.string,
                 prepared.line_height,
                 height,
                 self.scale.get(),
