@@ -323,9 +323,12 @@ impl<M: TextEngine> Core<M> {
         self.invalidate_column(parent);
         self.selected_texts_changed(parent);
         self.nodes[parent as usize].children[pos] = new_key;
-        self.nodes[new_key as usize].parent = parent;
-        // Made in this round: what watches its scale has not looked yet.
-        debug_assert!(self.nodes[new_key as usize].prop_bits & prop_bit::SCALE_WATCHED == 0);
+        let node = &mut self.nodes[new_key as usize];
+        node.parent = parent;
+        // The row is new; an element that came into it may not be.
+        if node.prop_bits & prop_bit::SCALE_WATCHED != 0 {
+            self.scale_watched_linked(new_key);
+        }
         // The placeholder's key is freed below: what the parent settled of
         // its children's positions names the row now.
         self.child_replaced_in_place(parent, old_key, new_key);

@@ -111,17 +111,22 @@ fn zoom(app: &mut Headless, scale: f32) {
     app.idle(Duration::from_millis(400)).unwrap();
 }
 
-/// The popup's width: of the one view beside the scroll view.
-fn popup_width(app: &Headless) -> f32 {
+/// The widths of the popups that show: of the views beside the scroll view.
+fn popup_widths(app: &Headless) -> Vec<f32> {
     let nodes = app.screen().layout_nodes();
     let page = page(app);
     let around = nodes.iter().find(|n| n.id == page).unwrap().parent;
-    let popups: Vec<_> = nodes
+    nodes
         .iter()
         .filter(|n| n.parent == around && n.id != page)
-        .collect();
-    assert_eq!(popups.len(), 1, "one popup: {popups:?}");
-    popups[0].bounds.size.width.0
+        .map(|n| n.bounds.size.width.0)
+        .collect()
+}
+
+fn popup_width(app: &Headless) -> f32 {
+    let widths = popup_widths(app);
+    assert_eq!(widths.len(), 1, "one popup: {widths:?}");
+    widths[0]
 }
 
 fn open(which: Which, least: Option<f32>) -> Headless {
@@ -183,6 +188,7 @@ fn a_popup_opened_again_is_as_wide_as_its_trigger_shows_by_then() {
         let own = popup_width(&app);
         for scale in [2.0, 1.0, 3.0, 2.0] {
             toggle(&mut app);
+            assert!(popup_widths(&app).is_empty(), "{which:?} is closed");
             zoom(&mut app, scale);
             toggle(&mut app);
             let shown: f32 = 160.0 * scale;

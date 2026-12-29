@@ -4181,6 +4181,91 @@ fn a_scale_watch_hears_a_header_drawn_in_its_screen_or_by_the_platform() {
     assert_eq!(heard(&mut core), [1.0]);
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct LateRowProps {
+    children: Children,
+}
+
+/// Its children in the last of 33 rows of a zooming scroll view: past the
+/// rows made at once, it waits as a placeholder until it is scrolled to. The
+/// scale of what its ref goes on is watched.
+#[component]
+fn LateRow(props: LateRowProps) -> impl IntoElement {
+    let target = element_ref();
+    target.watch_shown_scale(1.0, |scale| {
+        SCALES.with_borrow_mut(|heard| heard.push(scale));
+    });
+    let children = props.children;
+    let rows = each(
+        || (0..33_u32).collect::<Vec<_>>(),
+        |n| *n,
+        move |n, _| {
+            let row = view().h(px(20.0));
+            if n.get_untracked() == 32 {
+                row.child(children.clone())
+            } else {
+                row
+            }
+        },
+    );
+    scroll()
+        .w(px(200.0))
+        .h(px(100.0))
+        .child(view().child(view().child(rows)))
+}
+
+#[test]
+fn a_scale_watch_hears_what_is_around_a_row_made_in_its_placeholders_place() {
+    SCALES.take();
+    let mut core = core();
+    let mut registry = Registry::new();
+    registry.register::<LateRow>();
+    core.set_components(registry);
+    let (host, inside) = (2, 4);
+    let component = Prop::Component(std::any::type_name::<LateRow>().into());
+    apply(
+        &mut core,
+        vec![
+            Op::Create {
+                id: host,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: host,
+                prop: component,
+            },
+            Op::Create {
+                id: inside,
+                tag: Tag::View,
+            },
+        ],
+    );
+    put(&mut core, inside, Some(host));
+    put(&mut core, host, Some(ROOT_ID));
+    core.commit();
+    let parent = |core: &Core<FakeEngine>, id| {
+        let at = core.nodes[core.key(id).unwrap() as usize].parent;
+        (at != NO_KEY).then(|| core.nodes[at as usize].id)
+    };
+    assert_eq!(parent(&core, inside), None, "its row is not made yet");
+    let page = core.nodes.iter().find(|(_, n)| n.scroll.is_some());
+    let page = page.expect("the scroll view").1;
+    let (page, around) = (page.id, core.nodes[page.children[0] as usize].id);
+    let carried = core.components.executor.watches.borrow().scales[0]
+        .target
+        .clone();
+    carried.attach(inside);
+    core.set_zoom(page, 2.0);
+    assert!(heard(&mut core).is_empty(), "out of the tree");
+
+    core.set_scroll_offset(page, point(px(0.0), px(560.0)), 0);
+    assert_eq!(heard(&mut core), [2.0]);
+    assert!(parent(&core, inside).is_some());
+    // What was around the placeholder takes it along.
+    put(&mut core, around, None);
+    assert_eq!(heard(&mut core), [1.0]);
+}
+
 #[test]
 fn a_zoomed_page_that_scrolls_or_changes_looks_at_no_scale() {
     let (mut core, [[first, ..], [_, other, _]]) = two_pages();
