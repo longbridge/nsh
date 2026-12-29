@@ -137,9 +137,17 @@ impl MountSink for MainThreadSink {
             model.error(error.to_string());
         }
         let on_error = self.on_error.clone();
+        let mounter = self.mounter.clone();
         let error = error.clone();
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
+            // An app that never shows anything gives back the orientations
+            // the one before it left.
+            if error.is_fatal()
+                && let Some(mounter) = mounter.get(mtm).borrow_mut().as_mut()
+            {
+                mounter.apply_orientations();
+            }
             if let Some(handler) = on_error.get(mtm).borrow().as_ref() {
                 handler(&error);
             }
@@ -343,6 +351,9 @@ define_class!(
             // Another window may be another scene, in another state.
             self.ivars().lifecycle.set(self.scene_state());
             self.observe_scene_traits();
+            if let Some(window) = self.window() {
+                self.ivars().options.orientations.moved_to(&window);
+            }
             // Keys held through a window move lose their releases.
             if let Some(target) = self.target() {
                 target.keyboard().clear();
@@ -1453,6 +1464,7 @@ impl RootView {
         if self.ivars().options.handoff {
             installed.hand_off();
         }
+        installed.ask_orientations(self.ivars().options.orientations.clone());
         *self.ivars().images.borrow_mut() = Some(installed.image_caches());
         if self.ivars().options.fps || nsh_engine::perf::enabled_by_env() {
             installed.measure();
@@ -1621,6 +1633,9 @@ pub struct SurfaceOptions {
     /// Its apps are the one this process runs ([`crate::run_app`]), not
     /// embedded in another: they share the process's cookies and HTTP cache.
     pub(crate) own_app: bool,
+    /// The orientations its apps ask for, one after the other, on every
+    /// surface of the view.
+    pub(crate) orientations: crate::system::AskedOrientations,
 }
 
 impl Default for SurfaceOptions {
@@ -1641,6 +1656,7 @@ impl Default for SurfaceOptions {
             handoff: false,
             content_culling: true,
             own_app: false,
+            orientations: Default::default(),
         }
     }
 }
@@ -1683,6 +1699,19 @@ impl Surface {
         mtm: MainThreadMarker,
         app: impl Into<App>,
         frame: CGRect,
+        mut options: SurfaceOptions,
+    ) -> io::Result<Surface> {
+        // Its own, also with options cloned for several surfaces.
+        options.orientations = Default::default();
+        Surface::in_view(mtm, app.into(), frame, options)
+    }
+
+    /// [`Surface::new`] for an [`crate::AppView`], whose surfaces ask for
+    /// orientations as one.
+    pub(crate) fn in_view(
+        mtm: MainThreadMarker,
+        app: App,
+        frame: CGRect,
         options: SurfaceOptions,
     ) -> io::Result<Surface> {
         // Font and text-layout caches are process-wide: warm them while UIKit
@@ -1690,7 +1719,7 @@ impl Surface {
         std::thread::Builder::new()
             .name("nsh-prewarm".into())
             .spawn(crate::text::prewarm)?;
-        let view = RootView::new(mtm, frame, app.into(), options);
+        let view = RootView::new(mtm, frame, app, options);
         RootView::observe_keyboard(&view);
         RootView::observe_lifecycle(&view);
         crate::system::observe_memory(&view.ivars().images);

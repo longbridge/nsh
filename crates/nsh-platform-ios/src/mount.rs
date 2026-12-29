@@ -923,6 +923,8 @@ pub(crate) struct Mounter {
     /// after the batch's pushes and pops, and after any transition under
     /// way (a turn started during a push can make UIKit cancel the push).
     orientations: Option<u8>,
+    /// Where it asks for them, with the view's earlier apps.
+    asked_orientations: Option<crate::system::AskedOrientations>,
     /// Whether applying them waits for a transition to end.
     orientations_waiting: bool,
     /// Screens whose header changed in the current batch.
@@ -1127,6 +1129,7 @@ impl Mounter {
             bottom_bar_dirty: false,
             deferred_stacks: Vec::new(),
             orientations: None,
+            asked_orientations: None,
             orientations_waiting: false,
             dirty_headers: Vec::new(),
             following_scroll: Vec::new(),
@@ -1164,6 +1167,14 @@ impl Mounter {
     /// ([`crate::SurfaceOptions::handoff`]).
     pub(crate) fn hand_off(&mut self) {
         self.handoff.get_or_insert_default();
+    }
+
+    /// Asks for orientations as the view's apps before did, with `asked`.
+    /// What the last one left applies until the first batch (or the error
+    /// that comes instead) says what this app wants, or gives it back.
+    pub(crate) fn ask_orientations(&mut self, asked: crate::system::AskedOrientations) {
+        self.orientations = asked.app_started().then_some(0);
+        self.asked_orientations = Some(asked);
     }
 
     /// Measures the surface's frames and commits with a performance
@@ -5744,7 +5755,7 @@ impl Mounter {
     /// pushing or popping and nothing is being presented: UIKit can cancel
     /// a push the screen starts turning during, which reads as the user
     /// going back.
-    fn apply_orientations(&mut self) {
+    pub(crate) fn apply_orientations(&mut self) {
         let Some(bits) = self.orientations else {
             return;
         };
@@ -5791,7 +5802,9 @@ impl Mounter {
             self.orientations_waiting = false;
         }
         self.orientations = None;
-        crate::system::set_orientations(bits, &root);
+        if let Some(asked) = &self.asked_orientations {
+            asked.set(bits, &root);
+        }
     }
 
     /// Applies the changes stack `id` deferred during a transition, on the
@@ -7950,6 +7963,9 @@ impl Drop for Mounter {
     fn drop(&mut self) {
         // The app stopped: the host's handles to its scroll views die.
         self.scrolls.clear(&self.scroll_watchers);
+        if let Some(asked) = &self.asked_orientations {
+            asked.app_stopped(self.mtm);
+        }
         // The link retains its target; invalidating breaks the cycle.
         self.frame_link.invalidate();
     }
