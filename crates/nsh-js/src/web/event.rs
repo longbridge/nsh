@@ -63,6 +63,10 @@ pub(crate) struct Target {
     listeners: Vec<Listener>,
     /// Event handler attributes (`onabort`), by event type.
     handlers: Vec<(String, V)>,
+    /// An `AbortSignal.any` signal: what listens to it decides whether its
+    /// sources hold it ([`hold_while_observed`]). Kept here so that changing
+    /// the listeners of any other target costs one test of it.
+    dependent: bool,
 }
 
 trace!(Target {
@@ -369,6 +373,19 @@ fn capture_option(cx: Ctx, options: Raw) -> R<bool> {
     }
 }
 
+/// Removes a listener of target `v`.
+fn remove_listener(cx: Ctx, v: Raw, kind: &str, callback: Raw, capture: bool) -> R<()> {
+    let held_by = {
+        let mut t = target(cx, v)?;
+        t.remove(kind, callback, capture);
+        t.dependent && kind == "abort"
+    };
+    if held_by {
+        hold_while_observed(cx, v)?;
+    }
+    Ok(())
+}
+
 native!(
     fn add_event_listener(cx, this, args) {
         let kind = js::to_string(cx, args.get(0))?;
@@ -385,7 +402,7 @@ native!(
         {
             return Ok(V::undefined());
         }
-        let removed = {
+        let (removed, held_by) = {
             let mut t = target(cx, this)?;
             let exists = t.listeners.iter().any(|l| {
                 l.kind == kind && l.capture == capture && js::same(l.callback.raw(), callback)
@@ -402,9 +419,11 @@ native!(
                 passive,
                 removed: removed.clone(),
             });
-            removed
+            (removed, t.dependent && kind == "abort")
         };
-        hold_while_observed(cx, this)?;
+        if held_by {
+            hold_while_observed(cx, this)?;
+        }
         if let Some(s) = signal {
             // Aborting the signal removes only this registration; if it was
             // already removed (explicitly or via `once`), a later re-addition
@@ -414,8 +433,7 @@ native!(
             let captures = vec![V::dup(cx, this), V::dup(cx, callback)];
             let remove = js::closure(cx, captures, move |cx, c, _| {
                 if !removed.get() {
-                    target(cx, c[0].raw())?.remove(&kind, c[1].raw(), capture);
-                    hold_while_observed(cx, c[0].raw())?;
+                    remove_listener(cx, c[0].raw(), &kind, c[1].raw(), capture)?;
                 }
                 Ok(V::undefined())
             })?;
@@ -437,8 +455,7 @@ native!(
         if js::is_nullish(callback) {
             return Ok(V::undefined());
         }
-        target(cx, this)?.remove(&kind, callback, capture);
-        hold_while_observed(cx, this)?;
+        remove_listener(cx, this, &kind, callback, capture)?;
         Ok(V::undefined())
     }
 );
@@ -573,8 +590,6 @@ pub(crate) struct Signal {
     /// What runs on abort (the specs' abort algorithms), by id.
     algorithms: Vec<(u32, V)>,
     next_algorithm: u32,
-    /// `AbortSignal.any`'s: made from other signals.
-    dependent: bool,
     sources: Vec<V>,
     /// `WeakRef`s of the signals made from this one.
     dependents: Vec<V>,
@@ -621,16 +636,13 @@ pub(crate) fn reason(cx: Ctx, s: Raw) -> R<V> {
     Ok(signal(cx, s)?.reason.clone_ref())
 }
 
-/// Keeps `v`, if it is an `AbortSignal.any` signal, alive through its sources
-/// while it has an `abort` listener or algorithm (DOM Standard, garbage
+/// Keeps `AbortSignal.any` signal `v` alive through its sources while it has an
+/// `abort` listener or algorithm (DOM Standard, garbage
 /// collection of AbortSignal). Called when either may have changed.
 fn hold_while_observed(cx: Ctx, v: Raw) -> R<()> {
-    if !is_signal(cx, v) {
-        return Ok(());
-    }
     let (observed, sources) = {
         let sig = signal(cx, v)?;
-        if !sig.dependent || sig.aborted {
+        if sig.aborted {
             return Ok(());
         }
         let observed =
@@ -674,23 +686,31 @@ pub(crate) fn add_algorithm(cx: Ctx, s: Raw, f: V) -> R<u32> {
     sig.next_algorithm += 1;
     let id = sig.next_algorithm;
     sig.algorithms.push((id, f));
+    let held_by = sig.target.dependent;
     drop(sig);
-    hold_while_observed(cx, s)?;
+    if held_by {
+        hold_while_observed(cx, s)?;
+    }
     Ok(id)
 }
 
 /// Removes abort algorithm `id` of `s`.
 pub(crate) fn remove_algorithm(cx: Ctx, s: Raw, id: u32) -> R<()> {
-    let removed = {
+    let (removed, held_by) = {
         let mut sig = signal(cx, s)?;
-        sig.algorithms
+        let removed = sig
+            .algorithms
             .iter()
             .position(|(i, _)| *i == id)
-            .map(|i| sig.algorithms.remove(i))
+            .map(|i| sig.algorithms.remove(i));
+        (removed, sig.target.dependent)
     };
     // Freed after the borrow (a finalizer may run).
     drop(removed);
-    hold_while_observed(cx, s)
+    if held_by {
+        hold_while_observed(cx, s)?;
+    }
+    Ok(())
 }
 
 fn default_reason(cx: Ctx) -> R<V> {
@@ -723,7 +743,7 @@ pub(crate) fn abort(cx: Ctx, s: Raw, reason: Raw) -> R<()> {
             continue;
         }
         let mut dep = signal(cx, d.raw())?;
-        if dep.dependent && !dep.aborted {
+        if dep.target.dependent && !dep.aborted {
             dep.aborted = true;
             dep.reason = reason.clone_ref();
             let sources: Vec<V> = dep.sources.iter().map(V::clone_ref).collect();
@@ -787,8 +807,14 @@ native!(
 
 native!(
     fn signal_set_onabort(cx, this, args) {
-        target(cx, this)?.set_handler(cx, "abort", args.get(0));
-        hold_while_observed(cx, this)?;
+        let held_by = {
+            let mut t = target(cx, this)?;
+            t.set_handler(cx, "abort", args.get(0));
+            t.dependent
+        };
+        if held_by {
+            hold_while_observed(cx, this)?;
+        }
         Ok(V::undefined())
     }
 );
@@ -843,12 +869,12 @@ native!(
                 return Ok(result);
             }
         }
-        signal(cx, result.raw())?.dependent = true;
+        signal(cx, result.raw())?.target.dependent = true;
         for s in &signals {
             // A dependent signal's sources stand for it.
             let sources = {
                 let sig = signal(cx, s.raw())?;
-                if sig.dependent {
+                if sig.target.dependent {
                     sig.sources.iter().map(V::clone_ref).collect()
                 } else {
                     vec![s.clone_ref()]
