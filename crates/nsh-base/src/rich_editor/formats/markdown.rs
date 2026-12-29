@@ -774,6 +774,8 @@ impl Reader<'_> {
         if !is_default_empty {
             content_blocks.extend(header_content.content().iter().cloned());
         }
+        // Blocks `DomParser` cannot place inside `details` land after it.
+        content_blocks.extend(parsed.content().iter().skip(1).cloned());
         content_blocks.extend(self.blocks_items(
             nodes,
             items,
@@ -4659,6 +4661,38 @@ Nested text
         assert_eq!(doc.child_count(), 1);
         assert_eq!(doc.child(0).ty().name(), "paragraph");
         assert_eq!(doc.child(0).text_content(), "</details>\nTrailing text");
+    }
+
+    #[test]
+    fn details_blocks_the_parser_places_after_the_fold_are_preserved() {
+        // `DomParser` puts what does not fit into the fold behind it.
+        for (header, kept) in [
+            ("<details>\n<p>one</p>", vec!["one", "body"]),
+            ("<details><h3>one</h3>", vec!["one", "body"]),
+            (
+                "<details>\n<summary><a href=\"https://example.com\">A</a><div>B</div></summary>\ntext",
+                // The line break after a block is a space, as in ProseMirror.
+                vec!["B", " text", "body"],
+            ),
+        ] {
+            let source = format!("{header}\n\nbody\n\n</details>\n");
+            let (doc, out) = round_trip_in(details_schema(), &source);
+            assert_eq!(doc.child_count(), 1, "{source}");
+            let content = doc.child(0).child(1);
+            let texts: Vec<_> = content.content().iter().map(|n| n.text_content()).collect();
+            assert_eq!(texts, kept, "{source}");
+            let again = MarkdownFormat::default()
+                .parse(&details_schema(), &out)
+                .unwrap();
+            assert_eq!(
+                again.child(0).child(1).text_content(),
+                content.text_content(),
+                "{out}"
+            );
+        }
+        let img = "<details>\n<img src=\"https://example.com/a.png\" alt=\"Logo\">\n\nbody\n\n</details>\n";
+        let (doc, _) = round_trip_in(details_schema(), img);
+        assert_eq!(doc.child(0).child(1).child(0).ty().name(), "image");
     }
 
     #[test]
