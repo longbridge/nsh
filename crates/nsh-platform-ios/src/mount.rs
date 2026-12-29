@@ -1388,6 +1388,7 @@ impl Mounter {
             | MountItem::AccessibilityLabel { .. }
             | MountItem::LayoutAnimation(_)
             | MountItem::Animation(_)
+            | MountItem::Directions(_)
             | MountItem::ScreenConfig { .. }
             | MountItem::ModalConfig { .. } => {}
         }
