@@ -252,6 +252,8 @@ mod unbound_animation;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod user_presses;
 #[cfg(target_os = "macos")]
+mod video_controls;
+#[cfg(target_os = "macos")]
 mod web_background;
 #[cfg(target_os = "macos")]
 mod web_file_input;
@@ -562,6 +564,8 @@ fn main() {
                 download_redirect::run();
             } else if std::env::var_os("NSH_WEB_FRAMES_CHECK_ONLY").is_some() {
                 web_frames::run();
+            } else if std::env::var_os("NSH_VIDEO_CONTROLS_CHECK_ONLY").is_some() {
+                video_controls::run();
             } else if std::env::var_os("NSH_WEB_LOAD_WAIT_CHECK_ONLY").is_some() {
                 web_load_wait::run();
             } else if std::env::var_os("NSH_WEB_RUST_ACCESS_CHECK_ONLY").is_some() {
@@ -780,6 +784,7 @@ fn main() {
                 download_redirect::run();
                 web_frames::run();
                 web_load_wait::run();
+                video_controls::run();
                 web_rust_access::run();
                 web_url_scheme_component::run();
                 web_url_scheme_page::run();
