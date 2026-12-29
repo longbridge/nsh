@@ -476,3 +476,13 @@ Selecting a range in an element's displayed text uses the enclosing
 selectable view's selection, including its copy behavior and `onSelectionChange`.
 `SelectionModel::select_range` sets UTF-16 positions directly for this path and
 clamps offsets out of surrogate pairs.
+
+- **macOS calibrated ASCII fast path & layout-cache byte budget**: on macOS (`nsh-platform-macos/src/text/ascii.rs`),
+  single-span natural-line-height printable-ASCII labels and simple-word `[A-Za-z0-9 ]` paragraphs calibrate exact
+  CoreText advances, pair deltas, and line step lazily per `FontKey` (falling back lazily to full CoreText via
+  `OnceLock` for ligatures, wrapping edge cases, truncation, hit-testing, selection, or main-thread draw), and stamp
+  cached CoreGraphics BGRA glyph bitmaps directly into locked off-thread IOSurfaces. `CoreTextEngine::prepare_batch`
+  dispatches non-ASCII batches on GCD (`DispatchQueue::apply_f`) rather than spawning fresh OS threads per commit. In
+  `nsh-core`, `MeasureCache::laid` enforces both an entry cap (`LAYOUTS = 2048`) and a UTF-8 byte budget
+  (`LAYOUT_BYTES = 80_000`) per generation so long multi-script paragraphs animating across font sizes do not retain
+  unbounded native `CTLine`/`CTRun` trees.

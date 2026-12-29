@@ -4,6 +4,64 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+macOS ASCII text shaping/glyph-stamp rasterization, paint-only reactive style patching, leaf-layer frame caching,
+IOSurface pool & layout-cache memory bounds, and pure-Rust binary trimming (`nsh-core`
+`{element/style,core/components,core/mod,core/helpers,text}.rs`, `nsh-platform-macos`
+`{text,text/ascii,text/raster,view,mount,access,app,chrome}.rs`, 2026-12-29, Apple Silicon macOS, release with
+`lto = "thin"`, `strip = true`, against `dd1d1cf3e`):
+
+- **macOS calibrated ASCII fast path & zero-CoreGraphics glyph-stamp blitter (`text/ascii.rs`, `text.rs`,
+  `text/raster.rs`)**: per-`CTFont` `AsciiFontPlan` lazily calibrates exact CoreText character advances, pair
+  kerning/tracking deltas (rejecting ligatures such as `fi`/`fl` to fall back to CoreText), natural baseline, and line
+  step. Eligible single-line printable ASCII labels and simple-word `[A-Za-z0-9 ]` natural-line-height paragraphs skip
+  `CFMutableAttributedString`, `CTTypesetter`, `CTFramesetter`, and `CTFrame` (materializing `CorePrepared` lazily via
+  `OnceLock` only on wrapping, truncation, hit-testing, selection, or main-thread draw). Off-thread rasterization stamps
+  tight-cropped CoreGraphics-rendered BGRA glyph bitmaps (`AsciiStampAtlas` with 4 quarter-pixel horizontal phases,
+  thread-local cache, and `copy_nonoverlapping` fast path for disjoint glyphs) directly into locked IOSurfaces without
+  `CGBitmapContext` or `CTLineDraw`, clearing each atlas's used band in one contiguous `write_bytes` and skipping GCD
+  dispatch for fast ASCII-only batches. `CoreTextEngine::prepare_batch` replaces per-frame `std::thread::scope` OS
+  thread spawning with GCD `DispatchQueue::apply_f`.
+- **Core paint-only reactive style patch & packed text hashing (`nsh-core`)**: `StyleRefinement::paint_only_patch`
+  patches `ViewStyle` in place via `Sparse::make_mut` when bound styles change only unconditional `background_color`,
+  `opacity`, or `transform`, skipping `style.lower()`, `ClassList` allocation, rule resolution, and Taffy style diffing.
+  `AttributedText::layout_hash_for` packs scalar fields into `u64` words before hashing with `DefaultHasher`, and
+  `text_layout_hash` skips the redundant second hash when `indent` is `None`.
+- **macOS view, mount, accessibility, memory, startup & binary size**: `MountItem::ViewStyle` fast-paths
+  transform/opacity-only and leaf background-only updates; `NshView::sharpen()` early-outs when quantized `raster_zoom`
+  is unchanged and children are unscaled leaves; `NshView::place()` skips `-[NSView setFrame:]` and non-leaf work for
+  leaf layers (reading cached `view_frame()` everywhere including `access::frame`); `access::text_changed` avoids
+  allocating `AccessState`/`Spec` while no AX client has queried and no live regions exist; `Atlas::pack` uses
+  `Pool::take_fit` (up to `1.25×` height reuse) with `POOL_BYTES` lowered from 64 MiB to 16 MiB and
+  `MeasureCache::LAYOUT_BYTES = 80_000` capping retained multi-script native layout memory; `run_app` defers
+  `register_services` and `show_standard_menu` to a post-launch run-loop turn; and `ui_sets()` returns `Vec::new()`
+  when `#[cfg(not(feature = "js"))]` so unused `nsh-base` components dead-strip from pure-Rust apps.
+
+Alternating rounds of saved `before` (`dd1d1cf3e`) and `after` pure-Rust macOS release binaries across the five
+`compare_bench` scenes (`proc_pid_rusage` `RUSAGE_INFO_V4`, medians of 3 alternating runs per animation scene and 5
+alternating pairs for `counter`):
+
+| Scene / Metric | Before | After | Delta / Speedup |
+|---|---:|---:|---:|
+| `grid` (600 live cells): CPU / frame | 15.302 ms | **5.922 ms** | **2.58× faster (−61.3%)** |
+| `grid`: instructions / frame | 156.667 M | **70.383 M** | **2.23× fewer (−55.1%)** |
+| `grid`: FPS / p50 | 88.9 fps / 9.79 ms | **115.4 fps / 8.33 ms** | **+29.8% FPS** |
+| `grid`: footprint / peak | 85.33 / 85.66 MB | **63.69 / 64.02 MB** | **−25.4% (−21.6 MB)** |
+| `document` (40 resized paragraphs): CPU / frame | 4.103 ms | **2.022 ms** | **2.03× faster (−50.7%)** |
+| `document`: instructions / frame | 14.540 M | **6.240 M** | **2.33× fewer (−57.1%)** |
+| `document`: FPS / p99 | 118.9 fps / 12.71 ms | **120.0 fps / 10.12 ms** | **Locked 120 Hz** |
+| `document`: footprint / peak | 72.64 / 89.05 MB | **38.88 / 62.49 MB** | **−46.5% active / −29.8% peak** |
+| `motion` (150 animated cards): CPU / frame | 4.127 ms | **3.064 ms** | **1.35× faster (−25.8%)** |
+| `motion`: instructions / frame | 11.347 M | **7.122 M** | **1.59× fewer (−37.2%)** |
+| `motion`: FPS / p99 | 118.4 fps / 15.38 ms | **120.0 fps / 10.77 ms** | **Locked 120 Hz** |
+| `text_zoom` (12 multilingual paragraphs): footprint / peak | 207.89 / 207.89 MB | **113.16 / 169.59 MB** | **−45.6% active (−94.7 MB) / −18.4% peak** |
+| `counter`: startup / idle footprint | 215.7 ms / 18.83 MB | **206.6 ms / 18.55 MB** | **−9.1 ms / −0.28 MB** |
+| Pure-Rust stripped binary (`lto = "thin"`) | 13.97 MB | **12.69 MB** | **−1.28 MB (−9.2%)** |
+
+`./target/debug/nsh test examples/counter/App.tsx --trace`: 50 ops, 1084 µs commit, 50 mount items, 15 nodes (eval
+2787 µs, first frame 4662 µs). `python3 examples/bench/jank/jank.py --runs 3`: `OK: within budget` (startup median
+356 ms; animation `frame_p95 = 0.20 ms`, `gap_p95 = 8.33 ms`, `over_pct = 0`; scroll `frame_p95 = 0.49 ms`,
+`gap_p95 = 8.33 ms`, `over_pct = 0`).
+
 RichEditor tables with a vertical merge (`nsh-base` `rich_editor/tables/map.rs`, 2026-12-26, Linux x86-64,
 Intel Xeon Platinum 8573C, release, against `9253387c7`). In `bench_table_map_rowspans` one cell spans the first
 two rows. The width pass now visits each cell once. Times are per `TableMap::compute`, ten maps per run, medians
