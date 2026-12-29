@@ -184,7 +184,7 @@ impl Directions {
     }
 
     /// Its children go from the left all the same.
-    pub(crate) fn from_left(self) -> bool {
+    pub(crate) fn children_from_left(self) -> bool {
         self.0 & Self::FROM_LEFT != 0
     }
 }
@@ -7063,11 +7063,14 @@ mod tests {
             for from_left in [false, true] {
                 let directions = Directions::new(right_to_left, from_left);
                 assert_eq!(directions.right_to_left(), right_to_left);
-                assert_eq!(directions.from_left(), from_left);
+                assert_eq!(directions.children_from_left(), from_left);
             }
         }
         let none = Directions::default();
-        assert_eq!((none.right_to_left(), none.from_left()), (None, false));
+        assert_eq!(
+            (none.right_to_left(), none.children_from_left()),
+            (None, false)
+        );
     }
 
     #[test]

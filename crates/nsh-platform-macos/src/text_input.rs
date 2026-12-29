@@ -1367,7 +1367,7 @@ pub(crate) fn sorting_direction(view: &NSView) -> Option<NSUserInterfaceLayoutDi
                 None => native = crate::view::superview(&native)?,
             }
         };
-        let from_left = ours.try_state()?.directions.from_left();
+        let from_left = ours.try_state()?.directions.children_from_left();
         let placed = if from_left {
             NSUserInterfaceLayoutDirection::LeftToRight
         } else {
