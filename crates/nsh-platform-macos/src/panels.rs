@@ -33,6 +33,12 @@ pub(crate) fn track(surface: &Surface, panel: &AnyObject) {
     let _ = OPEN.try_with(|o| o.borrow_mut().push(open));
 }
 
+/// Whether `panel` still shows, or is about to, for its surface.
+pub(crate) fn tracked(panel: &AnyObject) -> bool {
+    OPEN.try_with(|o| o.borrow().iter().any(|p| std::ptr::eq(&*p.panel, panel)))
+        .unwrap_or(false)
+}
+
 /// `panel` was answered by the user: it is no longer tracked. `false` when
 /// [`close`] took it before, so its answer is not for the app any more.
 /// `true` when the list is gone with the thread: nothing closed the panel,
@@ -49,7 +55,8 @@ pub(crate) fn finished(panel: &AnyObject) -> bool {
 /// The app stopped, or the surface went: its panels close, unanswered.
 /// `cancel:` ends the panel with `NSModalResponseCancel`; its completion
 /// handler then finds the panel no longer tracked ([`finished`]) and does
-/// nothing.
+/// nothing. One that has not begun yet has no handler: `file_requests`
+/// calls it as it finds the panel untracked ([`tracked`]).
 pub(crate) fn close(surface: &Surface) {
     let key = surface.key();
     let taken = OPEN.try_with(|o| {
