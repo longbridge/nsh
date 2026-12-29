@@ -1976,8 +1976,8 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
 
 - counter, headless (debug): first frame ~0.5–0.65ms (58 ops / 49 mount items), one tap ~0.15ms (12 ops / 8 items).
 - counter, Catalyst (release): first frame ~1.05–1.15ms (of which ~0.7ms is cold CoreText layout of 10 texts), one tap ~0.12ms.
-- Hot reload: ~120ms from saving a file to the device running the new version (file event latency and ~60ms of development
-  bundling included); applying a hot update takes 0.2–0.5ms on the engine thread.
+- Hot reload: ~300ms from saving a file to the device running the new version (file event latency, 200ms for the save's
+  other files (`nsh-cli` `debounce.rs`) and ~60ms of development bundling included); applying a hot update takes 0.2–0.5ms on the engine thread.
 - gallery Photos list (`examples/gallery/Bench.tsx`, debug, headless): first frame 653 ops / 224 nodes, ~2.7ms (list bind
   rounds included).
 - Paced list binds (`Bench.tsx` scrolled 3000 pt, release, headless, three runs): the first commit binds the viewport,

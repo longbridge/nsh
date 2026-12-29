@@ -579,35 +579,11 @@ impl RustApp {
     /// Waits until `stop` returns true (or the user stops the command);
     /// a change to the app's Rust code ends it with [`Restart`] (a Rust
     /// app's `nsh run`: `nsh` builds the app again and runs it anew).
-    pub(crate) fn watch(
-        &self,
-        mut stop: impl FnMut() -> anyhow::Result<bool>,
-    ) -> anyhow::Result<()> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if let Ok(event) = event {
-                    let _ = tx.send(event);
-                }
-            })?;
-        self.watch_with(&mut watcher)?;
-        loop {
-            if ui::stop_requested() || stop()? {
-                return Ok(());
-            }
-            let Ok(event) = rx.recv_timeout(std::time::Duration::from_millis(200)) else {
-                continue;
-            };
-            // Reads (inotify reports them) change nothing.
-            if !matches!(event.kind, notify::EventKind::Access(_))
-                && event
-                    .paths
-                    .iter()
-                    .any(|p| self.is_rust(p) && !self.in_watch_ignore(p))
-            {
-                return Err(Restart.into());
-            }
+    pub(crate) fn watch(&self, stop: impl FnMut() -> anyhow::Result<bool>) -> anyhow::Result<()> {
+        if self.wait_for_change(stop)? {
+            return Err(Restart.into());
         }
+        Ok(())
     }
 
     /// The Android runtime of the app: the prebuilt runtime's `classes.dex`

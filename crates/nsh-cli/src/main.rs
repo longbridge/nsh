@@ -13,6 +13,7 @@ mod cdp;
 mod check;
 mod compat;
 mod component;
+mod debounce;
 mod dev;
 mod dev_port;
 mod elf;

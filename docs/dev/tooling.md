@@ -1347,9 +1347,11 @@ program that describes them, builds the hosts and runners with them, and does ev
   dev-dependencies: `RustApp::watched`): a change to their `.rs` files, `Cargo.toml` or `assets/` ends the session
   with `rust_app::Restart` (the hosts it started are stopped with it), and the command starts again in the same
   process (`main.rs` `run`): the app is described again, the hosts are built again and start anew; JS and TSX edits
-  stay hot. A Rust change saved within the watcher's debounce after a TSX one (a checkout, a formatter) restarts too,
-  without building the TSX first: the new session builds it against the sets described anew
-  (`dev::rust_changed_until`). After a restart a failing build reports the error and waits for the next change
+  stay hot. The watch loops act once the changes pause (`debounce::Changes`): 200 ms without one for TSX, assets and
+  configuration, 1 s for Rust code, whose build is slow and may restart the app, and at most ten times that when they
+  never pause. Events queued while a build blocks the loop are read together, so they make one more build. A TSX
+  change that waits together with a Rust one is not built first: the session that starts with the new Rust code builds it
+  against the sets described anew, or the running one does when that Rust code fails to build. After a restart a failing build reports the error and waits for the next change
   (`RustApp::wait_after`).
   While a host that asks before reloading is connected (`HostInfo::reload_prompt`, `DevServer::prompting_clients`),
   a Rust change does not end the session: `DevSession::rust_changed` builds what the next one runs
