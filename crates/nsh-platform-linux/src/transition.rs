@@ -494,7 +494,7 @@ impl Removals {
         let found = self.look_up(view);
         #[cfg(test)]
         assert!(
-            found == dying_ancestor(view),
+            found == walked_to_dying(view),
             "it remembers what is no more"
         );
         found
@@ -504,15 +504,14 @@ impl Removals {
     #[inline(never)]
     fn look_up(&self, view: &NshView) -> Option<NshView> {
         let clear = self.clear.get();
-        let found = view.find_around(|v| {
-            let s = v.state();
+        let found = view.find_around(|s| {
             let number = s.leaves_with.get();
             if number == clear {
                 return ControlFlow::Break(false);
             }
             #[cfg(test)]
             self.looked.set(self.looked.get() + 1);
-            if animates_out(&s) {
+            if animates_out(s) {
                 return ControlFlow::Break(true);
             }
             if !leaves(number) {
@@ -522,12 +521,11 @@ impl Removals {
         });
         if found.is_some() {
             // Those on the way are not clear.
-            view.find_around(|v| {
-                let s = v.state();
+            view.find_around(|s| {
                 if s.leaves_with.get() == clear {
                     s.leaves_with.set(0);
                 }
-                if animates_out(&s) {
+                if animates_out(s) {
                     ControlFlow::Break(true)
                 } else {
                     ControlFlow::Continue(())
@@ -731,13 +729,30 @@ fn ancestor_dying(view: &NshView) -> bool {
 
 /// The nearest view around `view` whose removal animates.
 fn dying_ancestor(view: &NshView) -> Option<NshView> {
-    view.find_around(|v| {
-        if dying(v) {
+    let found = view.find_around(|s| {
+        if animates_out(s) {
             ControlFlow::Break(true)
         } else {
             ControlFlow::Continue(())
         }
-    })
+    });
+    #[cfg(test)]
+    assert!(found == walked_to_dying(view), "the way up is another");
+    found
+}
+
+/// What [`dying_ancestor`] must find, each step with a reference of its own:
+/// what the look-ups are compared with takes no part of their way.
+#[cfg(test)]
+fn walked_to_dying(view: &NshView) -> Option<NshView> {
+    let mut parent = view.parent_view();
+    while let Some(p) = parent {
+        if dying(&p) {
+            return Some(p);
+        }
+        parent = p.parent_view();
+    }
+    None
 }
 
 /// One frame (`now` in ms, the frame clock's) of `view`'s animations: what
@@ -1486,7 +1501,18 @@ mod tests {
             for case in 0..4 {
                 let surface = self::surface();
                 panel_to_remove(&surface);
-                @PUTX@
+                let put = |id, parent| {
+                    let create = MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    };
+                    let insert = MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    };
+                    [create, insert]
+                };
                 // The root of 20 is another one in the last case.
                 let mut items = vec![MountItem::Create {
                     id: 30,
@@ -1520,6 +1546,84 @@ mod tests {
                 items.push(MountItem::Delete { id: 23 });
                 batch(&surface, &items);
                 assert!(has_parent(&speck), "{case}");
+            }
+        });
+    }
+
+    /// A view removed with the one around it leaves with that one from its first
+    /// frame on: nothing of its own removal shows in it, then or once both are
+    /// back, and an animation it had goes on.
+    #[test]
+    fn a_view_that_leaves_with_another_is_whole_from_the_first_frame() {
+        crate::gtk_test::run(|| {
+            use nsh_core::{LayoutCurve, LayoutProperty, LayoutTransition};
+            for (property, own) in [
+                (LayoutProperty::Opacity, false),
+                (LayoutProperty::Scale, false),
+                (LayoutProperty::Opacity, true),
+                (LayoutProperty::Scale, true),
+            ] {
+                let surface = self::surface();
+                let [panel, card, _] = panel_to_remove(&surface);
+                let end = bounds(
+                    point(Points(40.0), Points(0.0)),
+                    size(Points(20.0), Points(20.0)),
+                );
+                if own {
+                    let slide = LayoutAnimation {
+                        update: Some(LayoutTransition::new(LayoutCurve::Linear, 1000.0)),
+                        ..Default::default()
+                    };
+                    let frame = MountItem::Frame { id: 11, frame: end };
+                    batch(&surface, &[MountItem::LayoutAnimation(slide), frame]);
+                    step(&surface, &card, 0.0);
+                    step(&surface, &card, 50.0);
+                    assert!(card.state().live.is_some());
+                }
+                let mut delete = LayoutTransition::new(LayoutCurve::Linear, 1000.0);
+                delete.property = property;
+                let leave = LayoutAnimation {
+                    delete: Some(delete),
+                    ..Default::default()
+                };
+                batch(
+                    &surface,
+                    &[
+                        MountItem::LayoutAnimation(leave),
+                        MountItem::Remove { id: 11 },
+                        MountItem::Remove { id: 10 },
+                    ],
+                );
+                let whole = |when: &str| {
+                    let s = card.state();
+                    let extra = s.live.as_ref().and_then(|l| l.extra());
+                    assert!(extra.is_none(), "{property:?} {own} {when}: {extra:?}");
+                    drop(s);
+                    assert!(
+                        !dying(&card) && opacity(&card) == 1.0,
+                        "{property:?} {own} {when}"
+                    );
+                };
+                for now in [100.0, 150.0, 400.0] {
+                    step(&surface, &card, now);
+                    step(&surface, &panel, now);
+                    whole("leaving");
+                    assert_eq!(card.state().live.is_some(), own, "{property:?}");
+                }
+                let back =
+                    [(11, 10), (10, nsh_core::ROOT_ID)].map(|(child, parent)| MountItem::Insert {
+                        parent,
+                        child,
+                        before: None,
+                    });
+                batch(&surface, &back);
+                whole("back");
+                step(&surface, &card, 2000.0);
+                whole("after its own");
+                assert!(card.state().live.is_none() && has_parent(&card));
+                if own {
+                    assert_eq!(card.state().frame, end);
+                }
             }
         });
     }

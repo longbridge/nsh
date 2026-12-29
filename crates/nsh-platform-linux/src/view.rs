@@ -1291,13 +1291,14 @@ impl NshView {
         self.parent_ptr() == parent.as_ptr().cast()
     }
 
-    /// The nearest view around it at which `f` breaks with true; none if it
-    /// breaks with false first. `f` must not change the tree: those in
-    /// [`crate::transition`] only read and set numbers in the state.
+    /// The nearest view around it at whose state `f` breaks with true; none
+    /// if it breaks with false first, or a widget of another kind is in
+    /// between, as with [`Self::parent_view`]. `f` must not change the tree: it
+    /// only gets the state of each, and those in [`crate::transition`] read it.
     #[inline]
     pub(crate) fn find_around(
         &self,
-        mut f: impl FnMut(&NshView) -> std::ops::ControlFlow<bool>,
+        mut f: impl FnMut(&ViewState) -> std::ops::ControlFlow<bool>,
     ) -> Option<NshView> {
         use std::ops::ControlFlow;
         let mut parent = self.parent_ptr();
@@ -1308,7 +1309,7 @@ impl NshView {
             let widget: glib::translate::Borrowed<gtk::Widget> =
                 unsafe { glib::translate::from_glib_borrow(parent) };
             let view = widget.downcast_ref::<NshView>()?;
-            match f(view) {
+            match f(&view.state()) {
                 ControlFlow::Continue(()) => parent = view.parent_ptr(),
                 ControlFlow::Break(found) => return found.then(|| view.clone()),
             }
