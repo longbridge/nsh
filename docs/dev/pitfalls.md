@@ -781,6 +781,12 @@ Things that were found the hard way. Read the section of the area you change bef
   So the removal of a new map goes in `Mounter.forget`, which both share. What is held outside those maps goes in
   `forgetViews` itself: the sticky cells a list finds by id, the root's listeners, the dialogs' touch trackers, the
   focus. The old page leaves the root with the new app's first views. `tests/stopped-app/run.py` checks these.
+- **Android, a view moved among its siblings**: `removeView` cancels the touch the view is under, at 0, 0. A card whose
+  `zIndex` rises as its drag starts lost the drag there. `Mounter.insert` moves a view under a finger with
+  `Box.moveChild`, which changes the order with `bringChildToFront` and keeps the view in the window. The other views
+  are removed and added again: `bringChildToFront` moves each sibling after the new place too, too much for a sort of a
+  long list. `attachViewToParent` is no way around it: it ends with `dispatchVisibilityAggregated` on the parent, which
+  shows the scroll bars of every scroll view in it.
 - **Android, shadows moved by fractions of a pixel**: Skia caches a shadow's blurred mask keyed on the subpixel part
   of its position, so a view moved by a fractional offset each frame blurs its shadows again every frame (on the GPU,
   each into a new render target, slow on PowerVR). `StackBox`'s push / pop slides move by whole pixels; going back to
