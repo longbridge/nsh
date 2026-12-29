@@ -9,13 +9,13 @@ use nsh_core::{
 };
 use nsh_platform_apple::{
     core_text::{
-        DeviceScale, TruncationGrowthCache, background_key, clamped_last_line, decoration_key,
-        ellipsis_key, ellipsis_reaching_past, ellipsis_token, fallback_system_font,
+        CutLine, DeviceScale, TruncationGrowthCache, background_key, clamped_last_line,
+        decoration_key, ellipsis_key, ellipsis_reaching_past, ellipsis_token, fallback_system_font,
         fallback_ui_font, fixed_line_tops, is_near_natural_line_height, line_ends_at_break,
         line_ends_paragraph, line_metrics, measure_last_line_deficit, paragraph_is_rtl,
         placed_line_ascent, reaches_past, segment_content_end, slant_fallbacks, starts_rtl,
-        strikethrough_key, strut_baseline, styled_face, trimmed_line_width, truncated_line_growth,
-        truncated_line_x, underline_key,
+        strikethrough_key, strut_baseline, styled_face, trailing_whitespace, trimmed_line_width,
+        truncated_line_growth, truncated_line_x, truncated_rest, underline_key,
     },
     generations::Generations,
 };
@@ -349,6 +349,8 @@ pub struct Prepared {
     string: CFRetained<CFMutableAttributedString>,
     /// String length in UTF-16 units.
     length: CFIndex,
+    /// How many of them are whitespace that ends the text.
+    trailing: CFIndex,
     max_lines: u32,
     ellipsize: EllipsizeMode,
     align: TextAlign,
@@ -1557,14 +1559,15 @@ impl Prepared {
                     &self.string,
                     &typesetter,
                     line.start,
+                    self.trailing,
                     self.ellipsize,
                     index,
                     width,
                 )
             } else {
-                rest.truncated_line(width, kind, Some(&token))
+                truncated_rest(&typesetter, &rest, self.trailing, width, kind, &token)
             };
-            let Some(shown) = shown else {
+            let Some((shown, _)) = shown else {
                 return (0.0, 0.0);
             };
             truncated_line_growth(&self.framesetter, &self.string, &set, &shown, cache)
@@ -1575,12 +1578,13 @@ impl Prepared {
     /// standing for the text after it ([`clamped_last_line`]): text without a
     /// hard break after `start` takes the original path; a cut line stops at a
     /// hard break before the next paragraph instead of joining it.
-    fn truncate(&self, range: CFRange, width: f64) -> Option<CFRetained<CTLine>> {
+    fn truncate(&self, range: CFRange, width: f64) -> Option<CutLine> {
         let (index, _) = self.ellipsis_attr_index(range.location);
         clamped_last_line(
             &self.string,
             &self.typesetter(),
             range.location,
+            self.trailing,
             self.ellipsize,
             index,
             width,
@@ -1691,6 +1695,7 @@ fn prepare_options(
         framesetter,
         typesetting: RefCell::default(),
         length: text.text.encode_utf16().count() as CFIndex,
+        trailing: trailing_whitespace(&text.text),
         string,
         max_lines: text.max_lines,
         ellipsize: text.ellipsize,
@@ -1833,7 +1838,7 @@ impl TextEngine for CoreTextEngine {
                 // it, the only text to need that.
                 EllipsizeMode::Tail => prepared
                     .truncate(range, width)
-                    .map(|line| trimmed_line_width(&line)),
+                    .map(|(line, _)| trimmed_line_width(&line)),
             }
         });
         if let Some(drawn) = drawn {
@@ -1964,7 +1969,7 @@ impl TextEngine for CoreTextEngine {
             // SAFETY: a valid line.
             let range = unsafe { last.line.string_range() };
             if range.location + range.length < prepared.length
-                && let Some(truncated) = prepared.truncate(range, width)
+                && let Some((truncated, _)) = prepared.truncate(range, width)
             {
                 let paragraph_rtl = paragraph_is_rtl(
                     prepared.writing_direction,
@@ -3702,7 +3707,7 @@ mod frame_measure {
                 size.width = size.width.max(rest + 1e-4).min(width);
             } else if segment_content_end(&p.string, last.start) >= last.end {
                 size.width = width;
-            } else if let Some(line) = p.truncate(
+            } else if let Some((line, _)) = p.truncate(
                 CFRange {
                     location: last.start,
                     length: last.end - last.start,

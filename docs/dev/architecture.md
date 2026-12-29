@@ -71,8 +71,9 @@ Input                        native gestures -> EngineControl::dispatch_event ->
   (`NumberFormat`, `DateTimeFormat`) and the `toLocaleString`s of numbers, BigInts and dates, which QuickJS lacks, are
   there too (`web/format/`): formatted in Rust for the common languages (limits in its module doc), in `Environment::locale` by
   default (the platform's region format: `NSLocale.currentLocale`, `Locale.getDefault()`), local time `Date`'s,
-  named as the zone the C library computes it in (`TZ`, `/etc/localtime`; on Windows and Android as the platform
-  reports it, `LocaleSettings::time_zone`, `localeSettings().timeZone`).
+  named by the system setting on Windows (`TimeZone::windows`), the browser on the web, or the C library
+  (`TZ`, `/etc/localtime`). When the name is unavailable, `Intl` consults `LocaleSettings::time_zone` (as on Android).
+  An explicitly requested IANA zone uses the app's bundled rules and names when present, even for the local zone.
 - **Time**: an engine runs on a `nsh_core::time::Clock` (`EngineConfig::clock`), its thread's while it runs
   (`Clock::enter`): JS's timers, Rust tasks' timers, throttled scroll events, mouse moves and the frames' time read it
   through `nsh_core::time::now()`, `Intl` and `Date` through `unix_ms()`. The system's clock is the default. A manual
