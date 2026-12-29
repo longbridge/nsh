@@ -401,24 +401,39 @@ fn handled(kind: &str) -> bool {
 /// Sets the application that opens `kind` now as its default, when it is not
 /// the one of the entry `file` and one lists that type itself: what opens the
 /// type it derives from (a zip archive, for the app's own documents) makes way
-/// for the app.
+/// for the app. What the user chose stays as it is.
 fn keep_default(kind: &str, file: &str) {
     let other = |app: &gio::AppInfo| app.id().is_some_and(|id| id != file);
     if !gio::AppInfo::recommended_for_type(kind).iter().any(other) {
         return;
     }
     if let Some(app) = default_app(kind) {
-        if app != file {
+        if app != file && !chosen(kind, &[&app, file]) {
             set_default(&app, kind);
         }
         return;
     }
     // Without xdg-utils, GIO is there to ask and to set it.
-    if let Some(app) = gio::AppInfo::default_for_type(kind, false).filter(other)
+    if let Some(app) = gio::AppInfo::default_for_type(kind, false)
+        && let Some(id) = app.id()
+        && id != file
+        && !chosen(kind, &[&id, file])
         && let Err(e) = app.set_as_default_for_type(kind)
     {
         log::warn!("nsh: cannot keep {kind} with its application: {e}");
     }
+}
+
+/// Whether the user's `mimeapps.list` names one of `apps` as a default for
+/// `kind`. Setting one replaces that list, with the applications that open
+/// `kind` once the first is gone.
+fn chosen(kind: &str, apps: &[&str]) -> bool {
+    let path = glib::user_config_dir().join("mimeapps.list");
+    let list = glib::KeyFile::new();
+    list.load_from_file(path, glib::KeyFileFlags::NONE).is_ok()
+        && list
+            .string_list("Default Applications", kind)
+            .is_ok_and(|ids| ids.iter().any(|id| apps.contains(&id.as_str())))
 }
 
 /// The entry of the desktop's default application for `kind` (`xdg-mime`).
@@ -1204,9 +1219,19 @@ mod tests {
     fn another_app_keeps_the_types_it_opens() {
         use std::os::unix::fs::PermissionsExt as _;
         const CHILD: &str = "NSH_LINKS_TEST";
+        // What the user chose: another application with a spare one, and this
+        // app, before it was removed.
+        const CHOSEN: &str = "\ntext/x-chosen=other.desktop;spare.desktop;\n\
+             text/x-reinstalled=com.example.app.desktop;\n";
         if std::env::var_os(CHILD).is_some() {
             let schemes = ["mine", "shared"].map(String::from);
-            let mime_types = ["text/x-mine", "text/x-shared"].map(String::from);
+            let mime_types = [
+                "text/x-mine",
+                "text/x-shared",
+                "text/x-chosen",
+                "text/x-reinstalled",
+            ]
+            .map(String::from);
             register("com.example.app", "App", &schemes, &mime_types);
             return;
         }
@@ -1222,6 +1247,12 @@ mod tests {
             let (bin, apps) = (dir.join("bin"), dir.join("system/applications"));
             std::fs::create_dir_all(&bin).unwrap();
             std::fs::create_dir_all(&apps).unwrap();
+            std::fs::create_dir_all(dir.join("config")).unwrap();
+            std::fs::write(
+                dir.join("config/mimeapps.list"),
+                format!("[Default Applications]{CHOSEN}"),
+            )
+            .unwrap();
             std::fs::write(
                 apps.join("other.desktop"),
                 "[Desktop Entry]\nType=Application\nName=Other\nExec=/bin/sh %U\n",
@@ -1230,6 +1261,7 @@ mod tests {
             std::fs::write(
                 apps.join("mimeinfo.cache"),
                 "[MIME Cache]\nx-scheme-handler/shared=other.desktop;\ntext/x-shared=other.desktop;\n\
+                 text/x-chosen=other.desktop;\ntext/x-reinstalled=other.desktop;\n\
                  text/x-packaged=other.desktop;com.example.app.desktop;\n",
             )
             .unwrap();
@@ -1272,7 +1304,7 @@ mod tests {
         let cache = ("update-desktop-database", "echo cache >> $LOG");
         let xdg_mime = (
             "xdg-mime",
-            "case $1$3 in query*shared) echo other.desktop;; default*) echo $* >> $LOG;; esac",
+            "case $1$3 in query*mine) ;; query*) echo other.desktop;; default*) echo $* >> $LOG;; esac",
         );
         let [log, _] = run(&[cache, xdg_mime], false);
         assert_eq!(
@@ -1297,6 +1329,7 @@ mod tests {
                 "{defaults}"
             );
         }
+        assert!(defaults.contains(CHOSEN), "{defaults}");
     }
 
     #[test]
