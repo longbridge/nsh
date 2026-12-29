@@ -774,8 +774,12 @@ impl Decor {
             }
             return;
         };
-        let [top, right, bottom, left] = b.widths.to_array().map(|w| w.0 as CGFloat);
-        let ring = outline::ring(local, radii, [top, right, bottom, left]);
+        let widths = b.widths.to_array().map(|w| w.0 as CGFloat);
+        let ring = if radii.is_zero() {
+            outline::bars(local, widths)
+        } else {
+            outline::ring(local, radii, widths)
+        };
         let same_color = b.colors.iter().all(|&c| c == b.colors[0]);
         let count = if same_color && b.style == BorderStyle::Solid {
             1
@@ -793,7 +797,6 @@ impl Decor {
             self.ring.push(r);
         }
         let (w, h) = (local.size.width, local.size.height);
-        let widths = [top, right, bottom, left];
         let solid = b.style == BorderStyle::Solid;
         for (i, r) in self.ring.iter().enumerate() {
             r.setZPosition(if behind { BORDER_BEHIND } else { IN_FRONT });
