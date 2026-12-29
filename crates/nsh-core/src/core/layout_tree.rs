@@ -1613,6 +1613,40 @@ impl<C> LayoutTree<C> {
         self.nodes[key(node)].reads_parent.width
     }
 
+    /// The margin of the box of `node`, a view in a line of text, in that
+    /// text's content `width`: on whole device pixels (`ratio` of them per
+    /// point), so that what its line keeps for it is where it is placed. An
+    /// `auto` one is none, as an `inline-block`'s.
+    pub(crate) fn inline_margin(
+        &self,
+        node: NodeId,
+        width: Option<f32>,
+        ratio: Size<f32>,
+    ) -> Rect<f32> {
+        if self.displays_none(node) {
+            return Rect::zero();
+        }
+        let style = &self.nodes[key(self.laid_out(node))].style;
+        if let Some(grid) = self.grid() {
+            return terminal_layout::inline_margin(grid, style, width);
+        }
+        let margin = style.margin.resolve_or_zero(width, |_, _| 0.0);
+        let round = super::text_measure::round;
+        Rect {
+            left: round(margin.left, ratio.width),
+            right: round(margin.right, ratio.width),
+            top: round(margin.top, ratio.height),
+            bottom: round(margin.bottom, ratio.height),
+        }
+    }
+
+    /// Keeps `margin` ([`Self::inline_margin`]) as that of `node`'s last
+    /// layout, in place of what laying it out as a root made of it.
+    pub(crate) fn set_inline_margin(&mut self, node: NodeId, margin: Rect<f32>) {
+        let layout = *self.unrounded_layout(node);
+        self.set_unrounded(node, Layout { margin, ..layout });
+    }
+
     /// Whether the maximum width of the box of `node` is a percentage that
     /// keeps it in the width around it.
     pub(crate) fn has_percent_maximum(&self, node: NodeId) -> bool {
