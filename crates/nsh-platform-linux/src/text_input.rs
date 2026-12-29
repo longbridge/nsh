@@ -3570,7 +3570,13 @@ mod tests {
                 ("one \u{4e2d}\u{6587}\n\u{4e2d}\u{6587} two\n\u{4e2d}", 3),
                 ("one\n\u{4e2d}\n", 3),
             ];
+            // The box Pango draws for a character no font has sits a pixel lower
+            // than the font's text, with or without a line height.
+            let chinese = has_chinese_font();
             for (text, count) in cases {
+                if !chinese && !text.is_ascii() {
+                    continue;
+                }
                 for low in [15.0, 15.5] {
                     let height = low * count as f32;
                     let set = |style: &mut ResolvedTextStyle| style.line_height = Points(low);
