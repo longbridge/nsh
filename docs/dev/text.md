@@ -410,7 +410,8 @@
 - **Inline attachments**: any other element inside a `<Text>` (also inside its spans) is an attachment: laid out as its own
   layout root in the text's content width (`update_attachments`, `attachment_space`), as CSS lays out an `inline-block`
   in its containing block: its percentages are of that width, it shrinks to fit it (its own max-content width when
-  narrower, its min-content width at least) and takes its content's height. Views that only wrap one the app made are
+  narrower, its min-content width at least) and takes its content's height. Its placeholder includes both horizontal margins.
+  The view starts after the left margin and keeps its border-box width. Views that only wrap one the app made are
   as wide as that one: a render's placeholder, JS's holder in it, and a component's own box that passes its position on
   (`Element::__pass_position`: the view that takes the press on `TextView`'s images). There the app's view counts
   (`Core::attachment_content`): its percentages are of the text's width (`LayoutTree::fix_percentages`), and its

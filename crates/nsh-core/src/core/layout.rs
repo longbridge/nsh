@@ -1648,9 +1648,13 @@ impl<M: TextEngine> Core<M> {
             let Some(l) = self.nodes[a as usize].layout else {
                 continue;
             };
-            let size = self.rounded_layout(l).size;
+            let attached_box = self.rounded_layout(l);
+            let size = attached_box.size;
             let (x, y) = match points.get(i).copied().flatten() {
-                Some(p) => (content.origin.x.0 + p.x.0, content.origin.y.0 + p.y.0),
+                Some(p) => (
+                    content.origin.x.0 + p.x.0 + attached_box.margin.left,
+                    content.origin.y.0 + p.y.0,
+                ),
                 // Far away, like unbound list cells.
                 None => (-100_000.0, 0.0),
             };

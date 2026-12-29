@@ -3634,6 +3634,74 @@ fn an_attachment_sized_by_a_text_sized_by_it_settles() {
 /// narrower than it keeps its own size. A narrower text lays them out
 /// again.
 #[test]
+fn inline_attachment_reserves_both_margins_and_starts_after_the_left_one() {
+    let mut c = core();
+    let mut ops = text_block(2, "");
+    ops.extend(styled_view(
+        4,
+        2,
+        &[
+            ("width", StyleValue::Number(40.0)),
+            ("height", StyleValue::Number(12.0)),
+            ("marginLeft", StyleValue::Number(6.0)),
+            ("marginRight", StyleValue::Number(10.0)),
+        ],
+    ));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    let text = text_item(&batch).unwrap();
+    assert_eq!(text.attachments[0].width, Points(56.0));
+    let frame = frame_of(&batch, 4).unwrap();
+    assert_eq!(frame.origin.x, Points(6.0));
+    assert_eq!(frame.size.width, Points(40.0));
+
+    // The placeholder stays the same width, but the view moves.
+    apply(
+        &mut c,
+        vec![style_op(
+            4,
+            &[
+                ("width", StyleValue::Number(40.0)),
+                ("height", StyleValue::Number(12.0)),
+                ("marginLeft", StyleValue::Number(10.0)),
+                ("marginRight", StyleValue::Number(6.0)),
+            ],
+        )],
+    );
+    assert_eq!(
+        frame_of(&c.commit().unwrap(), 4).unwrap().origin.x,
+        Points(10.0)
+    );
+}
+
+#[test]
+fn an_auto_width_attachment_resolves_margins_in_the_text_width() {
+    let mut c = core();
+    let mut ops = text_block(2, "");
+    ops.push(style_op(2, &[("width", StyleValue::Number(200.0))]));
+    ops.extend(styled_view(
+        4,
+        2,
+        &[("marginHorizontal", StyleValue::Str("10%"))],
+    ));
+    ops.extend(styled_view(
+        5,
+        4,
+        &[
+            ("width", StyleValue::Number(40.0)),
+            ("height", StyleValue::Number(12.0)),
+        ],
+    ));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        text_item(&batch).unwrap().attachments[0].width,
+        Points(80.0)
+    );
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x, Points(20.0));
+}
+
+#[test]
 fn attachments_are_laid_out_in_their_texts_width() {
     let mut c = core();
     let raw = |id, text: &str| Op::CreateText {

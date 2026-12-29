@@ -418,7 +418,7 @@ impl<M: TextEngine> Core<M> {
         );
         let mut attached = Vec::new();
         self.attachments_of(key, &mut attached);
-        let inserted = self.update_attachments(key, &attached);
+        let needs_placement = self.update_attachments(key, &attached);
         let in_line = self.attachments_in_line(&attached);
         let mut parts = TextAttachments {
             alignments: crate::AttachmentAlignments::default(),
@@ -460,18 +460,18 @@ impl<M: TextEngine> Core<M> {
             cx.laid_out = None;
         }
         if *cx.text == text && cx.alignments == alignments && cx.options == options {
-            if inserted {
-                // New attachment views: placed with the next final layout.
+            if needs_placement {
+                // A new view, or a different inset in the same space.
                 cx.laid_out = None;
             }
-            return inserted || pretty_changed;
+            return needs_placement || pretty_changed;
         }
         if !cx.text.same_copy(&text) {
             self.selected_texts_changed(key);
         }
         let cx = self.text_cx(layout);
         if !cx.text.metadata_eq(&text)
-            && !inserted
+            && !needs_placement
             && cx.alignments == alignments
             && cx.options == options
             && cx.text.rendering_eq(&text)
@@ -484,7 +484,7 @@ impl<M: TextEngine> Core<M> {
         // from the text: its typesetting, measurements and final layout all
         // stand; the new text is mounted with the layout drawn (a text
         // shrunk to fit has a layout of its own text, made again).
-        if !inserted
+        if !needs_placement
             && cx.alignments == alignments
             && cx.options == options
             && colors_at_draw
@@ -727,7 +727,7 @@ impl<M: TextEngine> Core<M> {
                 // An attachment, laid out by `update_attachments`.
                 _ => {
                     if let Some(l) = child.layout {
-                        let size = self.rounded_layout(l).size;
+                        let box_layout = self.rounded_layout(l);
                         let in_line = parts.in_line.next().expect("attachment of the text");
                         debug_assert_eq!(in_line.key, c);
                         if in_line.baseline.is_some() {
@@ -763,7 +763,11 @@ impl<M: TextEngine> Core<M> {
                         };
                         parts.alignments.push(
                             out,
-                            crate::geometry::size_pt(size.width, size.height),
+                            crate::geometry::size_pt(
+                                (box_layout.size.width + box_layout.margin.horizontal_axis_sum())
+                                    .max(0.0),
+                                box_layout.size.height,
+                            ),
                             align,
                             style,
                         );
@@ -947,8 +951,8 @@ impl<M: TextEngine> Core<M> {
 
     /// Lays out `keys`, the attachments of text block `key` (each a layout
     /// root in the block's width, [`attachment_space`]), and keeps their
-    /// native views inside the block's. Returns true if views were inserted
-    /// (they need placing).
+    /// native views inside the block's. Returns true if a view needs placing even
+    /// when its placeholder did not change size.
     fn update_attachments(&mut self, key: Key, keys: &[Key]) -> bool {
         let block = &self.nodes[key as usize];
         if keys.is_empty() && block.rare().attached.is_empty() {
@@ -962,7 +966,7 @@ impl<M: TextEngine> Core<M> {
             .as_deref_mut()
             .map(|r| std::mem::take(&mut r.attached))
             .unwrap_or_default();
-        let mut inserted = false;
+        let mut needs_placement = false;
         for &a in keys {
             let id = self.nodes[a as usize].id;
             let new = !old.contains(&id);
@@ -973,12 +977,25 @@ impl<M: TextEngine> Core<M> {
                     child: id,
                     before: None,
                 });
-                inserted = true;
+                needs_placement = true;
             }
             let layout = self.nodes[a as usize].layout.expect("attachment layout");
             let dirty = self.layout.dirty(layout);
             if dirty {
+                let before = self.layout.unrounded_layout(layout).margin;
                 self.layout_attachment(a, layout, width);
+                let after = self.layout.unrounded_layout(layout).margin;
+                needs_placement |= before.left != after.left;
+                // A text sized by its attachment may have room to grow. Its
+                // old width would take a new margin out of the view itself.
+                if before.horizontal_axis_sum() != after.horizontal_axis_sum()
+                    && width.is_some()
+                    && let Some(l) = block_layout
+                    && self.layout.style(l).size.width.is_auto()
+                {
+                    self.text_cx(l).attachment_width = None;
+                    self.layout_attachment(a, layout, None);
+                }
             }
             if created && (dirty || new) {
                 // Its own frame follows the text; its subtree's now.
@@ -1003,7 +1020,7 @@ impl<M: TextEngine> Core<M> {
             (false, true) => self.attachment_blocks.retain(|&k| k != key),
             _ => {}
         }
-        inserted
+        needs_placement
     }
 
     /// Lays out the attachments of text block `key` again in `width`, its
@@ -1045,11 +1062,11 @@ impl<M: TextEngine> Core<M> {
             let Some(layout) = self.nodes[a as usize].layout else {
                 continue;
             };
-            let placed = |l: &taffy::Layout| (l.location, l.size);
+            let placed = |l: &taffy::Layout| (l.location, l.size, l.margin.horizontal_axis_sum());
             let before = placed(self.layout.unrounded_layout(layout));
             let shares = self.layout_attachment(a, layout, Some(width));
             let now = placed(self.layout.unrounded_layout(layout));
-            let size = |(at, size)| rounded_size(at, size, ratio);
+            let size = |(at, size, margin)| (rounded_size(at, size, ratio), margin);
             if now != before && size(now) != size(before) {
                 resized = true;
             } else if shares && self.layout.stale(layout) {
@@ -1129,13 +1146,8 @@ impl<M: TextEngine> Core<M> {
             self.layout_root(layout, attachment_space(None));
             let laid_width = self.layout.unrounded_layout(layout).size.width;
             let style = self.layout.style(layout);
-            let available_w = width.map(|w| {
-                let margin_x = style
-                    .margin
-                    .resolve_or_zero(width, |_, _| 0.0)
-                    .horizontal_axis_sum();
-                (w - margin_x).max(0.0)
-            });
+            let margin = style.margin.resolve_or_zero(width, |_, _| 0.0);
+            let available_w = width.map(|w| (w - margin.horizontal_axis_sum()).max(0.0));
             if let Some(max_w) = max_w {
                 let content_inset = if style.box_sizing == taffy::BoxSizing::ContentBox {
                     (style.padding.resolve_or_zero(width, |_, _| 0.0)
@@ -1157,6 +1169,13 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             if available_w.is_none_or(|w| laid_width <= w) {
+                // Max-content layout had no width to resolve percentages against.
+                let mut laid = *self.layout.unrounded_layout(layout);
+                if (laid.margin.left, laid.margin.right) != (margin.left, margin.right) {
+                    laid.margin.left = margin.left;
+                    laid.margin.right = margin.right;
+                    self.layout.set_unrounded(layout, laid);
+                }
                 return;
             }
         }
