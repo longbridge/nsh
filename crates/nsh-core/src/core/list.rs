@@ -1228,12 +1228,11 @@ impl ListState {
         self.pin = None;
         // A page that comes in before the first row while as many rows go
         // elsewhere keeps the count: still a page to `onLoadMoreAtStart`.
-        if self.load_more_at_start == Some(diff.new_len) {
-            let mut first = None;
-            diff.for_each_source(|from, _| _ = first.get_or_insert(from));
-            if first == Some(None) {
-                self.load_more_at_start = None;
-            }
+        if self.loads_at_start
+            && self.load_more_at_start == Some(diff.new_len)
+            && diff.first_row_is_new()
+        {
+            self.load_more_at_start = None;
         }
         self.reorder_sparse(diff);
     }
@@ -4063,6 +4062,7 @@ mod tests {
     #[test]
     fn load_more_at_start_fires_for_a_page_that_keeps_the_count() {
         let mut l = list(100, 50.0, 400.0);
+        l.loads_at_start = true;
         let mut binds = Vec::new();
         l.update_window(&mut binds);
         l.reported(2000.0, 0);
@@ -4073,7 +4073,11 @@ mod tests {
         // at the end, and the list is still near its start.
         let old: Vec<u64> = (0..100).collect();
         let page: Vec<u64> = [100, 101].into_iter().chain(0..98).collect();
-        l.reorder(&ListDiff::new(&old, &page).unwrap());
+        let diff = ListDiff::of_keys(old.into(), page.clone().into()).unwrap();
+        l.reorder(&diff);
+        // Keyed lists pair no rows until asked, and the page is told apart
+        // without pairing them all.
+        assert!(diff.is_lazy());
         assert_eq!(l.offset, 200.0);
         assert!(l.update_window(&mut binds).start);
         assert!(!l.update_window(&mut binds).start);
@@ -4081,7 +4085,7 @@ mod tests {
         let mut moved = page.clone();
         let row = moved.remove(50);
         moved.insert(0, row);
-        l.reorder(&ListDiff::new(&page, &moved).unwrap());
+        l.reorder(&ListDiff::of_keys(page.into(), moved.into()).unwrap());
         assert!(!l.update_window(&mut binds).start);
     }
 

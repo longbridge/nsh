@@ -251,6 +251,28 @@ impl ListDiff {
         }
     }
 
+    /// Whether the first new row was not among the old ones. It asks about
+    /// that one row only: a diff of keys stays unpaired.
+    pub(crate) fn first_row_is_new(&self) -> bool {
+        match &self.matched {
+            Some(Pairing::Matched(m)) if m.start == 0 && self.new_len > m.end => {
+                match (m.sources.get(), &m.keys) {
+                    (Some(sources), _) => sources.first() == Some(&NONE),
+                    (None, Some((old, new))) => {
+                        !old[..old.len() - m.end as usize].contains(&new[0])
+                    }
+                    (None, None) => false,
+                }
+            }
+            Some(Pairing::Matched(_)) => false,
+            // Only the live rows are paired: any other reads as new.
+            Some(Pairing::Sparse(pairs)) => {
+                self.new_len > 0 && pairs.iter().all(|&(_, to)| to != 0)
+            }
+            None => matches!(self.runs().first(), Some(DiffRun::Inserted { .. })),
+        }
+    }
+
     /// The new rows in order, as runs of rows kept, moved or inserted.
     pub fn runs(&self) -> &[DiffRun] {
         self.runs.get_or_init(|| {
@@ -1131,6 +1153,12 @@ mod tests {
             };
             let olds: Vec<u32> = (0..old.len() as u32 + 2).collect();
             assert!(lazy.is_lazy());
+            let first = !new.is_empty() && !full.new_indices().contains(&Some(0));
+            assert_eq!(lazy.first_row_is_new(), first, "{old:?} {new:?}");
+            assert!(lazy.is_lazy());
+            assert_eq!(full.first_row_is_new(), first, "{old:?} {new:?}");
+            let runs = ListDiff::of_runs(full.old_len, full.new_len, full.runs().to_vec());
+            assert_eq!(runs.first_row_is_new(), first, "{old:?} {new:?}");
             let sparse = lazy.new_indices_of(&olds);
             assert!(lazy.is_lazy());
             assert_eq!(sparse, full.new_indices_of(&olds), "{old:?} {new:?}");
@@ -1395,6 +1423,8 @@ mod tests {
     fn sparse_pairing_answers_lookup_stayed_and_widening() {
         let sparse = ListDiff::from_sparse(100, 105, vec![(22, 27), (20, 25), (21, 26)]);
         assert!(sparse.is_lazy());
+        assert!(sparse.first_row_is_new());
+        assert!(!ListDiff::from_sparse(3, 3, vec![(2, 0)]).first_row_is_new());
         assert_eq!(sparse.as_trivial_splice(), None);
         assert_eq!(sparse.as_splice(), None);
         assert_eq!(
