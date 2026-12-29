@@ -2,11 +2,14 @@
 //! ticks it, drags and scroll offsets update it, and bound properties are
 //! written into the views' [`crate::view::ViewState::anim`].
 
-use std::ops::{Deref, DerefMut};
+use std::{
+    cell::RefCell,
+    ops::{Deref, DerefMut},
+};
 
 use nsh_core::{Points, animation::Animator, geometry::Point, scroll::MovedBars};
 
-use crate::mount::Mounter;
+use crate::{mount::Mounter, view::NshView};
 
 /// The surface's [`Animator`], writing into this backend's views.
 #[derive(Default)]
@@ -57,9 +60,21 @@ impl UiAnimation {
     }
 
     /// Writes every dirty bound property's current value into its view;
-    /// `bars` gets the views it moves that hold scroll views.
-    pub(crate) fn write(&mut self, mounter: &Mounter, bars: &mut MovedBars) {
-        let has_bars = mounter.has_bars;
+    /// `bars` gets the views it moves that hold scroll views, each once in
+    /// `round` ([`crate::surface::Surface::bars_round`]).
+    pub(crate) fn write(&mut self, mounter: &Mounter, bars: &RefCell<MovedBars>, round: u32) {
+        if mounter.has_bars {
+            self.write_views(mounter, |view| {
+                if view.scroll_count() > 0 && view.enters_round(round) {
+                    bars.borrow_mut().bound_moved(view.id());
+                }
+            });
+        } else {
+            self.write_views(mounter, |_| ());
+        }
+    }
+
+    fn write_views(&mut self, mounter: &Mounter, mut was_moved: impl FnMut(&NshView)) {
         self.0.write_dirty(
             |id| mounter.views.get(&id),
             |view, values, canvas| {
@@ -73,9 +88,7 @@ impl UiAnimation {
                 match moved {
                     Some(true) => {
                         view.moved();
-                        if has_bars && view.scroll_count() > 0 {
-                            bars.bound_moved(view.id());
-                        }
+                        was_moved(view);
                     }
                     Some(false) => view.changed(),
                     None => {}

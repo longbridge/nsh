@@ -256,6 +256,9 @@ pub(crate) struct Surface {
     pub(crate) mounter: RefCell<Mounter>,
     /// The views whose scroll views' built-in bars are to be placed again.
     pub(crate) moved_bars: RefCell<nsh_core::scroll::MovedBars>,
+    /// Counts up when the views bound values move are to be told to
+    /// `moved_bars` again: in between, each is told once, not in every frame.
+    pub(crate) bars_round: Cell<u32>,
     /// The native animation graph.
     pub(crate) anim: RefCell<UiAnimation>,
     /// Stacks, screens and modals.
@@ -461,6 +464,7 @@ impl Surface {
             root: root.clone(),
             mounter: RefCell::new(Mounter::new(root.clone())),
             moved_bars: RefCell::default(),
+            bars_round: Cell::new(1),
             anim: RefCell::new(UiAnimation::default()),
             nav: RefCell::default(),
             windows: RefCell::default(),
@@ -1312,7 +1316,8 @@ impl Surface {
     pub(crate) fn write_animations(self: &Rc<Self>) {
         let (finished, moved) = {
             let mut anim = self.anim.borrow_mut();
-            anim.write(&self.mounter.borrow(), &mut self.moved_bars.borrow_mut());
+            let round = self.bars_round.get();
+            anim.write(&self.mounter.borrow(), &self.moved_bars, round);
             let mut moved = Vec::new();
             anim.write_components(
                 |id| crate::native::has_component(self, id) || crate::gpu::has(self, id),

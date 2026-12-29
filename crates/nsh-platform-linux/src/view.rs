@@ -553,7 +553,7 @@ impl ViewState {
         from.origin != to.origin || self.clips() || !self.resting_style().transform.ops().is_empty()
     }
 
-    fn size_at(&self, rest: bool) -> Size<Points> {
+    pub(crate) fn size_at(&self, rest: bool) -> Size<Points> {
         if rest {
             self.resting_frame().size
         } else {
@@ -563,7 +563,7 @@ impl ViewState {
 
     /// Where it goes in `parent`, and its zoom there and its transform, as
     /// shown or at `rest`. Matches `size_allocate` without waiting for it.
-    fn place_in(
+    pub(crate) fn place_in(
         &self,
         parent: &ViewState,
         rest: bool,
@@ -838,6 +838,10 @@ mod imp {
         /// notifications keep ancestor counts in sync on attach, reparent and
         /// detach.
         pub(crate) tracked_parent: glib::WeakRef<super::NshView>,
+        /// The node of the view it is in ([`super::NshView::parent_id`]).
+        pub(crate) parent_id: Cell<Option<NodeId>>,
+        /// See [`super::NshView::enters_round`].
+        pub(crate) bars_round: Cell<u32>,
         /// Cached screen-order children for `AccessibleImpl` traversal.
         pub(crate) reading_order: RefCell<Option<ReadingOrderCache>>,
     }
@@ -853,6 +857,8 @@ mod imp {
                 last_size: Cell::new((0, 0)),
                 scrolls: Cell::new(0),
                 tracked_parent: glib::WeakRef::new(),
+                parent_id: Cell::new(None),
+                bars_round: Cell::new(0),
                 reading_order: RefCell::new(None),
             }
         }
@@ -1661,8 +1667,22 @@ impl NshView {
         self.parent().and_then(|p| p.downcast::<NshView>().ok())
     }
 
+    /// Whether a bound value moves it for the first time in `round`
+    /// ([`crate::surface::Surface::bars_round`]).
+    #[inline]
+    pub(crate) fn enters_round(&self, round: u32) -> bool {
+        self.imp().bars_round.replace(round) != round
+    }
+
+    /// The node of [`NshView::parent_view`].
+    pub(crate) fn parent_id(&self) -> Option<NodeId> {
+        self.imp().parent_id.get()
+    }
+
     fn sync_parent_scrolls(&self) {
         let new_parent = self.parent_view();
+        let parent_id = new_parent.as_ref().map(NshView::id);
+        self.imp().parent_id.set(parent_id);
         let old_parent = self.imp().tracked_parent.upgrade();
         if old_parent == new_parent {
             return;
