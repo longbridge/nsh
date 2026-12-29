@@ -3731,6 +3731,78 @@ fn a_column_resize_the_system_cancels_restores_the_width_and_is_no_tap() {
         .unwrap();
 }
 
+/// A table whose app keeps the widths it reports and gives them back.
+#[component]
+fn WidthsGivenBack() -> impl IntoElement {
+    let width = signal(px(100.0));
+    let resizes = signal(0_u32);
+    view()
+        .child(
+            data_table()
+                .h(px(140.0))
+                .row_header(false)
+                .resizable_columns(true)
+                .columns(move || {
+                    let mut symbol = column("symbol");
+                    symbol.width = Some(width.get());
+                    symbol.fit_padding = Some(px(250.0));
+                    symbol.max_width = Some(px(200.0));
+                    vec![symbol, column("last")]
+                })
+                .row_count(Some(1))
+                .on_column_resize(move |event: &nsh_base::DataTableEvent| {
+                    if let nsh_base::DataTableEvent::ColumnResize(_, to) = event {
+                        width.set(*to);
+                        resizes.update(|n| *n += 1);
+                    }
+                }),
+        )
+        .child(text(move || {
+            format!("Width {} resizes {}", width.get().0, resizes.get())
+        }))
+}
+
+#[test]
+fn a_column_resize_goes_on_while_the_app_gives_the_width_back() {
+    let resize = |pointer: u32, last: TouchAction| {
+        let to = |x: f32| TouchAction::Move {
+            position: point(px(x), px(10.0)),
+        };
+        let down = TouchAction::Down {
+            target: "id:resize:symbol".into(),
+            position: Some(point(px(0.0), px(10.0))),
+        };
+        [
+            TouchPointer::new(pointer, vec![down, to(10.0)]),
+            TouchPointer::new(pointer, vec![to(40.0)]),
+            TouchPointer::new(pointer, vec![to(60.0), last]),
+        ]
+    };
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
+        WidthsGivenBack,
+    >()));
+    app.wait_for("id:resize:symbol").unwrap();
+
+    for step in resize(1, TouchAction::Up) {
+        app.touch(&[step]).unwrap();
+    }
+    app.wait_for("Width 160 resizes 3").unwrap();
+
+    // A drag the system takes puts back the width it started from.
+    for step in resize(2, TouchAction::Cancel) {
+        app.touch(&[step]).unwrap();
+    }
+    app.settle();
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.starts_with("Width 160 ")),
+        "{:?}",
+        app.screen().texts()
+    );
+}
+
 /// A table exposing its `menu_target()` across column changes.
 #[component]
 fn DynamicContextMenuTarget() -> impl IntoElement {

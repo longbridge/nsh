@@ -480,15 +480,18 @@ impl Dt {
                         .collect();
                     st.defs = defs;
                 }
-                // Cancel active column drags, resizes and pending double-press
-                // fits because their display/definition indexes belong to the
-                // previous column set.
+                // A moving column is held by its display index, which hiding or
+                // fixing a column changes too.
                 if dt.column_drag.get_untracked().is_some() {
                     dt.column_drag.set(None);
                 }
-                dt.resizing.borrow_mut().take();
-                dt.handle_tap.borrow_mut().take();
+                // A resize and the first tap of a double press hold a
+                // definition index, good while the keys are the same: an app
+                // that gives back the widths of `onColumnResize` edits
+                // `columns` at every step of the drag.
                 if keys_changed {
+                    dt.resizing.borrow_mut().take();
+                    dt.handle_tap.borrow_mut().take();
                     dt.columns_rev.update(|r| *r += 1);
                 }
                 dt.bump_layout();

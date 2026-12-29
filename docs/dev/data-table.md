@@ -84,6 +84,9 @@ from its position at grant, not the moving title. Both the drop line and the dro
 with the current scroll offset. Releasing the drag, cancelling it or changing `columns` clears `column_drag`
 and stops the timer.
 
+A resize goes on while `columns` keeps its keys, so an app can give back each width `onColumnResize` reports.
+A changed key sequence ends it, since `resizing` holds a definition index.
+
 Rows come from `RowWindow::following` (`window.rs`): the rows and columns in view and a few past each edge. The rows'
 and the scrolling columns' origins move by whole device pixels (`region`, `on_pixel`, `view.rs`). The rows and the
 scrolling columns are *slots* (`Slots`, `view.rs`): views made once and reused for the items the window brings into
