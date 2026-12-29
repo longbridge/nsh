@@ -3269,6 +3269,82 @@ mod tests {
         }
     }
 
+    /// The same with a batch for each: only the first looks up to the top.
+    #[test]
+    fn deletions_elsewhere_in_batches_of_their_own_do_not_look_up_the_tree() {
+        let _guard = detached_views_lock();
+        const ROWS: NodeId = 50;
+        const DEPTH: NodeId = 30;
+        let (surface, [panel, ..]) = panel_to_remove();
+        let put = |id, parent| {
+            let create = MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            };
+            let insert = MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            };
+            [create, insert]
+        };
+        let list = 100 + DEPTH - 1;
+        let mut items: Vec<_> = put(100, nsh_core::ROOT_ID).into();
+        items.extend((101..=list).flat_map(|id| put(id, id - 1)));
+        items.extend((0..ROWS).flat_map(|row| put(1000 + row, list)));
+        surface.apply(&MountBatch { items });
+        surface.apply(&fade_out(&[10]));
+        let before = surface.removals.looked.get();
+        for row in 0..ROWS {
+            surface.apply(&deletes(&[1000 + row]));
+        }
+        let looked = surface.removals.looked.get() - before;
+        assert!(
+            looked > 0 && looked <= (ROWS + DEPTH + 2) as usize,
+            "{looked}"
+        );
+        assert!(panel.has_parent());
+    }
+
+    /// The card and the panel around it animate out, and the card is taken out
+    /// at the end of the batch that puts the panel back.
+    /// What was found clear in it then is not once the card is in another view
+    /// that animates out.
+    #[test]
+    fn what_is_in_a_view_taken_out_is_looked_up_again() {
+        let _guard = detached_views_lock();
+        let (surface, [_, card, _]) = panel_to_remove();
+        let insert = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let items = [(20, nsh_core::ROOT_ID), (13, 12), (14, 12)].map(|(id, parent)| {
+            let create = MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            };
+            [create, insert(parent, id)]
+        });
+        surface.apply(&MountBatch {
+            items: items.concat(),
+        });
+        let last = surface.mounter.borrow().views[&14].clone();
+        surface.apply(&fade_out(&[20]));
+        surface.apply(&fade_out(&[11, 10]));
+        // The card is handed to the panel, which it leaves with from now on.
+        surface.frame(objc2_quartz_core::CACurrentMediaTime() + 0.01, 0.01, true);
+        assert!(card.has_parent());
+        surface.apply(&MountBatch {
+            items: vec![insert(nsh_core::ROOT_ID, 10), MountItem::Delete { id: 13 }],
+        });
+        assert!(!card.has_parent());
+        surface.apply(&MountBatch {
+            items: vec![insert(20, 11), MountItem::Delete { id: 14 }],
+        });
+        assert!(last.has_parent());
+    }
+
     /// Two views that animate out side by side each keep what was deleted in
     /// them, in whatever turn and over several batches.
     #[test]

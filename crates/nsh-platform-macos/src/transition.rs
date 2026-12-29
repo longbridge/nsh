@@ -407,6 +407,8 @@ pub(crate) struct Removals {
     /// have it too, or one of those above. It is another one, with [`CLEAR`],
     /// as soon as that may have changed for any of them.
     clear: Cell<u32>,
+    /// [`MOVES`] when that was last looked at.
+    moves: Cell<u32>,
     /// How many views were looked at for one that animates out.
     #[cfg(test)]
     pub(crate) looked: Cell<usize>,
@@ -414,6 +416,19 @@ pub(crate) struct Removals {
 
 /// The number of the views in [`Removals::gone`].
 const GONE: u32 = 1;
+
+thread_local! {
+    /// How many views that have a number went to another parent, by a batch
+    /// or by navigation, which moves views between batches. A view does not
+    /// know its surface, so it is one count for all.
+    static MOVES: Cell<u32> = const { Cell::new(0) };
+}
+
+/// A view that has a number is in another parent now ([`Removals::clear`]).
+#[inline(never)]
+pub(crate) fn moved_elsewhere() {
+    MOVES.set(MOVES.get().wrapping_add(1));
+}
 
 /// In each number of [`Removals::clear`], and in no other.
 const CLEAR: u32 = 1 << 31;
@@ -476,6 +491,9 @@ impl Removals {
         } else {
             dying_ancestor(&parent)
         };
+        if self.moves.replace(MOVES.get()) != MOVES.get() {
+            self.look_again();
+        }
         let found = if parent.state().leaves_with.get() == self.clear.get() {
             None
         } else {
@@ -664,9 +682,6 @@ fn leaving_with(numbers: &[u32], view: &NshView, views: &mut Vec<NshView>) {
 /// is taken out of them. `mounted`: whether the app still has a view.
 #[inline]
 pub(crate) fn end_batch(surface: &Rc<Surface>, mounted: impl Fn(&NshView) -> bool) {
-    if surface.removals.any() {
-        surface.removals.look_again();
-    }
     if surface.removals.batch.replace(false) {
         let removals = &surface.removals;
         removals
@@ -681,6 +696,8 @@ pub(crate) fn end_batch(surface: &Rc<Surface>, mounted: impl Fn(&NshView) -> boo
 /// Takes `views` out of the views they stayed in. Those in a view the app
 /// deleted too go with that one.
 fn take_out(surface: &Rc<Surface>, views: Vec<NshView>, mounted: impl Fn(&NshView) -> bool) {
+    // What is in them may be clear: they have no number left to tell so.
+    surface.removals.look_again();
     for view in views {
         view.state().leaves_with.set(0);
         if view.parent_view().is_some_and(|p| mounted(&p)) {

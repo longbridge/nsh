@@ -5428,8 +5428,13 @@ impl NshView {
             last: id,
             inside: true,
         });
-        if was.last != id && was.last != NodeId::MAX {
-            crate::access::moved();
+        if was.last != id {
+            if was.last != NodeId::MAX {
+                crate::access::moved();
+            }
+            if self.state().leaves_with.get() != 0 {
+                crate::transition::moved_elsewhere();
+            }
         }
     }
 
