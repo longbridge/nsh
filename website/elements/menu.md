@@ -702,9 +702,10 @@ what the row stands for:
 ```
 
 The preview is made when a finger goes down on the trigger, laid out at its own size out of sight, and shown as a
-picture of how it looks when the menu comes up; it goes once the menu closed. Data it starts loading as it is made can
-arrive while the finger is held. Until it is laid out the system lifts the trigger. Like `items`, `preview` is used on
-iOS only.
+picture that redraws when its content changes (rapid updates are throttled); a running animation shows its end state
+rather than moving frame by frame. It goes once the menu closed. Data it starts loading as it is made can arrive while
+the finger is held or after the menu is up. Until it is laid out the system lifts the trigger. Like `items`, `preview`
+is used on iOS only.
 
 ## Props
 

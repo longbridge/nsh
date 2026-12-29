@@ -2936,11 +2936,13 @@ pub struct ContextMenuProps {
     /// place of the trigger (a message's or a document's content, a
     /// conversation's last lines). Made when a finger goes down on the
     /// trigger and laid out at its own size out of sight, then shown as a
-    /// picture of how it looked when the menu opened; gone once the menu
-    /// closed. A press on it closes the menu and reports `onPreviewPress`.
-    /// Without it, or when it is not laid out yet, the trigger lifts. Not
-    /// used on the other platforms, nor for the secondary click's compact
-    /// menu, which has no preview.
+    /// picture that redraws when its content changes (throttled for rapid
+    /// updates, with running animations showing their end state rather than
+    /// moving frame by frame); gone once the menu closed. A press on it
+    /// closes the menu and reports `onPreviewPress`. Without it, or when it
+    /// is not laid out yet, the trigger lifts. Not used on the other
+    /// platforms, nor for the secondary click's compact menu, which has no
+    /// preview.
     pub preview: Prop<Option<Slot>>,
     /// The items, made on each opening.
     #[prop(lazy)]
