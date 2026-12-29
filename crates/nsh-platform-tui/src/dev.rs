@@ -11,7 +11,7 @@ use std::{
 
 use nsh_dev::{
     DevClient, DevEvent, HostInfo,
-    protocol::{BundleFormat, HostPlatform},
+    protocol::{BundleFormat, HostPlatform, shown_url},
 };
 use nsh_engine::{App, BYTECODE_VERSION, Bundle, HotUpdate, Limits, Policy};
 use ratatui_core::{
@@ -95,9 +95,7 @@ impl DevSession {
         host.tests = true;
         // It keeps no model in a development session (`nsh test --attach`).
         host.attach = false;
-        // Not its query, which may carry the server's token.
-        let address = url.split('?').next().unwrap_or_default();
-        log::info!("Connecting to {address}");
+        log::info!("Connecting to {}", shown_url(&url));
         let attach = sender.clone();
         let test_wake = wake.clone();
         let tester = nsh_testing::agent::Tester::new(move |model| {
