@@ -684,15 +684,13 @@ impl Filling {
                         Some(&c) => c,
                         None => self.add_named(key),
                     };
+                    // Two names of one row can read as the same field, so the
+                    // place may hold a cell. Cloning before the place is found
+                    // is faster than checking it for `clone_to_empty`.
+                    let cell = cell.clone();
                     match self.data.named[c].get_mut(r) {
-                        Some(place) => {
-                            // Two names of one row can read as the same field.
-                            if !matches!(place, Cell::Empty) {
-                                *place = Cell::Empty;
-                            }
-                            cell.clone_to_empty(place);
-                        }
-                        None => self.put_loose(r, ColumnId::named(c), cell.clone()),
+                        Some(place) => *place = cell,
+                        None => self.put_loose(r, ColumnId::named(c), cell),
                     }
                 }
             }
