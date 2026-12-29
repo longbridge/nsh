@@ -194,6 +194,23 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// An animated scroll the core asked for left `id` where it is, at
+    /// `offset`: what waits for it to land hears so. Once another animated
+    /// one is on its way, nothing waits for this one, and replaying that one
+    /// over `offset` would show the rows at its end before it is there.
+    pub fn scroll_unmoved(&mut self, id: NodeId, offset: Point<Points>, applied: u32) {
+        let Ok(key) = self.key(id) else { return };
+        let node = &self.nodes[key as usize];
+        let list = node.list.as_ref().map_or(&[][..], |list| list.pending());
+        let scroll = node.scroll.as_ref().map_or(&[][..], |s| &s.pending);
+        let replaced = list.iter().chain(scroll).any(|&(n, scroll)| {
+            n > applied && matches!(scroll, PendingScroll::To { animated: true, .. })
+        });
+        if !replaced {
+            self.set_scroll_offset(id, offset, applied);
+        }
+    }
+
     /// Handles a scroll key for `id`. Native desktops request vertical
     /// Home and End before moving; the core can expose the destination with
     /// its rows. For keys the platform already moved, a list follows End

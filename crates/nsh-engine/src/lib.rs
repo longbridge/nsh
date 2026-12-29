@@ -7480,7 +7480,7 @@ fn handle_in_app_points<M: TextEngine>(
             }
         }
         Message::ScrollUnmoved(id, offset, applied) => {
-            state.core.set_scroll_offset(id, offset, applied);
+            state.core.scroll_unmoved(id, offset, applied);
         }
         Message::KeyScrolled(id, key_move) => state.core.key_scrolled(id, key_move),
         Message::Kept(nodes) => state.core.set_kept(&nodes),

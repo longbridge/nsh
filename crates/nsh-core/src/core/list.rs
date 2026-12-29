@@ -1642,6 +1642,11 @@ impl ListState {
         replay_shown(reported, &self.pending)
     }
 
+    /// The scrolls issued that no report shows applied yet, by number.
+    pub(super) fn pending(&self) -> &[(u32, PendingScroll)] {
+        &self.pending
+    }
+
     /// No scroll the core issued (or uncommitted splice anchor) is waiting for
     /// the platform.
     pub(super) fn settled(&self) -> bool {

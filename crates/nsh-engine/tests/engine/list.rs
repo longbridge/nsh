@@ -1724,6 +1724,76 @@ mount(App);
     assert_eq!(platform(&mut app, 332.0).0, 1668.0);
 }
 
+/// A report that an animated scroll moved nothing says nothing of the one
+/// sent after it: the list does not take itself to be where that one goes,
+/// and ask for more rows, before it is there.
+#[test]
+fn a_list_does_not_run_ahead_of_a_scroll_sent_after_one_that_moved_nothing() {
+    use nsh_core::{Command, EventKind, EventPayload, geometry::point};
+
+    let mut app = Paced::start(
+        r#"
+import { List, Text, View, mount, signal } from "nsh";
+const rows = Array.from({ length: 200 }, (_, i) => i);
+const log = signal("");
+let list;
+function App() {
+  return <View style={{ flex: 1 }}>
+    <Text>{log()}</Text>
+    <View testID="both" onPress={() => {
+      list.scrollToIndex({ index: 0, animated: true });
+      list.scrollToEnd({ animated: true });
+    }} />
+    <List ref={r => (list = r)} testID="list" each={rows} estimatedItemSize={50} style={{ height: 400 }}
+          onLoadMore={() => log.update(s => s + "more ")}>
+      {() => <View style={{ height: 50 }} />}
+    </List>
+  </View>;
+}
+mount(App);
+"#,
+    );
+    app.settle(|_, _| {});
+    let id = |app: &Paced, name: &str| {
+        app.items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (list, both) = (id(&app, "list"), id(&app, "both"));
+    let control = app.engine.control();
+    let sent = app.items.len();
+    control.dispatch_event(both, EventKind::Press, EventPayload::None);
+    app.settle(|_, _| {});
+    let scrolls: Vec<f32> = app.items[sent..]
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::Command {
+                id,
+                command:
+                    Command::ScrollTo {
+                        y, animated: true, ..
+                    },
+            } if *id == list => Some(y.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(scrolls, [0.0, 9600.0]);
+    let texts = |app: &Paced| app.texts.values().cloned().collect::<Vec<_>>();
+    let before = texts(&app);
+    control.scroll_unmoved(list, point(px(0.0), px(0.0)), 1);
+    app.settle(|_, _| {});
+    assert_eq!(texts(&app), before);
+    control.scroll(list, point(px(0.0), px(9600.0)), 2);
+    app.settle(|_, _| {});
+    assert_ne!(texts(&app), before);
+}
+
 /// A component that takes an offset as reached when it asks for it hears
 /// where the platform stopped, though that is where the view was before.
 #[test]
