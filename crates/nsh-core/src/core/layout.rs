@@ -964,43 +964,60 @@ impl<M: TextEngine> Core<M> {
     /// `cull.rs`) are left to the layout, which may not need to prepare
     /// them.
     pub(super) fn prepare_new_texts(&mut self, roots: &[LayoutId]) {
-        let mut found = Vec::new();
+        let mut found: Vec<(LayoutId, Option<Points>)> = Vec::new();
         for &root in roots {
             self.layout.each_dirty_context(root, |node, cx| {
+                let hint_width = styled_content_width(self.layout.style(node)).map(Points);
                 if let LeafContext::Text(t) = cx
                     && t.prepared.is_none()
                     && t.laid_out.is_none()
                     && t.cache.is_none()
                     && !t.deferred
                     && !t.text.text.is_empty()
-                    && !styled_content_width(self.layout.style(node)).is_some_and(|width| {
-                        self.measure_cache
-                            .get(t.layout_hash, Some(Points(width)))
-                            .is_some()
-                    })
+                    && !hint_width
+                        .is_some_and(|w| self.measure_cache.get(t.layout_hash, Some(w)).is_some())
                 {
-                    found.push(node);
+                    found.push((node, hint_width));
                 }
             });
         }
         // Nested boundaries reach a text twice.
-        found.sort_unstable_by_key(|&node| u64::from(node));
-        found.dedup();
-        self.prepare_texts(found);
+        found.sort_unstable_by_key(|&(node, _)| u64::from(node));
+        found.dedup_by_key(|&mut (node, _)| node);
+        self.prepare_texts_with_widths(found);
     }
 
-    /// Prepares `found`, distinct text blocks about to be measured, as one
-    /// batch, unless they are few: those are prepared as they are measured.
+    /// Prepares `found`, distinct text blocks about to be measured (with an
+    /// optional known layout width hint for parallel pre-measurement), as one
+    /// batch, unless they are few and lightweight.
     ///
     /// A text takes the typesetting state an equal text of this commit
     /// already has ([`crate::text::SharedPrepared`]). Equal texts that are
     /// still to be prepared make one request, and share the state the
     /// batch returns for it.
-    pub(super) fn prepare_texts(&mut self, found: Vec<LayoutId>) {
-        /// Below this many, the batch costs more than it saves.
+    pub(super) fn prepare_texts_with_widths(&mut self, found: Vec<(LayoutId, Option<Points>)>) {
+        /// Below this many short ASCII texts, the batch costs more than it saves.
         const MIN_BATCH: usize = 8;
-        if found.len() < MIN_BATCH {
+        if found.len() < 2 {
             return;
+        }
+        if found.len() < MIN_BATCH {
+            let heavy_bytes: usize = found
+                .iter()
+                .filter_map(|&(node, _)| match self.layout.get_node_context(node) {
+                    Some(LeafContext::Text(cx))
+                        if cx.text.spans.len() != 1
+                            || cx.text.text.len() > 256
+                            || !cx.text.text.is_ascii() =>
+                    {
+                        Some(cx.text.text.len())
+                    }
+                    _ => None,
+                })
+                .sum();
+            if heavy_bytes < 512 {
+                return;
+            }
         }
         let started = self.measure_cache.timing.then(crate::time::Instant::now);
         let colors_from_text = self.text_engine.draws_colors_from_text();
@@ -1010,10 +1027,11 @@ impl<M: TextEngine> Core<M> {
             Arc<AttributedText>,
             crate::AttachmentAlignments,
             crate::TextOptions,
+            Option<Points>,
         )> = Vec::new();
         let mut first: rustc_hash::FxHashMap<u64, usize> = rustc_hash::FxHashMap::default();
         let mut takes: Vec<(LayoutId, usize)> = Vec::with_capacity(found.len());
-        for node in found {
+        for (node, hint_width) in found {
             let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(node) else {
                 continue;
             };
@@ -1031,7 +1049,7 @@ impl<M: TextEngine> Core<M> {
             // Equal as `SharedPrepared` matches them: colors aside when the
             // engine draws them from the text.
             let same = first.get(&cx.layout_hash).filter(|&&i| {
-                let (_, text, alignments, options) = &texts[i];
+                let (_, text, alignments, options, _) = &texts[i];
                 *alignments == cx.alignments
                     && *options == cx.options
                     && (Arc::ptr_eq(text, &cx.text)
@@ -1042,7 +1060,12 @@ impl<M: TextEngine> Core<M> {
                         })
             });
             let i = match same {
-                Some(&i) => i,
+                Some(&i) => {
+                    if texts[i].4.is_none() {
+                        texts[i].4 = hint_width;
+                    }
+                    i
+                }
                 None => {
                     first.entry(cx.layout_hash).or_insert(texts.len());
                     texts.push((
@@ -1050,6 +1073,7 @@ impl<M: TextEngine> Core<M> {
                         cx.text.clone(),
                         cx.alignments.clone(),
                         cx.options,
+                        hint_width,
                     ));
                     texts.len() - 1
                 }
@@ -1061,13 +1085,16 @@ impl<M: TextEngine> Core<M> {
         }
         let requests: Vec<_> = texts
             .iter()
-            .map(|(_, text, alignments, options)| crate::PrepareRequest {
+            .map(|(_, text, alignments, options, _)| crate::PrepareRequest {
                 text,
                 alignments,
                 options,
             })
             .collect();
-        let prepared = self.text_engine.prepare_batch(&requests);
+        let widths: Vec<Option<Points>> = texts.iter().map(|(_, _, _, _, w)| *w).collect();
+        let prepared = self
+            .text_engine
+            .prepare_batch_for_widths(&requests, &widths);
         debug_assert_eq!(
             prepared.len(),
             requests.len(),
@@ -1078,7 +1105,7 @@ impl<M: TextEngine> Core<M> {
         let prepared: Vec<Rc<M::Prepared>> = prepared
             .into_iter()
             .zip(&texts)
-            .map(|(prepared, (key, text, alignments, options))| {
+            .map(|(prepared, (key, text, alignments, options, _))| {
                 let prepared = Rc::new(prepared);
                 self.measure_cache
                     .shared
@@ -1172,6 +1199,56 @@ impl<M: TextEngine> Core<M> {
     /// box changed, and emits it.
     pub(super) fn flush_text(&mut self) {
         let mut pending = std::mem::take(&mut self.pending_text);
+        if self.text_engine.prepares_in_batches() && pending.len() >= 2 {
+            let ratio = self.frame_ratio().width;
+            let on_grid = self.layout.grid().is_some();
+            let mut to_prepare: Vec<(LayoutId, Option<Points>)> = Vec::new();
+            for &key in &pending {
+                let Some(node) = self.nodes.get(key as usize) else {
+                    continue;
+                };
+                if !node.created || self.displays_none(key) {
+                    continue;
+                }
+                let Some(layout) = node.layout else {
+                    continue;
+                };
+                let content = content_box(&self.rounded_layout(layout));
+                let measured_width = (!on_grid).then(|| {
+                    snap_to_pixel(
+                        content_box(self.layout.unrounded_layout(layout)).size.width,
+                        ratio,
+                    )
+                });
+                let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout) else {
+                    continue;
+                };
+                if cx.prepared.is_some()
+                    || cx.text.text.is_empty()
+                    || cx.text.no_wrap
+                    || cx
+                        .laid_out
+                        .as_ref()
+                        .is_some_and(|l| Arc::ptr_eq(&l.text, &cx.text))
+                {
+                    continue;
+                }
+                let typeset_w = measured_width.unwrap_or(content.size.width);
+                let box_size = Size::new(typeset_w, content.size.height);
+                if self
+                    .measure_cache
+                    .laid_out(cx.layout_hash, box_size, &cx.text, &cx.options)
+                    .is_some()
+                {
+                    continue;
+                }
+                let hint = (typeset_w > Points::ZERO).then_some(typeset_w);
+                to_prepare.push((layout, hint));
+            }
+            if to_prepare.len() >= 2 {
+                self.prepare_texts_with_widths(to_prepare);
+            }
+        }
         // Attachment views to place: (block, its final layout, content box).
         let mut placements: Vec<(Key, TextLayout, Bounds<Points>)> = Vec::new();
         for &key in &pending {

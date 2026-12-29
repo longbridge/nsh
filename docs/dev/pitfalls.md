@@ -781,6 +781,12 @@ Things that were found the hard way. Read the section of the area you change bef
   So the removal of a new map goes in `Mounter.forget`, which both share. What is held outside those maps goes in
   `forgetViews` itself: the sticky cells a list finds by id, the root's listeners, the dialogs' touch trackers, the
   focus. The old page leaves the root with the new app's first views. `tests/stopped-app/run.py` checks these.
+- **Android, a view moved among its siblings**: `removeView` cancels the touch the view is under, at 0, 0. A card whose
+  `zIndex` rises as its drag starts lost the drag there. `Mounter.insert` moves a view under a finger with
+  `Box.moveChild`, which changes the order with `bringChildToFront` and keeps the view in the window. The other views
+  are removed and added again: `bringChildToFront` moves each sibling after the new place too, too much for a sort of a
+  long list. `attachViewToParent` is no way around it: it ends with `dispatchVisibilityAggregated` on the parent, which
+  shows the scroll bars of every scroll view in it.
 - **Android, shadows moved by fractions of a pixel**: Skia caches a shadow's blurred mask keyed on the subpixel part
   of its position, so a view moved by a fractional offset each frame blurs its shadows again every frame (on the GPU,
   each into a new render target, slow on PowerVR). `StackBox`'s push / pop slides move by whole pixels; going back to
@@ -1288,6 +1294,11 @@ Things that were found the hard way. Read the section of the area you change bef
   it (`access::prepare`); a later change detaches the view and puts it back.
 - **`gtk_snapshot_append_repeating_radial_gradient` does not repeat** on GTK 4.22: append a
   `gsk::RepeatingRadialGradientNode` made with its constructor.
+- **GTK's `gl` renderer up to 4.16 draws some shadows as a cross.** It cuts the shadow of a box at least two blurs long
+  into nine slices, and the one at a corner shorter than the blur goes on for another blur past that corner. In a box
+  shorter than twice the blur and the corner together the slices overlap, and those between them turn inside out (radius
+  16 and blur 24 on a box 48 high). GTK takes this renderer where OpenGL runs on the CPU (llvmpipe) or is OpenGL ES 2.
+  NSH bakes such a shadow as it does the ones of continuous corners (`Shape::shadow_slices_overlap`).
 - **Bitmap fonts (color emoji) describe their strike's size**: a run's font description from
   `describe_with_absolute_size` names the bitmap size, not the size asked for; set the absolute size again before the
   main thread loads the font by description.
