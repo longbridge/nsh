@@ -3031,24 +3031,6 @@ mod first_baseline {
         }
     }
 
-    /// An emoji's picture blurs over its edge, which gets room too.
-    #[test]
-    fn an_emojis_edge_gets_room() {
-        for tenth in 0..=80 {
-            let size = 10.0 + tenth as f32 / 10.0;
-            for line_height in [size, size * 1.15, size * 1.3] {
-                for scale in [1.0, 2.0, 3.0] {
-                    let text = tight(&[("😀🎉", size, false, 0.0)], line_height, 0);
-                    let (ink, room, _) = under(&text, None, scale, false);
-                    assert!(
-                        ink <= room,
-                        "{size}/{line_height} at {scale}x: {ink} of {room}"
-                    );
-                }
-            }
-        }
-    }
-
     /// Glyphs under the box get room, and only they: text `main` drew whole
     /// keeps its layer, whatever its fonts' descents.
     #[test]

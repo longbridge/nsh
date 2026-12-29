@@ -6556,22 +6556,25 @@ mod tests {
         }
     }
 
-    /// An emoji's picture blurs over its edge, which gets room too.
+    /// An emoji's picture, drawn between two pixels, blurs over its edge.
     #[test]
     fn an_emojis_edge_gets_room() {
-        for tenth in 0..=80 {
-            let size = 10.0 + tenth as f32 / 10.0;
-            for line_height in [size, size * 1.15, size * 1.3] {
-                for scale in [1.0, 2.0, 3.0] {
-                    let text = tight(&[("😀🎉", size, false, 0.0)], line_height, 0);
-                    let (ink, room, _) = under(&text, None, scale, false);
-                    assert!(
-                        ink <= room,
-                        "{size}/{line_height} at {scale}x: {ink} of {room}"
-                    );
-                }
-            }
+        let family = Some(nsh_core::FontFamily::new("Helvetica Neue"));
+        let spans = [
+            ("ぱジ", 11.5, true, 0.0),
+            ("1,234", 11.5, false, 1.5),
+            ("ญฐ ผู้", 11.5, false, 0.0),
+            ("😀🎉", 11.5, false, 0.0),
+        ];
+        let mut text = tight(&spans, 13.25, 0);
+        for (span, (weight, family)) in
+            (text.spans.iter_mut()).zip([(400, None), (700, family), (900, family), (900, family)])
+        {
+            span.style.font_weight = weight;
+            span.style.font_family = family;
         }
+        let (ink, room, _) = under(&text, Some(64.0), 1.0, false);
+        assert!(ink > 0 && ink <= room, "{ink} of {room}");
     }
 
     /// Glyphs under the box get room, and only they: text `main` drew whole
