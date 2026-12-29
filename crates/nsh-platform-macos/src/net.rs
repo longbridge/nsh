@@ -12,7 +12,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{Sender, channel},
     },
     time::Duration,
@@ -126,17 +126,30 @@ fn moved(key: TaskKey) {
     }
 }
 
-/// Fails task `key` if its deadline passed; how long it has left if it is
-/// still waiting for the response's head.
-fn end_if_late(key: TaskKey) -> Option<Duration> {
+/// Whether a timer runs [`end_late`]: one for all tasks, however many start.
+static WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// Fails the tasks whose deadline passed; how long until the next one's.
+fn end_late() -> Option<Duration> {
     let mut tasks = tasks().lock().expect("tasks");
-    let left = tasks.get(&key)?.head.as_ref()?.left();
-    if left.is_none() {
-        let mut late = tasks.remove(&key)?;
-        (late.events)(FetchEvent::Failed(TIMED_OUT.to_owned()));
-        late.head?.task().cancel();
+    let mut next: Option<Duration> = None;
+    tasks.retain(|_, task| {
+        let Some(head) = &task.head else {
+            return true;
+        };
+        let Some(left) = head.left() else {
+            (task.events)(FetchEvent::Failed(TIMED_OUT.to_owned()));
+            head.task().cancel();
+            return false;
+        };
+        next = Some(next.map_or(left, |next| next.min(left)));
+        true
+    });
+    if next.is_none() {
+        // Under the lock: a task registered later starts the timer again.
+        WATCHED.store(false, Ordering::Relaxed);
     }
-    left
+    next
 }
 
 struct UrlSessionNetwork {
@@ -358,7 +371,9 @@ impl UrlSessionNetwork {
             tx
         });
         task.resume();
-        head_deadline::watch(HEAD_LIMIT, move || end_if_late(key));
+        if !WATCHED.swap(true, Ordering::Relaxed) {
+            head_deadline::watch(HEAD_LIMIT, end_late);
+        }
         Box::new(Task { task, key, body })
     }
 }
@@ -620,7 +635,7 @@ mod tests {
         io::{BufRead, BufReader, Write},
         net::TcpListener,
         path::Path,
-        sync::atomic::{AtomicBool, AtomicUsize},
+        sync::{atomic::AtomicUsize, mpsc::Receiver},
         time::Instant,
     };
 
@@ -1179,6 +1194,33 @@ mod tests {
         assert!(start.elapsed() >= HEAD_LIMIT);
         // The connection went with it.
         closed.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    /// One timer ends them all, each at its own time, and starts again for
+    /// a request after the last one.
+    #[test]
+    fn requests_time_out_one_by_one() {
+        let start = || {
+            let url = one_connection(|socket| {
+                BufReader::new(socket).lines().map_while(Result::ok).count();
+            });
+            let (tx, rx) = channel();
+            let events: FetchEvents = Box::new(move |event| drop(tx.send((event, Instant::now()))));
+            let start = Instant::now();
+            (network().fetch(HttpRequest::get(url), events), rx, start)
+        };
+        let took = |(_task, rx, start): (Box<dyn FetchTask>, Receiver<_>, Instant)| {
+            let (event, at): (FetchEvent, Instant) =
+                rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(matches!(event, FetchEvent::Failed(error) if error == TIMED_OUT));
+            assert!(at - start >= HEAD_LIMIT);
+            at
+        };
+        let first = start();
+        std::thread::sleep(Duration::from_secs(1));
+        let second = start();
+        assert!(took(first) < took(second));
+        took(start());
     }
 
     /// The parts of a body put the deadline off: an upload may take longer.

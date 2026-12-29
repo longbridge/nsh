@@ -12,7 +12,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{Sender, channel},
     },
     time::Duration,
@@ -130,17 +130,30 @@ fn moved(key: TaskKey) {
     }
 }
 
-/// Fails task `key` if its deadline passed; how long it has left if it is
-/// still waiting for the response's head.
-fn end_if_late(key: TaskKey) -> Option<Duration> {
+/// Whether a timer runs [`end_late`]: one for all tasks, however many start.
+static WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// Fails the tasks whose deadline passed; how long until the next one's.
+fn end_late() -> Option<Duration> {
     let mut tasks = tasks().lock().expect("tasks");
-    let left = tasks.get(&key)?.head.as_ref()?.left();
-    if left.is_none() {
-        let mut late = tasks.remove(&key)?;
-        (late.events)(FetchEvent::Failed(TIMED_OUT.to_owned()));
-        late.head?.task().cancel();
+    let mut next: Option<Duration> = None;
+    tasks.retain(|_, task| {
+        let Some(head) = &task.head else {
+            return true;
+        };
+        let Some(left) = head.left() else {
+            (task.events)(FetchEvent::Failed(TIMED_OUT.to_owned()));
+            head.task().cancel();
+            return false;
+        };
+        next = Some(next.map_or(left, |next| next.min(left)));
+        true
+    });
+    if next.is_none() {
+        // Under the lock: a task registered later starts the timer again.
+        WATCHED.store(false, Ordering::Relaxed);
     }
-    left
+    next
 }
 
 struct UrlSessionNetwork {
@@ -365,7 +378,9 @@ impl UrlSessionNetwork {
             tx
         });
         task.resume();
-        head_deadline::watch(HEAD_LIMIT, move || end_if_late(key));
+        if !WATCHED.swap(true, Ordering::Relaxed) {
+            head_deadline::watch(HEAD_LIMIT, end_late);
+        }
         Box::new(Task { task, key, body })
     }
 }
