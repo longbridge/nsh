@@ -31,7 +31,9 @@ use objc2::{
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize, CGVector};
 use objc2_foundation::{NSCopying, NSString, NSValue, ns_string};
-use objc2_quartz_core::{CAAnimation, CABasicAnimation, CALayer, CAMediaTiming, CATransform3D};
+use objc2_quartz_core::{
+    CAAnimation, CABasicAnimation, CALayer, CAMediaTiming, CASpringAnimation, CATransform3D,
+};
 use objc2_ui_kit::{
     NSObjectUIAccessibility, UIActivityIndicatorView, UIActivityIndicatorViewStyle,
     UIControlEvents, UICubicTimingParameters, UIDevice, UIGestureRecognizer,
@@ -391,15 +393,20 @@ fn ui_insets(i: nsh_core::EdgeInsets) -> objc2_ui_kit::UIEdgeInsets {
 
 /// How the software keyboard last moved: what `LayoutCurve::Keyboard`
 /// follows.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct KeyboardMotion {
     /// UIKit's curve (`UIKeyboardAnimationCurveUserInfoKey`): 7, a spring
     /// UIKit has no name for, while the keyboard shows or hides.
     pub(crate) curve: isize,
     /// Seconds.
     pub(crate) duration: f64,
-    /// When the keyboard started to move (`CACurrentMediaTime`).
+    /// When the keyboard's notification came (`CACurrentMediaTime`).
     pub(crate) start: f64,
+    /// A view UIKit moves together with the keyboard
+    /// ([`crate::surface::mark_keyboard`]). From iOS 26 on the curve no longer
+    /// says how the keyboard moves: UIKit still answers 7 with the spring of
+    /// earlier versions.
+    pub(crate) marker: Option<Retained<UIView>>,
 }
 
 impl KeyboardMotion {
@@ -410,7 +417,17 @@ impl KeyboardMotion {
             curve: 0,
             duration,
             start: objc2_quartz_core::CACurrentMediaTime(),
+            marker: None,
         }
+    }
+
+    /// The keyboard's own animation, while it runs. Its begin time is 0
+    /// until the transaction the keyboard starts in is committed.
+    fn running(&self) -> Option<Retained<CASpringAnimation>> {
+        let layer = self.marker.as_ref()?.layer();
+        // SAFETY: a plain getter.
+        let animation = unsafe { layer.animationForKey(ns_string!("position")) }?;
+        animation.downcast().ok()
     }
 
     /// The options of a UIKit animation on this curve.
@@ -422,10 +439,10 @@ impl KeyboardMotion {
             | UIViewAnimationOptions::AllowUserInteraction
     }
 
-    /// Runs `f`, then starts the animations it added to `view`'s layer
-    /// when the keyboard started to move, so that they keep pace with it
-    /// however late they come (a batch from the engine thread arrives a
-    /// frame or more after the keyboard's notification).
+    /// Runs `f`, then gives the animations it added to `view`'s layer the
+    /// keyboard's spring and start, so that they keep pace with it however
+    /// late they come (a batch from the engine thread arrives a frame or
+    /// more after the keyboard's notification).
     fn aligned(&self, view: &UIView, f: impl FnOnce()) {
         let layer = view.layer();
         let animations = |layer: &CALayer| {
@@ -444,12 +461,20 @@ impl KeyboardMotion {
         };
         let before = animations(&layer);
         f();
-        let elapsed = objc2_quartz_core::CACurrentMediaTime() - self.start;
-        if !(elapsed > 0.0 && elapsed < self.duration) {
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        let running = self.running();
+        let (begin, duration) = running
+            .as_ref()
+            .map_or((self.start, self.duration), |keyboard| {
+                (keyboard.beginTime(), keyboard.duration())
+            });
+        // Not committed yet, the keyboard starts with what `f` added.
+        let committed = begin != 0.0;
+        if committed && now - begin >= duration {
             return;
         }
-        let begin = layer.convertTime_fromLayer(self.start, None);
-        let now = layer.convertTime_fromLayer(self.start + elapsed, None);
+        let local = |time| layer.convertTime_fromLayer(time, None);
+        let (begin, now) = (if committed { local(begin) } else { 0.0 }, local(now));
         for (key, animation) in animations(&layer) {
             if before
                 .iter()
@@ -461,6 +486,14 @@ impl KeyboardMotion {
             // SAFETY: CAAnimation conforms to NSCopying; `copy` returns a
             // new, mutable animation of the same class.
             let copy: Retained<CAAnimation> = unsafe { objc2::msg_send![&*animation, copy] };
+            if let Some(keyboard) = &running
+                && let Some(spring) = copy.downcast_ref::<CASpringAnimation>()
+            {
+                spring.setMass(keyboard.mass());
+                spring.setStiffness(keyboard.stiffness());
+                spring.setDamping(keyboard.damping());
+                spring.setDuration(keyboard.duration());
+            }
             crate::decor::dated_back(&copy, begin, now);
             // SAFETY: an immutable Core Animation constant.
             copy.setFillMode(unsafe { objc2_quartz_core::kCAFillModeBackwards });
@@ -502,7 +535,7 @@ fn laid_out_in_window(view: &UIView) -> CGRect {
 /// Moves the content of `view` up by `shift` (through its bounds' origin,
 /// so neither its frame nor a transform the app set changes) along
 /// `motion`, the keyboard's.
-fn set_pan(view: &UIView, shift: CGFloat, motion: KeyboardMotion, mtm: MainThreadMarker) {
+fn set_pan(view: &UIView, shift: CGFloat, motion: &KeyboardMotion, mtm: MainThreadMarker) {
     let target = view.retain();
     let block = block2::RcBlock::new(move || {
         let mut bounds = target.bounds();
@@ -565,7 +598,7 @@ fn set_bottom_inset(
     bottom: CGFloat,
     indicator: CGFloat,
     reveal: Option<CGRect>,
-    motion: KeyboardMotion,
+    motion: &KeyboardMotion,
     mtm: MainThreadMarker,
 ) {
     let target = scroll.retain();
@@ -1237,7 +1270,7 @@ impl Mounter {
         // keyboard now, or covered again. (Without focus, what moved stays
         // until the keyboard hides, to move back with it.)
         if !self.keyboard_pending && self.keyboard > 0.0 && self.focused.is_some() {
-            self.pan_for_keyboard(self.keyboard_motion);
+            self.pan_for_keyboard(&self.keyboard_motion.clone());
         }
         if backdrop_changed {
             self.follow_background();
@@ -2011,7 +2044,7 @@ impl Mounter {
                             });
                             animate(
                                 &t,
-                                self.keyboard_motion,
+                                &self.keyboard_motion,
                                 view,
                                 self.mtm,
                                 move || set_frame(&target, frame),
@@ -3113,8 +3146,8 @@ impl Mounter {
             self.focused = Some(id);
             // Moving between fields with the keyboard up.
             if self.keyboard > 0.0 {
-                self.avoid_keyboard(KeyboardMotion::now(0.25));
-                self.pan_for_keyboard(KeyboardMotion::now(0.25));
+                self.avoid_keyboard(&KeyboardMotion::now(0.25));
+                self.pan_for_keyboard(&KeyboardMotion::now(0.25));
             }
         } else if self.focused == Some(id) {
             self.focused = None;
@@ -3300,11 +3333,11 @@ impl Mounter {
     /// getting there as `motion` says.
     pub(crate) fn keyboard_changed(&mut self, height: f32, motion: KeyboardMotion) {
         self.keyboard = height;
-        self.keyboard_motion = motion;
+        self.keyboard_motion = motion.clone();
         if height <= 0.0 {
             // Hiding: what moved up comes back down with the keyboard.
-            self.avoid_keyboard(motion);
-            self.pan_for_keyboard(motion);
+            self.avoid_keyboard(&motion);
+            self.pan_for_keyboard(&motion);
         } else {
             // Showing: the app may make room for the keyboard itself, in
             // the batch it answers with ([`Mounter::keyboard_settled`]). A
@@ -3323,8 +3356,9 @@ impl Mounter {
     /// content moves up.
     pub(crate) fn keyboard_settled(&mut self) {
         if std::mem::take(&mut self.keyboard_pending) {
-            self.avoid_keyboard(self.keyboard_motion);
-            self.pan_for_keyboard(self.keyboard_motion);
+            let motion = self.keyboard_motion.clone();
+            self.avoid_keyboard(&motion);
+            self.pan_for_keyboard(&motion);
         }
     }
 
@@ -3394,7 +3428,7 @@ impl Mounter {
     /// An editor's sink counts only as far as its viewport's end
     /// ([`Self::sink_viewport`]): an editor above the keyboard stays where
     /// it is, wherever its caret is scrolled to.
-    fn pan_for_keyboard(&mut self, motion: KeyboardMotion) {
+    fn pan_for_keyboard(&mut self, motion: &KeyboardMotion) {
         let target = self.focused.filter(|_| self.keyboard > 0.0).and_then(|id| {
             let Some(Slot {
                 native: Native::Input(input),
@@ -3449,7 +3483,7 @@ impl Mounter {
     /// Keeps the focused input visible: gives its scroll view a bottom inset
     /// as high as the part the keyboard covers, and scrolls to the input,
     /// both moving as the keyboard does.
-    fn avoid_keyboard(&mut self, motion: KeyboardMotion) {
+    fn avoid_keyboard(&mut self, motion: &KeyboardMotion) {
         let scroll = self.focused.and_then(|id| self.scroll_around(id));
         if let Some(previous) = self.avoiding.take()
             && (Some(previous) != scroll.as_ref().map(|(id, _)| *id) || self.keyboard <= 0.0)
@@ -7354,7 +7388,7 @@ impl Mounter {
             );
             animate(
                 &t,
-                self.keyboard_motion,
+                &self.keyboard_motion,
                 view,
                 self.mtm,
                 move || {
@@ -7431,7 +7465,7 @@ impl Mounter {
         };
         animate(
             &t,
-            self.keyboard_motion,
+            &self.keyboard_motion,
             &view,
             self.mtm,
             move || match property {
@@ -8679,7 +8713,7 @@ fn apply_dynamic(slot: &mut Slot, animator: &Animator, force: bool) -> (bool, bo
 /// keyboard's curve, `keyboard` says how it moves.
 fn animate(
     t: &LayoutTransition,
-    keyboard: KeyboardMotion,
+    keyboard: &KeyboardMotion,
     view: &UIView,
     mtm: MainThreadMarker,
     f: impl Fn() + 'static,
@@ -9402,10 +9436,10 @@ mod tests {
         // window the keyboard's top is not measured in a page moved before.
         let mut panned = |items: Vec<MountItem>| {
             mounter.keyboard = 0.0;
-            mounter.pan_for_keyboard(KeyboardMotion::now(0.0));
+            mounter.pan_for_keyboard(&KeyboardMotion::now(0.0));
             mounter.apply(MountBatch { items });
             mounter.keyboard = 100.0;
-            mounter.pan_for_keyboard(KeyboardMotion::now(0.0));
+            mounter.pan_for_keyboard(&KeyboardMotion::now(0.0));
             root.bounds().origin.y
         };
         assert_eq!(panned(vec![]), 0.0, "the caret is in sight");
@@ -10027,6 +10061,56 @@ mod tests {
         assert_eq!(before, Some(3), "the shared canvas and the view's two");
         assert_eq!(mounting, Some(3), "a borrowed mounter keeps its canvases");
         assert_eq!(after, Some(0));
+    }
+
+    /// What makes room for the keyboard moves on the spring UIKit moves the
+    /// keyboard on, from when it started, not on the one UIKit answers the
+    /// notified curve with.
+    #[test]
+    fn what_makes_room_moves_on_the_keyboards_own_spring() {
+        // SAFETY: the views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let key = ns_string!("position");
+        let spring = |mass, stiffness, damping, duration| {
+            let spring = CASpringAnimation::animationWithKeyPath(Some(key));
+            spring.setMass(mass);
+            spring.setStiffness(stiffness);
+            spring.setDamping(damping);
+            spring.setDuration(duration);
+            spring
+        };
+        let (marker, view) = (UIView::new(mtm), UIView::new(mtm));
+        let tree = crate::test_tree::TestTree::new();
+        tree.hold(&marker.layer());
+        tree.hold(&view.layer());
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        let motion = KeyboardMotion {
+            curve: 7,
+            duration: 0.25,
+            start: now,
+            marker: Some(marker.clone()),
+        };
+        // The keyboard's animation has no begin time in the transaction it
+        // starts with, and one later than the notification after that.
+        let keyboard = spring(1.0, 555.0, 47.0, 100.0);
+        for begin in [0.0, now + 0.02] {
+            keyboard.setBeginTime(begin);
+            marker.layer().addAnimation_forKey(&keyboard, Some(key));
+            motion.aligned(&view, || {
+                // What UIKit answers curve 7 with.
+                let asked = spring(3.0, 1000.0, 500.0, 0.5);
+                view.layer().addAnimation_forKey(&asked, Some(key));
+            });
+            // SAFETY: a plain getter.
+            let moves = unsafe { view.layer().animationForKey(key) }
+                .and_then(|a| a.downcast::<CASpringAnimation>().ok())
+                .expect("a spring");
+            assert_eq!(
+                (moves.mass(), moves.stiffness(), moves.damping()),
+                (1.0, 555.0, 47.0)
+            );
+            assert_eq!((moves.beginTime(), moves.duration()), (begin, 100.0));
+        }
     }
 
     #[test]
