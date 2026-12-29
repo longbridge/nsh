@@ -721,6 +721,20 @@ pub struct ViewStyle {
     /// Its resolved shadow layers in CSS order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub box_shadow: Vec<ViewBoxShadow>,
+    /// Its resolved `transitionDuration` in milliseconds; `None` when no transition is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_duration: Option<f32>,
+    /// Its resolved `transitionDelay` in milliseconds; `None` when no transition is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_delay: Option<f32>,
+    /// Its resolved `transitionTimingFunction` (`cubic-bezier(...)` or `spring(...)`); `None` when
+    /// no transition is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_timing_function: Option<String>,
+    /// Its resolved `transitionProperty` canonical property groups (`all`, `none`, or a
+    /// comma-separated list); `None` when no transition is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_property: Option<String>,
 }
 
 /// A resolved layer of a view's `boxShadow`.
@@ -751,6 +765,10 @@ impl Default for ViewStyle {
             border_widths: [0.0; 4],
             border_colors: [0; 4],
             box_shadow: Vec::new(),
+            transition_duration: None,
+            transition_delay: None,
+            transition_timing_function: None,
+            transition_property: None,
         }
     }
 }
@@ -2344,6 +2362,36 @@ mod tests {
             serde_json::from_str::<ServerMessage>(&encoded).unwrap(),
             sized
         );
+    }
+
+    #[test]
+    fn view_style_transition_fields_are_optional_and_round_trip() {
+        let plain = ViewStyle::default();
+        let plain_wire = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_wire.contains("transition_"), "{plain_wire}");
+
+        let legacy = r#"{"background_color":null,"opacity":1.0,"effective_opacity":1.0}"#;
+        assert_eq!(serde_json::from_str::<ViewStyle>(legacy).unwrap(), plain);
+
+        let animated = ViewStyle {
+            transition_duration: Some(140.0),
+            transition_delay: Some(25.0),
+            transition_timing_function: Some("cubic-bezier(0.2, 0, 0, 1)".into()),
+            transition_property: Some("opacity, transform".into()),
+            ..ViewStyle::default()
+        };
+        let wire = serde_json::to_string(&animated).unwrap();
+        assert!(wire.contains(r#""transition_duration":140.0"#), "{wire}");
+        assert!(wire.contains(r#""transition_delay":25.0"#), "{wire}");
+        assert!(
+            wire.contains(r#""transition_timing_function":"cubic-bezier(0.2, 0, 0, 1)""#),
+            "{wire}"
+        );
+        assert!(
+            wire.contains(r#""transition_property":"opacity, transform""#),
+            "{wire}"
+        );
+        assert_eq!(serde_json::from_str::<ViewStyle>(&wire).unwrap(), animated);
     }
 }
 

@@ -456,7 +456,7 @@ Tab 和键盘焦点仍按布局判断：即使把抽屉平移到窗口外，Tab 
 | `app.texts(selector?)` | 不带选择器时，返回当前屏幕上的文字，按顺序排列。带选择器时，返回每个匹配视图显示的文字，每个匹配一项，顺序与 `count` 计数的顺序相同（没有匹配时为 `[]`），与 Playwright 的 `allInnerTexts()` 一致：`texts()` 列出的该视图及其中所有视图的文字，按该顺序直接拼接（与 `innerText` 不同，视图之间不加换行）；嵌套文字在所在文字的字符中，行内视图在所在文字中的位置。与 `texts()` 一样，不显示的部分不计入：`visibility: hidden` 下的视图、文字中隐藏的片段，以及被裁掉（被 `overflow: hidden`、用户不能滚动的滚动视图或窗口裁掉）或没有尺寸的视图。不去掉首尾空白，也不读 `accessibilityLabel`；输入框的内容由 `value` 读取，不计入其中。无界面测试和各个 `--target` 都支持。 |
 | `app.value(selector)` | 输入框的内容，没有匹配时为 `null`。 |
 | `app.spanStyle(selector)` | 返回匹配到的第一个字符的解析样式（无界面测试和各个 `--target` 都支持）：`color`、可选的 `backgroundColor`、`fontSize`、`fontWeight`、可选的 `lineHeight`（使用字体自然行高时不返回）、`letterSpacing`、可选的 `fontFamily`（应用设置的字体族，按原样返回；使用系统字体时不返回）、`italic`、`underline` 和 `lineThrough`。颜色为 `#rrggbbaa`，尺寸单位为 pt。 |
-| `app.viewStyle(selector)` | 返回匹配视图由应用设置的样式（无界面测试和各个 `--target` 都支持）：可选的 `backgroundColor`（透明时不返回）、自身的 `opacity`、`effectiveOpacity`（自身透明度乘以所有祖先视图的透明度），以及存在时的 `cornerRadii`（左上、右上、右下、左下，单位为点）和 `borderWidths`、`borderColors`（上、右、下、左）。颜色为 `#rrggbbaa`。没有匹配时返回 `null`，匹配不唯一时报错。 |
+| `app.viewStyle(selector)` | 返回匹配视图由应用设置的样式（无界面测试和各个 `--target` 都支持）：可选的 `backgroundColor`（透明时不返回）、自身的 `opacity`、`effectiveOpacity`（自身透明度乘以所有祖先视图的透明度），以及存在时的 `cornerRadii`（左上、右上、右下、左下，单位为点）、`borderWidths` 与 `borderColors`（上、右、下、左）、`boxShadow` 阴影层，以及解析后的 `transitionDuration`、`transitionDelay`、`transitionTimingFunction`、`transitionProperty`。颜色为 `#rrggbbaa`。没有匹配时返回 `null`，匹配不唯一时报错。 |
 | `app.layout(selector)` | 返回匹配视图的布局位置（根坐标，单位 pt）：`x`、`y`、`width`、`height`，`hidden`（自身或祖先为 `visibility: hidden`），以及 `clipped`（被 `overflow: hidden` 的祖先或滚动视图裁掉一部分）。在 macOS 上，滚动视图内的坐标计入滚动偏移，忽略视觉变换。屏幕上没有匹配时返回 `null`，匹配不唯一时报错。 |
 | `app.layoutTree()` | 以树的形式返回屏幕上的所有视图，用于 UI lint 等布局检查：每个节点含 `type`（`view`、`text`、`image`、`scroll`、`input` 等）、`testID`（没有时省略）、`frame`（根视图坐标下的 `x`、`y`、`width`、`height`）、`hidden`（自身或祖先设了 `visibility: hidden`）、`clipped`（被设了 `overflow: hidden` 的祖先或滚动视图裁掉了一部分）和 `children`。不含样式，样式用 `app.viewStyle` 和 `app.spanStyle` 读取。无界面测试和各个 `--target` 均支持，并计入原生滚动偏移。 |
 | `app.nativeProps(selector)` | 返回匹配视图承载的已注册原生组件（`native()`、`nativeComponent`）：`name` 和应用最后设置的 `props`（JSON）。没有匹配时返回 `null`；视图不承载原生组件或选择器匹配不唯一时报错。仅无界面运行支持。 |
@@ -535,7 +535,7 @@ resolve 之后才到，用 `waitFor` 等待它显示的内容。
 await expect(app.press("Pay")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
 ```
 
-`app.viewStyle("id:card")` 可以不截图就检查视图是否变暗或高亮。`boxShadow` 按 CSS 顺序列出视图解析后的阴影层，没有阴影层时省略。每层包含以点为单位的 `x`、`y`、`blur` 和 `spread`，格式为 `#rrggbbaa` 的解析后颜色 `color`，以及 `inset`。
+`app.viewStyle("id:card")` 可以不截图就检查视图是否变暗或高亮。`boxShadow` 按 CSS 顺序列出视图解析后的阴影层，没有阴影层时省略。每层包含以点为单位的 `x`、`y`、`blur` 和 `spread`，格式为 `#rrggbbaa` 的解析后颜色 `color`，以及 `inset`。当视图存在解析后的过渡配置时，`transitionDuration` 和 `transitionDelay` 以毫秒表示，`transitionTimingFunction` 为 `cubic-bezier(x1, y1, x2, y2)` 或 `spring(stiffness, damping, mass)`，`transitionProperty` 为规范化属性组（`"all"`、`"none"`，或由 `"colors"`、`"opacity"`、`"transform"`、`"shadow"`、`"shape"`、`"clip-path"`、`"mask-image"`、`"filter"` 逗号分隔的列表）；未配置过渡时这四个字段全部省略。
 
 它读取的是应用设置的值：动画进行中返回动画的终值，而不是屏幕上的当前帧。原生控件自己绘制的默认背景不在结果里，需要用 `app.screenshot` 检查。
 

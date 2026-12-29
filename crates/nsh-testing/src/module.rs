@@ -1613,6 +1613,24 @@ pub struct ViewStyle {
     /// The resolved layers of `boxShadow`, in CSS order. Absent when empty.
     #[prop(skip_none)]
     pub box_shadow: Option<Vec<ResolvedBoxShadow>>,
+    /// The resolved `transitionDuration` in milliseconds. Absent when no
+    /// transition is configured.
+    #[prop(skip_none)]
+    pub transition_duration: Option<f64>,
+    /// The resolved `transitionDelay` in milliseconds. Absent when no
+    /// transition is configured.
+    #[prop(skip_none)]
+    pub transition_delay: Option<f64>,
+    /// The resolved `transitionTimingFunction` (`cubic-bezier(x1, y1, x2, y2)`
+    /// or `spring(stiffness, damping, mass)`). Absent when no transition is
+    /// configured.
+    #[prop(skip_none)]
+    pub transition_timing_function: Option<String>,
+    /// The resolved `transitionProperty` canonical groups (`"all"`, `"none"`,
+    /// or a comma-separated list of groups). Absent when no transition is
+    /// configured.
+    #[prop(skip_none)]
+    pub transition_property: Option<String>,
 }
 
 /// Converts the copyable snapshot returned by [`crate::Screen::view_style`].
@@ -1649,6 +1667,10 @@ impl From<nsh_dev::protocol::ViewStyle> for ViewStyle {
                     })
                     .collect()
             }),
+            transition_duration: style.transition_duration.map(f64::from),
+            transition_delay: style.transition_delay.map(f64::from),
+            transition_timing_function: style.transition_timing_function,
+            transition_property: style.transition_property,
         }
     }
 }
@@ -3178,9 +3200,10 @@ impl App {
 
     /// The style of the view `selector` names: `backgroundColor` (absent
     /// when transparent), its own `opacity` and `effectiveOpacity` (times
-    /// every view's around it), borders, corner radii and resolved
-    /// `boxShadow` layers; `null` when none matches. The values are
-    /// those the app set last, an animation's end value while it runs.
+    /// every view's around it), borders, corner radii, resolved `boxShadow`
+    /// layers and resolved `transition*` settings; `null` when none matches.
+    /// The values are those the app set last, an animation's end value while
+    /// it runs.
     pub fn view_style(&self, selector: String) -> Result<Option<ViewStyle>, JsError> {
         self.with(|app| app.view_style(&selector).map(|s| s.map(ViewStyle::from)))
     }
