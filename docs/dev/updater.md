@@ -210,7 +210,8 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
   `swap_entries` swaps entry by entry (descending into in-use directories and evacuating removed ones), undoes on
   failure, and records any nested directories that kept leftovers in `.nsh-updater-leftovers` so the next
   `remove_leftovers` cleans only them without walking the whole installation. An installer's uninstaller knows neither
-  these nor the files an update brings: the one of `nsh package` removes both by name. When a file opened without
+  these nor the files an update brings: the one of `nsh package` removes both by name. It does not remove a stage that
+  a crash left beside the app's folder (below). When a file opened without
   `FILE_SHARE_DELETE` (such as a local media file played by Media Foundation) refuses renaming while the app runs,
   `swap_entries` rolls back and queries Windows Restart Manager (`rstrtmgr`); `Staged::finish(&self)` returns
   `io::ErrorKind::ResourceBusy` and keeps the unpacked stage only when rollback succeeded and this process alone holds
