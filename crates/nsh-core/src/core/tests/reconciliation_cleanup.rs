@@ -1231,10 +1231,6 @@ fn commit_pressables(c: &mut Core<FakeEngine>) -> Vec<NodeId> {
 /// Members leave their group by its signal as it goes: its children, those in
 /// a `when` among them or beside them, and those made before the signal.
 #[test]
-// The cleanup of the member in the `when` among the children still panics.
-// Once https://github.com/longbridge/nsh/pull/8751 fixes that, this test
-// fails until `should_panic` is removed.
-#[should_panic(expected = "left: [0, 1, 1, 2]")]
 fn members_of_a_group_that_goes_update_its_signal() {
     let mut c = core();
     c.mount_root(&Root::of::<Groups>());
