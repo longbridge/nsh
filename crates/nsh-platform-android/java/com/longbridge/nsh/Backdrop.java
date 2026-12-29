@@ -170,20 +170,23 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      */
     private int visits = 1;
     private static final int VISITS_MAX = 1024;
-    /** The frame ({@link View#getDrawingTime}) one over it had it recorded in before its turn ({@link #recordBehind}). */
+    /** The frame ({@link View#getDrawingTime}) one over it had it recorded in before its turn ({@link #findBehind}). */
     private long early = -1;
-    /** While {@link #recordBehind} runs: the place of the backdrop whose turn it is, those after it not recorded yet. */
+    /** While {@link #findBehind} runs: the place of the backdrop whose turn it is, those after it not recorded yet. */
     private static int turn = -1;
     /** Whether the node leaves out the blur of the backdrops behind it, all but {@link #kept}. */
     private boolean flat;
     /** The views from the window's root down to this one, at its last pre-draw. */
-    private java.util.List<View> chain;
+    private View[] path;
+    /** While it is recorded: the backdrops it draws, and where their paths part from its own ({@link #findBehind}). */
+    private final java.util.ArrayList<Backdrop> behind = new java.util.ArrayList<>();
+    private int[] parts = {};
     /** What {@link #bound} found of the recording under way: views behind that do not show in this one. */
     private static final java.util.ArrayList<View> beyond = new java.util.ArrayList<>();
     /** While a {@link #flat} one is recorded: the views behind that blur, and those they are in. */
     private static final java.util.Set<View> blurring = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     /** Those of {@link #blurring} in a group behind that is no box: left alone up to {@link #VISITS_MAX}. */
-    private static final java.util.ArrayList<View> held = new java.util.ArrayList<>();
+    private static final java.util.Set<View> held = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     /** The one behind a {@link #flat} backdrop that covers most of it, which it draws with its blur. */
     private static Backdrop kept;
     /** Whether {@link #bound} left anything out of the recording under way: otherwise nothing below looks for it. */
@@ -241,7 +244,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         attached.remove(this);
         Box.piecesStale = true;
         window = null;
-        chain = null;
+        path = null;
         early = -1;
         node.discardDisplayList();
         releaseWebViews();
@@ -320,7 +323,10 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
             return true;
         }
         // The chain from the root down to the view.
-        java.util.List<View> chain = this.chain = chain(view);
+        java.util.ArrayList<View> chain = new java.util.ArrayList<>();
+        for (View v = view; v != null; v = v.getParent() instanceof View ? (View) v.getParent() : null) {
+            chain.add(0, v);
+        }
         if (chain.get(0) != root) {
             releaseWebViews();
             return true;
@@ -367,7 +373,10 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         recorded.set(visible);
         recorded.inset(-reach, -reach);
         boolean counts = counts();
-        if (counts) recordBehind(chain, from);
+        if (counts) {
+            path = chain.toArray(new View[0]);
+            findBehind(from);
+        }
         recordings++;
         walks = visits = 1;
         flat = false;
@@ -382,7 +391,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
             canvas.drawPicture(picture);
             node.endRecording();
         } else {
-            if (counts) bound(chain, from);
+            if (counts) bound();
             RecordingCanvas canvas = node.beginRecording(sw, sh);
             try {
                 record(canvas, chain, from, sw, sh, w, h, this);
@@ -392,11 +401,13 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
                     flattening = false;
                     beyond.clear();
                     blurring.clear();
+                    held.clear();
                     kept = null;
                     unblurred = null;
                 }
             }
         }
+        if (counts) behind.clear();
         this.observed = observed;
         stale = false;
         recordedAt[0] = at[0];
@@ -442,15 +453,17 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     }
 
     /** The views from the window's root down to {@code view}. */
-    private static java.util.List<View> chain(View view) {
-        java.util.ArrayList<View> chain = new java.util.ArrayList<>();
-        for (View v = view; v != null; v = v.getParent() instanceof View ? (View) v.getParent() : null) chain.add(v);
-        java.util.Collections.reverse(chain);
-        return chain;
+    private static View[] path(View view) {
+        int depth = 0;
+        for (android.view.ViewParent p = view.getParent(); p instanceof View; p = p.getParent()) depth++;
+        View[] path = new View[depth + 1];
+        path[depth] = view;
+        while (depth-- > 0) path[depth] = (View) path[depth + 1].getParent();
+        return path;
     }
 
     /**
-     * Before recording into the node, from `chain[from]` on: counts {@link #walks}, and keeps them
+     * Before recording into the node, of what {@link #findBehind} found: counts {@link #walks}, and keeps them
      * from doubling past {@link #WALKS_MAX}. The views behind that hold a backdrop but do not show in
      * this one are left out ({@link #beyond}): their walk is all they would add. When those that do
      * show take too many, the node is {@link #flat}: it draws the views behind without the blur of
@@ -458,29 +471,42 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      * more adds one visit. The render nodes of those that blur, and of the views they are in, hold
      * their blur, so these are drawn without theirs ({@link #drawContent}).
      */
-    private void bound(java.util.List<View> chain, int from) {
+    private void bound() {
         beyond.clear();
         blurring.clear();
+        held.clear();
         kept = null;
         boolean moves = true;
-        for (int i = 0; i < chain.size() && moves; i++) moves = onlyMoves(chain.get(i));
+        for (int i = 0; i < path.length && moves; i++) moves = onlyMoves(path[i]);
         int most = 0, drawn = 0, all = 1, inHeld = 0;
-        for (int i = 0; i < attached.size(); i++) {
-            Backdrop b = attached.get(i);
+        // Those in one child of a group come one after another.
+        View last = null, located = null;
+        boolean lost = false;
+        for (int i = 0; i < behind.size(); i++) {
+            Backdrop b = behind.get(i);
             // One without a display list is off screen: all behind have been recorded in this pre-draw.
-            int depth = b.node.hasDisplayList() ? partsBehind(b, chain, from) : 0;
-            if (depth == 0) continue;
+            if (!b.node.hasDisplayList()) continue;
+            int depth = parts[i];
             boolean keeps = moves, holds = false;
             int times = 1;
-            if (depth < b.chain.size()) {
-                View child = b.chain.get(depth);
-                if (beyond.contains(child)) continue;
-                if (moves && !shows((ViewGroup) chain.get(depth - 1), child)) {
-                    beyond.add(child);
-                    continue;
+            if (depth < b.path.length) {
+                View child = b.path[depth];
+                if (child != last) {
+                    last = child;
+                    lost = beyond.contains(child);
+                    if (!lost && moves) {
+                        View group = path[depth - 1];
+                        if (group != located) {
+                            located = group;
+                            group.getLocationInWindow(groupAt);
+                        }
+                        lost = !shows(child, groupAt[0] - group.getScrollX(), groupAt[1] - group.getScrollY());
+                        if (lost) beyond.add(child);
+                    }
                 }
-                for (int k = depth; k < b.chain.size(); k++) {
-                    View v = b.chain.get(k);
+                if (lost) continue;
+                for (int k = depth; k < b.path.length; k++) {
+                    View v = b.path[k];
                     holds |= v instanceof ViewGroup && !(v instanceof Box);
                     if (holds) held.add(v);
                     else blurring.add(v);
@@ -504,53 +530,67 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         if (flat) {
             walks = WALKS_FLAT;
             visits = Math.min(1 + (kept == null ? 0 : kept.visits) + inHeld, WALKS_FLAT);
-            // Counted all the same: a video or a ripple in one of them has it drawn from its node ({@link #drawContent}).
-            if (visits >= VISITS_MAX) blurring.addAll(held);
+            // Counted all the same: a video or a ripple in one has it drawn from its node ({@link #drawContent}).
+            if (visits >= VISITS_MAX) {
+                blurring.addAll(held);
+                held.clear();
+            }
         } else {
             visits = all;
             blurring.clear();
+            held.clear();
             kept = null;
         }
-        held.clear();
         flattening = flat || !beyond.isEmpty();
     }
 
     /**
-     * Records the backdrops behind that were attached after this one (rows a list made since, under its bar), which
-     * the window's pre-draw would reach after it: {@link #bound} counts what their nodes visit in this frame.
+     * Finds the backdrops this one's recording from `path[from]` on draws ({@link #behind}). Those attached after it
+     * (rows a list made since, under its bar), which the window's pre-draw would reach after it, are recorded now:
+     * {@link #bound} counts what their nodes visit in this frame. Every backdrop looks at all others in every frame,
+     * so it goes on from what it found of the one before: the next is mostly in the same group, or the same child.
      */
-    private void recordBehind(java.util.List<View> chain, int from) {
+    private void findBehind(int from) {
+        behind.clear();
         boolean outermost = turn < 0;
         if (outermost) turn = attached.indexOf(this);
+        long frame = view.getDrawingTime();
+        View[] path = this.path;
+        View last = null;
+        boolean before = false;
         try {
-            for (int i = turn + 1; i < attached.size(); i++) {
+            for (int i = 0, depth = 0, size = attached.size(); i < size; i++) {
                 Backdrop b = attached.get(i);
-                long frame = b.view.getDrawingTime();
-                if (b.early == frame || partsBehind(b, chain, from) == 0) continue;
-                b.onPreDraw();
-                b.early = frame;
+                if (b == this || b.window != window) continue;
+                View[] other = b.path;
+                if (other == null) other = b.path = path(b.view);
+                int shared = Math.min(path.length, other.length);
+                if (depth == 0 || depth > shared || path[depth - 1] != other[depth - 1]) depth = 0;
+                while (depth < shared && path[depth] == other[depth]) depth++;
+                if (depth == path.length || depth <= from) continue;
+                // One it is in has its path end in this one's.
+                if (depth < other.length) {
+                    View child = other[depth];
+                    if (child != last) {
+                        last = child;
+                        ViewGroup group = (ViewGroup) path[depth - 1];
+                        int index = group.indexOfChild(child);
+                        before = index >= 0 && index < group.indexOfChild(path[depth])
+                                && child.getVisibility() == View.VISIBLE && !onlyBlurs(child);
+                    }
+                    if (!before) continue;
+                }
+                if (i > turn && b.early != frame) {
+                    b.onPreDraw();
+                    b.early = frame;
+                }
+                if (behind.size() == parts.length) parts = java.util.Arrays.copyOf(parts, parts.length * 2 + 8);
+                parts[behind.size()] = depth;
+                behind.add(b);
             }
         } finally {
             if (outermost) turn = -1;
         }
-    }
-
-    /**
-     * Where the views from the root down to {@code b} part from {@code chain}, when this one's recording from
-     * {@code chain[from]} on draws {@code b}: past the end of the shorter when {@code b} is around this one. Else 0.
-     */
-    private int partsBehind(Backdrop b, java.util.List<View> chain, int from) {
-        if (b == this || b.window != window) return 0;
-        if (b.chain == null) b.chain = chain(b.view);
-        int depth = 0, shared = Math.min(chain.size(), b.chain.size());
-        while (depth < shared && chain.get(depth) == b.chain.get(depth)) depth++;
-        if (depth == chain.size() || depth <= from) return 0;
-        if (depth == b.chain.size()) return depth;
-        ViewGroup group = (ViewGroup) chain.get(depth - 1);
-        View child = b.chain.get(depth);
-        int index = group.indexOfChild(child);
-        return index >= 0 && index < group.indexOfChild(chain.get(depth)) && child.getVisibility() == View.VISIBLE
-                && !onlyBlurs(child) ? depth : 0;
     }
 
     /** Whether so many backdrops may draw one another that their visits are counted ({@link #WALKS_FREE}). */
@@ -582,13 +622,10 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         return movesOnly(Skew.matrix(v)) && !(v instanceof Box && ((Box) v).scalesChildren());
     }
 
-    /** Whether {@code child} of {@code group}, itself only moved, may draw anything where the view is. */
-    private boolean shows(ViewGroup group, View child) {
-        group.getLocationInWindow(groupAt);
-        return shows(child, groupAt[0] - group.getScrollX(), groupAt[1] - group.getScrollY());
-    }
-
-    /** As {@link #shows(ViewGroup, View)}, the parent's content being at {@code x}, {@code y} in the window. */
+    /**
+     * Whether {@code v} may draw anything where the view is, its parent's content being at {@code x}, {@code y} in the
+     * window and nothing around it doing more than move it.
+     */
     private boolean shows(View v, int x, int y) {
         if (!onlyMoves(v) || v.getElevation() != 0) return true;
         x += v.getLeft() + Math.round(v.getTranslationX());
@@ -598,6 +635,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         if (v.getClass() != Box.class) return true;
         Box box = (Box) v;
         if (!box.drawsOnlyViews() || near(v, x, y, box.decor.reach())) return true;
+        if (box.contained()) return false;
         for (int i = 0; i < box.getChildCount(); i++) {
             View child = box.getChildAt(i);
             if (child.getVisibility() == View.VISIBLE && shows(child, x, y)) return true;
@@ -657,7 +695,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     /** The views that have a picture. */
     private static final java.util.Set<View> KEPT = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
     /** A box is being drawn into the picture kept of it: those in it are drawn as they are. */
-    static boolean keeping;
+    private static boolean keeping;
 
     /** A box as it draws, from {@code pad} px left of it and above it. */
     private static final class Kept {
@@ -681,7 +719,8 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         if (!(child instanceof Box) || canvas.isHardwareAccelerated() || keeping) return false;
         Box box = (Box) child;
         if (box.outOfReach == recordings) return true;
-        if (!keeps(box)) return false;
+        // What a flat one draws of a glass view ({@link #leftOut}) is not for the others.
+        if (flattening || !keeps(box)) return false;
         int pad = box.decor.reach();
         int left = child.getLeft() - pad, top = child.getTop() - pad;
         if (canvas.quickReject(left, top, child.getRight() + pad, child.getBottom() + pad)) return true;
@@ -1013,7 +1052,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      */
     private static void drawContent(Canvas canvas, View v) {
         if (blurring.contains(v) && (kept == null || kept.view != v)) {
-            if ((kept == null || !kept.chain.contains(v)) && drawPlain(canvas, v)) return;
+            if ((kept == null || !java.util.Arrays.asList(kept.path).contains(v)) && drawPlain(canvas, v)) return;
             // Only a box draws its children itself ({@link #drawWithoutNode}), and a background the platform
             // draws has a render node, which the view on screen draws too. A filter in it is lost rather than all
             // the blurs that node brings.
@@ -1034,8 +1073,8 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     }
 
     /**
-     * Whether a picture of `v` would leave out a WebView, a video, a stretch or, with `filters`, a filter in it,
-     * or stop what moves there.
+     * Whether a picture of `v` would leave out a WebView, a video, a stretch or, with `filters`, a filter or a blur
+     * that stays ({@link #held}) in it, or stop what moves there.
      */
     private static boolean needsNode(View v, boolean filters) {
         if (v instanceof WebBox || v instanceof VideoBox || v instanceof android.view.TextureView
@@ -1047,7 +1086,10 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         ViewGroup group = (ViewGroup) v;
         for (int i = 0; i < group.getChildCount(); i++) {
             View child = group.getChildAt(i);
-            if (child.getVisibility() == View.VISIBLE && (filters && Effects.layered(child) || needsNode(child, filters))) return true;
+            if (child.getVisibility() == View.VISIBLE && (filters && (Effects.layered(child) || held.contains(child))
+                    || needsNode(child, filters))) {
+                return true;
+            }
         }
         return false;
     }
@@ -1174,9 +1216,9 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         return Decor.drawnWithoutNode == box && blurring.contains(box);
     }
 
-    /** Whether its view is being drawn into another backdrop that leaves this blur out ({@link #flat}). */
+    /** While {@link #flattening}: whether its view is being drawn into another backdrop without this blur. */
     boolean leftOut(Canvas canvas) {
-        return unblurred == view || (flattening || keeping) && !canvas.isHardwareAccelerated();
+        return unblurred == view || !canvas.isHardwareAccelerated();
     }
 
     /** Draws the blurred backdrop (the caller clips to the view's shape). */
