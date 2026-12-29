@@ -3031,6 +3031,11 @@ impl Mounter {
                     nsh_core::EventPayload::file_failed(request_id, "not supported on iOS"),
                 ),
             },
+            (Command::Desktop(command), _) if id == nsh_core::ROOT_ID => {
+                if let nsh_core::desktop::DesktopCommand::SetMenu(items) = *command {
+                    crate::main_menu::set(&self.shared, items, self.mtm);
+                }
+            }
             (Command::Notification(command), _) if id == nsh_core::ROOT_ID => {
                 let scale = self.display_scale();
                 let (images, icons) = (&mut self.images, &mut self.notification_icons);
@@ -8442,6 +8447,8 @@ impl Drop for Mounter {
     fn drop(&mut self) {
         // The app stopped: the host's handles to its scroll views die.
         self.scrolls.clear(&self.scroll_watchers);
+        // Its application menu goes, as `setApplicationMenu(null)` does.
+        crate::main_menu::set(&self.shared, None, self.mtm);
         // The link retains its target; invalidating breaks the cycle.
         self.frame_link.invalidate();
     }

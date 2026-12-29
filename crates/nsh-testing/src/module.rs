@@ -2903,7 +2903,8 @@ impl App {
 
     /// Drags as `drag` does but keeps the finger down, so the test can look
     /// at the screen mid-drag (a drag preview, a drop line); `drop()` lifts
-    /// it. Headless, Linux and iOS; other native agents reject this step.
+    /// it. Headless, Linux, Windows, iOS and Android; other native agents
+    /// reject this step.
     pub async fn drag_and_hold(
         this: Instance<Self>,
         selector: String,

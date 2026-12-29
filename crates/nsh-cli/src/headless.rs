@@ -40,8 +40,15 @@ const SLOTS: usize = 16;
 /// lock on a file the system releases with the process, however it ends.
 struct Slot {
     number: usize,
-    #[expect(dead_code, reason = "holds the lock")]
     lock: fs::File,
+}
+
+impl Drop for Slot {
+    /// Closing the file is not enough: a program that another thread is
+    /// starting has it open too until it runs, and with it the lock.
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
+    }
 }
 
 impl Slot {
@@ -977,6 +984,9 @@ mod tests {
         assert_eq!((first.number, second.number), (0, 1));
         assert_eq!(first.name("iPhone"), "iPhone");
         assert_eq!(second.name("iPhone"), "iPhone 2");
+        // Also with the file still open in a program that another thread is
+        // starting.
+        let _starting = first.lock.try_clone().unwrap();
         drop(first);
         assert_eq!(Slot::take(&dir).unwrap().number, 0);
         fs::remove_dir_all(dir).unwrap();

@@ -1820,9 +1820,11 @@ mod tests {
     /// runtimes and tools read what they did.
     #[test]
     fn a_plain_manifest_has_no_new_fields() {
-        let mut plain = Manifest::default();
-        plain.id = "com.example.app".into();
-        plain.version = "1.0.0".into();
+        let plain = Manifest {
+            id: "com.example.app".into(),
+            version: "1.0.0".into(),
+            ..Manifest::default()
+        };
         assert_eq!(
             serde_json::to_string(&plain).unwrap(),
             r#"{"id":"com.example.app","version":"1.0.0","platforms":{}}"#
