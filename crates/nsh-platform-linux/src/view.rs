@@ -666,6 +666,11 @@ fn inherited_scale(widget: &NshView, root: bool) -> f32 {
     }
 }
 
+/// The device pixels per point `widget` is drawn at, for its decoration.
+pub(crate) fn drawing_scale(widget: &impl IsA<gtk::Widget>) -> f32 {
+    SCALE.get().unwrap_or_else(|| surface_scale(widget))
+}
+
 /// Keeps a scale for child views until dropped.
 struct ScaleScope(Option<f32>);
 
@@ -752,6 +757,8 @@ mod imp {
         /// notifications keep ancestor counts in sync on attach, reparent and
         /// detach.
         pub(crate) tracked_parent: glib::WeakRef<super::NshView>,
+        /// What it keeps of being composited offscreen.
+        pub(crate) composited: crate::composite::Composited,
         /// Cached screen-order children for `AccessibleImpl` traversal.
         pub(crate) reading_order: RefCell<Option<ReadingOrderCache>>,
     }
@@ -767,6 +774,7 @@ mod imp {
                 last_size: Cell::new((0, 0)),
                 scrolls: Cell::new(0),
                 tracked_parent: glib::WeakRef::new(),
+                composited: Default::default(),
                 reading_order: RefCell::new(None),
             }
         }
@@ -840,6 +848,8 @@ mod imp {
             if crate::shader::skipped(&obj) {
                 return;
             }
+            // Until it is drawn composited below.
+            self.composited.over();
             let state = self.state.borrow();
             if state.style.hidden || crate::decor::backface_away(&state) {
                 return;
@@ -879,6 +889,9 @@ mod imp {
                 None => {}
             }
             let filters = crate::decor::push_filters(snapshot, &state);
+            if opacity < 1.0 || masked || filters > 0 {
+                crate::composite::drawn(&obj);
+            }
             let (phase, changed) = self.damage.get();
             let phase = phase ^ changed;
             if !crate::shader::tracing() {
@@ -1303,6 +1316,11 @@ impl NshView {
         None
     }
 
+    /// What it keeps of being composited offscreen.
+    pub(crate) fn composited(&self) -> &crate::composite::Composited {
+        &self.imp().composited
+    }
+
     /// Invalidates descendant containers that culled offscreen children
     /// against this view's clip or placement so they re-snapshot at the new
     /// viewport instead of reusing stale cached render nodes.
@@ -1508,6 +1526,9 @@ impl NshView {
             crate::scroll::content_fade(&state)
                 .map(|fade| (fade, (state.frame.size.width.0, state.frame.size.height.0)))
         };
+        if fade.is_some() {
+            crate::composite::drawn(self);
+        }
         // Whether the fade's mask is open: around each run of content,
         // closed before chrome pinned over the viewport so it draws in
         // order, unfaded.

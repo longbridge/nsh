@@ -34,6 +34,18 @@ pub const PROTOCOL_VERSION: u32 = 2;
 /// WebSocket endpoint path.
 pub const WS_PATH: &str = "/ws";
 
+/// The query parameter that carries the app's token in the URL a host on
+/// another machine connects to (`ws://<address>/ws?token=<token>`): a server
+/// that needs one refuses the handshake without it.
+pub const HOST_TOKEN_QUERY: &str = "token";
+
+/// A dev server's `url` as a host shows or logs it: without the query, whose
+/// [`HOST_TOKEN_QUERY`] a screenshot or a recording would give away.
+#[doc(hidden)]
+pub fn shown_url(url: &str) -> &str {
+    url.split_once('?').map_or(url, |(address, _)| address)
+}
+
 /// The endpoint `nsh test --attach` connects to (WebSocket), on loopback
 /// only ([`AttachRequest`]).
 pub const ATTACH_PATH: &str = "/attach";
@@ -1769,6 +1781,13 @@ impl From<log::Level> for LogLevel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shown_url_has_no_token() {
+        let shown = "ws://192.168.1.20:8790/ws";
+        assert_eq!(shown_url(shown), shown);
+        assert_eq!(shown_url(&format!("{shown}?{HOST_TOKEN_QUERY}=ab")), shown);
+    }
 
     #[test]
     fn legacy_bundles_have_no_scheme_claims_and_new_claims_round_trip() {

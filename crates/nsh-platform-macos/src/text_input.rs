@@ -4556,6 +4556,13 @@ impl InputState {
         Some(view)
     }
 
+    /// Whether a modal covers the input ([`crate::navigation::is_covered`]).
+    fn covered(&self) -> bool {
+        self.cx
+            .get()
+            .is_some_and(|(surface, view, _)| crate::navigation::is_covered(&surface, &view))
+    }
+
     /// Focuses the editor (`focus()`, `autoFocus`, a mounted focus),
     /// keeping a selection that is pending, passed in (`keep`) or made by
     /// `selectTextOnFocus` rather than putting the caret at the end.
@@ -5681,7 +5688,9 @@ fn auto_focus(surface: &Rc<Surface>, input: &Rc<InputState>) {
         if crate::window::awaiting_first_frame(surface, &window) {
             return true;
         }
-        input.focus_editor(false);
+        if !input.covered() {
+            input.focus_editor(false);
+        }
         false
     });
 }
@@ -6538,10 +6547,13 @@ pub(crate) fn accessibility_element(view: &NshView) -> Retained<NSView> {
     }
 }
 
-/// `focus()`.
+/// `focus()`. A field a modal covers does not take it: what the user types
+/// would go into a field they cannot see or press.
 pub(crate) fn focus(view: &NshView) {
     let input = view.state().input.clone();
-    if let Some(input) = input {
+    if let Some(input) = input
+        && !input.covered()
+    {
         input.focus_editor(false);
     }
 }

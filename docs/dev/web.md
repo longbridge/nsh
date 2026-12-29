@@ -1527,6 +1527,13 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   platform module's `post` (`nsh-core` `runtime/host.rs`), which checks the name and grant in Rust and throws
   synchronously, then the core sends `Command::HostPost` (command `hostPost`) where the environment has a host;
   `nsh.js` `hostPost` hands it to the host's `post`, or its `call` without one, and drops the result and any failure.
+  `Command::OpenUrl` (command `openUrl`; the URL passed the check and the `openUrl` capability) goes to the host's
+  optional `openUrl(url)` first, the web's side of the embedding app's URL handler (`embedding.md`): `nsh.js`
+  `hostOpenUrl` answers `onOpenUrl` `{ id, opened: true }` when it returns `true` or a promise of it, and calls
+  `window.open` after any other answer, a throw or a rejection (both warned of). It asks the page once the engine call
+  that applied the batch finished (`call`), since the page may run another app in this one's place, which stops the
+  engine. It awaits nothing but a promise: a browser lets a page open a tab only shortly after the user's press. An
+  app replaced meanwhile gets no answer, and its URL is not opened.
   The page sends
   events with `player.hostEvent(event, payload)` (`onHost` `{ type: "event", event, payload }`; one `EventKind` for
   both keeps the kinds within `EventMask`'s 64 bits): the payload is serialized at once (a payload that is
@@ -1534,7 +1541,8 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   events sent before the app runs are queued and delivered in order right after `begin` starts it, so its top-level
   `host.on` listeners get them (no replay to listeners registered later); every `begin` queues again until the new app
   has started, and a start that throws (a trap) drops the queue and the events sent after it. `web/nsh.test.mjs`
-  tests `hostCall`, `hostPost` and this queue on a fake engine (`node --test crates/nsh-platform-web/web/nsh.test.mjs`).
+  tests `hostCall`, `hostPost`, `hostOpenUrl` and this queue on a fake engine
+  (`node --test crates/nsh-platform-web/web/nsh.test.mjs`).
   `Environment::host` is set when the player has a `host` (`nsh_environment`'s `host`, read at start only).
   `nsh package --target web` copies `nsh.json` `web.host` (a JS module relative to `nsh.json`, `package::WebConfig`; `package::web_host_module` requires it inside the app's
   directory once symbolic links are resolved, as `nsh test` does) as `host.<digest>.js`; the page imports it alongside the

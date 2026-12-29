@@ -113,6 +113,10 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
         // transform or clip-path), so settling schedules one coalesced repick.
         let mut geometry_moved = false;
         surface.add_frame_callback(move |surface, now| {
+            // It moves, fades and resizes what the view holds, nothing else.
+            if view.state().input_count == 0 {
+                surface.leaves_inputs();
+            }
             let next = tick(surface, &view, now * 1000.0, &mut geometry_moved);
             if matches!(next, Next::Frame) != looping {
                 looping = !looping;

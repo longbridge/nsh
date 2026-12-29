@@ -528,9 +528,9 @@ pub(crate) struct Surface {
     /// [`crate::text_input::sync`]: it follows them every frame, as nothing
     /// else tells it they moved ([`Surface::tick`]).
     pub(crate) inputs_lifted: Cell<bool>,
-    /// Animated values were written since the last tick: a gesture (pan,
-    /// pinch) writes its bound values from the event, with no batch,
-    /// animation or frame callback, and can put a transform above an input.
+    /// Animated values were written to an input or a view that holds one
+    /// since the last tick, by an animation or from a gesture's event (pan,
+    /// pinch): they can put a transform above the input.
     values_written: Cell<bool>,
     /// Frame callbacks this tick that move no input relative to its
     /// window's geometry ([`Surface::leaves_inputs`]).
@@ -1343,10 +1343,11 @@ impl Surface {
     pub(crate) fn write_animations(&self) {
         #[cfg(test)]
         self.animation_writes.set(self.animation_writes.get() + 1);
-        self.values_written.set(true);
         let (finished, mut moved, repick) = {
             let mut anim = self.anim.borrow_mut();
-            anim.write(&self.mounter.borrow());
+            if anim.write(&self.mounter.borrow()) {
+                self.values_written.set(true);
+            }
             let mut moved = Vec::new();
             anim.write_components(
                 |id| crate::native::has_component(self, id) || crate::gpu_view::has(self, id),
@@ -1384,13 +1385,15 @@ impl Surface {
         self.ensure_ticking();
     }
 
-    /// The frame callback running now moves no input's pad: a scroll step,
+    /// The frame callback running now moves no input's pad: a transition or
+    /// keyframes of a view that holds no input, or a scroll step,
     /// whose views carry their inputs' pads with them (by the container
     /// layer's transform, or by live bounds around an edited input,
     /// `crate::scroll`), while a pad hosted above transforms is followed
     /// anyway ([`Self::inputs_lifted`]). Such a
     /// frame skips [`crate::text_input::sync`]'s walk of the tree, which
-    /// would otherwise run on every frame of a scroll (T-H0195).
+    /// would otherwise run on every frame of a scroll (T-H0195) or of an
+    /// endless animation.
     pub(crate) fn leaves_inputs(&self) {
         self.calls_leaving_inputs
             .set(self.calls_leaving_inputs.get() + 1);
@@ -2143,13 +2146,13 @@ impl Surface {
         // A pad hosted above its input's transforms takes the place those
         // transforms show, so it follows them this frame. Only what can
         // move, show or hide an input, or put a transform above it, asks
-        // for a walk: a batch, an animation whose values changed, a frame
-        // callback (transitions, navigation), values a gesture wrote, a
-        // move, or a pad lifted already. A still frame skips it, and so
-        // does an animating frame whose values held, as does a frame that
-        // only scrolled ([`Self::leaves_inputs`]) (T-H0195).
+        // for a walk: a batch, a frame callback (transitions, navigation),
+        // values an animation or a gesture wrote to a view that holds an
+        // input, a move, or a pad lifted already. A still frame skips it,
+        // and so does a frame that only scrolled or animated views without
+        // inputs ([`Self::leaves_inputs`]) (T-H0195).
         let written = self.values_written.replace(false);
-        if applied || changed || called || moved || written || self.inputs_lifted.get() {
+        if applied || called || moved || written || self.inputs_lifted.get() {
             crate::text_input::sync(self);
         }
     }

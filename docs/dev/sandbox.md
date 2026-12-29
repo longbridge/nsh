@@ -225,7 +225,8 @@ value, since `ShellExecuteW` reads any other as a name of the shell's; a web add
 (`Capabilities::open_url`: `true`, every scheme, or `{ "schemes": [...] }`; `Access::allows_open_url`), in the
 module's call (its promise rejects: a `TypeError` for the URL, `ERR_ACCESS_DENIED` for the capability) and again in
 the core for Rust callers (`false`, logged once). The embedding app's URL
-handler sees only URLs that passed both (`embedding.md` "The host channel").
+handler (on the web the `openUrl` of the page's host) sees only URLs that passed
+both (`embedding.md` "The host channel").
 
 The system's file dialogs and file manager for local paths (`nsh_core::file_dialog`: `FileDialog`,
 `open_path`, `reveal_path`, `move_to_trash`) are no gate for Rust callers: they are native code that reaches the

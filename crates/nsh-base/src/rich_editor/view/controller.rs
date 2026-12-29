@@ -51,10 +51,7 @@ use crate::{
         },
         formats::{DomSerializer, slice_to_text},
         js::{RichClipboardContent, SliceJson, paste_hooks, take_key_answer},
-        model::{
-            Fragment, Mark, Node, SchemaSpec, Slice, utf16_len, utf16_slice,
-            utf16_to_byte as byte_at,
-        },
+        model::{Fragment, Mark, Node, SchemaSpec, Slice, utf16_len, utf16_position, utf16_slice},
         state::{
             Affinity, ClickEvent, Decoration, DecorationSet, EditorState, EditorStateConfig,
             GapCursor, KeyEvent, NodeSelection, Plugin, Selection, TextSelection, Transaction,
@@ -5907,21 +5904,22 @@ fn boundaries(text: &str) -> Vec<usize> {
 // A single step needs just one stop. Give the cursor the entire text
 // for context, including when the caret is already inside a grapheme.
 fn next_boundary(text: &str, off: usize) -> Option<usize> {
-    let mut cursor = GraphemeCursor::new(byte_at(text, off), text.len(), true);
+    let (from, units) = utf16_position(text, off);
+    let mut cursor = GraphemeCursor::new(from, text.len(), true);
     let next = cursor.next_boundary(text, 0).ok()??;
-    Some(utf16_len(&text[..next]))
+    Some(units + utf16_len(&text[from..next]))
 }
 
 fn prev_boundary(text: &str, off: usize) -> Option<usize> {
     // Start after the scalar containing the preceding UTF-16 unit. This
     // also rounds up a position between the halves of a surrogate pair.
-    let from = byte_at(text, off.checked_sub(1)?);
+    let (from, units) = utf16_position(text, off.checked_sub(1)?);
     let Some(ch) = text[from..].chars().next() else {
-        return Some(utf16_len(text));
+        return Some(units);
     };
     let mut cursor = GraphemeCursor::new(from + ch.len_utf8(), text.len(), true);
     let prev = cursor.prev_boundary(text, 0).ok()??;
-    Some(utf16_len(&text[..prev]))
+    Some(units - utf16_len(&text[prev..from]))
 }
 
 /// The UTF-16 length of what Backspace takes before `off` (UTF-16) in
@@ -6498,9 +6496,10 @@ mod tests {
             "e\u{301}\u{fffc}中👩‍💻👍🏽",
             "क्ष नमस्ते กิ 한각",
             "🇦🇧🇨🇩🇪",
+            "中😀a👩‍💻e\u{301}👍🏽z",
         ] {
             let stops = boundaries(text);
-            for off in 0..=utf16_len(text) {
+            for off in 0..=utf16_len(text) + 1 {
                 assert_eq!(
                     next_boundary(text, off),
                     stops.iter().copied().find(|&b| b > off),

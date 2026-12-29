@@ -576,6 +576,12 @@ pub(crate) struct Surface {
     /// The surface is the standalone app's ([`crate::app::run_app`]'s
     /// view), not one embedded in another app, which keeps its lifecycle.
     pub(crate) standalone: Cell<bool>,
+    /// Which display the host asked this surface's windows to open on
+    /// ([`AppOptions::display`](crate::AppOptions::display)).
+    pub(crate) display: Cell<Option<crate::WindowDisplay>>,
+    /// Keep each window's requested content size even when it exceeds its
+    /// display's work area ([`AppOptions::keep_size`](crate::AppOptions::keep_size)).
+    pub(crate) keep_size: Cell<bool>,
     /// Called after the surface is resized (development overlays).
     pub(crate) on_resized: RefCell<Vec<ResizeHandler>>,
     /// The engine missed the deadline of a resize ([`RESIZE_WAIT`]): later
@@ -727,6 +733,8 @@ impl Surface {
             chrome: Default::default(),
             main_unshown: Cell::new(true),
             standalone: Cell::new(false),
+            display: Cell::new(None),
+            keep_size: Cell::new(false),
         });
         SURFACES.with(|s| s.borrow_mut().insert(key, Rc::downgrade(&surface)));
         let weak = Rc::downgrade(&surface);
