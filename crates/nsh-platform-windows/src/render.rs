@@ -8958,8 +8958,10 @@ mod tests {
         color: Color,
         background_color: Option<&'a str>,
         background_image: Option<&'a str>,
+        prepend_gradients: &'a [nsh_core::Gradient],
         clip_text: bool,
         dip_size: (f32, f32),
+        view_width: Option<f32>,
         scale: f32,
         center_x: bool,
     }
@@ -8971,8 +8973,10 @@ mod tests {
                 color: Color::TRANSPARENT,
                 background_color: None,
                 background_image: None,
+                prepend_gradients: &[],
                 clip_text: true,
                 dip_size: (140.0, 80.0),
+                view_width: None,
                 scale: 1.0,
                 center_x: false,
             }
@@ -9011,7 +9015,12 @@ mod tests {
             Some(&surface.root),
             2,
             ViewKind::Text,
-            rect(0.0, 0.0, case.dip_size.0, case.dip_size.1),
+            rect(
+                0.0,
+                0.0,
+                case.view_width.unwrap_or(case.dip_size.0),
+                case.dip_size.1,
+            ),
         );
         let mut style = nsh_core::Style::default();
         if let Some(bg) = case.background_color {
@@ -9024,6 +9033,13 @@ mod tests {
             style
                 .set("backgroundClip", StyleValue::Str("text"))
                 .unwrap();
+        }
+        if !case.prepend_gradients.is_empty() {
+            let effects =
+                std::sync::Arc::make_mut(style.view.effects.get_or_insert_with(Default::default));
+            let mut imgs = case.prepend_gradients.to_vec();
+            imgs.append(&mut effects.background_images);
+            effects.background_images = imgs;
         }
         *tv.state_mut().style = style.view;
         let ox = if case.center_x {
@@ -9312,10 +9328,11 @@ mod tests {
         }
     }
 
-    /// Single-layer `backgroundClip: "text"` (solid color only, or single
-    /// linear gradient only) takes the direct brush fast path with zero
-    /// offscreen bitmaps, while multi-layer compositing caches cleanly and
-    /// aligns with HiDPI coordinates.
+    /// Single-layer `backgroundClip: "text"` (including an opaque top gradient
+    /// over a fallback `backgroundColor` or lower gradients) takes the direct
+    /// brush fast path with zero offscreen bitmaps, while multi-layer
+    /// compositing trims obscured layers, caches cleanly, and aligns with HiDPI
+    /// coordinates.
     #[test]
     fn background_clip_text_single_layer_fast_path_and_hidpi_alignment() {
         let Ok(gfx) = gfx::get() else {
@@ -9365,6 +9382,166 @@ mod tests {
             0,
             "single linear gradient fast path must not bake an offscreen bitmap"
         );
+
+        // Opaque top gradient over fallback `backgroundColor` (and/or lower
+        // gradients) takes the direct brush fast path with zero cached bitmaps.
+        crate::decor::clear_caches();
+        let (opaque_grad_alone, _) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_image: Some("linear-gradient(90deg, #7c3aed, #f59e0b)"),
+                scale: 2.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(crate::decor::cache_stats(), (0, 0));
+        let (opaque_grad_with_fallback, px) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_color: Some("#7c3aed"),
+                background_image: Some(
+                    "linear-gradient(90deg, #7c3aed, #f59e0b), \
+                     radial-gradient(#00ff00, transparent)",
+                ),
+                scale: 2.0,
+                ..Default::default()
+            },
+        );
+        assert_box_corners_white(&opaque_grad_with_fallback, px, "opaque top gradient");
+        assert_eq!(
+            crate::decor::cache_stats(),
+            (0, 0),
+            "opaque top gradient over backgroundColor must keep cache empty"
+        );
+        assert_eq!(
+            opaque_grad_alone, opaque_grad_with_fallback,
+            "opaque top gradient over obscured layers must match standalone brush"
+        );
+
+        // Opaque radial top gradient over `backgroundColor` also stays on the
+        // direct brush fast path.
+        let (opaque_radial_alone, _) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_image: Some("radial-gradient(#7c3aed, #f59e0b)"),
+                ..Default::default()
+            },
+        );
+        let (opaque_radial_over_bg, _) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_color: Some("#ff0000"),
+                background_image: Some("radial-gradient(#7c3aed, #f59e0b)"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(crate::decor::cache_stats(), (0, 0));
+        assert_eq!(opaque_radial_alone, opaque_radial_over_bg);
+
+        // Semi-transparent top gradient over an opaque middle gradient omits
+        // obscured lower gradients and `backgroundColor` from both painting and
+        // the cache key, hitting the same single cache entry.
+        crate::decor::clear_caches();
+        let (trimmed_a, _) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_color: Some("#ff0000"),
+                background_image: Some(
+                    "linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), \
+                     linear-gradient(#00ff00, #00ff00), \
+                     radial-gradient(#ffff00, #ff00ff)",
+                ),
+                ..Default::default()
+            },
+        );
+        let (trimmed_bytes, trimmed_entries) = crate::decor::cache_stats();
+        assert_eq!(trimmed_entries, 1);
+        assert!(trimmed_bytes > 0);
+        let (trimmed_b, _) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_color: Some("#123456"),
+                background_image: Some(
+                    "linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), \
+                     linear-gradient(#00ff00, #00ff00)",
+                ),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            crate::decor::cache_stats(),
+            (trimmed_bytes, 1),
+            "changing obscured layers below an opaque middle gradient must reuse the cached bitmap"
+        );
+        assert_eq!(trimmed_a, trimmed_b);
+
+        // Degenerate (`stops.len() < 2`) or unpaintable (`gradient::paint`
+        // returning `None`) top gradients must not mask layers beneath them.
+        crate::decor::clear_caches();
+        let degenerate = [
+            nsh_core::Gradient {
+                kind: nsh_core::GradientKind::Linear {
+                    angle: nsh_core::geometry::deg(90.0),
+                },
+                stops: Vec::new(),
+                repeating: false,
+            },
+            nsh_core::Gradient {
+                kind: nsh_core::GradientKind::Linear {
+                    angle: nsh_core::geometry::deg(90.0),
+                },
+                stops: vec![nsh_core::ColorStop {
+                    color: Color(0x0000_ffff),
+                    position: None,
+                }],
+                repeating: false,
+            },
+        ];
+        let (under_degenerate, _) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_color: Some("#00ff00"),
+                prepend_gradients: &degenerate,
+                ..Default::default()
+            },
+        );
+        assert_eq!(under_degenerate, solid_only);
+        assert_eq!(crate::decor::cache_stats(), (0, 0));
+
+        // A 2-stop opaque conic gradient whose bitmap exceeds
+        // `GetMaximumBitmapSize()` returns `None` from `gradient::paint`;
+        // `text_clip_brush` falls back to the underlying `backgroundColor`.
+        // SAFETY: a COM call on the live context.
+        let max_side = unsafe { gfx.dc.GetMaximumBitmapSize() };
+        let unpaintable_conic = [nsh_core::Gradient {
+            kind: nsh_core::GradientKind::Conic {
+                from: nsh_core::geometry::deg(0.0),
+                x: nsh_core::geometry::Percentage(0.5),
+                y: nsh_core::geometry::Percentage(0.5),
+            },
+            stops: vec![
+                nsh_core::ColorStop {
+                    color: Color(0x0000_ffff),
+                    position: None,
+                },
+                nsh_core::ColorStop {
+                    color: Color(0x0000_ffff),
+                    position: None,
+                },
+            ],
+            repeating: false,
+        }];
+        let (under_unpaintable, _) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_color: Some("#00ff00"),
+                prepend_gradients: &unpaintable_conic,
+                view_width: Some((max_side + 100) as f32 * 100.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(under_unpaintable, solid_only);
+        assert_eq!(crate::decor::cache_stats(), (0, 0));
 
         // Multi-layer compositing bakes once and hits the decoration cache on redraw.
         crate::decor::clear_caches();

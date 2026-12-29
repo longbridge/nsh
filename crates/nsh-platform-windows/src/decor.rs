@@ -56,6 +56,7 @@ use nsh_core::{
     BorderStyle, Borders, Bounds, ClipPath, Color, CornerRadii, Gradient, GradientKind,
     GradientSize, Outline, Point, Points, Size,
     canvas::FillRule,
+    geometry::{AbsoluteLength, DefiniteLength},
     shape::{self, Segment},
 };
 use rustc_hash::FxHasher;
@@ -278,6 +279,58 @@ fn text_clip_surface(w: f32, h: f32, scale: f32, max_bitmap_size: u32) -> ((u32,
     ((px_w, px_h), (dpi_x, dpi_y))
 }
 
+fn length_is_finite(len: DefiniteLength) -> bool {
+    match len {
+        DefiniteLength::Absolute(AbsoluteLength::Points(p)) => p.0.is_finite(),
+        DefiniteLength::Absolute(AbsoluteLength::Rems(r)) => r.0.is_finite(),
+        DefiniteLength::Fraction(f) => f.0.is_finite(),
+    }
+}
+
+/// True when `g` is drawable and every stop has full alpha, so nothing
+/// painted beneath `g` can show through it.
+fn gradient_is_opaque(g: &Gradient) -> bool {
+    if g.stops.len() < 2
+        || !g
+            .stops
+            .iter()
+            .all(|s| s.color.0 & 0xff == 0xff && s.position.is_none_or(length_is_finite))
+    {
+        return false;
+    }
+    match g.kind {
+        GradientKind::Linear { angle } => angle.0.is_finite(),
+        GradientKind::LinearCorner { .. } => true,
+        GradientKind::Radial { size, x, y, .. } => {
+            x.0.is_finite()
+                && y.0.is_finite()
+                && match size {
+                    GradientSize::Radii { x, y } => length_is_finite(x) && length_is_finite(y),
+                    _ => true,
+                }
+        }
+        GradientKind::Conic { from, x, y } => {
+            from.0.is_finite() && x.0.is_finite() && y.0.is_finite()
+        }
+    }
+}
+
+/// Trims `bg` and any lower gradients obscured by the topmost opaque gradient
+/// in `gradients` (CSS top-first order).
+fn visible_text_clip_layers(bg: Color, gradients: &[Gradient]) -> (Color, &[Gradient]) {
+    match gradients.iter().position(gradient_is_opaque) {
+        Some(end) => (Color::TRANSPARENT, &gradients[..=end]),
+        None => {
+            let bg = if bg.is_transparent() {
+                Color::TRANSPARENT
+            } else {
+                bg
+            };
+            (bg, gradients)
+        }
+    }
+}
+
 /// Cache key of a composited `backgroundClip: "text"` background.
 fn text_clip_key(
     w: f32,
@@ -287,6 +340,7 @@ fn text_clip_key(
     bg: Color,
     gradients: &[Gradient],
 ) -> u64 {
+    let (bg, gradients) = visible_text_clip_layers(bg, gradients);
     let mut hasher = FxHasher::default();
     hasher.write_u8(b't');
     hasher.write_u32(w.to_bits());
@@ -352,6 +406,7 @@ fn bake_text_clip_background(
     w: f32,
     h: f32,
 ) -> Option<Baked> {
+    let (bg, gradients) = visible_text_clip_layers(bg, gradients);
     // SAFETY: a COM call on the live context.
     let max_bitmap_size = unsafe { cx.dc.GetMaximumBitmapSize() };
     let (px, dpi) = text_clip_surface(w, h, cx.scale, max_bitmap_size);
@@ -453,12 +508,13 @@ pub(crate) fn clips_background_to_text(state: &ViewState) -> bool {
 }
 
 /// The brush a `backgroundClip: "text"` view draws its glyphs with, in its
-/// coordinates: its background color and all background gradient layers,
-/// composited bottom to top as in CSS. Single-layer backgrounds (one solid
-/// color or one gradient) return a direct brush with no offscreen bitmap;
-/// multi-layer backgrounds composite into a cached bitmap wrapped in an image
-/// brush. `None` when the view does not clip its background to its text, has
-/// an empty box, or has no visible background.
+/// coordinates: its visible background layers composited bottom to top as in
+/// CSS, stopping at the topmost opaque layer. When only one solid color or one
+/// gradient is visible (including an opaque topmost gradient over a fallback
+/// `backgroundColor` or lower gradients), returns a direct brush with no
+/// offscreen composite bitmap; otherwise composites the visible layers into a
+/// cached bitmap wrapped in an image brush. `None` when the view does not clip
+/// its background to its text, has an empty box, or has no visible background.
 pub(crate) fn text_clip_brush(cx: &DrawCx<'_>, state: &ViewState) -> Option<ID2D1Brush> {
     if !clips_background_to_text(state) {
         return None;
@@ -468,37 +524,42 @@ pub(crate) fn text_clip_brush(cx: &DrawCx<'_>, state: &ViewState) -> Option<ID2D
         return None;
     }
     let bg = state.background();
-    let has_bg = !bg.is_transparent();
-    let gradients = state
+    let mut gradients = state
         .style
         .effects
         .as_deref()
         .map_or(&[][..], |e| &e.background_images[..]);
-    let mut valid = gradients.iter().filter(|g| g.stops.len() >= 2);
-    let first = valid.next();
-    let second = valid.next();
-    match (has_bg, first, second) {
-        (false, None, _) => None,
-        // Fast path: solid background color only, no offscreen bitmap.
-        (true, None, _) => {
-            // Its own brush: the pass's solid brush is recolored for
-            // decorations while the glyphs draw. A text view is never faded in
-            // place (`paints_one_shape`), so the color needs no fade.
-            // SAFETY: a COM call on the live context.
-            let brush = unsafe { cx.dc.CreateSolidColorBrush(&color_f(bg), None) }.ok()?;
-            brush.cast().ok()
+    while let Some(pos) = gradients.iter().position(|g| g.stops.len() >= 2) {
+        let top = &gradients[pos];
+        let lower = &gradients[pos + 1..];
+        let has_lower = !bg.is_transparent() || lower.iter().any(|g| g.stops.len() >= 2);
+        // Fast path: when the topmost drawable gradient is opaque or nothing
+        // lies beneath it, return its direct brush without baking an offscreen
+        // composite bitmap. If painting `top` fails, fall through to `lower`.
+        if gradient_is_opaque(top) || !has_lower {
+            if let Some(paint) = gradient::paint(cx, top, w, h)
+                && let Some(brush) = paint_brush(cx, paint)
+            {
+                return Some(brush);
+            }
+            gradients = lower;
+            continue;
         }
-        // Fast path: single gradient with transparent base color, no offscreen
-        // composite bitmap.
-        (false, Some(g), None) => paint_brush(cx, gradient::paint(cx, g, w, h)?),
-        // Multi-layer path: composite base color and all gradients bottom to
-        // top before masking by the glyphs so antialiased edges never double-
-        // cover or show lower-layer halos.
-        _ => {
-            let baked = bake_text_clip_background(cx, bg, gradients, w, h)?;
-            paint_brush(cx, Paint::Bitmap(baked))
-        }
+        // Multi-layer path: composite visible layers bottom to top before
+        // masking by the glyphs so antialiased edges never double-cover or
+        // show lower-layer halos.
+        let baked = bake_text_clip_background(cx, bg, &gradients[pos..], w, h)?;
+        return paint_brush(cx, Paint::Bitmap(baked));
     }
+    if bg.is_transparent() {
+        return None;
+    }
+    // Its own brush: the pass's solid brush is recolored for decorations
+    // while the glyphs draw. A text view is never faded in place
+    // (`paints_one_shape`), so the color needs no fade.
+    // SAFETY: a COM call on the live context.
+    let brush = unsafe { cx.dc.CreateSolidColorBrush(&color_f(bg), None) }.ok()?;
+    brush.cast().ok()
 }
 
 /// The brush whose alpha fades a scroll view's content at the ends of its
@@ -2452,7 +2513,94 @@ mod tests {
                 (280, 160),
                 (192.0, 192.0),
                 Color(0xff00_00ff),
-                &[linear, radial],
+                &[linear.clone(), radial.clone()],
+            )
+        );
+
+        // An opaque intermediate gradient omits every layer beneath it (both
+        // lower gradients and `backgroundColor`) from the cache key.
+        let opaque_mid = Gradient {
+            kind: GradientKind::Linear { angle: deg(45.0) },
+            stops: vec![stop(Color(0x7c3a_edff)), stop(Color(0xf59e_0bff))],
+            repeating: false,
+        };
+        let trimmed = text_clip_key(
+            140.0,
+            80.0,
+            (140, 80),
+            (96.0, 96.0),
+            Color::TRANSPARENT,
+            &[linear.clone(), opaque_mid.clone()],
+        );
+        assert_eq!(
+            trimmed,
+            text_clip_key(
+                140.0,
+                80.0,
+                (140, 80),
+                (96.0, 96.0),
+                Color(0xff00_00ff),
+                &[linear.clone(), opaque_mid.clone(), radial.clone()],
+            )
+        );
+        assert_eq!(
+            trimmed,
+            text_clip_key(
+                140.0,
+                80.0,
+                (140, 80),
+                (96.0, 96.0),
+                Color(0x00ff_00ff),
+                &[linear.clone(), opaque_mid],
+            )
+        );
+
+        // Even a single non-opaque stop (alpha 0xfe) keeps lower layers active.
+        let nearly_opaque = Gradient {
+            kind: GradientKind::Linear { angle: deg(45.0) },
+            stops: vec![stop(Color(0x7c3a_edff)), stop(Color(0xf59e_0bfe))],
+            repeating: false,
+        };
+        assert_ne!(
+            text_clip_key(
+                140.0,
+                80.0,
+                (140, 80),
+                (96.0, 96.0),
+                Color(0xff00_00ff),
+                &[linear.clone(), nearly_opaque.clone()],
+            ),
+            text_clip_key(
+                140.0,
+                80.0,
+                (140, 80),
+                (96.0, 96.0),
+                Color(0x00ff_00ff),
+                &[linear.clone(), nearly_opaque],
+            )
+        );
+
+        // Degenerate `< 2`-stop gradients (even with opaque stops) must never
+        // mask layers beneath them.
+        let degenerate_one_stop = Gradient {
+            kind: GradientKind::Linear { angle: deg(0.0) },
+            stops: vec![stop(Color(0x0000_ffff))],
+            repeating: false,
+        };
+        let degenerate_empty = Gradient {
+            kind: GradientKind::Linear { angle: deg(0.0) },
+            stops: Vec::new(),
+            repeating: false,
+        };
+        assert_eq!(
+            base,
+            text_clip_key(
+                140.0,
+                80.0,
+                (140, 80),
+                (96.0, 96.0),
+                Color(0xff00_00ff),
+                &[degenerate_empty, degenerate_one_stop, linear, radial,],
             )
         );
     }
