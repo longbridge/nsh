@@ -1977,6 +1977,15 @@ fn prepare_core(
         .collect();
     let (strut_up, strut_shift, may_undermeasure_last_line, reach) = if lh > 0.0 {
         let strut_font = engine.fonts.get(&strut_style);
+        // Most texts have the strut's font: it is looked up once.
+        let strut_key = FontCache::key(&strut_style);
+        let font = |style: &ResolvedTextStyle| {
+            if FontCache::key(style) == strut_key {
+                strut_font.clone()
+            } else {
+                engine.fonts.get(style)
+            }
+        };
         // SAFETY: a valid font.
         let (ascent, descent, leading) = unsafe {
             (
@@ -2016,14 +2025,14 @@ fn prepare_core(
                 || text
                     .spans
                     .iter()
-                    .any(|span| is_near_natural_line_height(&engine.fonts.get(&span.style), lh)));
+                    .any(|span| is_near_natural_line_height(&font(&span.style), lh)));
         let line = nsh_platform_apple::ink::FixedLine {
             height: lh,
             strut_ascent: ascent,
             baseline: up + shift,
             scale: engine.scale.get(),
         };
-        let reach = line.reach_past(text, &engine.fonts.inks, |style| engine.fonts.get(style));
+        let reach = line.reach_past(text, &engine.fonts.inks, font);
         (Some(up), shift, near, reach)
     } else {
         (None, 0.0, false, Default::default())
