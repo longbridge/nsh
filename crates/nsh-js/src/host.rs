@@ -5769,6 +5769,42 @@ const report = (v) => text(String(v));
         assert!(host.fatal().is_some());
     }
 
+    /// Running out of memory while the web classes are made throws, and the VM
+    /// is still freed: QuickJS aborts the process when an object is left.
+    #[test]
+    fn a_vm_out_of_memory_in_its_first_web_global_is_freed() {
+        use rquickjs::qjs;
+        let limit = |host: &Host, bytes: i64| {
+            host.cx.with(|cx| unsafe {
+                qjs::JS_SetMemoryLimit(qjs::JS_GetRuntime(cx.as_raw().as_ptr()), bytes as _)
+            })
+        };
+        let mut failures = 0;
+        for room in (0..200_000).step_by(97) {
+            let host = Host::with_options(HostOptions {
+                harden: true,
+                ..HostOptions::default()
+            })
+            .unwrap();
+            let used = host.cx.with(|cx| unsafe {
+                let rt = qjs::JS_GetRuntime(cx.as_raw().as_ptr());
+                qjs::JS_RunGC(rt);
+                let mut usage = std::mem::zeroed::<qjs::JSMemoryUsage>();
+                qjs::JS_ComputeMemoryUsage(rt, &mut usage);
+                usage.malloc_size
+            });
+            limit(&host, used + room);
+            let done = host.eval_source("void fetch;").is_ok();
+            limit(&host, 0);
+            drop(host);
+            if done {
+                break;
+            }
+            failures += 1;
+        }
+        assert!(failures > 10, "only {failures} limits were too low");
+    }
+
     #[test]
     fn too_many_changes_at_once_stop_the_vm() {
         let host = sandboxed(Limits {

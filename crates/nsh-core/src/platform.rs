@@ -2255,6 +2255,12 @@ pub enum HttpBody {
     Empty,
     /// All of it, known up front.
     Bytes(Vec<u8>),
+    /// All of it, in bytes something else holds as well: the `Blob` or `File`
+    /// JS sends, whose bytes may be a file mapped into memory and larger than
+    /// the memory there is. A network stack must not copy them whole. Internal:
+    /// [`HttpBody::as_bytes`] reads both kinds.
+    #[doc(hidden)]
+    Shared(crate::ImageData),
     /// Produced while the request is sent (a `ReadableStream`), in chunks
     /// the stack asks for one at a time ([`FetchEvent::BodyWanted`]); sent
     /// with chunked transfer encoding.
@@ -2267,7 +2273,18 @@ impl HttpBody {
         match self {
             HttpBody::Empty => true,
             HttpBody::Bytes(b) => b.is_empty(),
+            HttpBody::Shared(b) => b.is_empty(),
             HttpBody::Stream => false,
+        }
+    }
+
+    /// The bytes known up front: `None` without a body, or for a streamed one.
+    #[doc(hidden)]
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            HttpBody::Bytes(b) => Some(b),
+            HttpBody::Shared(b) => Some(b),
+            HttpBody::Empty | HttpBody::Stream => None,
         }
     }
 }
