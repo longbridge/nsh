@@ -1016,7 +1016,7 @@ public class NshView extends FrameLayout {
         // Joining the engine needs no Java lock.
         if (taken != 0) Native.destroy(taken);
         mounter.closeModals();
-        mounter.destroyComponents();
+        mounter.destroyComponents(false);
         mounter.cancelAnimations();
         endShaders();
     }
@@ -1066,7 +1066,7 @@ public class NshView extends FrameLayout {
      */
     void appStopped() {
         toUi(() -> {
-            mounter.destroyComponents();
+            mounter.destroyComponents(true);
             mounter.cancelAnimations();
             endShaders();
             mounter.forgetViews();
@@ -2023,6 +2023,7 @@ public class NshView extends FrameLayout {
     void engineFailed(String message) {
         NshAppError error = new NshAppError(NshAppError.Kind.LOAD, message, null);
         toUi(() -> {
+            mounter.settleLeft();
             if (appErrorListener != null) appErrorListener.onAppError(error);
         });
     }
@@ -2031,6 +2032,8 @@ public class NshView extends FrameLayout {
         String text = error.text();
         android.util.Log.e("nsh", text);
         toUi(() -> {
+            // No batch of this app comes to do it.
+            if (error.isFatal()) mounter.settleLeft();
             if (errorListener != null) errorListener.onError(text);
             if (appErrorListener != null) appErrorListener.onAppError(error);
         });
