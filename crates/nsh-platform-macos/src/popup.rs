@@ -91,8 +91,38 @@ thread_local! {
 #[derive(Default)]
 pub(crate) struct Popups {
     /// The area each root view was last given (`None`: its overlays stay
-    /// in it), so only changes are sent.
-    areas: RefCell<Vec<(NodeId, Option<Bounds<Points>>)>>,
+    /// in it) and what `work_area` last read cheaply to compute it, so only
+    /// changes are sent and `NSScreen`'s `visibleFrame` is not queried on
+    /// every batch.
+    areas: RefCell<Vec<RootArea>>,
+    /// Set when a window moved or screen parameters may have changed: the
+    /// next `tell_areas` recomputes the cached areas even if frames match.
+    dirty: Cell<bool>,
+}
+
+/// What the last `work_area` of a root view computed from, besides its result.
+struct RootArea {
+    id: NodeId,
+    area: Option<Bounds<Points>>,
+    /// Local geometry `work_area` depends on, cheap to read without the
+    /// window server: `(window frame on screen, root frame in window, screen
+    /// pointer, window level)`.
+    key: Option<AreaKey>,
+}
+
+type AreaKey = (NSRect, NSRect, usize, isize);
+
+/// The local inputs of [`work_area`] for `root`, read without asking the
+/// window server for `visibleFrame` (`None` while it has no window or screen).
+fn area_key(root: &NshView) -> Option<AreaKey> {
+    let window = root.ns().window()?;
+    let screen = window.screen()?;
+    Some((
+        window.frame(),
+        root.ns().frame(),
+        Retained::as_ptr(&screen) as usize,
+        window.level(),
+    ))
 }
 
 /// An overlay shown in a panel of its own.
@@ -194,6 +224,7 @@ pub(crate) fn sync(surface: &Surface) {
 /// A window of `surface` moved, resized or went to another screen: its
 /// overlays' area follows, and their panels their place.
 pub(crate) fn window_moved(surface: &Surface) {
+    surface.popups.dirty.set(true);
     if OPEN.with_borrow(Vec::is_empty) && surface.popups.areas.borrow().is_empty() {
         return;
     }
@@ -209,18 +240,34 @@ fn shows_beyond(view: &NshView) -> bool {
 /// Gives each root view the area of its window's screen its overlays show
 /// in ([`work_area`]), in its coordinates (none while it has no screen).
 fn tell_areas(surface: &Surface, roots: &[NshView]) {
+    let dirty = surface.popups.dirty.replace(false);
     let mut areas = surface.popups.areas.borrow_mut();
     let ids: Vec<NodeId> = roots.iter().map(NshView::id).collect();
-    areas.retain(|(id, _)| ids.contains(id));
+    areas.retain(|a| ids.contains(&a.id));
     for root in roots {
         let id = root.id();
+        let key = area_key(root);
+        let at = areas.iter().position(|a| a.id == id);
+        // A batch that moves only views inside the window leaves `key`
+        // untouched: keep the area already computed for it rather than
+        // calling `NSScreen.visibleFrame` (a window-server round trip) again.
+        if !dirty
+            && let Some(i) = at
+            && areas[i].key.is_some()
+            && areas[i].key == key
+        {
+            continue;
+        }
         let area = work_area(root);
-        let at = areas.iter().position(|(r, _)| *r == id);
+        let old = at.map(|i| areas[i].area);
         match at {
-            Some(i) if areas[i].1 == area => continue,
+            Some(i) if old == Some(area) && key.is_some() => {
+                areas[i].key = key;
+                continue;
+            }
             None if area.is_none() => continue,
-            Some(i) => areas[i].1 = area,
-            None => areas.push((id, area)),
+            Some(i) => areas[i] = RootArea { id, area, key },
+            None => areas.push(RootArea { id, area, key }),
         }
         surface.control(|c| c.set_root_overlay_area(id, area));
     }

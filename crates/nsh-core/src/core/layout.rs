@@ -1168,6 +1168,29 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether a resize burst holds `layout`'s text (keeps its previous
+    /// layout rather than laying it out at the resize width now). Marks it
+    /// `held` when `mark` is set. Shared by [`Core::flush_text`] and
+    /// `Core::set_frame`, which keeps a held text's `Frame` size too so no
+    /// native text layer resizes without a new `Text` layout.
+    pub(super) fn hold_text_in_resize(&mut self, layout: LayoutId, mark: bool) -> bool {
+        let Some(commit) = self.measure_cache.resizing else {
+            return false;
+        };
+        let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) else {
+            return false;
+        };
+        let held = cx.near_screen != commit
+            && cx
+                .laid_out
+                .as_ref()
+                .is_some_and(|l| Arc::ptr_eq(&l.text, &cx.text));
+        if held && mark {
+            cx.held = true;
+        }
+        held
+    }
+
     /// Makes the final layout of every queued text block whose content or
     /// box changed, and emits it.
     pub(super) fn flush_text(&mut self) {
@@ -1190,15 +1213,7 @@ impl<M: TextEngine> Core<M> {
             if !created {
                 continue;
             }
-            if let Some(commit) = self.measure_cache.resizing
-                && let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout)
-                && cx.near_screen != commit
-                && cx
-                    .laid_out
-                    .as_ref()
-                    .is_some_and(|l| Arc::ptr_eq(&l.text, &cx.text))
-            {
-                cx.held = true;
+            if self.hold_text_in_resize(layout, true) {
                 continue;
             }
             // Whatever Taffy keeps for it (`emit_frames_in`).

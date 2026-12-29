@@ -5882,3 +5882,131 @@ fn scroll_children_freeze_during_drag_while_viewport_grows_and_preserves_content
         "ScrollContent updates once drag ends"
     );
 }
+
+#[test]
+fn live_drag_holds_text_frame_size_until_release_then_settles() {
+    let mut c = Core::new(
+        WordsEngine {
+            greedy: true,
+            ..WordsEngine::default()
+        },
+        size_pt(320.0, 400.0),
+    );
+    c.set_content_culling(false);
+    let text = "aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd";
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(
+                2,
+                &[
+                    ("width", StyleValue::Number(160.0)),
+                    ("height", StyleValue::Number(200.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 5,
+                text: text.into(),
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    let first = c.commit().unwrap();
+    let frame4 = |items: &[MountItem]| {
+        items.iter().rev().find_map(|item| match item {
+            MountItem::Frame { id: 4, frame } => Some(*frame),
+            _ => None,
+        })
+    };
+    let w0 = frame4(&first.items).expect("initial text frame").size.width;
+
+    c.drag_resizes = 1;
+    c.sync_resizing();
+    let _ = c.commit();
+
+    apply(
+        &mut c,
+        vec![style_op(2, &[("width", StyleValue::Number(120.0))])],
+    );
+    let drag1 = c.commit().unwrap();
+    assert!(
+        !drag1
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Text { id: 4, .. })),
+        "no text typeset during pointer drag: {drag1:?}"
+    );
+    if let Some(f) = frame4(&drag1.items) {
+        assert_eq!(f.size.width, w0, "text frame width held during drag");
+    }
+
+    apply(
+        &mut c,
+        vec![style_op(2, &[("width", StyleValue::Number(100.0))])],
+    );
+    let drag2 = c.commit().unwrap();
+    if let Some(f) = frame4(&drag2.items) {
+        assert_eq!(
+            f.size.width, w0,
+            "text frame width still held on second move"
+        );
+    }
+
+    // A text whose content changed mid-drag is not held: it typesets now and
+    // gets its new size together with its new `Text`.
+    apply(
+        &mut c,
+        vec![Op::SetText {
+            id: 5,
+            text: "short words".to_owned(),
+        }],
+    );
+    let changed = c.commit().unwrap();
+    let changed_w = frame4(&changed.items)
+        .expect("frame emitted for changed text during drag")
+        .size
+        .width;
+    assert_ne!(changed_w, w0, "changed text gets its new width");
+    assert!(
+        changed
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Text { id: 4, .. })),
+        "changed text also emits its Text layout during drag"
+    );
+
+    c.drag_resizes = 0;
+    c.sync_resizing();
+    let end_batch = c.commit();
+    if let Some(end_batch) = end_batch {
+        assert!(
+            !end_batch
+                .items
+                .iter()
+                .any(|i| matches!(i, MountItem::Text { id: 4, .. })),
+            "changed text already laid out at its final width needs no release re-typeset"
+        );
+    }
+}

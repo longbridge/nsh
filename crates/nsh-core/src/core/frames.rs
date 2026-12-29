@@ -483,6 +483,22 @@ impl<M: TextEngine> Core<M> {
     }
 
     pub(super) fn set_frame(&mut self, key: Key, frame: Bounds<Points>) {
+        // A text whose layout this resize burst holds gets no new `Text`
+        // (`flush_text` skips it): keep its `Frame` size too (position still
+        // follows its container), so native text layers neither re-raster on
+        // every resize nor stretch an old picture. The release settle's
+        // dirty text layouts emit the new size with `Text`. A text whose
+        // content changed is not held and gets both its new size and `Text`.
+        let text_layout = self.nodes[key as usize].layout;
+        let has_frame = !self.nodes[key as usize].frame.origin.x.is_nan();
+        let held = self.drag_resizes > 0
+            && text_layout.is_some_and(|l| self.hold_text_in_resize(l, false))
+            && has_frame;
+        let frame = if held {
+            Bounds::new(frame.origin, self.nodes[key as usize].frame.size)
+        } else {
+            frame
+        };
         let node = &mut self.nodes[key as usize];
         if node.frame != frame {
             let resized = node.frame.size != frame.size;

@@ -2515,6 +2515,8 @@ pub(crate) fn screens_changed(surface: &Surface) {
     }
     // The primary window may be on a display of another scale now.
     surface.window_environment();
+    // `visibleFrame` may have changed (the Dock or menu bar) without a window frame change.
+    crate::popup::window_moved(surface);
 }
 
 // --- The key window in the background -----------------------------------------------------

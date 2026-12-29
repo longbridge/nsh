@@ -139,6 +139,10 @@ the whole drag, wherever the pointer goes.
 
 `disabled` keeps every handle where it is (a locked layout).
 
+While you drag a handle with the mouse, NSH keeps the handle's cursor and pauses hover changes on the content under
+the pointer. Text in a panel keeps its line breaks and glyph shape during the drag. It wraps to the new width when
+you release.
+
 ## Props
 
 ### ResizablePanelGroup

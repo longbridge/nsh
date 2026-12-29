@@ -4,6 +4,86 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Split drags on macOS: skip window-server overlay-area round trips on batches that do not move windows, pause content
+hover during a drag a blocking responder owns, and keep held text's `Frame` size (`nsh-platform-macos` `popup.rs`,
+`input.rs`, `window.rs`, `nsh-core` `core/layout.rs`, `core/frames.rs`, 2026-12-29, Apple M3 Pro, macOS 26.6.2, release
+except the `nsh test` and `jank.py` rows, against `a893f8984`).
+
+Three costs sat on every mouse move of a panel handle:
+
+- `Surface::apply_batch` ends with `popup::sync` → `tell_areas` → `work_area`, which read `NSScreen.visibleFrame` on
+  every batch even when nothing about the window's screen area changed. On macOS 26 `visibleFrame` is a synchronous
+  WindowServer `mach_msg` round trip: `sample` of the baseline host during a drag had 502 of 732 main-thread samples in
+  `Surface::drain` on that stack. `tell_areas` now skips `work_area` while a cached area's key (`window.frame`, root
+  frame, screen pointer, window level, kept in `RootArea.key`) matches and the area is not marked dirty; `window_moved`
+  marks it dirty and `window::screens_changed` calls `window_moved` so Dock and display changes still recompute it.
+- Drag moves ran `hover` (hit picking and enter/leave dispatch) and `mouse_moved` (`onMouseMove`) even while a
+  blocking responder (`input.js_block`, such as a resize handle's touch claim) owned the gesture. `input.rs` now skips
+  both on `LeftMouseDragged` while `js_block` is set and sets `hover_frozen`; `hovered` (and its resize cursor) stays on
+  the handle, and `LeftMouseUp` picks hover once at the release point.
+- During a live resize `flush_text` already held texts laid out before the drag (no new `Text`), but `set_frame` still
+  sent their resized `Frame`s, resizing native text layers without a matching `Text`. `Core::hold_text_in_resize`
+  (`layout.rs`) is now shared by `flush_text` and `set_frame` (`frames.rs`): a held text keeps its `Frame` size while
+  its position follows its panel (an unchanged origin and size send no `Frame` at all). Text whose content changes is
+  not held and gets its new `Text` and size in the same commit; held texts are typeset once on release.
+
+`nsh test --trace` (debug, medians of 7 interleaved pairs on the machine above; "mid-drag" batches are those of a
+`drag(...)` step between its press batch and its release batch, so release text layout is excluded; mount items and
+`perf commit` times come from stderr lines with `mount items > 0` paired with non-empty stdout `──` blocks):
+
+- `./target/debug/nsh test examples/gallery/tests/resizable.test.tsx --filter "dragging a handle" --trace`
+- `./target/debug/nsh test examples/gallery/tests/dock.test.tsx --filter "dragging the handles" --trace`
+
+| Mid-drag case | Metric | Before | After |
+|---|---|---:|---:|
+| `resizable` handle drags (8 batches) | mount items, sum | 146 | 117 |
+| | `Frame` items, sum | 128 | 88 |
+| | `Text` items, sum | 0 | 0 |
+| `dock` handle drags (11 batches) | mount items, sum | 430 | 394 |
+| | `Frame` items, sum | 416 | 376 |
+| | `Text` items, sum | 0 | 0 |
+
+Release `Text` counts are unchanged (11 and 17 per run, as before). Core commit `perf commit` time at p50 is unchanged
+within run noise (220.5 → 224.5 µs for `resizable`, 379 → 385 µs for `dock`); the drop is in items the main thread has
+to apply.
+
+Continuous mouse drags measured on a native probe (release, same probe source compiled before and after; the before
+binary built with all changes stashed). Workload: a 1200 × 800 window holding two 320 pt tall `h_resizable` groups,
+each with a fixed left panel (`size` 240, range 160..460), an unsized middle panel (`min_size` 120, `fixed` off) and a
+fixed right panel (`size` 300, range 180..480); the left panel holds 6 long wrapping paragraphs either directly in a
+`View` (`plain-text-x`) or inside a `Scroll` (`scroll-text-x`). The probe presses the left handle at its center
+(`convertPoint:toView:` of the panel view's right edge + 0.5), checks a −10 pt grab move, then moves the mouse on a
+sine wave of ±55 pt around that start (`offset = −55·sin(4πt)`, two periods over 180 moves at 16.67 ms per move, well
+inside min/max), pumping the application run loop between moves and reading `PerfMonitor::snapshot()` before
+`LeftMouseUp`. Pointer lag is `|displayed right edge + 0.5 − pointer x|` in window points, read after pumping each
+move. Medians of 5 interleaved runs (all 10 runs grabbed the handle and followed all 180 moves):
+
+| Probe scene | Metric | Before | After |
+|---|---|---:|---:|
+| `plain-text-x` | main-thread `frame` cost mean / p50 / p95 / max (ms) | 0.342 / 0.328 / 0.520 / 1.390 | 0.241 / 0.273 / 0.397 / 0.623 |
+| | `sendEvent` time p50 / p95 (µs) | 52.7 / 87.3 | 39.1 / 64.7 |
+| | pointer lag p50 / p95 (pt) | 0.30 / 0.43 | 0.30 / 0.43 |
+| `scroll-text-x` | main-thread `frame` cost mean / p50 / p95 / max (ms) | 0.293 / 0.284 / 0.471 / 0.726 | 0.269 / 0.248 / 0.406 / 0.658 |
+| | `sendEvent` time p50 / p95 (µs) | 49.9 / 75.9 | 40.6 / 71.6 |
+| | pointer lag p50 / p95 (pt) | 0.30 / 0.43 | 0.30 / 0.43 |
+
+On this 60 Hz machine both builds deliver frames on every display link period (`frame_interval` and `tick_interval`
+p50 16.68 ms, p95 16.68–16.681 ms in every run), so this light harness shows lower main-thread work per frame rather
+than a frame-rate change; the held-text `Frame` saving is larger on text that would otherwise emit a changed `Frame`
+origin and width each move.
+
+`python3 examples/bench/jank/jank.py --nsh <checkout>/target/debug/nsh` (debug host, default `--runs 3`; absolute path
+needed because `jank.py` runs `nsh` with `examples/bench/jank` as cwd). Both before and after print `OK: within budget`:
+
+| Metric | Before | After |
+|---|---:|---:|
+| startup median (ms) | 389 | 370 |
+| animation `frame` p95 (ms) | 1.01 | 1.12 |
+| animation `gap` p50 / p95 (ms) | 16.68 / 16.69 | 16.68 / 16.69 |
+| scroll `frame` p95 (ms) | 4.09 | 4.46 |
+| scroll `gap` p50 / p95 (ms) | 16.68 / 16.69 | 16.68 / 16.69 |
+| `over` (animation / scroll, %) | 0 / 0 | 0 / 0 |
+
 RichEditor tables with a vertical merge (`nsh-base` `rich_editor/tables/map.rs`, 2026-12-26, Linux x86-64,
 Intel Xeon Platinum 8573C, release, against `9253387c7`). In `bench_table_map_rowspans` one cell spans the first
 two rows. The width pass now visits each cell once. Times are per `TableMap::compute`, ten maps per run, medians

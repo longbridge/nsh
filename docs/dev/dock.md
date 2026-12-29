@@ -235,6 +235,14 @@ panel where it was, and the app persists one layout.
   drags are touches too), reads the panels' laid out sizes once as the drag starts, and resizes the panel before the
   handle on every move. Nothing reaches JS until the drag ends: when it changed the sizes, the group reports every
   visible panel's size (`onResize({ sizes })`), each changed panel its own.
+- While a pointer resize drag runs (`Core::drag_resizes` > 0), visible `Scroll` / `List` subtrees keep their laid-out
+  content and only their own frame is updated, and text laid out before the drag keeps its `Text` and its `Frame` size
+  (`Core::hold_text_in_resize` is shared by `flush_text` and `set_frame`): its position still follows its panel, so it
+  is neither re-typeset nor re-rasterized or stretched each move, and only text whose content changes is laid out and
+  emitted during the drag. On release the held text is laid out once at the final width. On macOS a drag owned by a
+  blocking responder (`input.js_block`, as `ResizeHandle`'s band claims) also skips content hover picking and
+  `onMouseMove` during drag moves, keeping the handle's cursor; release picks hover once at where it ends (`input.rs`
+  `hover_frozen`).
 - A panel's `size` is what it wants, within its range: unsized panels share what is left (in proportion to the sizes
   when every panel has one), and when the group is too small the panels shrink (`fixed` ones aside) and come back to
   their sizes when room returns. A drag gives the panels it moved the user's sizes until the app passes a new `size`;

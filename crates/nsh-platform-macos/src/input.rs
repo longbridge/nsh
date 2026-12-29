@@ -191,6 +191,9 @@ pub(crate) struct Input {
     gestures: RefCell<FxHashMap<NodeId, (objc2::rc::Weak<ViewObj>, GestureValues)>>,
     /// The JS responder blocks native scrolling and pans.
     js_block: Cell<bool>,
+    /// Hover updates were skipped during a drag a blocking responder owns,
+    /// so the release picks hover once at where it ends.
+    hover_frozen: Cell<bool>,
     /// Where the mouse last was, in the coordinates of its own window root.
     last: Cell<Option<PointerPosition>>,
     /// The cursor this surface last set (`None`: another may show, a
@@ -357,6 +360,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.cursor.set(None);
     input.gestures.borrow_mut().clear();
     input.js_block.set(false);
+    input.hover_frozen.set(false);
 }
 
 /// `TrackStates`.
@@ -1524,8 +1528,17 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
             // Entered and left before the move, as in the DOM: a view the
             // drag came over hears it move there.
             let mouse = Mouse::of(event);
-            hover(surface, &root, x, y, mouse);
-            mouse_moved(surface, x, y, mouse);
+            // A blocking responder owns the drag (a resize handle, a slider):
+            // like VS Code's `pointer-events: none` on pane content during a
+            // sash drag, the content under the pointer neither enters/leaves
+            // hover nor hears `onMouseMove` until the drag ends. Keeping
+            // `hovered` on the handle also keeps its cursor for the drag.
+            if input.js_block.get() {
+                input.hover_frozen.set(true);
+            } else {
+                hover(surface, &root, x, y, mouse);
+                mouse_moved(surface, x, y, mouse);
+            }
             motion(surface, x, y, time);
         }
         NSEventType::LeftMouseUp => {
@@ -1546,6 +1559,9 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
                 aux_click_up(surface, &root, x, y, mouse.modifiers, AuxClickButton::Right);
             }
             up(surface, x, y, time);
+            if input.hover_frozen.replace(false) {
+                hover(surface, &root, x, y, mouse);
+            }
             set_cursor_at(surface, &root, x, y, true);
             let control = input.window_control.borrow_mut().take();
             if let Some((view, control)) = control
@@ -2754,6 +2770,7 @@ fn down(
     }
     let input = &surface.input;
     input.js_block.set(false);
+    input.hover_frozen.set(false);
     let native = hit.native.is_some();
     let views = chain(&hit.view);
     // Stop momentum snaps, smooth wheel glides, or remaining coasting in
