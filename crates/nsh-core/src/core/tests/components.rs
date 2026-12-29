@@ -4239,9 +4239,10 @@ fn ManyWatched() -> impl IntoElement {
     view()
 }
 
-/// Views that come, move, go and are made again, refs that go from one to
-/// another, watches that start and end, and zooms, some of each in a round:
-/// after it each watch holds what looking at all of them again gives.
+/// Views that come, move, are fixed to the window, go and are made again, at
+/// once or later, refs that go from one to another, watches that start and
+/// end, and zooms, some of each in a round: after it each watch holds what
+/// looking at all of them again gives.
 #[test]
 fn scale_watches_hold_what_looking_at_all_again_gives() {
     const PAGES: std::ops::Range<NodeId> = 9_000..9_003;
@@ -4270,11 +4271,16 @@ fn scale_watches_hold_what_looking_at_all_again_gives() {
         },
     };
     apply(&mut core, (PAGES.start..VIEWS.end).map(create).collect());
-    let (mut told, mut reordered) = (0, 0);
-    for round in 0..4_000 {
+    let (mut told, mut reordered, mut left) = (0, 0, 0);
+    for round in 0..6_000 {
         for _ in 0..=below(4) {
             let id = PAGES.start + below(13) as NodeId;
-            match below(12) {
+            if core.key(id).is_err() {
+                // It went before, in this round or an earlier one.
+                apply(&mut core, vec![create(id)]);
+                continue;
+            }
+            match below(13) {
                 // To another place in what it is in, one or a few times.
                 0 => {
                     let at = core.nodes[core.key(id).unwrap() as usize].parent;
@@ -4291,7 +4297,9 @@ fn scale_watches_hold_what_looking_at_all_again_gives() {
                 // Into the page or a view that is not in it.
                 1..5 => {
                     let into = PAGES.start + below(13) as NodeId;
-                    let mut at = core.key(into).unwrap();
+                    let Ok(mut at) = core.key(into) else {
+                        continue;
+                    };
                     while at != NO_KEY && core.nodes[at as usize].id != id {
                         at = core.nodes[at as usize].parent;
                     }
@@ -4320,19 +4328,30 @@ fn scale_watches_hold_what_looking_at_all_again_gives() {
                     }
                 }
                 9 if below(2) == 0 => {
-                    // Gone for good, and another with its id.
+                    // Gone for good, what is in it left; another with its id
+                    // comes at once, or later.
                     for target in targets.iter().filter(|t| t.node() == Some(id)) {
                         target.detach(id);
                     }
                     if core.nodes[core.key(id).unwrap() as usize].parent != NO_KEY {
                         put(&mut core, id, None);
                     }
-                    apply(&mut core, vec![Op::Release { id }, create(id)]);
+                    let children = &core.nodes[core.key(id).unwrap() as usize].children;
+                    left += children.len();
+                    apply(&mut core, vec![Op::Release { id }]);
+                    if below(2) == 0 {
+                        apply(&mut core, vec![create(id)]);
+                    }
                 }
                 9 => {
                     let _entered = core.components.runtime.enter();
                     let twice = WATCHED_TWICE.get().unwrap();
                     twice.set(twice.get_untracked() ^ 1 << below(6));
+                }
+                10 if VIEWS.contains(&id) => {
+                    let position = ["fixed", "relative"][below(2) as usize];
+                    let position = [("position", StyleValue::Str(position))];
+                    apply(&mut core, vec![style_op(id, &position)]);
                 }
                 _ => {
                     let page = PAGES.start + below(3) as NodeId;
@@ -4353,6 +4372,19 @@ fn scale_watches_hold_what_looking_at_all_again_gives() {
     }
     assert!(told > 1_000, "few were zoomed: {told}");
     assert!(reordered > 300, "few were reordered: {reordered}");
+    assert!(left > 100, "few were left: {left}");
+}
+
+/// A view is released and what is in it is not: the watched element is out of
+/// the zoomed page then. The released view cannot say so, being gone at the
+/// round's end.
+#[test]
+fn a_scale_watch_hears_what_its_element_is_in_released() {
+    let (mut core, [[first, pane, _], _]) = two_pages();
+    core.set_zoom(first, 2.0);
+    assert_eq!(heard(&mut core), [2.0]);
+    apply(&mut core, vec![Op::Release { id: pane }]);
+    assert_eq!(heard(&mut core), [1.0]);
 }
 
 /// A row that goes, or that takes another place among its siblings, as one

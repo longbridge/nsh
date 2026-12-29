@@ -1200,8 +1200,10 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The scale view `key` shows at, laid out or not: the zoom of the
-    /// scroll views around it; 1 out of the tree. Whatever changes it calls
-    /// [`Self::scales_changed`].
+    /// scroll views around it; 1 out of the tree. Whatever changes it says so:
+    /// [`Self::scales_changed`] when it may be that of any view,
+    /// [`Self::scale_watched_moves`] for a view that comes, moves or goes, and
+    /// `ScaleWatches::mark` for a ref on another element or a new watch.
     pub(super) fn shown_scale(&self, key: Key) -> f32 {
         let origin = self.page_origin(key);
         if origin.in_tree { origin.scale } else { 1.0 }
