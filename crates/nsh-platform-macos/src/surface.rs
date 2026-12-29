@@ -49,6 +49,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use block2::RcBlock;
 use crossbeam_channel::{Receiver, Sender};
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 use nsh_core::{EventKind, EventPayload, MountBatch, MountItem, NodeId, Points, ROOT_ID, Size};
@@ -60,7 +61,7 @@ use nsh_platform_apple::core_text::DeviceScale;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol};
+use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
 use objc2_quartz_core::{CADisplayLink, CATransaction};
 use rustc_hash::FxHashMap;
 
@@ -2209,6 +2210,17 @@ pub(crate) fn quiet<R>(f: impl FnOnce() -> R) -> R {
     let r = f();
     CATransaction::commit();
     r
+}
+
+/// Runs `f` from the main run loop once the batch being applied is done, in
+/// the order asked. For what AppKit animates before its call returns (a
+/// sheet that opens): in the batch's transaction ([`quiet`]) no frame of it
+/// reaches the screen.
+pub(crate) fn after_batch(f: impl Fn() + 'static) {
+    // SAFETY: an immutable constant of Foundation.
+    let modes = NSArray::from_slice(&[unsafe { NSRunLoopCommonModes }]);
+    // SAFETY: the block runs on the main thread, where it was made.
+    unsafe { NSRunLoop::mainRunLoop().performInModes_block(&modes, &RcBlock::new(f)) };
 }
 
 /// How many milliseconds the timer that keeps deadline `at` waits

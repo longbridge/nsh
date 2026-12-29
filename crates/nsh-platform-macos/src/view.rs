@@ -6752,12 +6752,24 @@ fn history_role(action: Sel) -> Option<MenuRole> {
 pub(crate) fn leaf_events(mut events: nsh_core::EventMask) -> bool {
     events.set(nsh_core::EventKind::MouseEnter, false);
     events.set(nsh_core::EventKind::MouseLeave, false);
+    events.set_first_move(false);
     events.is_empty()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_that_can_be_cut_can_be_a_leaf() {
+        let mut events = nsh_core::EventMask::default();
+        events.set(nsh_core::EventKind::MouseEnter, true);
+        events.set(nsh_core::EventKind::MouseLeave, true);
+        events.set_first_move(true);
+        assert!(leaf_events(events));
+        events.set(nsh_core::EventKind::Press, true);
+        assert!(!leaf_events(events));
+    }
 
     #[test]
     fn scroll_offsets_snap_to_backing_pixels_consistently_across_commit() {

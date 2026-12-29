@@ -104,17 +104,18 @@ impl Screen {
     /// The pointer comes to the view with testID `name`, as a desktop
     /// raises it.
     fn hover(&self, name: &str) {
-        self.pointer(name, EventKind::MouseEnter);
+        self.pointer(name, EventKind::MouseEnter, false);
     }
 
     /// The pointer leaves the view with testID `name`.
     fn leave(&self, name: &str) {
-        self.pointer(name, EventKind::MouseLeave);
+        self.pointer(name, EventKind::MouseLeave, false);
     }
 
-    fn pointer(&self, name: &str, kind: EventKind) {
+    fn pointer(&self, name: &str, kind: EventKind, at_rest: bool) {
         let at = point(px(1.0), px(1.0));
-        let mouse = MouseEvent::new(at, at, Modifiers::default(), None);
+        let mut mouse = MouseEvent::new(at, at, Modifiers::default(), None);
+        mouse.at_rest = at_rest;
         self.engine
             .control()
             .dispatch_event(self.named[name], kind, EventPayload::Mouse(mouse));
@@ -188,6 +189,25 @@ mount(() => (
     screen.hover("save");
     screen.wait(1000);
     assert_eq!(screen.texts(), ["Ticking", "save 1"]);
+}
+
+/// The engine passes on the moves over a view every 8 ms, the latest of them.
+#[test]
+fn a_move_counts_when_a_modifier_key_comes_right_after_it() {
+    let mut screen = Screen::open(
+        r#"
+mount(() => (
+  <Button testID="save" tooltip={<Hint name="save" />}><Text>Save</Text></Button>
+));
+"#,
+    );
+    screen.pointer("save", EventKind::MouseMove, false);
+    // A scroll brings the button back under the pointer.
+    screen.pointer("save", EventKind::MouseEnter, true);
+    screen.pointer("save", EventKind::MouseMove, false);
+    screen.pointer("save", EventKind::MouseMove, true);
+    screen.wait(600);
+    assert_eq!(screen.texts(), ["Save", "save 1"]);
 }
 
 #[test]
