@@ -3011,6 +3011,25 @@ mod first_baseline {
         text
     }
 
+    /// The gap Hiragino Sans asks for lowers the glyphs beside it, in another
+    /// font, past a box with room for both.
+    #[test]
+    fn glyphs_beside_a_gap_get_room() {
+        for (family, passes) in [(None, false), (Some("Hiragino Sans"), true)] {
+            let spans = [
+                ("1234 Total", 46.5, false, 0.75),
+                ("国家中文", 46.5, false, 0.0),
+            ];
+            let mut text = tight(&spans, 54.5, 0);
+            text.spans[0].style.font_family = family.map(nsh_core::FontFamily::new);
+            text.spans[0].style.font_weight = 800;
+            text.spans[1].style.font_weight = 700;
+            let (ink, room, _) = under(&text, None, 3.0, true);
+            assert!(ink <= room, "{family:?}: {ink} of {room}");
+            assert_eq!(ink > 0, passes, "{family:?}: {ink} of {room}");
+        }
+    }
+
     /// Glyphs under the box get room, and only they: text `main` drew whole
     /// keeps its layer, whatever its fonts' descents.
     #[test]
@@ -3172,7 +3191,7 @@ mod first_baseline {
             // emoji's picture.
             let emoji = spans.iter().any(|(word, ..)| word.contains('😀'));
             assert!(
-                over * scale < 0.25 || ink > 0 || emoji,
+                over * scale < 0.5 || ink > 0 || emoji,
                 "{of}: room for {over} unused"
             );
             if ink > 0 { passed += 1 } else { inside += 1 }

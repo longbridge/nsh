@@ -5,7 +5,7 @@
 use std::{
     ptr::NonNull,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU32, Ordering},
     },
 };
@@ -133,8 +133,6 @@ impl FontInk {
 #[derive(Default)]
 pub struct InkDescents {
     fonts: Mutex<Generations<usize, Arc<FontInk>, 64>>,
-    /// [`Self::cjk_steps_evenly`].
-    even: OnceLock<bool>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -152,26 +150,6 @@ impl InkDescents {
     /// Forgets every font.
     pub fn clear(&self) {
         lock(&self.fonts).clear();
-    }
-
-    /// Whether the fonts the system takes Chinese and Japanese from for
-    /// `font`, its own, leave no gap between lines ([`line_gap`]). That depends
-    /// on the languages of its user, not on the size or weight, so it is asked
-    /// once: with Korean first, they come from one that leaves a gap.
-    fn cjk_steps_evenly(&self, font: &CTFont) -> bool {
-        *self.even.get_or_init(|| {
-            ["\u{56FD}", "\u{30AB}", "\u{3002}", "\u{FF0C}"]
-                .iter()
-                .all(|c| {
-                    let all = CFRange {
-                        location: 0,
-                        length: 1,
-                    };
-                    // SAFETY: the range of the string's one character.
-                    let font = unsafe { font.for_string(&CFString::from_str(c), all) };
-                    line_gap(&font) == 0.0
-                })
-        })
     }
 
     /// How far down the glyphs of `line` end once drawn, if it has any to draw,
@@ -269,17 +247,11 @@ thread_local! {
     static LINES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The gap `font` asks for between lines. CoreText adds it below every line
-/// even of a fixed height, so each further line is lower in its box.
+/// The gap `font` asks for below its lines. CoreText adds it even at a fixed
+/// height, so a line in another font after one is lower in its box.
 fn line_gap(font: &CTFont) -> CGFloat {
     // SAFETY: a valid font.
     unsafe { font.leading() }
-}
-
-/// Whether the system takes `c` from its Korean font, which has a
-/// [`line_gap`].
-fn is_hangul(c: char) -> bool {
-    matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{A960}'..='\u{A97F}' | '\u{AC00}'..='\u{D7FF}')
 }
 
 /// How far a Chinese or Japanese character reaches below the baseline
@@ -291,7 +263,6 @@ fn cjk_reach(c: char) -> Option<f32> {
     match c {
         '\u{3000}' => Some(0.0),
         '\u{3001}'..='\u{3002}' => Some(0.12),
-        // Three rare ones come from fonts with a `line_gap`: ゟ, ゠ and ヿ.
         '\u{3041}'..='\u{309E}' | '\u{30A1}'..='\u{30FE}' => Some(0.1),
         '\u{4E00}'..='\u{9FFF}' => Some(0.1245),
         // Commas, brackets and the like.
@@ -460,15 +431,7 @@ impl FixedLine {
             };
         let ascii = text.text.is_ascii();
         // Korean text takes Chinese characters from its own font too.
-        gap |= !ascii
-            && (text.locale.is_some_and(|l| l.language() == "ko")
-                || text.text.chars().any(is_hangul)
-                || text
-                    .spans
-                    .iter()
-                    .find(|s| s.style.font_family.is_none())
-                    .is_some_and(|s| !inks.cjk_steps_evenly(&font(&s.style))));
-        // Where a font leaves a gap, only the typeset lines tell their places.
+        // After a gap, only the typeset lines tell their places.
         if gap {
             return reach;
         }

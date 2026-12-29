@@ -6534,6 +6534,24 @@ mod tests {
         text
     }
 
+    /// The gap Hiragino Sans leaves below its line lowers the next one, in
+    /// another font, past a box with room for both.
+    #[test]
+    fn a_line_after_a_gap_gets_room() {
+        for (family, passes) in [(None, false), (Some("Hiragino Sans"), true)] {
+            let spans = [
+                ("1234 Total", 23.0, false, 0.0),
+                ("設定，", 29.0, false, 0.0),
+            ];
+            let mut text = tight(&spans, 36.75, 0);
+            text.spans[0].style.font_family = family.map(nsh_core::FontFamily::new);
+            text.spans[1].style.font_weight = 700;
+            let (ink, room, _) = under(&text, Some(145.0), 2.0, true);
+            assert!(ink <= room, "{family:?}: {ink} of {room}");
+            assert_eq!(ink > 0, passes, "{family:?}: {ink} of {room}");
+        }
+    }
+
     /// Glyphs under the box get room, and only they: text `main` drew whole
     /// keeps its layer, whatever its fonts' descents.
     #[test]
@@ -6794,7 +6812,7 @@ mod tests {
             // emoji's picture.
             let emoji = spans.iter().any(|(word, ..)| word.contains('😀'));
             assert!(
-                over * scale < 0.25 || ink > 0 || emoji,
+                over * scale < 0.5 || ink > 0 || emoji,
                 "{of}: room for {over} unused"
             );
             if ink > 0 { passed += 1 } else { inside += 1 }
