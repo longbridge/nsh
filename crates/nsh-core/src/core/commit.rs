@@ -347,7 +347,6 @@ impl<M: TextEngine> Core<M> {
         if relayout {
             self.needs_layout = false;
             self.cull_epoch += 1;
-            self.pins_epoch += 1;
             let settling = std::mem::take(&mut self.resize_settling);
             if (settling || self.measure_cache.resizing.is_some()) && commit_anchors.is_empty() {
                 *commit_anchors = self.resize_anchors();

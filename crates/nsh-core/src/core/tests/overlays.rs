@@ -2402,6 +2402,102 @@ fn an_open_overlay_follows_an_attachment_that_moves_between_text_blocks() {
     assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 80.0), (20.0, 88.0));
 }
 
+/// Views moved at random between scroll views and sticky views, some of them
+/// made sticky and not: `overlay_origin` checks, in tests, the sticky views it
+/// kept against those around its anchor.
+#[test]
+fn an_open_overlay_keeps_no_stale_sticky_ancestors() {
+    use StyleValue::{Number, Str};
+    const VIEWS: [NodeId; 5] = [20, 22, 24, 26, 28];
+    const TRIGGER: NodeId = 40;
+    let mut held = 0;
+    for seed in 1..=40_u32 {
+        let mut state = seed;
+        let mut random = |below: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) % below
+        };
+        let mut c = core();
+        add(
+            &mut c,
+            2,
+            Tag::Scroll,
+            ROOT_ID,
+            &[("height", Number(300.0))],
+        );
+        add(&mut c, 4, Tag::Scroll, 2, &[("height", Number(200.0))]);
+        let mut parents = std::collections::HashMap::from([(4, 2)]);
+        for (i, id) in VIEWS.into_iter().chain([TRIGGER]).enumerate() {
+            let parent = if i % 2 == 0 { 2 } else { 4 };
+            add(&mut c, id, Tag::View, parent, &[("height", Number(60.0))]);
+            parents.insert(id, parent);
+        }
+        for parent in [2, 4] {
+            add(
+                &mut c,
+                parent + 50,
+                Tag::View,
+                parent,
+                &[("height", Number(900.0))],
+            );
+        }
+        popup_below(&mut c, crate::overlay::OverlayAnchor::Node(TRIGGER));
+        for _ in 0..60 {
+            let view = VIEWS[random(5) as usize];
+            match random(5) {
+                0 | 1 => {
+                    let child = if random(2) == 0 { TRIGGER } else { view };
+                    let parent = [ROOT_ID, 2, 4, 20, 22, 24, 26, 28][random(8) as usize];
+                    let mut around = Some(parent);
+                    while around.is_some_and(|id| id != child) {
+                        around = around.and_then(|id| parents.get(&id).copied());
+                    }
+                    // Not into itself.
+                    if around.is_none() {
+                        parents.insert(child, parent);
+                        let before = None;
+                        apply(
+                            &mut c,
+                            vec![Op::Insert {
+                                parent,
+                                child,
+                                before,
+                            }],
+                        );
+                    }
+                }
+                2 => {
+                    let position = ["sticky", "relative"][random(2) as usize];
+                    let style = [
+                        ("position", Str(position)),
+                        ("top", Number(0.0)),
+                        ("height", Number(60.0)),
+                    ];
+                    apply(&mut c, vec![style_op(view, &style)]);
+                }
+                3 => {
+                    let height = Number(40.0 + random(60) as f32);
+                    apply(&mut c, vec![style_op(TRIGGER, &[("height", height)])]);
+                }
+                _ => {
+                    let scroll = [2, 4][random(2) as usize];
+                    let y = random(400) as f32;
+                    c.set_scroll_offset(scroll, point(px(0.0), px(y)), u32::MAX);
+                }
+            }
+            // Several changes in some commits.
+            if random(3) > 0 {
+                c.commit();
+                let anchor = c.key(TRIGGER).unwrap();
+                let mut around = Vec::new();
+                c.pin_ancestors(anchor, &mut around);
+                held += usize::from(!around.is_empty());
+            }
+        }
+    }
+    assert!(held > 200, "the trigger was held {held} times");
+}
+
 #[test]
 fn an_open_overlay_follows_a_header_items_root_view_boundary() {
     use StyleValue::Number;
@@ -2761,19 +2857,56 @@ fn an_overlay_leaves_out_a_shift_the_core_does_not_know() {
     }
 }
 
-/// A commit for each step of a list's scroll, without an overlay and with
-/// one open beside a view outside the list, in a plain row (of a list with
-/// and without sticky rows) and in a row that sticks.
+/// A list with sticky rows `sticky` (2), and the popup (90) of a trigger ten
+/// views deep, as in an app's row: in the list's row `row`, or in the root view
+/// beside the list for `Some(None)`; `None` opens no popup.
+fn popup_by_a_list(sticky: &[u32], row: Option<Option<u32>>) -> Core<FakeEngine> {
+    let (mut c, _, _) = list_with_sticky_rows(sticky);
+    if let Some(row) = row {
+        let parent = row.map_or(ROOT_ID, |row| cell_showing(&c, 2, row));
+        popup_of_a_deep_trigger(&mut c, parent);
+    }
+    c.commit();
+    c
+}
+
+/// Opens the popup (90) of a trigger (80) ten views down in `parent`.
+fn popup_of_a_deep_trigger(c: &mut Core<FakeEngine>, mut parent: NodeId) {
+    for id in (60..80).step_by(2) {
+        add(c, id, Tag::View, parent, &[]);
+        parent = id;
+    }
+    let trigger = [
+        ("height", StyleValue::Number(20.0)),
+        ("width", StyleValue::Number(60.0)),
+    ];
+    add(c, 80, Tag::View, parent, &trigger);
+    popup_below(c, crate::overlay::OverlayAnchor::Node(80));
+}
+
+/// Prints the median time of `step`, given how many ran before it.
+fn bench_steps(name: &str, c: &mut Core<FakeEngine>, step: impl Fn(&mut Core<FakeEngine>, u32)) {
+    const STEPS: u32 = 2_000;
+    let run = |c: &mut Core<FakeEngine>| {
+        let start = std::time::Instant::now();
+        for i in 0..STEPS {
+            step(c, i);
+        }
+        start.elapsed() / STEPS
+    };
+    run(c);
+    let mut runs: Vec<_> = (0..25).map(|_| run(c)).collect();
+    runs.sort_unstable();
+    eprintln!("{name}: {:?} a step", runs[runs.len() / 2]);
+}
+
+/// What one step of a list's scroll costs with a popup open.
+///
 /// `cargo test --release -p nsh-core --lib bench_scroll_beside_an_open_overlay
 /// -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn bench_scroll_beside_an_open_overlay() {
-    use StyleValue::Number;
-
-    use crate::overlay::OverlayAnchor;
-    const STEPS: u32 = 2_000;
-    let trigger = [("height", Number(20.0)), ("width", Number(60.0))];
     for (name, sticky, row) in [
         ("no overlay", &[0, 10][..], None),
         ("outside the list", &[0, 10], Some(None)),
@@ -2781,32 +2914,66 @@ fn bench_scroll_beside_an_open_overlay() {
         ("in a plain row", &[0, 10], Some(Some(3))),
         ("in a sticky row", &[0, 10], Some(Some(0))),
     ] {
-        let (mut c, _, _) = list_with_sticky_rows(sticky);
-        if let Some(row) = row {
-            // Ten views deep, as a trigger in an app's row.
-            let mut parent = row.map_or(ROOT_ID, |row| cell_showing(&c, 2, row));
-            for id in (60..80).step_by(2) {
-                add(&mut c, id, Tag::View, parent, &[]);
-                parent = id;
-            }
-            add(&mut c, 80, Tag::View, parent, &trigger);
-            popup_below(&mut c, OverlayAnchor::Node(80));
-        }
-        c.commit();
+        let mut c = popup_by_a_list(sticky, row);
         // Within what is rendered: the steps bind no rows.
-        let steps = |c: &mut Core<FakeEngine>| {
-            let start = std::time::Instant::now();
-            for i in 0..STEPS {
-                let y = 100.0 + (i % 40) as f32;
-                c.set_scroll_offset(2, point(px(0.0), px(y)), u32::MAX);
-                std::hint::black_box(c.commit());
+        bench_steps(name, &mut c, |c, i| {
+            let y = 100.0 + (i % 40) as f32;
+            c.set_scroll_offset(2, point(px(0.0), px(y)), u32::MAX);
+            std::hint::black_box(c.commit());
+        });
+    }
+}
+
+/// What one layout costs with a popup open: of a view beside the list or the
+/// scroll view its trigger is in, and of what the popup shows.
+///
+/// `cargo test --release -p nsh-core --lib bench_lay_out_under_an_open_overlay
+/// -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_lay_out_under_an_open_overlay() {
+    use StyleValue::{Number, Str};
+    let lists = [
+        ("no overlay", &[0, 10][..], None),
+        ("outside the list", &[0, 10], Some(None)),
+        ("in a row of a list without sticky rows", &[], Some(Some(3))),
+        ("in a plain row", &[0, 10], Some(Some(3))),
+        ("in a sticky row", &[0, 10], Some(Some(0))),
+    ];
+    let mut cases: Vec<_> = (lists.into_iter())
+        .map(|(name, sticky, row)| (name, popup_by_a_list(sticky, row), 100.0))
+        .collect();
+    let mut page = core();
+    add(
+        &mut page,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("height", Number(400.0))],
+    );
+    let heading = [
+        ("position", Str("sticky")),
+        ("top", Number(0.0)),
+        ("height", Number(40.0)),
+    ];
+    add(&mut page, 6, Tag::View, 2, &heading);
+    add(&mut page, 12, Tag::View, 2, &[("height", Number(2000.0))]);
+    popup_of_a_deep_trigger(&mut page, 6);
+    cases.push(("in a sticky view", page, 100.0));
+    for (name, mut c, y) in cases {
+        add(&mut c, 96, Tag::View, ROOT_ID, &[("height", Number(10.0))]);
+        c.set_scroll_offset(2, point(px(0.0), px(y)), u32::MAX);
+        c.commit();
+        for (what, id) in [("the page", 96), ("the popup", 92)] {
+            if id == 92 && name == "no overlay" {
+                continue;
             }
-            start.elapsed() / STEPS
-        };
-        steps(&mut c);
-        let mut runs: Vec<_> = (0..25).map(|_| steps(&mut c)).collect();
-        runs.sort_unstable();
-        eprintln!("{name}: {:?} a step", runs[runs.len() / 2]);
+            bench_steps(&format!("{name}, {what}"), &mut c, |c, i| {
+                let height = Number(10.0 + (i % 2) as f32);
+                apply(c, vec![style_op(id, &[("height", height)])]);
+                std::hint::black_box(c.commit());
+            });
+        }
     }
 }
 

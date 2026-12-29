@@ -2411,9 +2411,11 @@ pub struct Core<M: TextEngine> {
     sticky_nodes: Vec<Key>,
     /// The scroll views their ranges were last sent to.
     sticky_scrollers: Vec<Key>,
-    /// Invalidates overlays' sticky ancestors after layout, a change in
-    /// published sticky ranges, an inline attachment move, or a header
-    /// slot change that crosses a root view boundary.
+    /// Moves on when what holds a view in place may be others than before:
+    /// a view got a parent, a scroll view was sent other sticky ranges, or
+    /// a header item started or stopped being a root view of its own.
+    /// Overlays look up the sticky views around their anchors again then
+    /// ([`Core::pin_ancestors`]), and not for a layout or a scroll.
     pins_epoch: u64,
     /// What makes the views' bars when the app draws them with the
     /// built-in one ([`Core::set_builtin_scrollbars`]).

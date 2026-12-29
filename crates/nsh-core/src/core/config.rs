@@ -263,6 +263,7 @@ impl<M: TextEngine> Core<M> {
         if self.header_heights.replace((normal, large)) != (normal, large) {
             // Whether a screen's header slot is a root view of its own.
             self.nodes.invalidate_pages();
+            self.pins_epoch += 1;
             self.needs_layout = true;
         }
     }

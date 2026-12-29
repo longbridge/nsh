@@ -56,6 +56,8 @@
 //! so is the one a text cut by its line limit shows all of itself in
 //! (`cut_text.rs`).
 
+use std::cell::RefCell;
+
 use rustc_hash::FxHashMap;
 use taffy::NodeId as LayoutId;
 
@@ -167,12 +169,23 @@ pub(super) fn escape_binding(window: NodeId) -> u32 {
     ESCAPE_BINDING - (window - crate::ROOT_ID)
 }
 
-/// The sticky ancestry of one anchor view, kept across scrolls.
-#[derive(Debug, Default)]
+/// The sticky views and rows around one anchor view, kept until
+/// [`Core::pins_epoch`] moves on.
+#[derive(Debug)]
 struct AnchorPins {
-    anchor: Option<Key>,
+    anchor: Key,
     epoch: u64,
     ancestors: Vec<Key>,
+}
+
+impl Default for AnchorPins {
+    fn default() -> Self {
+        Self {
+            anchor: NO_KEY,
+            epoch: 0,
+            ancestors: Vec::new(),
+        }
+    }
 }
 
 /// An overlay's own state.
@@ -186,7 +199,7 @@ pub(super) struct OverlayState {
     /// How it is placed.
     pub(super) config: OverlayConfig,
     /// The pins around the anchor, and those around a `Beside` edge view.
-    anchor_pins: [AnchorPins; 2],
+    anchor_pins: RefCell<[AnchorPins; 2]>,
     /// A layout node the size of the root view, holding the overlay's as
     /// an absolutely placed child: what its insets and percentages are
     /// against.
@@ -3126,35 +3139,6 @@ impl<M: TextEngine> Core<M> {
         self.emit_frames(key);
     }
 
-    /// Moves the laid-out anchor with its sticky ancestors.
-    fn shift_anchor(
-        &mut self,
-        key: Key,
-        slot: usize,
-        anchor: Key,
-        bounds: Option<Bounds<Points>>,
-    ) -> Option<Bounds<Points>> {
-        let mut bounds = bounds?;
-        let epoch = self.pins_epoch;
-        let pins = &self.overlay(key).expect("overlay").anchor_pins[slot];
-        if pins.anchor == Some(anchor) && pins.epoch == epoch {
-            if !pins.ancestors.is_empty() {
-                self.shift_pinned_bounds(&mut bounds, &pins.ancestors);
-            }
-            return Some(bounds);
-        }
-        let pins = &mut self.overlay_mut(key).expect("overlay").anchor_pins[slot];
-        let mut ancestors = std::mem::take(&mut pins.ancestors);
-        self.pin_ancestors(anchor, &mut ancestors);
-        self.shift_pinned_bounds(&mut bounds, &ancestors);
-        self.overlay_mut(key).expect("overlay").anchor_pins[slot] = AnchorPins {
-            anchor: Some(anchor),
-            epoch,
-            ancestors,
-        };
-        Some(bounds)
-    }
-
     /// Where overlay `key` of `frame` (as laid out in its root view) goes:
     /// against its anchor when it has one it can find. Reports a new
     /// placement to `onPosition`.
@@ -3178,9 +3162,31 @@ impl<M: TextEngine> Core<M> {
             .then(|| state.native_anchor.map(|anchor| anchor.bounds))
             .flatten();
         let resolved_anchor = self.resolved_anchor(key);
-        let shown = |cx: &mut Self, id, slot| {
-            let anchor = cx.key(id).ok()?;
-            cx.shift_anchor(key, slot, anchor, cx.shown_bounds(anchor))
+        // `bounds` of view `anchor`, where the sticky views and rows around
+        // it hold it.
+        let held = |slot: usize, anchor: Key, bounds: Option<Bounds<Points>>| {
+            let mut bounds = bounds?;
+            let pins = &mut state.anchor_pins.borrow_mut()[slot];
+            if pins.anchor != anchor || pins.epoch != self.pins_epoch {
+                pins.anchor = anchor;
+                pins.epoch = self.pins_epoch;
+                self.pin_ancestors(anchor, &mut pins.ancestors);
+            }
+            // Not in the benchmarks, which are release builds.
+            #[cfg(all(test, debug_assertions))]
+            {
+                let mut now = Vec::new();
+                self.pin_ancestors(anchor, &mut now);
+                assert_eq!(pins.ancestors, now, "the epoch missed a change");
+            }
+            if !pins.ancestors.is_empty() {
+                self.shift_pinned_bounds(&mut bounds, &pins.ancestors);
+            }
+            Some(bounds)
+        };
+        let shown = |id, slot| {
+            let anchor = self.key(id).ok()?;
+            held(slot, anchor, self.shown_bounds(anchor))
         };
         let anchor = match resolved_anchor {
             OverlayAnchor::None => None,
@@ -3200,21 +3206,19 @@ impl<M: TextEngine> Core<M> {
                 },
             }),
             OverlayAnchor::Bounds(bounds) => Some(bounds),
-            OverlayAnchor::Node(id) => shown(self, id, 0),
+            OverlayAnchor::Node(id) => shown(id, 0),
             OverlayAnchor::Content(id) => self
                 .key(self.content_anchor(id))
                 .ok()
-                .and_then(|anchor| self.shift_anchor(key, 0, anchor, self.content_bounds(anchor))),
-            OverlayAnchor::Beside { node, edges } => {
-                match (shown(self, node, 0), shown(self, edges, 1)) {
-                    (Some(n), Some(e)) => Some(if config.placement.is_horizontal() {
-                        rect(e.origin.x.0, n.origin.y.0, e.size.width.0, n.size.height.0)
-                    } else {
-                        rect(n.origin.x.0, e.origin.y.0, n.size.width.0, e.size.height.0)
-                    }),
-                    (n, _) => n,
-                }
-            }
+                .and_then(|anchor| held(0, anchor, self.content_bounds(anchor))),
+            OverlayAnchor::Beside { node, edges } => match (shown(node, 0), shown(edges, 1)) {
+                (Some(n), Some(e)) => Some(if config.placement.is_horizontal() {
+                    rect(e.origin.x.0, n.origin.y.0, e.size.width.0, n.size.height.0)
+                } else {
+                    rect(n.origin.x.0, e.origin.y.0, n.size.width.0, e.size.height.0)
+                }),
+                (n, _) => n,
+            },
         };
         let anchor = match resolved_anchor {
             OverlayAnchor::None => None,
@@ -3417,6 +3421,7 @@ impl<M: TextEngine> Core<M> {
         let defer_position = during_layout
             && state
                 .anchor_pins
+                .get_mut()
                 .iter()
                 .any(|pins| !pins.ancestors.is_empty());
         if !defer_position && state.placed != Some((placed, bounds)) {

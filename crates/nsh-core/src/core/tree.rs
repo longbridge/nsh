@@ -321,6 +321,7 @@ impl<M: TextEngine> Core<M> {
 
         // Swap the slot in place in both logical and layout child vectors.
         self.cull_epoch += 1;
+        self.pins_epoch += 1;
         self.invalidate_column(parent);
         self.selected_texts_changed(parent);
         self.nodes[parent as usize].children[pos] = new_key;
@@ -568,6 +569,7 @@ impl<M: TextEngine> Core<M> {
             // where it goes (in a text, its block decides again).
             self.set_hidden_in_text(child, false);
         }
+        self.pins_epoch += 1;
         let node = &mut self.nodes[child as usize];
         node.parent = parent;
         if from != parent {
@@ -967,11 +969,6 @@ impl<M: TextEngine> Core<M> {
             self.resize_settling = true;
         }
         if inline {
-            // Moving an attachment, or a span holding one, can leave the
-            // text layout unchanged while changing the attachment's pins.
-            if layout.is_some() || !self.nodes[key as usize].children.is_empty() {
-                self.pins_epoch += 1;
-            }
             self.mark_text_block(parent);
             return;
         }
