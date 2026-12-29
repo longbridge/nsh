@@ -2169,6 +2169,14 @@ fn place(
             NSPoint::new(f.origin.x + step, f.origin.y + f.size.height - step)
         });
         window.setFrameTopLeftPoint(top_left);
+        // The window it goes by may be at an edge, and AppKit keeps only a
+        // window with a title bar on the screen.
+        if let Some(screen) = screen {
+            window.setFrameOrigin(crate::window_state::within(
+                window.frame(),
+                screen.visibleFrame(),
+            ));
+        }
         return;
     };
     match position {

@@ -460,17 +460,6 @@ fn mapped(view: &crate::view::NshView, rect: NSRect) -> Option<Bounds<Points>> {
     ))
 }
 
-/// Where `frame` goes to lie within `area` (both in screen coordinates,
-/// from the bottom), moved as little as it takes; one wider or taller than
-/// the area keeps its left edge and its top (the title bar) in it.
-fn within(frame: NSRect, area: NSRect) -> NSPoint {
-    let right = area.origin.x + area.size.width - frame.size.width;
-    let x = frame.origin.x.min(right).max(area.origin.x);
-    let top = area.origin.y + area.size.height - frame.size.height;
-    let y = frame.origin.y.max(area.origin.y).min(top);
-    NSPoint::new(x, y)
-}
-
 impl Native for MacNative {
     fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
         self.on_main(|surface, _| {
@@ -835,7 +824,7 @@ impl Native for MacNative {
             let top_left = NSPoint::new(old.origin.x, old.origin.y + old.size.height - size.height);
             let mut frame = NSRect::new(top_left, size);
             if let Some(screen) = window.screen() {
-                frame.origin = within(frame, screen.visibleFrame());
+                frame.origin = crate::window_state::within(frame, screen.visibleFrame());
             }
             // One change: a resize, then a move, left the screenshots that
             // followed misplaced on the window (its title bar in, its right

@@ -1,7 +1,8 @@
 //! Where a window without a `defaultPosition` opens: cascaded from the app's
 //! window in front, wherever the user moved that one, not from the hidden
-//! host window, which stays where the app started. The app is a process of
-//! its own, with its windows off the user's screen.
+//! host window, which stays where the app started; and on the screen, also
+//! without a title bar, where AppKit does not see to it. The app is a
+//! process of its own, with its windows off the user's screen.
 
 use std::{
     process::{Command, ExitCode},
@@ -9,7 +10,11 @@ use std::{
     time::Duration,
 };
 
-use nsh_core::{element::desktop, prelude::*};
+use nsh_core::{
+    desktop::{WindowAttributes, WindowFrameStyle},
+    element::desktop,
+    prelude::*,
+};
 use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, rc::Retained},
@@ -19,9 +24,12 @@ use nsh_platform_macos::{
 
 const MAIN: &str = "Window placement main";
 const SECOND: &str = "Window placement second";
+const FRAMELESS: &str = "Window placement frameless";
 
 /// The app opens the second window next.
 static OPEN: AtomicBool = AtomicBool::new(false);
+/// The app opens the frameless window next.
+static OPEN_FRAMELESS: AtomicBool = AtomicBool::new(false);
 
 #[component]
 fn App() -> impl IntoElement {
@@ -35,6 +43,19 @@ fn App() -> impl IntoElement {
                     .content(|| text("second")),
             )
             .expect("the second window opens");
+        }
+        if OPEN_FRAMELESS.swap(false, SeqCst) {
+            let mut attributes = WindowAttributes::default();
+            attributes.frame = Some(WindowFrameStyle::None);
+            desktop::open_window(
+                desktop::window()
+                    .id("frameless")
+                    .title(FRAMELESS)
+                    .attributes(attributes)
+                    .default_size(size(px(480.0), px(320.0)))
+                    .content(|| text("frameless")),
+            )
+            .expect("the frameless window opens");
         }
     });
     desktop::window()
@@ -76,7 +97,7 @@ fn when(ready: fn() -> bool, then: impl FnOnce() + Send + 'static) {
 /// the right of and below its top left corner the second window opens.
 fn step(mut moves: std::vec::IntoIter<(f64, f64)>) {
     let Some((dx, dy)) = moves.next() else {
-        return platform::quit_app();
+        return corner();
     };
     let main = window(MAIN).unwrap();
     let (x, y) = top_left(&main);
@@ -90,6 +111,29 @@ fn step(mut moves: std::vec::IntoIter<(f64, f64)>) {
             println!("offset {} {}", at.0 - main.0, main.1 - at.1);
             second.performClose(None);
             when(|| window(SECOND).is_none(), move || step(moves));
+        },
+    );
+}
+
+/// Moves the main window to the bottom right corner of its screen, and
+/// prints how far past the screen's right and bottom edges the larger
+/// frameless window opens.
+fn corner() {
+    let main = window(MAIN).unwrap();
+    let area = main.screen().unwrap().visibleFrame();
+    let right = area.origin.x + area.size.width;
+    main.setFrameOrigin(NSPoint::new(right - main.frame().size.width, area.origin.y));
+    OPEN_FRAMELESS.store(true, SeqCst);
+    when(
+        || window(FRAMELESS).is_some(),
+        move || {
+            let frame = window(FRAMELESS).unwrap().frame();
+            println!(
+                "past {} {}",
+                (frame.origin.x + frame.size.width - right).max(0.0),
+                (area.origin.y - frame.origin.y).max(0.0)
+            );
+            platform::quit_app();
         },
     );
 }
@@ -131,8 +175,11 @@ pub(super) fn run() {
     // Two cascade steps, the app's second window, each time.
     assert_eq!(
         stdout.lines().collect::<Vec<_>>(),
-        ["offset 48 48"; 3],
-        "a window opens away from the app's window\n{stderr}"
+        ["offset 48 48", "offset 48 48", "offset 48 48", "past 0 0"],
+        "a window opens away from the app's window, or off the screen\n{stderr}"
     );
-    println!("window_placement: a window opens next to the app's window, where that was moved");
+    println!(
+        "window_placement: a window opens next to the app's window, where that was moved, \
+         and on the screen"
+    );
 }
