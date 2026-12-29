@@ -1041,6 +1041,11 @@ mod imp {
             if pspec.name() == "parent" {
                 bump_reading_order_epoch();
                 self.obj().sync_parent_scrolls();
+                if (self.state.try_borrow()).map_or(true, |s| s.leaves_with.get() != 0)
+                    && self.obj().parent().is_some()
+                {
+                    crate::transition::moved_elsewhere();
+                }
             }
             self.parent_notify(pspec);
         }
