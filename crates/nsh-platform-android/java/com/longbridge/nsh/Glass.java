@@ -169,18 +169,26 @@ final class Glass implements View.OnAttachStateChangeListener {
 
     /** `body` of clear glass, the same in both appearances. */
     private static final String CLEAR_BODY = ""
-            // At rest and held: how much of the color behind it keeps, what it adds, and how much of
-            // the lightness behind it takes back.
+            // `glassTintColor` over it, worked out when the material is set (`GlassTint`): the layer it
+            // adds is tintDark + tintLight * lightness + tintThrough * color, over the body by `tint.a`.
+            + "uniform float3 tintDark;\n"
+            + "uniform float3 tintLight;\n"
+            + "uniform float tintThrough;\n"
+            // Clear over what is behind, and held clear over clear at rest: how much of the color it
+            // keeps, what it adds, and how much of the lightness it takes back (`lift`).
             + "const float3 CLEAR = float3(1.06, 0.1255, 0.105);\n"
-            + "const float3 CLEAR_HELD = float3(1.11, 0.2432, 0.2486);\n"
-            // Grays are lifted by about the same amount at every lightness, and the hue grows a
-            // little. Held, it brightens, over dark content most. The tint goes over it as over
-            // regular glass in the light appearance.
+            + "const float3 CLEAR_HELD = float3(1.058, 0.132, 0.158);\n"
+            // Grays are lifted by about the same amount at every lightness, and the hue grows a little.
+            + "float3 lift(float3 col, float3 k) {\n"
+            + "  return clamp(col * k.x + (k.y - k.z * dot(col, LUMA)), 0.0, 1.0);\n"
+            + "}\n"
+            // A gray tint reaches past white, to the 1.078 fitted to iOS. Held, the glass brightens with
+            // its tint, dark glass most.
             + "float3 body(float3 col, float2 pt) {\n"
-            + "  float3 k = mix(CLEAR, CLEAR_HELD, press);\n"
-            + "  col = clamp(col * k.x + (k.y - k.z * dot(col, LUMA)), 0.0, 1.0);\n"
-            + "  float3 tinted = tint.rgb * (0.4 + 0.6 * dot(col, LUMA));\n"
-            + "  col = mix(col, tinted, tint.a);\n"
+            + "  col = lift(col, CLEAR);\n"
+            + "  float3 layer = tintDark + tintLight * dot(col, LUMA) + tintThrough * col;\n"
+            + "  col = mix(col, clamp(layer, 0.0, 1.078), tint.a);\n"
+            + "  col = mix(col, lift(col, CLEAR_HELD), press);\n"
             + "  float sigma = max(size.x / density * 0.45, 8.0);\n"
             + "  float2 dg = pt - glow;\n"
             + "  return col + press * 0.004 * exp(-dot(dg, dg) / (2.0 * sigma * sigma));\n"
@@ -301,6 +309,11 @@ final class Glass implements View.OnAttachStateChangeListener {
         shader.setFloatUniform("density", density);
         shader.setFloatUniform("tint", Color.red(tint) / 255f, Color.green(tint) / 255f, Color.blue(tint) / 255f,
                 Color.alpha(tint) / 255f);
+        if (style != 2) return;
+        float[] layer = GlassTint.layer(tint);
+        shader.setFloatUniform("tintDark", layer[0], layer[1], layer[2]);
+        shader.setFloatUniform("tintLight", layer[3], layer[4], layer[5]);
+        shader.setFloatUniform("tintThrough", layer[6]);
     }
 
     /**
