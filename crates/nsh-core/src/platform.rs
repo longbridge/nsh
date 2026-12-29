@@ -4,6 +4,8 @@
 
 pub mod clipboard;
 pub mod web_evaluation;
+#[cfg(windows)]
+mod windows_zone;
 
 use crate::geometry::{Bounds, Edges, Points, Size};
 

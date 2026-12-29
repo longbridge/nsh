@@ -1635,6 +1635,16 @@ pub unsafe extern "C" fn nsh_test_answer(ptr: *const u8, len: usize) -> usize {
                 pump();
                 ffi::request_pump();
             }
+            // A host's message only joins the engine's queue: an idle page
+            // has no other call into the engine coming.
+            if matches!(
+                step,
+                nsh_dev::protocol::TestStep::Scene {
+                    query: nsh_dev::protocol::SceneQuery::HostSend { .. },
+                }
+            ) {
+                ffi::request_pump();
+            }
             answer
         }
     };

@@ -266,6 +266,11 @@ impl EventHandlers {
         self.by_node.remove(&node).is_some()
     }
 
+    /// Every nested host id that currently has listeners.
+    pub(super) fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.by_node.keys().copied()
+    }
+
     /// Drains every nested host id that currently has listeners.
     pub(super) fn drain_nodes(&mut self) -> impl Iterator<Item = NodeId> + '_ {
         self.by_node.drain().map(|(node, _)| node)
@@ -3747,6 +3752,8 @@ impl<M: TextEngine> Core<M> {
         }
         self.flush_renders();
         self.end_retags();
+        let rounds = &self.components.executor.rounds;
+        rounds.set(rounds.get() + 1);
     }
 
     /// Runs what waited for the commit's views ([`crate::element::after_render`]);
@@ -8354,8 +8361,13 @@ impl<M: TextEngine> Core<M> {
         let Some(mut inst) = self.components.instances.remove(&host) else {
             return;
         };
-        self.components.ended.remove(&host);
-        self.components.released_hosts.remove(&host);
+        // Mostly empty, and every component released comes here.
+        if !self.components.ended.is_empty() {
+            self.components.ended.remove(&host);
+        }
+        if !self.components.released_hosts.is_empty() {
+            self.components.released_hosts.remove(&host);
+        }
         self.components.releasing_hosts.insert(host);
         // The app's element in a slot: the holder takes the slot's props.
         self.target_released(host);
@@ -8387,7 +8399,12 @@ impl<M: TextEngine> Core<M> {
         }
         self.spare_left_children(host, &mut inst);
         self.release_regions(std::mem::take(&mut inst.regions), deleted);
-        self.components.runtime.forget_host(host);
+        // What it listened to is heard no more. Only the records go here: the
+        // listeners hold the app's values, dropped with the instance once
+        // everything is released.
+        self.components
+            .runtime
+            .forget_host(host, inst.event_handlers.nodes());
         if let Some(owner) = inst.cell_owner.take() {
             owner.dispose();
         }
