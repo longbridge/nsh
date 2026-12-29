@@ -773,6 +773,11 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   A caret or endpoint can reach the end of the text. A non-empty range stops
   on the last row with text. Paragraphs and fields without a matching native
   layout use hard breaks.
+  `ITextProvider2::GetCaretRange` returns a collapsed range at the active end
+  of the selection in a plain input or a drawn alert's field. RichEdit's
+  selection flags distinguish a backward selection from a forward one.
+  The field keeps its position when inactive. Secure inputs and editor
+  keyboard sinks do not advertise TextPattern2.
   `ScrollIntoView` scrolls ranges into view (top- or bottom-aligned) without
   changing focus or selection. Rectangles respect the input and its clipping
   ancestors, without testing other windows for
