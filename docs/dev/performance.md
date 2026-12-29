@@ -4,6 +4,25 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Grid lines hashed by their number (`nsh-core` `style.rs`, 2026-12-29, Apple M3, release without LTO, against
+`eae78e111`): Rust styles that differ only in a grid line, as the cells of a `TextView` table do, all hashed alike, so
+each lookup of a cell's lowered style compared it with those of the rows before. "Rust styles hashed by their values"
+below left these out; lines and spans now hash their number and name. Opening a six-column Markdown table
+(`nsh test --trace`, the commit that mounts it, medians of nine alternating runs; and the instructions of the whole
+headless process per opening and closing):
+
+| Rows | Commit before | After | Instructions before | After | Mount items |
+|---:|---:|---:|---:|---:|---:|
+| 250 | 45.9 ms | 23.6 ms | 599 M | 261 M | 12,822 |
+| 1,000 | 297 ms | 97.8 ms | 6,108 M | 1,657 M | 51,072 |
+
+As many Markdown paragraphs or TSX buttons take the same instructions as before (within 1%).
+
+DataTable plain text copies (`nsh-base` `data_table/data.rs`, 2026-12-29, Apple M5, against `eb705aec5`).
+Writing each number directly into the output buffer took the median commit for `copy()` on a selected
+column of 100,000 integers (0 through 99,999) from 19.28 ms to 14.87 ms. Both sent one clipboard command
+(one op, one mount item, 65 nodes). Seven alternating pairs of headless debug `nsh test --trace` runs.
+
 macOS ASCII text shaping/glyph-stamp rasterization, parallel multi-script pre-measurement, paint-only reactive style
 patching, leaf-layer frame caching, `CADisplayLink` frame-pacing grace, IOSurface pool & layout-cache memory bounds,
 and pure-Rust binary trimming (`nsh-core`
@@ -70,6 +89,13 @@ scenes (`proc_pid_rusage` `RUSAGE_INFO_V4`, medians of 3 runs per animation scen
 2535 µs, first frame 4130 µs). `python3 examples/bench/jank/jank.py --runs 3`: `OK: within budget` (startup median
 348 ms; animation `frame_p95 = 0.58 ms`, `gap_p95 = 8.33 ms`, `over_pct = 0`; scroll `frame_p95 = 1.69 ms`,
 `gap_p95 = 8.34 ms`, `over_pct = 0`).
+
+RichEditor logical caret steps (`nsh-base` `rich_editor/view/controller.rs`, 2026-12-29, Apple M5, against
+`eb705aec5`). Near the end of 65,520 bytes of repeated `demo 中 👩‍💻 `, a single boundary lookup took
+34.97 µs before and 20.31 µs after keeping the converted UTF-16 position (release, median of 21 paired
+runs of 100 alternating left and right lookups). The headless debug `nsh test --trace` commit following
+a key took 290 µs before and 307 µs after (77 arrows per build at the end of 2,048 repetitions, zero ops,
+six mount items and 23 nodes each). The commit timer excludes the preceding key dispatch.
 
 RichEditor tables with a vertical merge (`nsh-base` `rich_editor/tables/map.rs`, 2026-12-26, Linux x86-64,
 Intel Xeon Platinum 8573C, release, against `9253387c7`). In `bench_table_map_rowspans` one cell spans the first

@@ -172,6 +172,24 @@ running. Its result is the page's: treat it as untrusted input. The page's Conte
 Security Policy applies to the script. `injectJavaScript(script)` runs a script
 without waiting for it.
 
+`timeout` ends the wait, not the script: a loop that never returns blocks its page
+for good. On macOS 27.2 it also keeps a CPU core busy after the web view is removed,
+until the app quits ([WebKit bug 325090](https://bugs.webkit.org/show_bug.cgi?id=325090),
+fixed in WebKit's sources). Run work that may take long in a `Worker`, on data the
+script copies out of the page: `terminate()` stops it at any point.
+
+```tsx
+const { value: count } = await web.evaluate(`
+  new Promise((resolve, reject) => {
+    const source = "onmessage = e => { postMessage(e.data.split('hello').length - 1) }";
+    const worker = new Worker(URL.createObjectURL(new Blob([source])));
+    const late = setTimeout(() => { worker.terminate(); reject(new Error("too slow")); }, 2000);
+    worker.onmessage = e => { clearTimeout(late); worker.terminate(); resolve(e.data); };
+    worker.postMessage(document.body.textContent);
+  })
+`);
+```
+
 `WebView.evaluateAvailable()` resolves whether this platform evaluates scripts
 in web views: iOS, Android, macOS, Windows (WebView2) and Linux (WebKitGTK) do. A failure rejects with an `Error`
 carrying one of these codes; wrong arguments reject with a `TypeError` or

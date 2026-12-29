@@ -1636,3 +1636,167 @@ fn spell_check_prop_decodes_and_reaches_the_input_config() {
     assert_eq!(config.spell_check, None);
     assert!(config.checks_spelling(Os::MacOs));
 }
+
+#[test]
+fn multiline_input_rounds_line_height_through_text_engine_and_remounts() {
+    use StyleValue::Number;
+    use std::cell::{Cell, RefCell};
+
+    struct RoundingEngine {
+        density: Cell<f32>,
+        measured_line_heights: RefCell<Vec<f32>>,
+    }
+
+    impl TextEngine for RoundingEngine {
+        type Prepared = (String, f32);
+
+        fn round_input_line_height(&self, line_height: Points) -> Points {
+            let d = self.density.get();
+            Points((line_height.0 * d).round().max(1.0) / d)
+        }
+
+        fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+            let lh = text.spans.first().map_or(0.0, |s| s.style.line_height.0);
+            self.measured_line_heights.borrow_mut().push(lh);
+            (text.text.clone(), lh)
+        }
+
+        fn measure(&self, (text, lh): &Self::Prepared, _max_width: Option<Points>) -> Size<Points> {
+            let lines = text.split('\n').count().max(1) as f32;
+            let h = if *lh > 0.0 { *lh } else { 18.0 };
+            Size::new(px(100.0), px(lines * h))
+        }
+
+        fn layout(&self, _: &Self::Prepared, _: Size<Points>) -> TextLayout {
+            TextLayout(Arc::new(()))
+        }
+    }
+
+    let engine = RoundingEngine {
+        density: Cell::new(2.625),
+        measured_line_heights: RefCell::new(Vec::new()),
+    };
+    let mut c = Core::new(engine, size_pt(320.0, 400.0));
+    at_ratio(&mut c, 2.625);
+    apply(
+        &mut c,
+        vec![
+            // Multiline input with fractional pixel lineHeight (22.75 * 2.625 = 59.71875 -> 60 px).
+            Op::Create {
+                id: 2,
+                tag: Tag::Input,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Multiline(true),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Value("Line 1\nLine 2".into()),
+            },
+            style_op(
+                2,
+                &[("fontSize", Number(15.0)), ("lineHeight", Number(22.75))],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            // Single-line input keeps exact unrounded lineHeight.
+            Op::Create {
+                id: 3,
+                tag: Tag::Input,
+            },
+            style_op(
+                3,
+                &[("fontSize", Number(15.0)), ("lineHeight", Number(22.75))],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+
+    let batch = c.commit().unwrap();
+    let expected_2625 = 60.0 / 2.625;
+    let multi_lh = batch.items.iter().rev().find_map(|i| match i {
+        MountItem::Input { id: 2, config } => Some(config.style.line_height.0),
+        _ => None,
+    });
+    let single_lh = batch.items.iter().rev().find_map(|i| match i {
+        MountItem::Input { id: 3, config } => Some(config.style.line_height.0),
+        _ => None,
+    });
+    assert!(
+        (multi_lh.unwrap() - expected_2625).abs() < 1e-4,
+        "multiline input mounted lineHeight {multi_lh:?} != {expected_2625}"
+    );
+    assert_eq!(single_lh, Some(22.75));
+    // Two lines measured at rounded 60 px / 2.625 (pixel_ratio = 2.625).
+    assert!(
+        c.text_engine
+            .measured_line_heights
+            .borrow()
+            .iter()
+            .any(|&h| (h - expected_2625).abs() < 1e-4),
+        "initial prepare did not receive rounded lineHeight: {:?}",
+        c.text_engine.measured_line_heights.borrow()
+    );
+    assert!(
+        (frame_of(&batch, 2).unwrap().size.height.0 - 2.0 * expected_2625).abs() < 0.05,
+        "multiline frame height {:?}",
+        frame_of(&batch, 2)
+    );
+
+    // Changing density + remounting must re-round BOTH measurement and mounted Input config.
+    c.text_engine.density.set(2.0);
+    at_ratio(&mut c, 2.0);
+    c.text_engine.measured_line_heights.borrow_mut().clear();
+    c.remount();
+    let batch2 = c.commit().unwrap();
+    // 22.75 * 2.0 = 45.5 -> 46 px -> 23.0 dp.
+    let multi_lh2 = batch2.items.iter().rev().find_map(|i| match i {
+        MountItem::Input { id: 2, config } => Some(config.style.line_height.0),
+        _ => None,
+    });
+    assert_eq!(multi_lh2, Some(23.0));
+    assert!(
+        c.text_engine
+            .measured_line_heights
+            .borrow()
+            .iter()
+            .any(|&h| (h - 23.0).abs() < 1e-4),
+        "remount did not re-measure input with new rounded lineHeight: {:?}",
+        c.text_engine.measured_line_heights.borrow()
+    );
+    assert!(
+        (frame_of(&batch2, 2).unwrap().size.height.0 - 46.0).abs() < 0.05,
+        "remounted multiline frame height {:?}",
+        frame_of(&batch2, 2)
+    );
+
+    // Changing ui_scale must round in platform points (22.75 * 1.25 * 2.0 = 56.875 -> 57 px -> 28.5 platform dp).
+    c.text_engine.measured_line_heights.borrow_mut().clear();
+    c.set_ui_scale(1.25);
+    let batch3 = c.commit().unwrap();
+    let multi_lh3 = batch3.items.iter().rev().find_map(|i| match i {
+        MountItem::Input { id: 2, config } => Some(config.style.line_height.0),
+        _ => None,
+    });
+    assert!(
+        (multi_lh3.unwrap() - 28.5).abs() < 1e-4,
+        "ui_scale mounted platform lineHeight {multi_lh3:?} != 28.5"
+    );
+    assert!(
+        c.text_engine
+            .measured_line_heights
+            .borrow()
+            .iter()
+            .any(|&h| (h - 28.5).abs() < 1e-4),
+        "ui_scale did not measure at rounded platform lineHeight 28.5: {:?}",
+        c.text_engine.measured_line_heights.borrow()
+    );
+}

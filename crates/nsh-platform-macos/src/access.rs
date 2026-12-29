@@ -2575,7 +2575,7 @@ mod tests {
 
     /// Has `view` show `text`, as `MountItem::Text` does.
     fn show_text(view: &NshView, text: &str) {
-        use nsh_core::{Bounds, ResolvedTextStyle, TextEngine};
+        use nsh_core::{Bounds, Point, ResolvedTextStyle, TextEngine};
         // SAFETY: a detached surface, on this thread alone.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let surface = crate::surface::Surface::detached_for_tests(mtm, Default::default());

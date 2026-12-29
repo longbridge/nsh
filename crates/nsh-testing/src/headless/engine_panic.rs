@@ -137,6 +137,9 @@ mod tests {
         fn uniform_input_line_height(&self) -> bool {
             self.0.uniform_input_line_height()
         }
+        fn round_input_line_height(&self, line_height: Points) -> Points {
+            self.0.round_input_line_height(line_height)
+        }
         fn breaks_lines_greedily(&self) -> bool {
             self.0.breaks_lines_greedily()
         }
