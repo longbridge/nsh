@@ -2160,7 +2160,10 @@ fn hugs(style: &Style, parent: &Style) -> bool {
         return style.flex_grow == 0.0 || is_auto(style.flex_basis.into_raw());
     }
     let align = style.align_self.unwrap_or(parent.align_items);
-    align.keyword() != taffy::AlignItemsKeyword::Stretch
+    parent.flex_wrap != FlexWrap::NoWrap
+        || !is_stretch(align)
+        || is_auto(style.margin.left.into_raw())
+        || is_auto(style.margin.right.into_raw())
 }
 
 /// Maximum ancestor hops [`LayoutTree::has_definite_box`] walks when resolving

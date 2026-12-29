@@ -2775,6 +2775,174 @@ fn boxes_in_a_fixed_box_do_not_count_as_nested() {
     assert_eq!(height(4, true), 80.0);
 }
 
+/// Stretched flex-column wrappers using the default `alignItems: "normal"`
+/// stretch to their container's width rather than hugging content, so they
+/// must not inflate `View::nest` and disable percentage width resolution on
+/// content-sized descendants (such as a `maxWidth: "82%"` card wrapping a
+/// `maxWidth: "100%"` bubble with wrapping text and a wide horizontal scroll).
+#[test]
+fn stretched_normal_column_wrappers_do_not_exhaust_percentage_nesting() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let mut c = core();
+    let para = "word ".repeat(80);
+    let mut ops = vec![
+        // 2: fixed-width column (768pt), default `alignItems: normal`
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(2, &[("width", number(768.0))]),
+        // 3: default stretched wrapper (must NOT count as hugging)
+        Op::Create {
+            id: 3,
+            tag: Tag::View,
+        },
+        // 4: full-width stretched wrapper (`width: 100%`)
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        style_op(4, &[("width", text("100%"))]),
+        // 5: content-sized card (`alignSelf: flex-end`, `maxWidth: 82%`)
+        Op::Create {
+            id: 5,
+            tag: Tag::View,
+        },
+        style_op(
+            5,
+            &[
+                ("alignSelf", text("flex-end")),
+                ("alignItems", text("flex-end")),
+                ("maxWidth", text("82%")),
+            ],
+        ),
+        // 6: inner bubble clamped to card width (`maxWidth: 100%`)
+        Op::Create {
+            id: 6,
+            tag: Tag::View,
+        },
+        style_op(
+            6,
+            &[
+                ("maxWidth", text("100%")),
+                ("paddingLeft", number(16.0)),
+                ("paddingRight", number(16.0)),
+                ("paddingTop", number(8.0)),
+                ("paddingBottom", number(8.0)),
+            ],
+        ),
+        // 7: wrapping prose inside the bubble
+        Op::Create {
+            id: 7,
+            tag: Tag::Text,
+        },
+        Op::CreateText { id: 8, text: para },
+        // 9: horizontal scroll holding a wide `width: 100%, minWidth: 1050` child
+        // (such as a Markdown table in TextView)
+        Op::Create {
+            id: 9,
+            tag: Tag::Scroll,
+        },
+        Op::SetProp {
+            id: 9,
+            prop: Prop::Horizontal(true),
+        },
+        Op::Create {
+            id: 10,
+            tag: Tag::View,
+        },
+        style_op(
+            10,
+            &[
+                ("width", text("100%")),
+                ("minWidth", number(1050.0)),
+                ("height", number(40.0)),
+            ],
+        ),
+    ];
+    for (parent, child) in [
+        (7, 8),
+        (9, 10),
+        (6, 7),
+        (6, 9),
+        (5, 6),
+        (4, 5),
+        (3, 4),
+        (2, 3),
+        (ROOT_ID, 2),
+    ] {
+        ops.push(Op::Insert {
+            parent,
+            child,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    let card = frame_of(&batch, 5).unwrap();
+    let bubble = frame_of(&batch, 6).unwrap();
+    let prose = frame_of(&batch, 7).unwrap();
+    assert!(
+        (card.size.width.0 - 630.0).abs() <= 1.0,
+        "card width: {card:?}"
+    );
+    assert_eq!(card.size.width, bubble.size.width);
+    assert_eq!(
+        card.size.height, bubble.size.height,
+        "card ({card:?}) must hold bubble ({bubble:?}) without vertical overflow"
+    );
+    assert_eq!(
+        bubble.size.height.0,
+        prose.size.height.0 + 40.0 + 16.0,
+        "bubble ({bubble:?}) must hold wrapped prose ({prose:?}) + scroll + padding"
+    );
+}
+
+/// A column item with `marginLeft: "auto"` (or `marginRight: "auto"`) does
+/// not stretch even under the default `alignItems: "normal"`, so it still
+/// counts as hugging content for percentage resolution.
+#[test]
+fn auto_horizontal_margin_in_normal_column_still_hugs_for_percentages() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(2, &[("width", number(200.0))]),
+        // 3: default `alignItems: normal` on parent, `marginLeft: auto` -> hugs content (120pt)
+        Op::Create {
+            id: 3,
+            tag: Tag::View,
+        },
+        style_op(3, &[("marginLeft", text("auto"))]),
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        style_op(4, &[("width", number(120.0)), ("height", number(10.0))]),
+        Op::Create {
+            id: 5,
+            tag: Tag::View,
+        },
+        style_op(5, &[("marginTop", text("10%")), ("height", number(10.0))]),
+    ];
+    for (parent, child) in [(3, 4), (3, 5), (2, 3), (ROOT_ID, 2)] {
+        ops.push(Op::Insert {
+            parent,
+            child,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    let box3 = frame_of(&batch, 3).unwrap();
+    assert_eq!(box3.size.width.0, 120.0);
+    // 10 + 10% of 120 (12) + 10 = 32
+    assert_eq!(box3.size.height.0, 32.0);
+}
+
 #[test]
 fn node_record_sizes() {
     // #1345: the per-node records the core keeps for every node.
