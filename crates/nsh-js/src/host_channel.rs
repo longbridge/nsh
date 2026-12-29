@@ -34,7 +34,7 @@ use std::{
 
 use nsh_core::{
     EventKind, JsonValue, ROOT_ID,
-    element::{IntoThrown, JsError},
+    element::{Exception, IntoThrown, JsError},
     host_channel::{HostBridge, HostInbox, MAX_PENDING_CALLS, ModuleFake, check_name},
 };
 use rquickjs::qjs;
@@ -526,6 +526,49 @@ pub(crate) fn settle(cx: Ctx, id: u64, result: Result<JsonValue, String>) {
     );
 }
 
+/// Rejects call `id` of a stand-in with what the test's function threw.
+pub(crate) fn throw_fake(cx: Ctx, id: u64, e: &Exception) {
+    let Some(properties) = &e.thrown else {
+        return settle(cx, id, Err(e.message.clone()));
+    };
+    let Some(call) = channel(cx).calls.borrow_mut().remove(&id) else {
+        return;
+    };
+    // Only an error has a stack, an empty one when native code made it.
+    let thrown = if e.stack.is_some() {
+        rethrown(cx, &e.message, properties)
+    } else {
+        from_json(cx, properties)
+    };
+    call.deferred.reject(cx, thrown.raw());
+}
+
+/// The error that a test's function threw in the VM of the test, of its class
+/// and with its `properties` ([`Exception::thrown`]), as a native module's is.
+fn rethrown(cx: Ctx, message: &str, properties: &JsonValue) -> V {
+    let class = match properties.get("name").and_then(JsonValue::as_str) {
+        Some("TypeError") => JsError::Type,
+        Some("RangeError") => JsError::Range,
+        _ => JsError::Error,
+    };
+    let e = error(cx, class(String::new()));
+    // Not given to `class`: QuickJS cuts a `TypeError`'s and a `RangeError`'s
+    // at 255 bytes.
+    if let Ok(message) = js::string(cx, message) {
+        let _ = js::define(cx, e.raw(), "message", message, false);
+    }
+    for (key, value) in properties.as_object().into_iter().flatten() {
+        let given = matches!(
+            (key.as_str(), value.as_str()),
+            ("message", _) | ("name", Some("Error" | "TypeError" | "RangeError"))
+        );
+        if !given {
+            let _ = js::define(cx, e.raw(), key, from_json(cx, value), true);
+        }
+    }
+    e
+}
+
 /// Settles call `id` with `result`.
 fn finish(cx: Ctx, id: u64, result: Result<JsonValue, JsError>) {
     let Some(call) = channel(cx).calls.borrow_mut().remove(&id) else {
@@ -604,6 +647,7 @@ mod tests {
 
     use nsh_core::{
         JsonValue, Op,
+        element::Exception,
         host_channel::{HostBridge, ModuleFake},
     };
     use serde_json::json;
@@ -774,6 +818,66 @@ Image.getSize("b.png", {{ at: 2 }}).then((s) => report("size " + s.width));
         assert_eq!(calls[0].2, json!(["b.png", { "at": 2 }]));
         host.host_reply(calls[0].0, Ok(json!({ "width": 64 })));
         assert_eq!(reported(&host), ["size 64"]);
+    }
+
+    #[test]
+    fn a_stand_in_rejects_with_what_it_threw() {
+        let host = Host::new().unwrap();
+        let bridge = Rc::new(Bridge {
+            fakes: vec![("Image.getSize".into(), ModuleFake::Call("size".into()))],
+            ..Bridge::default()
+        });
+        host.set_host_bridge(bridge.clone());
+        host.eval_source(&format!(
+            r#"{REPORT}
+import {{ Image }} from "nsh";
+for (let i = 0; i < 6; i++)
+  Image.getSize("a.png").catch((e) =>
+    report(`${{e instanceof RangeError}} ${{e instanceof Error}} ${{e}} ${{JSON.stringify(e)}}`));
+"#
+        ))
+        .unwrap();
+        host.run_jobs();
+        let calls = bridge.fake_calls.borrow().clone();
+        assert_eq!(calls.len(), 6);
+        let long = "é".repeat(200);
+        let stack = Some("    at load (test.js:1:1)");
+        let thrown = [
+            (
+                stack,
+                json!({ "name": "RangeError", "message": "expired", "code": "SESSION", "tries": [1, 2] }),
+            ),
+            (
+                stack,
+                json!({ "name": "AbortError", "message": "given up" }),
+            ),
+            // Native code made it, with no JS running.
+            (
+                Some(""),
+                json!({ "name": "Error", "message": "no network" }),
+            ),
+            (stack, json!({ "name": "RangeError", "message": long })),
+            (None, json!({ "code": "SESSION", "message": "expired" })),
+            (None, json!(404)),
+        ];
+        for (call, (stack, thrown)) in calls.iter().zip(thrown) {
+            let message = thrown.get("message").and_then(JsonValue::as_str);
+            let mut exception = Exception::from(message.unwrap_or("404").to_owned());
+            exception.stack = stack.map(str::to_owned);
+            exception.thrown = Some(thrown);
+            host.throw_module_fake(call.0, &exception);
+        }
+        assert_eq!(
+            reported(&host),
+            [
+                r#"true true RangeError: expired {"code":"SESSION","tries":[1,2]}"#,
+                r#"false true AbortError: given up {"name":"AbortError"}"#,
+                "false true Error: no network {}",
+                &format!("true true RangeError: {long} {{}}"),
+                r#"false false [object Object] {"code":"SESSION","message":"expired"}"#,
+                "false false 404 404",
+            ]
+        );
     }
 
     #[test]

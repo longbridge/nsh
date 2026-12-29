@@ -428,7 +428,7 @@ borrowing its column widths through `Memo::with`), their cells wrapping with the
 
 ## Accessibility
 
-Headings have role `header`, links (and footnote references) role `link` with their title as the hint, task markers
+Headings have role `header` and their level, links (and footnote references) role `link` with their title as the hint, task markers
 role `checkbox` with their checked state, a disclosure's summary role `button` with its `expanded` state, images role
 `image` with their alt text as the label. The texts are real texts, so screen readers read the document in order.
 
