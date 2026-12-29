@@ -137,6 +137,15 @@ final class Mounter {
         return barStyle >= 0 ? barHidden : SystemUi.statusBarHidden(host);
     }
 
+    /** The appearance shown changed (the system's, or the app's): glass takes its material for it. */
+    void glassAppearance() {
+        boolean night = night();
+        for (int i = 0; i < views.size(); i++) {
+            Decor decor = decor(views.valueAt(i));
+            if (decor != null && decor.glass != null) decor.glass.setNight(night);
+        }
+    }
+
     /** Dark appearance as shown: the app's, else the system's. */
     boolean night() {
         if (appearance != 0) return appearance == 2;
@@ -772,6 +781,7 @@ final class Mounter {
                         if (v instanceof StackBox.ScreenBox) ((StackBox.ScreenBox) v).appearanceChanged();
                         if (v instanceof WebBox) ((WebBox) v).appearanceChanged();
                     }
+                    glassAppearance();
                     applySystemBars();
                     break;
                 }
@@ -2037,7 +2047,7 @@ final class Mounter {
             decor.outlineColor = fx.outlineColor;
             decor.outlineStyle = fx.outlineStyle;
             decor.outlineOffset = fx.outlineOffset;
-            decor.setBackdrop(v, fx, density);
+            decor.setBackdrop(v, fx, density, fx.glass != 0 && night());
             decor.applyPivot(v);
         }
         Effects previous = effects.get(id);
