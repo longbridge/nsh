@@ -78,6 +78,7 @@ use objc2_app_kit::{
     NSEventModifierFlags, NSEventPhase, NSEventTrackingRunLoopMode, NSEventType, NSImage, NSView,
     NSWindow,
 };
+use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
 use objc2_foundation::{NSDate, NSSize};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -91,7 +92,7 @@ use crate::{
 /// view's `wheelLineHeight` takes its place ([`crate::scroll::wheel`]).
 pub(crate) const WHEEL_LINE: f32 = 10.0;
 /// Movement in points before a window press becomes a native drag.
-const WINDOW_DRAG_SLOP: f64 = 3.0;
+pub(crate) const WINDOW_DRAG_SLOP: f64 = 3.0;
 /// The mouse's middle button (`buttonNumber`).
 const MIDDLE_BUTTON: isize = 2;
 /// The mouse's back button (`buttonNumber`), as Linux's button 8.
@@ -125,6 +126,7 @@ pub(crate) struct WindowPress {
     y: f32,
     time: f64,
     modifiers: NSEventModifierFlags,
+    on_screen: ScreenPress,
 }
 
 /// Pointer state of one surface.
@@ -132,6 +134,8 @@ pub(crate) struct WindowPress {
 pub(crate) struct Input {
     /// A press on a draggable background, waiting to be a click or a drag.
     window_press: RefCell<Option<WindowPress>>,
+    /// Until its release: the drag of a window that was behind the pointer as it began.
+    pub(crate) late_drag: Cell<Option<crate::chrome::LateDrag>>,
     /// The root view of the window the event being handled happened in: a
     /// window of the app's own (`Window.open`, [`crate::window`]), or
     /// `None` for the surface's root ([`enter`]).
@@ -1483,6 +1487,7 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
             // A press on a drag region left waiting (its release went elsewhere: the
             // window closed under it) must not take this press's drags.
             input.window_press.borrow_mut().take();
+            input.late_drag.take();
             if window_part_press(surface, event, x, y) {
                 return;
             }
@@ -1524,6 +1529,11 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
             motion(surface, x, y, time);
         }
         NSEventType::LeftMouseUp => {
+            if let Some(drag) = input.late_drag.take()
+                && let Some(window) = root.ns().window()
+            {
+                drag.released(&window);
+            }
             remember_pointer(surface, position, event);
             let mouse = Mouse::of(event);
             let button = if input.control_click.replace(false) {
@@ -2991,7 +3001,8 @@ fn window_press(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32, time: f6
     if event.clickCount() != 1 || !window_drag(surface, x, y) {
         return false;
     }
-    let Some(hit) = pick(&event_root(surface), x, y) else {
+    let root = event_root(surface);
+    let (Some(hit), Some(window)) = (pick(&root, x, y), root.ns().window()) else {
         return false;
     };
     cancel_pointer(surface);
@@ -3001,6 +3012,7 @@ fn window_press(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32, time: f6
         y,
         time,
         modifiers: event.modifierFlags(),
+        on_screen: ScreenPress::new(surface, &window, event, x, y),
     });
     true
 }
@@ -3011,18 +3023,16 @@ fn window_press(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32, time: f6
 /// `start_window_move` takes the current event: a press whose drags were already taken off
 /// the queue (a tracking loop) no longer moves it (#2274).
 fn window_press_drag(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32) {
-    let far = surface
+    let pressed = surface
         .input
         .window_press
-        .borrow()
-        .as_ref()
-        .is_some_and(|p| (x - p.x).hypot(y - p.y) as f64 >= WINDOW_DRAG_SLOP);
-    if !far {
+        .borrow_mut()
+        .take_if(|p| (x - p.x).hypot(y - p.y) as f64 >= WINDOW_DRAG_SLOP);
+    let Some(pressed) = pressed else {
         return;
-    }
-    surface.input.window_press.borrow_mut().take();
+    };
     if let Some(window) = event_root(surface).ns().window() {
-        crate::chrome::drag_window(surface, &window, event);
+        crate::chrome::drag_window(surface, &window, event, pressed.on_screen);
     }
 }
 
@@ -3101,19 +3111,72 @@ fn window_part_press(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32) -> 
                 return false;
             };
             cancel_pointer(surface);
-            let _ = event;
-            resize_window(&window, edge);
+            let pressed = ScreenPress::new(surface, &window, event, x, y);
+            resize_window(&window, edge, pressed.pointer_since());
             true
         }
         None => false,
     }
 }
 
-/// Resizes `window` by `edge` with the mouse until its button goes up,
-/// within the window's content size limits.
-fn resize_window(window: &NSWindow, edge: ResizeEdge) {
+/// Where on the screen (`y` up) the left button went down, and when (`NSEvent.timestamp`).
+/// Kept from the press: the app may move the window before the drag begins.
+#[derive(Clone, Copy)]
+pub(crate) struct ScreenPress {
+    at: objc2_foundation::NSPoint,
+    time: f64,
+}
+
+impl ScreenPress {
+    /// The press `event` at `(x, y)` in root coordinates, on `window`. The event's
+    /// `locationInWindow` does not do: an overlay's is in its own panel.
+    pub(crate) fn new(
+        surface: &Surface,
+        window: &NSWindow,
+        event: &NSEvent,
+        x: f32,
+        y: f32,
+    ) -> Self {
+        let at = objc2_foundation::NSPoint::new(f64::from(x), f64::from(y));
+        let at = event_root(surface).ns().convertPoint_toView(at, None);
+        Self {
+            at: window.convertPointToScreen(at),
+            time: event.timestamp(),
+        }
+    }
+
+    /// How far the pointer has gone since, in whole points: nothing for a press handled on
+    /// time, what a busy main thread missed for one handled late (#8527). Nothing either
+    /// once the button went up, also when it is down again (a second press while the main
+    /// thread was busy), nor for the test agent's press, which holds no button and leaves
+    /// the cursor elsewhere.
+    pub(crate) fn pointer_since(self) -> (f64, f64) {
+        if NSEvent::pressedMouseButtons() & 1 == 0 || self.released() {
+            return (0.0, 0.0);
+        }
+        let at = NSEvent::mouseLocation();
+        ((at.x - self.at.x).round(), (at.y - self.at.y).round())
+    }
+
+    /// Whether the left button went up after this press.
+    fn released(self) -> bool {
+        let now = objc2_foundation::NSProcessInfo::processInfo().systemUptime();
+        let since = CGEventSource::seconds_since_last_event_type(
+            CGEventSourceStateID::CombinedSessionState,
+            CGEventType::LeftMouseUp,
+        );
+        now - since > self.time
+    }
+}
+
+/// Resizes `window` by `edge` with the mouse until its button goes up, within the
+/// window's content size limits. `missed` is how far the pointer has gone since the
+/// press ([`ScreenPress::pointer_since`]).
+fn resize_window(window: &NSWindow, edge: ResizeEdge, missed: (f64, f64)) {
     let start = window.frame();
-    let from = NSEvent::mouseLocation();
+    let mut from = NSEvent::mouseLocation();
+    from.x -= missed.0;
+    from.y -= missed.1;
     let limits = |size: objc2_foundation::NSSize| {
         window
             .frameRectForContentRect(objc2_foundation::NSRect::new(

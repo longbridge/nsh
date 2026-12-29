@@ -220,6 +220,25 @@ function App() {
       });
       return `${plain.defaultLanguage} ${rust.defaultLanguage} ${editor.isEditable}`;
     });
+    step("Pre-wrap HTML", () => {
+      const editor = createRichEditor({ extensions: [StarterKit.configure({ trailingNode: false })] });
+      editor.setContent('<p style="white-space: pre-wrap">  a   b  </p>', "html");
+      const kept = editor.getText();
+      editor.setContent(
+        '<ul><li><span style="white-space: pre-wrap">Hello</span>\n      world</li></ul>',
+        "html",
+      );
+      const list = editor.getJSON() as {
+        content?: Array<{
+          content?: Array<{
+            content?: Array<{ content?: Array<{ type: string; text?: string }> }>;
+          }>;
+        }>;
+      };
+      const inline = list.content?.[0]?.content?.[0]?.content?.[0]?.content ?? [];
+      const hasBreak = inline.some((node) => node.type === "hardBreak");
+      return `${JSON.stringify(kept)} ${JSON.stringify(editor.getText())} ${hasBreak}`;
+    });
     lines.set(out);
   };
 
