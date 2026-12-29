@@ -143,8 +143,23 @@ pub(crate) type CellMarks = (
 );
 pub(crate) type RowMarks = (Option<usize>, Option<usize>);
 
+/// The handle of a table: its props, signals and state, shared. Every
+/// closure and memo of a cell, row and title keeps one, some 1,800 in a
+/// window of 20 columns, so it is a pointer rather than the fields.
 #[derive(Clone)]
-pub(crate) struct Dt {
+pub(crate) struct Dt(Rc<Table>);
+
+impl std::ops::Deref for Dt {
+    type Target = Table;
+
+    #[inline(always)]
+    fn deref(&self) -> &Table {
+        &self.0
+    }
+}
+
+/// What a [`Dt`] points to.
+pub(crate) struct Table {
     pub(crate) props: DataTableProps,
     pub(crate) cx: Scope<DataTableEvent>,
     pub(crate) st: Rc<RefCell<State>>,
@@ -302,7 +317,7 @@ impl Dt {
     pub(crate) fn new(props: DataTableProps, cx: Scope<DataTableEvent>) -> Dt {
         let classes = props.cell_classes;
         let cell_classes = computed(move || classes.with(|list| index_cell_classes(list)));
-        let dt = Dt {
+        let dt = Dt(Rc::new(Table {
             props,
             cx,
             st: Rc::new(RefCell::new(State {
@@ -361,7 +376,7 @@ impl Dt {
             custom_cells: Rc::default(),
             hovered_cell: Rc::default(),
             cell_classes,
-        };
+        }));
         dt.sync_columns();
         dt.sync_room();
         dt.sync_auto_fit();

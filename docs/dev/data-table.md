@@ -17,7 +17,7 @@ supplies padding, colors, borders and state feedback through `classes` and `styl
 | `axis.rs` | `Axis`: one axis's real extent against the extent the scroll views get (see "Huge tables") |
 | `columns.rs` | `Columns`: the columns' order (a hidden column keeps its place), widths and prefix sums, the fixed ones, finding the column at an x, resizing, moving |
 | `selection.rs` | `Selection`, `Selectable` (gpui-component's `rowSelectable`, `columnSelectable`, `cellSelectable`), and `Nav`: what a key moves the selection to |
-| `controller.rs` | `Dt` and `State`: props and the ref's work, revisions bindings subscribe to, presses, keys, resizing, moving, fitting, copying |
+| `controller.rs` | `Dt`, the shared handle every closure keeps, of the `Table` and its `State`: props and the ref's work, revisions bindings subscribe to, presses, keys, resizing, moving, fitting, copying |
 | `view.rs` | The view, in layers (below) |
 
 ## Choosing cell content
