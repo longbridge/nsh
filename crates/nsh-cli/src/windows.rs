@@ -651,6 +651,26 @@ fn inno_script(app: &InnoApp<'_>) -> String {
         "    Result := Copy(Buffer, 1, Size - 1);\n",
         "end;\n\n",
     ));
+    // An app may put a folder with a program it comes with on the user's
+    // `PATH`. Once the installation is gone, its folders lead nowhere.
+    s.push_str(concat!(
+        "procedure NshForgetPath(const App: String);\n",
+        "var\n  Path, Kept, Folder: String;\n  Start, Size: Integer;\nbegin\n",
+        "  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Path) then\n    Exit;\n",
+        "  Kept := Path + ';';\n",
+        "  Start := 1;\n",
+        "  while Start <= Length(Kept) do\n  begin\n",
+        "    Size := Pos(';', Copy(Kept, Start, Length(Kept)));\n",
+        "    Folder := NshExpand(Copy(Kept, Start, Size - 1));\n",
+        "    if (CompareText(Copy(AddBackslash(Folder), 1, Length(App)), App) = 0) and not DirExists(Folder) then\n",
+        "      Delete(Kept, Start, Size)\n",
+        "    else\n      Start := Start + Size;\n",
+        "  end;\n",
+        "  Delete(Kept, Length(Kept), 1);\n",
+        "  if Kept <> Path then\n",
+        "    RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Kept);\n",
+        "end;\n\n",
+    ));
     s.push_str(concat!(
         "function NshProgram(Command: String): String;\n",
         "var\n  Quote: Integer;\nbegin\n",
@@ -671,6 +691,7 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     ));
     s.push_str("procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);\n");
     s.push_str("var\n  Command, Exe: String;\nbegin\n");
+    s.push_str("  if CurUninstallStep = usPostUninstall then\n    NshForgetPath(AddBackslash(ExpandConstant('{app}')));\n");
     s.push_str("  if CurUninstallStep <> usUninstall then\n    Exit;\n");
     // The notification registration goes too (`nsh-platform-windows`'
     // `notifications.rs` writes it, `--nsh-unregister` removes the same
@@ -1593,6 +1614,10 @@ mod tests {
         assert!(code.contains(&format!(
             "RegDeleteValue(HKEY_CURRENT_USER, '{run}', 'com.example.o''hare');"
         )));
+        // Its folders leave the user's `PATH` once they are gone, with a login
+        // item or without.
+        assert!(code.contains("  if CurUninstallStep = usPostUninstall then\n    NshForgetPath(AddBackslash(ExpandConstant('{app}')));\n  if CurUninstallStep <> usUninstall then\n    Exit;\n"));
+        assert!(code.contains("and not DirExists(Folder) then\n      Delete(Kept, Start, Size)\n"));
     }
 
     #[test]

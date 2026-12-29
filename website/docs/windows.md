@@ -101,7 +101,7 @@ upgrades the installed one in place, closing the app first; the app's data is ke
 uninstaller, except what `nsh.json` `windows.removeOnUninstall` names: paths in the app's data directory (`%APPDATA%\<id>`,
 or `"dataDir"`) that the uninstaller deletes, such as files the app unpacks or caches there
 (`"windows": { "removeOnUninstall": ["engine"] }`). The uninstaller removes the app's [login item](../modules/nsh-desktop.md#opening-at-login) when it starts the copy
-it uninstalls. The uninstaller also removes the app's notification registration (its AppUserModelID and the
+it uninstalls, and takes the folders of that copy off the user's `PATH`. The uninstaller also removes the app's notification registration (its AppUserModelID and the
 class that starts the app when a notification is pressed), so Settings stops listing the app and an old notification
 does not start the removed executable. With another installer (Velopack, MSIX tooling, your own), run the app with
 `--nsh-unregister` from its uninstall step: the app removes the same registration and exits without opening a window. The icon from `nsh.json` is embedded in the executable (Explorer and the taskbar show it)
