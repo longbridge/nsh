@@ -18,10 +18,12 @@
 //! Events follow the other platforms: `onLoadStart` when a source opens,
 //! `onLoad` with its duration and size once its metadata is known,
 //! `onProgress` every `progressUpdateInterval` while playing, `onBuffer`,
-//! `onEnd` (not for a looping video: the engine starts over without
-//! ending), `onError`. `controls` draws a control bar of nsh's own (play /
-//! pause, a scrubber, the time, mute / unmute) that drives the engine
-//! directly, as the platforms' controls do.
+//! `onEnd` (including at the end of each loop when `repeat` is set: Media
+//! Foundation's native `SetLoop` is left off because it suppresses
+//! `MF_MEDIA_ENGINE_EVENT_ENDED`, so loops seek to `0.0` and resume from
+//! the end notification), `onError`. `controls` draws a control bar of
+//! nsh's own (play / pause, a scrubber, the time, mute / unmute) that
+//! drives the engine directly, as the platforms' controls do.
 
 use std::{
     cell::{Cell, RefCell},
@@ -229,7 +231,6 @@ impl VideoItem {
                     let _ = engine.SetMuted(self.status.muted.get());
                 }
                 let _ = engine.SetVolume(p.volume.clamp(0.0, 1.0) as f64);
-                let _ = engine.SetLoop(p.repeat);
                 if let Some(rate) = rate.apply {
                     let _ = engine.SetDefaultPlaybackRate(rate);
                     let _ = engine.SetPlaybackRate(rate);
@@ -243,10 +244,11 @@ impl VideoItem {
                     let _ = engine.Play();
                 }
             }
-            let playing = self.status.playing.get();
-            let waiting = playing && !self.status.loaded.get() && !self.status.failed.get();
+            let active =
+                self.status.playing.get() && !self.status.ended.get() && !self.status.failed.get();
+            let waiting = active && !self.status.loaded.get();
             self.set_buffering(waiting);
-            if playing {
+            if active {
                 self.pump(surface);
             }
         }
@@ -477,12 +479,48 @@ impl VideoItem {
             }
             MF_MEDIA_ENGINE_EVENT_PAUSE => self.changed(surface),
             MF_MEDIA_ENGINE_EVENT_ENDED => {
-                let repeat = self.props.borrow().as_ref().is_some_and(|p| p.repeat);
-                if !repeat {
-                    self.status.ended.set(true);
-                    self.emitter.emit(EventKind::End, || EventPayload::None);
+                if self.status.failed.get() || self.status.ended.get() {
+                    return;
                 }
-                self.changed(surface);
+                // Drop `self.props` borrows before emitting events or calling
+                // COM methods that may pump messages on the UI thread (#3758).
+                let can_loop = || {
+                    serial == self.serial.get()
+                        && !self.status.failed.get()
+                        && self.status.playing.get()
+                        && !self.scrubbing.get()
+                        && self.props.borrow().as_ref().is_some_and(|p| p.repeat)
+                };
+                let should_loop = can_loop();
+                if !should_loop {
+                    self.status.ended.set(true);
+                }
+                self.emitter.emit(EventKind::End, || EventPayload::None);
+                if serial != self.serial.get() {
+                    return;
+                }
+                if should_loop && can_loop() {
+                    self.status.ended.set(false);
+                    self.seek_frame_transferred.set(false);
+                    // SAFETY: a call on a live engine, from the thread that made it.
+                    let _ = unsafe { engine.SetCurrentTime(0.0) };
+                    if can_loop() {
+                        // SAFETY: as above.
+                        let _ = unsafe { engine.Play() };
+                        if serial == self.serial.get() && !self.status.failed.get() {
+                            self.request_frame(surface);
+                        }
+                    }
+                } else if should_loop && !self.status.failed.get() {
+                    // SAFETY: a call on a live engine, from the thread that made it.
+                    let ended = unsafe { engine.IsEnded().as_bool() };
+                    if ended {
+                        self.status.ended.set(true);
+                    }
+                }
+                if serial == self.serial.get() {
+                    self.changed(surface);
+                }
             }
             MF_MEDIA_ENGINE_EVENT_ERROR => {
                 if self.status.failed.replace(true) {
@@ -2353,16 +2391,33 @@ mod tests {
         core::{BOOL, Ref},
     };
 
+    type SeekHook = Box<dyn FnOnce(f64)>;
+
+    thread_local! {
+        /// Optional one-shot UI-thread hook run inside `FakeEngine::SetCurrentTime`
+        /// to simulate COM STA message pumping / re-entrant prop updates.
+        static FAKE_ON_SET_CURRENT_TIME: RefCell<Option<SeekHook>> =
+            const { RefCell::new(None) };
+    }
+
     struct FakeEngineState {
         paused: AtomicBool,
         ended: AtomicBool,
         seeking: AtomicBool,
+        loop_enabled: AtomicBool,
         duration_bits: AtomicU64,
         current_time_bits: AtomicU64,
+        default_playback_rate_bits: AtomicU64,
+        playback_rate_bits: AtomicU64,
         fresh_frames: AtomicU32,
         tick_calls: AtomicU32,
         transfer_calls: AtomicU32,
         set_current_time_calls: AtomicU32,
+        set_loop_calls: AtomicU32,
+        set_loop_true_calls: AtomicU32,
+        play_calls: AtomicU32,
+        pause_calls: AtomicU32,
+        shutdown_calls: AtomicU32,
     }
 
     impl FakeEngineState {
@@ -2371,17 +2426,37 @@ mod tests {
                 paused: AtomicBool::new(true),
                 ended: AtomicBool::new(false),
                 seeking: AtomicBool::new(false),
+                loop_enabled: AtomicBool::new(false),
                 duration_bits: AtomicU64::new(duration.to_bits()),
                 current_time_bits: AtomicU64::new(0.0f64.to_bits()),
+                default_playback_rate_bits: AtomicU64::new(1.0f64.to_bits()),
+                playback_rate_bits: AtomicU64::new(1.0f64.to_bits()),
                 fresh_frames: AtomicU32::new(0),
                 tick_calls: AtomicU32::new(0),
                 transfer_calls: AtomicU32::new(0),
                 set_current_time_calls: AtomicU32::new(0),
+                set_loop_calls: AtomicU32::new(0),
+                set_loop_true_calls: AtomicU32::new(0),
+                play_calls: AtomicU32::new(0),
+                pause_calls: AtomicU32::new(0),
+                shutdown_calls: AtomicU32::new(0),
             })
+        }
+
+        fn duration(&self) -> f64 {
+            f64::from_bits(self.duration_bits.load(Ordering::Relaxed))
         }
 
         fn current_time(&self) -> f64 {
             f64::from_bits(self.current_time_bits.load(Ordering::Relaxed))
+        }
+
+        fn default_playback_rate(&self) -> f64 {
+            f64::from_bits(self.default_playback_rate_bits.load(Ordering::Relaxed))
+        }
+
+        fn playback_rate(&self) -> f64 {
+            f64::from_bits(self.playback_rate_bits.load(Ordering::Relaxed))
         }
     }
 
@@ -2451,9 +2526,16 @@ mod tests {
             self.state
                 .current_time_bits
                 .store(seektime.to_bits(), Ordering::Relaxed);
+            let duration = self.state.duration();
+            if duration <= 0.0 || seektime < duration {
+                self.state.ended.store(false, Ordering::Relaxed);
+            }
             self.state
                 .set_current_time_calls
                 .fetch_add(1, Ordering::Relaxed);
+            if let Some(hook) = FAKE_ON_SET_CURRENT_TIME.with(|slot| slot.borrow_mut().take()) {
+                hook(seektime);
+            }
             Ok(())
         }
 
@@ -2462,7 +2544,7 @@ mod tests {
         }
 
         fn GetDuration(&self) -> f64 {
-            f64::from_bits(self.state.duration_bits.load(Ordering::Relaxed))
+            self.state.duration()
         }
 
         fn IsPaused(&self) -> BOOL {
@@ -2470,18 +2552,24 @@ mod tests {
         }
 
         fn GetDefaultPlaybackRate(&self) -> f64 {
-            1.0
+            self.state.default_playback_rate()
         }
 
-        fn SetDefaultPlaybackRate(&self, _rate: f64) -> Result<()> {
+        fn SetDefaultPlaybackRate(&self, rate: f64) -> Result<()> {
+            self.state
+                .default_playback_rate_bits
+                .store(rate.to_bits(), Ordering::Relaxed);
             Ok(())
         }
 
         fn GetPlaybackRate(&self) -> f64 {
-            1.0
+            self.state.playback_rate()
         }
 
-        fn SetPlaybackRate(&self, _rate: f64) -> Result<()> {
+        fn SetPlaybackRate(&self, rate: f64) -> Result<()> {
+            self.state
+                .playback_rate_bits
+                .store(rate.to_bits(), Ordering::Relaxed);
             Ok(())
         }
 
@@ -2506,20 +2594,38 @@ mod tests {
         }
 
         fn GetLoop(&self) -> BOOL {
-            false.into()
+            self.state.loop_enabled.load(Ordering::Relaxed).into()
         }
 
-        fn SetLoop(&self, _loop: BOOL) -> Result<()> {
+        fn SetLoop(&self, looping: BOOL) -> Result<()> {
+            let enabled = looping.as_bool();
+            self.state.loop_enabled.store(enabled, Ordering::Relaxed);
+            self.state.set_loop_calls.fetch_add(1, Ordering::Relaxed);
+            if enabled {
+                self.state
+                    .set_loop_true_calls
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             Ok(())
         }
 
         fn Play(&self) -> Result<()> {
             self.state.paused.store(false, Ordering::Relaxed);
+            self.state.ended.store(false, Ordering::Relaxed);
+            let default_rate = self
+                .state
+                .default_playback_rate_bits
+                .load(Ordering::Relaxed);
+            self.state
+                .playback_rate_bits
+                .store(default_rate, Ordering::Relaxed);
+            self.state.play_calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
 
         fn Pause(&self) -> Result<()> {
             self.state.paused.store(true, Ordering::Relaxed);
+            self.state.pause_calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
 
@@ -2574,6 +2680,7 @@ mod tests {
         }
 
         fn Shutdown(&self) -> Result<()> {
+            self.state.shutdown_calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
 
@@ -2804,6 +2911,648 @@ mod tests {
         state.fresh_frames.store(0, Ordering::Relaxed);
         surface.tick();
         assert!(!item.pumping.get());
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    fn mount_end_event_video() -> (Rc<crate::app::AppView>, NodeId, Rc<VideoItem>) {
+        let (app, id, item) = mount_test_video(400.0, 200.0);
+        let surface = app.surface();
+        let mut mask = nsh_core::EventMask::default();
+        mask.set(EventKind::End, true);
+        surface.apply(&nsh_core::MountBatch {
+            items: vec![nsh_core::MountItem::Events { id, events: mask }],
+        });
+        surface.record_events();
+        (app, id, item)
+    }
+
+    fn take_end_events(surface: &Surface, id: NodeId) -> usize {
+        surface
+            .take_events()
+            .into_iter()
+            .filter(|(node, kind, payload)| {
+                *node == id && *kind == EventKind::End && *payload == EventPayload::None
+            })
+            .count()
+    }
+
+    #[test]
+    fn repeat_emits_end_and_restarts_each_loop() {
+        let (app, id, item) = mount_end_event_video();
+        let surface = app.surface();
+        let mut props = VideoProps {
+            paused: true,
+            repeat: true,
+            rate: 1.0,
+            ..Default::default()
+        };
+        item.set(surface, &props, None);
+        let state = install_fake_engine(&item, 10.0);
+
+        props.paused = false;
+        props.rate = 1.5;
+        item.set(surface, &props, None);
+        assert_eq!(state.set_loop_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(state.set_loop_true_calls.load(Ordering::Relaxed), 0);
+        assert!(!state.loop_enabled.load(Ordering::Relaxed));
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.default_playback_rate(), 1.5);
+        assert_eq!(state.playback_rate(), 1.5);
+
+        for round in 1..=3 {
+            // Reach end of stream and let a frame tick stop the pump before
+            // the posted ENDED notification runs, matching real MF timing.
+            state
+                .current_time_bits
+                .store(10.0f64.to_bits(), Ordering::Relaxed);
+            state.ended.store(true, Ordering::Relaxed);
+            item.want_frame.set(None);
+            surface.tick();
+            assert!(!item.pumping.get());
+
+            item.notified(
+                surface,
+                item.serial.get(),
+                MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32,
+                0,
+                0,
+            );
+
+            assert_eq!(
+                take_end_events(surface, id),
+                1,
+                "loop {round}: onEnd must fire exactly once"
+            );
+            assert!(!item.status.ended.get(), "loop {round}: ended stays false");
+            assert_eq!(state.current_time(), 0.0);
+            assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), round);
+            assert_eq!(state.play_calls.load(Ordering::Relaxed), 1 + round);
+            assert!(!state.paused.load(Ordering::Relaxed));
+            assert!(!state.ended.load(Ordering::Relaxed));
+            assert_eq!(state.default_playback_rate(), 1.5);
+            assert_eq!(state.playback_rate(), 1.5);
+            assert_eq!(state.set_loop_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(state.set_loop_true_calls.load(Ordering::Relaxed), 0);
+            assert!(item.pumping.get(), "loop {round}: frame pump stays active");
+            assert!(item.want_frame.get().is_some());
+
+            // Frame pumping continues smoothly into the new loop.
+            state.fresh_frames.store(1, Ordering::Relaxed);
+            surface.tick();
+            assert_eq!(state.transfer_calls.load(Ordering::Relaxed), round);
+            assert!(item.pumping.get());
+        }
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn non_repeating_end_emits_once_and_marks_ended_without_restarting() {
+        let (app, id, item) = mount_end_event_video();
+        let surface = app.surface();
+        let mut props = VideoProps {
+            paused: true,
+            repeat: false,
+            ..Default::default()
+        };
+        item.set(surface, &props, None);
+        let state = install_fake_engine(&item, 10.0);
+
+        props.paused = false;
+        item.set(surface, &props, None);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+
+        state
+            .current_time_bits
+            .store(10.0f64.to_bits(), Ordering::Relaxed);
+        state.ended.store(true, Ordering::Relaxed);
+        item.notified(
+            surface,
+            item.serial.get(),
+            MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32,
+            0,
+            0,
+        );
+
+        assert_eq!(take_end_events(surface, id), 1);
+        assert!(item.status.ended.get());
+        assert_eq!(state.current_time(), 10.0);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+
+        // Duplicate ENDED notifications while already ended emit nothing and
+        // never restart playback.
+        item.notified(
+            surface,
+            item.serial.get(),
+            MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32,
+            0,
+            0,
+        );
+        assert_eq!(take_end_events(surface, id), 0);
+        assert!(item.status.ended.get());
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn paused_scrubbing_and_failed_videos_do_not_loop_on_end() {
+        let (app, id, item) = mount_end_event_video();
+        let surface = app.surface();
+        let mut props = VideoProps {
+            paused: true,
+            repeat: true,
+            ..Default::default()
+        };
+        item.set(surface, &props, None);
+        let state = install_fake_engine(&item, 10.0);
+        let notify_end = || {
+            item.notified(
+                surface,
+                item.serial.get(),
+                MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32,
+                0,
+                0,
+            );
+        };
+
+        // Paused via prop: does not auto-loop, marks ended so unpausing rewinds.
+        state
+            .current_time_bits
+            .store(10.0f64.to_bits(), Ordering::Relaxed);
+        state.ended.store(true, Ordering::Relaxed);
+        notify_end();
+        assert_eq!(take_end_events(surface, id), 1);
+        assert!(item.status.ended.get());
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 0);
+
+        // Unpausing clears ended, rewinds to 0.0, and plays.
+        props.paused = false;
+        item.set(surface, &props, None);
+        assert!(!item.status.ended.get());
+        assert_eq!(state.current_time(), 0.0);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+
+        // Paused via control bar (props.paused stays false, status.playing is false).
+        item.status.playing.set(false);
+        state.paused.store(true, Ordering::Relaxed);
+        state.ended.store(true, Ordering::Relaxed);
+        notify_end();
+        assert_eq!(take_end_events(surface, id), 1);
+        assert!(item.status.ended.get());
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+
+        // Scrubbing at the end does not yank playhead back to 0.0.
+        item.status.ended.set(false);
+        item.status.playing.set(true);
+        item.scrubbing.set(true);
+        state.paused.store(false, Ordering::Relaxed);
+        state.ended.store(true, Ordering::Relaxed);
+        notify_end();
+        assert_eq!(take_end_events(surface, id), 1);
+        assert!(item.status.ended.get());
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+
+        // Failed video ignores ENDED completely.
+        item.status.ended.set(false);
+        item.scrubbing.set(false);
+        item.status.failed.set(true);
+        notify_end();
+        assert_eq!(take_end_events(surface, id), 0);
+        assert!(!item.status.ended.get());
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn dynamic_repeat_toggles_mid_playback_and_when_already_ended() {
+        let (app, id, item) = mount_end_event_video();
+        let surface = app.surface();
+        let mut props = VideoProps {
+            paused: true,
+            repeat: false,
+            ..Default::default()
+        };
+        item.set(surface, &props, None);
+        let state = install_fake_engine(&item, 10.0);
+        let notify_end = || {
+            state
+                .current_time_bits
+                .store(10.0f64.to_bits(), Ordering::Relaxed);
+            state.ended.store(true, Ordering::Relaxed);
+            item.notified(
+                surface,
+                item.serial.get(),
+                MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32,
+                0,
+                0,
+            );
+        };
+
+        // Start playing with repeat=false, then enable repeat mid-playback.
+        props.paused = false;
+        item.set(surface, &props, None);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+
+        props.repeat = true;
+        item.set(surface, &props, None);
+        assert_eq!(state.set_loop_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+
+        notify_end();
+        assert_eq!(take_end_events(surface, id), 1);
+        assert!(!item.status.ended.get());
+        assert_eq!(state.current_time(), 0.0);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 2);
+
+        // Disable repeat mid-playback: next end stops without looping.
+        props.repeat = false;
+        item.set(surface, &props, None);
+        assert_eq!(state.set_loop_calls.load(Ordering::Relaxed), 0);
+
+        notify_end();
+        assert_eq!(take_end_events(surface, id), 1);
+        assert!(item.status.ended.get());
+        assert_eq!(state.current_time(), 10.0);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 2);
+
+        // Toggling repeat false -> true on an ALREADY ended video must NOT
+        // spuriously restart playback (#2427).
+        item.want_frame.set(None);
+        surface.tick();
+        assert!(!item.pumping.get());
+
+        props.repeat = true;
+        item.set(surface, &props, None);
+        assert!(item.status.ended.get());
+        assert!(!item.pumping.get());
+        assert_eq!(state.current_time(), 10.0);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(take_end_events(surface, id), 0);
+
+        // Seeking resumes the ended video, and the next end loops because
+        // repeat is now true.
+        item.seek(2.5);
+        assert!(!item.status.ended.get());
+        assert_eq!(state.current_time(), 2.5);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 3);
+
+        notify_end();
+        assert_eq!(take_end_events(surface, id), 1);
+        assert!(!item.status.ended.get());
+        assert_eq!(state.current_time(), 0.0);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 4);
+
+        // Ended with repeat=false -> repeat=true stays ended until paused
+        // changes true -> false.
+        props.repeat = false;
+        item.set(surface, &props, None);
+        notify_end();
+        assert_eq!(take_end_events(surface, id), 1);
+        assert!(item.status.ended.get());
+
+        props.repeat = true;
+        item.set(surface, &props, None);
+        assert!(item.status.ended.get());
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 4);
+
+        props.paused = true;
+        item.set(surface, &props, None);
+        assert!(item.status.ended.get());
+        assert_eq!(state.pause_calls.load(Ordering::Relaxed), 1);
+
+        props.paused = false;
+        item.set(surface, &props, None);
+        assert!(!item.status.ended.get());
+        assert_eq!(state.current_time(), 0.0);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 4);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 5);
+
+        notify_end();
+        assert_eq!(take_end_events(surface, id), 1);
+        assert!(!item.status.ended.get());
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 5);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 6);
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn seek_interactions_across_loop_paused_and_ended_states() {
+        let (app, id, item) = mount_end_event_video();
+        let surface = app.surface();
+        let mut props = VideoProps {
+            paused: true,
+            repeat: true,
+            ..Default::default()
+        };
+        item.set(surface, &props, None);
+        let state = install_fake_engine(&item, 10.0);
+
+        // Mid-loop seek while playing updates time without extra Play, then
+        // reaching the end still emits onEnd and loops.
+        props.paused = false;
+        item.set(surface, &props, None);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+
+        item.seek(4.0);
+        assert_eq!(state.current_time(), 4.0);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+
+        state.ended.store(true, Ordering::Relaxed);
+        item.notified(
+            surface,
+            item.serial.get(),
+            MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32,
+            0,
+            0,
+        );
+        assert_eq!(take_end_events(surface, id), 1);
+        assert_eq!(state.current_time(), 0.0);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 2);
+
+        // Seek while paused with repeat=true keeps frame pumping (#7867) and
+        // never starts playback.
+        props.paused = true;
+        item.set(surface, &props, None);
+        item.want_frame.set(None);
+        surface.tick();
+        assert!(!item.pumping.get());
+
+        item.seek(6.0);
+        assert_eq!(state.current_time(), 6.0);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 2);
+        assert!(item.want_frame.get().is_some());
+        assert!(item.pumping.get());
+
+        // Seek after a non-repeating end restarts playback from the seek target.
+        props.repeat = false;
+        props.paused = false;
+        item.set(surface, &props, None);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 3);
+
+        state
+            .current_time_bits
+            .store(10.0f64.to_bits(), Ordering::Relaxed);
+        state.ended.store(true, Ordering::Relaxed);
+        item.notified(
+            surface,
+            item.serial.get(),
+            MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32,
+            0,
+            0,
+        );
+        assert_eq!(take_end_events(surface, id), 1);
+        assert!(item.status.ended.get());
+
+        item.seek(3.0);
+        assert!(!item.status.ended.get());
+        assert_eq!(state.current_time(), 3.0);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 4);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 4);
+        assert!(item.pumping.get());
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn source_switch_drops_stale_end_and_resets_loop_state() {
+        let (app, id, item) = mount_end_event_video();
+        let surface = app.surface();
+        let mut props = VideoProps {
+            paused: true,
+            repeat: true,
+            ..Default::default()
+        };
+        item.set(surface, &props, None);
+        if let Some(p) = item.props.borrow_mut().as_mut() {
+            p.source = Some("test://clip-a.mp4".into());
+        }
+        let state_a = install_fake_engine(&item, 10.0);
+
+        props.source = Some("test://clip-a.mp4".into());
+        props.paused = false;
+        item.set(surface, &props, None);
+        let serial_a = item.serial.get();
+        assert_eq!(state_a.play_calls.load(Ordering::Relaxed), 1);
+
+        // Switching source bumps serial, shuts down the old engine, and resets state.
+        item.status.ended.set(true);
+        props.source = None;
+        item.set(surface, &props, None);
+        let serial_b = item.serial.get();
+        assert!(serial_b > serial_a);
+        assert_eq!(state_a.pause_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state_a.shutdown_calls.load(Ordering::Relaxed), 1);
+        assert!(!item.status.ended.get());
+
+        if let Some(p) = item.props.borrow_mut().as_mut() {
+            p.source = Some("test://clip-b.mp4".into());
+        }
+        let state_b = install_fake_engine(&item, 8.0);
+        state_b.paused.store(false, Ordering::Relaxed);
+
+        // Late ENDED from the old source is ignored completely.
+        item.notified(
+            surface,
+            serial_a,
+            MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32,
+            0,
+            0,
+        );
+        assert_eq!(take_end_events(surface, id), 0);
+        assert_eq!(state_b.set_current_time_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(state_b.play_calls.load(Ordering::Relaxed), 0);
+        assert!(!item.status.ended.get());
+
+        // ENDED for the active source emits once and loops the new engine.
+        state_b
+            .current_time_bits
+            .store(8.0f64.to_bits(), Ordering::Relaxed);
+        state_b.ended.store(true, Ordering::Relaxed);
+        item.notified(
+            surface,
+            serial_b,
+            MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32,
+            0,
+            0,
+        );
+        assert_eq!(take_end_events(surface, id), 1);
+        assert_eq!(state_b.current_time(), 0.0);
+        assert_eq!(state_b.set_current_time_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state_b.play_calls.load(Ordering::Relaxed), 1);
+        assert!(!item.status.ended.get());
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn reentrant_mutations_during_loop_seek_never_panic_or_play_stale() {
+        let (app, id, item) = mount_end_event_video();
+        let surface = app.surface();
+        let mut props = VideoProps {
+            paused: true,
+            repeat: true,
+            ..Default::default()
+        };
+        item.set(surface, &props, None);
+        let state = install_fake_engine(&item, 10.0);
+        props.paused = false;
+        item.set(surface, &props, None);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+
+        // 1. Re-entrant pause during SetCurrentTime(0.0) must not panic on
+        //    `self.props` borrow and must suppress the follow-up Play().
+        {
+            let item_hook = item.clone();
+            let surface_hook = surface.clone();
+            let paused_props = VideoProps {
+                paused: true,
+                repeat: true,
+                ..Default::default()
+            };
+            FAKE_ON_SET_CURRENT_TIME.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |_| {
+                    item_hook.set(&surface_hook, &paused_props, None);
+                }));
+            });
+            state.ended.store(true, Ordering::Relaxed);
+            item.notified(
+                surface,
+                item.serial.get(),
+                MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32,
+                0,
+                0,
+            );
+            assert_eq!(take_end_events(surface, id), 1);
+            assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(state.pause_calls.load(Ordering::Relaxed), 1);
+            assert!(state.paused.load(Ordering::Relaxed));
+            assert!(!item.status.playing.get());
+        }
+
+        // Resume playback for the next subcase.
+        props.paused = false;
+        props.repeat = true;
+        item.set(surface, &props, None);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 2);
+
+        // 2. Re-entrant repeat=false during SetCurrentTime(0.0) suppresses Play().
+        {
+            let item_hook = item.clone();
+            let surface_hook = surface.clone();
+            let stop_props = VideoProps {
+                paused: false,
+                repeat: false,
+                ..Default::default()
+            };
+            FAKE_ON_SET_CURRENT_TIME.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |_| {
+                    item_hook.set(&surface_hook, &stop_props, None);
+                }));
+            });
+            state.ended.store(true, Ordering::Relaxed);
+            item.notified(
+                surface,
+                item.serial.get(),
+                MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32,
+                0,
+                0,
+            );
+            assert_eq!(take_end_events(surface, id), 1);
+            assert_eq!(state.play_calls.load(Ordering::Relaxed), 2);
+            assert!(item.props.borrow().as_ref().is_some_and(|p| !p.repeat));
+        }
+
+        // 3. Re-entrant seek(5.0) during SetCurrentTime(0.0) keeps target 5.0
+        //    and plays from there.
+        props.repeat = true;
+        item.set(surface, &props, None);
+        {
+            let item_hook = item.clone();
+            FAKE_ON_SET_CURRENT_TIME.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |_| {
+                    item_hook.seek(5.0);
+                }));
+            });
+            state.ended.store(true, Ordering::Relaxed);
+            item.notified(
+                surface,
+                item.serial.get(),
+                MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32,
+                0,
+                0,
+            );
+            assert_eq!(take_end_events(surface, id), 1);
+            assert_eq!(state.current_time(), 5.0);
+            assert_eq!(state.play_calls.load(Ordering::Relaxed), 3);
+            assert!(!item.status.ended.get());
+        }
+
+        // 4. Re-entrant source change during SetCurrentTime(0.0) shuts down the
+        //    old engine and never calls Play() on it.
+        if let Some(p) = item.props.borrow_mut().as_mut() {
+            p.source = Some("test://old.mp4".into());
+        }
+        let serial_before = item.serial.get();
+        {
+            let item_hook = item.clone();
+            let surface_hook = surface.clone();
+            let closed_props = VideoProps {
+                source: None,
+                paused: false,
+                repeat: true,
+                ..Default::default()
+            };
+            FAKE_ON_SET_CURRENT_TIME.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |_| {
+                    item_hook.set(&surface_hook, &closed_props, None);
+                }));
+            });
+            state.ended.store(true, Ordering::Relaxed);
+            item.notified(
+                surface,
+                serial_before,
+                MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32,
+                0,
+                0,
+            );
+            assert_eq!(take_end_events(surface, id), 1);
+            assert!(item.serial.get() > serial_before);
+            assert_eq!(state.shutdown_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(state.play_calls.load(Ordering::Relaxed), 3);
+        }
 
         item.close();
         // SAFETY: test app host window.
