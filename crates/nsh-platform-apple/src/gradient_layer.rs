@@ -36,10 +36,10 @@ type Stop = (Color, Percentage);
 /// [`COLORS`] colors smear a hard edge over the step from one to the next, and
 /// lose what is narrower, such as the lines of a grid in a large box. So a
 /// linear gradient with one such edge has them all around it, and one with
-/// more is a picture of its line, of `scale` pixels per point, which a layer
-/// inside `g` stretches over the box. A line so short that each of its pixels
-/// has two colors keeps them: they draw it as well, and better once its box
-/// zooms in.
+/// more is a picture of its line, for `scale` pixels per point, which `g`
+/// stretches over the box, or a layer inside `g` where the line does not go
+/// straight across. A line so short that each of its pixels has two colors
+/// keeps them: they draw it as well, and better once its box zooms in.
 pub fn set_colors(
     g: &CAGradientLayer,
     gradient: &Gradient,
@@ -51,8 +51,8 @@ pub fn set_colors(
     let stops = gradient.unrolled_stops(box_size, Percentage(reach as f32));
     // SAFETY: a getter; the layer is retained.
     let picture = unsafe { g.sublayers() }.and_then(|l| l.firstObject());
-    let angle = gradient.kind.linear_angle(box_size);
-    let line = (angle.filter(|_| are_narrow(&stops))).map(|a| Line::new(a, size, scale));
+    let angle = are_narrow(&stops).then(|| gradient.kind.linear_angle(box_size));
+    let line = angle.flatten().map(|a| Line::new(a, size, scale));
     match (line, only_change(&stops)) {
         (Some(line), Some(edge)) => draw_edge(g, edge, &line),
         (Some(line), None) if line.pixels > COLORS => {
@@ -62,6 +62,17 @@ pub fn set_colors(
     }
     if let Some(picture) = picture {
         picture.removeFromSuperlayer();
+    }
+    clear_contents(g);
+}
+
+/// Takes the picture out of `g`, if `g` has one itself.
+fn clear_contents(g: &CAGradientLayer) {
+    // SAFETY: a getter, and no contents.
+    unsafe {
+        if g.contents().is_some() {
+            g.setContents(None);
+        }
     }
 }
 
@@ -150,7 +161,7 @@ pub fn is_edge(g: &CAGradientLayer) -> bool {
 struct Line {
     /// Its direction; `y` goes down.
     direction: CGPoint,
-    /// Those of its picture.
+    /// Those it has on the screen, or two for each of a short one.
     pixels: CGFloat,
     size: CGSize,
 }
@@ -175,8 +186,9 @@ impl Line {
     }
 }
 
-/// Draws the gradient of `stops` along `line` as a picture of the line in
-/// `picture`, or in a new layer in `g`.
+/// Draws the gradient of `stops` along `line` as a picture of the line: as the
+/// contents of `g` where the line goes straight across, which cost a layer
+/// less, else in `picture` or in a new layer in `g`.
 fn draw_picture(
     g: &CAGradientLayer,
     stops: &[Stop],
@@ -184,6 +196,25 @@ fn draw_picture(
     picture: Option<Retained<CALayer>>,
 ) {
     let CGPoint { x, y } = line.direction;
+    let pixels = picture_pixels(stops, line.pixels);
+    let image = |is_back| PICTURES.with_borrow_mut(|p| p.get(stops, pixels, is_back));
+    if y.abs() < 1e-6 {
+        if let Some(picture) = picture {
+            picture.removeFromSuperlayer();
+        }
+        let image = image(x < 0.0);
+        // SAFETY: getters, no colors, and a CGImage, which is valid layer
+        // contents. The layer draws them only where it has no colors.
+        unsafe {
+            if g.contents().is_none() {
+                g.setLocations(None);
+                g.setColors(None);
+            }
+            g.setContents(image.as_ref().map(|i| i.as_ref()));
+        }
+        return;
+    }
+    clear_contents(g);
     let turn = CGAffineTransform {
         a: x,
         b: y,
@@ -207,12 +238,29 @@ fn draw_picture(
         }
         layer
     });
-    let image = PICTURES.with_borrow_mut(|p| p.get(stops, line.pixels as u32));
+    let image = image(false);
     // SAFETY: a CGImage is valid layer contents.
     unsafe { layer.setContents(image.as_ref().map(|i| i.as_ref())) };
     let (bounds, position) = placed(line.direction, line.size);
     layer.setBounds(bounds);
     layer.setPosition(position);
+}
+
+/// How many pixels the picture of a line of `pixels` on the screen has: as many
+/// where a band is so narrow that its place among them shows. Else a few more,
+/// up to twice as many, so that a box keeps its picture while it is resized:
+/// a new one takes longer to commit than the colors of a gradient layer.
+fn picture_pixels(stops: &[Stop], pixels: CGFloat) -> u32 {
+    let is_narrow = |s: &[Stop]| {
+        let width = (s[1].1.0 - s[0].1.0) as CGFloat * pixels;
+        width > 0.0 && width < 8.0
+    };
+    let is_exact = stops.windows(2).any(is_narrow);
+    match pixels as u32 {
+        pixels if is_exact => pixels,
+        pixels @ ..=2048 => pixels.next_power_of_two(),
+        pixels => pixels.next_multiple_of(2048),
+    }
 }
 
 thread_local! {
@@ -222,8 +270,9 @@ thread_local! {
     });
 }
 
-/// The stops of a picture, by color and place, and its pixels.
-type PictureKey = (Vec<(u32, u32)>, u32);
+/// The stops of a picture, by color and place, its pixels, and whether it goes
+/// back from the last stop to the first.
+type PictureKey = (Vec<(u32, u32)>, u32, bool);
 
 /// The last pictures of lines. Core Animation copies each one as it commits
 /// it, at a higher cost than that of a gradient layer, so layers with the same
@@ -234,13 +283,23 @@ struct Pictures {
 }
 
 impl Pictures {
-    /// The picture of `stops` along a line of `pixels` pixels.
-    fn get(&mut self, stops: &[Stop], pixels: u32) -> Option<CFRetained<CGImage>> {
+    /// The picture of `stops` along a line of `pixels` pixels, from its last one
+    /// if it `is_back`.
+    fn get(&mut self, stops: &[Stop], pixels: u32, is_back: bool) -> Option<CFRetained<CGImage>> {
         let Pictures { last, colors } = self;
         let key = stops.iter().map(|(c, at)| (c.0, at.0.to_bits())).collect();
-        last.get_or_insert_with((key, pixels), || {
-            let line = colors_along(&colors.premultiplied(stops), pixels as usize);
-            rgba::premultiplied(pixels, 1, line, &colors.space)
+        last.get_or_insert_with((key, pixels, is_back), || {
+            let mut line = colors_along(&colors.premultiplied(stops), pixels as usize);
+            if is_back {
+                line.as_chunks_mut::<4>().0.reverse();
+            }
+            // Core Animation commits a picture that almost fills a page of
+            // memory at a fifth more than one of two rows, which does not.
+            let rows = if (3072..4096).contains(&pixels) { 2 } else { 1 };
+            if rows == 2 {
+                line.extend_from_within(..);
+            }
+            rgba::premultiplied(pixels, rows, line, &colors.space)
         })
     }
 }
@@ -401,7 +460,8 @@ fn matched(color: Color, space: &CGColorSpace) -> [f32; 4] {
     components.map(|v| v as f32)
 }
 
-/// The layer in `g` with the picture of its line, if [`set_colors`] made one,
+/// The layer in `g` with the picture of its line, if [`set_colors`] made one
+/// (contents of `g` itself need no moving, as they fill its bounds),
 /// and the bounds and the position it has in a box of `size`.
 pub fn picture(g: &CAGradientLayer, size: CGSize) -> Option<(Retained<CALayer>, CGRect, CGPoint)> {
     // SAFETY: a getter; the layer is retained.
@@ -530,10 +590,33 @@ mod tests {
         )
     }
 
-    /// Whether `g` has colors, and how many layers in it.
-    fn made_of(g: &CAGradientLayer) -> (bool, usize) {
+    #[derive(Debug, PartialEq)]
+    enum Drawn {
+        Colors,
+        Contents,
+        Layer,
+    }
+
+    /// What draws `g`, which has nothing else.
+    fn made_of(g: &CAGradientLayer) -> Drawn {
         // SAFETY: getters.
-        unsafe { (g.colors().is_some(), g.sublayers().map_or(0, |l| l.count())) }
+        let (colors, contents, layers) = unsafe {
+            let layers = g.sublayers().map_or(0, |l| l.count());
+            (g.colors().is_some(), g.contents().is_some(), layers)
+        };
+        match (colors, contents, layers) {
+            (true, false, 0) => Drawn::Colors,
+            (false, true, 0) => Drawn::Contents,
+            (false, false, 1) => Drawn::Layer,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The picture that is the contents of `g`.
+    fn contents(g: &CAGradientLayer) -> Retained<AnyObject> {
+        assert_eq!(made_of(g), Drawn::Contents);
+        // SAFETY: a getter.
+        unsafe { g.contents() }.unwrap()
     }
 
     /// The pixels of `layer`, `width` × `height` large.
@@ -618,15 +701,35 @@ mod tests {
         let shown = |g: &CAGradientLayer, width, height| {
             let size = CGSize::new(width, height);
             set_colors(g, &bands, size, 1.0, 2.0);
-            // SAFETY: a getter.
-            let image = unsafe { picture(g, size).unwrap().0.contents() };
-            Retained::as_ptr(&image.unwrap())
+            Retained::as_ptr(&contents(g))
         };
         let [first, second] = [CAGradientLayer::new(), CAGradientLayer::new()];
         let image = shown(&first, 240.0, 40.0);
         assert_eq!(shown(&second, 240.0, 40.0), image);
         assert_eq!(shown(&second, 240.0, 60.0), image, "across the line");
-        assert_ne!(shown(&second, 250.0, 60.0), image, "along the line");
+        assert_eq!(shown(&second, 250.0, 60.0), image, "a little along it");
+        assert_ne!(shown(&second, 300.0, 60.0), image, "along the line");
+    }
+
+    /// The columns and the rows of a picture.
+    fn pixels_of(image: &AnyObject) -> (usize, usize) {
+        // SAFETY: a CGImage, as the contents of these layers are.
+        let image = unsafe { &*std::ptr::from_ref(image).cast::<CGImage>() };
+        (CGImage::width(Some(image)), CGImage::height(Some(image)))
+    }
+
+    /// Its lines would be of uneven widths.
+    #[test]
+    fn a_picture_of_narrow_bands_has_the_pixels_of_the_screen() {
+        let lines = linear(
+            90.0,
+            &[(RED, 0.5), (BLUE, 0.5), (BLUE, 0.501), (RED, 0.501)],
+        );
+        let g = CAGradientLayer::new();
+        for (width, pixels) in [(1300.0, (2600, 1)), (1920.0, (3840, 2))] {
+            set_colors(&g, &lines, CGSize::new(width, 40.0), 1.0, 2.0);
+            assert_eq!(pixels_of(&contents(&g)), pixels, "{width}");
+        }
     }
 
     /// So a box that zooms in or shrinks looks no worse than with them.
@@ -635,22 +738,17 @@ mod tests {
         let bands = linear(90.0, &[(RED, 0.5), (BLUE, 0.5), (BLUE, 0.6), (RED, 0.6)]);
         let g = CAGradientLayer::new();
         for (width, pixels) in [
-            (128.5, Some(257)),
+            (1920.0, Some(4096)),
+            (1200.0, Some(4096)),
+            (128.5, Some(512)),
             (128.0, Some(512)),
-            (64.5, Some(258)),
+            (64.5, Some(512)),
             (64.0, None),
             (0.0, None),
         ] {
             let size = CGSize::new(width, 40.0);
             set_colors(&g, &bands, size, 1.0, 2.0);
-            assert_eq!(made_of(&g), (pixels.is_none(), pixels.iter().count()));
-            let drawn = picture(&g, size).map(|(layer, bounds, position)| {
-                assert_eq!((layer.bounds(), layer.position()), (bounds, position));
-                // SAFETY: a getter.
-                let image = unsafe { layer.contents() }.unwrap();
-                // SAFETY: a CGImage, as the picture's contents are.
-                CGImage::width(Some(unsafe { &*Retained::as_ptr(&image).cast() }))
-            });
+            let drawn = (made_of(&g) != Drawn::Colors).then(|| pixels_of(&contents(&g)).0);
             assert_eq!(drawn, pixels, "{width}");
         }
     }
@@ -665,7 +763,9 @@ mod tests {
             let size = CGSize::new(width, height);
             g.setFrame(CGRect::new(CGPoint::ZERO, size));
             set_colors(&g, &linear(angle, &stops), size, 1.0, 1.0);
-            assert_eq!(made_of(&g), (false, 1));
+            let is_across = angle == 90.0 || angle == 270.0;
+            let by = [Drawn::Layer, Drawn::Contents];
+            assert_eq!(made_of(&g), by[is_across as usize], "{angle}");
             let (s, c) = (angle as f64).to_radians().sin_cos();
             let length = (width * s).abs() + (height * c).abs();
             let pixels = drawn(&g, width as usize, height as usize);
@@ -717,7 +817,7 @@ mod tests {
         let draw = |angle| {
             let band = [(RED, 0.5), (BLUE, 0.5), (BLUE, 0.6), (RED, 0.6)];
             set_colors(&g, &linear(angle, &band), size, 1.0, 1.0);
-            assert_eq!(made_of(&g), (false, 1));
+            assert_eq!(made_of(&g), Drawn::Layer);
             picture(&g, size).unwrap().0
         };
         let first = draw(30.0);
@@ -737,7 +837,7 @@ mod tests {
             g.setStartPoint(CGPoint::new(0.5 - s / 2.0, 0.5 + c / 2.0));
             g.setEndPoint(CGPoint::new(0.5 + s / 2.0, 0.5 - c / 2.0));
             set_colors(&g, &linear(angle, &[(RED, at), (BLUE, at)]), size, 1.0, 1.0);
-            assert_eq!(made_of(&g), (true, 0));
+            assert_eq!(made_of(&g), Drawn::Colors);
             assert!(is_edge(&g));
             let length = (size.width * s).abs() + (size.height * c).abs();
             for (i, [r, _, b, _]) in drawn(&g, width, height).into_iter().enumerate() {
@@ -756,16 +856,22 @@ mod tests {
     fn a_layer_goes_from_colors_to_a_picture_and_back() {
         let size = CGSize::new(1300.0, 650.0);
         let smooth = linear(90.0, &[(RED, 0.0), (BLUE, 1.0)]);
-        let band = linear(90.0, &[(RED, 0.5), (BLUE, 0.5), (BLUE, 0.6), (RED, 0.6)]);
+        let bands = |angle| linear(angle, &[(RED, 0.5), (BLUE, 0.5), (BLUE, 0.6), (RED, 0.6)]);
         let g = CAGradientLayer::new();
-        set_colors(&g, &smooth, size, 1.0, 2.0);
-        assert_eq!(made_of(&g), (true, 0));
-        assert!(!is_edge(&g));
+        let set = |gradient: &Gradient| {
+            set_colors(&g, gradient, size, 1.0, 2.0);
+            made_of(&g)
+        };
         for _ in 0..2 {
-            set_colors(&g, &band, size, 1.0, 2.0);
-            assert_eq!(made_of(&g), (false, 1));
+            assert_eq!(set(&smooth), Drawn::Colors);
+            assert!(!is_edge(&g));
+            assert_eq!(set(&bands(90.0)), Drawn::Contents);
+            assert_eq!(set(&bands(270.0)), Drawn::Contents);
+            assert_eq!(set(&bands(30.0)), Drawn::Layer);
+            assert_eq!(set(&bands(30.0)), Drawn::Layer);
+            assert_eq!(set(&smooth), Drawn::Colors);
+            assert_eq!(set(&bands(30.0)), Drawn::Layer);
+            assert_eq!(set(&bands(90.0)), Drawn::Contents);
         }
-        set_colors(&g, &smooth, size, 1.0, 2.0);
-        assert_eq!(made_of(&g), (true, 0));
     }
 }
