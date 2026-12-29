@@ -1,8 +1,6 @@
-// The copy button on a code block (`.doc-code-copy`).
+// The copy button on a code block (`.doc-code-copy`), and "Copy prompt" on an effect's page.
+import { checkIcon, copyIcon } from './copy-icons';
 import { playSound } from './sound';
-
-const copyIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>';
-const checkIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>';
 
 /** Adds the button to `pre`; it copies `text()`, by default what the block shows. */
 export function addCopyButton(pre: HTMLPreElement, text?: () => Promise<string>) {
@@ -44,4 +42,32 @@ export function addCopyButton(pre: HTMLPreElement, text?: () => Promise<string>)
   });
   // A demo's code fades at its edges, and that mask would hide a button in the bar above it.
   (pre.closest('.demo--source-only') ?? pre).append(button);
+}
+
+/** Makes "Copy prompt" work: it copies its `data-prompt`, which the page has, as Safari only copies at once after a press. */
+export function initPromptButton(button: HTMLButtonElement) {
+  const [icon, label] = button.querySelectorAll('span');
+  const name = label.textContent;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  button.addEventListener('click', async () => {
+    // The buttons beside it stay where they are while its words change.
+    button.style.minWidth = `${button.getBoundingClientRect().width}px`;
+    let copied = true;
+    try {
+      await navigator.clipboard.writeText(button.dataset.prompt!);
+      playSound('success', 0.3);
+    } catch {
+      copied = false;
+    }
+    clearTimeout(timer);
+    icon.innerHTML = copied ? checkIcon : copyIcon;
+    // Said aloud, but not that the button has its name again.
+    label.ariaLive = 'polite';
+    label.textContent = copied ? 'Copied' : 'Copy failed';
+    timer = setTimeout(() => {
+      icon.innerHTML = copyIcon;
+      label.ariaLive = 'off';
+      label.textContent = name;
+    }, 1600);
+  });
 }

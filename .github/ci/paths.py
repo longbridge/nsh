@@ -105,6 +105,7 @@ WORKFLOWS = {
         "files": [
             "examples/gallery/fonts/**",
             "crates/nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf",
+            ".github/ci/apple-cc.sh",
         ],
         "target_os": "ios",
     },

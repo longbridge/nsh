@@ -137,6 +137,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets $PACKAGES -- -D warnings
 
+      # A crate built together with NSH can turn this feature on, and what
+      # NSH hands to QuickJS must then be `Send`.
+      - name: Check with quickjs-jit's `parallel`
+        run: cargo check -p nsh-js --features rquickjs/parallel
+
       - name: Test
         run: cargo test $PACKAGES
 
