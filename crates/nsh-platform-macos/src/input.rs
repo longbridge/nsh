@@ -5216,6 +5216,41 @@ pub(crate) fn window_drag(surface: &Surface, x: f32, y: f32) -> bool {
     in_hidden_title_bar(surface, &root, y)
 }
 
+/// Whether the press AppKit is about to hand `root` leaves the keyboard
+/// focus on the control that has it: one on a control, which takes no focus
+/// from a pointer ([`down`]), or in the focused view. AppKit offers the root
+/// the focus before the press reaches it; one elsewhere (a text to select,
+/// the page) still gives it to the root.
+pub(crate) fn press_keeps_focus(surface: &Surface, root: &NshView, event: &NSEvent) -> bool {
+    let Some(focused) = root
+        .ns()
+        .window()
+        .and_then(|window| window.firstResponder())
+        .and_then(|r| {
+            r.downcast_ref::<ViewObj>()
+                .and_then(|v| NshView::from_ns(v))
+        })
+        .filter(|view| view.ns() != root.ns() && is_key_stop(view))
+    else {
+        return false;
+    };
+    let Some(p) = crate::popup::event_point(root, event) else {
+        return false;
+    };
+    let (x, y) = (p.x as f32, p.y as f32);
+    // AppKit hands a press in that strip only to a view that takes the focus.
+    if in_hidden_title_bar(surface, root, y) {
+        return false;
+    }
+    pick(root, x, y).is_some_and(|hit| {
+        hit.native.is_none()
+            && chain(&hit.view).iter().any(|view| {
+                let events = view.state().events;
+                view.ns() == focused.ns() || has_press(events) || events.contains(EventKind::Touch)
+            })
+    })
+}
+
 /// Whether `y` (root coordinates) is in `root`'s window's hidden title bar.
 fn in_hidden_title_bar(surface: &Surface, root: &NshView, y: f32) -> bool {
     let top = crate::window::hidden_title_bar_top(surface, root.id());

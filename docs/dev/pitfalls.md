@@ -1439,6 +1439,12 @@ Things that were found the hard way. Read the section of the area you change bef
   text view NSH hosts takes the focus itself in `mouseDown:` (`text_input::focus_pressed`); an `NSTextField` does so on
   its own. `tests/host/RepeatPress.test.tsx` checks both.
 
+- **AppKit offers a window's root the keyboard focus on every press, before the press reaches a view**: `hitTest:`
+  answers with the root and the root accepts it (a hidden title bar's drag region needs that), so the focused control
+  lost the focus to a press on itself. The root refuses it while a press on a control is on its way
+  (`input::press_keeps_focus`), and only then: the press stays `NSApp.currentEvent` afterwards, when AppKit asks again
+  to work out the drag region. `tests/host/PressFocus.test.tsx` checks it.
+
 - **From macOS 27 AppKit decides whether a menu item shows its image, and typically hides it**: `setImage:` alone
   shows nothing, SF Symbols included. `NSMenuItem.preferredImageVisibility` `.visible` asks for it (the SDK's
   `NSMenuItem.h`); `chrome::set_icon` sets it, by `msg_send!` behind `respondsToSelector:` as objc2-app-kit has no
