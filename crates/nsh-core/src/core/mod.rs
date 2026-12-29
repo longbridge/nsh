@@ -2411,6 +2411,10 @@ pub struct Core<M: TextEngine> {
     sticky_nodes: Vec<Key>,
     /// The scroll views their ranges were last sent to.
     sticky_scrollers: Vec<Key>,
+    /// Invalidates overlays' sticky ancestors after layout, a change in
+    /// published sticky ranges, an inline attachment move, or a header
+    /// slot change that crosses a root view boundary.
+    pins_epoch: u64,
     /// What makes the views' bars when the app draws them with the
     /// built-in one ([`Core::set_builtin_scrollbars`]).
     builtin_scrollbars: Option<(crate::element::ScrollbarSource, crate::element::AnyValue)>,

@@ -122,9 +122,15 @@ limit its height:
 An overlay limited this way still chooses its side at its full size: when its content grows past the room below, or it
 opens again with that room still set, it goes above as soon as it fits there whole, and `available` tells the new room.
 
-An overlay is placed by its anchor's layout and the scrolling of the scroll views around it. Two things that move a view
-on screen do not count: a transform such as `translate`, on the anchor or on a view around it, and the shift of a stuck
-`sticky` view or sticky list row. The overlay opens where the anchor would be without them.
+An overlay uses its anchor's layout position and follows scrolling. If the anchor or one of its ancestors sticks as a
+`sticky` view or a sticky list row, the overlay follows its on-screen position. A menu stays beside its tab while the tab
+bar sticks and the list scrolls.
+
+The overlay skips shifts driven by animated `top`, `left` or `stickyHeaderOffset`. It also skips the sideways shift that a
+right-to-left horizontal list applies to a pinned row.
+
+A transform such as `translate`, on the anchor or on a view around it, does not count either. The overlay opens where the
+anchor would be without it.
 
 To move an anchor, change its layout, for example `top` on an absolutely positioned view. If it has to move by a
 transform, pass `anchor` the `Bounds` where it is drawn instead of the view:

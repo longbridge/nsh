@@ -11,7 +11,8 @@
 //! the size of its root view (`position: fixed`), or with an anchor in the
 //! room it is placed in (the root view's safe area less its `margin`: its
 //! percentage sizes and insets are against that room), and placed against
-//! its anchor when it has one ([`crate::overlay::place`]); it follows the
+//! its anchor when it has one ([`crate::overlay::place`]), where any sticky
+//! view or row around it holds it ([`Core::pin_ancestors`]); it follows the
 //! anchor as it moves ([`Core::place_overlays`], after the lists and scroll
 //! offsets of the commit). The core also routes what dismissing
 //! takes: presses outside (`onPressOutside`: the overlays watching them,
@@ -166,6 +167,14 @@ pub(super) fn escape_binding(window: NodeId) -> u32 {
     ESCAPE_BINDING - (window - crate::ROOT_ID)
 }
 
+/// The sticky ancestry of one anchor view, kept across scrolls.
+#[derive(Debug, Default)]
+struct AnchorPins {
+    anchor: Option<Key>,
+    epoch: u64,
+    ancestors: Vec<Key>,
+}
+
 /// An overlay's own state.
 #[derive(Debug)]
 pub(super) struct OverlayState {
@@ -176,6 +185,8 @@ pub(super) struct OverlayState {
     pub(super) drag_shown: bool,
     /// How it is placed.
     pub(super) config: OverlayConfig,
+    /// The pins around the anchor, and those around a `Beside` edge view.
+    anchor_pins: [AnchorPins; 2],
     /// A layout node the size of the root view, holding the overlay's as
     /// an absolutely placed child: what its insets and percentages are
     /// against.
@@ -391,6 +402,7 @@ impl<M: TextEngine> Core<M> {
                 drag_preview: false,
                 drag_shown: false,
                 config: OverlayConfig::default(),
+                anchor_pins: Default::default(),
                 wrapper,
                 host: None,
                 in_view: false,
@@ -3114,10 +3126,44 @@ impl<M: TextEngine> Core<M> {
         self.emit_frames(key);
     }
 
+    /// Moves the laid-out anchor with its sticky ancestors.
+    fn shift_anchor(
+        &mut self,
+        key: Key,
+        slot: usize,
+        anchor: Key,
+        bounds: Option<Bounds<Points>>,
+    ) -> Option<Bounds<Points>> {
+        let mut bounds = bounds?;
+        let epoch = self.pins_epoch;
+        let pins = &self.overlay(key).expect("overlay").anchor_pins[slot];
+        if pins.anchor == Some(anchor) && pins.epoch == epoch {
+            if !pins.ancestors.is_empty() {
+                self.shift_pinned_bounds(&mut bounds, &pins.ancestors);
+            }
+            return Some(bounds);
+        }
+        let pins = &mut self.overlay_mut(key).expect("overlay").anchor_pins[slot];
+        let mut ancestors = std::mem::take(&mut pins.ancestors);
+        self.pin_ancestors(anchor, &mut ancestors);
+        self.shift_pinned_bounds(&mut bounds, &ancestors);
+        self.overlay_mut(key).expect("overlay").anchor_pins[slot] = AnchorPins {
+            anchor: Some(anchor),
+            epoch,
+            ancestors,
+        };
+        Some(bounds)
+    }
+
     /// Where overlay `key` of `frame` (as laid out in its root view) goes:
     /// against its anchor when it has one it can find. Reports a new
     /// placement to `onPosition`.
-    pub(super) fn overlay_origin(&mut self, key: Key, frame: Bounds<Points>) -> Point<Points> {
+    pub(super) fn overlay_origin(
+        &mut self,
+        key: Key,
+        frame: Bounds<Points>,
+        during_layout: bool,
+    ) -> Point<Points> {
         let Some(state) = self.overlay(key) else {
             return frame.origin;
         };
@@ -3132,6 +3178,10 @@ impl<M: TextEngine> Core<M> {
             .then(|| state.native_anchor.map(|anchor| anchor.bounds))
             .flatten();
         let resolved_anchor = self.resolved_anchor(key);
+        let shown = |cx: &mut Self, id, slot| {
+            let anchor = cx.key(id).ok()?;
+            cx.shift_anchor(key, slot, anchor, cx.shown_bounds(anchor))
+        };
         let anchor = match resolved_anchor {
             OverlayAnchor::None => None,
             // In a terminal the pointer is on a Cell, not a point: the
@@ -3150,10 +3200,13 @@ impl<M: TextEngine> Core<M> {
                 },
             }),
             OverlayAnchor::Bounds(bounds) => Some(bounds),
-            OverlayAnchor::Node(id) => self.shown_bounds(id),
-            OverlayAnchor::Content(id) => self.content_bounds(self.content_anchor(id)),
+            OverlayAnchor::Node(id) => shown(self, id, 0),
+            OverlayAnchor::Content(id) => self
+                .key(self.content_anchor(id))
+                .ok()
+                .and_then(|anchor| self.shift_anchor(key, 0, anchor, self.content_bounds(anchor))),
             OverlayAnchor::Beside { node, edges } => {
-                match (self.shown_bounds(node), self.shown_bounds(edges)) {
+                match (shown(self, node, 0), shown(self, edges, 1)) {
                     (Some(n), Some(e)) => Some(if config.placement.is_horizontal() {
                         rect(e.origin.x.0, n.origin.y.0, e.size.width.0, n.size.height.0)
                     } else {
@@ -3359,7 +3412,14 @@ impl<M: TextEngine> Core<M> {
         let node = &self.nodes[key as usize];
         let (id, listens) = (node.id, node.events.contains(EventKind::Position));
         let state = self.overlay_mut(key).expect("overlay");
-        if state.placed != Some((placed, bounds)) {
+        // Sticky ranges are updated after layout. Report the placement
+        // against those ranges when the overlay is placed again.
+        let defer_position = during_layout
+            && state
+                .anchor_pins
+                .iter()
+                .any(|pins| !pins.ancestors.is_empty());
+        if !defer_position && state.placed != Some((placed, bounds)) {
             state.placed = Some((placed, bounds));
             if listens {
                 state.told = Some(placed.available);
@@ -3816,14 +3876,13 @@ impl<M: TextEngine> Core<M> {
         Some(at)
     }
 
-    /// The box around what view `id` draws in its root view, as large as
+    /// The box around what view `key` draws in its root view, as large as
     /// it shows there ([`Self::shown_bounds`]): around its
     /// children's frames, or its own while it has none (laid out ones only).
     /// Only along an axis its style leaves the size `auto` (a wrapper its
     /// parent stretches): along one it sets (a trigger 28 points tall with
     /// its label centered), its own box is what shows.
-    fn content_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
-        let key = self.key(id).ok()?;
+    fn content_bounds(&self, key: Key) -> Option<Bounds<Points>> {
         let (own, zoom) = self.shown(key)?;
         let mut out: Option<(f32, f32, f32, f32)> = None;
         let count = self.nodes[key as usize].children.len();
@@ -3913,7 +3972,7 @@ impl<M: TextEngine> Core<M> {
             if !anchored || !self.nodes[key as usize].created || frame.size.width.0.is_nan() {
                 continue;
             }
-            let origin = self.overlay_origin(key, frame);
+            let origin = self.overlay_origin(key, frame, false);
             if origin != frame.origin {
                 self.set_frame(
                     key,

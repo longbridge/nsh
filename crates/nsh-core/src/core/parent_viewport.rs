@@ -584,6 +584,7 @@ impl<M: TextEngine> Core<M> {
                 .as_mut()
                 .expect("scroll")
                 .page_sticky = all;
+            self.pins_epoch += 1;
             self.mount.push(MountItem::StickyCells { id, cells });
         }
     }

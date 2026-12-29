@@ -6,7 +6,9 @@
 use std::{cell::RefCell, cmp::Reverse, sync::Arc};
 
 use super::{
-    Core, Key, Kind, NO_KEY, list::ListState, pointer_bit, scroll_axis_range, scroll_end_offset,
+    Core, Key, Kind, NO_KEY, Node, ScrollState,
+    list::{ListState, StickyRange},
+    pointer_bit, scroll_axis_range, scroll_end_offset,
 };
 use crate::{
     EventPayload, HeaderSlot, JsonValue, PayloadValue,
@@ -503,27 +505,32 @@ impl<M: TextEngine> Core<M> {
         Some((x, y))
     }
 
-    /// How far the scroll view around sticky view or list row `key` holds it
-    /// from where it is laid out; `None` when an animated value has a say.
-    fn pin_shift(&self, key: Key) -> Option<(f32, f32)> {
+    /// The scroll view and published range that can hold `key` in place.
+    fn pin_range(&self, key: Key) -> Option<(&Node, &ScrollState, &StickyRange)> {
         let node = &self.nodes[key as usize];
         if node.kind != Kind::Cell && node.rare().sticky.is_none() {
-            return Some((0.0, 0.0));
-        }
-        let Some((view, horizontal)) = self.sticky_scroller(key) else {
-            return Some((0.0, 0.0));
-        };
-        let view = &self.nodes[view as usize];
-        let pinned = view.scroll.as_deref().and_then(|scroll| {
-            let range = scroll.page_sticky.iter().find(|r| r.cell == node.id)?;
-            Some((range, self.content_offset(view, scroll)))
-        });
-        let Some((range, (x, y))) = pinned else {
-            return Some((0.0, 0.0));
-        };
-        if range.offset.is_some() {
             return None;
         }
+        let (view, _) = self.sticky_scroller(key)?;
+        let view = &self.nodes[view as usize];
+        let scroll = view.scroll.as_deref()?;
+        let range = scroll.page_sticky.iter().find(|r| r.cell == node.id)?;
+        Some((view, scroll, range))
+    }
+
+    /// How far the scroll view around sticky view or list row `key` holds it
+    /// from where it is laid out. An animated inset or a mirrored horizontal
+    /// list makes this shift unknown.
+    fn pin_shift(&self, key: Key) -> Option<(f32, f32)> {
+        let Some((view, scroll, range)) = self.pin_range(key) else {
+            return Some((0.0, 0.0));
+        };
+        let horizontal = scroll.horizontal;
+        if range.offset.is_some() || (horizontal && view.list.as_ref().is_some_and(|l| l.mirrored))
+        {
+            return None;
+        }
+        let (x, y) = self.content_offset(view, scroll);
         let along = Points(if horizontal { x } else { y });
         let by = crate::scroll::sticky_shift(along, Points(range.start), Points(range.end)).0;
         Some(if horizontal { (by, 0.0) } else { (0.0, by) })
@@ -1166,12 +1173,41 @@ impl<M: TextEngine> Core<M> {
         self.measure_in_root(id).map(|(m, _)| m)
     }
 
-    /// The box view `id` takes up in its root view: from where
+    /// The box view `key` takes up in its root view: from where
     /// [`Self::measure`] places it, as large as the zoom of the scroll
     /// views around it shows it (`Measurement::frame` keeps the size it is
     /// laid out at). What is placed against the view goes by this.
-    pub(super) fn shown_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
-        self.shown(self.key(id).ok()?).map(|(bounds, _)| bounds)
+    pub(super) fn shown_bounds(&self, key: Key) -> Option<Bounds<Points>> {
+        self.shown(key).map(|(bounds, _)| bounds)
+    }
+
+    /// Collects the views and rows with published sticky ranges that can
+    /// hold `key` in its root view.
+    pub(super) fn pin_ancestors(&self, mut key: Key, ancestors: &mut Vec<Key>) {
+        ancestors.clear();
+        loop {
+            let node = &self.nodes[key as usize];
+            if self.pin_range(key).is_some() {
+                ancestors.push(key);
+            }
+            if node.parent == NO_KEY || node.is_overlay() || self.own_root_view(key) {
+                break;
+            }
+            key = node.parent;
+        }
+    }
+
+    /// Moves `bounds` with the sticky views and rows around the anchor.
+    pub(super) fn shift_pinned_bounds(&self, bounds: &mut Bounds<Points>, ancestors: &[Key]) {
+        for &key in ancestors {
+            if let Some((x, y)) = self.pin_shift(key)
+                && (x, y) != (0.0, 0.0)
+            {
+                let scale = self.page_origin(key).scale;
+                bounds.origin.x += Points(x * scale);
+                bounds.origin.y += Points(y * scale);
+            }
+        }
     }
 
     /// [`Self::shown_bounds`] of node `key`, with the scale it shows at.

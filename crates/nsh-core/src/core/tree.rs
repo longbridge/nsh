@@ -967,6 +967,11 @@ impl<M: TextEngine> Core<M> {
             self.resize_settling = true;
         }
         if inline {
+            // Moving an attachment, or a span holding one, can leave the
+            // text layout unchanged while changing the attachment's pins.
+            if layout.is_some() || !self.nodes[key as usize].children.is_empty() {
+                self.pins_epoch += 1;
+            }
             self.mark_text_block(parent);
             return;
         }
