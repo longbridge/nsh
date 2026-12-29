@@ -3022,7 +3022,9 @@ mod first_baseline {
     }
 
     /// The gap Hiragino Sans asks for lowers the glyphs beside it, in another
-    /// font, past a box with room for both.
+    /// font, past a box with room for both. (The rule for heavy characters finds
+    /// this one as well; none is known that only the gap's does here. macOS
+    /// has one.)
     #[test]
     fn glyphs_beside_a_gap_get_room() {
         for (family, passes) in [(None, false), (Some("Hiragino Sans"), true)] {
@@ -3125,7 +3127,7 @@ mod first_baseline {
             |content: &'static str, size: f32| -> Span { (content, size, false, 0.0, 400, None) };
         // (spans, line height, width, scale, box rounded up, locale)
         type Case = (Vec<Span>, f32, Option<f32>, f64, bool, Option<&'static str>);
-        let cases: [Case; 7] = [
+        let cases: [Case; 8] = [
             // Lines of a fractional height.
             (vec![one("1234 Total", 11.0)], 8.5, None, 2.0, true, None),
             // A baseline shifted between two pixels.
@@ -3155,7 +3157,16 @@ mod first_baseline {
                 true,
                 None,
             ),
-            // Heavy Japanese lowers its line.
+            (
+                vec![one("設置 Home 中心", 13.0), one("설정 gjpqy", 14.0)],
+                17.0,
+                None,
+                2.0,
+                true,
+                None,
+            ),
+            // Heavy Japanese lowers its line. (No text is known to be cut here
+            // without its rule; on macOS this one is.)
             (
                 vec![("gjpqy 国", 28.0, true, 0.0, 800, None)],
                 39.5,
