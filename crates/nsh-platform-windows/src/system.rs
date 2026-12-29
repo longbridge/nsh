@@ -3966,6 +3966,17 @@ pub(crate) fn dialog_access(surface: &Surface, serial: u64) -> Option<DialogAcce
     Some(dialog_snapshot(surface, &d))
 }
 
+/// Read the caret on demand, without querying TOM for every dialog snapshot.
+pub(crate) fn dialog_input_caret(surface: &Surface, serial: u64) -> Option<(u32, bool)> {
+    let dialog = dialog_if_active(surface.key(), serial)?;
+    let field = dialog.field.as_ref()?;
+    let at = match &field.editor {
+        Some(editor) => editor.caret_offset()?,
+        None => field.selection().1,
+    };
+    Some((at, field.active.get()))
+}
+
 /// Moves focus to the text field of active drawn dialog `serial` (UIA `SetFocus`).
 pub(crate) fn focus_dialog_input(surface: &Rc<Surface>, serial: u64) -> bool {
     let Some(d) = dialog_if_active(surface.key(), serial) else {
