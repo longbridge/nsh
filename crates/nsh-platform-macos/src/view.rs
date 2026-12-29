@@ -4964,21 +4964,26 @@ impl NshView {
         crate::shader::ui_changed(self);
     }
 
-    /// Its frame moved without a new size, as the rows of a list do, or only
-    /// its transform changed: as [`NshView::moved`], but its decoration, which
-    /// neither shapes, is not compared again.
-    pub(crate) fn relocated(&self) {
+    /// [`NshView::moved`] with its parent looked up in `views`, which costs
+    /// less than the weak reference, for the paths that move many views.
+    /// `only` when nothing but its place or its transform changed, as with the
+    /// rows of a list: its decoration, which neither shapes, is not compared
+    /// again.
+    pub(crate) fn moved_among(&self, views: &FxHashMap<NodeId, NshView>, only: bool) {
         crate::shader::ui_changing(self);
-        self.place();
+        match self.parent_id().and_then(|id| views.get(&id)) {
+            Some(parent) => self.place_in(Some(parent)),
+            None => self.place(),
+        }
         let (decorated, scales) = {
             let s = self.state();
             (s.decor().is_some(), s.live.is_some())
         };
-        if !decorated {
+        if !only || !decorated {
             crate::decor::apply(self);
         }
         // Only a move in progress scales; what ends it puts it back.
-        if scales {
+        if !only || scales {
             self.scale_content();
         }
         crate::shader::ui_changed(self);
@@ -5025,7 +5030,12 @@ impl NshView {
 
     /// Where its frame puts it, with its parent's mirroring and its shift.
     fn placed_rect(&self) -> NSRect {
-        let mirror = self.parent_view().and_then(|p| {
+        self.placed_rect_in(self.parent_view().as_ref())
+    }
+
+    /// [`NshView::placed_rect`] with its parent at hand.
+    fn placed_rect_in(&self, parent: Option<&NshView>) -> NSRect {
+        let mirror = parent.and_then(|p| {
             let s = p.state();
             s.scroll
                 .as_ref()
@@ -5045,7 +5055,11 @@ impl NshView {
     /// Places the view at its frame (with its parent's mirroring and its
     /// shift) and sets its layer's transform, opacity and visibility.
     pub(crate) fn place(&self) {
-        let rect = self.placed_rect();
+        self.place_in(self.parent_view().as_ref());
+    }
+
+    fn place_in(&self, parent: Option<&NshView>) {
+        let rect = self.placed_rect_in(parent);
         self.ivars().layer_shifted.set(false);
         let root = {
             let s = self.state();

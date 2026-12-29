@@ -93,11 +93,7 @@ impl UiAnimation {
                     Update::Move { redraw, .. } | Update::Restyle { redraw } => {
                         if let Update::Move { recolor, .. } = update {
                             any_moved = true;
-                            if recolor {
-                                view.moved();
-                            } else {
-                                view.relocated();
-                            }
+                            view.moved_among(&mounter.views, !recolor);
                             if view.scroll_count() > 0 {
                                 bars.bound_moved(view.id());
                             }
