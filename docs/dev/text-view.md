@@ -460,9 +460,10 @@ module, which has everything.
 - A disclosure makes its content only while open.
 - Complete non-streaming Markdown documents without Rust plugins (`cache.rs`) share a bounded thread-local LRU parse cache (`nsh_core::pooled_thread_local!`, 256 entries / 8 MiB estimated retained-memory cap, 2 MiB per-entry cap, `Rc<Block>`-backed) keyed by `(source, options, extensions)`. Entries are stored when a `TextView` unmounts so live-editing a non-streaming document does not flush cached documents, growing non-streaming updates skip the lookup while appending, and `TextView.parse` reads from the cache on hits. Documents whose parsed AST exceeds the 2 MiB per-entry limit (for example ~20 KB of dense tables, very short paragraphs/list items, or heavy inline markup) bypass the cache rather than evicting other entries—trading reuse on those worst-case documents for bounded memory.
 - Typeset formulas (`math.rs`) cache RaTeX's em-space display lists (and rejected TeX fragments) in a bounded 512-entry LRU cache keyed by `(tex, display)`, so streaming chunks in an open paragraph or quote, recycled list rows, and theme or size changes skip re-parsing and re-laying out unchanged formulas.
-- Images default to their natural size (one `image_size` read each), at most the width of the text. An app's
-  `renderImage` element on its own (a paragraph or a cell of images) sits in a view as wide as the text, so its own
-  `w-full` fills the text's width and its `max-w-full` holds it there. In a line of text the view that takes its press
+- Images default to their natural size (one `image_size` read each), at most the width of the text, in a line as on
+  their own. One that is all of a paragraph or a cell is a block (`lone_image`); several are in the text's lines, side
+  by side, as in gpui-kit's text flow. An app's `renderImage` element on its own sits in a view as wide as the text, so
+  its own `w-full` fills the text's width and its `max-w-full` holds it there. In a line the view that takes its press
   only wraps it (`Element::__pass_position`), so it is the app's element that counts there: it keeps the size it asks
   for, its percentages are of the text's width and its `verticalAlign` places it (`text.md` "Inline attachments").
 

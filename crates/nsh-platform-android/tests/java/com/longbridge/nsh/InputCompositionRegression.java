@@ -15,7 +15,8 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * Native instrumentation: an input whose look changes while an input method composes in it (a field that turns red as
  * its text changes) keeps the composition, and still takes the changes its keyboard depends on. An editor's hidden
- * input takes the text before the caret after each step of a held Delete without a restart of its keyboard.
+ * input takes the text before the caret after each step of a held Delete without a restart of its keyboard. A multiline
+ * input that submits takes the line breaks a keyboard commits, and submits on the keyboard's action key.
  */
 public final class InputCompositionRegression extends Instrumentation {
     /** Starts the native regression on the instrumentation thread. */
@@ -38,6 +39,7 @@ public final class InputCompositionRegression extends Instrumentation {
                 for (boolean multiline : new boolean[] {false, true}) composes(host, multiline);
                 changesType(host);
                 refills(host);
+                breaksLines(host);
             });
             result.putString("stream", "InputCompositionRegression: PASS\n");
         } catch (Throwable error) {
@@ -54,10 +56,10 @@ public final class InputCompositionRegression extends Instrumentation {
 
     private static void composes(HostActivity host, boolean multiline) {
         InputBox input = input(host);
-        configure(input, 0xff000000, false, multiline, true, multiline ? 24 : 0);
+        configure(input, 0xff000000, false, multiline, true, multiline ? 2 : 1, multiline ? 24 : 0);
         InputConnection method = input.edit.onCreateInputConnection(new EditorInfo());
         method.setComposingText("ni", 1);
-        configure(input, 0xffff0000, false, multiline, true, multiline ? 28 : 0);
+        configure(input, 0xffff0000, false, multiline, true, multiline ? 2 : 1, multiline ? 28 : 0);
         String was = multiline ? "a multiline input" : "an input";
         check(BaseInputConnection.getComposingSpanStart(input.edit.getText()) == 0, was + " lost its composition");
         method.setComposingText("nih", 1);
@@ -129,6 +131,28 @@ public final class InputCompositionRegression extends Instrumentation {
         check(field.edit.getText() != was && field.edit.getText().toString().equals("one"), "an input with a caret kept its undo history");
     }
 
+    /**
+     * A keyboard sends the action key as an editor action, and commits a line break for a return with Shift: the
+     * first submits (here it also unfocuses, `"blurAndSubmit"`), the second is text.
+     */
+    private static void breaksLines(HostActivity host) {
+        InputBox input = input(host);
+        configure(input, 0xff000000, false, true, true, 1, 0);
+        input.edit.requestFocus();
+        EditorInfo info = new EditorInfo();
+        InputConnection method = input.edit.onCreateInputConnection(info);
+        check((info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) == 0, "an input that submits shows no action key");
+        method.setComposingText("one", 1);
+        method.finishComposingText();
+        method.commitText("\n", 1);
+        method.commitText("two", 1);
+        check(input.edit.getText().toString().equals("one\ntwo"), "after a line break the input holds " + input.edit.getText());
+        check(input.edit.isFocused(), "a line break submitted the input");
+        method.performEditorAction(EditorInfo.IME_ACTION_SEND);
+        check(!input.edit.isFocused(), "the action key did not submit the input");
+        check(input.edit.getText().toString().equals("one\ntwo"), "after the action key the input holds " + input.edit.getText());
+    }
+
     private static InputBox input(HostActivity host) {
         InputBox input = new InputBox(host, host.surface.mounter(), 1000);
         host.root.addView(input, new FrameLayout.LayoutParams(-1, 200));
@@ -136,13 +160,13 @@ public final class InputCompositionRegression extends Instrumentation {
     }
 
     private static void configure(InputBox input, int color, boolean secure, boolean multiline, boolean editable) {
-        configure(input, color, secure, multiline, editable, 0);
+        configure(input, color, secure, multiline, editable, multiline ? 2 : 1, 0);
     }
 
-    private static void configure(InputBox input, int color, boolean secure, boolean multiline, boolean editable,
+    private static void configure(InputBox input, int color, boolean secure, boolean multiline, boolean editable, int submit,
                                   float lineHeightDp) {
         input.configure(16, 400, false, color, null, 0, 0, "", false, 0, secure, 0, 0, 0, true, true, multiline, -1,
-                editable, false, false, false, 0, false, 0, multiline ? 2 : 1, false, null, null, lineHeightDp);
+                editable, false, false, false, 0, false, 0, submit, false, null, null, lineHeightDp);
     }
 
     private static void check(boolean holds, String message) {

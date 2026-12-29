@@ -662,6 +662,11 @@ pub(crate) fn any_open() -> bool {
     OPEN.with_borrow(|o| !o.is_empty())
 }
 
+/// Whether `window` currently owns any open overlay panel.
+pub(crate) fn has_open(window: &NSWindow) -> bool {
+    OPEN.with_borrow(|o| o.iter().any(|p| &*p.owner == window))
+}
+
 /// The overlays of `root` shown in panels, bottom to top: picked before
 /// the root's own views, which they are over.
 pub(crate) fn overlays_of(root: &NshView) -> Vec<NshView> {
@@ -758,9 +763,9 @@ fn key_changed(panel: &NSWindow, resigned: bool) {
     let found = OPEN.with_borrow(|o| {
         o.iter()
             .find(|p| is_panel(&p.panel, panel))
-            .map(|p| (p.surface, p.root_id))
+            .map(|p| (p.surface, p.root_id, p.owner.clone()))
     });
-    if let Some((key, root)) = found
+    if let Some((key, root, owner)) = found
         && let Some(surface) = Surface::with_key(key)
     {
         if !panel.isKeyWindow() {
@@ -772,12 +777,8 @@ fn key_changed(panel: &NSWindow, resigned: bool) {
                 key_resigned(&surface, root);
             }
         }
-        let target = if root == nsh_core::ROOT_ID {
-            crate::window_state::Target::Main
-        } else {
-            crate::window_state::Target::Own(root)
-        };
-        crate::window_state::report(&surface, target);
+        crate::window::report_owner(&owner, false);
+        window_moved(&surface);
     }
 }
 
