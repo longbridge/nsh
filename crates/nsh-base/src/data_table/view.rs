@@ -39,7 +39,8 @@ use super::{
     DataTablePart, DataTableProps, DataTableSortDirection,
     columns::Columns,
     controller::{
-        CustomCell, Dt, Geo, MOVE_SLOP, MoveDrag, PressRegion, SORT_WIDTH, secondary_modifier,
+        CustomCell, Dt, Geo, MOVE_SLOP, MoveDrag, PressRegion, SORT_WIDTH, ShownSort,
+        secondary_modifier,
     },
     selection::Selection,
 };
@@ -143,7 +144,12 @@ fn parts_with<E: Element>(
 /// [`parts`] of one part, which an element keeps all its life: its typed
 /// styles, there as it is made, are followed as they are.
 fn part<E: Element>(el: E, props: DataTableProps, which: DataTablePart) -> E {
-    parts(el, props, &[], move || vec![which])
+    let el = el.app_class(move || props.classes.with(|c| c.get(which).cloned()));
+    state_part_style(el, false, move || {
+        props
+            .styles
+            .with(|s| s.get(which).cloned().unwrap_or_default())
+    })
 }
 
 /// `parts` with the column's own classes after the parts', which are the
@@ -2127,7 +2133,6 @@ fn group_cell(dt: Dt, group: GroupCell, which: Region, w: Windows) -> impl IntoE
 
 /// The title of a column.
 fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl IntoElement {
-    let props = dt.props;
     let st_dt = dt.clone();
     let (align, sortable) = {
         let st = dt.st.borrow();
@@ -2137,17 +2142,7 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
             column.is_some_and(|c| c.sortable),
         )
     };
-    let sorted = {
-        let dt = dt.clone();
-        computed(move || {
-            let key = dt.st.borrow().defs.get(def).map(|c| c.key.clone())?;
-            props
-                .sort
-                .get()
-                .filter(|s| s.key == key)
-                .map(|s| s.direction)
-        })
-    };
+    let sorted = dt.sorted(def);
     let range_selected = {
         let dt = dt.clone();
         computed(move || {
@@ -2304,7 +2299,7 @@ fn title_content(
     dt: Dt,
     def: usize,
     align: DataTableAlign,
-    sorted: Memo<Option<DataTableSortDirection>>,
+    sorted: ShownSort,
     sortable: bool,
     custom: bool,
     selected: Memo<bool>,
@@ -2387,11 +2382,7 @@ fn title_content(
 /// direction, pressing which asks for the next sort. The app styles it.
 /// Screen readers hear `Sort by` and the title, and the direction as its
 /// value.
-fn sort_button(
-    dt: Dt,
-    def: usize,
-    sorted: Memo<Option<DataTableSortDirection>>,
-) -> impl IntoElement {
+fn sort_button(dt: Dt, def: usize, sorted: ShownSort) -> impl IntoElement {
     let props = dt.props;
     let id = format!("sort:{}", dt.st.borrow().defs[def].key);
     part(
@@ -2430,10 +2421,7 @@ fn sort_button(
 /// In a terminal, one glyph: `▲` ascending, `▼` descending, `↕` unsorted,
 /// each the part of its direction (an unsorted column's `↕` the ascending
 /// part's, not selected: as faint as an unsorted chevron).
-fn sort_icons(
-    props: DataTableProps,
-    sorted: Memo<Option<DataTableSortDirection>>,
-) -> Vec<AnyElement> {
+fn sort_icons(props: DataTableProps, sorted: ShownSort) -> Vec<AnyElement> {
     // A terminal draws no chevrons: the direction is one Cell's glyph.
     if crate::terminal::is_terminal() {
         return vec![

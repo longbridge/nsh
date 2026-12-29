@@ -5098,4 +5098,10 @@ fn sort_buttons_say_their_column_and_direction_and_handles_nothing() {
         app.wait(std::time::Duration::from_millis(50)).unwrap();
         assert_eq!(said(&app, AccessibilityRole::Button), expected(direction));
     }
+    // The next column takes the direction from the first.
+    app.press("id:sort:score").unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    let moved = [("Sort by Name", ""), ("Sort by Score", "ascending")];
+    let moved = moved.map(|(label, value)| (label.to_owned(), value.to_owned()));
+    assert_eq!(said(&app, AccessibilityRole::Button), moved);
 }

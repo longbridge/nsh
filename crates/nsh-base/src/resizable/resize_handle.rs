@@ -186,10 +186,15 @@ pub(crate) fn band(
     };
     let band = view()
         .group()
-        .role(AccessibilityRole::Adjustable)
-        // Assistive technologies cannot drag one kept to the pointer.
-        .when(use_context::<PointerOnly>().is_some(), |v| {
-            v.accessibility_elements_hidden(true)
+        // Assistive technologies cannot drag one kept to the pointer. A view
+        // without a role is nothing to them in a desktop's window; a terminal
+        // and Android know a handle by its role, so there it is hidden.
+        .map(|v| match use_context::<PointerOnly>() {
+            Some(PointerOnly) if is_desktop() && cell.is_none() => v,
+            Some(PointerOnly) => v
+                .role(AccessibilityRole::Adjustable)
+                .accessibility_elements_hidden(true),
+            None => v.role(AccessibilityRole::Adjustable),
         })
         .map(|v| match axis {
             Axis::Horizontal => v.flex_row().w(extent).cursor(Cursor::ColResize),
