@@ -791,7 +791,12 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   `TextUnit_Line`. Character movement and expansion follow the same clusters
   as `nsh_core::text_edit`. The input caches their boundaries on first use
   with its UTF-16 snapshot. Range offsets and `GetText` limits stay in UTF-16
-  units. Line movement and expansion query the current RichEdit
+  units. Case-insensitive `FindText` searches the requested range by Unicode
+  scalar using the system ICU's simple case folding. It keeps a prefix table
+  for the query and returns the original UTF-16 span, including the last
+  overlapping match for a backward search. Without ICU it falls back to
+  single-scalar lowercase mappings and treats both Greek sigmas alike.
+  Line movement and expansion query the current RichEdit
   layout by UTF-16 offset and row number, including rows outside the viewport.
   A caret or endpoint can reach the end of the text. A non-empty range stops
   on the last row with text. Paragraphs and fields without a matching native
