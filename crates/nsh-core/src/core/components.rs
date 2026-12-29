@@ -1618,6 +1618,13 @@ pub(super) struct Components {
     /// The parents nodes left, or came to from outside the tree, since: for
     /// the watches that follow their elements' placement.
     pub(super) relinked: Vec<NodeId>,
+    /// Subtrees that may carry a placement container across the tree boundary.
+    pub(super) placement_roots: Vec<NodeId>,
+    /// The way down from those to the containers in them.
+    pub(super) placement_marks: super::placement::PlacementMarks,
+    /// [`Watches::counts`](crate::element::watch::Watches::counts), read for
+    /// each node that comes or goes.
+    pub(super) placement_counts: Rc<crate::element::watch::PlacementCounts>,
     /// The lists components place (the glue's, of `Items` props) -> the
     /// row function the component's view gave last, and the number of rows
     /// its wrappers last saw.
@@ -1832,6 +1839,8 @@ pub(super) struct Components {
 
 impl Default for Components {
     fn default() -> Self {
+        let executor = Rc::new(Executor::default());
+        let placement_counts = executor.watches.borrow().counts.clone();
         Self {
             registry: Registry::default(),
             specs: FxHashMap::default(),
@@ -1895,9 +1904,12 @@ impl Default for Components {
             flipping: false,
             moved: Vec::new(),
             relinked: Vec::new(),
+            placement_roots: Vec::new(),
+            placement_marks: Default::default(),
+            placement_counts,
             lists: FxHashMap::default(),
             environment: Environment::default(),
-            executor: Rc::new(Executor::default()),
+            executor,
             js_windows: FxHashMap::default(),
             window_reports: FxHashMap::default(),
             status_bars: Default::default(),
@@ -2353,14 +2365,13 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// What NSH says itself on the platform uses the same language
-    /// selection as the app's text: the menus it owns (macOS, Windows) and
+    /// selection as the app's text: the menus it owns (the desktops) and
     /// the screen reader's state words (iOS, Android).
     fn localize_platform(&mut self) {
         use crate::platform::Os;
         let _entered = self.components.runtime.enter();
         let env = self.components.environment;
-        let desktop = matches!(env.os, Os::MacOs | Os::Windows)
-            && env.idiom != crate::platform::Idiom::Terminal;
+        let desktop = env.os.is_desktop() && env.idiom != crate::platform::Idiom::Terminal;
         if !desktop && !matches!(env.os, Os::Ios | Os::Android) {
             return;
         }

@@ -60,8 +60,9 @@ pub fn presenting_controller(mtm: MainThreadMarker) -> Option<Retained<UIViewCon
     {
         return Some(top);
     }
-    let window = key_window(mtm)?;
-    crate::system::top_controller(&window)
+    // A window is in no window itself (`UIView.window` of it is nil).
+    let root = key_window(mtm)?.rootViewController()?;
+    Some(crate::system::top_presented(root))
 }
 
 /// How long a presentation waits before it looks again at a transition in
