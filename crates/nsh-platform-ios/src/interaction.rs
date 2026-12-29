@@ -325,8 +325,12 @@ impl TextColors {
         old: &AttributedText,
         text: &AttributedText,
         style: &ViewStyle,
+        previews: Option<&crate::system_context_menu::ActivePreviews>,
     ) {
-        let recolor = if style.transition.is_some() && view.window().is_some() {
+        let recolor = if style.transition.is_some()
+            && view.window().is_some()
+            && !previews.is_some_and(|previews| previews.contains_view(view))
+        {
             let reduce_motion = objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled();
             transition::recolor(old, text, style, reduce_motion)
         } else {
@@ -342,7 +346,17 @@ impl TextColors {
     /// transitions; the link pauses once none does.
     pub(crate) fn frame(&mut self) {
         let now = self.link.targetTimestamp() * 1000.0;
-        self.texts.retain(|t| t.step_color(now));
+        let previews = crate::system_context_menu::active_previews();
+        self.texts.retain(|t| {
+            let running = t.step_color(now);
+            if !running && let Some(previews) = previews.as_ref() {
+                previews.mark_view_dirty(t);
+            }
+            running
+        });
+        if let Some(previews) = previews.as_ref() {
+            previews.flush();
+        }
         if self.texts.is_empty() {
             self.link.setPaused(true);
         }
