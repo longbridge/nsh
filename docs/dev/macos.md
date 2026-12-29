@@ -1353,7 +1353,9 @@ Move and Link operations are refused, including at `prepareForDragOperation:`.
   `text.rs`, `surface.rs`, `access.rs`)**: `NshView::place()` skips `-[NSView setFrame:]` and non-leaf layout work for
   leaf layers (recording geometry in `Ivars::ns_frame`, read by `view_frame()` and `view_bounds()`, `access::frame`
   and the test agent's `bounds` included, and syncing `NSView::setFrame:` if a leaf is materialized back into the view
-  hierarchy). `MountItem::ViewStyle` fast-paths transform/opacity-only and leaf background-only updates; `text::set` mutates non-selectable `DrawnText` in place
+  hierarchy). `MountItem::ViewStyle` fast-paths transform/opacity-only and leaf background-only updates (a leaf that is
+  a view again takes a background its box alone got: `decor::apply_after_leaf`); `text::set` mutates non-selectable
+  `DrawnText` in place
   without heap churn or redundant `view.restyle()`; `MountItem::Text` gates `transition::text_changed` on
   `live`/`transition`; `NshView::{redraw,content_layer,moved}` skip canvas/decor/container work for leaf texts;
   `NshView::sharpen()` short-circuits when quantized `raster_zoom` is unchanged across unscaled leaves; `Surface` keeps
