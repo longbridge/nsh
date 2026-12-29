@@ -266,6 +266,11 @@ impl EventHandlers {
         self.by_node.remove(&node).is_some()
     }
 
+    /// Every nested host id that currently has listeners.
+    pub(super) fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.by_node.keys().copied()
+    }
+
     /// Drains every nested host id that currently has listeners.
     pub(super) fn drain_nodes(&mut self) -> impl Iterator<Item = NodeId> + '_ {
         self.by_node.drain().map(|(node, _)| node)
@@ -1613,6 +1618,13 @@ pub(super) struct Components {
     /// The parents nodes left, or came to from outside the tree, since: for
     /// the watches that follow their elements' placement.
     pub(super) relinked: Vec<NodeId>,
+    /// Subtrees that may carry a placement container across the tree boundary.
+    pub(super) placement_roots: Vec<NodeId>,
+    /// The way down from those to the containers in them.
+    pub(super) placement_marks: super::placement::PlacementMarks,
+    /// [`Watches::counts`](crate::element::watch::Watches::counts), read for
+    /// each node that comes or goes.
+    pub(super) placement_counts: Rc<crate::element::watch::PlacementCounts>,
     /// The lists components place (the glue's, of `Items` props) -> the
     /// row function the component's view gave last, and the number of rows
     /// its wrappers last saw.
@@ -1827,6 +1839,8 @@ pub(super) struct Components {
 
 impl Default for Components {
     fn default() -> Self {
+        let executor = Rc::new(Executor::default());
+        let placement_counts = executor.watches.borrow().counts.clone();
         Self {
             registry: Registry::default(),
             specs: FxHashMap::default(),
@@ -1890,9 +1904,12 @@ impl Default for Components {
             flipping: false,
             moved: Vec::new(),
             relinked: Vec::new(),
+            placement_roots: Vec::new(),
+            placement_marks: Default::default(),
+            placement_counts,
             lists: FxHashMap::default(),
             environment: Environment::default(),
-            executor: Rc::new(Executor::default()),
+            executor,
             js_windows: FxHashMap::default(),
             window_reports: FxHashMap::default(),
             status_bars: Default::default(),
@@ -3747,6 +3764,8 @@ impl<M: TextEngine> Core<M> {
         }
         self.flush_renders();
         self.end_retags();
+        let rounds = &self.components.executor.rounds;
+        rounds.set(rounds.get() + 1);
     }
 
     /// Runs what waited for the commit's views ([`crate::element::after_render`]);
@@ -8354,8 +8373,13 @@ impl<M: TextEngine> Core<M> {
         let Some(mut inst) = self.components.instances.remove(&host) else {
             return;
         };
-        self.components.ended.remove(&host);
-        self.components.released_hosts.remove(&host);
+        // Mostly empty, and every component released comes here.
+        if !self.components.ended.is_empty() {
+            self.components.ended.remove(&host);
+        }
+        if !self.components.released_hosts.is_empty() {
+            self.components.released_hosts.remove(&host);
+        }
         self.components.releasing_hosts.insert(host);
         // The app's element in a slot: the holder takes the slot's props.
         self.target_released(host);
@@ -8387,7 +8411,12 @@ impl<M: TextEngine> Core<M> {
         }
         self.spare_left_children(host, &mut inst);
         self.release_regions(std::mem::take(&mut inst.regions), deleted);
-        self.components.runtime.forget_host(host);
+        // What it listened to is heard no more. Only the records go here: the
+        // listeners hold the app's values, dropped with the instance once
+        // everything is released.
+        self.components
+            .runtime
+            .forget_host(host, inst.event_handlers.nodes());
         if let Some(owner) = inst.cell_owner.take() {
             owner.dispose();
         }
