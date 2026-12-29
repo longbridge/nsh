@@ -479,8 +479,8 @@ what happens to a redirect depends on the platform:
 | iOS, macOS, Windows, Linux | **Not checked**: the system's player follows it. |
 
 - On iOS, macOS, Windows and Linux, grant only media hosts whose redirects you trust.
-- On Android, NSH follows the redirects of the source before it plays. While the media plays, a redirect to any other
-  host fails, a granted one too.
+- On Android, a redirect to a granted host is followed before the media plays, and it takes a little longer to start.
+  While the media plays, a redirect to any other host fails, a granted one too.
 - An HLS stream's playlist may name segments on any host, and segments may redirect to any host. No native platform
   checks those: Android checks the redirects of the playlist's own URL only.
 - On the web the browser loads media, under the published page's Content-Security-Policy ([Web](./web.md#deploy-it)).

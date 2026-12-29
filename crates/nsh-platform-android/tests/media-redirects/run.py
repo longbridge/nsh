@@ -26,10 +26,13 @@ PORT = 8787
 # A frame of silence: MPEG 1 layer III, 128 kbit/s, 44.1 kHz, 26 ms.
 FRAME = b"\xff\xfb\x90\x00" + bytes(413)
 SOUND = FRAME * 2297  # A minute.
+SHORT = FRAME * 115  # Three seconds, which the player gets in one request.
 # Four seconds of silence, ADTS AAC (the packed audio the platform's HLS plays): 44.1 kHz stereo, 1024 samples a frame.
 SEGMENT = (bytes.fromhex("fff15080021ffc") + bytes.fromhex("210049900219002380")) * 172
 SEGMENTS = 3
 REFUSED = r"redirect to http://localhost:8787/refused is not granted"
+# What NSH asks when it follows redirects itself.
+PROBE = "bytes=0-0"
 PLAYLIST = "\n".join(
     ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:4"]
     + [line for i in range(SEGMENTS) for line in ("#EXTINF:3.994,", f"segment-{i}.aac")]
@@ -46,9 +49,17 @@ def timestamp(at):
 
 # What App.tsx reports of each source.
 EXPECTED = {
-    "video/no-range": "sought in 60",
-    "video/refuses-two": "sought in 60",
-    "video/silent": "sought in 60",
+    # The server answers one request only.
+    "video/once": "played",
+    # The player follows it.
+    "video/same-host": "sought in 60",
+    # On a host that is granted in part, where NSH asks first.
+    "video/granted-direct": "sought in 60",
+    "video/granted-cookie": "sought in 60",
+    "video/granted-to-refused": REFUSED,
+    "video/granted-no-range": "sought in 60",
+    "video/granted-refuses-two": "sought in 60",
+    "video/granted-silent": "sought in 60",
     # The second segment is redirected to a granted host.
     "video/playlist.m3u8": "played",
     "video/to-playlist.m3u8": "played",
@@ -58,19 +69,25 @@ EXPECTED = {
 for kind in ("audio", "video"):
     EXPECTED[f"{kind}/direct"] = EXPECTED[f"{kind}/to-granted"] = "sought in 60"
     EXPECTED[f"{kind}/to-refused"] = REFUSED
-    # Redirected only once the player asks: it does not follow.
-    EXPECTED[f"{kind}/late-refused"] = r"media error .*"
+    # Redirected from the second request on, before the player is ready or after.
+    EXPECTED[f"{kind}/late-refused"] = r"media error .*|redirect to http://localhost:8787/refused-late is not granted"
+
+# Loaded with the requests of the player alone: a file that stays on its host.
+UNPROBED = ("/audio/direct", "/video/direct", "/video/once", "/video/same-host", "/video/sound.mp3")
 
 reports = {}
 refused = []
+probed = set()
 asked = collections.Counter()
 
 
 class Media(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    def redirect(self, location):
+    def redirect(self, location, cookie=False):
         self.send_response(302)
+        if cookie:
+            self.send_header("Set-Cookie", "seen=1; Path=/")
         self.send_header("Location", location)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -104,16 +121,28 @@ class Media(http.server.BaseHTTPRequestHandler):
         if host == "localhost" and not self.path.startswith("/granted"):
             refused.append(self.path)
         asked[self.path] += 1
+        if self.headers.get("Range") == PROBE:
+            probed.add(self.path)
         first = asked[self.path] == 1
         if name in ("to-granted", "to-playlist.m3u8", "segment-1.aac") and host != "localhost":
             to = {"to-granted": "sound.mp3", "to-playlist.m3u8": "playlist"}.get(name, name)
             self.redirect(f"http://localhost:{PORT}/granted/{to}")
+        elif name == "same-host":
+            self.redirect("sound.mp3")
+        elif name == "cookie":
+            self.redirect("needs-cookie", cookie=True)
+        elif (name == "once" and not first) or (name == "needs-cookie" and "seen=1" not in self.headers.get("Cookie", "")):
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif name == "once":
+            self.body(SHORT)
         elif name in ("to-refused", "to-refused.m3u8"):
             self.redirect(f"http://localhost:{PORT}/refused")
         elif name == "late-refused" and not first:
             # Redirected from the second request on.
             self.redirect(f"http://localhost:{PORT}/refused-late")
-        elif (name == "no-range" and self.headers.get("Range") == "bytes=0-0") or (
+        elif (name == "no-range" and self.headers.get("Range") == PROBE) or (
             name == "refuses-two" and asked[self.path] <= 2
         ):
             self.send_response(405)
@@ -165,6 +194,9 @@ def main():
         ok = re.fullmatch(expected, got)
         failed |= not ok
         print(f"{'ok' if ok else 'FAILED'}: {source}: {got}")
+    if extra := probed.intersection(UNPROBED):
+        failed = True
+        print(f"FAILED: asked before the player did: {sorted(extra)}")
     if refused:
         failed = True
         print(f"FAILED: asked of a host the app is not granted: {sorted(set(refused))}")

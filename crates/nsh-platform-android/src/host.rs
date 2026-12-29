@@ -1373,6 +1373,56 @@ extern "system" fn Java_com_longbridge_nsh_Native_restrictsHosts(
     (restricts(&access.declared) || access.granted.as_ref().is_some_and(restricts)).into()
 }
 
+/// Whether `access` lets the app get everything on the host of `url`, an
+/// `http(s)` URL as [`nsh_core::access::Access::media_url`] writes it, with
+/// its scheme: every port and path. No for a host that cannot be told.
+fn grants_host(access: &nsh_core::access::Access, url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let at = authority.rsplit_once('@').map_or(authority, |(_, at)| at);
+    let host = match at.find(']') {
+        Some(end) => &at[..=end],
+        None => at.split(':').next().unwrap_or(at),
+    };
+    if host.is_empty() || host.contains(['\\', '%']) {
+        return false;
+    }
+    let grants = |capabilities: &nsh_core::access::Capabilities| {
+        let network = &capabilities.network;
+        network.hosts.iter().any(|pattern| pattern.matches(host))
+            || network.http.iter().any(|grant| {
+                grant.host.matches(host)
+                    && (grant.methods.is_empty() || grant.methods.iter().any(|m| m == "GET"))
+                    && (grant.schemes.is_empty() || grant.schemes.iter().any(|s| s == scheme))
+                    && grant.port.is_none()
+                    && grant.paths.is_empty()
+                    && grant.path_prefixes.is_empty()
+            })
+    };
+    grants(&access.declared) && access.granted.as_ref().is_none_or(grants)
+}
+
+/// Whether the running app may reach everything on the host of `url` with
+/// its scheme ([`grants_host`]), where the player may then follow redirects
+/// unseen.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_grantsHost(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    url: JString<'_>,
+) -> jboolean {
+    // SAFETY: Java passes its live handle.
+    let view = unsafe { host(handle) };
+    let Ok(url) = env.get_string(&url).map(String::from) else {
+        return 0;
+    };
+    let access = view.access.lock().expect("access").clone();
+    grants_host(&access, &url).into()
+}
+
 /// The bytes of the in-memory image `uri` (a source's `data:` URI or blob,
 /// while a view shows it; an `Image.getSize` `data:` URI, decoded), or
 /// null. Called on the image threads.

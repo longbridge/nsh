@@ -6,6 +6,9 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import java.io.IOException;
+import java.io.InputStream;
+import java.net.CookieHandler;
+import java.net.CookieManager;
 import java.net.HttpURLConnection;
 import java.net.SocketTimeoutException;
 import java.net.URL;
@@ -13,36 +16,32 @@ import java.util.Collections;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
- * Remote videos and sounds of an app whose capabilities restrict the hosts it reaches. {@link MediaPlayer} follows
- * redirects itself and tells nobody, so the source's are followed here first, each checked as an image's are, and the
- * player gets the URL they end at, with redirects to any other host turned off.
+ * The source of one video or sound, and the redirects of a remote one for an app whose capabilities restrict the hosts
+ * it reaches. {@link MediaPlayer} follows redirects itself and tells nobody, so:
  *
- * <p>A playlist (HLS) is opened as in any other app once its own redirects are checked: it names its segments' hosts
- * itself, so redirects of those say nothing more, and the player tells a playlist by the URL the app wrote.
+ * <ul>
+ *   <li>The player gets a file at once, told not to leave its host. If it fails, the redirects are followed here, each
+ *       checked as an image's are, and a new player gets the URL they end at.
+ *   <li>A playlist (HLS), whose segments may be on any host, and a file on a host that is granted in part only, have
+ *       their redirects followed here before the player gets them.
+ * </ul>
+ *
+ * <p>Used on the UI thread.
  */
 final class MediaSources {
-    private MediaSources() {}
-
     /** As the shared image loader's ({@code nsh_core::image::loader}). */
     private static final int MAX_REDIRECTS = 20;
     private static final int TIMEOUT_MS = 10_000;
-    /** {@link MediaPlayer#setDataSource(Context, Uri, java.util.Map)}'s key for redirects to another host. */
+    /** An answer up to this long is read to its end, which leaves its connection to the player. */
+    private static final int SMALL = 64 * 1024;
+    /**
+     * {@link MediaPlayer#setDataSource(Context, Uri, java.util.Map)}'s key for redirects to another host, or from
+     * {@code http} to {@code https} and back.
+     */
     private static final String CROSS_DOMAIN = "android-allow-cross-domain-redirect";
-
-    /** Where a source's redirects end, and whether that is a playlist. */
-    private static final class Source {
-        final String url;
-        final boolean playlist;
-
-        Source(String url, boolean playlist) {
-            this.url = url;
-            this.playlist = playlist;
-        }
-    }
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final ExecutorService POOL = Executors.newCachedThreadPool(r -> {
@@ -51,64 +50,124 @@ final class MediaSources {
         return t;
     });
 
-    /** Whether the redirects of {@code uri} are checked for the app of {@code handle}. */
-    static boolean checked(long handle, String uri) {
-        return handle != 0
+    private final NshView host;
+    private final long handle;
+    private final String uri;
+    /** Whether the redirects of {@link #uri} are checked. */
+    private final boolean checked;
+    /** Where they end, once followed. */
+    private String target;
+    private boolean following;
+    private volatile boolean cancelled;
+    /** The request that is running. */
+    private HttpURLConnection connection;
+
+    MediaSources(NshView host, long handle, String uri) {
+        this.host = host;
+        this.handle = handle;
+        this.uri = uri;
+        checked = handle != 0
                 && (uri.regionMatches(true, 0, "http://", 0, 7) || uri.regionMatches(true, 0, "https://", 0, 8))
                 && Native.restrictsHosts(handle);
     }
 
+    /** Has {@code player} prepare the source, now or once its redirects are checked. {@code failed} hears why not. */
+    void prepare(MediaPlayer player, Consumer<String> failed) {
+        if (!checked || target != null || (!playlist(uri) && Native.grantsHost(handle, uri))) {
+            load(player, failed);
+            return;
+        }
+        follow(end -> {
+            target = end;
+            load(player, failed);
+        }, failed);
+    }
+
     /**
-     * Follows the redirects of {@code uri} and has {@code player} prepare what they lead to. On the UI thread, where
-     * {@code failed} hears why it cannot; neither happens once {@code current} is false (the player was released).
+     * The player failed with {@code message} before it was prepared: whether that may be a redirect it was told not to
+     * follow. Then {@code again} runs once the redirects are followed, to {@link #prepare} a new player, or
+     * {@code failed} hears why not.
      */
-    static void open(Context context, long handle, MediaPlayer player, String uri, BooleanSupplier current,
-            Consumer<String> failed) {
+    boolean redirected(String message, Runnable again, Consumer<String> failed) {
+        if (following) return true; // A player can repeat its error.
+        if (!checked || target != null) return false;
+        follow(end -> {
+            if (end.equals(uri)) {
+                failed.accept(message);
+                return;
+            }
+            target = end;
+            again.run();
+        }, failed);
+        return true;
+    }
+
+    /** The source is no longer wanted: nothing more is called, and a request that is running ends. */
+    void cancel() {
+        cancelled = true;
+        HttpURLConnection c;
+        synchronized (this) {
+            c = connection;
+        }
+        // It may write to the network, which the UI thread must not.
+        if (c != null) POOL.execute(c::disconnect);
+    }
+
+    private void load(MediaPlayer player, Consumer<String> failed) {
+        try {
+            if (!checked || playlist(uri)) {
+                host.setMediaSource(player, uri);
+            } else {
+                Uri at = Uri.parse(target == null ? uri : target);
+                player.setDataSource(host.getContext(), at, Collections.singletonMap(CROSS_DOMAIN, "0"));
+            }
+            player.prepareAsync();
+        } catch (IOException | RuntimeException e) {
+            failed.accept(String.valueOf(e.getMessage()));
+        }
+    }
+
+    /** Follows the redirects on a thread of their own; {@code found} hears where they end, or {@code failed} why not. */
+    private void follow(Consumer<String> found, Consumer<String> failed) {
+        following = true;
         long own = Native.retain(handle);
         POOL.execute(() -> {
-            Source source = null;
+            String end = null;
             String error = null;
             try {
-                source = resolve(own, uri);
+                end = resolve(own);
             } catch (IOException | RuntimeException e) {
                 error = String.valueOf(e.getMessage());
             } finally {
                 Native.release(own);
             }
-            Source target = source;
+            String url = end;
             String message = error;
             MAIN.post(() -> {
-                if (!current.getAsBoolean()) return;
-                if (target == null) {
-                    failed.accept(message);
-                    return;
-                }
-                try {
-                    if (target.playlist) player.setDataSource(context, Uri.parse(uri));
-                    else player.setDataSource(context, Uri.parse(target.url), Collections.singletonMap(CROSS_DOMAIN, "0"));
-                    player.prepareAsync();
-                } catch (IOException | RuntimeException e) {
-                    failed.accept(String.valueOf(e.getMessage()));
-                }
+                following = false;
+                if (cancelled) return;
+                if (url != null) found.accept(url);
+                else failed.accept(message);
             });
         });
     }
 
     /**
-     * Follows the redirects of {@code uri}; throws for one the app is not granted, which is not requested. A server that
+     * Follows the redirects of the source; throws for one the app is not granted, which is not requested. A server that
      * does not answer here is left to the player, which plays it or says what is wrong: only its redirects are refused.
      */
-    private static Source resolve(long handle, String uri) throws IOException {
+    private String resolve(long handle) throws IOException {
+        keepCookies();
         String url = uri;
         for (int hops = 0; ; hops++) {
             HttpURLConnection c = ask(url);
-            if (c == null) return new Source(url, playlist(uri, url, null));
+            if (c == null) return url;
             String location;
             try {
-                if (!redirects(c.getResponseCode())) return new Source(url, playlist(uri, url, c.getContentType()));
+                if (!redirects(c.getResponseCode())) return url;
                 location = c.getHeaderField("Location");
             } finally {
-                c.disconnect();
+                finish(c);
             }
             if (location == null || hops >= MAX_REDIRECTS) throw new IOException("redirect from " + url);
             String next = Native.mediaRedirect(handle, url, location);
@@ -117,13 +176,24 @@ final class MediaSources {
         }
     }
 
+    /**
+     * Has the process keep cookies, as the player does before its first request ({@code MediaHTTPService}): the end of
+     * the redirects may need one that a redirect set.
+     */
+    private static void keepCookies() {
+        synchronized (MediaSources.class) {
+            if (CookieHandler.getDefault() == null) CookieHandler.setDefault(new CookieManager());
+        }
+    }
+
     /** The answer of {@code url}'s server, a redirect or the media, or null when there is none. */
-    private static HttpURLConnection ask(String url) throws IOException {
+    private HttpURLConnection ask(String url) throws IOException {
         // Only the head matters, the player asks for the media itself. Some servers refuse a range: then without.
         for (String range : new String[] {"bytes=0-0", null}) {
             HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
             boolean answered = false;
             try {
+                running(c);
                 c.setInstanceFollowRedirects(false);
                 c.setConnectTimeout(TIMEOUT_MS);
                 c.setReadTimeout(TIMEOUT_MS);
@@ -134,28 +204,47 @@ final class MediaSources {
             } catch (SocketTimeoutException e) {
                 return null; // Asking again would keep the player waiting as long again.
             } catch (IOException e) {
+                if (cancelled) throw e;
                 // Asked again, then left to the player.
             } finally {
-                if (!answered) c.disconnect();
+                if (!answered) {
+                    running(null);
+                    c.disconnect();
+                }
             }
         }
         return null;
+    }
+
+    /** The request {@link #cancel} ends from here on. */
+    private synchronized void running(HttpURLConnection c) throws IOException {
+        connection = c;
+        if (c != null && cancelled) throw new IOException("cancelled");
+    }
+
+    /** Ends an answered request, and keeps its connection for the next one to that server where that is cheap. */
+    private void finish(HttpURLConnection c) throws IOException {
+        int length = c.getContentLength();
+        boolean read = false;
+        if (length >= 0 && length <= SMALL) {
+            try (InputStream in = c.getInputStream()) {
+                byte[] buffer = new byte[4096];
+                while (in.read(buffer) >= 0) {}
+                read = true;
+            } catch (IOException e) {
+                // Then the player connects itself.
+            }
+        }
+        running(null);
+        if (!read) c.disconnect();
     }
 
     private static boolean redirects(int code) {
         return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
     }
 
-    /** Whether the source {@code uri}, redirected to {@code url} and served as {@code type}, is a playlist. */
-    private static boolean playlist(String uri, String url, String type) {
-        String mime = type == null ? "" : type.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
-        // application/vnd.apple.mpegurl, application/x-mpegurl, audio/mpegurl and audio/x-mpegurl.
-        if (mime.endsWith("mpegurl") || mime.equals("application/dash+xml")) return true;
-        for (String at : new String[] {uri, url}) {
-            // Anywhere in the URL, as the player looks for it.
-            String lower = at.toLowerCase(Locale.ROOT);
-            if (lower.contains("m3u8") || lower.split("[?#]", 2)[0].endsWith(".mpd")) return true;
-        }
-        return false;
+    /** Whether the player opens {@code uri} as a playlist: by the URL it is given alone ({@code IsHTTPLiveURL}). */
+    private static boolean playlist(String uri) {
+        return uri.contains("m3u8") || uri.toLowerCase(Locale.ROOT).endsWith(".m3u8");
     }
 }

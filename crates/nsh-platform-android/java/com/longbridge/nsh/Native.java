@@ -240,6 +240,9 @@ final class Native {
     /** Whether the running app may reach some hosts only: its media's redirects are then checked. */
     static native boolean restrictsHosts(long handle);
 
+    /** Whether the running app may reach everything on the host of {@code url} with its scheme, on any port. */
+    static native boolean grantsHost(long handle, String url);
+
     /**
      * The bytes of the in-memory image {@code uri}: a {@code data:} URI's or a
      * {@code blob:} URL's that a view shows, or an {@code Image.getSize}

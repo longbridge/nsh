@@ -410,7 +410,7 @@ fetch GET https://evil.example.org/x is not granted: add `evil.example.org` to c
 | iOS、macOS、Windows、Linux | **不检查**：系统播放器会跟随重定向。 |
 
 - 在 iOS、macOS、Windows 和 Linux 上，只授权你信任其重定向的媒体主机。
-- 在 Android 上，NSH 在播放前先跟随源地址的重定向。播放期间再重定向到其他主机都会失败，已授权的主机也一样。
+- 在 Android 上，播放前会跟随到已授权主机的重定向，起播会稍慢。播放期间再重定向到其他主机都会失败，已授权的主机也一样。
 - HLS 流的播放列表可以指向任何主机上的分段，分段也可以重定向到任何主机。原生平台都不检查它们：Android 只检查播放列表自身地址的重定向。
 - 在 Web 上由浏览器加载媒体，受发布页面的 Content-Security-Policy 约束（[Web](./web.md#部署)）。
 - 没有限制 `network` 的应用按平台原本的方式播放，不会多发请求。
