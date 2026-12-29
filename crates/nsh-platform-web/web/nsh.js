@@ -635,9 +635,9 @@ const KEYFRAMES = `
    (placeCorners): such a view with a backdrop-filtered view inside clips with circular corners of the radius. */
 .nsh-curve-clip:has(.nsh-backdrop) { corner-shape: round !important; border-radius: var(--nsh-round) !important; }
 /* Under Reduce Transparency, backdrop-filtered views with a solid fill at least
-   40% opaque (\`--nsh-solid\`, \`encode.rs\`) drop their blur and promote that same
-   color to full opacity; fainter tints, gradients, masked blurs, and fill-less
-   blurs keep their blur so underlying content never clashes or disappears. */
+   40% opaque (\`placeSolid\`) drop their blur and promote that same color to full
+   opacity; fainter tints, gradients, masked blurs, and fill-less blurs keep
+   their blur so underlying content never clashes or disappears. */
 @media (prefers-reduced-transparency: reduce) {
   .nsh-solid { -webkit-backdrop-filter: none !important; backdrop-filter: none !important;
     background-color: var(--nsh-solid) !important; }
@@ -1134,7 +1134,6 @@ const SWEEP_MIN = 256;
  * classes its views no longer use (`op_uncss`). Name -> its CSS text.
  */
 const HIDDEN_VISIBILITY_RE = /(?:^|;)\s*visibility\s*:\s*hidden\b/;
-const SOLID_BACKDROP_RE = /(?:^|;)\s*--nsh-solid\s*:/;
 
 const CLASSES = {
   sheets: {},
@@ -1142,8 +1141,6 @@ const CLASSES = {
   texts: new Map(),
   /** Class names whose CSS declaration sets `visibility: hidden`. */
   hidden: new Set(),
-  /** Class names whose CSS declaration sets `--nsh-solid` (reduced-transparency fallback). */
-  solid: new Set(),
   /** Shared class -> how many players' engines have it defined (`op_css`
    * until `op_uncss`). */
   holds: new Map(),
@@ -1176,7 +1173,6 @@ function sweepClasses() {
     CLASSES.rules.delete(name);
     CLASSES.texts.delete(name);
     CLASSES.hidden.delete(name);
-    CLASSES.solid.delete(name);
     CLASSES.holds.delete(name);
     const sheet = rule?.parentStyleSheet;
     if (!sheet) continue;
@@ -1267,8 +1263,6 @@ function defineClass(name, text, replace, weight = 2) {
       CLASSES.texts.set(name, text);
       if (HIDDEN_VISIBILITY_RE.test(text)) CLASSES.hidden.add(name);
       else CLASSES.hidden.delete(name);
-      if (SOLID_BACKDROP_RE.test(text)) CLASSES.solid.add(name);
-      else CLASSES.solid.delete(name);
     } else if (CLASSES.texts.get(name) !== text) {
       console.warn(`[nsh] two styles named ${name}:`, CLASSES.texts.get(name), text);
     }
@@ -1280,7 +1274,6 @@ function defineClass(name, text, replace, weight = 2) {
     CLASSES.rules.set(name, sheet.cssRules[i]);
     CLASSES.texts.set(name, text);
     if (HIDDEN_VISIBILITY_RE.test(text)) CLASSES.hidden.add(name);
-    if (SOLID_BACKDROP_RE.test(text)) CLASSES.solid.add(name);
   } catch (err) {
     console.warn("[nsh] style rule not accepted:", text, err);
   }
@@ -1288,6 +1281,20 @@ function defineClass(name, text, replace, weight = 2) {
 
 /** Whether the browser draws `corner-shape` (Chromium; not Safari or Firefox so far). */
 const CORNER_SHAPE = typeof CSS !== "undefined" && CSS.supports?.("corner-shape", "squircle");
+/** The opaque color of a blurred view under Reduce Transparency; "" keeps its blur. */
+function solidFill(s) {
+  const none = (v) => !v || v === "none";
+  if (
+    !s
+    || (none(s.backdropFilter) && none(s.webkitBackdropFilter))
+    || !none(s.backgroundImage)
+    || !(none(s.maskImage) && none(s.webkitMaskImage))
+    || s.backgroundClip === "text"
+    || s.webkitBackgroundClip === "text"
+  ) return "";
+  const m = /^rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)$/.exec(s.backgroundColor);
+  return m && +(m[4] ?? 1) >= 0.4 ? `rgb(${m[1]}, ${m[2]}, ${m[3]})` : "";
+}
 /** How far along each edge a continuous corner of radius 1 reaches, as Core Animation's. */
 const CONTINUOUS_REACH = 1.528;
 /** The `superellipse()` that at that reach passes where a circle of radius 1 does on the diagonal. */
@@ -2890,6 +2897,7 @@ class Player {
     this.measureUses = 0;
     this.metricsCache = new Map();
     this.layoutAnimation = null;
+    this.reducedTransparency = false;
     // The batches applied (`apply`): a view styled twice in one starts
     // its transition from the first style (`op_s`).
     this.batchCount = 0;
@@ -4450,6 +4458,12 @@ class Player {
     const changed = () => this.environmentChanged();
     this.reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
     this.reducedMotion.addEventListener("change", changed);
+    const reducedTransparency = matchMedia("(prefers-reduced-transparency: reduce)");
+    this.reducedTransparency = reducedTransparency.matches;
+    reducedTransparency.addEventListener("change", (e) => {
+      this.reducedTransparency = e.matches;
+      for (const el of this.views.values()) this.placeSolid(el);
+    });
     // The pixel ratio changes with the page's zoom and the screen: a query
     // for the current one says when it no longer holds.
     const resolution = () => {
@@ -5647,11 +5661,7 @@ class Player {
         el.classList.toggle("nsh-backdrop", hasBackdrop);
       }
     }
-    const solid = CLASSES.solid.has(el._class);
-    if (solid !== !!el._solid) {
-      el._solid = solid;
-      el.classList.toggle("nsh-solid", solid);
-    }
+    if (this.reducedTransparency || el._solid) this.placeSolid(el);
     const overflow = CLASSES.rules.get(el._class)?.style.overflow;
     el._clips = !!(overflow && overflow !== "visible") || el._kind === "scroll" || el._kind === "stack" || el._kind === "image";
     // The bars in it stay unless its transform (whose origin is the class's)
@@ -5719,6 +5729,16 @@ class Player {
       el._inset.remove();
       el._inset = null;
     }
+  }
+
+  /** Applies or clears the opaque reduced-transparency fallback on `el`. */
+  placeSolid(el) {
+    const color = this.reducedTransparency ? solidFill(CLASSES.rules.get(el._class)?.style) : "";
+    if (color === (el._solid ?? "")) return;
+    el._solid = color;
+    if (color) el.style.setProperty("--nsh-solid", color);
+    else el.style.removeProperty("--nsh-solid");
+    el.classList.toggle("nsh-solid", !!color);
   }
 
   /**
