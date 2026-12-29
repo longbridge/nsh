@@ -2880,7 +2880,7 @@ pub(crate) struct MeasureCache<P> {
     /// How many texts were prepared for typesetting where this cache was at
     /// hand ([`crate::WorkCounts::text_prepares`]).
     pub(crate) prepares: u64,
-    /// How many final layouts [`MeasureCache::laid_out`] gave
+    /// How many texts took a final layout from [`MeasureCache::laid_out`]
     /// ([`crate::WorkCounts::text_layout_shared`]).
     pub(crate) laid_shared: u64,
     /// Whether the text engine's work is timed (`Core::set_phase_timing`).
@@ -3328,14 +3328,12 @@ impl<P> MeasureCache<P> {
             if !fits(e) {
                 return None;
             }
-            self.laid_shared += 1;
             return Some(e.layout.clone());
         }
         let e = self.laid_previous.remove(&key)?;
         if !fits(&e) {
             return None;
         }
-        self.laid_shared += 1;
         let layout = e.layout.clone();
         self.insert_laid_key(key, e);
         Some(layout)

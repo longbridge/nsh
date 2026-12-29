@@ -778,6 +778,7 @@ impl Listbox {
         self.pointer.replace(None);
         self.visible.replace(None);
         self.reveal.replace(None);
+        self.landing.replace(None);
         self.a11y.set(None);
         self.typeahead.with(Typeahead::clear);
         let item = self
