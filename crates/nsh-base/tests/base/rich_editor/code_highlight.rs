@@ -286,6 +286,26 @@ fn Alone(props: HarnessProps) -> impl IntoElement {
     )
 }
 
+/// An editor of `session` alone, with its content shown.
+fn start_alone(session: &EditorSession) -> Headless {
+    let shown = session.clone();
+    let config = EngineConfig::new(nsh_testing::windowed_root_with::<Alone>(move || {
+        HarnessProps {
+            session: Some(shown.clone()),
+        }
+    }));
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Ready");
+    app
+}
+
+/// Functions named after `name`: too much code to highlight at once.
+fn functions(name: &str) -> String {
+    (0..2000)
+        .map(|i| format!("fn {name}_{i}() {{ let ok = {i}; }}\n"))
+        .collect()
+}
+
 /// Code highlighted off the engine thread gets its colors though its text is
 /// made again meanwhile (the document changes while an input method composes).
 #[test]
@@ -296,14 +316,7 @@ fn code_whose_text_is_made_again_while_it_is_highlighted_is_highlighted() {
          "content": [{"type": "text", "text": "struct"}]},
     ]});
     let session = session(doc);
-    let shown = session.clone();
-    let config = EngineConfig::new(nsh_testing::windowed_root_with::<Alone>(move || {
-        HarnessProps {
-            session: Some(shown.clone()),
-        }
-    }));
-    let mut app = Headless::start(config).expect("the engine starts");
-    see(&mut app, "Ready");
+    let mut app = start_alone(&session);
     let plain = color(&mut app, "ab");
     assert_ne!(settled_color(&mut app, "struct", plain, HIGHLIGHTED), plain);
     app.type_text("id:editor", "").unwrap();
@@ -314,14 +327,60 @@ fn code_whose_text_is_made_again_while_it_is_highlighted_is_highlighted() {
         session.dispatch(tr).unwrap();
     };
     // Too much to highlight at once.
-    let code: String = (0..2000)
-        .map(|i| format!("fn again_{i}() {{ let ok = {i}; }}\n"))
-        .collect();
-    insert(&code, 5);
+    insert(&functions("again"), 5);
     for _ in 0..3 {
         std::thread::sleep(Duration::from_millis(2));
         insert("c", 1);
     }
     let last = "fn again_1999";
     assert_ne!(settled_color(&mut app, last, plain, HIGHLIGHTED), plain);
+}
+
+/// The color of the first keyword of the functions `name` in `language`,
+/// which becomes `then` once they are highlighted, or right away.
+fn keyword_after(
+    name: &str,
+    language: &str,
+    then: Option<&str>,
+    highlighted: bool,
+) -> nsh_core::Color {
+    let doc = json!({"type": "doc", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "ab"}]},
+        {"type": "codeBlock", "attrs": {"language": "rust"},
+         "content": [{"type": "text", "text": "struct"}]},
+        {"type": "codeBlock", "attrs": {"language": language},
+         "content": [{"type": "text", "text": functions(name)}]},
+    ]});
+    let session = session(doc);
+    let mut app = start_alone(&session);
+    let keyword = &format!("fn {name}_0");
+    let plain = color(&mut app, "ab");
+    if highlighted {
+        assert_ne!(settled_color(&mut app, keyword, plain, HIGHLIGHTED), plain);
+    }
+    if let Some(then) = then {
+        let mut tr = session.state().tr();
+        // The paragraph takes 4 positions, the first code block 8.
+        tr.set_node_attribute(12, "language", json!(then)).unwrap();
+        session.dispatch(tr).unwrap();
+    }
+    // Long enough for either language's colors to come, in real time.
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(50));
+        app.idle(Duration::from_millis(10)).unwrap();
+    }
+    color(&mut app, keyword)
+}
+
+/// Long code takes the colors of the language it is given, not those of the
+/// one it had, whether that one's came already or are on their way.
+#[test]
+fn code_given_another_language_takes_its_colors() {
+    // Other code each time: what starts as code highlighted before in a
+    // language has its colors at once.
+    let python = keyword_after("one", "python", None, false);
+    assert_ne!(keyword_after("two", "rust", None, true), python);
+    let then = Some("python");
+    assert_eq!(keyword_after("three", "rust", then, true), python, "after");
+    assert_eq!(keyword_after("four", "rust", then, false), python, "midway");
 }

@@ -2140,8 +2140,8 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
     let inline_rv = rv.clone();
     // A code block's code and its tokens, once highlighted off the engine
     // thread, and the code being highlighted there.
-    let highlighted: Signal<Option<(String, Tokens)>> = signal(None);
-    let pending: Rc<RefCell<Option<String>>> = Rc::default();
+    let highlighted: Signal<Option<(CodeIn, Tokens)>> = signal(None);
+    let pending: Rc<RefCell<Option<Rc<CodeIn>>>> = Rc::default();
     let detected: Detected = Rc::default();
     let block = Owner::current();
     let content = computed(move || {
@@ -2243,6 +2243,19 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
 /// the app's `detect_language` gave for it.
 type Detected = Rc<RefCell<Option<(String, Option<String>)>>>;
 
+/// Code and the language it is highlighted as.
+#[derive(PartialEq)]
+struct CodeIn {
+    language: String,
+    code: String,
+}
+
+impl CodeIn {
+    fn is(&self, language: &str, code: &str) -> bool {
+        self.language == language && self.code == code
+    }
+}
+
 /// The tokens coloring code block `node`'s text, as offsets in its
 /// content, when the editor highlights code blocks (`codeBlockHighlight`)
 /// and the block has a language (its own, else the extension's
@@ -2255,8 +2268,8 @@ fn code_tokens(
     rv: &Rv,
     node: &Node,
     block: &Owner,
-    highlighted: Signal<Option<(String, Tokens)>>,
-    pending: &Rc<RefCell<Option<String>>>,
+    highlighted: Signal<Option<(CodeIn, Tokens)>>,
+    pending: &Rc<RefCell<Option<Rc<CodeIn>>>>,
     detected: &Detected,
 ) -> Vec<(usize, usize, Token)> {
     use crate::rich_editor::extensions::code_block::{
@@ -2306,24 +2319,33 @@ fn code_tokens(
         Some(Ok(tokens)) => tokens,
         Some(Err(partial)) => {
             let known = highlighted.with(|h| match h {
-                Some((done, tokens)) if *done == code => Some(tokens.clone()),
+                Some((done, tokens)) if done.is(language, &code) => Some(tokens.clone()),
                 _ => None,
             });
             if let Some(tokens) = known {
                 tokens
             } else {
-                if pending.borrow().as_deref() != Some(code.as_str()) {
-                    *pending.borrow_mut() = Some(code.clone());
-                    let (language, code, pending) =
-                        (language.to_owned(), code.clone(), pending.clone());
+                let asked = pending
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.is(language, &code));
+                if !asked {
+                    let ask = CodeIn {
+                        language: language.to_owned(),
+                        code: code.clone(),
+                    };
+                    let ask = Rc::new(ask);
+                    *pending.borrow_mut() = Some(ask.clone());
+                    let pending = pending.clone();
                     let highlight = async move {
-                        let tokens =
-                            crate::text_view::highlight::tokens_later(language, code.clone()).await;
-                        if pending.borrow().as_deref() == Some(code.as_str()) {
-                            *pending.borrow_mut() = None;
-                        }
-                        if let Some(tokens) = tokens {
-                            highlighted.set(Some((code, tokens)));
+                        let tokens = crate::text_view::highlight::tokens_later(
+                            ask.language.clone(),
+                            ask.code.clone(),
+                        )
+                        .await;
+                        pending.borrow_mut().take_if(|p| Rc::ptr_eq(p, &ask));
+                        if let (Some(tokens), Some(ask)) = (tokens, Rc::into_inner(ask)) {
+                            highlighted.set(Some((ask, tokens)));
                         }
                     };
                     block.run(|| spawn(highlight));
@@ -2331,10 +2353,14 @@ fn code_tokens(
                 // Until the new ones come, the last tokens of this block
                 // before what changed (typing does not flash it plain).
                 let stale = highlighted.with_untracked(|h| {
-                    let Some((old, tokens)) = h else {
+                    // Another language's say nothing of these.
+                    let Some((old, tokens)) =
+                        h.as_ref().filter(|(old, _)| old.language == language)
+                    else {
                         return Tokens::new();
                     };
                     let same = old
+                        .code
                         .bytes()
                         .zip(code.bytes())
                         .take_while(|(a, b)| a == b)
