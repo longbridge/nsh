@@ -1416,6 +1416,8 @@ final class Mounter {
                 if (before != null) index = group.indexOfChild(before);
             }
             add(group, child, index);
+            // One just made (it was in no view) holds nothing a finger or a selection asked for.
+            if (params != null) transformChanges++;
             if (focus != null && !focus.isFocused() && focus.isAttachedToWindow()) focus.requestFocus();
         } finally {
             moving = wasMoving;
@@ -1485,6 +1487,7 @@ final class Mounter {
             if (t.property == 1) {
                 v.setScaleX(sx * f);
                 v.setScaleY(sy * f);
+                transformed(v);
                 Skew.moved(v);
             } else {
                 v.setAlpha(alpha * f);
@@ -1574,6 +1577,7 @@ final class Mounter {
             if (t.property == 1) {
                 v.setScaleX(0);
                 v.setScaleY(0);
+                transformed(v, true);
             } else {
                 v.setAlpha(0);
             }
@@ -1592,6 +1596,7 @@ final class Mounter {
                     float bx = look.scaleX(mirror != 0 ? -sx : sx);
                     v.setScaleX((mirror != 0 ? -bx : bx) * f);
                     v.setScaleY(look.scaleY(sy) * f);
+                    transformed(v);
                     Skew.moved(v);
                 } else {
                     v.setAlpha(look.alpha(alpha) * f);
@@ -2460,14 +2465,14 @@ final class Mounter {
         if (event) {
             // The surface, or the window of the modal the view is in.
             View root = v.getRootView() == host.getRootView() ? host : v.getRootView();
-            int[] at = new int[2], rootAt = new int[2];
-            v.getLocationOnScreen(at);
+            int[] rootAt = new int[2];
             root.getLocationOnScreen(rootAt);
             float d = density;
             call.x = e.getX() / d;
             call.y = e.getY() / d;
-            call.pageX = (e.getX() + at[0] - rootAt[0]) / d;
-            call.pageY = (e.getY() + at[1] - rootAt[1]) / d;
+            // As a press's: a scaled view's own points are not the root's.
+            call.pageX = (e.getRawX() - rootAt[0]) / d;
+            call.pageY = (e.getRawY() - rootAt[1]) / d;
             call.modifiers = modifiers(e.getMetaState());
             call.pointer = TouchTracker.pointerKind(e, 0);
         }
@@ -2595,12 +2600,15 @@ final class Mounter {
         v.setAlpha(look.alpha(d.opacity * ma));
         v.setTranslationX(back * look.translationX(d.tx) * density);
         v.setTranslationY(look.has(2) ? look.values[2] * density : d.ty * density + mty);
-        float sx = look.scaleX(d.sx * ms);
+        float sx = look.scaleX(d.sx * ms), sy = look.scaleY(d.sy * ms);
+        float turn = look.rotation(d.rotate + mr), turnX = look.rotationX(d.rotateX), turnY = look.rotationY(d.rotateY);
+        float skew = look.skew(d.skew);
         v.setScaleX(mirror != 0 ? -sx : sx);
-        v.setScaleY(look.scaleY(d.sy * ms));
-        v.setRotation(back * look.rotation(d.rotate + mr));
-        v.setRotationX(look.rotationX(d.rotateX));
-        v.setRotationY(back * look.rotationY(d.rotateY));
+        v.setScaleY(sy);
+        v.setRotation(back * turn);
+        v.setRotationX(turnX);
+        v.setRotationY(back * turnY);
+        transformed(v, mirror != 0 || sx != 1 || sy != 1 || turn != 0 || turnX != 0 || turnY != 0 || skew != 0);
         setPerspective(v, look.perspective(d.perspective));
         // A sticky cell's translation is where its scroll view pins it: pin it
         // again over the style's. The first batch sets a cell's style after
@@ -2614,7 +2622,7 @@ final class Mounter {
         Decor backface = decor(v);
         if (backface != null) backface.applyBackface(v);
         Decor decor = decor(v);
-        if (decor != null) Skew.set(v, decor, look.skew(d.skew));
+        if (decor != null) Skew.set(v, decor, skew);
         int fill = look.fill(d.background);
         if (decor != null) {
             boolean changed = decor.fill != fill;
@@ -3248,6 +3256,11 @@ final class Mounter {
         } finally {
             animating = null;
         }
+        // 3 to 5 scale, the others above 2 turn. Back at rest in this one, it may still be transformed by another.
+        if (prop > 2) {
+            if (value != (prop < 6 ? 1 : 0)) transformed(v, true);
+            else transformed(v);
+        }
     }
 
     /** Sets animated property `prop` of view `id`. */
@@ -3278,6 +3291,7 @@ final class Mounter {
             case 13: {
                 Decor decor = decor(v);
                 if (decor != null) Skew.set(v, decor, value);
+                transformed(v);
                 break;
             }
             case 7: {
@@ -5058,12 +5072,13 @@ final class Mounter {
         if (handle == 0) return;
         // As a hover's: in the view, and in the surface or the window of the modal the view is in.
         View page = v.getRootView() == host.getRootView() ? host : v.getRootView();
-        int[] at = new int[2], pageAt = new int[2], rootAt = new int[2];
-        v.getLocationOnScreen(at);
+        int[] pageAt = new int[2], rootAt = new int[2];
         page.getLocationOnScreen(pageAt);
         root.getLocationOnScreen(rootAt);
         float x = e.getX() + rootAt[0], y = e.getY() + rootAt[1], d = density;
-        Native.mouse(handle, id, Native.CONTEXT_MENU, (x - at[0]) / d, (y - at[1]) / d,
+        float[] at = {e.getX(), e.getY()};
+        TouchTracker.toLocal(root, v, at);
+        Native.mouse(handle, id, Native.CONTEXT_MENU, at[0] / d, at[1] / d,
                 (x - pageAt[0]) / d, (y - pageAt[1]) / d, modifiers(e.getMetaState()), TouchTracker.pointerKind(e, 0));
     }
 
@@ -5129,12 +5144,13 @@ final class Mounter {
         wheelListenerId = id;
         // As a hover's: in the view, and in the surface or the window of the modal the view is in.
         View page = v.getRootView() == host.getRootView() ? host : v.getRootView();
-        int[] at = new int[2], pageAt = new int[2], rootAt = new int[2];
-        v.getLocationOnScreen(at);
+        int[] pageAt = new int[2], rootAt = new int[2];
         page.getLocationOnScreen(pageAt);
         root.getLocationOnScreen(rootAt);
         float x = e.getX() + rootAt[0], y = e.getY() + rootAt[1], d = density;
-        Native.wheel(handle, id, (x - at[0]) / d, (y - at[1]) / d, (x - pageAt[0]) / d, (y - pageAt[1]) / d, dx, dy,
+        float[] at = {e.getX(), e.getY()};
+        TouchTracker.toLocal(root, v, at);
+        Native.wheel(handle, id, at[0] / d, at[1] / d, (x - pageAt[0]) / d, (y - pageAt[1]) / d, dx, dy,
                 modifiers(e.getMetaState()));
         return takes;
     }
@@ -5259,6 +5275,42 @@ final class Mounter {
     boolean wants(int id, int kind) {
         if (kind >= 64) return (eventsHigh.get(id) & (1L << (kind - 64))) != 0;
         return (events.get(id) & (1L << kind)) != 0;
+    }
+
+    /** On a view that is scaled, turned or skewed now, which moving it is not ({@link #transformed(View, boolean)}). */
+    private static final int R_TRANSFORMED = 0x7f0e7f06;
+    /** Whether a view ever was: without one {@link #transformedIn} has nothing to look for. */
+    private boolean transforms;
+    /** Counts what may change {@link #transformedIn} for a view: a mark set or cleared, a view moved into another. */
+    int transformChanges;
+
+    /** Marks {@code v} as scaled, turned or skewed, or as no longer so. */
+    void transformed(View v, boolean is) {
+        if (is == (v.getTag(R_TRANSFORMED) != null)) return;
+        v.setTag(R_TRANSFORMED, is ? Boolean.TRUE : null);
+        transforms = true;
+        transformChanges++;
+    }
+
+    /** Marks {@code v} as its properties say. */
+    void transformed(View v) {
+        transformed(v, v.getScaleX() != 1 || v.getScaleY() != 1 || v.getRotation() != 0 || v.getRotationX() != 0
+                || v.getRotationY() != 0 || Skew.of(v) != 0);
+    }
+
+    /**
+     * Whether {@code view} or a view around it, inside {@code top} (null: the window), is scaled, turned or skewed. If
+     * not, the distance between their corners places a point of one in the other, which costs less than their matrices.
+     * It reads no property of a view, each a native call.
+     */
+    boolean transformedIn(View view, View top) {
+        if (!transforms) return false;
+        for (View v = view; v != null && v != top; ) {
+            if (v.getTag(R_TRANSFORMED) != null) return true;
+            ViewParent parent = v.getParent();
+            v = parent instanceof View ? (View) parent : null;
+        }
+        return false;
     }
 
     /** Whether a box that says its steps ({@link Box#saysSteps}) was ever mounted: most apps have none. */
@@ -5996,10 +6048,10 @@ final class Mounter {
 
     /** See {@link Native#touch}. */
     void touches(int phase, int[] ids, int[] targets, int[] pathLengths, int[] paths, float[] coords, double[] samples,
-            boolean[] changed, long time, int activated) {
+            boolean placed, boolean[] changed, long time, int activated) {
         long handle = handle();
         if (handle == 0) return;
-        Native.touch(handle, phase, ids, targets, pathLengths, paths, coords, samples, changed, time, activated);
+        Native.touch(handle, phase, ids, targets, pathLengths, paths, coords, samples, placed, changed, time, activated);
     }
 
     /**
