@@ -56,7 +56,8 @@ pub fn set_colors(
     match (line, only_change(&stops)) {
         (Some(line), Some(edge)) => draw_edge(g, edge, &line),
         (Some(line), None) if line.pixels > COLORS => {
-            return draw_picture(g, &stops, &line, picture);
+            let pixels = picture_pixels(gradient, &stops, line.pixels);
+            return draw_picture(g, &stops, &line, pixels, picture);
         }
         _ => draw_colors(g, &stops),
     }
@@ -186,17 +187,17 @@ impl Line {
     }
 }
 
-/// Draws the gradient of `stops` along `line` as a picture of the line: as the
-/// contents of `g` where the line goes straight across, which cost a layer
-/// less, else in `picture` or in a new layer in `g`.
+/// Draws the gradient of `stops` along `line` as a picture of the line with
+/// `pixels` pixels: as the contents of `g` where the line goes straight across,
+/// which cost a layer less, else in `picture` or in a new layer in `g`.
 fn draw_picture(
     g: &CAGradientLayer,
     stops: &[Stop],
     line: &Line,
+    pixels: u32,
     picture: Option<Retained<CALayer>>,
 ) {
     let CGPoint { x, y } = line.direction;
-    let pixels = picture_pixels(stops, line.pixels);
     let image = |is_back| PICTURES.with_borrow_mut(|p| p.get(stops, pixels, is_back));
     if y.abs() < 1e-6 {
         if let Some(picture) = picture {
@@ -246,16 +247,18 @@ fn draw_picture(
     layer.setPosition(position);
 }
 
-/// How many pixels the picture of a line of `pixels` on the screen has: as many
-/// where a band is so narrow that its place among them shows. Else a few more,
+/// How many pixels the picture of `gradient`, whose line has `pixels` on the
+/// screen, has: as many where a band is so narrow that its place among them
+/// shows, or a stop is in points. Those are often on the edge of a pixel, which
+/// other pixels blur, and move along the line in every resize. Else a few more,
 /// up to twice as many, so that a box keeps its picture while it is resized:
 /// a new one takes longer to commit than the colors of a gradient layer.
-fn picture_pixels(stops: &[Stop], pixels: CGFloat) -> u32 {
+fn picture_pixels(gradient: &Gradient, stops: &[Stop], pixels: CGFloat) -> u32 {
     let is_narrow = |s: &[Stop]| {
         let width = (s[1].1.0 - s[0].1.0) as CGFloat * pixels;
         width > 0.0 && width < 8.0
     };
-    let is_exact = stops.windows(2).any(is_narrow);
+    let is_exact = gradient.has_lengths() || stops.windows(2).any(is_narrow);
     match pixels as u32 {
         pixels if is_exact => pixels,
         pixels @ ..=2048 => pixels.next_power_of_two(),
@@ -582,6 +585,14 @@ mod tests {
         }
     }
 
+    /// A stop in points.
+    fn at(color: Color, at: f32) -> ColorStop {
+        ColorStop {
+            color,
+            position: Some(px(at).into()),
+        }
+    }
+
     /// The bytes of the line of `stops` in sRGB.
     fn line(stops: &[Stop], pixels: usize) -> Vec<u8> {
         colors_along(
@@ -644,10 +655,6 @@ mod tests {
     /// point.
     #[test]
     fn a_line_has_every_band_at_its_place() {
-        let at = |color, at: f32| ColorStop {
-            color,
-            position: Some(px(at).into()),
-        };
         let lines = Gradient {
             kind: GradientKind::Linear { angle: deg(90.0) },
             stops: vec![at(RED, 0.0), at(RED, 1.0), at(CLEAR, 1.0), at(CLEAR, 24.0)],
@@ -718,17 +725,25 @@ mod tests {
         (CGImage::width(Some(image)), CGImage::height(Some(image)))
     }
 
-    /// Its lines would be of uneven widths.
+    /// Else the lines would be of uneven widths, and the stripes, which are on
+    /// whole pixels, blurred at their edges.
     #[test]
-    fn a_picture_of_narrow_bands_has_the_pixels_of_the_screen() {
+    fn a_picture_of_lines_or_of_stripes_in_points_has_the_pixels_of_the_screen() {
         let lines = linear(
             90.0,
             &[(RED, 0.5), (BLUE, 0.5), (BLUE, 0.501), (RED, 0.501)],
         );
+        let stripes = Gradient {
+            stops: vec![at(RED, 0.0), at(RED, 10.0), at(BLUE, 10.0), at(BLUE, 20.0)],
+            repeating: true,
+            ..lines.clone()
+        };
         let g = CAGradientLayer::new();
         for (width, pixels) in [(1300.0, (2600, 1)), (1920.0, (3840, 2))] {
-            set_colors(&g, &lines, CGSize::new(width, 40.0), 1.0, 2.0);
-            assert_eq!(pixels_of(&contents(&g)), pixels, "{width}");
+            for gradient in [&lines, &stripes] {
+                set_colors(&g, gradient, CGSize::new(width, 40.0), 1.0, 2.0);
+                assert_eq!(pixels_of(&contents(&g)), pixels, "{width}");
+            }
         }
     }
 
