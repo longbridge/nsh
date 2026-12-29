@@ -575,49 +575,112 @@ pub(crate) fn is_opaque_wic_format(format: &GUID) -> bool {
     .contains(format)
 }
 
-/// Whether `bytes` are an icon (ICO or CUR): one picture at several sizes.
-fn is_icon(bytes: &[u8]) -> bool {
-    matches!(bytes, [0, 0, 1 | 2, 0, ..])
+/// Whether `bytes` are an icon (ICO or CUR) of several images: one picture at
+/// several sizes.
+fn has_icon_sizes(bytes: &[u8]) -> bool {
+    matches!(bytes, [0, 0, 1 | 2, 0, low, high, ..] if [*low, *high] != [1, 0])
+}
+
+/// The size of each image of an icon, read from the bytes: from its own
+/// header, as the icon's directory cannot say one above 256. `None` for one
+/// that is not readable, or is not what the directory says.
+fn icon_sizes(bytes: &[u8]) -> impl Iterator<Item = Option<(u32, u32)>> + '_ {
+    let size = move |entry: usize| {
+        let entry = bytes.get(entry..)?.first_chunk::<16>()?;
+        let at = u32::from_le_bytes(*entry.last_chunk()?) as usize;
+        let header = bytes.get(at..)?.first_chunk::<24>()?;
+        let field = |i: usize| [header[i], header[i + 1], header[i + 2], header[i + 3]];
+        let (w, h) = if header.starts_with(b"\x89PNG\r\n\x1a\n") {
+            (u32::from_be_bytes(field(16)), u32::from_be_bytes(field(20)))
+        } else if field(0) == [40, 0, 0, 0] {
+            // A bitmap: its height counts the mask below it.
+            let height = i32::from_le_bytes(field(8)) / 2;
+            (u32::from_le_bytes(field(4)), u32::try_from(height).ok()?)
+        } else {
+            return None;
+        };
+        let listed = |side: u32, byte: u8| side > 0 && byte == u8::try_from(side).unwrap_or(0);
+        (listed(w, entry[0]) && listed(h, entry[1])).then_some((w, h))
+    };
+    let count = match bytes {
+        [_, _, _, _, low, high, ..] => u16::from_le_bytes([*low, *high]) as usize,
+        _ => 0,
+    };
+    (0..count).map(move |i| size(6 + 16 * i))
 }
 
 /// The frame of an icon to show `longest` pixels long: the smallest at least
 /// that long, or the largest when none is (or `longest` is 0), as on Apple
 /// platforms. WIC lists an icon's frames in an order of its own, neither the
 /// file's nor by size; of two the same size the one with more colors is
-/// first, and wins here. With it the icon's own size, its largest frame's.
+/// first, and wins here. With it its size, and the icon's own, its largest
+/// frame's.
+///
+/// Opening a frame costs more than reading `bytes`, so they say which size to
+/// look for, and the first frame of that size ends the search.
 fn icon_frame(
     decoder: &IWICBitmapDecoder,
+    bytes: &[u8],
     longest: u32,
-) -> windows::core::Result<(IWICBitmapFrameDecode, (u32, u32))> {
-    let mut best: Option<(u32, IWICBitmapFrameDecode)> = None;
+) -> windows::core::Result<(IWICBitmapFrameDecode, [(u32, u32); 2])> {
+    let side = |(w, h): (u32, u32)| w.max(h);
+    let fitter = |best, next| {
+        if fits_better(side(next), side(best), longest) {
+            next
+        } else {
+            best
+        }
+    };
+    let larger = |a, b| if side(b) > side(a) { b } else { a };
+    let mut count = 0;
+    let listed = icon_sizes(bytes)
+        .inspect(|_| count += 1)
+        .try_fold(None, |found, size| {
+            let size = size?;
+            let (best, largest) = found.unwrap_or((size, size));
+            Some(Some((fitter(best, size), larger(largest, size))))
+        })
+        .flatten();
+    let mut best: Option<((u32, u32), IWICBitmapFrameDecode)> = None;
     let mut largest = (0, 0);
     // SAFETY: COM calls on a live decoder and its frames.
     unsafe {
-        for i in 0..decoder.GetFrameCount()? {
+        if listed.is_none() {
+            count = decoder.GetFrameCount()?;
+        }
+        for i in 0..count {
             // A damaged frame leaves the others to show.
             let Ok(frame) = decoder.GetFrame(i) else {
                 continue;
             };
-            let (mut w, mut h) = (0, 0);
-            if frame.GetSize(&mut w, &mut h).is_err() {
+            let mut size = (0, 0);
+            if frame.GetSize(&mut size.0, &mut size.1).is_err() {
                 continue;
             }
-            let side = w.max(h);
-            if side > largest.0.max(largest.1) {
-                largest = (w, h);
+            if let Some((wanted, largest)) = listed
+                && side(size) == side(wanted)
+            {
+                return Ok((frame, [size, largest]));
             }
+            // Only for an icon whose bytes and frames disagree.
+            largest = larger(largest, size);
             if best
                 .as_ref()
-                .is_none_or(|(best, _)| fits_better(side, *best, longest))
+                .is_none_or(|(best, _)| fits_better(side(size), side(*best), longest))
             {
-                best = Some((side, frame));
+                best = Some((size, frame));
             }
         }
-        let frame = match best {
-            Some((_, frame)) => frame,
-            None => decoder.GetFrame(0)?,
+        let (size, frame) = match best {
+            Some(best) => best,
+            None => {
+                let frame = decoder.GetFrame(0)?;
+                let mut size = (0, 0);
+                frame.GetSize(&mut size.0, &mut size.1)?;
+                (size, frame)
+            }
         };
-        Ok((frame, largest))
+        Ok((frame, [size, largest]))
     }
 }
 
@@ -650,14 +713,15 @@ fn decode_wic(bytes: &[u8], longest: u32) -> windows::core::Result<Picture> {
                 std::ptr::null(),
                 WICDecodeMetadataCacheOnDemand,
             )?;
-            let (frame, icon_size) = if is_icon(bytes) {
-                let (frame, size) = icon_frame(&decoder, longest)?;
-                (frame, Some(size))
+            let (frame, (raw_w, raw_h), icon_size) = if has_icon_sizes(bytes) {
+                let (frame, [size, largest]) = icon_frame(&decoder, bytes, longest)?;
+                (frame, size, Some(largest))
             } else {
-                (decoder.GetFrame(0)?, None)
+                let frame = decoder.GetFrame(0)?;
+                let (mut w, mut h) = (0, 0);
+                frame.GetSize(&mut w, &mut h)?;
+                (frame, (w, h), None)
             };
-            let (mut raw_w, mut raw_h) = (0, 0);
-            frame.GetSize(&mut raw_w, &mut raw_h)?;
             if raw_w == 0 || raw_h == 0 {
                 return Err(Error::new(E_FAIL, "empty image"));
             }
@@ -750,13 +814,15 @@ fn read_wic_size(bytes: &[u8]) -> Option<(u32, u32)> {
         let decoder = wic
             .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .ok()?;
-        let frame = if is_icon(bytes) {
-            icon_frame(&decoder, 0).ok()?.0
+        let (frame, (w, h)) = if has_icon_sizes(bytes) {
+            let (frame, [size, _]) = icon_frame(&decoder, bytes, 0).ok()?;
+            (frame, size)
         } else {
-            decoder.GetFrame(0).ok()?
+            let frame = decoder.GetFrame(0).ok()?;
+            let (mut w, mut h) = (0, 0);
+            frame.GetSize(&mut w, &mut h).ok()?;
+            (frame, (w, h))
         };
-        let (mut w, mut h) = (0, 0);
-        frame.GetSize(&mut w, &mut h).ok()?;
         // The HEIF extension reads the size of an image whose pixels need an
         // extension of their own, which may not be installed.
         if let Some(heif) = Heif::of(bytes)
@@ -3195,6 +3261,39 @@ mod tests {
                     assert_eq!(color, from as u8, "{label}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn an_icon_whose_directory_misleads_still_shows_the_image_that_fits() {
+        // The directory writes 512 as it does 256.
+        let large = icon_file(&[256, 512, 16].map(|side| (side, 32, icon_png(side))));
+        assert!(icon_sizes(&large).eq([256, 512, 16].map(|side| Some((side, side)))));
+        assert_eq!(info_size(&large), Some(Natural::Pixels(512, 512)));
+        for longest in [16, 256, 400] {
+            let picture = decoded(&large, longest).unwrap();
+            assert_eq!(picture.natural, Natural::Pixels(512, 512), "at {longest}");
+            assert_eq!(picture.frame.size(), (longest, longest));
+        }
+
+        // A size the image does not have, and an image that is damaged.
+        let sides = [16, 48, 32];
+        let icon = icon_file(&sides.map(|side| (side, 32, icon_png(side))));
+        let mut wrong = icon.clone();
+        wrong[6..8].copy_from_slice(&[200, 200]);
+        let mut damaged = icon.clone();
+        let first = 6 + 16 * sides.len();
+        damaged[first..first + 8].fill(0);
+        for (bytes, label) in [(&wrong, "wrong"), (&damaged, "damaged")] {
+            assert_eq!(icon_sizes(bytes).next(), Some(None), "{label}");
+            let picture = decoded(bytes, 32).unwrap();
+            assert_eq!(picture.natural, Natural::Pixels(48, 48), "{label}");
+            assert_eq!(picture.frame.pixels.data[2], 32, "{label}");
+        }
+
+        // Cut anywhere, it neither panics nor reads past the end.
+        for end in 0..icon.len() {
+            icon_sizes(&icon[..end]).for_each(drop);
         }
     }
 
