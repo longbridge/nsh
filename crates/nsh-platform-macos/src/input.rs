@@ -4946,7 +4946,7 @@ fn scroll_event(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32, time: f6
         return;
     }
     if !momentum.is_empty() {
-        return momentum_event(surface, momentum, time);
+        return momentum_event(surface, momentum, dx, dy, time);
     }
     if phase.is_empty() {
         if !precise {
@@ -5167,10 +5167,10 @@ fn stop_wheel(surface: &Rc<Surface>, wheel: &Wheel, time: f64) {
 }
 
 /// The system's momentum after a gesture, which goes to the gesture's
-/// view (each of the two of a diagonal one): the view glides as `NSScrollView` does from when it begins
-/// ([`crate::scroll::momentum_begin`]) until it ends, and its events move
-/// nothing.
-fn momentum_event(surface: &Rc<Surface>, phase: NSEventPhase, time: f64) {
+/// view (each of the two of a diagonal one): passes AppKit's native
+/// `momentumPhase` deltas straight through ([`crate::scroll::momentum_step`])
+/// and transitions into spring-back coasting when crossing a bouncing edge.
+fn momentum_event(surface: &Rc<Surface>, phase: NSEventPhase, dx: f32, dy: f32, time: f64) {
     let input = &surface.input;
     if input.momentum.borrow().is_empty() {
         return;
@@ -5186,10 +5186,15 @@ fn momentum_event(surface: &Rc<Surface>, phase: NSEventPhase, time: f64) {
             return;
         }
     }
+    if phase.intersects(NSEventPhase::Began | NSEventPhase::Changed) && (dx != 0.0 || dy != 0.0) {
+        let views = input.momentum.borrow().clone();
+        for view in views {
+            crate::scroll::momentum_step(surface, &view, dx, dy, time);
+        }
+    }
     if phase.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled) {
-        // `NSScrollView`'s glide ends with the momentum, whether it ran out
-        // or fingers touched the trackpad: fingers that rest there send
-        // nothing else.
+        // Stop native momentum when macOS says it ended or fingers touched
+        // the trackpad again.
         end_momentum(surface);
     }
 }

@@ -90,6 +90,8 @@ const WHEEL_IDLE: f64 = 150.0;
 /// After a trackpad gesture ends, the system's momentum begins within this
 /// long (ms), or there is none.
 const MOMENTUM_WAIT: f64 = 100.0;
+/// A system momentum stream with no events for this long (ms) settles cleanly.
+const SYSTEM_MOMENTUM_IDLE: f64 = 200.0;
 /// Duration of animated scrolls (ms).
 const ANIMATION: f64 = 300.0;
 /// Every spring back from past an edge is `NSScrollView`'s
@@ -245,6 +247,10 @@ enum Phase {
         lift: f64,
         speed: Offset,
     },
+    /// Native macOS momentum deltas driven directly by AppKit's
+    /// `momentumPhase` events ([`momentum_step`]); hands off to
+    /// [`Phase::Coast`] spring-back when crossing a bouncing edge.
+    SystemMomentum { last: f64, speed: Offset },
     /// Moving on without input from `start` (ms), each axis on its own
     /// ([`Motion`]), as `NSScrollView` does: a flick's glide, which goes past
     /// an edge it runs into on a view that bounces and springs back, or a
@@ -1232,9 +1238,9 @@ fn emit(surface: &Rc<Surface>, view: &NshView, kind: EventKind) {
 fn interrupt(surface: &Rc<Surface>, view: &NshView) {
     settle(surface, view);
     let ended = match phase(view) {
-        Phase::Coast { momentum: true, .. } | Phase::Animate { momentum: true, .. } => {
-            Some(EventKind::MomentumEnd)
-        }
+        Phase::Coast { momentum: true, .. }
+        | Phase::SystemMomentum { .. }
+        | Phase::Animate { momentum: true, .. } => Some(EventKind::MomentumEnd),
         Phase::Thumb { .. } | Phase::Wheel { gesture: true, .. } => Some(EventKind::ScrollDragEnd),
         _ => None,
     };
@@ -1246,6 +1252,7 @@ fn interrupt(surface: &Rc<Surface>, view: &NshView) {
 
 /// A trackpad event at `time` (ms, on the display link's clock) put the
 /// offset at `pos`: shown from the next frame on ([`Resampled`]).
+#[allow(dead_code)]
 fn feed(surface: &Rc<Surface>, view: &NshView, to: Offset, time: f64) {
     if !mapped(view) {
         return moved_to(surface, view, to);
@@ -1972,6 +1979,7 @@ fn deadline(view: &NshView) -> Option<f64> {
             ..
         } => (last + WHEEL_IDLE).max(glide.end()),
         Phase::AwaitMomentum { since, .. } => since + MOMENTUM_WAIT,
+        Phase::SystemMomentum { last, .. } => last + SYSTEM_MOMENTUM_IDLE,
         _ => return None,
     };
     // A millisecond past it: the frame there finds it ended whatever the
@@ -2148,6 +2156,11 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
         }
         Phase::AwaitMomentum { since, .. } if now - since > MOMENTUM_WAIT => {
             set_phase(view, Phase::Idle);
+            emit(surface, view, EventKind::ScrollEnd);
+        }
+        Phase::SystemMomentum { last, .. } if now - last > SYSTEM_MOMENTUM_IDLE => {
+            set_phase(view, Phase::Idle);
+            emit(surface, view, EventKind::MomentumEnd);
             emit(surface, view, EventKind::ScrollEnd);
         }
         // Nothing moves it: an offset past either end goes back.
@@ -3731,7 +3744,7 @@ pub(crate) fn stop_for_press(surface: &Rc<Surface>, view: &NshView) {
             glide,
             ..
         } => now(surface) < glide.end(),
-        Phase::Coast { momentum: true, .. } => {
+        Phase::Coast { momentum: true, .. } | Phase::SystemMomentum { .. } => {
             momentum_end(surface, view);
             return;
         }
@@ -4232,7 +4245,8 @@ pub(crate) fn wheel(
         },
     );
     if gesture {
-        feed(surface, view, pos, time);
+        // Direct 1:1 trackpad tracking without Resampled's interval + 2ms lag.
+        moved_to(surface, view, pos);
     } else if !smooth {
         moved_to(surface, view, pos);
     }
@@ -4295,48 +4309,138 @@ pub(crate) fn wheel_end(surface: &Rc<Surface>, view: &NshView, speed: Offset, ti
     release(surface, view, speed, snap);
 }
 
+/// Outcome of applying one native macOS `momentumPhase` delta.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MomentumOutcome {
+    Move { to: Offset, speed: Offset },
+    Bounce { to: Offset, x: Motion, y: Motion },
+    Clamp { to: Offset },
+}
+
+fn system_momentum_step(
+    p: Offset,
+    d: Offset,
+    prev_speed: Offset,
+    dt_ms: f32,
+    lims: (Offset, Offset),
+    bounces: bool,
+) -> MomentumOutcome {
+    let dt = dt_ms.clamp(1.0, 50.0);
+    let inst = Offset::new(d.x / dt, d.y / dt);
+    let next_speed = Offset::new(
+        prev_speed.x * 0.35 + inst.x * 0.65,
+        prev_speed.y * 0.35 + inst.y * 0.65,
+    );
+    let raw = p + d;
+    let (min, max) = (
+        lims.0,
+        Offset::new(lims.1.x.max(lims.0.x), lims.1.y.max(lims.0.y)),
+    );
+    let cross_x = (d.x < 0.0 && raw.x < min.x) || (d.x > 0.0 && raw.x > max.x);
+    let cross_y = (d.y < 0.0 && raw.y < min.y) || (d.y > 0.0 && raw.y > max.y);
+    if !cross_x && !cross_y {
+        return MomentumOutcome::Move {
+            to: raw,
+            speed: next_speed,
+        };
+    }
+    let clamped = clamp(raw, (min, max));
+    if !bounces {
+        return MomentumOutcome::Clamp { to: clamped };
+    }
+    let axis_motion = |crossed: bool, edge: f32, speed: f32| {
+        if crossed {
+            Motion::spring(edge, 0.0, speed * BOUNCE_SPEED, 0.0)
+        } else {
+            Motion::Still(edge)
+        }
+    };
+    MomentumOutcome::Bounce {
+        to: clamped,
+        x: axis_motion(cross_x, clamped.x, next_speed.x),
+        y: axis_motion(cross_y, clamped.y, next_speed.y),
+    }
+}
+
 /// The system's momentum after a trackpad gesture began on `view`: whether
-/// the view takes it. The system's momentum begins once fingers lift
-/// moving, and the glide `NSScrollView` makes of the flick begins with it:
-/// from where the fingers left the content as the frames showed them
-/// there, at their speed when they lifted ([`GestureSpeed`]), on AppKit's
-/// curve ([`glide_at`]); the momentum's own events go unused. A view that
-/// springs back or snaps instead does not take it; one gliding back in
-/// from past an edge ([`release`]) does, unchanged.
+/// the view takes it. Uses AppKit's native `momentumPhase` deltas directly
+/// ([`Phase::SystemMomentum`]) so trackpad flick distance and deceleration
+/// match macOS / Safari / Chrome. A view that springs back or snaps instead
+/// does not take it; one gliding back in from past an edge ([`release`])
+/// does, unchanged.
 pub(crate) fn momentum_begin(surface: &Rc<Surface>, view: &NshView) -> bool {
     match phase(view) {
-        Phase::AwaitMomentum { lift, speed, .. } => {
-            let (from, delay) = {
-                let state = view.state();
-                let Some(s) = &state.scroll else { return false };
-                (
-                    goal(s),
-                    s.live.resampled.as_ref().map_or(0.0, Resampled::delay),
-                )
-            };
-            let glide = |from: f32, speed: f32| {
-                if speed == 0.0 {
-                    Motion::Still(from)
-                } else {
-                    Motion::Glide { from, speed }
-                }
-            };
+        Phase::AwaitMomentum { speed, .. } => {
             set_phase(
                 view,
-                Phase::Coast {
-                    // A momentum later than that starts it where it shows.
-                    start: (lift + delay).max(now(surface)),
-                    x: glide(from.x, speed.x),
-                    y: glide(from.y, speed.y),
-                    momentum: true,
+                Phase::SystemMomentum {
+                    last: now(surface),
+                    speed,
                 },
             );
             emit(surface, view, EventKind::MomentumStart);
             ensure_ticking(surface, view);
             true
         }
-        Phase::Coast { momentum: true, .. } => true,
+        Phase::SystemMomentum { .. } | Phase::Coast { momentum: true, .. } => true,
         _ => false,
+    }
+}
+
+/// Applies one native macOS `momentumPhase` scroll delta directly. If momentum
+/// crosses an edge on a bouncing view, hands off to [`Phase::Coast`]
+/// spring-back.
+pub(crate) fn momentum_step(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32, _time: f64) {
+    if !enabled(view) {
+        return;
+    }
+    let Phase::SystemMomentum { last, speed } = phase(view) else {
+        return;
+    };
+    let at = now(surface);
+    let outcome = {
+        let state = view.state();
+        let Some(s) = &state.scroll else { return };
+        let d = wheel_delta(s, dx, dy);
+        system_momentum_step(
+            pos(s),
+            d,
+            speed,
+            (at - last) as f32,
+            limits(&state),
+            s.behavior.bounces,
+        )
+    };
+    match outcome {
+        MomentumOutcome::Move { to, speed } => {
+            set_phase(view, Phase::SystemMomentum { last: at, speed });
+            moved_to(surface, view, to);
+            ensure_ticking(surface, view);
+        }
+        MomentumOutcome::Clamp { to } => {
+            set_phase(
+                view,
+                Phase::SystemMomentum {
+                    last: at,
+                    speed: Offset::default(),
+                },
+            );
+            moved_to(surface, view, to);
+            ensure_ticking(surface, view);
+        }
+        MomentumOutcome::Bounce { to, x, y } => {
+            set_phase(
+                view,
+                Phase::Coast {
+                    start: at,
+                    x,
+                    y,
+                    momentum: true,
+                },
+            );
+            moved_to(surface, view, to);
+            ensure_ticking(surface, view);
+        }
     }
 }
 
@@ -4346,6 +4450,13 @@ pub(crate) fn momentum_begin(surface: &Rc<Surface>, view: &NshView) -> bool {
 /// edge it ran into goes on and ends by itself ([`tick`] sends the events
 /// then).
 pub(crate) fn momentum_end(surface: &Rc<Surface>, view: &NshView) {
+    if matches!(phase(view), Phase::SystemMomentum { .. }) {
+        settle(surface, view);
+        set_phase(view, Phase::Idle);
+        emit(surface, view, EventKind::MomentumEnd);
+        emit(surface, view, EventKind::ScrollEnd);
+        return;
+    }
     let Phase::Coast {
         start,
         x,
@@ -5601,5 +5712,49 @@ mod tests {
             stops_of(&s, (200.0, 50.0)),
             [(0.0, 0.0), (1.0, 0.05), (1.0, 0.8), (1.0, 1.0)],
         );
+    }
+
+    #[test]
+    fn system_momentum_moves_inside_and_springs_or_clamps_at_edges() {
+        let lims = (Offset::new(0.0, 0.0), Offset::new(0.0, 1000.0));
+        match system_momentum_step(
+            Offset::new(0.0, 100.0),
+            Offset::new(0.0, 24.0),
+            Offset::new(0.0, 2.0),
+            8.0,
+            lims,
+            true,
+        ) {
+            MomentumOutcome::Move { to, speed } => {
+                assert_eq!(to, Offset::new(0.0, 124.0));
+                assert!((speed.y - (2.0 * 0.35 + 3.0 * 0.65)).abs() < 1e-4);
+            }
+            other => panic!("expected Move, got {other:?}"),
+        }
+        match system_momentum_step(
+            Offset::new(0.0, 990.0),
+            Offset::new(0.0, 30.0),
+            Offset::new(0.0, 3.0),
+            10.0,
+            lims,
+            true,
+        ) {
+            MomentumOutcome::Bounce { to, y, .. } => {
+                assert_eq!(to, Offset::new(0.0, 1000.0));
+                assert!(matches!(y, Motion::Spring { edge: 1000.0, .. }));
+            }
+            other => panic!("expected Bounce, got {other:?}"),
+        }
+        match system_momentum_step(
+            Offset::new(0.0, 990.0),
+            Offset::new(0.0, 30.0),
+            Offset::new(0.0, 3.0),
+            10.0,
+            lims,
+            false,
+        ) {
+            MomentumOutcome::Clamp { to } => assert_eq!(to, Offset::new(0.0, 1000.0)),
+            other => panic!("expected Clamp, got {other:?}"),
+        }
     }
 }
