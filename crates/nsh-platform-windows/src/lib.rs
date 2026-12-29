@@ -61,6 +61,7 @@ mod navigation;
 mod network;
 mod notifications;
 mod picker;
+mod png;
 mod popup;
 mod presence;
 mod presenting;

@@ -4154,6 +4154,7 @@ version = "0.11.1"
 dependencies = [
  "cc",
  "crossbeam-channel",
+ "flate2",
  "image",
  "log",
  "nsh-base",

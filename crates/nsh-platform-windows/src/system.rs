@@ -5127,6 +5127,9 @@ impl ClipboardPicture {
         match self {
             ClipboardPicture::Encoded(file) => Some(file),
             ClipboardPicture::Bitmap(dib) => {
+                if let Some(png) = screen_pixels(&dib).and_then(crate::png::encode) {
+                    return Some(png);
+                }
                 let bmp = bmp_file(&dib)?;
                 drop(dib);
                 Some(bmp_to_png(&bmp).unwrap_or(bmp))
@@ -5174,6 +5177,34 @@ pub(crate) fn bmp_file(dib: &[u8]) -> Option<Vec<u8>> {
     file.extend_from_slice(&header);
     file.extend_from_slice(dib);
     Some(file)
+}
+
+/// The pixels of `dib` as they are, when they are the screen's own: 4 bytes
+/// each, the last unused, as `PrtScn` and the screenshot tools leave them.
+/// Others (`None`: palettes, 24 bits, masks of another order, transparency)
+/// are WIC's to read ([`bmp_to_png`]).
+fn screen_pixels(dib: &[u8]) -> Option<crate::png::Pixels<'_>> {
+    let u32_at = |i: usize| Some(u32::from_le_bytes(dib.get(i..i + 4)?.try_into().ok()?));
+    // A `BITMAPINFOHEADER`: the later ones can say that there is an alpha.
+    if u32_at(0)? != 40 || dib.get(14..16)? != [32, 0] {
+        return None;
+    }
+    match u32_at(16)? {
+        // `BI_RGB`, or `BI_BITFIELDS` with the masks of the same order.
+        0 => {}
+        3 if (u32_at(40)?, u32_at(44)?, u32_at(48)?) == (0xFF_0000, 0xFF00, 0xFF) => {}
+        _ => return None,
+    }
+    let width = u32_at(4)?;
+    let height = i32::from_le_bytes(dib.get(8..12)?.try_into().ok()?);
+    dib_buffer_layout(width, height.unsigned_abs())?;
+    let offset = u32::from_le_bytes(bmp_header(dib)?[10..].try_into().ok()?);
+    Some(crate::png::Pixels {
+        bytes: dib.get((offset as usize).checked_sub(14)?..)?,
+        width: width as usize,
+        height: height.unsigned_abs() as usize,
+        bottom_up: height > 0,
+    })
 }
 
 /// The header of a BMP file of `dib`, which says where the pixels start;
@@ -5450,6 +5481,42 @@ mod tests {
         .expect("select valid encoded image");
         // Its bytes as they are.
         assert_eq!(picked.into_png().as_deref(), Some(&gif[..]));
+    }
+
+    /// A screenshot's pixels are compressed as they are, with no WIC in
+    /// between: the same picture as WIC reads. Other bitmaps are left to it.
+    #[test]
+    fn a_screenshots_pixels_are_those_wic_reads() {
+        let (w, h) = (37i32, 21i32);
+        let bitmap = |height: i32, compression: u32, masks: &[u32]| {
+            let mut dib = Vec::new();
+            write_dib_header(&mut dib, w, height, (w * h * 4) as u32);
+            dib[16..20].copy_from_slice(&compression.to_le_bytes());
+            dib.extend(masks.iter().flat_map(|mask| mask.to_le_bytes()));
+            dib.extend((0..w * h * 4).map(|i| (i * 7 + i / 148) as u8));
+            dib
+        };
+        let same = [0xFF_0000, 0xFF00, 0xFF];
+        for dib in [bitmap(h, 0, &[]), bitmap(-h, 0, &[]), bitmap(h, 3, &same)] {
+            assert!(screen_pixels(&dib).is_some());
+            let wic = bmp_to_png(&bmp_file(&dib).unwrap()).expect("WIC's");
+            let ours = ClipboardPicture::Bitmap(dib).into_png().expect("ours");
+            let read = |png: &[u8]| image::load_from_memory(png).unwrap().into_rgba8();
+            assert_eq!(read(&ours), read(&wic));
+        }
+        // Red and blue the other way round, 24 bits, a later header, and
+        // fewer pixels than the size says.
+        assert!(screen_pixels(&bitmap(h, 3, &[0xFF, 0xFF00, 0xFF_0000])).is_none());
+        let mut other = bitmap(h, 0, &[]);
+        other[14] = 24;
+        assert!(screen_pixels(&other).is_none());
+        let mut later = vec![0; 124];
+        later[0] = 124;
+        later[4..20].copy_from_slice(&bitmap(h, 0, &[])[4..20]);
+        assert!(screen_pixels(&later).is_none());
+        let mut short = bitmap(h, 0, &[]);
+        short.pop();
+        assert!(screen_pixels(&short).and_then(crate::png::encode).is_none());
     }
 
     /// What `Clipboard.readImage` of a 4K screenshot costs, and how much of
