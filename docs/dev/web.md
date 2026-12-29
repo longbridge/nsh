@@ -1154,7 +1154,10 @@ browsers' touches into what phones report:
   transferred MessagePort. Install this host before loading the player. The last layer's removal, stop,
   navigation or frame removal releases the host's size, focus, inert state and scroll lock. The host gives the
   iframe the focus only when it does not have it: in Chrome, `focus()` on an iframe of another origin that has it
-  already takes it from the view inside, such as the alert's button (`click-browser.test.mjs`). A host that
+  already takes it from the view inside, such as the alert's button (`click-browser.test.mjs`). Lifting the iframe
+  and putting it back also stops Chrome drawing its page for a moment, and a page of another origin that lays out just
+  then loses its focus: the player gives it back, unheard by the app, once the page is
+  drawn (`keepUndrawnFocus`). A host that
   itself crosses another origin needs that outer embedder's cooperation; it cannot bypass that boundary.
   `Sheet` uses a web modal root around its existing overlays, with its own animation and close lifecycle.
   The documentation player enables viewport dialogs, so the website's iframe demos use this path.

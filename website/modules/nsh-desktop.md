@@ -500,6 +500,10 @@ the system ending the app (the user logging out, the machine shutting down) runs
 applies to standalone apps on macOS, Windows and Linux; a GPUI app that owns the window gets the request as
 `CloseRequest::Quit`.
 
+On macOS, a script that asks the app to quit (`osascript -e 'quit app "Notes"'`) waits for the app's answer as well. It
+succeeds once the app quits, and reports that the user canceled when the app calls `Application.cancelQuitRequest()` or
+has not answered after 110 seconds.
+
 Standalone macOS, Windows and Linux apps can include the system's requests in the same confirmation:
 
 ```tsx

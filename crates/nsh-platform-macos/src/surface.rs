@@ -2372,6 +2372,34 @@ mod tests {
         Surface::detached_for_tests(mtm, Environment::default())
     }
 
+    /// A view that only says its direction (`MountItem::Directions`) stays a
+    /// leaf, as one that says nothing does.
+    #[test]
+    fn a_direction_leaves_a_view_a_leaf() {
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        let mut items = Vec::new();
+        for (id, parent) in [(10, nsh_core::ROOT_ID), (11, 10)] {
+            items.push(MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            });
+            items.push(MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+        }
+        surface.apply(&MountBatch { items });
+        let view = surface.mounter.borrow().views[&11].clone();
+        for rtl in [Some(true), Some(false), None] {
+            let items = vec![MountItem::Directions(vec![(11, rtl, false)])];
+            surface.apply(&MountBatch { items });
+            assert_eq!(view.state().right_to_left, rtl);
+            assert!(view.is_leaf_layer());
+        }
+    }
+
     fn hide_bound_view(surface: &Rc<Surface>) {
         surface.apply(&MountBatch {
             items: vec![
