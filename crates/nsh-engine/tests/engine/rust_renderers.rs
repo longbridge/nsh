@@ -265,3 +265,73 @@ fn a_lists_rows_drawn_by_the_app_show_in_a_view_sized_by_them() {
         "the scroll view: {scroll}, the rows: {rows}"
     );
 }
+
+const REUSE_APP: &str = r#"import { cleanup, mount, signal, Text, View } from "nsh";
+import { Shelf } from "test/renders";
+
+const items = signal(["a:First"]);
+let cleaned = 0;
+let nextLocal = 0;
+
+setTimeout(() => items.set(["a:Second"]), 120);
+setTimeout(() => items.set(["a:Third"]), 240);
+
+mount(() => (
+  <Shelf
+    items={items()}
+    renderItem={(label) => {
+      const local = signal(0);
+      if (label === "First") local.set(99);
+      const seenLocal = local();
+      const id = ++nextLocal;
+      cleanup(() => {
+        cleaned += 1;
+      });
+      return (
+        <View class="p-1">
+          <Text>{`${label} c=${cleaned} l=${seenLocal} n=${id}`}</Text>
+        </View>
+      );
+    }}
+  />
+));
+"#;
+
+#[test]
+fn updating_a_render_slot_reuses_its_plain_views_and_disposes_previous_roots() {
+    let (_engine, rx) = crate::rust_classes::start(REUSE_APP, vec![registry()]);
+    let first = until_text(&rx, "First c=0 l=99 n=1");
+    assert!(
+        first.iter().flat_map(|b| &b.items).any(
+            |i| matches!(i, MountItem::Text { text, .. } if text.text == "First c=0 l=99 n=1")
+        )
+    );
+
+    // Render #2 arms prop tracking (so it creates tracked views and deletes
+    // the untracked Render #1 views) after running Render #1's cleanup.
+    let second = until_text(&rx, "Second c=1 l=0 n=2");
+    assert!(
+        second.iter().flat_map(|b| &b.items).any(
+            |i| matches!(i, MountItem::Text { text, .. } if text.text == "Second c=1 l=0 n=2")
+        ),
+        "second render should run after first cleanup with fresh signal state"
+    );
+
+    // Render #3 recycles Render #2's tracked plain views with 0 Create/Delete.
+    let third = until_text(&rx, "Third c=2 l=0 n=3");
+    let items: Vec<_> = third.iter().flat_map(|b| &b.items).collect();
+    assert!(
+        items
+            .iter()
+            .any(|i| matches!(i, MountItem::Text { text, .. } if text.text == "Third c=2 l=0 n=3")),
+        "third render should run after second cleanup with fresh signal state: {items:?}"
+    );
+    assert!(
+        !items.iter().any(|i| matches!(i, MountItem::Create { .. })),
+        "re-rendering a tracked key of the same shape must not create views: {items:?}"
+    );
+    assert!(
+        !items.iter().any(|i| matches!(i, MountItem::Delete { .. })),
+        "re-rendering a tracked key of the same shape must not delete views: {items:?}"
+    );
+}

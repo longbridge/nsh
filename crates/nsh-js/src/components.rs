@@ -66,10 +66,6 @@ pub(crate) struct Components {
     /// `(read) => props` reading the latest value of signal `read`, made
     /// the first time a component's function renders (owned).
     props_of: Cell<Option<JsValue>>,
-    /// `(read) => () => f(v)` for the `[f, v]` signal `read` holds, the
-    /// content of a prop's render ([`Renders::render`]), made the first
-    /// time (owned).
-    call_of: Cell<Option<JsValue>>,
     /// The props each component's effect reads ([`props_run`]), by spec
     /// index, made the first time it runs: its own value and renderer
     /// props and the host props it does not declare, with their names'
@@ -135,10 +131,6 @@ impl Components {
             }
         }
         if let Some(f) = self.props_of.take() {
-            // SAFETY: as above.
-            unsafe { qjs::JS_FreeValue(raw, f) };
-        }
-        if let Some(f) = self.call_of.take() {
             // SAFETY: as above.
             unsafe { qjs::JS_FreeValue(raw, f) };
         }
@@ -764,38 +756,39 @@ fn props_of(cx: *mut JsContext) -> Result<JsValue, JsValue> {
     Ok(f)
 }
 
-/// `(read) => () => f(v)`: a reactive child calling, untracked, the
-/// function `f` of the `[f, v]` signal `read` holds with value `v`, its
-/// content made again each time the signal changes.
-fn call_of(cx: *mut JsContext) -> Result<JsValue, JsValue> {
-    let state = components(cx);
-    if let Some(made) = state.call_of.get() {
-        return Ok(made);
+/// Calls a render prop's function `f` with `value` (spread when `spread` is
+/// true, for `InContext` renderers).
+fn call_render_fn(
+    cx: *mut JsContext,
+    f: JsValue,
+    value: JsValue,
+    spread: bool,
+) -> Result<Owned, JsValue> {
+    if !spread {
+        return crate::web::js::call(cx, f, UNDEFINED, &[value])
+            .map(|v| Owned(cx, v.take()))
+            .map_err(|_| qjs::JS_EXCEPTION);
     }
-    const SOURCE: &str = "(untrack) => (read) => () => { const [f, v, s] = read(); return untrack(() => s ? f(...v) : f(v)); }\0";
-    // SAFETY: a NUL-terminated script evaluated in the context.
-    let make = Owned(cx, unsafe {
-        qjs::JS_Eval(
-            cx,
-            SOURCE.as_ptr().cast(),
-            (SOURCE.len() - 1) as _,
-            c"<nsh:call>".as_ptr(),
-            qjs::JS_EVAL_TYPE_GLOBAL as c_int,
-        )
-    });
-    // SAFETY: an inline tag check.
-    if unsafe { qjs::JS_IsException(make.1) } {
+    let Some(len) = dom::checked_len(cx, value) else {
         return Err(qjs::JS_EXCEPTION);
+    };
+    let mut kept = Vec::with_capacity(len as usize);
+    let mut raw = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        // SAFETY: reads of a live array.
+        let item = unsafe { qjs::JS_GetPropertyUint32(cx, value, i) };
+        // SAFETY: inline tag check.
+        if unsafe { qjs::JS_IsException(item) } {
+            return Err(item);
+        }
+        raw.push(item);
+        kept.push(Owned(cx, item));
     }
-    let untrack = Owned(
-        cx,
-        reactive::new_function(cx, c"untrack", reactive::untrack, 1),
-    );
-    let f = crate::web::js::call(cx, make.1, UNDEFINED, &[untrack.1])
-        .map(|v| v.take())
-        .map_err(|_| qjs::JS_EXCEPTION)?;
-    state.call_of.set(Some(f));
-    Ok(f)
+    let r = crate::web::js::call(cx, f, UNDEFINED, &raw)
+        .map(|v| Owned(cx, v.take()))
+        .map_err(|_| qjs::JS_EXCEPTION);
+    drop(kept);
+    r
 }
 
 /// Whether a popup is open, as its `openChange` says; `None` for any other
@@ -2017,9 +2010,8 @@ unsafe extern "C" fn on_native_event(
 // --- Render functions ----------------------------------------------------------------
 
 /// A component's render functions: its props, what they rendered by
-/// (prop, key) (`[holder, root, signal]`, the signal holding the function
-/// and the value its content was made of), its host and the owner it was
-/// rendered under (what is rendered sees its context).
+/// (prop, key) (`[holder, root, inline, tracked]`), its host and the owner it
+/// was rendered under (what is rendered sees its context).
 struct Renders {
     props: JsValue,
     renders: JsValue,
@@ -2030,10 +2022,11 @@ struct Renders {
 impl Renders {
     /// `{ prop, key, value }`: the app's function renders `value` for
     /// (prop, key). The first time, into a new holder inserted into the
-    /// host; after that, into the same holder: what the function made for
-    /// the last value goes, and it is called again with this one. A
-    /// component placing one key per view it reuses (a table's cell
-    /// showing another row) keeps one holder per view.
+    /// host with zero prop-tracking overhead; the second time, clearing the
+    /// first render's children and tracking plain views so a third or later
+    /// render recycles stateless plain views in place. The previous render's
+    /// reactive root is disposed before calling the function so cleanups run
+    /// and no signal or effect leaks across values.
     fn render(&self, ctx: *mut JsContext, data: JsValue) -> Result<(), JsValue> {
         let (Some(prop), Some(key)) = (
             string_arg(ctx, Owned(ctx, get(ctx, data, "prop")).1),
@@ -2054,45 +2047,123 @@ impl Renders {
             return Ok(());
         }
         let value = Owned(ctx, get(ctx, data, "value"));
-        let spread = Owned(ctx, get(ctx, data, "spread"));
+        let spread_val = Owned(ctx, get(ctx, data, "spread"));
         let inline_val = Owned(ctx, get(ctx, data, "inline"));
-        // SAFETY: `inline_val` is a live JS value.
+        // SAFETY: `spread_val` and `inline_val` are live JS values.
+        let spread = unsafe { qjs::JS_ToBool(ctx, spread_val.1) } > 0;
         let inline = unsafe { qjs::JS_ToBool(ctx, inline_val.1) } > 0;
-        // The function as the prop holds it now, with the value (and
-        // whether the value is its arguments: an `InContext`'s).
-        let call = Owned(
-            ctx,
-            crate::web::js::new_array(
-                ctx,
-                vec![
-                    V::dup(ctx, f.1),
-                    V::dup(ctx, value.1),
-                    V::dup(ctx, spread.1),
-                ],
-            )
-            .map_err(|_| qjs::JS_EXCEPTION)?
-            .take(),
-        );
         let slot = format!("{prop}\u{1f}{key}");
         let entry = Owned(ctx, get(ctx, self.renders, &slot));
         // SAFETY: a live value.
         if unsafe { qjs::JS_IsObject(entry.1) } {
-            // SAFETY: an entry made below; item 2 is the signal and item 3 is `inline`.
-            let was_inline = unsafe {
-                let prev = Owned(ctx, qjs::JS_GetPropertyUint32(ctx, entry.1, 3));
-                qjs::JS_ToBool(ctx, prev.1) > 0
+            // SAFETY: an entry made below: `[holder, root, inline, tracked]`.
+            let (was_inline, tracked) = unsafe {
+                let prev_inline = Owned(ctx, qjs::JS_GetPropertyUint32(ctx, entry.1, 2));
+                let prev_tracked = Owned(ctx, qjs::JS_GetPropertyUint32(ctx, entry.1, 3));
+                (
+                    qjs::JS_ToBool(ctx, prev_inline.1) > 0,
+                    qjs::JS_ToBool(ctx, prev_tracked.1) > 0,
+                )
             };
             if was_inline == inline {
-                // SAFETY: an entry made below; the signal is its third item.
-                let signal = Owned(ctx, unsafe { qjs::JS_GetPropertyUint32(ctx, entry.1, 2) });
-                reactive::set_signal(ctx, signal.1, call.take());
-                // A throw in the content's effect is the render's error.
-                let r = reactive::finish_value(ctx, UNDEFINED);
-                // SAFETY: an inline tag check.
-                return if unsafe { qjs::JS_IsException(r) } {
-                    Err(r)
+                // SAFETY: reads of `[holder, root, inline, tracked]`.
+                let (holder, old_root) = unsafe {
+                    let h = Owned(ctx, qjs::JS_GetPropertyUint32(ctx, entry.1, 0));
+                    let r = Owned(ctx, qjs::JS_GetPropertyUint32(ctx, entry.1, 1));
+                    let mut n = 0f64;
+                    qjs::JS_ToFloat64(ctx, &mut n, r.1);
+                    (h, n as u32)
+                };
+                // Dispose the previous value's reactive root before calling `f`
+                // so cleanups run and no signal or effect leaks across values.
+                // Clear the stored owner slot immediately so an error in
+                // `clear_children` or `begin_recycle` cannot leave a stale
+                // owner id to be disposed again on the next render.
+                reactive::dispose_owner(ctx, old_root);
+                // SAFETY: `entry` is the live slot array.
+                unsafe {
+                    qjs::JS_SetPropertyUint32(
+                        ctx,
+                        entry.1,
+                        1,
+                        qjs::JS_NewFloat64(f64::from(reactive::NONE_OWNER)),
+                    );
+                }
+                if !tracked {
+                    // Render #2: clear Render #1's untracked children cleanly
+                    // (leaving externally held elements untouched) and enable
+                    // prop tracking for Render #3+.
+                    dom::clear_children(ctx, holder.1)?;
+                    dom::enter_render_slot(ctx);
                 } else {
-                    Ok(())
+                    dom::begin_recycle(ctx, holder.1)?;
+                }
+                let (new_root, (root_handle, ran)) = reactive::untracked_with(ctx, || {
+                    reactive::with_root_under(ctx, self.owner, || {
+                        let handle = reactive::owner_handle(ctx);
+                        let r = call_render_fn(ctx, f.1, value.1, spread).and_then(|content| {
+                            dom::insert_value_at(ctx, holder.1, content.1, None)
+                        });
+                        (handle, r)
+                    })
+                });
+                if !tracked {
+                    dom::leave_render_slot(ctx);
+                }
+                return match ran {
+                    Ok(()) => {
+                        // SAFETY: `entry` is the live slot array.
+                        unsafe {
+                            qjs::JS_SetPropertyUint32(
+                                ctx,
+                                entry.1,
+                                1,
+                                qjs::JS_NewFloat64(f64::from(new_root)),
+                            );
+                            if !tracked {
+                                qjs::JS_SetPropertyUint32(ctx, entry.1, 3, qjs::JS_TRUE);
+                            }
+                        }
+                        if tracked {
+                            dom::end_recycle(ctx)?;
+                        }
+                        let r = reactive::finish_value(ctx, UNDEFINED);
+                        // SAFETY: an inline tag check.
+                        if unsafe { qjs::JS_IsException(r) } {
+                            Err(r)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Err(_) => {
+                        // Capture the error boundary BEFORE disposing `new_root`,
+                        // otherwise `boundary_of` sees a dead owner.
+                        // SAFETY: take the pending exception so cleanups run
+                        // cleanly, and mark the slot's root disposed.
+                        let exc = unsafe {
+                            qjs::JS_SetPropertyUint32(
+                                ctx,
+                                entry.1,
+                                1,
+                                qjs::JS_NewFloat64(f64::from(reactive::NONE_OWNER)),
+                            );
+                            qjs::JS_GetException(ctx)
+                        };
+                        let boundary = reactive::boundary_of(ctx, root_handle);
+                        reactive::dispose_owner(ctx, new_root);
+                        if tracked {
+                            let _ = dom::abort_recycle(ctx);
+                        } else {
+                            let _ = dom::clear_children(ctx, holder.1);
+                        }
+                        // SAFETY: restore the owned exception.
+                        unsafe { qjs::JS_Throw(ctx, exc) };
+                        if boundary.is_some_and(|b| reactive::catch_pending_in(ctx, b)) {
+                            Ok(())
+                        } else {
+                            Err(qjs::JS_EXCEPTION)
+                        }
+                    }
                 };
             }
             drop(entry);
@@ -2102,33 +2173,40 @@ impl Renders {
                 dom::remove_node(ctx, node.1, old_holder.1)?;
             }
         }
-        let signal = Owned(ctx, reactive::new_signal(ctx, call.1));
-        let call_of = call_of(ctx)?;
         let holder_tag = if inline {
             nsh_core::Tag::Text
         } else {
             nsh_core::Tag::View
         };
-        let (root, made) = reactive::untracked_with(ctx, || {
-            reactive::with_root_under(ctx, self.owner, || -> Result<Owned, JsValue> {
-                let holder = Owned(ctx, dom::create_element(ctx, holder_tag)?);
-                let name = Owned(ctx, new_string(ctx, &slot));
-                dom::set_prop_value(ctx, holder.1, "componentRender", name.1)?;
-                let content = Owned(
-                    ctx,
-                    crate::web::js::call(ctx, call_of, UNDEFINED, &[signal.1])
-                        .map(|v| v.take())
-                        .map_err(|_| qjs::JS_EXCEPTION)?,
-                );
-                dom::insert_value_at(ctx, holder.1, content.1, None)?;
-                Ok(holder)
+        let (root, (root_handle, made)) = reactive::untracked_with(ctx, || {
+            reactive::with_root_under(ctx, self.owner, || {
+                let handle = reactive::owner_handle(ctx);
+                let r = (|| -> Result<Owned, JsValue> {
+                    let holder = Owned(ctx, dom::create_element(ctx, holder_tag)?);
+                    let name = Owned(ctx, new_string(ctx, &slot));
+                    dom::set_prop_value(ctx, holder.1, "componentRender", name.1)?;
+                    let content = call_render_fn(ctx, f.1, value.1, spread)?;
+                    dom::insert_value_at(ctx, holder.1, content.1, None)?;
+                    Ok(holder)
+                })();
+                (handle, r)
             })
         });
         let holder = match made {
             Ok(holder) => holder,
-            Err(e) => {
+            Err(_) => {
+                // Capture the error boundary BEFORE disposing `root`.
+                // SAFETY: keep the thrown value across cleanups.
+                let exc = unsafe { qjs::JS_GetException(ctx) };
+                let boundary = reactive::boundary_of(ctx, root_handle);
                 reactive::dispose_owner(ctx, root);
-                return Err(e);
+                // SAFETY: restore the owned exception.
+                unsafe { qjs::JS_Throw(ctx, exc) };
+                return if boundary.is_some_and(|b| reactive::catch_pending_in(ctx, b)) {
+                    Ok(())
+                } else {
+                    Err(qjs::JS_EXCEPTION)
+                };
             }
         };
         let node = Owned(ctx, dom::node_value(ctx, self.host));
@@ -2138,8 +2216,8 @@ impl Renders {
             vec![
                 V::dup(ctx, holder.1),
                 V::num(f64::from(root)),
-                V::dup(ctx, signal.1),
                 V::bool(inline),
+                V::bool(false),
             ],
         )
         .map_err(|_| qjs::JS_EXCEPTION)?;
@@ -2149,7 +2227,13 @@ impl Renders {
             qjs::JS_SetProperty(ctx, self.renders, atom, entry.take());
             qjs::JS_FreeAtom(ctx, atom);
         }
-        Ok(())
+        let r = reactive::finish_value(ctx, UNDEFINED);
+        // SAFETY: an inline tag check.
+        if unsafe { qjs::JS_IsException(r) } {
+            Err(r)
+        } else {
+            Ok(())
+        }
     }
 
     /// `{ prop, key }`: what was rendered for (prop, key) goes.

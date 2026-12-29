@@ -4,6 +4,34 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Reuse plain views in render props and `DataTable` custom cells (`nsh-base` `data_table/view.rs`, `nsh-core`
+`element/renderer.rs`, `nsh-js` `{components,dom,host,reactive,touch}.rs`, 2026-12-29, Windows x86-64, against
+`80135837e`). `DataTable` custom cell slots keep their mounted branch and last render only for the single spare row or
+scrolling column slot immediately past the active window (`Slots::is_spare`, invalidated when `renderCell` changes),
+and `$render` (`Renders::render`) leaves Render #1 untracked (zero first-mount overhead), arms prop tracking on
+Render #2 (one-time re-render of each slot), and recycles unreferenced stateless plain views (`View`, `Text`), raw
+text nodes and intact static templates from Render #3 onward (`dom::RecyclePool`, finalizer-driven harvesting,
+`recycle_flags: u8` packed into existing `NodeData` padding with side-table `recycle_meta`).
+
+`nsh test --trace` on a 1,200 × 600 `DataTable` of 10 × 120 pt columns and 400 rows (`rowHeight={44}`), scrolled
+9,000 pt vertically from row 0 (`app.scroll("id:table", 9000)`, 900 frames at 10 pt; medians of seven alternating pairs).
+The remaining `Create` / `Delete` items after the fix are the 155 / 255 top-overscan fill plus the one-time Render #2
+arming pass (220 views for `custom`, 660 for `badge`), with zero `Create`, `Insert`, `Remove` or `Delete` thereafter:
+
+| Cell | Release commit total, before | After | Debug commit total, before | After | `Create`, before → after | `Delete`, before → after | Peak working set (release), before → after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `renderCell={(c) => <Text>{c.text}</Text>}` (#8374) | 65.63 ms | 47.73 ms (−27.3%) | 382.01 ms | 299.27 ms (−21.7%) | 4,155 → 375 | 4,000 → 220 | 44,700 → 43,568 KB (−2.5%) |
+| `renderCell` badge (`<View>` + dot `<View>` + `<Text>`) | 81.84 ms | 56.51 ms (−31.0%) | 535.63 ms | 353.70 ms (−34.0%) | 8,255 → 915 | 8,000 → 660 | 46,728 → 44,944 KB (−3.8%) |
+| Native cell text (no `renderCell`, control) | 19.82 ms | 20.05 ms (+1.2%) | 230.08 ms | 229.58 ms (−0.2%) | 105 → 105 | 0 → 0 | 42,576 → 42,408 KB (−0.4%) |
+
+Native text control mount items are identical (`14,174 → 14,174`, `ViewProps 55 → 55`, `0 → 0` JS ops). First-mount
+parity (release, medians of seven alternating pairs, identical op / mount-item / node counts; `main` vs `main` timing
+noise −2.3% / −2.0%):
+
+- 41-view `DataTable` custom cell: commit `32.98 → 32.83 ms` (−0.5%), first-frame total `35.15 → 34.99 ms` (−0.5%), peak working set `70,408 → 70,616 KB` (+0.3%), 24,831 ops / 29,810 mount items / 7,392 nodes.
+- 3,000 plain `<View><Text>` rows (outside `DataTable`): commit `15.41 → 15.19 ms` (−1.4%), first-frame total `23.35 → 22.60 ms` (−3.2%), peak working set `71,252 → 71,240 KB` (0.0%), 21,003 ops / 21,005 mount items / 6,002 nodes.
+- `examples/counter/App.tsx` (debug, single run): 50 ops / 50 mount items / 15 nodes unchanged (`1,320 µs → 852 µs`).
+
 RichEditor tables with a vertical merge (`nsh-base` `rich_editor/tables/map.rs`, 2026-12-26, Linux x86-64,
 Intel Xeon Platinum 8573C, release, against `9253387c7`). In `bench_table_map_rowspans` one cell spans the first
 two rows. The width pass now visits each cell once. Times are per `TableMap::compute`, ten maps per run, medians

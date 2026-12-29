@@ -19,6 +19,7 @@ use std::{
     cell::{Cell, RefCell},
     fmt,
     rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use rustc_hash::FxHashMap;
@@ -41,8 +42,14 @@ pub struct Renderer<T> {
 
 enum Kind<T> {
     /// The app's JS function: the prop of this name of the component on
-    /// node `host`.
-    Js { prop: &'static str, host: NodeId },
+    /// node `host`, with a monotonic generation assigned by [`Renderer::__js`]
+    /// so replacing the JS function notifies subscribers without changing
+    /// [`RenderPlace`].
+    Js {
+        prop: &'static str,
+        host: NodeId,
+        generation: u64,
+    },
     /// A JS function a Rust component holds itself (not a prop's), for
     /// the component on node `host`: called once per key with props that
     /// read the latest value, which later values update in place.
@@ -140,7 +147,15 @@ impl<T> Clone for Renderer<T> {
     fn clone(&self) -> Self {
         Self {
             kind: match &self.kind {
-                Kind::Js { prop, host } => Kind::Js { prop, host: *host },
+                Kind::Js {
+                    prop,
+                    host,
+                    generation,
+                } => Kind::Js {
+                    prop,
+                    host: *host,
+                    generation: *generation,
+                },
                 Kind::JsFn { prop, host, func } => Kind::JsFn {
                     prop,
                     host: *host,
@@ -159,7 +174,18 @@ impl<T> Clone for Renderer<T> {
 impl<T> PartialEq for Renderer<T> {
     fn eq(&self, other: &Self) -> bool {
         match (&self.kind, &other.kind) {
-            (Kind::Js { prop: a, host: h }, Kind::Js { prop: b, host: k }) => a == b && h == k,
+            (
+                Kind::Js {
+                    prop: a,
+                    host: h,
+                    generation: g1,
+                },
+                Kind::Js {
+                    prop: b,
+                    host: k,
+                    generation: g2,
+                },
+            ) => a == b && h == k && g1 == g2,
             (
                 Kind::JsFn {
                     prop: a,
@@ -184,7 +210,7 @@ impl<T> PartialEq for Renderer<T> {
 impl<T> fmt::Debug for Renderer<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
-            Kind::Js { prop, host } | Kind::JsFn { prop, host, .. } => {
+            Kind::Js { prop, host, .. } | Kind::JsFn { prop, host, .. } => {
                 write!(f, "Renderer({prop} of {host})")
             }
             Kind::JsData { host, .. } => write!(f, "Renderer(<function> of {host})"),
@@ -227,14 +253,25 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
     /// being decoded ([`__decoding_props_of`]).
     #[doc(hidden)]
     pub fn __js(prop: &'static str) -> Self {
-        Self::__js_of(prop, DECODING.with(Cell::get))
+        static NEXT_JS_RENDERER_GEN: AtomicU64 = AtomicU64::new(1);
+        Self {
+            kind: Kind::Js {
+                prop,
+                host: DECODING.with(Cell::get),
+                generation: NEXT_JS_RENDERER_GEN.fetch_add(1, Ordering::Relaxed),
+            },
+        }
     }
 
     /// The app's function in prop `prop` of the component on node `host`.
     #[doc(hidden)]
     pub fn __js_of(prop: &'static str, host: NodeId) -> Self {
         Self {
-            kind: Kind::Js { prop, host },
+            kind: Kind::Js {
+                prop,
+                host,
+                generation: 0,
+            },
         }
     }
 
@@ -287,7 +324,7 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
             Kind::Rust(r) => node
                 .children
                 .push(Self::rust_content(r, key.into(), value).0),
-            Kind::Js { prop, host } => {
+            Kind::Js { prop, host, .. } => {
                 node.attrs.rare_mut().render = Some(RenderAt(Rc::new(RenderPlace {
                     host: *host,
                     prop,
@@ -414,7 +451,7 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
                 let (renderer, key, value, rev) = place.as_ref()?;
                 let (prop, host, func, call) = match &renderer.kind {
                     Kind::Rust(_) => return None,
-                    Kind::Js { prop, host } => (*prop, *host, None, true),
+                    Kind::Js { prop, host, .. } => (*prop, *host, None, true),
                     Kind::JsFn { prop, host, func } => (*prop, *host, Some(func.clone()), false),
                     Kind::JsData { host, func } => (DATA_PROP, *host, Some(func.clone()), true),
                 };

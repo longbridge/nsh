@@ -24,11 +24,21 @@ supplies padding, colors, borders and state feedback through `classes` and `styl
 
 A cell is drawn by its column's `renderCell`, else the table's, else shown as native text. In `view.rs`, `cell`
 follows the recycled slot's current column (`layout_rev`) with one boolean memo whose `when` picks `cell_content`'s
-custom or native path; tables with no renderer anywhere skip it. Native cells get no renderer holder, render key or
-`CustomCells` registration, and never call JavaScript. A column's renderer comes from column data
+custom or native path (keeping the mounted branch across off-window `def == None` gaps); tables with no renderer
+anywhere skip it. Native cells get no renderer holder, render key or `CustomCells` registration, and never call
+JavaScript. Each custom cell view has one stable render key (`cell:<n>`), and `KeptCell` holds its last render only
+for the single spare row or scrolling column slot immediately past the active window (`Slots::is_spare`), dropping it
+as soon as `rowCount`, `columns`, the viewport, or the effective `renderCell` changes (each decoded JS `Renderer`
+carries a monotonic generation so switching `renderCell` invalidates kept slots) so `Unrender` frees excess views.
+Hidden row and cell slots of custom-cell tables set `accessibility_elements_hidden` so assistive trees skip spare
+renders without adding `ViewProps` to native-text tables. When a recycled
+slot claims a new row or column, JS disposes the previous render's reactive root and recycles unreferenced stateless
+plain views in the holder in place from Render #3 onward (`nsh-js` `Renders::render`, `dom::RecyclePool`). A column's
+renderer comes from column data
 (`Renderer`'s `JsValue`, nsh-core's `Kind::JsData`): JS calls it again for each value, as a prop's function. A
 `columns` value decoded again holds new renderers, so its custom cells render again.
-`tests/base/data_table.rs` and `tests/compat/cases/base/base-data-table-render.tsx` cover it.
+`tests/base/data_table.rs`, `crates/nsh-testing/tests/testing/data_table_reuse.rs` and
+`tests/compat/cases/base/base-data-table-render.tsx` cover it.
 
 ## Layers
 

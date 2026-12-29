@@ -224,8 +224,19 @@ design and its reasons: `reactive-components.md`.
     sends nothing) and `JsEvent::Unrender` once none of a (prop, key) is placed any more (its region left, the view
     went, another key took its place). The JS face (`$render` / `$unrender`, the host's native-event handler) calls
     the app's function in a root of its own under the component's owner (so context reaches it), inserts what it
-    returns into a holder view (`componentRender`: the prop, U+001F, the key) and the holder into the host, replacing
-    the key's previous one; the core places the holder as the only child of the key's placeholder (the last one placed
+    returns into a holder view (`componentRender`: the prop, U+001F, the key) and, on first render, inserts the holder
+    into the host; this applies to every `Option<Renderer<T>>` render prop (`$render`), not only `DataTable`. Render #1
+    stays untracked for zero first-mount overhead, Render #2 clears the holder and arms prop tracking, and Render #3+
+    disposes the previous reactive root before calling the function and recycles unreferenced stateless plain views
+    (`View`, `Text`), raw text nodes and intact static templates inside the holder in place while resetting omitted props
+    (`dom::RecyclePool`). Harvesting is finalizer-driven (`node_finalize`), so externally held JS elements, event
+    handlers, `focusable`, `ref`, transitions (including `LayoutAnimation`), `Image`, `importantForAccessibility` (and
+    accessibility relations), views with Rust-kept callbacks and component nodes are never recycled; when an active
+    touch responder or touch path lies inside the holder, `begin_recycle` falls back to `clear_children` so
+    `onResponderTerminate` runs before nodes are freed. `recycle_flags: u8` packs into existing `NodeData` padding with
+    side-table `recycle_meta` so `NodeData` keeps its size for every view. If an adopted node gains a disqualifying
+    prop mid-render, `disqualify_node` swaps it to a fresh `NodeId` and replays skipped props. The core places the
+    holder as the only child of the key's placeholder (the last one placed
     when a view places a key twice; a list shows each row in one cell at most, so a row's key is placed once;
     none placed: it waits out of the tree for the `Unrender`). Until its holder
     arrives a placeholder is empty, so a list cell holding one is not measured (`Core::cells_awaiting_renders`): its

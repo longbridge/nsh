@@ -1,0 +1,1042 @@
+//! `DataTable` custom cells (`renderCell`) reuse their mounted views while
+//! scrolling vertically and horizontally, without leaking props, handlers or
+//! reactive/widget state across rows (#8374).
+
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use nsh_core::{
+    MountItem, Size,
+    platform::{Idiom, Os},
+    prelude::*,
+};
+use nsh_engine::EngineConfig;
+use nsh_testing::{Headless, TouchAction, TouchPointer, compile_tsx};
+
+fn start_tsx(source: &str, viewport: Size<Points>) -> Headless {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "nsh-dt-reuse-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("App.tsx");
+    std::fs::write(&entry, source).unwrap();
+    let ui_sets = vec![nsh_base::registry()];
+    let bundle = compile_tsx(&entry, &ui_sets).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut config = EngineConfig {
+        ui_sets,
+        viewport,
+        ..EngineConfig::new(bundle)
+    };
+    config.environment.window = viewport;
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app
+}
+
+#[test]
+fn tsx_data_table_reuses_custom_cell_views_while_scrolling() {
+    let source = r#"
+import { mount, Text, View } from "nsh";
+import { DataTable, type DataTableColumn } from "nsh/base";
+
+const columns: DataTableColumn[] = Array.from({ length: 10 }, (_, c) => ({
+  key: `c${c}`,
+  title: `Col ${c}`,
+  width: 120,
+  ...(c === 1
+    ? {
+        renderCell: (cell) => (
+          <View class="px-1">
+            <Text>{`own:${cell.text}`}</Text>
+          </View>
+        ),
+      }
+    : {}),
+}));
+
+const data = Array.from({ length: 400 }, (_, r) => {
+  const row: Record<string, string> = {};
+  for (let c = 0; c < 10; c++) row[`c${c}`] = `r${r}:c${c}`;
+  return row;
+});
+
+mount(() => (
+  <DataTable
+    testID="table"
+    style={{ width: 600, height: 600 }}
+    rowHeight={44}
+    rowHeader={false}
+    columns={columns}
+    data={data}
+    renderCell={(c) => {
+      const s = c.text;
+      return <Text>{s}</Text>;
+    }}
+  />
+));
+"#;
+
+    let mut app = start_tsx(source, Size::new(px(720.0), px(720.0)));
+    app.wait_for("text:r0:c0").unwrap();
+    app.wait_for("text:own:r0:c1").unwrap();
+
+    // Warm the vertical row slot pool through Render #2 (tracking arms on
+    // Render #2 and recycling kicks in from Render #3 onward).
+    app.scroll("id:table", px(2200.0)).unwrap();
+    app.settle();
+
+    let seen: Arc<Mutex<Vec<MountItem>>> = Arc::default();
+    let into = seen.clone();
+    app.observe(move |_, batch| into.lock().unwrap().extend(batch.items.iter().cloned()));
+
+    // Scroll 9000 pt vertically (~205 rows crossed in 10 pt steps, matching #8374).
+    app.scroll("id:table", px(9000.0)).unwrap();
+    app.settle();
+
+    let items = std::mem::take(&mut *seen.lock().unwrap());
+    let creates: Vec<_> = items
+        .iter()
+        .filter(|i| matches!(i, MountItem::Create { .. }))
+        .collect();
+    let deletes: Vec<_> = items
+        .iter()
+        .filter(|i| matches!(i, MountItem::Delete { .. }))
+        .collect();
+    assert!(
+        creates.is_empty() && deletes.is_empty(),
+        "steady TSX scroll creates={} ({:?}) deletes={} ({:?})",
+        creates.len(),
+        &creates[..creates.len().min(10)],
+        deletes.len(),
+        &deletes[..deletes.len().min(10)]
+    );
+
+    // Exact #8374 repro shape: 1200x600 viewport, default rowHeader, 10x120 cols,
+    // 400 rows, inline `<Text>{c.text}</Text>`.
+    let exact_source = r#"
+import { Text, mount } from "nsh";
+import { DataTable } from "nsh/base";
+
+const columns = Array.from({ length: 10 }, (_, i) => ({ key: `c${i}`, title: `Col ${i}`, width: 120 }));
+const data = Array.from({ length: 400 }, (_, r) => Object.fromEntries(columns.map((c, i) => [c.key, `r${r}c${i}`])));
+
+mount(() => (
+  <DataTable testID="table" style={{ height: 600 }} rowHeight={44} columns={columns} data={data} renderCell={(c) => <Text>{c.text}</Text>} />
+));
+"#;
+    let mut exact = start_tsx(exact_source, Size::new(px(1200.0), px(600.0)));
+    exact.wait_for("text:r0c0").unwrap();
+    exact.scroll("id:table", px(2200.0)).unwrap();
+    exact.settle();
+    let exact_seen: Arc<Mutex<Vec<MountItem>>> = Arc::default();
+    let exact_into = exact_seen.clone();
+    exact.observe(move |_, batch| {
+        exact_into
+            .lock()
+            .unwrap()
+            .extend(batch.items.iter().cloned())
+    });
+    exact.scroll("id:table", px(9000.0)).unwrap();
+    exact.settle();
+    let exact_items = std::mem::take(&mut *exact_seen.lock().unwrap());
+    let exact_creates = exact_items
+        .iter()
+        .filter(|i| matches!(i, MountItem::Create { .. }))
+        .count();
+    let exact_deletes = exact_items
+        .iter()
+        .filter(|i| matches!(i, MountItem::Delete { .. }))
+        .count();
+    assert_eq!(
+        exact_creates, 0,
+        "exact #8374 repro created views: {exact_creates}"
+    );
+    assert_eq!(
+        exact_deletes, 0,
+        "exact #8374 repro deleted views: {exact_deletes}"
+    );
+}
+
+#[test]
+fn tsx_data_table_recycled_cells_preserve_data_events_styles_selection_and_clean_state() {
+    let source = r##"
+import { cleanup, mount, signal, Text, View } from "nsh";
+import { DataTable, Input, type DataTableSelection } from "nsh/base";
+
+const rowCount = signal(100);
+const mode = signal<"main" | "input">("main");
+const pressed = signal("none");
+const selected = signal<DataTableSelection | undefined>({ row: 2 });
+let cleanups = 0;
+
+const allRows = Array.from({ length: 100 }, (_, r) => ({
+  name: `Item-${r}`,
+  extra: `Tag-${r}`,
+}));
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <View style={{ flexDirection: "row" }}>
+      <View
+        testID="btn-input"
+        onPress={() => {
+          mode.set("input");
+        }}
+      >
+        <Text>UseInput</Text>
+      </View>
+      <View testID="btn-two" onPress={() => rowCount.set(2)}><Text>ShrinkTwo</Text></View>
+      <View testID="btn-zero" onPress={() => rowCount.set(0)}><Text>ShrinkZero</Text></View>
+    </View>
+    <Text>{`Status pressed=${pressed()} sel=${selected()?.row ?? "none"}`}</Text>
+    <DataTable
+      testID="table"
+      style={{ width: 360, height: 220 }}
+      rowHeight={40}
+      rowHeader={false}
+      rowSelectable
+      selection={selected()}
+      onSelectionChange={(e) => selected.set(e.selection)}
+      columns={[{ key: "name", title: "Name", width: 320 }]}
+      data={allRows.slice(0, rowCount()).map((r, i) =>
+        mode() === "input" ? { ...r, name: `In-${i}` } : r
+      )}
+      renderCell={
+        mode() === "input"
+          ? (c) => <Input testID={`in-${c.row}`} defaultValue={c.text} />
+          : (c) => {
+              const rows = allRows.slice(0, rowCount());
+              const topText = c.text;
+              const extra = rows[c.row]?.extra ?? "missing";
+              const local = signal(0);
+              cleanup(() => {
+                cleanups += 1;
+              });
+              const even = c.row % 2 === 0;
+              const highlighted = c.row % 3 === 0;
+              return (
+                <View
+                  testID={`box-${c.row}`}
+                  class={highlighted ? "p-1" : undefined}
+                  style={highlighted ? { backgroundColor: "#ff0000" } : undefined}
+                  onPress={
+                    even
+                      ? () => {
+                          local.update((n) => n + 1);
+                          pressed.set(`even:${c.row}:l=${local()}:c=${cleanups > 0}`);
+                        }
+                      : undefined
+                  }
+                >
+                  <Text>{`${c.selected ? "SEL" : "ROW"}:${c.row}:${topText}:${extra}:L${local()}`}</Text>
+                </View>
+              );
+            }
+      }
+    />
+  </View>
+));
+"##;
+
+    let mut app = start_tsx(source, Size::new(px(500.0), px(500.0)));
+    app.wait_for("text:ROW:0:Item-0:Tag-0:L0").unwrap();
+    app.wait_for("text:SEL:2:Item-2:Tag-2:L0").unwrap();
+
+    // Mutate row 0's local signal via its press handler.
+    app.press("id:box-0").unwrap();
+    app.wait_for("text:ROW:0:Item-0:Tag-0:L1").unwrap();
+
+    // Scroll far down (~30 rows) so every slot is recycled across multiple rows.
+    for _ in 0..24 {
+        app.wheel("id:table", point(px(0.0), px(50.0))).unwrap();
+    }
+    app.settle();
+    app.wait_for("text:ROW:30:Item-30:Tag-30:L0").unwrap();
+    app.wait_for("text:ROW:31:Item-31:Tag-31:L0").unwrap();
+
+    // 1. No local signal state (`L1`) leaked into any recycled row, and
+    //    `c.selected` is false while selected row 2 is off-screen.
+    let texts = app.screen().texts();
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.ends_with(":L1") || t.starts_with("SEL:")),
+        "leaked signal or selection state in recycled rows: {texts:?}"
+    );
+
+    // 2. Highlighted row 30 (`30 % 3 == 0`) has `#ff0000`, while recycled row 31
+    //    (`31 % 3 != 0`) cleared any previous red background style.
+    let bg_30 = app
+        .screen()
+        .view_style("id:box-30")
+        .unwrap()
+        .expect("box-30 visible")
+        .background_color;
+    let bg_31 = app
+        .screen()
+        .view_style("id:box-31")
+        .unwrap()
+        .expect("box-31 visible")
+        .background_color;
+    assert_eq!(bg_30, Some(0xff0000ff));
+    assert_eq!(
+        bg_31, None,
+        "omitted style must reset to transparent: {bg_31:?}"
+    );
+
+    // 3. Pressing even row 30 fires the new row's `onPress` (and confirms
+    //    cleanups ran when slots moved); pressing odd row 31 (whose `onPress`
+    //    was omitted!) must NOT fire a stale handler and instead selects row 31.
+    app.press("id:box-30").unwrap();
+    app.wait_for("text:Status pressed=even:30:l=1:c=true sel=2")
+        .unwrap();
+    app.press("id:box-31").unwrap();
+    app.wait_for("text:Status pressed=even:30:l=1:c=true sel=31")
+        .unwrap();
+    app.wait_for("text:SEL:31:Item-31:Tag-31:L0").unwrap();
+
+    // 4. Scrolling back to the top shows row 0 fresh (`L0`, unselected) and
+    //    row 2 unselected now that row 31 owns the selection.
+    for _ in 0..24 {
+        app.wheel("id:table", point(px(0.0), px(-50.0))).unwrap();
+    }
+    app.settle();
+    app.wait_for("text:ROW:0:Item-0:Tag-0:L0").unwrap();
+    app.wait_for("text:ROW:2:Item-2:Tag-2:L0").unwrap();
+
+    // 5. Stateful `<Input>` children are not recycled across rows with stale
+    //    typed text.
+    app.press("id:btn-input").unwrap();
+    app.wait_for("id:in-0").unwrap();
+    app.type_text("id:in-0", "EDITED").unwrap();
+    app.wait_for("text:In-0EDITED").unwrap();
+    for _ in 0..16 {
+        app.wheel("id:table", point(px(0.0), px(50.0))).unwrap();
+    }
+    app.settle();
+    assert!(
+        !app.screen().texts().iter().any(|t| t.contains("EDITED")),
+        "typed input state must not leak into scrolled-in rows: {:?}",
+        app.screen().texts()
+    );
+
+    // 6. Shrinking `data` (99 -> 2 -> 0) unrenders spare slots cleanly.
+    app.press("id:btn-two").unwrap();
+    app.settle();
+    assert!(
+        !app.screen().texts().iter().any(|t| t.contains("In-2")),
+        "shrunk table must drop rows >= 2: {:?}",
+        app.screen().texts()
+    );
+    app.press("id:btn-zero").unwrap();
+    app.settle();
+    assert!(
+        !app.screen().texts().iter().any(|t| t.contains("In-0")),
+        "empty table must drop all row cells: {:?}",
+        app.screen().texts()
+    );
+}
+
+#[test]
+fn tsx_data_table_focusable_cell_does_not_leak_focus_across_scroll() {
+    let source = r##"
+import { mount, signal, Text, View } from "nsh";
+import { DataTable } from "nsh/base";
+
+const last = signal(-1);
+const data = Array.from({ length: 60 }, (_, r) => ({ name: `Row-${r}` }));
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <Text>{`Last=${last()}`}</Text>
+    <DataTable
+      testID="table"
+      style={{ width: 320, height: 160 }}
+      rowHeight={40}
+      rowHeader={false}
+      columns={[{ key: "name", title: "Name", width: 300 }]}
+      data={data}
+      renderCell={(c) => (
+        <View
+          testID={`cell-${c.row}`}
+          focusable
+          onPress={() => last.set(c.row)}
+        >
+          <Text>{c.text}</Text>
+        </View>
+      )}
+    />
+  </View>
+));
+"##;
+
+    let mut app = start_tsx(source, Size::new(px(400.0), px(400.0)));
+    app.wait_for("text:Row-0").unwrap();
+    // Tab until row 2 is focused.
+    app.press_key("tab").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("tab").unwrap();
+    app.settle();
+
+    // Scroll 300 pt down so row 2 leaves the viewport and its slot gets reused.
+    for _ in 0..6 {
+        app.wheel("id:table", point(px(0.0), px(50.0))).unwrap();
+    }
+    app.settle();
+    app.press_key("return").unwrap();
+    app.settle();
+
+    let status = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("Last="))
+        .expect("Last readout");
+    let fired: i32 = status["Last=".len()..].parse().unwrap();
+    assert!(
+        fired == -1 || fired <= 2,
+        "focused cell leaked onto scrolled-in row {fired}"
+    );
+}
+
+#[test]
+fn tsx_data_table_on_layout_and_image_cells_stay_fresh_across_scroll() {
+    let source = r##"
+import { Image, mount, signal, Text, View } from "nsh";
+import { DataTable } from "nsh/base";
+
+const pixel = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+const data = Array.from({ length: 60 }, (_, r) => ({ name: `Row-${r}` }));
+
+mount(() => (
+  <DataTable
+    testID="table"
+    style={{ width: 320, height: 160 }}
+    rowHeight={40}
+    rowHeader={false}
+    columns={[{ key: "name", title: "Name", width: 300 }]}
+    data={data}
+    renderCell={(c) => {
+      const w = signal(0);
+      return (
+        <View onLayout={(e) => w.set(Math.round(e.bounds.size.width))}>
+          <Image src={pixel} style={{ width: 8, height: 8 }} />
+          <Text>{`${c.text}:w=${w()}`}</Text>
+        </View>
+      );
+    }}
+  />
+));
+"##;
+
+    let mut app = start_tsx(source, Size::new(px(400.0), px(400.0)));
+    app.wait_for("text:Row-0:w=300").unwrap();
+
+    // Warm past Render #2.
+    for _ in 0..16 {
+        app.wheel("id:table", point(px(0.0), px(50.0))).unwrap();
+    }
+    app.settle();
+
+    let seen: Arc<Mutex<Vec<MountItem>>> = Arc::default();
+    let into = seen.clone();
+    app.observe(move |_, batch| into.lock().unwrap().extend(batch.items.iter().cloned()));
+
+    for _ in 0..8 {
+        app.wheel("id:table", point(px(0.0), px(50.0))).unwrap();
+    }
+    app.settle();
+
+    // Every visible row received its own onLayout width > 0.
+    let texts = app.screen().texts();
+    let row_texts: Vec<_> = texts.iter().filter(|t| t.starts_with("Row-")).collect();
+    assert!(!row_texts.is_empty(), "expected visible rows: {texts:?}");
+    for rt in &row_texts {
+        assert!(
+            !rt.ends_with(":w=0"),
+            "recycled row missed onLayout: {rt} (all={row_texts:?})"
+        );
+    }
+
+    // Image nodes must never be recycled across scroll passes.
+    let items = seen.lock().unwrap();
+    let img_creates = items
+        .iter()
+        .filter(|i| {
+            matches!(
+                i,
+                MountItem::Create {
+                    kind: nsh_core::ViewKind::Image,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert!(
+        img_creates > 0,
+        "expected fresh Image nodes during scroll instead of recycling"
+    );
+}
+
+#[test]
+fn tsx_data_table_cached_elements_stay_intact_across_scroll() {
+    let source = r##"
+import { mount, signal, Text, View } from "nsh";
+import { DataTable, type DataTableSelection } from "nsh/base";
+
+const cache = new Map<number, JSX.Element>();
+const selected = signal<DataTableSelection | undefined>(undefined);
+const data = Array.from({ length: 60 }, (_, r) => ({ name: `Cached-${r}` }));
+
+mount(() => (
+  <DataTable
+    testID="table"
+    style={{ width: 320, height: 160 }}
+    rowHeight={40}
+    rowHeader={false}
+    rowSelectable
+    selection={selected()}
+    onSelectionChange={(e) => selected.set(e.selection)}
+    columns={[{ key: "name", title: "Name", width: 300 }]}
+    data={data}
+    renderCell={(c) => {
+      let el = cache.get(c.row);
+      if (!el) {
+        el = (
+          <View>
+            <Text>{c.text}</Text>
+          </View>
+        );
+        cache.set(c.row, el);
+      }
+      return el;
+    }}
+  />
+));
+"##;
+
+    let mut app = start_tsx(source, Size::new(px(400.0), px(400.0)));
+    app.wait_for("text:Cached-0").unwrap();
+    app.wait_for("text:Cached-2").unwrap();
+
+    // Re-render via selection change: cached row 2 must keep its text visible.
+    app.press("text:Cached-2").unwrap();
+    app.settle();
+    assert!(
+        app.screen().texts().contains(&"Cached-2"),
+        "cached element lost its content after selection re-render: {:?}",
+        app.screen().texts()
+    );
+
+    // Scroll down and back up: cached elements must still show intact text.
+    for _ in 0..16 {
+        app.wheel("id:table", point(px(0.0), px(50.0))).unwrap();
+    }
+    app.settle();
+    for _ in 0..16 {
+        app.wheel("id:table", point(px(0.0), px(-50.0))).unwrap();
+    }
+    app.settle();
+    for wanted in ["Cached-0", "Cached-1", "Cached-2"] {
+        assert!(
+            app.screen().texts().contains(&wanted),
+            "cached row {wanted} blanked after scroll: {:?}",
+            app.screen().texts()
+        );
+    }
+}
+
+#[test]
+fn tsx_data_table_error_boundary_catches_first_and_scrolled_render_throws() {
+    let first_throw = r##"
+import { ErrorBoundary, mount, Text } from "nsh";
+import { DataTable } from "nsh/base";
+
+const data = Array.from({ length: 20 }, (_, r) => ({ name: `Row-${r}` }));
+
+mount(() => (
+  <ErrorBoundary fallback={(err) => <Text>{`CaughtFirst:${String(err)}`}</Text>}>
+    <DataTable
+      testID="table"
+      style={{ width: 320, height: 160 }}
+      rowHeight={40}
+      rowHeader={false}
+      columns={[{ key: "name", title: "Name", width: 300 }]}
+      data={data}
+      renderCell={(c) => {
+        if (c.row === 0) throw new Error("first-boom");
+        return <Text>{c.text}</Text>;
+      }}
+    />
+  </ErrorBoundary>
+));
+"##;
+    let mut app1 = start_tsx(first_throw, Size::new(px(400.0), px(400.0)));
+    app1.wait_for("text:CaughtFirst:Error: first-boom").unwrap();
+
+    let scroll_throw = r##"
+import { ErrorBoundary, mount, Text } from "nsh";
+import { DataTable } from "nsh/base";
+
+const data = Array.from({ length: 60 }, (_, r) => ({ name: `Row-${r}` }));
+
+mount(() => (
+  <ErrorBoundary fallback={(err) => <Text>{`CaughtScroll:${String(err)}`}</Text>}>
+    <DataTable
+      testID="table"
+      style={{ width: 320, height: 160 }}
+      rowHeight={40}
+      rowHeader={false}
+      columns={[{ key: "name", title: "Name", width: 300 }]}
+      data={data}
+      renderCell={(c) => {
+        if (c.row === 30) throw new Error("scroll-boom");
+        return <Text>{c.text}</Text>;
+      }}
+    />
+  </ErrorBoundary>
+));
+"##;
+    let mut app2 = start_tsx(scroll_throw, Size::new(px(400.0), px(400.0)));
+    app2.wait_for("text:Row-0").unwrap();
+    for _ in 0..24 {
+        if app2.shows("CaughtScroll:Error: scroll-boom") {
+            break;
+        }
+        app2.wheel("id:table", point(px(0.0), px(50.0))).unwrap();
+    }
+    app2.wait_for("text:CaughtScroll:Error: scroll-boom")
+        .unwrap();
+}
+
+#[test]
+fn tsx_data_table_shrink_height_renderer_switch_and_accessibility_hide_spare_cells() {
+    let source = r##"
+import { cleanup, mount, signal, Text, View } from "nsh";
+import { DataTable } from "nsh/base";
+
+const height = signal(600);
+const useB = signal(true);
+const seenLive = signal(0);
+let live = 0;
+
+const data = Array.from({ length: 100 }, (_, r) => ({ name: `Row-${r}` }));
+const renderA = (c: { text: string }) => {
+  live += 1;
+  cleanup(() => { live -= 1; });
+  return <Text>{`A:${c.text}`}</Text>;
+};
+const renderB = (c: { text: string }) => {
+  live += 1;
+  cleanup(() => { live -= 1; });
+  return <Text>{`B:${c.text}`}</Text>;
+};
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <View style={{ flexDirection: "row" }}>
+      <View testID="shrink" onPress={() => height.set(100)}><Text>Shrink</Text></View>
+      <View testID="grow" onPress={() => height.set(600)}><Text>Grow</Text></View>
+      <View testID="switch" onPress={() => useB.set(false)}><Text>UseA</Text></View>
+      <View testID="count" onPress={() => seenLive.set(live)}><Text>Count</Text></View>
+    </View>
+    <Text>{`Live=${seenLive()}`}</Text>
+    <DataTable
+      testID="table"
+      style={{ width: 320, height: height() }}
+      rowHeight={20}
+      rowHeader={false}
+      columns={[{ key: "name", title: "Name", width: 300 }]}
+      data={data}
+      renderCell={useB() ? renderB : renderA}
+    />
+  </View>
+));
+"##;
+
+    let mut app = start_tsx(source, Size::new(px(400.0), px(720.0)));
+    app.wait_for("text:B:Row-0").unwrap();
+    app.press("id:count").unwrap();
+    app.settle();
+    let tall_text = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("Live="))
+        .unwrap();
+    let tall: usize = tall_text["Live=".len()..].parse().unwrap();
+    assert!(tall >= 25, "expected >= 25 live cells when tall: {tall}");
+
+    // Shrink 600 -> 100: live cells drop immediately (visible rows + at most 1 spare).
+    app.press("id:shrink").unwrap();
+    app.settle();
+    app.press("id:count").unwrap();
+    app.settle();
+    let short_text = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("Live="))
+        .unwrap();
+    let short: usize = short_text["Live=".len()..].parse().unwrap();
+    assert!(
+        short <= 10,
+        "shrinking height kept too many cells alive: {short} (was {tall})"
+    );
+
+    // Check accessibility hides any spare row slot outside the active window.
+    let tree = app
+        .screen()
+        .accessibility(Some("id:table"))
+        .unwrap()
+        .expect("table accessibility node");
+    let dumped = format!("{tree:?}");
+    assert!(
+        dumped.contains("B:Row-0"),
+        "expected Row-0 in accessibility tree: {dumped}"
+    );
+    assert!(
+        !dumped.contains("B:Row-25"),
+        "off-window row leaked into accessibility tree: {dumped}"
+    );
+
+    // Switch renderCell B -> A while small, then grow tall: newly filled rows
+    // 26..28 must draw with A (no stale B renderer in kept spare slots).
+    app.press("id:switch").unwrap();
+    app.settle();
+    app.press("id:grow").unwrap();
+    app.settle();
+    for row in 26..=28 {
+        app.wait_for(&format!("text:A:Row-{row}")).unwrap();
+    }
+    assert!(
+        !app.screen()
+            .texts()
+            .iter()
+            .any(|t| matches!(*t, "B:Row-26" | "B:Row-27" | "B:Row-28")),
+        "stale B renderer survived switch to A for rows 26..28: {:?}",
+        app.screen().texts()
+    );
+
+    // Also verify single-spare-row invalidation directly: scroll Row-0 out of
+    // view, switch renderCell B -> A, and scroll back up so Row-0 uses A.
+    let mut spare_app = start_tsx(source, Size::new(px(400.0), px(720.0)));
+    spare_app.wait_for("text:B:Row-0").unwrap();
+    spare_app.press("id:shrink").unwrap();
+    spare_app.settle();
+    for _ in 0..16 {
+        spare_app
+            .wheel("id:table", point(px(0.0), px(10.0)))
+            .unwrap();
+        spare_app.settle();
+    }
+    assert!(!spare_app.shows("B:Row-0"));
+    spare_app.press("id:switch").unwrap();
+    spare_app.settle();
+    for _ in 0..16 {
+        spare_app
+            .wheel("id:table", point(px(0.0), px(-10.0)))
+            .unwrap();
+        spare_app.settle();
+    }
+    spare_app.wait_for("text:A:Row-0").unwrap();
+    assert!(!spare_app.shows("B:Row-0"));
+}
+
+#[test]
+fn tsx_data_table_transitioning_cells_do_not_recycle_across_rows() {
+    let source = r##"
+import { mount, Text, View } from "nsh";
+import { DataTable } from "nsh/base";
+
+const data = Array.from({ length: 60 }, (_, r) => ({ name: `Row-${r}` }));
+
+mount(() => (
+  <DataTable
+    testID="table"
+    style={{ width: 320, height: 160 }}
+    rowHeight={40}
+    rowHeader={false}
+    columns={[{ key: "name", title: "Name", width: 300 }]}
+    data={data}
+    renderCell={(c) => (
+      <View class={c.row % 2 === 0 ? "bg-green-500" : "transition-colors duration-1000 bg-red-500"}>
+        <Text>{c.text}</Text>
+      </View>
+    )}
+  />
+));
+"##;
+
+    let mut app = start_tsx(source, Size::new(px(400.0), px(400.0)));
+    app.wait_for("text:Row-0").unwrap();
+
+    // Warm past Render #2 so plain cells are already tracked.
+    for _ in 0..16 {
+        app.wheel("id:table", point(px(0.0), px(50.0))).unwrap();
+    }
+    app.settle();
+
+    let seen: Arc<Mutex<Vec<MountItem>>> = Arc::default();
+    let into = seen.clone();
+    app.observe(move |_, batch| into.lock().unwrap().extend(batch.items.iter().cloned()));
+
+    for _ in 0..8 {
+        app.wheel("id:table", point(px(0.0), px(50.0))).unwrap();
+    }
+    app.settle();
+
+    let items = seen.lock().unwrap();
+    let view_creates = items
+        .iter()
+        .filter(|i| {
+            matches!(
+                i,
+                MountItem::Create {
+                    kind: nsh_core::ViewKind::View,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert!(
+        view_creates > 0,
+        "transitioning cells must allocate fresh views instead of transitioning across rows"
+    );
+}
+
+#[test]
+fn tsx_pagination_render_item_reuses_plain_views_and_catches_errors() {
+    let source = r##"
+import { cleanup, ErrorBoundary, mount, signal, Text, View } from "nsh";
+import { Pagination } from "nsh/base";
+
+const page = signal(1);
+let cleanups = 0;
+
+mount(() => (
+  <View>
+    <View style={{ flexDirection: "row" }}>
+      <View testID="prev" onPress={() => page.update((p) => p - 1)}>
+        <Text>Prev</Text>
+      </View>
+      <View testID="next" onPress={() => page.update((p) => p + 1)}>
+        <Text>Step</Text>
+      </View>
+    </View>
+    <ErrorBoundary fallback={(err) => <Text>{`PagerErr:${String(err)}`}</Text>}>
+      <Pagination
+        page={page()}
+        totalPages={10}
+        onChange={({ page: next }) => page.set(next)}
+        renderItem={(item) => {
+          cleanup(() => { cleanups += 1; });
+          if (item.kind === "page" && item.page === 5 && item.current) {
+            throw new Error("pager-boom");
+          }
+          return (
+            <View class="px-1">
+              <Text>{`${item.kind}:${item.page}:c=${cleanups > 0 ? 1 : 0}`}</Text>
+            </View>
+          );
+        }}
+      />
+    </ErrorBoundary>
+  </View>
+));
+"##;
+
+    let mut app = start_tsx(source, Size::new(px(500.0), px(200.0)));
+    app.wait_for("text:page:1:c=0").unwrap();
+
+    // Warm `previous`, `next`, `page-0`, `page-1`, and `page-2` through
+    // Render #2 (page 1 -> 2 -> 3 -> 2 -> 3).
+    app.press("id:next").unwrap();
+    app.settle();
+    app.press("id:next").unwrap();
+    app.settle();
+    app.press("id:prev").unwrap();
+    app.settle();
+    app.press("id:next").unwrap();
+    app.settle();
+
+    // Now stepping 3 -> 2 -> 3 hits Render #3+ for every updated slot.
+    let seen: Arc<Mutex<Vec<MountItem>>> = Arc::default();
+    let into = seen.clone();
+    app.observe(move |_, batch| into.lock().unwrap().extend(batch.items.iter().cloned()));
+    app.press("id:prev").unwrap();
+    app.settle();
+    app.press("id:next").unwrap();
+    app.settle();
+    let items = seen.lock().unwrap();
+    assert!(
+        !items.iter().any(|i| matches!(i, MountItem::Create { .. })),
+        "Pagination renderItem should reuse plain views on Render #3+: {:?}",
+        items.iter().take(10).collect::<Vec<_>>()
+    );
+    assert!(
+        !items.iter().any(|i| matches!(i, MountItem::Delete { .. })),
+        "Pagination renderItem should not delete views on Render #3+: {:?}",
+        items.iter().take(10).collect::<Vec<_>>()
+    );
+    assert!(
+        app.screen().texts().iter().any(|t| t.contains(":c=1")),
+        "cleanup must have run during Pagination updates: {:?}",
+        app.screen().texts()
+    );
+    drop(items);
+
+    // Step 3 -> 4 -> 5: throw inside renderItem is caught by ErrorBoundary.
+    app.press("id:next").unwrap();
+    app.settle();
+    app.press("id:next").unwrap();
+    app.wait_for("text:PagerErr:Error: pager-boom").unwrap();
+}
+
+#[test]
+fn tsx_data_table_responder_terminates_on_recycled_cell_update() {
+    for nested in [false, true] {
+        let source = format!(
+            r##"
+import {{ mount, signal, Text, View }} from "nsh";
+import {{ DataTable }} from "nsh/base";
+
+const rev = signal(0);
+const log = signal("");
+const push = (s: string) => log.update((prev) => (prev ? `${{prev}}|${{s}}` : s));
+
+mount(() => (
+  <View style={{{{ flex: 1 }}}}>
+    <View testID="bump" onPress={{() => rev.update((n) => n + 1)}}>
+      <Text>Bump</Text>
+    </View>
+    <Text>{{`Log=${{log()}}`}}</Text>
+    <DataTable
+      testID="table"
+      style={{{{ width: 320, height: 120 }}}}
+      rowHeight={{40}}
+      rowHeader={{false}}
+      columns={{[{{ key: "name", title: "Name", width: 300 }}]}}
+      data={{[{{ name: `Row-${{rev()}}` }}]}}
+      renderCell={{(c) => {{
+        const inner = (
+          <View
+            testID="resp"
+            onStartShouldSetResponder={{() => true}}
+            onResponderGrant={{() => push(`grant:${{c.text}}`)}}
+            onResponderRelease={{() => push(`release:${{c.text}}`)}}
+            onResponderTerminate={{() => push(`terminate:${{c.text}}`)}}
+          >
+            <Text>{{c.text}}</Text>
+          </View>
+        );
+        return {nested} ? <View class="px-1">{{inner}}</View> : inner;
+      }}}}
+    />
+  </View>
+));
+"##
+        );
+
+        let mut app = start_tsx(&source, Size::new(px(400.0), px(300.0)));
+        app.wait_for("text:Row-0").unwrap();
+
+        // Warm slot past Render #2 so Render #3+ enters `begin_recycle`.
+        app.press("id:bump").unwrap();
+        app.wait_for("text:Row-1").unwrap();
+        app.press("id:bump").unwrap();
+        app.wait_for("text:Row-2").unwrap();
+
+        // Press and hold the responder cell.
+        app.touch(&[TouchPointer::new(
+            1,
+            vec![TouchAction::Down {
+                target: "id:resp".into(),
+                position: None,
+            }],
+        )])
+        .unwrap();
+        app.wait_for("text:Log=grant:Row-2").unwrap();
+
+        // Mutate the cell's text while the finger is still down: `begin_recycle`
+        // must fall back to `clear_children` so `onResponderTerminate` runs.
+        app.press("id:bump").unwrap();
+        app.wait_for("text:Row-3").unwrap();
+        app.wait_for("text:Log=grant:Row-2|terminate:Row-2")
+            .unwrap();
+
+        // Lifting the finger afterwards must not leave a half-open gesture.
+        app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+            .unwrap();
+        app.settle();
+        assert!(
+            app.shows("Log=grant:Row-2|terminate:Row-2"),
+            "nested={nested}: unexpected responder log: {:?}",
+            app.screen().texts()
+        );
+    }
+}
+
+#[test]
+fn tsx_data_table_accessibility_props_toggle_with_important_for_accessibility() {
+    let source = r##"
+import { mount, signal, Text, View } from "nsh";
+import { DataTable } from "nsh/base";
+
+const step = signal(0);
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <View testID="step" onPress={() => step.update((n) => n + 1)}>
+      <Text>Step</Text>
+    </View>
+    <DataTable
+      testID="table"
+      style={{ width: 320, height: 120 }}
+      rowHeight={40}
+      rowHeader={false}
+      columns={[{ key: "name", title: "Name", width: 300 }]}
+      data={[{ name: `Secret-${step()}` }]}
+      renderCell={(c) =>
+        step() % 2 === 0 ? (
+          <View accessible accessibilityElementsHidden>
+            <Text>{c.text}</Text>
+          </View>
+        ) : (
+          <View accessible importantForAccessibility="no-hide-descendants">
+            <Text>{c.text}</Text>
+          </View>
+        )
+      }
+    />
+  </View>
+));
+"##;
+
+    let mut app = start_tsx(source, Size::new(px(400.0), px(300.0)));
+    for s in 0..=6 {
+        if s > 0 {
+            app.press("id:step").unwrap();
+        }
+        let secret = format!("Secret-{s}");
+        app.wait_for(&format!("text:{secret}")).unwrap();
+        let tree = app
+            .screen()
+            .accessibility(Some("id:table"))
+            .unwrap()
+            .expect("table accessibility node");
+        let dumped = format!("{tree:?}");
+        assert!(
+            !dumped.contains(&secret),
+            "step={s}: hidden cell text `{secret}` leaked into accessibility tree: {dumped}"
+        );
+    }
+}
