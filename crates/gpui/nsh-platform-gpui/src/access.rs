@@ -1723,6 +1723,33 @@ mod tests {
         assert_eq!(built(&root).top, [8, 10, 4, 6].map(|id| node_id(7, id)));
     }
 
+    /// A horizontal scroll view laid out right to left
+    /// (`ViewProps::right_to_left`) is read from its right.
+    #[test]
+    fn a_right_to_left_scroll_view_is_read_from_its_right() {
+        let root = view(0, ViewKind::View, Accessibility::default());
+        root.set_invalidate(Rc::new(|| {}));
+        let row = view(2, ViewKind::Scroll, Accessibility::default());
+        row.state_mut().scroll.as_mut().unwrap().horizontal = true;
+        row.insert_before(&root, None);
+        // The first two are one above the other: their right edges are the
+        // same but for rounding.
+        for (id, x, y, width) in [
+            (4, 220.33333, 0.0, 79.66668),
+            (6, 200.66667, 40.0, 99.333336),
+            (8, 100.0, 0.0, 60.0),
+            (10, 80.0, 40.0, 40.0),
+        ] {
+            let cell = pressable(id, Accessibility::default());
+            cell.state_mut().frame = crate::geom::rect(x, y, width, 40.0);
+            cell.insert_before(&row, None);
+        }
+        let read = || node(&built(&root), 2).children().to_vec();
+        assert_eq!(read(), [10, 8, 6, 4].map(|id| node_id(7, id)));
+        row.state_mut().props.right_to_left = true;
+        assert_eq!(read(), [4, 6, 8, 10].map(|id| node_id(7, id)));
+    }
+
     #[test]
     fn hierarchy() {
         let (root, all) = tree();
