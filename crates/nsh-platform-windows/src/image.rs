@@ -584,12 +584,13 @@ fn is_icon(bytes: &[u8]) -> bool {
 /// that long, or the largest when none is (or `longest` is 0), as on Apple
 /// platforms. WIC lists an icon's frames in an order of its own, neither the
 /// file's nor by size; of two the same size the one with more colors is
-/// first, and wins here.
+/// first, and wins here. With it the icon's own size, its largest frame's.
 fn icon_frame(
     decoder: &IWICBitmapDecoder,
     longest: u32,
-) -> windows::core::Result<IWICBitmapFrameDecode> {
+) -> windows::core::Result<(IWICBitmapFrameDecode, (u32, u32))> {
     let mut best: Option<(u32, IWICBitmapFrameDecode)> = None;
+    let mut largest = (0, 0);
     // SAFETY: COM calls on a live decoder and its frames.
     unsafe {
         for i in 0..decoder.GetFrameCount()? {
@@ -602,6 +603,9 @@ fn icon_frame(
                 continue;
             }
             let side = w.max(h);
+            if side > largest.0.max(largest.1) {
+                largest = (w, h);
+            }
             if best
                 .as_ref()
                 .is_none_or(|(best, _)| fits_better(side, *best, longest))
@@ -609,10 +613,11 @@ fn icon_frame(
                 best = Some((side, frame));
             }
         }
-        match best {
-            Some((_, frame)) => Ok(frame),
-            None => decoder.GetFrame(0),
-        }
+        let frame = match best {
+            Some((_, frame)) => frame,
+            None => decoder.GetFrame(0)?,
+        };
+        Ok((frame, largest))
     }
 }
 
@@ -645,11 +650,11 @@ fn decode_wic(bytes: &[u8], longest: u32) -> windows::core::Result<Picture> {
                 std::ptr::null(),
                 WICDecodeMetadataCacheOnDemand,
             )?;
-            let icon = is_icon(bytes);
-            let frame = if icon {
-                icon_frame(&decoder, longest)?
+            let (frame, icon_size) = if is_icon(bytes) {
+                let (frame, size) = icon_frame(&decoder, longest)?;
+                (frame, Some(size))
             } else {
-                decoder.GetFrame(0)?
+                (decoder.GetFrame(0)?, None)
             };
             let (mut raw_w, mut raw_h) = (0, 0);
             frame.GetSize(&mut raw_w, &mut raw_h)?;
@@ -712,11 +717,7 @@ fn decode_wic(bytes: &[u8], longest: u32) -> windows::core::Result<Picture> {
                 height: out_h,
                 data,
             };
-            // An icon's own size is its largest frame's.
-            let (mut w, mut h) = (w, h);
-            if icon && longest > 0 {
-                icon_frame(&decoder, 0)?.GetSize(&mut w, &mut h)?;
-            }
+            let (w, h) = icon_size.unwrap_or((w, h));
             Ok(Picture::still(pixels, Natural::Pixels(w, h)))
         }
     })
@@ -750,7 +751,7 @@ fn read_wic_size(bytes: &[u8]) -> Option<(u32, u32)> {
             .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .ok()?;
         let frame = if is_icon(bytes) {
-            icon_frame(&decoder, 0).ok()?
+            icon_frame(&decoder, 0).ok()?.0
         } else {
             decoder.GetFrame(0).ok()?
         };
