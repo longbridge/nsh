@@ -326,36 +326,39 @@ const HEAVIEST: u16 = 700;
 /// The furthest the glyphs of `text` can reach below a baseline in the system
 /// font and those it falls back to, which reach `descent` and are `size` at
 /// most: their descent, which holds the glyphs of Latin, Chinese, Japanese and
-/// Korean text, or a quarter of the size for an emoji, which the system draws
-/// larger in small text, and a blurred edge. Glyphs of other scripts can pass it (Thai's lower
-/// vowels, `ģ`, a box drawing line), by less than the font's size.
-fn glyph_reach(text: &str, descent: CGFloat, size: CGFloat) -> CGFloat {
+/// Korean text, or `emoji` for one. Other glyphs can pass it (Thai's lower
+/// vowels, `ģ`, a box drawing line, the heaviest `_`, the pictures of `〽` and
+/// `㊗`), by less than the font's size.
+fn glyph_reach(text: &str, descent: CGFloat, emoji: CGFloat, size: CGFloat) -> CGFloat {
     let within = |c: char| {
         matches!(
             c,
-            '\0'..='\u{B7}'
+            '\0'..='^'
+                | '`'..='\u{B7}'
                 | '\u{B9}'..='\u{C6}'
                 | '\u{C8}'..='\u{E6}'
                 | '\u{E8}'..='\u{FF}'
                 | '\u{2010}'..='\u{2016}'
                 | '\u{2018}'..='\u{2027}'
-                | '\u{2E80}'..='\u{9FFF}'
+                | '\u{2E80}'..='\u{303C}'
+                | '\u{303E}'..='\u{3296}'
+                | '\u{329A}'..='\u{9FFF}'
                 | '\u{AC00}'..='\u{D7A3}'
                 | '\u{F900}'..='\u{FAFF}'
                 | '\u{FF00}'..='\u{FF20}'
                 | '\u{20000}'..='\u{3FFFF}'
         )
     };
-    let emoji = |c: char| {
+    let is_emoji = |c: char| {
         matches!(
             c,
             '\u{200D}' | '\u{FE0F}' | '\u{1F1E6}'..='\u{1F1FF}' | '\u{1F300}'..='\u{1F9FF}'
         )
     };
-    if text.is_ascii() || text.chars().all(within) {
+    if (text.is_ascii() && !text.contains('_')) || text.chars().all(within) {
         descent
-    } else if text.chars().all(|c| within(c) || emoji(c)) {
-        descent.max(size / 4.0 + 1.0)
+    } else if text.chars().all(|c| within(c) || is_emoji(c)) {
+        descent.max(emoji)
     } else {
         descent.max(size)
     }
@@ -423,8 +426,8 @@ pub struct Reach {
 /// The lines a fixed `lineHeight` gives a text.
 pub struct FixedLine {
     pub height: CGFloat,
-    /// The ascent of the strut's font.
-    pub strut_ascent: CGFloat,
+    /// The ascent and descent of the strut's font.
+    pub strut: (CGFloat, CGFloat),
     /// How far the strut's baseline is below a line's top.
     pub baseline: CGFloat,
     /// Device pixels per point.
@@ -448,7 +451,10 @@ impl FixedLine {
         font: impl Fn(&ResolvedTextStyle) -> CFRetained<CTFont>,
     ) -> Reach {
         let unknown = |past| Reach { past, known: false };
-        let (mut up, mut down, mut size) = (self.strut_ascent, 0.0 as CGFloat, 0.0 as CGFloat);
+        let (mut baseline, mut down) = (self.baseline, 0.0 as CGFloat);
+        // The most any font's size and an emoji reach.
+        let (mut size, mut emoji) = (0.0 as CGFloat, 0.0 as CGFloat);
+        let mut heavy = false;
         let mut raised_between = false;
         let (mut named, mut last) = (false, None);
         for span in &text.spans {
@@ -458,18 +464,20 @@ impl FixedLine {
             named |= span.style.font_family.is_some();
             // SAFETY: a valid font.
             let (ascent, descent) = unsafe { (font.ascent(), font.descent()) };
-            up = up.max(ascent + shift);
-            down = down.max(descent - shift);
-            size = size.max(span.style.font_size.0 as CGFloat - shift);
+            let (up, below) = (ascent + shift, descent - shift);
+            // CoreText places a line by its own fonts: one with a taller or
+            // shallower font alone has its baseline lower than the strut's.
+            if (up, below) != self.strut {
+                baseline = baseline.max((up + ((self.height - up - below) / 2.0).max(0.0)).round());
+            }
+            down = down.max(below);
+            let own = CGFloat::from(span.style.font_size.0);
+            size = size.max(own - shift);
+            // The system draws an emoji larger in small text; its edge blurs.
+            emoji = emoji.max(own / 4.0 + 1.0 - shift);
+            heavy |= span.style.font_weight > HEAVIEST;
         }
-        // A taller span lowers the baseline CoreText gives a line from the
-        // strut's.
-        let baseline = if up > self.strut_ascent {
-            self.baseline
-                .max((up + ((self.height - up - down) / 2.0).max(0.0)).round())
-        } else {
-            self.baseline
-        };
+        let ascii = text.text.is_ascii();
         // Glyphs between two pixels are drawn at the lower one.
         let mut slack = 0.0;
         if self.between_pixels(self.height) || raised_between {
@@ -489,7 +497,7 @@ impl FixedLine {
             + if named {
                 down.max(size)
             } else {
-                glyph_reach(&text.text, down, size)
+                glyph_reach(&text.text, down, emoji, size)
             };
         // CoreText leaves the line gap a named font asks for below each of its
         // lines, even at a fixed height, which lowers other fonts' glyphs in
@@ -499,9 +507,13 @@ impl FixedLine {
         if named && (text.spans.iter()).any(|s| unsafe { font(&s.style).leading() } > 0.0) {
             return unknown(reach);
         }
-        let ascii = text.text.is_ascii();
-        // An attachment and some fallback fonts (up to 1.4 of their size tall)
-        // lower a baseline too.
+        // The fonts heavy characters fall back to can lower a baseline however
+        // tall the line is: only the typeset lines tell.
+        if heavy && !ascii {
+            return unknown(reach);
+        }
+        // The fonts characters fall back to can lower a baseline too: Korean's
+        // leaves a gap above the next line. None does so far in a line this tall.
         let lowered = !ascii && self.height < size * 1.4;
         if !lowered && stays(reach) {
             return Reach::default();
@@ -965,13 +977,13 @@ mod tests {
             "ぱジ",
             "“…”",
         ] {
-            assert_eq!(glyph_reach(text, 3.4, 16.0), 3.4, "{text}");
+            assert_eq!(glyph_reach(text, 3.4, 5.0, 16.0), 3.4, "{text}");
         }
         for text in ["👨‍👩‍👧🇨🇳", "Hi 😀"] {
-            assert_eq!(glyph_reach(text, 3.4, 16.0), 5.0, "{text}");
+            assert_eq!(glyph_reach(text, 3.4, 5.0, 16.0), 5.0, "{text}");
         }
-        for text in ["ç", "Ģ", "ผู้", "عيج", "│"] {
-            assert_eq!(glyph_reach(text, 3.4, 16.0), 16.0, "{text}");
+        for text in ["ç", "Ģ", "ผู้", "عيج", "│", "a_b", "〽", "㊗"] {
+            assert_eq!(glyph_reach(text, 3.4, 5.0, 16.0), 16.0, "{text}");
         }
     }
 
@@ -995,7 +1007,7 @@ mod tests {
             let height = CGFloat::from(size);
             let line = FixedLine {
                 height,
-                strut_ascent: ascent,
+                strut: (ascent, descent),
                 baseline: (ascent + (height - ascent - descent) / 2.0).round(),
                 scale: 2.0,
             };

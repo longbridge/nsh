@@ -1706,7 +1706,7 @@ fn prepare_options(
                     .any(|span| is_near_natural_line_height(&font(&span.style), lh)));
         let line = nsh_platform_apple::ink::FixedLine {
             height: lh,
-            strut_ascent: ascent,
+            strut: (ascent, descent),
             baseline: up + shift,
             scale: engine.scale.get(),
         };
@@ -3099,9 +3099,9 @@ mod first_baseline {
     #[test]
     fn glyphs_deeper_than_their_font_tells_get_room() {
         for (content, family, feature, line_height) in [
-            ("1234", None, "'subs'", 12.0),
-            ("1234", Some("Avenir Next"), "'onum'", 16.0),
-            ("g", Some("Hiragino Sans"), "normal", 18.0),
+            ("1234", None, "'subs'", 14.0),
+            ("1234", Some("Avenir Next"), "'onum'", 13.0),
+            ("g", Some("Hiragino Sans"), "normal", 17.0),
         ] {
             let mut text = tight(&[(content, 16.0, false, 0.0)], line_height, 0);
             let style = &mut text.spans[0].style;
@@ -3113,6 +3113,90 @@ mod first_baseline {
                 ink > 0 && ink <= room,
                 "{content} of {family:?} {feature}: {ink} of {room}"
             );
+        }
+    }
+
+    /// Texts that only one of the allowances of `FixedLine::reach_past` tells
+    /// of, as random ones showed them.
+    #[test]
+    fn rarely_lowered_glyphs_get_room() {
+        type Span = (&'static str, f32, bool, f32, u16, Option<&'static str>);
+        let one =
+            |content: &'static str, size: f32| -> Span { (content, size, false, 0.0, 400, None) };
+        // (spans, line height, width, scale, box rounded up, locale)
+        type Case = (Vec<Span>, f32, Option<f32>, f64, bool, Option<&'static str>);
+        let cases: [Case; 7] = [
+            // Lines of a fractional height.
+            (vec![one("1234 Total", 11.0)], 8.5, None, 2.0, true, None),
+            // A baseline shifted between two pixels.
+            (
+                vec![("Home", 14.0, false, -5.25, 400, None)],
+                21.0,
+                None,
+                2.0,
+                true,
+                None,
+            ),
+            // The heaviest `_`, below its font's descent.
+            (
+                vec![("(Q_)", 48.0, true, 0.0, 900, None)],
+                57.0,
+                Some(199.0),
+                3.0,
+                true,
+                Some("ko-KR"),
+            ),
+            // The gap Korean leaves above the next line.
+            (
+                vec![one("gjpqy 国", 35.0), one("설정 gjpqy", 35.0)],
+                44.5,
+                Some(90.0),
+                2.0,
+                true,
+                None,
+            ),
+            // Heavy Japanese lowers its line.
+            (
+                vec![("gjpqy 国", 28.0, true, 0.0, 800, None)],
+                39.5,
+                None,
+                2.0,
+                false,
+                Some("ja-JP"),
+            ),
+            // A lowered emoji.
+            (
+                vec![("😀🎉", 16.5, false, -2.0, 400, None)],
+                24.0,
+                Some(51.0),
+                3.0,
+                true,
+                None,
+            ),
+            // A line without the deeper font of the first.
+            (
+                vec![
+                    ("\n", 30.0, false, 0.0, 400, Some("Avenir Next")),
+                    ("1,234", 30.0, true, 0.0, 100, None),
+                    ("1,234", 30.0, false, 0.0, 700, None),
+                ],
+                30.5,
+                Some(193.0),
+                2.0,
+                true,
+                None,
+            ),
+        ];
+        for (spans, line_height, width, scale, up, locale) in cases {
+            let plain: Vec<_> = spans.iter().map(|s| (s.0, s.1, s.2, s.3)).collect();
+            let mut text = tight(&plain, line_height, 0);
+            for (span, &(.., weight, family)) in text.spans.iter_mut().zip(&spans) {
+                span.style.font_weight = weight;
+                span.style.font_family = family.map(nsh_core::FontFamily::new);
+            }
+            text.locale = locale.and_then(nsh_core::platform::Locale::parse);
+            let (ink, room, _) = under(&text, width, scale, up);
+            assert!(ink <= room, "{spans:?} in {line_height}: {ink} of {room}");
         }
     }
 
