@@ -87,6 +87,9 @@ type FontKey = (
 struct FontCache {
     fonts: Mutex<Generations<FontKey, CFRetained<CTFont>, 64>>,
     ascii: Mutex<Generations<FontKey, std::sync::Arc<ascii::AsciiFontPlan>, 64>>,
+    /// Shared with the layouts whose glyphs may pass their box, which ask it
+    /// once something shows them ([`Overhang`]).
+    inks: std::sync::Arc<nsh_platform_apple::ink::InkDescents>,
 }
 
 impl FontCache {
@@ -123,6 +126,7 @@ impl FontCache {
     fn clear(&self) {
         self.fonts.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.ascii.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.inks.clear();
     }
 }
 
@@ -516,7 +520,7 @@ pub(super) struct CorePrepared {
     /// view's content draws below its frame ([`overflow_below`]).
     underline_reach: CGFloat,
     /// The furthest its glyphs can reach below a baseline, when that may pass
-    /// a line of its fixed `lineHeight` ([`reach_past_line`]; 0: they stay
+    /// a line of its fixed `lineHeight` (`ink::FixedLine::reach_past`; 0: they stay
     /// inside).
     reach: CGFloat,
 }
@@ -601,8 +605,7 @@ pub(crate) struct LaidLine {
 /// asking about its lines. Text the core lays out and nothing shows (the
 /// rest of a long page, at every width of a window's resize) is never
 /// typeset twice. Texts with attachments are made at once: their
-/// placeholders' places go back to the core. So are those whose glyphs may
-/// reach below the box: how far sizes their view's layer.
+/// placeholders' places go back to the core.
 pub(crate) struct CoreTextLayout {
     laid: std::sync::OnceLock<LaidLines>,
     /// What typesets the lines, until they are made: the framesetter,
@@ -623,9 +626,20 @@ pub(crate) struct CoreTextLayout {
     ascii: Option<ascii::AsciiLaid>,
     /// [`Prepared::underline_reach`].
     underline_reach: CGFloat,
-    /// How far its glyphs reach below its frame, under a fixed `lineHeight`
-    /// too short for them (`core_text::ink_overhang`).
-    ink_overhang: CGFloat,
+    /// What finds how far its glyphs reach below its frame, if they may.
+    overhang: Option<Overhang>,
+}
+
+/// How far the glyphs of a layout reach below its frame, under a fixed
+/// `lineHeight` that may be too short for them: found when its view's layer is
+/// first sized, from the lines that layer draws.
+struct Overhang {
+    /// [`CorePrepared::reach`].
+    reach: CGFloat,
+    /// Device pixels per point of the screen it is laid out for.
+    scale: CGFloat,
+    inks: std::sync::Arc<nsh_platform_apple::ink::InkDescents>,
+    found: std::sync::OnceLock<CGFloat>,
 }
 
 impl CoreTextLayout {
@@ -633,6 +647,24 @@ impl CoreTextLayout {
     /// forcing layout, or `None` when the full view box must be painted.
     pub(super) fn tight_size(&self) -> Option<CGSize> {
         self.tight
+    }
+
+    /// How far its glyphs reach below its frame (0: they stay inside). Lays
+    /// the text out if some may not.
+    fn ink_overhang(&self) -> CGFloat {
+        let Some(overhang) = &self.overhang else {
+            return 0.0;
+        };
+        *overhang.found.get_or_init(|| {
+            nsh_platform_apple::ink::ink_overhang(
+                self.lines.iter().map(|l| (&*l.line, l.origin.y)),
+                overhang.reach,
+                self.line_height,
+                self.height,
+                overhang.scale,
+                &overhang.inks,
+            )
+        })
     }
 
     /// Single-line ASCII fast-path layout, if eligible.
@@ -1982,7 +2014,13 @@ fn prepare_core(
                     .spans
                     .iter()
                     .any(|span| is_near_natural_line_height(&engine.fonts.get(&span.style), lh)));
-        let reach = reach_past_line(engine, text, lh, ascent, up + shift);
+        let line = nsh_platform_apple::ink::FixedLine {
+            height: lh,
+            strut_ascent: ascent,
+            baseline: up + shift,
+            scale: engine.scale.get(),
+        };
+        let reach = line.reach_past(text, &engine.fonts.inks, |style| engine.fonts.get(style));
         (Some(up), shift, near, reach)
     } else {
         (None, 0.0, false, 0.0)
@@ -2017,53 +2055,6 @@ fn prepare_core(
             && text.attachments.is_empty(),
         underline_reach: underline_reach(engine, text),
         reach,
-    }
-}
-
-/// The furthest the glyphs of `text` can reach below a baseline
-/// (`core_text::glyph_reach`), if that may pass the bottom of a line `lh` tall
-/// whose strut (`strut_ascent` up from the baseline) has its baseline `strut`
-/// below the top; 0 when every glyph stays inside, as in a line with room for
-/// its fonts.
-fn reach_past_line(
-    engine: &CoreTextEngine,
-    text: &AttributedText,
-    lh: CGFloat,
-    strut_ascent: CGFloat,
-    strut: CGFloat,
-) -> CGFloat {
-    let (mut up, mut down, mut size) = (strut_ascent, 0.0 as CGFloat, 0.0 as CGFloat);
-    for span in &text.spans {
-        let font = engine.fonts.get(&span.style);
-        let shift = span.style.baseline_shift.0 as CGFloat;
-        // SAFETY: a valid font.
-        let (ascent, descent) = unsafe { (font.ascent(), font.descent()) };
-        up = up.max(ascent + shift);
-        down = down.max(descent - shift);
-        size = size.max(span.style.font_size.0 as CGFloat - shift);
-    }
-    let reach = nsh_platform_apple::core_text::glyph_reach(&text.text, down, size);
-    // A taller span, an attachment or a fallback font (up to 1.4 of its size
-    // tall for Chinese and Japanese) lowers the baseline CoreText gives a
-    // line from the strut's.
-    let baseline = if up > strut_ascent {
-        strut.max((up + ((lh - up - down) / 2.0).max(0.0)).round())
-    } else {
-        strut
-    };
-    let lowered = !text.attachments.is_empty() || (!text.text.is_ascii() && lh < size * 1.4);
-    // Lines of a fractional height can have their baselines between two pixels,
-    // which are drawn at the lower one.
-    let scale = engine.scale.get();
-    let pixel = if (lh * scale - (lh * scale).round()).abs() > 1e-3 {
-        1.0 / scale
-    } else {
-        0.0
-    };
-    if lowered || baseline + pixel + reach > lh + 0.01 {
-        reach
-    } else {
-        0.0
     }
 }
 
@@ -2120,7 +2111,20 @@ fn decoration_code(style: nsh_core::DecorationStyle) -> i32 {
 pub(crate) fn overflow_below(layout: &nsh_core::TextLayout) -> CGFloat {
     layout
         .downcast::<CoreTextLayout>()
-        .map_or(0.0, |l| l.underline_reach.max(l.ink_overhang).ceil())
+        .map_or(0.0, |l| l.underline_reach.max(l.ink_overhang()).ceil())
+}
+
+/// [`overflow_below`] for a view that got another size, seen or not: a text
+/// nothing has drawn yet is not laid out for it, as it has no picture to keep.
+/// Its layer gets the whole size when it is drawn.
+pub(crate) fn overflow_below_drawn(layout: &nsh_core::TextLayout) -> CGFloat {
+    layout.downcast::<CoreTextLayout>().map_or(0.0, |l| {
+        if l.laid.get().is_some() {
+            overflow_below(layout)
+        } else {
+            l.underline_reach.ceil()
+        }
+    })
 }
 
 impl TextEngine for CoreTextEngine {
@@ -2340,7 +2344,7 @@ impl TextEngine for CoreTextEngine {
                 tight,
                 ascii: Some(laid_ascii),
                 underline_reach: 0.0,
-                ink_overhang: 0.0,
+                overhang: None,
             };
             return TextLayout(std::sync::Arc::new(layout));
         }
@@ -2362,7 +2366,7 @@ impl TextEngine for CoreTextEngine {
         } else {
             None
         };
-        let mut layout = CoreTextLayout {
+        let layout = CoreTextLayout {
             laid: std::sync::OnceLock::new(),
             line_height: core.line_height,
             source: std::sync::Mutex::new(Some(prepared.clone())),
@@ -2370,17 +2374,13 @@ impl TextEngine for CoreTextEngine {
             tight,
             ascii: None,
             underline_reach: core.underline_reach,
-            ink_overhang: 0.0,
+            overhang: (core.reach > 0.0).then(|| Overhang {
+                reach: core.reach,
+                scale: self.scale.get(),
+                inks: self.fonts.inks.clone(),
+                found: std::sync::OnceLock::new(),
+            }),
         };
-        if core.reach > 0.0 {
-            layout.ink_overhang = nsh_platform_apple::core_text::ink_overhang(
-                layout.lines.iter().map(|l| (&*l.line, l.origin.y)),
-                core.reach,
-                core.line_height,
-                size.height.0 as CGFloat,
-                self.scale.get(),
-            );
-        }
         if !core.attachments.is_empty() {
             let _ = layout.lines.len();
         }
@@ -6510,7 +6510,7 @@ mod tests {
             .rfind(|&y| inked(y))
             .map_or(0, |y| y + 1 - bottom);
         let room = (super::overflow_below(&layout) * scale) as usize;
-        (ink, room, laid.ink_overhang)
+        (ink, room, laid.ink_overhang())
     }
 
     /// A text of spans (content, size, italic, baseline shift) at a fixed
@@ -6643,6 +6643,38 @@ mod tests {
         }
     }
 
+    /// A tight text costs what it did: one whose glyphs stay inside is known
+    /// to before it is typeset, and none is laid out for its room until
+    /// something shows it, whatever sizes its view gets.
+    #[test]
+    fn a_tight_text_is_laid_out_only_once_shown() {
+        let engine =
+            CoreTextEngine::on_screen(nsh_platform_apple::core_text::DeviceScale::new(2.0));
+        for (content, may_pass) in [
+            ("1234 Total", false),
+            ("设置中心", false),
+            ("Home 设置", false),
+            ("Sign in", true),
+            ("设置，", true),
+        ] {
+            for size in [16.0, 32.0] {
+                let of = format!("{content} at {size}");
+                let prepared = engine.prepare(&tight(&[(content, size, false, 0.0)], size, 0));
+                assert_eq!(prepared.as_core().reach > 0.0, may_pass, "{of}");
+                let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+                let laid = layout
+                    .downcast::<super::CoreTextLayout>()
+                    .expect("CoreText");
+                assert_eq!(super::overflow_below_drawn(&layout), 0.0, "{of}");
+                assert!(laid.laid.get().is_none(), "{of}: laid out unseen");
+                let below = super::overflow_below(&layout);
+                assert_eq!(below > 0.0, may_pass, "{of}");
+                assert_eq!(laid.laid.get().is_some(), may_pass, "{of}");
+                assert_eq!(super::overflow_below_drawn(&layout), below, "{of}");
+            }
+        }
+    }
+
     /// The ASCII fast path, which knows no room below the box, is for natural
     /// line heights alone: with a fixed `lineHeight` the same text is
     /// CoreText's, and its descenders get their room.
@@ -6665,8 +6697,8 @@ mod tests {
                 .expect("CoreText");
             let of = format!("{content} in {line_height}");
             assert_eq!(prepared.as_ascii().is_some(), fast, "{of}");
-            assert_eq!(laid.ascii_fast().is_some(), fast, "{of}");
-            assert_eq!(laid.ink_overhang > 0.0, line_height == 16.0, "{of}");
+            assert!(fast || laid.ascii_fast().is_none(), "{of}");
+            assert_eq!(laid.ink_overhang() > 0.0, line_height == 16.0, "{of}");
         }
     }
 
@@ -6674,7 +6706,7 @@ mod tests {
     /// the room a text gets, and a text with none under its box gets none.
     #[test]
     fn random_tight_texts_are_drawn_whole() {
-        const WORDS: [&str; 18] = [
+        const WORDS: [&str; 24] = [
             "Sign in",
             "gjpqy",
             "1,234",
@@ -6693,6 +6725,12 @@ mod tests {
             "ខ្ញុំ",
             "\n",
             "བསྒྲུབ",
+            "1234 Total",
+            "設置 Home 中心",
+            "帍蚃廲蝥瀌",
+            "e\u{323}ş q\u{323}",
+            "カナ。",
+            "각힣 (중)",
         ];
         let cases = 300;
         let mut seed = 8706_u64;
@@ -6713,19 +6751,40 @@ mod tests {
                     _ => size,
                 };
                 let shift = if random(6) == 0 {
-                    random(13) as f32 - 6.0
+                    random(49) as f32 / 4.0 - 6.0
                 } else {
                     0.0
                 };
-                spans.push((WORDS[random(18) as usize], size, random(5) == 0, shift));
+                spans.push((WORDS[random(24) as usize], size, random(5) == 0, shift));
             }
             let width = (random(2) == 0).then(|| 40.0 + random(200) as f32);
             let max_lines = [0, 0, 1, 2][random(4) as usize];
             let scale = 1.0 + random(3) as f64;
             let up = random(2) == 0;
-            let (ink, room, over) = under(&tight(&spans, line_height, max_lines), width, scale, up);
+            let mut text = tight(&spans, line_height, max_lines);
+            for span in &mut text.spans {
+                span.style.font_weight = [400, 400, 100, 700, 800, 900][random(6) as usize];
+                // Some of these leave a gap between lines.
+                span.style.font_family = match random(12) {
+                    0 => Some("Helvetica Neue"),
+                    1 => Some("Hiragino Sans"),
+                    2 => Some("Georgia"),
+                    _ => None,
+                }
+                .map(nsh_core::FontFamily::new);
+            }
+            // Korean takes Chinese characters from its own font.
+            text.locale = match random(6) {
+                0 => nsh_core::platform::Locale::parse("ko-KR"),
+                1 => nsh_core::platform::Locale::parse("ja-JP"),
+                _ => None,
+            };
+            let weights: Vec<u16> = text.spans.iter().map(|s| s.style.font_weight).collect();
+            let families: Vec<_> = text.spans.iter().map(|s| s.style.font_family).collect();
+            let language = text.locale;
+            let (ink, room, over) = under(&text, width, scale, up);
             let of = format!(
-                "{case}: {spans:?} in {line_height}, {width:?}, {max_lines} lines, {scale}x, {up}"
+                "{case}: {spans:?} of {weights:?}, {families:?}, {language:?} in {line_height}, {width:?}, {max_lines} lines, {scale}x, {up}"
             );
             assert!(
                 ink <= room,

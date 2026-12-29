@@ -60,6 +60,7 @@ type FontKey = (
 #[derive(Default)]
 struct FontCache {
     fonts: RefCell<Generations<FontKey, CFRetained<CTFont>, 64>>,
+    inks: nsh_platform_apple::ink::InkDescents,
 }
 
 impl FontCache {
@@ -84,6 +85,7 @@ impl FontCache {
 
     fn clear(&self) {
         self.fonts.borrow_mut().clear();
+        self.inks.clear();
     }
 }
 
@@ -379,8 +381,9 @@ pub struct Prepared {
     /// The root strut font's size.
     strut_size: CGFloat,
     /// The furthest its glyphs can reach below a baseline with a fixed
-    /// `lineHeight` (`core_text::glyph_reach`; 0 without one). A line's own
-    /// typographic bounds do not say: CoreText fits them to the height.
+    /// `lineHeight` (`ink::FixedLine::reach_past`; 0: none passes its line). A
+    /// line's own typographic bounds do not say: CoreText fits them to the
+    /// height.
     reach: CGFloat,
     /// Attachments: placeholder offset (UTF-16) and how far its top is
     /// above the baseline (`TextAttachment::ascent`).
@@ -1650,7 +1653,7 @@ fn prepare_options(
             )
         })
         .collect();
-    let (strut_up, strut_shift, may_undermeasure_last_line) = if lh > 0.0 {
+    let (strut_up, strut_shift, may_undermeasure_last_line, reach) = if lh > 0.0 {
         let strut_font = engine.fonts.get(&strut_style);
         // SAFETY: a valid font.
         let (ascent, descent, leading) = unsafe {
@@ -1692,9 +1695,16 @@ fn prepare_options(
                     .spans
                     .iter()
                     .any(|span| is_near_natural_line_height(&engine.fonts.get(&span.style), lh)));
-        (Some(up), shift, near)
+        let line = nsh_platform_apple::ink::FixedLine {
+            height: lh,
+            strut_ascent: ascent,
+            baseline: up + shift,
+            scale: engine.scale.get(),
+        };
+        let reach = line.reach_past(text, &engine.fonts.inks, |style| engine.fonts.get(style));
+        (Some(up), shift, near, reach)
     } else {
-        (None, 0.0, false)
+        (None, 0.0, false, 0.0)
     };
     Prepared {
         framesetter,
@@ -1713,20 +1723,7 @@ fn prepare_options(
         may_undermeasure_last_line,
         compresses_punctuation: text.text.chars().any(is_cjk_punctuation),
         strut_size: strut_style.font_size.0 as CGFloat,
-        reach: if lh > 0.0 {
-            let (descent, size) = text.spans.iter().fold((0.0, 0.0), |(d, s), span| {
-                // SAFETY: a valid font.
-                let descent = unsafe { engine.fonts.get(&span.style).descent() };
-                let down = -span.style.baseline_shift.0 as CGFloat;
-                (
-                    CGFloat::max(d, descent + down),
-                    CGFloat::max(s, span.style.font_size.0 as CGFloat + down),
-                )
-            });
-            nsh_platform_apple::core_text::glyph_reach(&text.text, descent, size)
-        } else {
-            0.0
-        },
+        reach,
         strut_up,
         strut_shift,
         attachments,
@@ -2130,12 +2127,13 @@ impl TextEngine for CoreTextEngine {
         // descents.
         let mut ink_bottom = underline_bottom;
         if prepared.reach > 0.0 {
-            let over = nsh_platform_apple::core_text::ink_overhang(
+            let over = nsh_platform_apple::ink::ink_overhang(
                 lines.iter().map(|line| (&*line.line, line.origin.y)),
                 prepared.reach,
                 prepared.line_height,
                 height,
                 self.scale.get(),
+                &self.fonts.inks,
             );
             if over > 0.0 {
                 ink_bottom = ink_bottom.max(height + over);
@@ -3086,7 +3084,7 @@ mod first_baseline {
     /// the room a text gets, and a text with none under its box gets none.
     #[test]
     fn random_tight_texts_are_drawn_whole() {
-        const WORDS: [&str; 18] = [
+        const WORDS: [&str; 24] = [
             "Sign in",
             "gjpqy",
             "1,234",
@@ -3105,6 +3103,12 @@ mod first_baseline {
             "ខ្ញុំ",
             "\n",
             "བསྒྲུབ",
+            "1234 Total",
+            "設置 Home 中心",
+            "帍蚃廲蝥瀌",
+            "e\u{323}ş q\u{323}",
+            "カナ。",
+            "각힣 (중)",
         ];
         let cases = 300;
         let mut seed = 8706_u64;
@@ -3125,19 +3129,40 @@ mod first_baseline {
                     _ => size,
                 };
                 let shift = if random(6) == 0 {
-                    random(13) as f32 - 6.0
+                    random(49) as f32 / 4.0 - 6.0
                 } else {
                     0.0
                 };
-                spans.push((WORDS[random(18) as usize], size, random(5) == 0, shift));
+                spans.push((WORDS[random(24) as usize], size, random(5) == 0, shift));
             }
             let width = (random(2) == 0).then(|| 40.0 + random(200) as f32);
             let max_lines = [0, 0, 1, 2][random(4) as usize];
             let scale = 1.0 + random(3) as f64;
             let up = random(2) == 0;
-            let (ink, room, over) = under(&tight(&spans, line_height, max_lines), width, scale, up);
+            let mut text = tight(&spans, line_height, max_lines);
+            for span in &mut text.spans {
+                span.style.font_weight = [400, 400, 100, 700, 800, 900][random(6) as usize];
+                // Some of these leave a gap between lines.
+                span.style.font_family = match random(12) {
+                    0 => Some("Helvetica Neue"),
+                    1 => Some("Hiragino Sans"),
+                    2 => Some("Georgia"),
+                    _ => None,
+                }
+                .map(nsh_core::FontFamily::new);
+            }
+            // Korean takes Chinese characters from its own font.
+            text.locale = match random(6) {
+                0 => nsh_core::platform::Locale::parse("ko-KR"),
+                1 => nsh_core::platform::Locale::parse("ja-JP"),
+                _ => None,
+            };
+            let weights: Vec<u16> = text.spans.iter().map(|s| s.style.font_weight).collect();
+            let families: Vec<_> = text.spans.iter().map(|s| s.style.font_family).collect();
+            let language = text.locale;
+            let (ink, room, over) = under(&text, width, scale, up);
             let of = format!(
-                "{case}: {spans:?} in {line_height}, {width:?}, {max_lines} lines, {scale}x, {up}"
+                "{case}: {spans:?} of {weights:?}, {families:?}, {language:?} in {line_height}, {width:?}, {max_lines} lines, {scale}x, {up}"
             );
             assert!(
                 ink <= room,

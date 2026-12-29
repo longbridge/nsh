@@ -3942,6 +3942,15 @@ impl NshView {
     /// Desired frame of its `content` layer in the view's space, or `None`
     /// when nothing visible is painted (avoiding empty backing stores).
     fn desired_content_bounds(&self) -> Option<CGRect> {
+        self.content_bounds_with(crate::text::overflow_below)
+    }
+
+    /// [`Self::desired_content_bounds`], with what gives how far a text draws
+    /// below its box.
+    fn content_bounds_with(
+        &self,
+        overflow_below: impl Fn(&nsh_core::TextLayout) -> CGFloat,
+    ) -> Option<CGRect> {
         let size = self.view_frame().size;
         if size.width <= 0.0 || size.height <= 0.0 {
             return None;
@@ -3956,7 +3965,7 @@ impl NshView {
             let below = if state.clips() {
                 0.0
             } else {
-                crate::text::overflow_below(&drawn.layout)
+                overflow_below(&drawn.layout)
             };
             return Some(CGRect::new(
                 CGPoint::new(0.0, 0.0),
@@ -5145,7 +5154,7 @@ impl NshView {
 
     /// Updates its content layers when the view's box changed size.
     fn resize_content_layers(&self) {
-        let Some(bounds) = self.desired_content_bounds() else {
+        let Some(bounds) = self.content_bounds_with(crate::text::overflow_below_drawn) else {
             self.clear_content_layers();
             return;
         };
