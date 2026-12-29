@@ -179,7 +179,12 @@ hung-up or full output queue. Signals do only an atomic store; cleanup runs on t
 `run_app` honors the remainder of a poll that returns `Idle` early, capped by the next frame deadline, so
 spurious wakeups do not turn into a busy loop. Engine wakeups coalesce until rendering, animation deadlines are
 consumed by a frame, and the performance HUD stops scheduling after its idle update. Pending work still has an
-immediate deadline. The maximum sleep remains 16 ms; headless hosts use the same loop and sleep contract.
+immediate deadline. The engine's commits do not end that remainder (`Wake::wait`): those of one wait are drawn as one
+frame. It ends when the encoder has no picture left (`Wake::encoded`), so pictures that change together share a frame
+and one that takes longer than a frame to encode is drawn when it is ready, not up to 16 ms later. A wait after one
+that ended early is whole: pictures that change all the time get at most one early frame for each whole wait. Where the
+reader itself waits (macOS), nothing ends early. The maximum sleep remains 16 ms; headless hosts use the same loop and
+sleep contract.
 
 The host integration binary has private-PTY regressions for each stop signal, partial input, hangup with and
 without a controlling terminal, closed stdin, and shutdown with a full output queue. The default parallel

@@ -677,6 +677,12 @@ impl AppView {
         deadline
     }
 
+    /// Waits `timeout`, or until the pictures to encode are encoded.
+    #[cfg(feature = "run-app")]
+    pub(crate) fn wait(&self, timeout: std::time::Duration) {
+        self.surface.wake.wait(timeout);
+    }
+
     /// Whether app code requested exit. Standalone loops close; embedders decide their own response.
     pub fn exit_requested(&self) -> bool {
         self.tree.exit

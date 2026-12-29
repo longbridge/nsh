@@ -401,9 +401,14 @@ impl Loader {
                 .name("nsh-tui-images".into())
                 .spawn(move || {
                     // Ends with the surface, which drops the sender.
-                    for (job, (tx, wake)) in rx {
+                    for (job, (tx, wake)) in &rx {
                         if tx.send(Message::Image(job.run())).is_ok() {
                             wake.notify();
+                        }
+                        // Pictures that change together show together: not a
+                        // frame for each.
+                        if rx.is_empty() {
+                            wake.encoded();
                         }
                     }
                 });
@@ -1414,6 +1419,37 @@ mod tests {
         // A box of more pixels is still sent smaller, in its proportions.
         let icon = picture(16, 16, [255, 0, 0, 255]);
         assert_eq!(contain.unenlarged(&icon, 1600, 1000), (256, 160));
+    }
+
+    #[test]
+    fn a_wait_ends_with_the_last_of_the_pictures_to_encode() {
+        let (tx, inbox) = crossbeam_channel::unbounded();
+        let wake = Arc::new(Wake::default());
+        let mut loader = Loader::default();
+        loader.start((tx, wake.clone()), Context::default());
+        // The first takes long enough for the others to be there.
+        for side in [1000, 10, 10] {
+            let picture = Picture::new(1, 1, Rgba::Decoded(vec![255; 4]));
+            assert!(loader.encode(Job {
+                view: 1,
+                key: FitKey {
+                    picture: picture.key(),
+                    cols: 1,
+                    rows: 1,
+                    mode: ResizeMode::Stretch,
+                    position: ObjectPosition::default(),
+                    tint: None,
+                    pixels: (10, 20),
+                },
+                id: 1,
+                picture,
+                fit: fit(ResizeMode::Stretch, (1.0, 1.0), (8.0, 16.0)),
+                pixels: (side, side),
+                cells: (1, 1),
+            }));
+        }
+        wake.wait(std::time::Duration::from_secs(60));
+        assert_eq!(inbox.len(), 3);
     }
 
     #[test]
