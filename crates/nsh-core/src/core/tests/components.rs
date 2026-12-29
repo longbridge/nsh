@@ -4115,6 +4115,25 @@ fn a_scale_watch_hears_its_element_leave_and_come_to_another_zoom() {
     assert_eq!(heard(&mut core), [2.0]);
 }
 
+/// The platform is told a view's direction and then that it has none: that
+/// view is still known to have a watched element in it.
+#[test]
+fn a_scale_watch_hears_a_view_leave_that_had_a_direction() {
+    let (mut core, [[first, pane, _], _]) = two_pages();
+    core.set_zoom(first, 2.0);
+    assert_eq!(heard(&mut core), [2.0]);
+    let rtl = [("direction", StyleValue::Str("rtl"))];
+    for style in [&rtl[..], &[]] {
+        apply(&mut core, vec![style_op(pane, style)]);
+        let batch = core.commit().unwrap();
+        let told = |item: &MountItem| matches!(item, MountItem::Directions(_));
+        assert!(batch.items.iter().any(told), "{style:?}");
+    }
+    assert!(SCALES.take().is_empty());
+    put(&mut core, pane, None);
+    assert_eq!(heard(&mut core), [1.0]);
+}
+
 /// Two zooming scroll views as [`Watched`]'s. The scale of the first's box is
 /// watched, from stage 1 on the second's too, and at stage 2 twice: each goes
 /// to [`SCALES`], with 10, 20 or 30 added.
