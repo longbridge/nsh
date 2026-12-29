@@ -45,6 +45,9 @@ pub mod handoff;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod headless;
+// Shared by the macOS and iOS network stacks, as `http_store` is.
+#[doc(hidden)]
+pub mod head_deadline;
 // The cookies, credentials and HTTP cache of the sessions behind `fetch`, for
 // the macOS and iOS network stacks, no API of apps': hidden from the docs, so
 // it stays out of what NSH keeps compatible.
