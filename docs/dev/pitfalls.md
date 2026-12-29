@@ -1201,8 +1201,10 @@ Things that were found the hard way. Read the section of the area you change bef
   hidden; a player plays on in the background, so `VideoBox` pauses it as the activity stops (`NshView.stopped`), unless its
   `audioSession` says it is to be heard there; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
 - **Android, native views draw unclipped**: boxes do not clip their children, so a view whose `onDraw` calls
-  `Canvas.drawColor` fills the window, not its own bounds. A `WebView` does until its page first paints: `WebBox.Page` clips
-  its canvas itself.
+  `Canvas.drawColor` fills the window, not its own bounds. A `WebView` does until its page first paints: `WebBox` clips
+  its children. Do not clip a web view's canvas in `onDraw`: where nothing of it shows, HWUI still draws it, and inside a
+  layer (`opacity`, a sliding screen) the GL renderer's RenderThread crashes on the empty clip. A view its parent clips is
+  left out instead.
 - **A web view answers every frame of a page**: script message handlers and Android's JavaScript interfaces reach
   `<iframe>`s too, also where the script using them is injected into the page only. Check `WKFrameInfo.isMainFrame`
   (`nsh-platform-apple`'s `web_frame.rs`), or have the page's script use a secret no page can read (`bridge`: the

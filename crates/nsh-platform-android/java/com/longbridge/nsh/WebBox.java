@@ -166,6 +166,17 @@ final class WebBox extends WidgetBox {
         attach(web);
     }
 
+    /**
+     * Always clips the web view to its bounds, which other boxes do not do ({@link Box#drawsInside}): until its page
+     * first paints, a WebView fills all it may draw on with its color ({@code Canvas.drawColor}), the whole window.
+     * Do not clip its canvas instead: HWUI leaves out a view its parent clips where nothing of it shows, but draws one
+     * whose own clip is empty, and in a layer that crashes the RenderThread ({@link StackBox#slideLayer}).
+     */
+    @Override
+    public void setClipChildren(boolean clip) {
+        super.setClipChildren(true);
+    }
+
     /** The core's request {@code request} for download {@code download}: 0 start into {@code staging}, 1 cancel. */
     void downloadRequest(String request, int operation, String download, String staging) {
         if (operation == 0) downloads.start(request, download, staging);
@@ -239,17 +250,6 @@ final class WebBox extends WidgetBox {
             boolean gesture = settings.getMediaPlaybackRequiresUserGesture();
             settings.setMediaPlaybackRequiresUserGesture(!gesture);
             settings.setMediaPlaybackRequiresUserGesture(gesture);
-        }
-
-        /**
-         * Until its page first paints, a WebView fills all it may draw on with its color ({@code Canvas.drawColor}).
-         * Boxes do not clip their children ({@link Box#drawsInside}), so that was the whole window.
-         */
-        @Override
-        protected void onDraw(android.graphics.Canvas canvas) {
-            int left = getScrollX(), top = getScrollY();
-            canvas.clipRect(left, top, left + getWidth(), top + getHeight());
-            super.onDraw(canvas);
         }
 
         @Override
