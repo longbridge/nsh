@@ -200,6 +200,15 @@ fn a_key_typed_after_the_one_that_enters_an_open_submenu_goes_on_in_it() {
     shows_log(&mut app, "share open Hover");
 }
 
+/// Each key typed ahead goes on from the one before it, a letter too.
+#[test]
+fn keys_typed_ahead_in_a_menu_the_pointer_opened_act_in_order() {
+    let mut app = start_paused();
+    app.press_keys(&["down", "end", "n"]).unwrap();
+    app.press_key("enter").unwrap();
+    shows_log(&mut app, "chose new");
+}
+
 #[test]
 fn escape_closes_a_desktop_submenu_as_a_cancel() {
     let mut app = start(Os::MacOs, Idiom::Desktop);

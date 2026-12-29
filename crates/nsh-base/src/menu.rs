@@ -964,6 +964,8 @@ struct Items {
     /// one before it left the menu, as the desktops' menus take keys typed
     /// ahead.
     busy: Rc<Cell<u32>>,
+    /// Whether the keys wait for the order watch to look ([`Self::place`]).
+    placing: Rc<Cell<bool>>,
     queued: Rc<RefCell<VecDeque<Queued>>>,
     /// Each item's select, by key, for a Return or Space typed ahead of
     /// the focus.
@@ -993,11 +995,8 @@ impl Drop for Busy {
     fn drop(&mut self) {
         let items = &self.0;
         items.busy.set(items.busy.get() - 1);
-        while items.busy.get() == 0 {
-            let Some(next) = items.queued.borrow_mut().pop_front() else {
-                break;
-            };
-            next();
+        if items.busy.get() == 0 && !items.queued.borrow().is_empty() {
+            items.place();
         }
     }
 }
@@ -1051,11 +1050,17 @@ impl Items {
                     let mut taken: Vec<Option<Entry>> = list.drain(..).map(Some).collect();
                     list.extend(order.iter().filter_map(|&i| taken[i].take()));
                 }
+                let placed = items.placing.replace(false);
                 items.ask_again();
-                if same && items.keyed.get().is_none() {
+                if !same || items.keyed.get().is_some() {
+                    items.focus_pending();
+                } else if !placed {
                     return false;
                 }
-                items.focus_pending();
+                if placed {
+                    items.busy.set(items.busy.get() - 1);
+                    items.run_queued();
+                }
                 true
             },
         );
@@ -1070,6 +1075,7 @@ impl Items {
             scrolls: Rc::new(RefCell::new(Vec::new())),
             cursor: Rc::default(),
             busy: Rc::new(Cell::new(0)),
+            placing: Rc::default(),
             queued: Rc::new(RefCell::new(VecDeque::new())),
             selects: Rc::new(RefCell::new(Vec::new())),
             typeahead: Rc::new(RefCell::new((None, Typeahead::default()))),
@@ -1083,7 +1089,8 @@ impl Items {
     /// order watch finds the items already in order (and therefore does
     /// not call its change handler).
     fn focus_pending(&self) {
-        if let Some(how) = self.keyed.get() {
+        // Not before the order watch has looked, when the keys wait for it.
+        if let Some(how) = self.keyed.get().filter(|_| !self.placing.get()) {
             let level = how.level();
             let (start, dir) = match how {
                 Keyed::First | Keyed::Submenu(_) => (Start::Outside, Dir::Forward),
@@ -1123,8 +1130,9 @@ impl Items {
     /// on its way out keeps the children the app gave it, and JS reads them
     /// again only once it is open again (`lazy`): by then the key that
     /// opened it has focused one of the old items, which goes with its focus.
-    /// Items that come later than that (the app loads them) take no focus:
-    /// it may be in the menu's own field by then.
+    /// While that item keeps the focus, new ones that take its place in one
+    /// update ask too, however late. Items that come after it left (the app
+    /// loads them) take no focus: it may be in the menu's own field by then.
     fn ask_again(&self) {
         let Some(Reopened {
             how,
@@ -1385,19 +1393,19 @@ impl Items {
     }
 
     /// Focuses the first enabled item of submenu `level` once its items
-    /// are there (now, when they already are).
+    /// are there (in this round, when they already are).
     fn focus_first(&self, level: u32) {
         self.focus_keyed(Keyed::Submenu(level));
     }
 
-    /// Focuses what `how` names once its items are there (now, when they
-    /// already are).
+    /// Focuses what `how` names once its items are there (in this round,
+    /// when they already are).
     fn focus_keyed(&self, how: Keyed) {
         self.pending.replace(None);
         self.keyed.replace(Some(how));
         self.ask(how);
         // The keys typed after this one go on from there.
-        self.focus_pending();
+        self.place();
     }
 
     /// Adds an item of submenu `level` (the item of a [`MenuList`]'s
@@ -1488,23 +1496,48 @@ impl Items {
     /// since, whose focus may still be on its way) to the enabled item of
     /// its level that `step` names.
     fn step(&self, key: u64, step: ItemStep) {
-        self.in_turn(move |items| {
-            let key = items.moved_to().unwrap_or(key);
-            if let Some(level) = items.level_of(key) {
-                items.step_in(level, Some(key), step);
-            }
-        });
+        self.in_turn(move |items| items.step_from(items.moved_to().unwrap_or(key), step));
     }
 
-    /// Runs a key's move now, or once the moves under way ended.
-    fn in_turn(&self, run: impl FnOnce(&Items) + 'static) {
-        if self.busy.get() == 0 {
-            return run(self);
+    /// [`Self::step`] from item `key`, its turn come.
+    fn step_from(&self, key: u64, step: ItemStep) {
+        if let Some(level) = self.level_of(key) {
+            self.step_in(level, Some(key), step);
         }
+    }
+
+    /// Runs a key's move at the end of this round, or once the moves under
+    /// way ended, when the menu knows which items are in the tree.
+    fn in_turn(&self, run: impl FnOnce(&Items) + 'static) {
         let items = self.clone();
         self.queued
             .borrow_mut()
             .push_back(Box::new(move || run(&items)));
+        if self.busy.get() == 0 {
+            self.place();
+        }
+    }
+
+    /// Has the order watch look at which items are in the tree at the end of
+    /// this round, before the keys go on. The core tells the menu of an item
+    /// that leaves alone, not of all of them leaving with what holds them (a
+    /// view of results the app takes out but keeps): following that would
+    /// cost every panel that opens or closes.
+    fn place(&self) {
+        if !self.placing.replace(true) {
+            self.busy.set(self.busy.get() + 1);
+        }
+        self.order.invalidate();
+    }
+
+    /// Runs the keys' moves that wait, up to one that measures first.
+    fn run_queued(&self) {
+        while self.busy.get() == 0 {
+            let Some(next) = self.queued.borrow_mut().pop_front() else {
+                break;
+            };
+            next();
+        }
     }
 
     /// The item the keys go on from ahead of the focus: the one the pointer
@@ -1761,7 +1794,7 @@ impl Items {
             move |step| {
                 let level = level.clone();
                 items.in_turn(move |items| match items.moved_to() {
-                    Some(key) => items.step(key, step),
+                    Some(key) => items.step_from(key, step),
                     None => items.step_in(level(), None, step),
                 })
             }

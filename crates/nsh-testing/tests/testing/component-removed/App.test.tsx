@@ -93,3 +93,21 @@ test("items that load after a menu opened again leave the focus in its filter", 
   await app.keyboard.press("b");
   await app.waitFor("Filter: ab");
 });
+
+test("a menu's keys pass over items that left together in a view the app keeps", async () => {
+  const app = await open("./Results.tsx", { platform: "macos" });
+  await app.keyboard.press("tab");
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: first");
+  await app.press("id:toggle");
+  await app.waitUntil(() => !app.shows("item first"));
+  // No item is left: the focus stays, and the keys are on none.
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: toggle");
+  await app.press("id:toggle");
+  await app.waitFor("item first");
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: first");
+  await app.keyboard.press("down");
+  await app.waitFor("Focused: last");
+});
