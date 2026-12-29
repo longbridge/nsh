@@ -987,7 +987,9 @@ impl State {
             // the candidates are already the normalized union. A manual fold
             // outside that set still takes precedence over any crossing it.
             let mut candidates = ranges.iter();
-            if self.folded.iter().all(|fold| candidates.any(|r| r == fold)) {
+            let mut is_candidate =
+                |fold: &FoldRange| candidates.find(|r| r.start >= fold.start) == Some(fold);
+            if self.folded.iter().all(&mut is_candidate) {
                 self.apply_folds(ranges)
             } else {
                 self.add_folds(ranges)
@@ -1056,7 +1058,8 @@ impl State {
             (a.start < b.start && b.start <= a.end && a.end < b.end)
                 || (b.start < a.start && a.start <= b.end && b.end < a.end)
         };
-        let mut folds = self.folded.clone();
+        let mut folds = Vec::with_capacity(self.folded.len() + ranges.len());
+        folds.extend_from_slice(&self.folded);
         folds.extend(
             ranges
                 .into_iter()
