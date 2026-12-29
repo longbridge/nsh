@@ -244,6 +244,10 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 
 ### 键盘
 
+Windows 输入工具可以通过 `WM_UNICHAR` 向当前聚焦的输入框或监听 `onTextInput` 的视图发送一个 Unicode 字符。
+先发送 `UNICODE_NOCHAR` 可以检查窗口是否支持该消息，不会插入文本。使用 `WM_CHAR` 输入 😀 这类字符时，
+两条消息必须发给同一窗口中的同一个输入目标。
+
 | 按键 | 作用 |
 |---|---|
 | Return | 在 `Input` 中按 `submitBehavior` 行事：提交（`onSubmit`）、提交并离开输入框，或换行（多行输入框） |

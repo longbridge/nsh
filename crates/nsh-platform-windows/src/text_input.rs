@@ -5194,19 +5194,7 @@ pub(crate) fn props_changed(
         }
     };
     if window == nsh_core::ROOT_ID {
-        struct MainRoot<'a> {
-            surface: &'a Surface,
-            outer: Option<NshView>,
-        }
-        impl Drop for MainRoot<'_> {
-            fn drop(&mut self) {
-                *self.surface.input_root.borrow_mut() = self.outer.take();
-            }
-        }
-        let _main = MainRoot {
-            surface,
-            outer: surface.input_root.replace(None),
-        };
+        let _main = crate::app_window::enter_main(surface);
         clear_in_scope();
     } else if let Some(_window) = crate::app_window::enter(surface, window) {
         clear_in_scope();
