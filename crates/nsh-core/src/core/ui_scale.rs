@@ -520,6 +520,7 @@ fn scale_item(item: &mut MountItem, s: f32, ratio: f32) {
         | M::Create { .. }
         | M::TrackStates { .. }
         | M::ProjectStates { .. }
+        | M::Directions(_)
         | M::Insert { .. }
         | M::Remove { .. }
         | M::Delete { .. }

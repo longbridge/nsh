@@ -621,17 +621,17 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     }
     s.push_str("\n[Tasks]\n");
     s.push_str("Name: \"desktopicon\"; Description: \"{cm:CreateDesktopIcon}\"; GroupDescription: \"{cm:AdditionalIcons}\"; Flags: unchecked\n");
-    s.push_str("\n[InstallDelete]\n");
-    // The bundle and assets of the previous version go: a file it had and
-    // this one has not must not stay.
-    s.push_str("Type: filesandordirs; Name: \"{app}\\nsh\"\n");
-    // The optional DirectX Shader Compiler and WebView2 loader live next to
-    // the executable, outside `{app}\nsh`; remove any copies from a previous
-    // version so an upgrade that drops shader or web views does not leave
-    // them behind.
+    // What a version has besides its executable: the bundle and assets, and
+    // next to the executable the optional DirectX Shader Compiler and
+    // WebView2 loader.
+    let mut version = String::from("Type: filesandordirs; Name: \"{app}\\nsh\"\n");
     for file in DXC_FILES.iter().chain(&WEBVIEW2_LOADER_FILES) {
-        s.push_str(&format!("Type: files; Name: \"{{app}}\\{file}\"\n"));
+        version.push_str(&format!("Type: files; Name: \"{{app}}\\{file}\"\n"));
     }
+    // The previous version's go: a file it had and this one has not must not
+    // stay.
+    s.push_str("\n[InstallDelete]\n");
+    s.push_str(&version);
     s.push_str("\n[Files]\n");
     s.push_str(&format!(
         "Source: \"{}\\*\"; DestDir: \"{{app}}\"; Flags: ignoreversion recursesubdirs createallsubdirs\n",
@@ -644,11 +644,14 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     s.push_str(&format!(
         "Name: \"{{autodesktop}}\\{dir_name}\"; Filename: \"{{app}}\\{exe}\"; AppUserModelID: \"{id}\"; Tasks: desktopicon\n"
     ));
-    if !app.removes.is_empty() {
-        s.push_str("\n[UninstallDelete]\n");
-        for path in &app.removes {
-            s.push_str(&format!("Type: filesandordirs; Name: \"{path}\"\n"));
-        }
+    // The uninstaller removes by itself only what an installer put there. An
+    // update (`nsh-updater`) can bring more, and may leave what it replaced,
+    // in use until the app quit, for the next start.
+    s.push_str("\n[UninstallDelete]\n");
+    s.push_str(&version);
+    s.push_str("Type: filesandordirs; Name: \"{app}\\.nsh-updater-*\"\n");
+    for path in &app.removes {
+        s.push_str(&format!("Type: filesandordirs; Name: \"{path}\"\n"));
     }
     s.push_str("\n[Run]\n");
     s.push_str(&format!(
@@ -1588,7 +1591,7 @@ mod tests {
     }
 
     #[test]
-    fn installer_scripts_delete_stale_optional_files_before_installing() {
+    fn installer_scripts_delete_the_files_of_other_versions() {
         let script = inno_script(&InnoApp {
             name: "Hopper",
             publisher: "Example",
@@ -1620,6 +1623,12 @@ mod tests {
                 "missing `{expected}` in [InstallDelete]\n{script}"
             );
         }
+        // Uninstalling deletes the same, which an update may have brought, and
+        // what the update replaced.
+        let uninstall_delete = format!(
+            "\n[UninstallDelete]\n{install_delete}Type: filesandordirs; Name: \"{{app}}\\.nsh-updater-*\"\n"
+        );
+        assert!(script.contains(&uninstall_delete), "{script}");
     }
 
     fn removes(config: serde_json::Value) -> Vec<String> {
@@ -1689,7 +1698,7 @@ mod tests {
             schemes: Vec::new(),
             file_types: Vec::new(),
         });
-        assert!(script.contains("\n[UninstallDelete]\nType: filesandordirs; Name: \"{userappdata}\\com.example.hopper\\engine\"\n"), "{script}");
+        assert!(script.contains("\nType: filesandordirs; Name: \"{userappdata}\\com.example.hopper\\engine\"\n\n[Run]\n"), "{script}");
     }
 
     #[test]
@@ -1727,6 +1736,7 @@ mod tests {
     fn uninstalling_removes_the_links_and_file_types_of_this_installation() {
         let app = |file_types, schemes: &[&str]| InnoApp {
             name: "Links",
+            publisher: "Example",
             id: "com.example.o'hare app",
             version: "1.0.0",
             source: "Links",
@@ -1779,7 +1789,10 @@ mod tests {
         assert!(script.contains("RegDeleteKeyIfEmpty(HKEY_CURRENT_USER, Key);"));
 
         let script = inno_script(&app(serde_json::json!([]), &[]));
-        assert!(!script.contains("NshForget"));
+        // `NshForgetPath` is there for every app.
+        for forget in ["NshForget(", "NshForgetExtension("] {
+            assert!(!script.contains(forget), "{forget}\n{script}");
+        }
     }
 
     #[test]
@@ -1793,6 +1806,7 @@ mod tests {
     fn uninstalling_closes_the_app_before_it_removes_anything() {
         let script = inno_script(&InnoApp {
             name: "O'Hare",
+            publisher: "Example",
             id: "com.example.ohare",
             version: "1.0.0",
             source: "O'Hare",

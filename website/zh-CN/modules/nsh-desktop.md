@@ -485,6 +485,9 @@ macOS 的 Dock/访达重新打开，Windows/Linux 上的再次启动，或 Linux
 总会退出。最后一个 listener 停止后，「退出」项和快捷键恢复立即退出。默认情况下，系统结束应用（用户注销、关机）时会先执行清理，再退出。
 它适用于 macOS、Windows 和 Linux 的独立应用；拥有窗口的 GPUI 应用以 `CloseRequest::Quit` 收到这个请求。
 
+在 macOS 上，请求应用退出的脚本（`osascript -e 'quit app "Notes"'`）同样等待应用的答复：应用退出后，脚本成功返回；应用调用
+`Application.cancelQuitRequest()`，或 110 秒内没有答复时，脚本得到「用户已取消」的错误。
+
 macOS、Windows 和 Linux 独立应用可以把系统退出请求纳入同一个确认流程：
 
 ```tsx
