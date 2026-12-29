@@ -6142,7 +6142,12 @@ mod tests {
     /// Draws `text` as wide as `width` at most, at `scale` with all the space
     /// it may want around it: how many pixel rows under its box it inks down to,
     /// how many its layer has there, and how far its glyphs reach (points).
-    fn under(text: &AttributedText, width: Option<f32>, scale: f64) -> (usize, usize, f64) {
+    fn under(
+        text: &AttributedText,
+        width: Option<f32>,
+        scale: f64,
+        up: bool,
+    ) -> (usize, usize, f64) {
         use objc2_core_graphics::{
             CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
             CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
@@ -6151,7 +6156,11 @@ mod tests {
         let engine =
             CoreTextEngine::on_screen(nsh_platform_apple::core_text::DeviceScale::new(scale));
         let prepared = engine.prepare(text);
-        let size = engine.measure(&prepared, width.map(Points));
+        let mut size = engine.measure(&prepared, width.map(Points));
+        // The core rounds the box's edges to device pixels, either way.
+        let pixels = f64::from(size.height.0) * scale;
+        let pixels = if up { pixels.ceil() } else { pixels.floor() };
+        size.height = Points((pixels / scale) as f32);
         let layout = engine.layout(&prepared, size);
         let laid = layout
             .downcast::<super::CoreTextLayout>()
@@ -6237,7 +6246,7 @@ mod tests {
                 0,
             ),
         ] {
-            let (ink, room, _) = under(&tight(spans, line_height, max_lines), width, 2.0);
+            let (ink, room, _) = under(&tight(spans, line_height, max_lines), width, 2.0, true);
             assert_eq!((ink, room), (0, 0), "{spans:?} in {line_height}");
         }
         for (spans, line_height, width, max_lines) in [
@@ -6262,7 +6271,7 @@ mod tests {
                 0,
             ),
         ] {
-            let (ink, room, _) = under(&tight(spans, line_height, max_lines), width, 2.0);
+            let (ink, room, _) = under(&tight(spans, line_height, max_lines), width, 2.0, true);
             assert!(ink > 0, "{spans:?} in {line_height}: under the box");
             assert!(ink <= room, "{spans:?} in {line_height}: {ink} of {room}");
         }
@@ -6276,7 +6285,7 @@ mod tests {
             let mut text = tight(&[(content, 16.0, false, 0.0)], 16.0, 0);
             text.spans[0].style.decoration.underline = offset.is_some();
             text.spans[0].style.underline_offset = offset.map(Points);
-            under(&text, None, 2.0).1
+            under(&text, None, 2.0, true).1
         };
         let (glyphs, line) = (room("gjpqy", None), room("Home", Some(9.0)));
         assert!(glyphs > 0 && line > glyphs, "{glyphs} and {line}");
@@ -6372,9 +6381,10 @@ mod tests {
             let width = (random(2) == 0).then(|| 40.0 + random(200) as f32);
             let max_lines = [0, 0, 1, 2][random(4) as usize];
             let scale = 1.0 + random(3) as f64;
-            let (ink, room, over) = under(&tight(&spans, line_height, max_lines), width, scale);
+            let up = random(2) == 0;
+            let (ink, room, over) = under(&tight(&spans, line_height, max_lines), width, scale, up);
             let of = format!(
-                "{case}: {spans:?} in {line_height}, {width:?}, {max_lines} lines, {scale}x"
+                "{case}: {spans:?} in {line_height}, {width:?}, {max_lines} lines, {scale}x, {up}"
             );
             assert!(
                 ink <= room,
