@@ -1014,7 +1014,7 @@ pub(crate) fn encode(
                             e.string(path.to_string_lossy().into_owned());
                         }
                         nsh_core::file_dialog::FileRequest::ExportFile(path) => {
-                            e.int(72);
+                            e.int(77);
                             e.int(id as i32);
                             e.string(path.to_string_lossy().into_owned());
                         }
@@ -2796,13 +2796,13 @@ mod tests {
             })),
             vec![COMMAND, 3, 57, 7, 1, 1, 0]
         );
-        // Op 72, the request id, the path's object index: `Picker.java`
+        // Op 77, the request id, the path's object index: `Picker.java`
         // copies the file into a document the user makes.
         assert_eq!(
             ints(FileRequest::ExportFile(
                 "/data/user/0/app/cache/a.pdf".into()
             )),
-            vec![COMMAND, 3, 72, 7, 0]
+            vec![COMMAND, 3, 77, 7, 0]
         );
         // `Environment::file_requests` is set, so the core waits for an
         // answer to every request: op 30 fails the rest instead of leaving
