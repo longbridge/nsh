@@ -25,7 +25,8 @@
 //! green, amber or red as the frames' 95th percentile cost is within half
 //! the frame budget, within it, or over it (as the trace colors frames);
 //! another click expands it again. The panel takes only its own clicks:
-//! the rest of the view gets the mouse as without it. The app sets how it
+//! the rest of the view gets the mouse as without it. Test agent input
+//! passes through the entire panel to the app. The app sets how it
 //! shows (`setFpsMode`, [`crate::AppView::set_fps_mode`], `NSH_FPS=collapsed`
 //! or `hidden` at launch): `hidden` shows nothing and measures and logs all
 //! the same. It measures nothing while turned off: the surface's monitor is
@@ -154,7 +155,21 @@ define_class!(
                 && point.x < frame.origin.x + frame.size.width
                 && point.y >= frame.origin.y
                 && point.y < frame.origin.y + frame.size.height;
-            (inside && !self.isHidden()).then(|| Retained::into_super(self.retain()))
+            if !inside || self.isHidden() {
+                return None;
+            }
+            // The agent targets app content even where the monitor draws.
+            // Direct hit tests (including the inactive web view probe) run
+            // under scripted(); posted mouse events become currentEvent.
+            #[cfg(feature = "dev")]
+            if crate::view::scripted_type().is_some()
+                || objc2_app_kit::NSApplication::sharedApplication(self.mtm())
+                    .currentEvent()
+                    .is_some_and(|event| crate::synth::from_agent(&event))
+            {
+                return None;
+            }
+            Some(Retained::into_super(self.retain()))
         }
 
         /// A click in a window that is not key acts at once.
