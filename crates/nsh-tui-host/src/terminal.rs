@@ -82,7 +82,10 @@ impl Command for SetKeyboardEnhancementFlags {
 /// are still pushed, `pushed` sets them rather than pushing a second level.
 fn reassert_sequences(keyboard: bool, pushed: bool, mouse: bool) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    execute!(bytes, event::EnableBracketedPaste, event::EnableFocusChange)?;
+    // Focus reporting is already enabled when we receive FocusIn.
+    // VTE immediately reports focus on every DECSET 1004, so sending
+    // it here would keep the host and terminal waking one another.
+    execute!(bytes, event::EnableBracketedPaste)?;
     if mouse {
         execute!(bytes, event::EnableMouseCapture)?;
     }
@@ -922,6 +925,24 @@ mod tests {
         };
         assert_eq!(name, "ArrowLeft");
         assert!(release);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn focus_in_does_not_request_another_focus_report() {
+        for (keyboard, pushed, mouse) in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            let bytes = reassert_sequences(keyboard, pushed, mouse).unwrap();
+            let modes = std::str::from_utf8(&bytes).unwrap();
+            assert!(!modes.contains("\x1b[?1004h"), "{modes:?}");
+            assert!(modes.contains("\x1b[?2004h"), "{modes:?}");
+        }
     }
 
     // The kitty flags are pushed only where the startup query is read (Unix)

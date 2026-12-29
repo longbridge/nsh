@@ -1454,8 +1454,10 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
 - **Web views** are `<iframe>`s. HTML loads as `srcdoc` in a sandbox without `allow-same-origin` (an origin of its
   own: it cannot reach the player's page), after a bridge script (`webBridge`): the first message from the player
   carrying a random token hands it a `MessageChannel` port, over which `window.nsh.postMessage` reaches
-  `onMessage` and `injectJavaScript` and `goBack` / `goForward` run; the page's own `message` listeners never see that
-  message. The injected scripts are `<script>`s at the start and end (after a doctype). A source that comes before
+  `onMessage` and the ref's `postMessage` the page (the bridge dispatches it as a `message` event, whose `isTrusted` is `false` as on the native backends), and
+  `injectJavaScript` and `goBack` / `goForward` run; the page's own `message` listeners never see that
+  message. The frame may show another site's page by the time the app posts: only the HTML's bridge sends the token
+  back, and until it does what the app sends is kept (the last 1000), also from before the HTML has loaded. The injected scripts are `<script>`s at the start and end (after a doctype). A source that comes before
   a first page has loaded gets a new `<iframe>` over the last one, which goes as the new page comes in (`op_web`):
   Chrome drops a navigation that starts as the first page commits in a process of its own, and that page stays.
   A URL loads as it is, keeping
