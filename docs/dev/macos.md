@@ -380,6 +380,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   (`release_later`, `Surface::add_release_callback`), and an image whose wait for its size ended because it got one
   in its batch or was deleted (`image::SizeWait`). An image that still has no size holds batches until the next
   frame loads it at its natural size, as before.
+  Animations with no end that asked for a lower rate than the screen's (`frameRate`, `animationFrameRate`) do not make
+  batches wait either while they are all that runs: the link then runs at that rate, and at 30 Hz every batch of the
+  window waited up to 33 ms (#8693).
   Dispatched closures must be `Send`, so they find their surface by key in a thread-local map; no globals are shared
   between surfaces.
 - **Resizes are shown at once** (`Surface::await_layout`, the one place the main thread waits for the engine): when the
