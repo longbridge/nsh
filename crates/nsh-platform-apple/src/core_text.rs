@@ -14,8 +14,8 @@ use objc2_core_foundation::{
 use objc2_core_graphics::{CGColor, CGContext, CGLineCap, CGPath};
 use objc2_core_text::{
     CTFont, CTFontDescriptor, CTFontSymbolicTraits, CTFontUIFontType, CTFrame, CTFramesetter,
-    CTLine, CTRun, kCTFontAttributeName, kCTFontTraitsAttribute, kCTFontWeightTrait,
-    kCTRunDelegateAttributeName,
+    CTLine, CTLineBoundsOptions, CTRun, kCTFontAttributeName, kCTFontTraitsAttribute,
+    kCTFontWeightTrait, kCTRunDelegateAttributeName,
 };
 
 struct CFStringKey(CFRetained<CFString>);
@@ -686,6 +686,17 @@ pub fn line_underline_reach(line: &CTLine) -> CGFloat {
         .flatten()
         .map(RunUnderline::reach)
         .fold(0.0, CGFloat::max)
+}
+
+/// How far the glyphs of `line` themselves reach below its baseline (0 when
+/// none does): its fonts' descents say only how far some glyph may.
+pub fn line_ink_descent(line: &CTLine) -> CGFloat {
+    // SAFETY: a valid line; an option that needs nothing more.
+    let ink = unsafe { line.bounds_with_options(CTLineBoundsOptions::UseGlyphPathBounds) };
+    if ink.is_empty() || !ink.origin.y.is_finite() {
+        return 0.0;
+    }
+    (-ink.origin.y).max(0.0)
 }
 
 /// Where the glyphs of `line` cross a solid underline whose center is

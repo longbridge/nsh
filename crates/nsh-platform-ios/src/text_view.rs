@@ -251,8 +251,8 @@ pub(crate) struct TextViewIvars {
     /// (`text_access.rs`).
     pub(crate) access: RefCell<Option<std::rc::Rc<crate::text_access::Snapshot>>>,
     /// The layer a `whitespace-nowrap` line laid out past the box draws in,
-    /// wider than the view (its own backing store stops at its bounds), and
-    /// its delegate. `overflow` is visible; `overflow-hidden` clips the
+    /// wider than the view (its own backing store stops at its bounds), or
+    /// only what reaches under it, and its delegate. `overflow` is visible; `overflow-hidden` clips the
     /// view's sublayers.
     overflow: RefCell<Option<(Retained<CALayer>, Retained<OverflowDrawer>)>>,
 }
@@ -420,8 +420,8 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: CGRect) {
-            // A line past the box draws in its overflow layer instead.
-            if self.ivars().overflow.borrow().is_some() {
+            // A line past the box's side draws in its overflow layer instead.
+            if self.overflow_draws_all() {
                 return;
             }
             if let Some(cx) = UIGraphicsGetCurrentContext() {
@@ -435,9 +435,9 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), layoutSubviews] };
             // A box that changed size without a new layout: its line may
             // now fit, or reach past it.
-            let had = self.ivars().overflow.borrow().is_some();
+            let had = self.overflow_draws_all();
             self.sync_overflow();
-            if had != self.ivars().overflow.borrow().is_some() {
+            if had != self.overflow_draws_all() {
                 self.setNeedsDisplay();
             }
         }
@@ -792,7 +792,10 @@ impl TextView {
         let size = self.bounds().size;
         // Underlines and descenders can reach under a box sized to its text:
         // drawn there too, as a browser draws text and decorations outside
-        // the box (`overflow-hidden` still clips them).
+        // the box (`overflow-hidden` still clips them). The view's own
+        // picture keeps the text, and the layer has only what is under it: a
+        // layer's picture has 4 bytes a pixel, where the view's of a text in
+        // one gray has 1.
         let under = {
             let layout = self.ivars().layout.borrow();
             layout.as_ref().map_or(0.0, |(layout, content)| {
@@ -803,21 +806,23 @@ impl TextView {
             })
         };
         let tall = under.ceil() > size.height;
-        let reach = match reach {
-            Some((w, h)) => Some((w, h.max(under))),
-            None if tall => Some((size.width, under)),
+        let drawn = match reach.filter(|(w, _)| w.ceil() > size.width) {
+            Some((w, h)) => Some(CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(w.ceil(), size.height.max(h.max(under).ceil())),
+            )),
+            None if tall => Some(CGRect::new(
+                CGPoint::new(0.0, size.height),
+                CGSize::new(size.width, under.ceil() - size.height),
+            )),
             None => None,
         };
-        let Some((width, height)) = reach.filter(|(w, _)| w.ceil() > size.width || tall) else {
+        let Some(drawn) = drawn else {
             if let Some((layer, _)) = self.ivars().overflow.borrow_mut().take() {
                 layer.removeFromSuperlayer();
             }
             return;
         };
-        let frame = CGRect::new(
-            CGPoint::new(0.0, 0.0),
-            CGSize::new(width.ceil().max(size.width), size.height.max(height.ceil())),
-        );
         let mut overflow = self.ivars().overflow.borrow_mut();
         let (layer, _) = overflow.get_or_insert_with(|| {
             let mtm = MainThreadMarker::from(self);
@@ -837,9 +842,22 @@ impl TextView {
         if layer.contentsScale() != scale {
             layer.setContentsScale(scale);
         }
-        if layer.frame() != frame {
-            layer.setFrame(frame);
+        // Its bounds are the part of the view it shows, so that what draws the
+        // view's text draws it in place.
+        if layer.bounds() != drawn {
+            layer.setBounds(drawn);
+            layer.setPosition(drawn.origin);
+            layer.setNeedsDisplay();
         }
+    }
+
+    /// Whether the overflow layer draws the whole text, not only what is
+    /// under the box: the view's own picture stays empty then.
+    fn overflow_draws_all(&self) -> bool {
+        let overflow = self.ivars().overflow.borrow();
+        overflow
+            .as_ref()
+            .is_some_and(|(layer, _)| layer.bounds().origin.y == 0.0)
     }
 
     fn selectable(&self) -> bool {

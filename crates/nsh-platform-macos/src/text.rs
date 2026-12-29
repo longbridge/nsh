@@ -450,9 +450,8 @@ pub struct Prepared {
     /// How far its underlines reach below a baseline (0: none), which its
     /// view's content draws below its frame ([`overflow_below`]).
     underline_reach: CGFloat,
-    /// How far its fonts' descents reach below a line whose fixed
-    /// `lineHeight` is too short for them (0: none), drawn below the frame
-    /// too.
+    /// How far its descenders reach below a line whose fixed `lineHeight` is
+    /// too short for them (0: none), drawn below the frame too.
     descent_overhang: CGFloat,
 }
 
@@ -1665,6 +1664,10 @@ fn prepare_options(
     } else {
         (None, 0.0, false)
     };
+    let descent_overhang = strut_up.map_or(0.0, |up| {
+        let room = max_line_height - (up + strut_shift);
+        descent_overhang(engine, text, &framesetter, room)
+    });
     Prepared {
         framesetter,
         typesetting: Default::default(),
@@ -1692,20 +1695,32 @@ fn prepare_options(
             && !text.spans.iter().any(|s| s.style.italic)
             && text.attachments.is_empty(),
         underline_reach: underline_reach(engine, text),
-        descent_overhang: strut_up.map_or(0.0, |up| {
-            descent_overhang(engine, text, max_line_height - (up + strut_shift))
-        }),
+        descent_overhang,
     }
 }
 
-/// How far the descents of `text`'s fonts reach below its lines, whose
-/// baselines are `room` above their bottoms (0: they fit).
-fn descent_overhang(engine: &CoreTextEngine, text: &AttributedText, room: CGFloat) -> CGFloat {
-    text.spans.iter().fold(0.0, |most: CGFloat, span| {
+/// How far the glyphs of `text`, typeset by `framesetter`, reach below its
+/// lines, whose baselines are `room` above their bottoms (0: they fit).
+fn descent_overhang(
+    engine: &CoreTextEngine,
+    text: &AttributedText,
+    framesetter: &CTFramesetter,
+    room: CGFloat,
+) -> CGFloat {
+    // Most line heights have room for the whole font, whatever is written.
+    let fits = text.spans.iter().all(|span| {
         // SAFETY: a valid font.
         let descent = unsafe { engine.fonts.get(&span.style).descent() };
-        most.max(descent - span.style.baseline_shift.0 as CGFloat - room)
-    })
+        descent - span.style.baseline_shift.0 as CGFloat <= room
+    });
+    if fits {
+        return 0.0;
+    }
+    // All of the text on one line, from the typesetter that has shaped it:
+    // which glyphs its last line gets is not known before it is laid out.
+    // SAFETY: a valid framesetter; the whole string.
+    let line = unsafe { framesetter.typesetter().line(WHOLE) };
+    (nsh_platform_apple::core_text::line_ink_descent(&line) - room).max(0.0)
 }
 
 /// How far the underlines of `text` reach below a baseline (0 without
@@ -6038,13 +6053,14 @@ mod tests {
 
     /// Descenders under a `lineHeight` too short for their font are drawn
     /// whole, below the box: as many inked rows under the baseline as with
-    /// the font's own line height. A height with room for them adds nothing.
+    /// the font's own line height. A height with room for them adds nothing,
+    /// nor does a text without any.
     #[test]
     fn a_tight_line_height_keeps_the_descenders() {
-        let text = |line_height: f32| {
+        let shown = |shown: &str, line_height: f32| {
             let mut text = AttributedText::default();
             text.push(
-                "gjpqy",
+                shown,
                 ResolvedTextStyle {
                     font_size: Points(16.0),
                     line_height: Points(line_height),
@@ -6054,6 +6070,7 @@ mod tests {
             );
             text
         };
+        let text = |line_height| shown("gjpqy", line_height);
         let inked = |rows: &[Vec<u8>]| {
             rows.iter()
                 .filter(|row| row.iter().any(|&a| a > 32))
@@ -6062,6 +6079,8 @@ mod tests {
         let (roomy, bottom) = painted(&text(24.0));
         assert_eq!(roomy.len(), bottom, "nothing to draw below the box");
         for line_height in [16.0, 14.0] {
+            let (tight, bottom) = painted(&shown("1234 Total", line_height));
+            assert_eq!(tight.len(), bottom, "{line_height}: no glyph passes it");
             let (tight, bottom) = painted(&text(line_height));
             assert!(tight.len() > bottom, "{line_height}: room below the box");
             assert!(

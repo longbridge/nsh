@@ -2115,13 +2115,21 @@ impl TextEngine for CoreTextEngine {
         } else {
             0.0
         };
-        // Descents that pass the box under a fixed `lineHeight`. Not of lines
-        // whose baseline is outside: a box too short for its text cuts them.
+        // Descenders that pass the box under a fixed `lineHeight`. Not of
+        // lines whose baseline is outside: a box too short for its text cuts
+        // them. The font's descent only says which lines to look at: most
+        // have no glyph that reaches so far, and the layer that draws one
+        // costs a second picture of the text.
         let ink_bottom = lines
             .iter()
             .filter(|line| line.origin.y >= 0.0 && prepared.descent > line.origin.y + 0.01)
-            .fold(underline_bottom, |most: CGFloat, line| {
-                most.max(height - line.origin.y + prepared.descent)
+            .map(|line| {
+                let ink = nsh_platform_apple::core_text::line_ink_descent(&line.line);
+                (ink, line.origin.y)
+            })
+            .filter(|&(ink, room)| ink > room + 0.01)
+            .fold(underline_bottom, |most: CGFloat, (ink, room)| {
+                most.max(height - room + ink)
             });
         TextLayout(std::sync::Arc::new(CoreTextLayout {
             strikethrough,
@@ -2909,15 +2917,15 @@ mod first_baseline {
     }
 
     /// A `lineHeight` too short for the font's descent has its view draw
-    /// below the box; one with room for it does not, nor do lines past a
-    /// box too short for the text.
+    /// below the box where a glyph reaches there; one with room for it does
+    /// not, nor do lines past a box too short for the text.
     #[test]
     fn a_tight_line_height_draws_below_the_box() {
         let engine = CoreTextEngine::on_screen(DeviceScale::new(2.0));
-        let ink = |line_height: f32, height: Option<f32>| {
+        let ink_of = |shown: &str, line_height: f32, height: Option<f32>| {
             let mut text = AttributedText::default();
             text.push(
-                "gjpqy",
+                shown,
                 ResolvedTextStyle {
                     font_size: Points(16.0),
                     line_height: Points(line_height),
@@ -2933,6 +2941,7 @@ mod first_baseline {
             let layout = layout.downcast::<CoreTextLayout>().expect("CoreText");
             (layout.ink_bottom, layout.height)
         };
+        let ink = |line_height, height| ink_of("gjpqy", line_height, height);
         assert_eq!(ink(24.0, None).0, 0.0);
         for line_height in [16.0, 14.0] {
             let (bottom, height) = ink(line_height, None);
@@ -2942,6 +2951,16 @@ mod first_baseline {
             );
         }
         assert_eq!(ink(24.0, Some(4.0)).0, 0.0, "the baseline is outside");
+        for line_height in [16.0, 14.0] {
+            assert_eq!(
+                ink_of("1234 Total", line_height, None).0,
+                0.0,
+                "{line_height}: no glyph reaches below the box"
+            );
+        }
+        // Only the last line's glyphs can.
+        assert_eq!(ink_of("gjpqy\nTotal", 16.0, None).0, 0.0);
+        assert!(ink_of("Total\ngjpqy", 16.0, None).0 > 32.0);
     }
 
     /// An attachment moves with the text it stands on, and one as tall as
