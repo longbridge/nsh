@@ -296,7 +296,11 @@ when the pixel scale changes.
   takes the keys it uses (they come as `VK_PROCESSKEY`), so a return that commits a composition submits nothing; one
   that comes anyway with a composition pending only completes it (`CPS_COMPLETE`), and the commit is reported as the
   IME's are. Escape is reported and goes on.
-  Characters come as `WM_CHAR`; control characters (Ctrl+Backspace's 0x7F, Return's `\r`, Tab) are dropped there.
+  `window/characters.rs` accepts UTF-16 code units from `WM_CHAR` and Unicode scalars from `WM_UNICHAR`.
+  A `UNICODE_NOCHAR` probe returns true without typing. The high half of a surrogate pair waits in the
+  receiving window only until its next character, native focus loss or an IME composition message.
+  Both halves must address the same live view or focused dialog input. Incomplete pairs are discarded.
+  Both paths use the same text handlers, which drop control characters (Ctrl+Backspace's 0x7F, Return's `\r`, Tab).
   Typing, editing keys, IME messages, edit-menu `Menu` / `Shift+F10`, keymap editing / composing checks, keyboard
   scroll suppression and caret activation all apply only to a focused field in the window receiving the input
   (`Surface::input_root`, or the IME message's window).

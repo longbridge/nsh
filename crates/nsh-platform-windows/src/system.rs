@@ -4168,7 +4168,14 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, x: f32, y: f32) -> bool {
     true
 }
 
-/// Characters typed (`WM_CHAR`, test agent `type_text`): routes into an active
+/// Identity of the dialog receiving characters, and whether its input has
+/// focus. A modal with a focused button also blocks the field behind it.
+pub(crate) fn dialog_character_target(surface: &Surface, window: NodeId) -> Option<(u64, bool)> {
+    let d = topmost_dialog_in(surface.key(), window)?;
+    Some((d.serial, d.focus.get() == Some(DialogFocus::Input)))
+}
+
+/// Characters typed (`WM_CHAR`, `WM_UNICHAR`, test agent `type_text`): routes into an active
 /// drawn dialog's focused text field and swallows typing while any modal dialog
 /// covers the window so background inputs never receive it.
 pub(crate) fn char_input(surface: &Rc<Surface>, text: &str) -> bool {

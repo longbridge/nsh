@@ -68,6 +68,8 @@ use crate::{
     surface::Surface,
 };
 
+mod characters;
+
 /// The engine sent something ([`Surface::drain`]).
 pub(crate) const WM_NSH_WAKE: u32 = WM_APP + 1;
 /// A frame of the ticker ([`Surface::tick`]).
@@ -133,8 +135,8 @@ struct WindowData {
     buttons: Cell<u8>,
     /// The last mouse press, for double-click counting.
     last_press: Cell<Option<MousePress>>,
-    /// A high surrogate waiting for its low half (`WM_CHAR`).
-    surrogate: Cell<u16>,
+    /// A high surrogate and the text recipient that received it.
+    surrogate: Cell<Option<characters::Pending>>,
     /// The Alt key combination just handled: its `WM_SYSCHAR` (Alt+Return
     /// makes one) must not reach `DefWindowProc`, which beeps for a menu
     /// mnemonic it cannot find.
@@ -277,7 +279,7 @@ pub(crate) fn create(
         tracking: Cell::new(crate::chrome::Tracking::default()),
         buttons: Cell::new(0),
         last_press: Cell::new(None),
-        surrogate: Cell::new(0),
+        surrogate: Cell::new(None),
         sys_char: Cell::new(false),
         extents: Cell::new(None),
         margins: Cell::new(None),
@@ -416,7 +418,7 @@ pub(crate) fn create_app_window(
         tracking: Cell::new(crate::chrome::Tracking::default()),
         buttons: Cell::new(0),
         last_press: Cell::new(None),
-        surrogate: Cell::new(0),
+        surrogate: Cell::new(None),
         sys_char: Cell::new(false),
         extents: Cell::new(None),
         margins: Cell::new(None),
@@ -1834,11 +1836,14 @@ fn handle(
     }
     // A window of the app's own handles its frame itself; its input is
     // the surface's, in its root view.
-    let _root = match data.window {
+    let root = match data.window {
         Some(id) => match crate::app_window::handle(surface, id, hwnd, msg, wparam, lparam) {
             Some(result) => return result,
             None => crate::app_window::enter(surface, id),
         },
+        None if matches!(msg, WM_CHAR | WM_UNICHAR | WM_SETFOCUS | WM_KILLFOCUS) => {
+            Some(crate::app_window::enter_main(surface))
+        }
         None => None,
     };
     let scale = match data.window {
@@ -2204,19 +2209,14 @@ fn handle(
             // Alt+F4 and the system menu keep working.
         }
         WM_SYSCHAR if data.sys_char.replace(false) => return Some(LRESULT(0)),
-        WM_CHAR => {
-            let unit = wparam.0 as u16;
-            if (0xD800..0xDC00).contains(&unit) {
-                data.surrogate.set(unit);
-                return Some(LRESULT(0));
-            }
-            let text = if (0xDC00..0xE000).contains(&unit) {
-                String::from_utf16_lossy(&[data.surrogate.replace(0), unit])
+        WM_UNICHAR if wparam.0 == UNICODE_NOCHAR as usize => return Some(LRESULT(1)),
+        WM_CHAR | WM_UNICHAR => {
+            // An app window that has already gone must not type into
+            // the window whose message this one interrupted.
+            if root.is_some() {
+                characters::input(surface, &data.surrogate, msg, wparam.0);
             } else {
-                String::from_utf16_lossy(&[unit])
-            };
-            if !crate::system::char_input(surface, &text) {
-                crate::text_input::char_input(surface, &text);
+                data.surrogate.take();
             }
             return Some(LRESULT(0));
         }
@@ -2226,6 +2226,12 @@ fn handle(
         | WM_IME_ENDCOMPOSITION
         | WM_IME_NOTIFY
         | WM_IME_REQUEST => {
+            if matches!(
+                msg,
+                WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION
+            ) {
+                data.surrogate.take();
+            }
             if let Some(handled) = crate::system::ime(surface, hwnd, msg, wparam, lparam) {
                 return handled;
             }
@@ -2238,7 +2244,10 @@ fn handle(
             let from_child = !prev.is_invalid() && unsafe { IsChild(hwnd, prev).as_bool() };
             crate::keyboard::window_activated(surface, from_child);
         }
-        WM_KILLFOCUS => crate::text_input::window_focus(surface, false),
+        WM_KILLFOCUS => {
+            data.surrogate.take();
+            crate::text_input::window_focus(surface, false);
+        }
         WM_GETOBJECT => return crate::access::get_object(surface, ROOT_ID, hwnd, wparam, lparam),
         // `WM_TIMECHANGE`: the time zone changed (`localeSettings()`).
         WM_SETTINGCHANGE

@@ -303,6 +303,10 @@ closes only that window, and closing the last one quits only when the app's quit
 
 ### Keyboard
 
+Windows input tools can send a Unicode character to the focused field or a view listening for `onTextInput`
+with `WM_UNICHAR`. Sending `UNICODE_NOCHAR` first checks support without inserting text. For `WM_CHAR`,
+both halves of a character such as 😀 must reach the same input in the same window.
+
 | Keys | Do |
 |---|---|
 | Return | In an `Input`, what `submitBehavior` says: submit (`onSubmit`), submit and leave the field, or a new line (multiline inputs) |
