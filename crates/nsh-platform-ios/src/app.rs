@@ -90,7 +90,7 @@ static LAUNCH: Mutex<Option<(AppSource, AppOptions)>> = Mutex::new(None);
 
 /// Main-thread state of the standalone app.
 struct AppState {
-    _window: Retained<UIWindow>,
+    window: Retained<UIWindow>,
     view: AppView,
 }
 
@@ -367,7 +367,7 @@ fn connect(mtm: MainThreadMarker, scene: &UIWindowScene) {
     // its memory, and connects another when the user comes back, while the
     // process, the app and its window live on: the window goes to the new
     // scene as it is, with what is presented over it.
-    if let Some(window) = window() {
+    if let Some(window) = APP.with(|app| app.borrow().as_ref().map(|a| a.window.clone())) {
         hide_title(scene);
         window.setWindowScene(Some(scene));
         window.makeKeyAndVisible();
@@ -412,12 +412,7 @@ fn connect(mtm: MainThreadMarker, scene: &UIWindowScene) {
         #[cfg(feature = "dev")]
         AppSource::DevServer(url) => view.connect_dev_server(url),
     }
-    APP.with(|app| {
-        *app.borrow_mut() = Some(AppState {
-            _window: window,
-            view,
-        })
-    });
+    APP.with(|app| *app.borrow_mut() = Some(AppState { window, view }));
 }
 
 /// Mac Catalyst: hides the window's title and toolbar, so the title bar is

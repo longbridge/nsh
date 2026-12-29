@@ -1150,6 +1150,11 @@ impl RootView {
                         curve,
                         duration,
                         start,
+                        marker: Some(mark_keyboard(
+                            self,
+                            &self.ivars().keyboard_marker,
+                            self.mtm(),
+                        )),
                     },
                 );
             }

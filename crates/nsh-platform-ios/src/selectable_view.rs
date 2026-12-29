@@ -1117,7 +1117,8 @@ impl AreaResponder {
             {
                 let b = scroll.bounds();
                 let (min, max) = offset_limits(scroll);
-                let p = scroll.convertPoint_fromView(at, crate::touch::window_of(scroll).as_deref());
+                let p =
+                    scroll.convertPoint_fromView(at, crate::touch::window_of(scroll).as_deref());
                 let step = |at: CGFloat, origin: CGFloat, extent: CGFloat| {
                     autoscroll_step(Points((at - origin) as f32), Points(extent as f32)).0
                         as CGFloat
