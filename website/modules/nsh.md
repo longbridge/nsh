@@ -2600,7 +2600,8 @@ lets through links of the app's own schemes, at most 16 KB long, and never navig
 the app's.
 
 A scheme is a letter followed by letters, digits, `+`, `-` or `.`, compared in lower case. The schemes of the web,
-files and the system's apps (`http`, `https`, `file`, `mailto`, `tel`, `sms`, ...) are refused when the app is built.
+files and the system's apps (`http`, `https`, `file`, `tel`, `sms`, ...) are refused when the app is built. A mail app
+can claim `mailto` ([Email links](#email-links)).
 
 | Platform | How the app claims its schemes |
 | --- | --- |
@@ -2609,6 +2610,25 @@ files and the system's apps (`http`, `https`, `file`, `mailto`, `tel`, `sms`, ..
 | Android | An `ACTION_VIEW` intent filter in the manifest `nsh package` writes; the activity runs as `singleTask`, so a link reaches the running app |
 | Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts; an [MSIX](../docs/packaging.md#msix) package's manifest (`windows.protocol`). A second launch hands its URL to the running app |
 | Linux | The app: its desktop entry in `~/.local/share/applications` (`<app id>.desktop`) with `x-scheme-handler/<scheme>`, written when it starts. An entry an installer put there for this executable is kept, with the schemes it lacks added; one for another copy of the app is left alone. The app becomes a scheme's default handler only where no application handles it yet. `nsh run` registers the development host the same way. A second launch hands its URL to the running app |
+
+### Email links
+
+A mail app claims `mailto`, the scheme of the email addresses on web pages and in other apps:
+
+```json
+{ "schemes": ["myapp", "mailto"] }
+```
+
+Links such as `mailto:ada@example.com?subject=Hello` reach the same `open` listener. The user chooses which app opens
+them. Your app joins the apps to choose from, and the current one stays the default:
+
+| Platform | Where the user chooses the app |
+| --- | --- |
+| macOS | Mail's settings: General › Default email reader |
+| Windows | Settings › Apps › Default apps, which lists the app from its first start. On Windows 11 the app can open its own page there: `openUrl("ms-settings:defaultapps?registeredAppUser=com.example.mail")`, with the app's id. That is its name in `HKEY_CURRENT_USER\\Software\\RegisteredApplications`. An [MSIX](../docs/packaging.md#msix) package uses `registeredAUMID=` and its Application User Model ID |
+| Linux | The desktop's settings, such as Settings › Apps › Default Apps in GNOME. Where no application opens the links yet, the app becomes the default |
+| iOS | Settings › Apps › Default Apps › Email. Apple has to approve the app first: ask Apple for the `com.apple.developer.mail-client` entitlement and add it to [`ios.entitlements`](../docs/packaging.md#infoplist-keys-and-entitlements) |
+| Android | The system's app chooser, for links opened with `ACTION_VIEW`, as browsers do. It does not list the app for `ACTION_SENDTO`, which other apps use to write an email |
 
 ### Web links
 
