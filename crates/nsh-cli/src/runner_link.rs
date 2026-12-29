@@ -203,6 +203,12 @@ pub(crate) fn link(
     Ok(left_out)
 }
 
+/// Whether this machine can have a linker for Android's library: its own
+/// component, `NSH_LLD`, an NDK or a Rust toolchain.
+pub(crate) fn links_android() -> bool {
+    HOST_LINKER.is_some() || linker(Os::Android, Path::new("")).is_ok()
+}
+
 /// Links Android's library from `kit` as [`link`] does, stripped to `out`
 /// and with its symbol table to `symbols`, for the stacks of native crashes.
 /// Both carry one build ID, by which crash tools match them.

@@ -94,7 +94,11 @@ for (let i = 0; i < args.length; i++) {
     out.push(take(found));
     continue;
   }
-  if (!a.startsWith('-') && /\.(o|a|so|rlib)$/.test(a) && fs.existsSync(a)) { out.push(take(a)); continue; }
+  if (!a.startsWith('-') && /\.(o|a|so|rlib)$/.test(a)) {
+    if (!fs.existsSync(a)) { console.error('not found:', a); process.exit(1); }
+    out.push(take(a));
+    continue;
+  }
   out.push(a);
 }
 // The library shipped is stripped; so is the one linked again.

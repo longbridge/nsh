@@ -3371,6 +3371,29 @@ fn link_android_libraries(
         return None;
     }
     let uses = built.native_use.as_ref()?;
+    let nsh_dir = nsh_bundler::app_dir::config_dir_of(options.entry).join(".nsh/android");
+    // No library of an earlier package, of other ABIs or parts, nor symbols
+    // that are not this package's.
+    let clear = || -> anyhow::Result<()> {
+        for old in ["linked", "symbols"].map(|name| nsh_dir.join(name)) {
+            if old.exists() {
+                fs::remove_dir_all(&old).with_context(|| format!("remove {}", old.display()))?;
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = clear() {
+        ui::warn(format!(
+            "could not remove an earlier package's library: {e:#}"
+        ));
+    }
+    if !runner_link::links_android() {
+        ui::warn(
+            "this machine has no linker for Android, so the app has the prebuilt library, with every part: \
+             install the NDK or Rust for a smaller package",
+        );
+        return None;
+    }
     let kits = match runtime::android_link_kits(prebuilt) {
         Ok(kits) => kits?,
         Err(e) => {
@@ -3389,16 +3412,9 @@ fn link_android_libraries(
     if let Err(e) = runner_link::ensure_linker(Os::Android, &kits) {
         ui::warn(format!("could not add the library's linker: {e:#}"));
     }
-    let nsh_dir = nsh_bundler::app_dir::config_dir_of(options.entry).join(".nsh/android");
     let step = ui::Step::start("linking the library with the parts the app imports");
     let link = || -> anyhow::Result<(PathBuf, Vec<String>)> {
         let dir = nsh_dir.join("linked");
-        // No library of an earlier package, of other ABIs or parts.
-        for old in [&dir, &nsh_dir.join("symbols")] {
-            if old.exists() {
-                fs::remove_dir_all(old)?;
-            }
-        }
         fs::create_dir_all(&dir)?;
         fs::copy(prebuilt.join("classes.dex"), dir.join("classes.dex"))?;
         let left_out = std::thread::scope(|scope| {
@@ -3438,6 +3454,8 @@ fn link_android_libraries(
         }
         Err(e) => {
             step.done("kept the prebuilt library");
+            // One ABI may have linked.
+            let _ = clear();
             ui::warn(format!(
                 "the app's own library did not link, so it has the prebuilt one, with every part: {e:#}"
             ));
