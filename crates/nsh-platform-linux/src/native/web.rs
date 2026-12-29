@@ -636,7 +636,6 @@ pub(super) fn command(web: &WebView, shared: &Rc<Shared>, command: &Command) {
                 }
             }
             *shared.app_page.borrow_mut() = AppPage::opened(&load.src, &shared.url_schemes);
-            *shared.request.borrow_mut() = Some(request.clone());
             *shared.pending.borrow_mut() = Some(Box::new(move |web| web.load_request(&request)));
             load_when_sized(web, shared);
         }
