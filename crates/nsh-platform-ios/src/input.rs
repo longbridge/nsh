@@ -3516,12 +3516,10 @@ fn apply_field_attributes(field: &UITextField, config: &InputConfig, kern: Optio
 ///
 /// Each line is as tall as the core's first: a fragment of the paragraph's
 /// minimum and maximum line height, and the font's leading that TextKit
-/// adds below it, taken off rounded up so that the line is never taller
-/// than the core's (the text view rounds its content size up). At a
-/// `lineHeight`, the core steps the lines after the first of a font with a
-/// leading (Times New Roman) that much further apart; TextKit's lines stay
-/// that much closer, as spacing between them would also go under an empty
-/// text view's line and make it outgrow its box.
+/// adds below it. Without a `lineHeight`, the core steps the lines after the
+/// first of a font with a leading (Hiragino Sans) that much further apart;
+/// TextKit's lines stay that much closer, as spacing between them would also
+/// go under an empty text view's line and make it outgrow its box.
 ///
 /// TextKit sets the glyphs on the bottom of their fragment, where the core
 /// centers them in their line: the text container's `top` (negative) lifts
@@ -3567,7 +3565,7 @@ impl AreaLines {
         let line = first.min(pitch);
         let lift = ((line - natural) / 2.0).max(0.0);
         // SAFETY: a plain getter of a valid font.
-        let leading = unsafe { font.leading() }.ceil();
+        let leading = unsafe { font.leading() };
         AreaLines {
             fragment: line - leading,
             top: -lift,
@@ -4487,9 +4485,6 @@ mod tests {
     /// unrounded pitch made one line a point taller, so it scrolled and
     /// bounced under a swipe), by more (Helvetica) and with a leading (Times
     /// New Roman), empty, and at a `lineHeight`, which TextKit did not take.
-    /// Never taller: where the core steps the lines after the first further
-    /// apart (Times New Roman at a `lineHeight`), they stay as tall as the
-    /// first.
     #[test]
     #[allow(clippy::field_reassign_with_default)]
     fn a_text_area_lays_its_lines_out_as_the_core_measures_them() {
@@ -4535,7 +4530,7 @@ mod tests {
         let mut laid = Vec::new();
         for family in [None, Some("Helvetica"), Some("Times New Roman")] {
             for line_height in [0.0, 28.0] {
-                for value in ["", "Ask anything", "One\nTwo\nThree"] {
+                for value in ["", "Ask anything", "One\nTwo\nThree\nFour\nFive\nSix"] {
                     let style = ResolvedTextStyle {
                         font_size: Points(16.0),
                         line_height: Points(line_height),
@@ -4552,19 +4547,10 @@ mod tests {
                 let mut text = AttributedText::default();
                 // An empty input measures as a line (`mount.rs`).
                 text.push(if value.is_empty() { " " } else { value }, style);
-                let measure = |text: &AttributedText| {
-                    text_engine
-                        .measure(&text_engine.prepare(text), Some(Points(width)))
-                        .height
-                        .0 as CGFloat
-                };
-                let measured = measure(&text);
-                let mut line = AttributedText::default();
-                line.push(" ", style);
-                // Lines as tall as the core's first, never further apart
-                // than the core's.
-                let lines = value.split('\n').count() as CGFloat;
-                let expected = measured.min(lines * measure(&line));
+                let measured = text_engine
+                    .measure(&text_engine.prepare(&text), Some(Points(width)))
+                    .height
+                    .0 as CGFloat;
 
                 let mut config = InputConfig::default();
                 config.multiline = true;
@@ -4590,7 +4576,7 @@ mod tests {
                 view.layoutIfNeeded();
                 let content = view.contentSize().height;
                 drop(input);
-                (family, line_height, value, measured, expected, content)
+                (family, line_height, value, measured, content)
             })
             .collect();
 
@@ -4604,15 +4590,13 @@ mod tests {
 
         let off: Vec<_> = laid
             .iter()
-            .filter(|(.., expected, content)| (content - expected).abs() >= 0.5)
-            .map(
-                |(family, line_height, value, measured, expected, content)| {
-                    format!(
-                        "{value:?} in {family:?} at lineHeight {line_height}: the text view's \
-                     text is {content} tall, not {expected} (the core measured {measured})"
-                    )
-                },
-            )
+            .filter(|(.., measured, content)| (content - measured).abs() >= 0.5)
+            .map(|(family, line_height, value, measured, content)| {
+                format!(
+                    "{value:?} in {family:?} at lineHeight {line_height}: the text view's \
+                     text is {content} tall, the core measured {measured}"
+                )
+            })
             .collect();
         assert!(off.is_empty(), "{off:#?}");
     }
