@@ -86,9 +86,10 @@ JRSoftware.InnoSetup`）会把它编译成 `.nsh\out\<Name>-setup.exe`。安装�
 `%LOCALAPPDATA%\Programs\<Name>`，添加开始菜单快捷方式（带应用 id，任务栏和通知都用它），并在“已安装的应用”中添加可卸载它的条目。
 它的 AppId 就是应用 id，所以新版本的安装程序会先关闭应用，再原地升级已安装的版本；升级和卸载都会保留应用的数据，只有 `nsh.json` `windows.removeOnUninstall` 列出的除外：它们是应用数据目录
 （`%APPDATA%\<id>`，或 `"dataDir"`）里的路径，卸载程序会删掉，比如应用解压或缓存在那里的文件
-（`"windows": { "removeOnUninstall": ["engine"] }`）。卸载程序会删除
+（`"windows": { "removeOnUninstall": ["engine"] }`）。卸载程序会把被卸载的这个副本的目录从用户的 `PATH` 中去掉，并删除
 应用的[登录项](../modules/nsh-desktop.md#登录时打开)，前提是它启动的正是被卸载的这个副本。卸载程序还会删除应用的通知注册（AppUserModelID，以及点通知时启动应用的类），设置里不再列出应用，点旧通知也不会去启动已删除的
-可执行文件。用其他安装器（Velopack、MSIX 工具或自己的安装器）时，在卸载步骤里用 `--nsh-unregister` 运行应用：它会删除同样的注册，然后退出，不打开窗口。`nsh.json`
+可执行文件；`nsh.json` 里用被卸载的这个副本打开的[链接](../modules/nsh.md#urlscheme)和文件类型（`schemes`、`fileTypes`）也会删除。应用正在运行时，卸载程序会像升级那样先关闭它：应用不能拖延或拒绝，所以要在进入后台（`lifecycle()`）或退出（`Application.on("quit")`）时保存好内容。
+用其他安装器（Velopack、MSIX 工具或自己的安装器）时，在卸载步骤里先关闭应用，再用 `--nsh-unregister` 运行它：它会删除通知注册、链接和文件类型，然后退出，不打开窗口。`nsh.json`
 中的图标会直接嵌入可执行文件（资源管理器和任务栏都会显示它），不需要额外的工具；在其他系统上打包则保留默认图标。应用 id
 用于在任务栏中归组应用的窗口。`--run` 会在打包后启动应用。可执行文件没有签名：要分发，请用你自己的证书签名（`signtool`）。
 
@@ -139,7 +140,7 @@ TSX 应用的可执行文件只包含应用导入的 `nsh/base` 部件。在 x86
 - **通知与 `--nsh-unregister`。** `run_app` 总会把 `AppOptions::notifications` 设为 `true`。请把
   `AppOptions::app_id` 设为自己的应用 id，不要沿用默认的 `"com.longbridge.nsh.host"`。应用使用通知时，Windows 会在
   `HKEY_CURRENT_USER` 下注册该 id。如果 `main` 自己解析命令行参数，请让 `--nsh-unregister` 带着相同的 `app_id` 传入
-  `run_app`。使用自定义安装器时，在卸载步骤里带 `--nsh-unregister` 调用可执行文件，即可在不打开窗口的情况下清理上述注册，详情见[打包](#打包)。
+  `run_app`。使用自定义安装器时，在卸载步骤里带 `--nsh-unregister` 调用可执行文件，即可在不打开窗口的情况下清理上述注册，以及同一份 `AppOptions` 里的 `schemes` 和 `file_types`，详情见[打包](#打包)。
 
 ## 嵌入 Win32 应用
 

@@ -235,6 +235,7 @@ So `hosts` limits what a web view shows; it does not stop a page from sending da
 `about:blank` and inline HTML (`html`) need only web views to be granted at all: `"webview": { "hosts": [] }`
 allows them without allowing any remote page. A `baseUrl` gives inline HTML that URL's origin in the native
 web views, so the base URL needs the grant a page there would: its host in `hosts`.
+A `javascript:` address is never loaded, also in an app without `"capabilities"`.
 Pages of a URL scheme the app serves itself need no host either: a web view may show those of the scheme your app
 [opened in it](./web-view-and-video.md#pages-the-app-ships).
 

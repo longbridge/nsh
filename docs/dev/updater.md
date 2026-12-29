@@ -34,10 +34,11 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    with HTTP `Range`), checks its size (at most 4 GiB when the manifest says none) and SHA-256 (and
    ZIP/APK structure on Android via `nsh_updater::apk::validate_apk`), and renames it to `download-<sha256>`. When `Available::delta`
    offers a patch from the running version on desktop it goes first: the installed app written as the patch's reference
-   (`delta::base`: entries sorted, no modes, owners or times, so publisher and app write the same bytes) must hash to
-   `base`, the patch downloads resumably as `delta-<result>.patch`, and what it makes, a `.tar` of the new app, must
-   hash to `result`. That `.tar` may take 2 GiB of disk at most; memory is not bounded further there, because a result
-   that large needs the largest zstd window. Any failure logs and downloads the archive. `{ signal }`
+   (`delta::base`: entries sorted, no modes, owners or times, and not the uninstaller a Windows installer added, so
+   publisher and app write the same bytes) must hash to `base`, the patch downloads resumably as `delta-<result>.patch`,
+   and what it makes, a `.tar` of the new app, must hash to `result`. That `.tar` may take 2 GiB of disk at most; memory
+   is not bounded further there, because a result that large needs the largest zstd window. Any failure logs and
+   downloads the archive. `{ signal }`
    (`updater/abort.rs`) rejects at once with `AbortError` and lets the blocking transfer stop at its next chunk, retry
    wait or stall timeout, deleting its `.part` files; the next download waits for that transfer to end first.
 5. `installAndRestart`:

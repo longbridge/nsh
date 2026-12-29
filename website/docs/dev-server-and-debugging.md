@@ -219,7 +219,8 @@ error iPhone 16 Pro: uncaught exception: TypeError: cannot read property 'id' of
 ```
 
 `console.log` formats values like a browser console: strings as they are, errors with their stack, functions by name,
-objects and arrays as JSON. When the host is not connected, its logs go to Xcode's console on iOS (when Xcode runs the
+objects and arrays as JSON. ANSI colors in a line (`\x1b[31m`) show on the terminal; other terminal control sequences
+are left out. When the host is not connected, its logs go to Xcode's console on iOS (when Xcode runs the
 app) and to `adb logcat` on Android; a packaged app's go to the platform's log
 ([A packaged app's logs](#a-packaged-apps-logs)).
 

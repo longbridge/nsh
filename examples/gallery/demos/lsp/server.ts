@@ -222,6 +222,7 @@ const SNIPPETS: EditorCompletionItem[] = [
   { label: "log", kind: "snippet", detail: "console.log()", insertText: "console.log();", documentation: "Prints to the console." },
   { label: "fn", kind: "snippet", detail: "function declaration", insertText: "function name() {\n  \n}", documentation: "Declares a function." },
   { label: "iife", kind: "snippet", detail: "immediately invoked function", insertText: "(() => {\n  \n})();", documentation: "Runs a function in place." },
+  { label: "fetch", kind: "snippet", detail: "fetch(url, { method })", insertText: 'fetch(${1:url}, { method: "${2|GET,POST,PATCH|}" })$0', documentation: "Calls `fetch` with a selectable HTTP method." },
 ];
 
 /** The word around `column` of `line`. */
