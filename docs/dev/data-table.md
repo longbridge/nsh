@@ -53,7 +53,9 @@ The table is a body, a hit layer over it and a header (`view.rs`), from the bott
 
 A press on a cell `renderCell` draws is passed on into it first (`Dt::press_with`): the cell's view, registered by
 row and column (`CustomCells`), gets `ElementRef::press_at` with the press, and the core presses the innermost view of
-the app's there that hears presses, with the commit's layout (`Core::press_target`). Only when none takes it does the
+the app's there that hears presses, with the commit's layout (`Core::press_target`). It counts the `pointerEvents` set
+inside the cell, never the body's own `none`, which a view with a value of its own in the cell would otherwise pass down
+to the views beside it (#8598). Only when none takes it does the
 press select and report `onRowPress`. That view gets `onPress`, not press states: the pointer stays on the hit layer.
 An input there takes the focus and the caret instead (`Command::FocusInPlace`, then `Command::SetSelectionAt`): the
 platform puts the caret where a press on the uncovered input would (the GPUI backend leaves it where the focus put it).

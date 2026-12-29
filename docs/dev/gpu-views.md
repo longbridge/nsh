@@ -81,8 +81,9 @@ running for it. On the web a panic ends the page's engine.
     `try_borrow_mut()` contention.
   - **iOS**: `DispatchQueue::main().exec_async` → `Mounter::gpu_ready` (delivers events, calls `reveal`); re-schedules on
     `try_borrow_mut()` contention.
-  - **Linux**: `glib::idle_add_once` (strictly asynchronous, avoiding `MainContext::invoke` main-thread reentrancy) →
-    `ready(&surface)`; `ticking_active` mirrors `ticking: Option<NshView>`.
+  - **Linux**: `glib::idle_add_full` at `DRAIN_PRIORITY`, before the frame clock paints (strictly asynchronous, avoiding
+    `MainContext::invoke` main-thread reentrancy) → `ready(&surface)`; `ticking_active` mirrors
+    `ticking: Option<NshView>`.
   - **Android**: `NshView.gpuReady` when `!ticking`; `tick()` clears `ticking` then re-checks both `take_view_events()` and
     `wants_frame() || due_out_of_sight()`.
   - **Windows**: existing `surface.gpu_waker()` → `WM_NSH_SHADER_READY` → `ready(&surface)` (delivers events and calls
