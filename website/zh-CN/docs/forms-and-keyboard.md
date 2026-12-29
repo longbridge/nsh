@@ -291,6 +291,7 @@ input()
 | `KeyboardType::Numeric` | `"numeric"` | 与 React Native 相同：iOS 上是小数键盘；Android 上是带正负号和小数点的数字键盘。 |
 | `KeyboardType::NumbersAndPunctuation` | `"numbers-and-punctuation"` | 数字、负号和标点（iOS 的数字与标点键盘；Android 上是带正负号和小数点的数字键盘）。在 iOS 上输入负数时使用它。 |
 | `KeyboardType::Phone` | `"phone-pad"` | 电话拨号盘。 |
+| `KeyboardType::AsciiCapable` | `"ascii-capable"` | 拉丁字母和数字，用于验证码和命令：需要组字的键盘（拼音、假名）显示英文布局。在浏览器中是文本键盘。 |
 
 在 iOS 上，`.keyboard_appearance(KeyboardAppearance::Dark)`（TSX 的 `ios={{ keyboardAppearance: "dark" }}`；或浅色、默认）让键盘使用浅色或深色外观而不随系统外观变化，适合在浅色模式下运行的深色应用。Android 的键盘始终跟随系统主题。
 

@@ -650,6 +650,8 @@ final class InputBox extends FrameLayout implements Node {
             case 5: ime = EditorInfo.IME_ACTION_SEND; break;
             default: ime = multiline && submit == NEWLINE ? EditorInfo.IME_ACTION_NONE : EditorInfo.IME_ACTION_DONE;
         }
+        // `ascii-capable`: a composing input method shows its Latin layout.
+        if (keyboard == 9) ime |= EditorInfo.IME_FLAG_FORCE_ASCII;
         restart |= configured && ime != edit.getImeOptions();
         edit.setImeOptions(ime);
         edit.setFilters(maxLength >= 0 ? new InputFilter[] {new CharLengthFilter(maxLength)} : new InputFilter[0]);

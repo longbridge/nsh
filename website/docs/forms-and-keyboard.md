@@ -293,6 +293,7 @@ The keyboard type (`.keyboard_type(..)`, TSX `keyboardType`) picks the layout:
 | `KeyboardType::Numeric` | `"numeric"` | As React Native: iOS's decimal pad; on Android digits with a sign and a decimal separator. |
 | `KeyboardType::NumbersAndPunctuation` | `"numbers-and-punctuation"` | Digits, a minus sign and punctuation (iOS's numbers and punctuation keyboard; on Android digits with a sign and a decimal separator). Use it for negative numbers on iOS. |
 | `KeyboardType::Phone` | `"phone-pad"` | A phone dial pad. |
+| `KeyboardType::AsciiCapable` | `"ascii-capable"` | Latin letters and digits, for codes and commands: a keyboard that composes (Pinyin, Kana) shows its Latin layout. In a browser, the text keyboard. |
 
 On iOS, `.keyboard_appearance(KeyboardAppearance::Dark)` (TSX `ios={{ keyboardAppearance: "dark" }}`; or light, default) gives the keyboard a light or dark look regardless of the system's appearance, for a dark app in light mode. Android's keyboards always follow the system's theme.
 
