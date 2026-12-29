@@ -666,6 +666,42 @@ test('a built-in bar stays on its view\'s edge as the views around it slide, zoo
           if (before!=='0px -720px' || bar.style.translate!==before) throw Error('anchored, the bar moved from '+before+' to '+bar.style.translate);
           list.remove();
         }
+        // Only the bars in what a batch moved are placed, each once, and
+        // none for a color or a scroll.
+        {
+          const { player, make }=setup();
+          const [list,a]=make('scroll',document.body,[0,0,300,200],'overflow:auto;scrollbar-width:none;');
+          const ops=[a], rows=[];
+          for (let i=0;i<3;i++) {
+            const [row,b]=make('view',list,[0,i*300,300,300]); ops.push(b);
+            const strips=[];
+            // The last row has two.
+            for (let j=0;j<(i===2?2:1);j++) {
+              const [strip,c]=make('scroll',row,[0,j*150,300,150]); strip._horizontal=true;
+              const [bar,d]=make('cell',strip,[0,0,300,150]);
+              ops.push(c,d,['sticky',strip._id,[[bar._id,0,1e9,true]]]); strips.push(strip);
+            }
+            rows.push([row,strips]);
+          }
+          player.apply([...ops,['scs',list._id,300,3000]]);
+          const placed=[], place=player.placeBuiltInBar;
+          player.placeBuiltInBar=function(el) { placed.push(el._id); return place.call(this,el); };
+          const check=(what,op,strips)=>{
+            placed.length=0; player.apply(op);
+            if (String(placed)!==String(strips.map((el)=>el._id))) throw Error(what+' placed '+placed);
+          };
+          const [[one,first],,[two,both]]=rows;
+          check('a row',[['f',one._id,0,10,300,300],['f',first[0]._id,0,10,300,150]],first);
+          check('a row of two',[['f',two._id,0,610,300,300],['f',both[0]._id,0,10,300,150]],both);
+          check('the list',[['f',list._id,0,10,300,200]],rows.flatMap(([,strips])=>strips));
+          player.styleClass=(css)=>css;
+          const style=(css,transform)=>['s',one._id,css,null,null,transform];
+          player.apply([style('red',null)]);
+          check('a color',[style('blue',null)],[]);
+          check('a transform',[style('blue','translateX(9px)')],first);
+          check('a scroll',[['sb',list._id,0,50]],[]);
+          list.remove();
+        }
         for (const way of ['translateX(272px)','translateY(-90px)','scale(0.2)','translateX(100%) rotate(5deg)']) {
           const { player, make }=setup();
           const [window_,a]=make('view',document.body,[0,0,390,300],'overflow:hidden;');

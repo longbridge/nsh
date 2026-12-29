@@ -1032,9 +1032,11 @@ browsers' touches into what phones report:
   viewport. `barVisible` finds that part without reading layout: it adds up the core's frames, the offsets scrolled to
   and the transforms the app gives. Each counts at the value it goes to; what a transition, a page push or a dialog's
   zoom shows on the way does not, so a bar placed meanwhile is on its edge once the motion ends. A built-in bar is
-  translated to that same part: at each step of a scroll around it, at the end of a batch that changed its scroll view
-  or a view around it (`_overBar`, `placeBuiltInBars`), and for a bound transform, which is written each frame, once
-  it has stopped (`settleBars`). Only scroll views with a bar are walked (`barred`).
+  translated to that same part: at each step of a scroll around it, at the end of a batch that changed the frame, the
+  transform or the clipping of its scroll view or of a view around it (`placeBuiltInBars`), and for a bound transform,
+  which is written each frame, once it has stopped (`settleBars`). A view around bars knows which ones (`_overBar`, up
+  to `BARS_NAMED`), so a row that moves places its own; only around more are the scroll views with a bar walked
+  (`barred`).
   Hovering content leaves its visibility and fade timer unchanged. Views along one axis with `scrollbar`, and
   horizontal ones always, have one. A mouse press within 12 px of the edge on the thumb, faded or not, drags it
   (`grabBar`: `onScrollDragStart` / `EndDrag`, snapping off while it is held, a snapping view then settles on the

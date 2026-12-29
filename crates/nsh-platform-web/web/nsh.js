@@ -223,6 +223,9 @@ const BAR_HOLD = 700;
 const BAR_FADE = 300;
 /** How often it is asked whether what moves a built-in bar has stopped, ms. */
 const BAR_SETTLE = 100;
+/** `_overBar` of a view around more built-in bars than it names (`BARS_NAMED`). */
+const MANY_BARS = [];
+const BARS_NAMED = 4;
 /** How long (ms) an animated scroll command of the core's takes here, the
  * length its own animation runs for on the other platforms (`nsh-core`'s
  * `scroll::ANIMATION`, eased out cubically): the browser's
@@ -2829,7 +2832,7 @@ class Player {
     this.wheelTracked = new Set();
     /** Scroll views with a built-in bar or one of nsh's own showing: the ones to place as views move. */
     this.barred = new Set();
-    this.barsMoved = false;
+    this.barsMoved = null;
     this.barsGoing = false;
     this.barsTimer = 0;
     // Shader views (`op_sh`), drawn on one WebGL 2 context (`shaderGl`).
@@ -4255,8 +4258,8 @@ class Player {
    * a frame the event comes before the shaders draw.
    */
   scrolledInFrame(el) {
-    // The bars a batch places know this before its scroll event comes.
-    if (this.barred?.size) el._offset = [el.scrollLeft, el.scrollTop];
+    // The bars a batch places read it before its scroll event comes.
+    el._offsetOld = true;
     if (!this.inFrame) return;
     for (const view of this.shaderViews) {
       if (view._contentMark && this.shaderHost(view).contains(el)) view._contentMark();
@@ -5210,7 +5213,7 @@ class Player {
     const last = host._borderOver && host._border?.parentNode === host ? host._border : null;
     const wasOff = this.keysOff(child);
     this.placeChild(host, child, before && before.parentNode === host ? before : last);
-    if (child._overBar) this.markOverBar(host);
+    if (child._overBar) this.markOverBar(child, child._overBar, host);
     if (parent._mirrored) this.placeFrame(child);
     // Into or out of a disabled view: its stops follow (`keysOff`).
     if (wasOff !== this.keysOff(child)) this.keysOffChanged(child, true);
@@ -5488,7 +5491,7 @@ class Player {
       if (el._links) this.linkStops(el);
     }
     this.placeFrame(el);
-    if (el._overBar) this.barsMoved = true;
+    if (el._overBar) (this.barsMoved ??= []).push(el);
     if (resized && el._clips) this.placeNestedBars(el);
     this.readingChanged(el.parentNode);
     if (el.parentNode?._inline) this.inlining.add(el.parentNode._id);
@@ -5592,15 +5595,15 @@ class Player {
       if (t && t !== "none") void getComputedStyle(el).opacity;
     }
     el._styledIn = this.batchCount;
-    // Its transform or what it clips may change.
-    if (el._overBar) this.barsMoved = true;
+    const clipped = el._clips, styled = el._class;
     // A view's first style does not transition.
     if (el._class) this.springs(el, name);
     swapClass(el, "_class", name);
     this.updateAsleep(el);
     if (el._screen) this.screenFill(el);
     const nextTransform = transform || "";
-    if (nextTransform !== (el._transform || "")) {
+    const retransformed = nextTransform !== (el._transform || "");
+    if (retransformed) {
       el._transform = nextTransform;
       if (!el._animation.transform && !el._transientTransform) el.style.transform = nextTransform;
     }
@@ -5611,6 +5614,11 @@ class Player {
     }
     const overflow = CLASSES.rules.get(el._class)?.style.overflow;
     el._clips = !!(overflow && overflow !== "visible") || el._kind === "scroll" || el._kind === "stack" || el._kind === "image";
+    // The bars in it stay unless its transform (whose origin is the class's)
+    // or what it clips changed: a color moves none.
+    if (el._overBar && (retransformed || el._clips !== clipped || (el._class !== styled && (nextTransform || el._animation.transform)))) {
+      (this.barsMoved ??= []).push(el);
+    }
     const framed = !!el._border;
     if (border) {
       if (!el._border) el._border = document.createElement("div");
@@ -5778,7 +5786,7 @@ class Player {
     // what the view shows, not what was last sent: navigation and modals'
     // motions write a view's transform and opacity too.
     if (prop === "transform" && value === "") {
-      if (el._overBar && el._animation[prop]) this.barsMoved = true;
+      if (el._overBar && el._animation[prop]) (this.barsMoved ??= []).push(el);
       el._animation[prop] = "";
       if (!el._transientTransform) {
         const base = el._transform || "";
@@ -9924,6 +9932,16 @@ class Player {
     return /(auto|scroll|hidden|clip)/.test(`${st.overflow}${st.overflowX}${st.overflowY}`);
   }
 
+  /** The offset `el` is scrolled to, if it ever was. Read only after a scroll
+   * of the player's own whose event has not come. */
+  barOffset(el) {
+    if (el._offsetOld) {
+      el._offsetOld = false;
+      el._offset = [el.scrollLeft, el.scrollTop];
+    }
+    return el._offset;
+  }
+
   /** The size of scroll view `el`, as the core laid it out. */
   barSize(el) {
     const f = el._frame;
@@ -9984,9 +10002,10 @@ class Player {
         sx *= z;
         sy *= z;
       }
-      if (p._kind === "scroll" && p._offset) {
-        x -= p._offset[0];
-        y -= p._offset[1];
+      const by = p._kind === "scroll" && this.barOffset(p);
+      if (by) {
+        x -= by[0];
+        y -= by[1];
       }
       if (this.isClipping(p)) {
         const [w, h] = this.barSize(p);
@@ -10025,7 +10044,7 @@ class Player {
     const { _range: range, _track: track, _frame: f } = cell;
     const list = track._list;
     const axis = list._horizontal ? 0 : 1;
-    const at = list._offset?.[axis] ?? 0;
+    const at = this.barOffset(list)?.[axis] ?? 0;
     const by = (list._mirrored ? list._mirrorMax - at : at) - range[0];
     const travel = range[1] - range[0];
     if (travel < 0) return Math.min(0, Math.max(travel, by));
@@ -10113,13 +10132,21 @@ class Player {
     if (updates) this.applyNestedBars(updates);
   }
 
-  /** Marks `el`, a scroll view with a built-in bar, and the views around it
-   * (`_overBar`): a change to one of them may move the bar, and one to any
-   * other view costs nothing. Around a marked view all are marked. */
-  markOverBar(el) {
-    this.barsMoved = true;
-    for (let v = el; v && !v._overBar; v = v.parentElement) {
-      v._overBar = true;
+  /** Marks `el`, a scroll view with a built-in bar, and the views around it:
+   * `_overBar` has the ids of the scroll views in them with such a bar, or is
+   * `MANY_BARS`. A change to a marked view may move those bars, and one to any
+   * other view costs nothing. Around a marked view all are marked, so a
+   * marked view put in another marks from there (`v`) with its own `bars`. */
+  markOverBar(el, bars = [el._id], v = el) {
+    (this.barsMoved ??= []).push(el);
+    for (; v && v._overBar !== MANY_BARS; v = v.parentElement) {
+      const known = v._overBar;
+      if (!known || bars === MANY_BARS) v._overBar = bars;
+      else {
+        const more = bars.filter((id) => !known.includes(id));
+        if (!more.length) break;
+        v._overBar = known.length + more.length > BARS_NAMED ? MANY_BARS : [...known, ...more];
+      }
       if (v === this.root) break;
     }
   }
@@ -10130,22 +10157,53 @@ class Player {
     this.barsGoing = true;
     this.barsTimer ||= setTimeout(() => {
       this.barsTimer = 0;
-      if (!this.barsGoing) return this.placeBuiltInBars();
+      if (!this.barsGoing) {
+        for (const el of this.barred) this.placeBuiltInBar(el);
+        return;
+      }
       this.settleBars();
       this.barsGoing = false;
     }, BAR_SETTLE);
   }
 
-  /** The batch moved views (`barsMoved`): the built-in bars go to the edge
-   * of what is in sight of their scroll views now. One is as large as its
-   * view, wherever that is cut off. */
+  /** The batch moved views (`barsMoved`): the built-in bars in them go to the
+   * edge of what is in sight of their scroll views now. */
   placeBuiltInBars() {
-    this.barsMoved = false;
-    for (const el of this.barred ?? []) {
-      if (!el._hasPinned || !el.isConnected) continue;
-      const [dx, dy] = this.builtInBarShift(el, this.barVisible(el));
-      this.applyBuiltInBar(el, dx, dy);
+    const { barsMoved: moved, batchCount: batch } = this;
+    this.barsMoved = null;
+    let many = false;
+    for (const v of moved) {
+      if (v._overBar === MANY_BARS) {
+        v._movedIn = batch;
+        many = true;
+      } else {
+        for (const id of v._overBar) {
+          const el = this.views.get(id);
+          // The scroll view and the views around it may all have moved.
+          if (el && el._barPlacedIn !== batch) this.placeBuiltInBar(el);
+        }
+      }
     }
+    if (!many) return;
+    for (const el of this.barred) {
+      if (el._barPlacedIn === batch) continue;
+      for (let v = el; v; v = v.parentElement) {
+        if (v._movedIn === batch) {
+          this.placeBuiltInBar(el);
+          break;
+        }
+        if (v === this.root) break;
+      }
+    }
+  }
+
+  /** Puts the built-in bar of `el` on its edge, if it has one. The bar is as
+   * large as its view, wherever that is cut off. */
+  placeBuiltInBar(el) {
+    if (!el._hasPinned || !el.isConnected) return;
+    el._barPlacedIn = this.batchCount;
+    const [dx, dy] = this.builtInBarShift(el, this.barVisible(el));
+    this.applyBuiltInBar(el, dx, dy);
   }
 
   /** Shows `el`'s bar where its content is; it fades after `BAR_HOLD`
@@ -10274,6 +10332,7 @@ class Player {
       const { scrollLeft, scrollTop } = el;
       // Kept for the bars and the fading edges, which then read no layout.
       el._offset = [scrollLeft, scrollTop];
+      el._offsetOld = false;
       const nested = this.readNestedBars(el);
       if (this.desktopUI) this.showBar(el);
       if (nested) this.applyNestedBars(nested);
@@ -11796,7 +11855,7 @@ class Player {
     if (!header) return;
     header.classList.add("nsh-page-header");
     if (header.parentNode !== screen) screen.append(header);
-    if (header._overBar) this.markOverBar(screen);
+    if (header._overBar) this.markOverBar(header, header._overBar, screen);
   }
 
   /** The insets of screen `screen`'s content: the page's safe area, but

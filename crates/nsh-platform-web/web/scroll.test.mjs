@@ -1567,9 +1567,9 @@ test('only a change to a view around a built-in bar has the bars placed again', 
   other.isConnected = true;
   p.views.set(9, other);
   const moves = (...ops) => {
-    p.barsMoved = false;
+    p.barsMoved = null;
     for (const op of ops) p[`op_${op[0]}`](op);
-    return p.barsMoved;
+    return !!p.barsMoved;
   };
   assert.equal(moves(['f', 9, 0, 10, 300, 40]), false);
   assert.equal(moves(['sticky', 0, [[1, 0, 1e9, true]]]), true);
@@ -1579,10 +1579,16 @@ test('only a change to a view around a built-in bar has the bars placed again', 
   assert.equal(moves(['f', 0, 0, 20, 300, 200]), true);
   // A view the list goes into is around the bar from then on.
   p.markOverBar(other);
-  assert.equal(moves(['s', 9, 'i1', '', '', '']), true);
+  assert.equal(moves(['s', 9, 'i1', '', '', 'scale(2)']), true);
+  // Another class may put the origin of its transform elsewhere; without
+  // one, a class that does not clip moves nothing: a color, as a hover sets.
+  assert.equal(moves(['s', 9, 'i2', '', '', 'scale(2)']), true);
+  assert.equal(moves(['s', 9, 'i2', '', '', '']), true);
+  assert.equal(moves(['a', 9, 'transform', '']), true);
+  assert.equal(moves(['s', 9, 'i1', '', '', '']), false);
   // A motion writes its value each frame: the bars go once it has stopped.
   let placed = 0;
-  p.placeBuiltInBars = () => { placed += 1; };
+  p.placeBuiltInBar = () => { placed += 1; };
   for (let i = 0; i < 20; i++) {
     assert.equal(moves(['a', 9, 'transform', `rotate(${6 + i}deg)`]), false);
     t.mock.timers.tick(16);
@@ -1595,7 +1601,7 @@ test('only a change to a view around a built-in bar has the bars placed again', 
   // So is the screen whose header has the bar, put in it after the bar came.
   const screen = new Node({ _screen: { header: 9 } });
   p.placeHeader(screen);
-  assert.equal(screen._overBar, true);
+  assert.equal(screen._overBar, other._overBar);
   // Without its bar, the list is not looked at again.
   p.op_sticky(['sticky', 0, []]);
   assert.equal(p.barred.has(el), false);
