@@ -1607,11 +1607,13 @@ mod tests {
         }]);
         assert_eq!(shift(), (-90.0, 0.0), "clipped more");
         // A shared element clips to its bounds only until it is there.
-        let mut to = nsh_core::LayoutAnimation::default();
-        to.update = Some(nsh_core::LayoutTransition::new(
-            nsh_core::LayoutCurve::Linear,
-            200.0,
-        ));
+        let to = nsh_core::LayoutAnimation {
+            update: Some(nsh_core::LayoutTransition::new(
+                nsh_core::LayoutCurve::Linear,
+                200.0,
+            )),
+            ..Default::default()
+        };
         let size = nsh_core::geometry::size(Points(200.0), Points(300.0));
         batch(&[
             MountItem::LayoutAnimation(to),
