@@ -1508,6 +1508,60 @@ fn component_roots_toggled_in_any_order_are_mounted_in_tree_order() {
     }
 }
 
+thread_local! {
+    /// How many regions [`ManyRegions`] has, and what shows each.
+    static MANY: Cell<usize> = const { Cell::new(0) };
+    static MANY_SHOWN: RefCell<Vec<Signal<bool>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A text and a [`Tip`] in turn, each in a region of its own.
+#[component]
+fn ManyRegions() -> impl IntoElement {
+    let shown: Vec<_> = (0..MANY.with(Cell::get)).map(|_| signal(false)).collect();
+    MANY_SHOWN.with(|m| m.replace(shown.clone()));
+    let regions = shown.into_iter().enumerate().map(|(i, shown)| {
+        dynamic(move || {
+            shown.get().then(|| match i % 2 {
+                0 => text("text").into_element(),
+                _ => Tip::element(TipProps {}).into_element(),
+            })
+        })
+    });
+    view().children(regions)
+}
+
+/// Where each text put below a tip that leaves its place goes is found
+/// without going over the tips, or the texts put in later, for each.
+#[test]
+fn many_component_roots_toggled_at_once_find_their_places_in_one_pass() {
+    let work = |many: usize, from_last: bool| {
+        MANY.with(|m| m.set(many));
+        let mut c = core();
+        c.mount_root(&Root::new::<ManyRegions>(|| ()));
+        let mut batch = c.commit().expect("a batch");
+        let shown = MANY_SHOWN.with(RefCell::take);
+        let mut tips: Vec<_> = shown.iter().skip(1).step_by(2).collect();
+        if from_last {
+            tips.reverse();
+        }
+        {
+            let _entered = c.components.runtime.enter();
+            for shown in tips.into_iter().chain(shown.iter().step_by(2)) {
+                shown.set(true);
+            }
+        }
+        let before = c.components.retag_work.get();
+        batch.items.extend(c.commit().expect("a batch").items);
+        mounted_in_tree_order(&c, &batch);
+        c.components.retag_work.get() - before
+    };
+    for from_last in [false, true] {
+        let (few, many) = (work(200, from_last), work(800, from_last));
+        // Four times the regions: about four times the work.
+        assert!(many <= 5 * few, "{few} for 200 regions, {many} for 800");
+    }
+}
+
 /// More [`Rooted`]s in a list's row than a turn makes views.
 #[component]
 fn LongRow() -> impl IntoElement {
