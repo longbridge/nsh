@@ -5591,7 +5591,8 @@ fn LinkedImagesToHold() -> impl IntoElement {
                 .markdown(concat!(
                     "See [![inline logo](https://example.com/a.png)](https://example.com/inline) ",
                     "and ![plain pic](https://example.com/plain.png).\n\n",
-                    "[![block logo](https://example.com/b.png)](https://example.com/block)",
+                    "<a href=\"https://example.com/block\">",
+                    "<img src=\"https://example.com/b.png\" alt=\"block logo\" width=\"64\" height=\"48\" /></a>",
                 ))
                 .on_context_menu_select(move |e: &TextViewContextMenuSelectEvent| {
                     let line = format!("{}:{}", e.id, e.url.as_deref().unwrap_or("-"));

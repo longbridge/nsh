@@ -533,11 +533,11 @@ use nsh_base::{MenuButtonItem, TextViewContextMenuSelectEvent, text_view};
 
 text_view()
     .markdown(reply)
-    .link_menus(vec![
+    .link_menus(Some(vec![
         MenuButtonItem::new("openLink", "Open Link").icon("safari"),
         MenuButtonItem::new("copyLink", "Copy Link").icon("doc.on.doc"),
         MenuButtonItem::new("share", "Share…").icon("square.and.arrow.up"),
-    ])
+    ]))
     .on_context_menu_select(|e: &TextViewContextMenuSelectEvent| {
         if e.id == "share" {
             share_link(e.url.clone());
