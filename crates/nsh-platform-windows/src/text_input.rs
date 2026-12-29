@@ -122,18 +122,17 @@ use windows::{
             Controls::RichEdit::{
                 CFE_ITALIC, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_LCID, CFM_SIZE,
                 CFM_SPACING, CFM_WEIGHT, CHARFORMAT2W, EM_CANREDO, EM_EXSETSEL, EM_GETLANGOPTIONS,
-                EM_GETSCROLLPOS, EM_GETTEXTLENGTHEX, EM_REDO, EM_SETCHARFORMAT, EM_SETEDITSTYLE,
-                EM_SETEDITSTYLEEX, EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS,
-                EM_SETTEXTMODE, EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE,
-                ENM_ENDCOMPOSITION, ENM_SELCHANGE, ENM_STARTCOMPOSITION, GETTEXTLENGTHEX,
-                GTL_DEFAULT, IMF_DUALFONT, IMF_IMEALWAYSSENDNOTIFY, IMF_SPELLCHECKING,
-                IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT, PFM_ALIGNMENT,
-                PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT, SES_EX_NOACETATESELECTION,
-                SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO, TM_RICHTEXT,
-                TO_ADVANCEDTYPOGRAPHY, TXTBIT_CHARFORMATCHANGE, TXTBIT_CLIENTRECTCHANGE,
-                TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE, TXTBIT_HIDESELECTION,
-                TXTBIT_MULTILINE, TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY, TXTBIT_RICHTEXT,
-                TXTBIT_SCROLLBARCHANGE, TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
+                EM_GETSCROLLPOS, EM_REDO, EM_SETCHARFORMAT, EM_SETEDITSTYLE, EM_SETEDITSTYLEEX,
+                EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS, EM_SETTEXTMODE,
+                EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE, ENM_ENDCOMPOSITION,
+                ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_DUALFONT, IMF_IMEALWAYSSENDNOTIFY,
+                IMF_SPELLCHECKING, IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT,
+                PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT,
+                SES_EX_NOACETATESELECTION, SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO,
+                TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_CHARFORMATCHANGE,
+                TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE,
+                TXTBIT_HIDESELECTION, TXTBIT_MULTILINE, TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY,
+                TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE, TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
             },
             Input::{
                 Ime::{
@@ -614,15 +613,7 @@ impl InputState {
 
     /// The text's length in UTF-16 units, without reading the text.
     fn text_len(&self) -> usize {
-        // UTF-16, a line break one unit.
-        let query = GETTEXTLENGTHEX {
-            flags: GTL_DEFAULT,
-            codepage: 1200,
-        };
-        self.send(EM_GETTEXTLENGTHEX, &query as *const _ as usize, 0)
-            .0
-            .0
-            .max(0) as usize
+        self.with_editor(Editor::text_len).flatten().unwrap_or(0)
     }
 
     fn text(&self) -> String {
@@ -2329,18 +2320,36 @@ pub(crate) fn accessible_value(view: &NshView) -> Option<crate::access::FieldVal
     })
 }
 
+/// Only a plain, non-secure field owns the document UI Automation reads.
+/// An editor's keyboard sink lays out an unrelated slice of the document.
+fn accessible_plain_input(view: &NshView) -> Option<Rc<InputState>> {
+    let state = view.try_state()?;
+    let input = state.input.as_ref()?;
+    if input.config.try_borrow().ok()?.secure || crate::access::is_editor_sink(&state) {
+        return None;
+    }
+    Some(input.clone())
+}
+
+pub(crate) fn supports_caret_range(view: &NshView) -> bool {
+    accessible_plain_input(view).is_some()
+}
+
+/// The insertion point and keyboard activation, independent of the blink phase.
+pub(crate) fn accessible_caret(view: &NshView) -> Option<(u32, bool)> {
+    let input = accessible_plain_input(view)?;
+    let editor = input.editor.try_borrow().ok()?;
+    let at = editor.as_ref()?.caret_offset()?;
+    Some((at, input.focused.get() && input.active.get()))
+}
+
 /// Layout of a plain input for UI Automation. Keep the editor borrowed
 /// only while querying it: a change of font can replace it between calls.
-/// An editor's keyboard sink lays out an unrelated slice of the document.
 pub(crate) fn with_accessible_layout<R>(
     view: &NshView,
     read: impl FnOnce(&Editor, Bounds<Points>, (i32, i32), f32) -> R,
 ) -> Option<R> {
-    let input = input_of(view)?;
-    if input.config.try_borrow().ok()?.secure || crate::access::is_editor_sink(&*view.try_state()?)
-    {
-        return None;
-    }
+    let input = accessible_plain_input(view)?;
     let editor = input.editor.try_borrow().ok()?;
     let content = content_rect(view, &input);
     Some(read(
@@ -5194,19 +5203,7 @@ pub(crate) fn props_changed(
         }
     };
     if window == nsh_core::ROOT_ID {
-        struct MainRoot<'a> {
-            surface: &'a Surface,
-            outer: Option<NshView>,
-        }
-        impl Drop for MainRoot<'_> {
-            fn drop(&mut self) {
-                *self.surface.input_root.borrow_mut() = self.outer.take();
-            }
-        }
-        let _main = MainRoot {
-            surface,
-            outer: surface.input_root.replace(None),
-        };
+        let _main = crate::app_window::enter_main(surface);
         clear_in_scope();
     } else if let Some(_window) = crate::app_window::enter(surface, window) {
         clear_in_scope();

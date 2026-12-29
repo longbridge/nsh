@@ -888,6 +888,19 @@ pub(crate) fn apply_drop_shadow(view: &NshView) {
     }
 }
 
+/// Applies the decoration of a view that was a leaf if its background, all
+/// that its box takes alone ([`NshView::apply_leaf_bg`]), changed meanwhile.
+pub(crate) fn apply_after_leaf(view: &NshView) {
+    let current = {
+        let s = view.state();
+        let shown = s.decor().and_then(|d| d.colors);
+        shown.is_some_and(|c| c.background == s.background())
+    };
+    if !current {
+        apply(view);
+    }
+}
+
 /// Applies a view's decoration (background, corners, borders, shadows,
 /// clipping, effects) to its layers. Cheap when nothing changed.
 pub(crate) fn apply(view: &NshView) {

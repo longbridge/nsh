@@ -103,8 +103,9 @@ are part of the command's contract (`website/docs/cli.md`): add codes, never ren
 NSH-generated declarations, runner workspaces, tests and default build/package outputs live under `.nsh/`.
 Default bundles and packages are `.nsh/out/`; `--out` still overrides that location. Cargo keeps its normal
 `target/` cache and existing `CARGO_TARGET_DIR` behavior. NSH does not add Cargo configuration to relocate it.
-Packaging removes earlier output only through `nsh-cli`'s `output_dir.rs`, which stays inside the output directory.
-Existing directories are never deleted automatically. Follow the CoC project constraint in `AGENTS.md`.
+`nsh build`, `nsh package`, `nsh publish` and `nsh update-manifest` write to the output directory and remove earlier
+output only through `nsh-cli`'s `output_dir.rs`, which stays inside it; check a file another program writes there with
+`output_dir::check`. Existing directories are never deleted automatically. Follow the CoC project constraint in `AGENTS.md`.
 
 ## Output
 
@@ -187,6 +188,10 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   `.attach` file in `dev-sessions/` (mode `0600` on Unix; the user's cache directory elsewhere) while it runs, and gives
   it to the server (`DevServer::set_attach_token`). The file goes when the session ends, unless a later session on the
   port wrote its own.
+- A server that listens on the network answers other machines only with the app's host token
+  (`crates/nsh-dev/src/host_token.rs`), which the CLI keeps per app and puts in the addresses it prints and gives to
+  devices (`dev::ws_url`). Hosts on this machine need none. A new route needs the token too, and a log line never has
+  it. `--without-token` turns the check off.
 - `dev::ignored_dirs` resolves relative `watch.ignore` entries from the directory containing `nsh.json`.
   Both the source and Rust watchers match paths such as `../shared` against canonical directories.
 - Imported source directories and theme files outside the entry directory are watched too, using the last
@@ -530,12 +535,17 @@ views that report it:
   display frame (or the longest `pause`) per tick and the app's time between steps (`Headless.touch_at`, a `wait`).
   Native agents reject it for now.
   On a real target `TestStep::DragAndHold` / `Drop` reach `Native::drag_and_hold` / `drop_at`
-  (Linux and Windows with default timing, iOS and Android). `DragOptions.hold` is total milliseconds before movement,
-  100 by default; optional `TestStep::hold_ms` keeps old messages unchanged when omitted. Rust callers pass
+  (Linux and Windows with default timing; macOS, iOS and Android with custom timing too). `DragOptions.hold` is total
+  milliseconds before movement, 100 by default;
+  optional `TestStep::hold_ms` keeps old messages unchanged when omitted. Rust callers pass
   `nsh_testing::DragOptions` (`hold: Option<Duration>`) to `Headless::drag` / `drag_and_hold` and `Native::drag` /
-  `drag_and_hold`. Headless, iOS and Android honour custom timing; the other agents with the step refuse it
-  (`agent::refuse_custom_drag`) before putting a new pointer down. The headless hold advances display frames and dispatches the
-  press's long-press deadline from the original down. iOS keeps its synthesized finger down until `drop_at`,
+  `drag_and_hold`. Headless, macOS, iOS and Android honour custom timing; other agents refuse custom timing
+  (`agent::refuse_custom_drag`) before putting a new pointer down, and targets without `dragAndHold` reject with
+  `ERR_NSH_TEST_UNSUPPORTED` (`Native::drop_at`'s default uses the same code). The headless hold advances display
+  frames and dispatches the
+  press's long-press deadline from the original down; stationary zero-displacement holds stay on pointer down without
+  sending a synthetic move. Headless adds release rest only to a moved drag, never to a stationary hold.
+  iOS keeps its synthesized finger down until `drop_at`,
   which lifts it at rest, as a finger held still does: a gesture it moved ends with no speed left. On iOS a drag that
   starts at the screen's edge comes in over it, so screen edge pans and the system back swipe see it as a real one.
   The agent owns the held endpoint, and a following drag or close releases it.
@@ -575,9 +585,9 @@ views that report it:
   on the desktops, the web and in a terminal Escape, which it reports (`KeyPress`) and which leaves it (`Blur`), as their
   fields do, so a dialog around it closes on the next Escape; else Escape goes back when there is something to go back from;
 - `wait`, `wait_for` / `wait_for_gone` / `wait_until` (until a selector matches, matches no more, a condition on the
-  screen holds), `next_change` (one batch or animation frame: what `nsh/test`'s `waitUntil` waits for between calls
-  of its JS condition), `next_frame` (on a manual clock: one frame of the clock, `wait_frame`, then a moment for a
-  batch; what `waitUntil` waits for between calls there until the frames' time reaches its timeout), `idle`
+  screen holds), `next_change` (one batch or animation frame: what `nsh/test`'s `waitFor` and `waitUntil` wait for
+  between two looks), `next_frame` (on a manual clock: one frame of the clock, `wait_frame`, then a moment for a
+  batch; what the two wait for between looks there until the frames' time reaches their timeout), `idle`
   (until quiet for a while).
 
 On `DesktopCommand::Quit` the headless desktop stops the engine after applying the batch, not when the test
@@ -590,7 +600,9 @@ the engine run what the step sent (`EngineControl::flush`, again while the batch
 waits until the app is quiet for 100 ms and no native animation runs that ends by itself (2 s at most); on a manual
 clock it asks instead of waiting (below). On the system clock, once the quiet window has passed and a finite native
 animation still runs, `Headless::quiet_deadline` lets the driver sleep until the next animation frame, a batch or
-the wait's limit. This keeps the engine from being flushed repeatedly between frames. Native animations that loop forever (a
+the wait's limit. This keeps the engine from being flushed repeatedly between frames. When an animation ended
+meanwhile, `Headless::quiet` flushes the engine once more, so what the end sets off (a dialog unmounting after its
+exit) is applied before the step returns. Native animations that loop forever (a
 spinner: a loop without `iterations`, `Graph::is_finishing`) run in the background: their values move with the app's
 time, and no step or wait waits for them, as a browser's test runner does not wait for an infinite CSS animation. It fails, with the texts on screen (bounded to `nsh_testing::SCREEN_TEXT_LIMIT` characters of rendered output), when it cannot be taken, and when the app threw meanwhile
 (`MountSink::report`: an exception that escaped a callback, a bundle that did not load, a stopped VM; an asset's
@@ -630,9 +642,11 @@ waiting for answers. The clock stands still while the step waits, so the time wa
 settle's own limits. A move (`runFor`) waits the same way before each of its frames, with a deadline per frame.
 Work the app hands to other threads that has not woken the engine yet (the app's own file I/O,
 a task awaiting a thread) is not
-waited for: `waitFor` waits for what it shows. A wait for the screen (`wait_until`, so `waitFor`) moves the clock
+waited for: `waitFor` waits for what it shows. A wait for the screen (`wait_until`, `nsh/test`'s `waitFor`) moves the clock
 a frame at a time
-(`Headless::wait_frame`), looking after each frame, by its timeout at most; `FRAME_LOOK` gives work the clock does not
+(`Headless::wait_frame`, 100 ms at most: `WAIT_STEP`), looking after each frame, by its timeout at most. It looks
+whether or not a batch came, as a native animation brings views on screen without one; `waitUntil` looks again once
+something came (`Headless::next_frame`). `FRAME_LOOK` gives work the clock does not
 bring (such as a route's JS function) 1 ms of real time to arrive. Once the clock has moved by the timeout, it waits
 for the rest of that real-time deadline for work from outside the app. The 2 s settle limits stay, `waitFor` timeouts
 remain real time, and quiet detection stays real time. `Headless::set_viewport` and
@@ -674,7 +688,11 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
   driver hands the root's `Command::HostCall`s to it as their batches are applied (`Headless::on_host_call`); it
   answers each with a `Host` `{ type: "reply" }` event as `nsh.js` `hostCall` does (`ok: false` with the message on a throw, a rejection or
   a value that is not JSON); the root's `Command::HostPost`s go to its `post`, or its `call` without one, as `nsh.js`
-  `hostPost` does (`Headless::on_host_post`, the result and failures dropped); `player.hostEvent` sends `Host` `{ type: "event" }`; what it sends before the engine runs waits in
+  `hostPost` does (`Headless::on_host_post`, the result and failures dropped); its `openUrl` is asked about each
+  `Command::OpenUrl` as `nsh.js` `hostOpenUrl` does (`Headless::on_open_url`: the driver waits until the page was
+  asked, so what it answers at once reaches the app in the same step on either clock, and an answer that takes the
+  host's timers is waited for as a call's reply is);
+  `player.hostEvent` sends `Host` `{ type: "event" }`; what it sends before the engine runs waits in
   `page_host::Target` until `attach`, so the app's top-level `host.on` hears it, and the host goes with the app
   (its thread ends when the driver drops its calls). A module that does not load, exports no `createHost` or whose
   `createHost` returns no `call` fails the `open`. A call's timeout (`runtime/host.rs`) is the core's timer, on the
@@ -690,7 +708,8 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
   `open`); a change to the web's history in `nsh.js` changes it too;
 - URLs the app opens (`Command::OpenUrl`) are recorded (`Screen::opened_urls`), never opened, and answered with
   `onOpenUrl` `{ opened: true }`, as a device with an app for every scheme would (`app.openedUrls()`), but
-  `{ opened: false }` for those matching the globs of `Headless::fail_open_urls` (`app.failOpenUrls`);
+  `{ opened: false }` for those matching the globs of `Headless::fail_open_urls` (`app.failOpenUrls`), unless the
+  page's host takes them;
 - `Headless::work_counts` (`app.workCounts()`) asks the engine for its core's `WorkCounts` once the messages sent
   before are handled (`EngineControl::work_counts`): ops applied, commits and their mount items (`Core::commit`),
   layouts computed rather than taken from a cache (`LayoutTree::computed`) and texts the text engine measured
@@ -770,9 +789,14 @@ Only the engine of a test file serves it: an app's bundle cannot import it (the 
   check_connection` says; `MemoryStorage` seeded with `options.storage`; a `DataDir` (`data_dir.rs`) as
   `EngineConfig::data_dir`, but on the web, which `Headless` keeps until its engine stopped; the viewport, safe area,
   color scheme, locale, reduced motion and OS), on a blocking thread; `App`'s async methods are the driver's steps, run
-  there too, and its synchronous ones (`texts`, `shows`, `value`) read the screen after `catch_up`. A route's JS function stays on the
+  there too, and its synchronous ones (`texts`, `shows`, `value`) read the screen after `catch_up`. Each holds the app
+  while it runs. `waitFor` and `waitUntil` hold it for one look or one change of the app at a time (`Steps::wait`, the
+  loop they share on the VM), so the test's other steps and reads take their turn between two. Of the steps that end
+  while a dialog or a pick shows, one answers it and the others wait until none is left (`Steps::answer_shown`). A
+  route's JS function stays on the
   VM: its `StubHandler` sends the request and its `StubReply` over a channel (`RouteServer`), and `serve` answers them
-  while the step that is waiting on the blocking thread runs (`open`, each step, `waitUntil`), so a request made in a
+  while the step that is waiting on the blocking thread runs (`open`, each step, all of a `waitFor`, each change a
+  `waitUntil` waits for), so a request made in a
   step is answered within it, when its function answers within 2 s (`ANSWER_WAIT`, the headless driver's own limit). The
   step itself runs on meanwhile, and an answer held longer is owed (`RouteServer::owed`) and passed on in a later step;
   `nsh/host` and module fakes are answered the same way. A function that throws fails the request and the step it throws
@@ -849,8 +873,8 @@ besides the primary one whose frame is not the primary's (a mirror's is), the pr
 (`AppOptions::display`, `WindowDisplay`), so a run keeps off the screen in use; `nsh run` opens on the main display
 unless `--display` names one. It gets `--keep-window-size` too (`AppOptions::keep_size`): AppKit shrinks a window
 taller than its screen when it shows it, and a test's window keeps the size the test opens it at on any display. The
-GPUI host gets both as well (`test_host::opens_on_a_display`): its windows open centered on that display
-(`docs/dev/gpui.md` "Checking a change"). And the macOS host
+Windows and GPUI hosts get both as well (`test_host::opens_on_a_display`): their windows open centered on that display
+(`docs/dev/windows.md` and `gpui.md`, "Checking a change"). And the macOS host
 gets `--background` unless `nsh test --foreground` (`AppOptions::background`): the app's activation policy is
 `Prohibited` (an `Accessory` app is not guaranteed to stay inactive as its window comes up), so the host does not make
 it the active app, which is meant to leave the keyboard with the app the user types in; its window is ordered in
@@ -883,7 +907,9 @@ Synthesized input is
 window-relative on macOS (posted `NSEvent`s carry the window's number and a window point; wheels a location that
 makes their window point the agent's), so the tests run the same on any display. A host whose hello says `tests` takes steps:
 `DevServer::step` sends a `ServerMessage::Step` with an id to the test host that connected last and blocks for the
-`ClientMessage::StepDone` with that id; a host that leaves fails its waiting steps.
+`ClientMessage::StepDone` with that id; a host that leaves fails its waiting steps. `DevClient` gives a step it handed
+over 15 ms to be answered before it reads the connection again, so one that is over in a moment (a look at the screen, a
+frame of the clock) is answered then: a `waitFor` on a manual clock takes two of them a frame.
 
 **Headless (`--headless`, `nsh test --target` and `nsh run`).** The platform's own host, with nothing of it on this
 machine's screen and nothing left running after it. Headless is how the host is started, never another renderer: the
@@ -1008,10 +1034,11 @@ the web's `SceneQuery::Clock`, after which the page pumps its engine), which `Mo
 driver does, through `EngineControl::advance_clock` (`Pause` and `Resume` through `EngineControl::hold_clock`: held, the
 display's frames no longer move the clock, and a frame the app asks for waits for the test's next move of it); `wait`
 moves the clock by its time too (`driver.rs`'s `Remote`), not while held, and
-the agent's waits move it as the headless driver's do: `TestStep::WaitFor` a frame (16 ms) at a time between its
-looks (`Agent::next_frame`: `Scene::move_clock`, then `FRAME_LOOK`, 2 ms, for a batch), by its timeout at most,
-failing once as much real time passed too, and `waitUntil` takes `TestStep::NextFrame` between calls of its
-condition (`Remote::next_frame`), counting the frames against its timeout the same way. `Scene::manual_clock` tells the agent: the model knows its setup, the web's
+`waitFor` and `waitUntil` move it a frame (16 ms) between two looks (`TestStep::NextFrame`,
+which `Remote::next_frame` sends and `Agent::next_frame` takes: `Scene::move_clock`, then `FRAME_LOOK`, 2 ms, for a
+batch), by their timeout at most, failing once as much real time passed too. A look of `waitFor` is a
+`TestStep::WaitFor` of 0 ms (`Remote::look_for`), which also fails with what the app threw. With a longer
+`timeout_ms` the host waits by itself, the same way. `Scene::manual_clock` tells the agent: the model knows its setup, the web's
 `RemoteScene` is told by `nsh` (`RemoteScene::with_manual_clock`, from the test's environment). A
 clock that moves with frames (`Clock::moves_with_frames`) is the display's pace on a real platform: each frame the
 platform shows moves it to a frame after the last (`nsh_core::time::FRAME`, 1/60 s) before it runs, and while the
@@ -1036,7 +1063,8 @@ test plays the embedding app there too, through the view's own channel (`Model::
 `open`'s `host.params` arrive in the setup (`TestEnvironment::host_params`), `app.host.send` is
 `TestStep::HostSend` (the model's `send_host_event`, then the agent settles; the web's page answers
 `SceneQuery::HostSend`), and the channel's URL handler records each URL the app opens and takes it, so nothing
-opens (`TestStep::OpenedUrls`, `SceneQuery::OpenedUrls`). `host.handlers` and `modules` run headless only: the calls would
+opens and none reaches the `openUrl` of a web page's host (`TestStep::OpenedUrls`, `SceneQuery::OpenedUrls`).
+`host.handlers` and `modules` run headless only: the calls would
 need the test's functions over the dev server. `open` checks its options against the target before it starts a host
 (`run.rs`'s `check_launch`, against `TestRun::target`, a `HostTarget` the CLI makes: `test_host::host_target`), so
 no option is dropped: `width` / `height` where the app fills a device's screen (iOS, Android: `HostTarget::sized`
@@ -1462,8 +1490,9 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
   `nsh.lock` and the app crate's `[dependencies]` (`cargo_toml.rs`), restoring them on error. `platform_program`
   builds a platform nshm's `nsh-platform-<name>` from a copy in the app's `.nsh/platforms/<name>` (so Cargo writes
   nothing into the shared installation), as a workspace of its own (`own_workspace`: a Rust app's `Cargo.toml` is a
-  workspace root above the copy, and a published crate's manifest has no `[workspace]`); `platforms::dispatch` tries
-  it before `PATH`.
+  workspace root above the copy, and a published crate's manifest has no `[workspace]`). The program's path is the
+  one Cargo's build messages report, wherever `CARGO_TARGET_DIR` or its configuration put it.
+  `platforms::dispatch` tries it before `PATH`.
 - `"targets"` (an app's entries only; `manifest.rs` refuses them in an nshm's, `check_targets` on a TSX nshm) lists
   the `platform.os` names a Rust nshm is linked for. Resolution and `nsh.lock` ignore it. `main.rs` passes the
   command's target (`run::Target::os`, `PackageTarget::asset_target`, this machine's for a headless `nsh test`,
