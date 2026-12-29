@@ -19,15 +19,14 @@ use nsh_core::{
 };
 use nsh_platform_apple::{
     core_text::{
-        BOX_HEIGHT_SLACK, CutLine, DeviceScale, LINE_HEIGHT_SLACK, LineExtent,
-        TruncationGrowthCache, background_key, clamped_last_line, decoration_key, ellipsis_key,
-        ellipsis_reaching_past, ellipsis_token, ends_paragraph, fallback_system_font,
-        fallback_ui_font, fixed_line_tops, flush_factor, is_near_natural_line_height,
-        line_ends_at_break, line_ends_paragraph, line_metrics, line_underlines,
-        measure_last_line_deficit, placed_line_ascent, reaches_past, run_visual_span,
-        segment_content_end, slant_fallbacks, starts_rtl, strikethrough_key, stroke_decoration,
-        stroke_underline, strut_baseline, styled_face, trailing_whitespace, trimmed_line_width,
-        truncated_line_growth, truncated_rest, underline_key,
+        CutLine, DeviceScale, LINE_HEIGHT_SLACK, LineExtent, TruncationGrowthCache, background_key,
+        clamped_last_line, decoration_key, ellipsis_key, ellipsis_reaching_past, ellipsis_token,
+        ends_paragraph, fallback_system_font, fallback_ui_font, fixed_line_tops, flush_factor,
+        is_near_natural_line_height, line_ends_at_break, line_ends_paragraph, line_metrics,
+        line_underlines, measure_last_line_deficit, placed_line_ascent, reaches_past,
+        run_visual_span, segment_content_end, slant_fallbacks, starts_rtl, strikethrough_key,
+        stroke_decoration, stroke_underline, strut_baseline, styled_face, trailing_whitespace,
+        trimmed_line_width, truncated_line_growth, truncated_rest, underline_key,
     },
     generations::Generations,
 };
@@ -1261,10 +1260,18 @@ fn paragraph_key(text: &AttributedText, tallest: CGFloat, indent: CGFloat) -> Pa
 fn paragraph_style(key: ParagraphKey) -> CFRetained<CTParagraphStyle> {
     let alignment = CTTextAlignment(key.0);
     let direction = CTWritingDirection(key.1);
-    let line_height = CGFloat::from_bits(key.2) - LINE_HEIGHT_SLACK;
-    let max_line_height = CGFloat::from_bits(key.3) - LINE_HEIGHT_SLACK;
+    let line_height = CGFloat::from_bits(key.2);
+    let max_line_height = CGFloat::from_bits(key.3);
     let indent = CGFloat::from_bits(key.4);
-    let no_line_gap: CGFloat = 0.0;
+    // Lines that an inline element can make taller are measured one by one:
+    // the box is as tall as they come out.
+    let spacing = if max_line_height > line_height {
+        0.0
+    } else {
+        LINE_HEIGHT_SLACK
+    };
+    let line_height = line_height - spacing;
+    let max_line_height = max_line_height - spacing;
     let setting = |spec, value: *const c_void, size| CTParagraphStyleSetting {
         spec,
         valueSize: size,
@@ -1293,12 +1300,18 @@ fn paragraph_style(key: ParagraphKey) -> CFRetained<CTParagraphStyle> {
             (&raw const max_line_height).cast(),
             size_of::<CGFloat>(),
         ));
-        // CoreText would add the font's line gap below every line.
-        settings.push(setting(
+        // Without a maximum CoreText would add the font's line gap below
+        // every line.
+        for spec in [
+            CTParagraphStyleSpecifier::MinimumLineSpacing,
             CTParagraphStyleSpecifier::MaximumLineSpacing,
-            (&raw const no_line_gap).cast(),
-            size_of::<CGFloat>(),
-        ));
+        ] {
+            settings.push(setting(
+                spec,
+                (&raw const spacing).cast(),
+                size_of::<CGFloat>(),
+            ));
+        }
     }
     if indent != 0.0 {
         settings.push(setting(
@@ -1414,13 +1427,12 @@ impl CorePrepared {
         if self.max_lines > 0 {
             lines = lines.min(self.max_lines as CGFloat);
         }
-        let less = height - BOX_HEIGHT_SLACK;
         // CoreText lets a line miss 1e-4 points, more than `f32` heights lose.
-        let missing = lines * self.line_height - less;
+        let missing = lines * self.line_height - height;
         if missing > 1e-4 && missing < self.pixel {
             height + self.pixel
         } else {
-            less
+            height
         }
     }
 
@@ -7882,7 +7894,8 @@ mod first_baseline {
     /// A fixed `lineHeight` is the whole line, as in a browser: the lines are
     /// that far apart, also in a font with a line gap (half an em in Hiragino
     /// Sans), and a box as tall as them shows them all, also in a font that is
-    /// as tall by itself (the system font at 16/18).
+    /// as tall by itself (the system font at 16/18) or that stands on the
+    /// line's bottom (at 11/9).
     #[test]
     fn lines_are_a_fixed_line_height_apart() {
         let engine = CoreTextEngine::on_screen(DeviceScale::new(2.0));
@@ -7891,6 +7904,7 @@ mod first_baseline {
         let thai = "ภาษาไทย ".repeat(24);
         let near = |a: f32, b: f32| (a - b).abs() < 0.01;
         for (content, family, size, line_height) in [
+            (&latin, None, 11.0, 9.0),
             (&latin, None, 15.0, 18.0),
             (&latin, None, 16.0, 18.0),
             (&latin, Some("Arial"), 16.0, 24.0),
@@ -9778,18 +9792,15 @@ mod frame_measure {
             let size = engine.measure(&p, Some(Points(240.0)));
             let height = size.height.0 as CGFloat;
             let p = p.as_core();
+            assert_eq!(p.layout_height(height), height);
             if line_height > 0.0 {
-                let less = |height: CGFloat| height - BOX_HEIGHT_SLACK;
-                assert_eq!(p.layout_height(height), less(height));
                 assert_eq!(p.layout_height(height - 0.25), height + 0.25);
                 // Lines that the box leaves out are not tried either.
                 let one = line_height as CGFloat;
-                assert_eq!(p.layout_height(one), less(one));
-                assert_eq!(p.layout_height(one + 5.0), less(one + 5.0));
+                assert_eq!(p.layout_height(one), one);
+                assert_eq!(p.layout_height(one + 5.0), one + 5.0);
                 let five = CGFloat::from(line_height * 5.0_f32);
-                assert_eq!(p.layout_height(five), less(five));
-            } else {
-                assert_eq!(p.layout_height(height), height);
+                assert_eq!(p.layout_height(five), five);
             }
         }
     }

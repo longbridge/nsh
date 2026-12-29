@@ -2044,18 +2044,16 @@ unsafe fn line_slot(source: &CFAttributedString, line: &CTLine) -> LineSlot {
     }
 }
 
-/// CoreText gets a fixed `lineHeight` this much smaller. A line that is exactly
-/// as tall by itself (the rounded ascent and descent of the system font at
-/// 16/18) it would leave its font's own metrics, whose descent can reach half
-/// a point below the line, and drop from the end of a box as tall as the
-/// lines. A hair less, and it fits every line to the height. An `f32` does not
-/// show the difference.
+/// CoreText gets a fixed `lineHeight` this much smaller, and the rest of it as
+/// space below each line. A line that is exactly as tall by itself (the rounded
+/// ascent and descent of the system font at 16/18) it would leave its font's
+/// own metrics, whose descent can reach half a point below the line, and drop
+/// from the end of a box as tall as the lines. A hair less, and it fits every
+/// line to the height.
+///
+/// Without the space the hair would be room at the end of that box, where
+/// CoreText would break one more line, only to drop it.
 pub const LINE_HEIGHT_SLACK: CGFloat = 1e-7;
-
-/// CoreText gets the box of such lines this much less tall: in the room they
-/// leave below them it would break one more line, only to drop it. A line may
-/// miss ten times that.
-pub const BOX_HEIGHT_SLACK: CGFloat = 1e-5;
 
 /// Whether `line_height` equals `font`'s natural rounded integer height
 /// (`round(ascent) + round(descent)`). When `MinimumLineHeight` equals a

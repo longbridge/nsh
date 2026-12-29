@@ -9,14 +9,13 @@ use nsh_core::{
 };
 use nsh_platform_apple::{
     core_text::{
-        BOX_HEIGHT_SLACK, CutLine, DeviceScale, LINE_HEIGHT_SLACK, LineExtent,
-        TruncationGrowthCache, background_key, clamped_last_line, decoration_key, ellipsis_key,
-        ellipsis_reaching_past, ellipsis_token, fallback_system_font, fallback_ui_font,
-        fixed_line_tops, is_near_natural_line_height, line_ends_at_break, line_ends_paragraph,
-        line_metrics, measure_last_line_deficit, paragraph_is_rtl, placed_line_ascent,
-        reaches_past, segment_content_end, slant_fallbacks, starts_rtl, strikethrough_key,
-        strut_baseline, styled_face, trailing_whitespace, trimmed_line_width,
-        truncated_line_growth, truncated_line_x, truncated_rest, underline_key,
+        CutLine, DeviceScale, LINE_HEIGHT_SLACK, LineExtent, TruncationGrowthCache, background_key,
+        clamped_last_line, decoration_key, ellipsis_key, ellipsis_reaching_past, ellipsis_token,
+        fallback_system_font, fallback_ui_font, fixed_line_tops, is_near_natural_line_height,
+        line_ends_at_break, line_ends_paragraph, line_metrics, measure_last_line_deficit,
+        paragraph_is_rtl, placed_line_ascent, reaches_past, segment_content_end, slant_fallbacks,
+        starts_rtl, strikethrough_key, strut_baseline, styled_face, trailing_whitespace,
+        trimmed_line_width, truncated_line_growth, truncated_line_x, truncated_rest, underline_key,
     },
     generations::Generations,
 };
@@ -1299,9 +1298,15 @@ fn paragraph_style(
             size_of::<CGFloat>(),
         ));
     }
-    let max_line_height = line_height.max(tallest) - LINE_HEIGHT_SLACK;
-    let line_height = line_height - LINE_HEIGHT_SLACK;
-    let no_line_gap: CGFloat = 0.0;
+    // Lines that an inline element can make taller are measured one by one:
+    // the box is as tall as they come out.
+    let spacing = if tallest > line_height {
+        0.0
+    } else {
+        LINE_HEIGHT_SLACK
+    };
+    let max_line_height = line_height.max(tallest) - spacing;
+    let line_height = line_height - spacing;
     if line_height > 0.0 {
         settings.push(setting(
             CTParagraphStyleSpecifier::MinimumLineHeight,
@@ -1313,12 +1318,18 @@ fn paragraph_style(
             (&raw const max_line_height).cast(),
             size_of::<CGFloat>(),
         ));
-        // CoreText would add the font's line gap below every line.
-        settings.push(setting(
+        // Without a maximum CoreText would add the font's line gap below
+        // every line.
+        for spec in [
+            CTParagraphStyleSpecifier::MinimumLineSpacing,
             CTParagraphStyleSpecifier::MaximumLineSpacing,
-            (&raw const no_line_gap).cast(),
-            size_of::<CGFloat>(),
-        ));
+        ] {
+            settings.push(setting(
+                spec,
+                (&raw const spacing).cast(),
+                size_of::<CGFloat>(),
+            ));
+        }
     }
     // SAFETY: every setting points at a live value of the declared size.
     unsafe { CTParagraphStyle::new(settings.as_ptr(), settings.len()) }
@@ -1859,13 +1870,7 @@ impl TextEngine for CoreTextEngine {
             measured
         };
         let reused = measured.is_some();
-        let mut frame_height = if reused {
-            MEASURE_HEIGHT
-        } else if prepared.line_height > 0.0 {
-            height - BOX_HEIGHT_SLACK
-        } else {
-            height
-        };
+        let mut frame_height = if reused { MEASURE_HEIGHT } else { height };
         let mut frame: CFRetained<CTFrame> = measured.unwrap_or_else(|| {
             let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, frame_height));
             // SAFETY: a valid rectangle path and whole-string range.
@@ -2807,7 +2812,8 @@ mod first_baseline {
     /// A fixed `lineHeight` is the whole line, as in a browser: the lines are
     /// that far apart, also in a font with a line gap (half an em in Hiragino
     /// Sans), and a box as tall as them shows them all, also in a font that is
-    /// as tall by itself (the system font at 16/18).
+    /// as tall by itself (the system font at 16/18) or that stands on the
+    /// line's bottom (at 11/9).
     #[test]
     fn lines_are_a_fixed_line_height_apart() {
         let engine = CoreTextEngine::on_screen(DeviceScale::new(2.0));
@@ -2816,6 +2822,7 @@ mod first_baseline {
         let thai = "ภาษาไทย ".repeat(24);
         let near = |a: f32, b: f32| (a - b).abs() < 0.01;
         for (content, family, size, line_height) in [
+            (&latin, None, 11.0, 9.0),
             (&latin, None, 15.0, 18.0),
             (&latin, None, 16.0, 18.0),
             (&latin, Some("Arial"), 16.0, 24.0),
