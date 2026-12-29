@@ -826,8 +826,10 @@ impl Surface {
                 self.mounter.borrow_mut().apply(self, item);
             }
         }
-        self.mounter.borrow_mut().end_batch(self);
-        crate::scroll::pin_moved_bars(self);
+        let moves_bars = self.mounter.borrow_mut().end_batch(self);
+        if moves_bars {
+            crate::scroll::pin_moved_bars(self);
+        }
         self.anim.borrow().invalidate_visibility();
         if was_suppressed && self.anim_wants_frames() {
             self.anim.borrow_mut().mark_bound_dirty();
@@ -846,20 +848,22 @@ impl Surface {
     /// Writes the animated values to the views and reports finished
     /// animations.
     pub(crate) fn write_animations(self: &Rc<Self>) {
-        let (finished, moved) = {
+        let (finished, moved, moves_bars) = {
             let mut anim = self.anim.borrow_mut();
-            anim.write(&self.mounter.borrow(), &mut self.moved_bars.borrow_mut());
+            let moves_bars = anim.write(&self.mounter.borrow(), &self.moved_bars);
             let mut moved = Vec::new();
             anim.write_components(
                 |id| crate::native::has_component(self, id),
                 |id, name, value| moved.push((id, std::sync::Arc::<str>::from(name), value)),
             );
-            (std::mem::take(&mut anim.finished), moved)
+            (std::mem::take(&mut anim.finished), moved, moves_bars)
         };
         // No surface state borrowed while the app's components run.
         crate::native::component_animated(self, moved);
         crate::scroll::pin_animated_sticky(self);
-        crate::scroll::settle_bars(self);
+        if moves_bars {
+            crate::scroll::settle_bars(self);
+        }
         if !finished.is_empty() {
             self.control(|c| c.animations_finished(finished));
         }

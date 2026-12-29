@@ -493,7 +493,7 @@ impl ViewState {
         let old = self.resting_style();
         old.overflow_hidden != style.overflow_hidden
             || old.transform != style.transform
-            || old.transform_origin != style.transform_origin
+            || (!style.transform.ops().is_empty() && old.transform_origin != style.transform_origin)
     }
 
     /// Whether a new frame at rest, `to` after `from`, may move what is in

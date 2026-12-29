@@ -276,7 +276,7 @@ impl ViewState {
         let old = self.resting_style();
         old.overflow_hidden != style.overflow_hidden
             || old.transform != style.transform
-            || old.transform_origin != style.transform_origin
+            || (!style.transform.ops().is_empty() && old.transform_origin != style.transform_origin)
     }
 
     /// Whether a new frame at rest, `to` after `from`, may move what is in
@@ -457,6 +457,7 @@ struct Node {
 
 impl Node {
     /// This root's surface draws again, if it is one's.
+    #[inline]
     fn invalidate(&self) {
         let invalidate = self.invalidate.borrow().clone();
         if let Some(f) = invalidate {
@@ -606,8 +607,9 @@ impl NshView {
         self.changed();
     }
 
-    /// [`NshView::moved`] of one of the views a batch places one after the
-    /// other: those of one parent, as the rows of a list, ask for a frame once.
+    /// [`NshView::moved`] of one of the views a batch places or restyles one
+    /// after the other: those of one parent, as the rows of a list, ask for a
+    /// frame once.
     pub(crate) fn moved_beside(&self, last: &mut Placed) {
         let parent = {
             let parent = self.0.parent.borrow();
@@ -629,12 +631,14 @@ impl NshView {
     /// parent that clips nothing, scrolls across (`Some(true)`) or down; `None`
     /// for no row.
     fn scrolls_across(&self) -> Option<bool> {
-        let across = |v: &NshView| v.state().scroll.as_ref().map(|s| s.horizontal);
-        let parent = self.parent_view()?;
-        across(&parent).or_else(|| {
-            let content = !parent.state().clips();
-            across(&parent.parent_view().filter(|_| content)?)
-        })
+        let across = |s: &ViewState| s.scroll.as_ref().map(|s| s.horizontal);
+        let parent = self.0.parent.borrow().upgrade()?;
+        let state = parent.state.borrow();
+        if state.scroll.is_some() || state.clips() {
+            return across(&state);
+        }
+        let around = parent.parent.borrow().upgrade()?;
+        across(&around.state.borrow())
     }
 
     /// True when it is in a tree with a surface (its root draws).

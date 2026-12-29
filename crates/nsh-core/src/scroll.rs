@@ -667,11 +667,13 @@ impl MovedBars {
     }
 
     /// The views the batch moved, some maybe more than once.
+    #[inline]
     pub fn take(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.batch)
     }
 
     /// Those views' bars are placed: their list is kept for the next batch.
+    #[inline]
     pub fn placed(&mut self, mut moved: Vec<NodeId>) {
         if self.batch.is_empty() {
             moved.clear();

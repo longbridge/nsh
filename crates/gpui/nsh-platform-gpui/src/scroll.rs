@@ -230,6 +230,11 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
             Point::default()
         }
     };
+    pin_cells(surface, view, bar_shift);
+}
+
+/// [`pin_sticky`] with the built-in bar `bar_shift` from its edge.
+fn pin_cells(surface: &Surface, view: &NshView, bar_shift: Point<Points>) {
     let state = view.state();
     let Some(s) = &state.scroll else { return };
     // An animated offset is the graph's (pinned again with its frames,
@@ -320,6 +325,7 @@ pub(crate) fn pin_moved_bars(surface: &Surface) {
 
 /// A bound value moves a view around a scroll view: the bars are placed once
 /// it has stopped, not in each frame.
+#[inline]
 pub(crate) fn settle_bars(surface: &Rc<Surface>) {
     if surface.moved_bars.borrow_mut().starts_waiting() {
         wait_for_bars(surface);
@@ -376,7 +382,10 @@ fn pin_bars_under(surface: &Surface, moved: &[NodeId]) {
 /// Pins again the sticky cells of the scroll views whose cells stick an
 /// animated value further in, after the graph's values were written.
 pub(crate) fn pin_animated_sticky(surface: &Surface) {
-    let views: Vec<u32> = surface.anim.borrow().sticky_views().to_vec();
+    let views: Vec<u32> = match surface.anim.borrow().sticky_views() {
+        [] => return,
+        views => views.to_vec(),
+    };
     for id in views {
         let view = surface
             .mounter
@@ -460,8 +469,15 @@ pub(crate) fn scroll_by(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32)
 }
 
 /// `StickyCells`. Returns whether `view` now has any sticky cells (caller
-/// defers [`front_sticky`] to the end of the batch).
-pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCell>) -> bool {
+/// defers [`front_sticky`] to the end of the batch). With `bar_later` the
+/// caller has its built-in bar looked at once the batch is applied, so it
+/// stays where it is for now.
+pub(crate) fn sticky(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    cells: Vec<StickyCell>,
+    bar_later: bool,
+) -> bool {
     surface.moved_bars.borrow_mut().cells(view.id(), &cells);
     let has_sticky = !cells.is_empty();
     let old = {
@@ -485,7 +501,12 @@ pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCel
             });
         }
     }
-    pin_sticky(surface, view);
+    if bar_later {
+        let shift = view.state().scroll.as_ref().map(|s| s.bar_shift);
+        pin_cells(surface, view, shift.unwrap_or_default());
+    } else {
+        pin_sticky(surface, view);
+    }
     has_sticky
 }
 
@@ -1637,6 +1658,131 @@ mod tests {
         ]);
         assert!(surface.view(4).unwrap().state().clips());
         assert_eq!(shift(), (-100.0, 0.0), "clipped on the way only");
+    }
+
+    /// The first bar of a surface is placed where its scroll view ends up,
+    /// though that one came into the tree before there was a bar.
+    #[test]
+    fn the_first_built_in_bar_follows_a_frame_after_it() {
+        use nsh_core::{MountItem, ROOT_ID, StickyCell, ViewStyle};
+
+        let surface = Surface::new(Default::default());
+        let frame = |id, x: f32| MountItem::Frame {
+            id,
+            frame: nsh_core::geometry::bounds(
+                nsh_core::geometry::point(Points(x), Points(0.0)),
+                nsh_core::geometry::size(Points(390.0), Points(300.0)),
+            ),
+        };
+        let mut bar = StickyCell::default();
+        bar.cell = 10;
+        bar.pinned = true;
+        let mut items = Vec::new();
+        for (id, kind, parent) in [
+            (2, ViewKind::View, ROOT_ID),
+            (10, ViewKind::View, 6),
+            (6, ViewKind::Scroll, 2),
+        ] {
+            items.push(MountItem::Create { id, kind });
+            if id == 10 {
+                continue;
+            }
+            items.push(MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+        }
+        items.extend([
+            MountItem::ViewStyle {
+                id: 2,
+                style: Box::new(ViewStyle {
+                    overflow_hidden: true,
+                    ..ViewStyle::default()
+                }),
+            },
+            frame(2, 0.0),
+            MountItem::StickyCells {
+                id: 6,
+                cells: vec![bar],
+            },
+            frame(6, 100.0),
+            MountItem::Insert {
+                parent: 6,
+                child: 10,
+                before: None,
+            },
+        ]);
+        for item in &items {
+            surface.mounter.borrow_mut().apply(&surface, item);
+        }
+        surface.mounter.borrow_mut().end_batch(&surface);
+        pin_moved_bars(&surface);
+        assert_eq!(surface.view(10).unwrap().state().shift, (-100.0, 0.0));
+    }
+
+    /// A view that moves is left alone while all of it stays in sight, and
+    /// takes its bar along when a side of it goes out or comes back.
+    #[test]
+    fn a_built_in_bar_follows_a_view_that_leaves_sight() {
+        use nsh_core::{MountItem, ROOT_ID, StickyCell, ViewStyle};
+
+        let surface = Surface::new(Default::default());
+        let frame = |id, x: f32, width: f32| MountItem::Frame {
+            id,
+            frame: nsh_core::geometry::bounds(
+                nsh_core::geometry::point(Points(x), Points(0.0)),
+                nsh_core::geometry::size(Points(width), Points(300.0)),
+            ),
+        };
+        let batch = |items: &[MountItem]| {
+            for item in items {
+                surface.mounter.borrow_mut().apply(&surface, item);
+            }
+            surface.mounter.borrow_mut().end_batch(&surface);
+            pin_moved_bars(&surface);
+        };
+        // Row 4 of view 2, which clips it, holds list 6 with the bar 10.
+        let mut items = Vec::new();
+        for (id, kind, parent, width) in [
+            (2, ViewKind::View, ROOT_ID, 390.0),
+            (4, ViewKind::View, 2, 200.0),
+            (6, ViewKind::Scroll, 4, 200.0),
+            (10, ViewKind::View, 6, 200.0),
+        ] {
+            items.push(MountItem::Create { id, kind });
+            items.push(MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+            items.push(frame(id, 0.0, width));
+        }
+        items.push(MountItem::ViewStyle {
+            id: 2,
+            style: Box::new(ViewStyle {
+                overflow_hidden: true,
+                ..ViewStyle::default()
+            }),
+        });
+        let mut bar = StickyCell::default();
+        bar.cell = 10;
+        bar.pinned = true;
+        items.push(MountItem::StickyCells {
+            id: 6,
+            cells: vec![bar],
+        });
+        batch(&items);
+        let shift = || surface.view(10).unwrap().state().shift;
+        for (x, at) in [(190.0, 0.0), (250.0, -60.0), (300.0, -110.0), (100.0, 0.0)] {
+            batch(&[frame(4, x, 200.0)]);
+            assert_eq!(shift(), (at, 0.0), "at {x}");
+        }
+        // What clips it gets narrower in the batch that moves it.
+        batch(&[frame(4, 150.0, 200.0), frame(2, 0.0, 300.0)]);
+        assert_eq!(shift(), (-50.0, 0.0), "cut after it moved");
+        batch(&[frame(2, 0.0, 340.0), frame(4, 160.0, 200.0)]);
+        assert_eq!(shift(), (-20.0, 0.0), "cut before it moved");
     }
 
     /// Rows that go on along their list are left to its next scroll, but not
