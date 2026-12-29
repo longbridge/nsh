@@ -766,9 +766,10 @@ Only the engine of a test file serves it: an app's bundle cannot import it (the 
   own (`StubNetwork` from `options.network`, or `UreqNetwork` for `"live"`, behind a `RecordingNetwork` for
   `app.requests()`; `EngineConfig::refuse_connections` set to `failure::refuse_connections` unless `"live"`, so `net`
   sockets and both WebSocket APIs fail with `ERR_NSH_TEST_NETWORK` after their capability checks, as `System::
-  check_connection` says; `MemoryStorage` seeded with `options.storage`; the viewport, safe area, color scheme, locale,
-  reduced motion and OS), on a blocking thread; `App`'s async methods are the driver's steps, run there too, and its
-  synchronous ones (`texts`, `shows`, `value`) read the screen after `catch_up`. A route's JS function stays on the
+  check_connection` says; `MemoryStorage` seeded with `options.storage`; a `DataDir` (`data_dir.rs`) as
+  `EngineConfig::data_dir`, but on the web, which `Headless` keeps until its engine stopped; the viewport, safe area,
+  color scheme, locale, reduced motion and OS), on a blocking thread; `App`'s async methods are the driver's steps, run
+  there too, and its synchronous ones (`texts`, `shows`, `value`) read the screen after `catch_up`. A route's JS function stays on the
   VM: its `StubHandler` sends the request and its `StubReply` over a channel (`RouteServer`), and `serve` answers them
   while the step that is waiting on the blocking thread runs (`open`, each step, `waitUntil`), so a request made in a
   step is answered within it, when its function answers within 2 s (`ANSWER_WAIT`, the headless driver's own limit). The

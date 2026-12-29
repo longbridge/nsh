@@ -17,11 +17,13 @@ use std::{
     },
 };
 
-use crate::image::ImageSession;
 use nsh_engine::{
     FetchEvent, FetchEvents, FetchTask, HttpBody, HttpCache, HttpHead, HttpRequest, Network,
 };
-use nsh_platform_apple::http_store::{self, Answer, EmbeddedApp, Keep, MemoryOnly};
+use nsh_platform_apple::{
+    http_store::{self, Answer, EmbeddedApp, Keep, MemoryOnly},
+    shared_data::shared_data,
+};
 use objc2::{
     AnyThread, DefinedClass, define_class, msg_send,
     rc::Retained,
@@ -35,6 +37,8 @@ use objc2_foundation::{
     NSURLSessionTaskDelegate,
 };
 use rustc_hash::FxHashMap;
+
+use crate::image::ImageSession;
 
 /// The network stack of the process's own app, and of the Rust code compiled
 /// into it.
@@ -279,6 +283,7 @@ impl UrlSessionNetwork {
         match &request.body {
             HttpBody::Empty => {}
             HttpBody::Bytes(bytes) => ns.setHTTPBody(Some(&NSData::with_bytes(bytes))),
+            HttpBody::Shared(bytes) => ns.setHTTPBody(Some(&shared_data(bytes.clone()))),
             HttpBody::Stream => {
                 let (mut input, mut output) = (None, None);
                 NSStream::getBoundStreamsWithBufferSize_inputStream_outputStream(
@@ -527,7 +532,11 @@ define_class!(
             task: &NSURLSessionDataTask,
             data: &NSData,
         ) {
-            report(self.ivars().session, task, FetchEvent::Data(http_store::to_vec(data)));
+            report(
+                self.ivars().session,
+                task,
+                FetchEvent::Data(http_store::to_vec(data)),
+            );
         }
     }
 );
