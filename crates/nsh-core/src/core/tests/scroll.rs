@@ -5684,3 +5684,157 @@ fn freeze_on_live_resize_defers_dirty_relayout_boundaries_until_end() {
     let end_batch = c.commit().unwrap();
     assert_eq!(frame_of(&end_batch, 4).map(|f| f.size.height.0), Some(25.0));
 }
+
+#[test]
+fn scroll_children_freeze_during_drag_while_viewport_grows_and_preserves_content_size() {
+    let mut c = Core::new(
+        WordsEngine {
+            greedy: true,
+            ..WordsEngine::default()
+        },
+        size_pt(320.0, 400.0),
+    );
+    c.set_content_culling(false);
+    let near = "aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd";
+    let far = "eeeeeeeeee ffffffffff gggggggggg hhhhhhhhhh";
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("width", StyleValue::Number(240.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Scroll,
+            },
+            style_op(
+                3,
+                &[
+                    ("width", StyleValue::Number(240.0)),
+                    ("height", StyleValue::Number(100.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 5,
+                text: near.into(),
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(6, &[("height", StyleValue::Number(300.0))]),
+            Op::Insert {
+                parent: 3,
+                child: 6,
+                before: None,
+            },
+            Op::Create {
+                id: 7,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 8,
+                text: far.into(),
+            },
+            Op::Insert {
+                parent: 7,
+                child: 8,
+                before: None,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 7,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    c.set_scroll_offset(3, point(Points::ZERO, Points(20.0)), 0);
+    let text_before = c.measure(4).unwrap().frame;
+
+    c.drag_resizes = 1;
+    c.sync_resizing();
+    apply(
+        &mut c,
+        vec![
+            style_op(2, &[("width", StyleValue::Number(90.0))]),
+            style_op(
+                3,
+                &[
+                    ("width", StyleValue::Number(90.0)),
+                    ("height", StyleValue::Number(180.0)),
+                ],
+            ),
+        ],
+    );
+    let drag_batch = c.commit().unwrap();
+    assert_eq!(
+        frame_of(&drag_batch, 3).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((90.0, 180.0)),
+        "scroll viewport grows and shrinks live during drag"
+    );
+    assert!(
+        !drag_batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::ScrollContent { id: 3, .. })),
+        "frozen scroll view preserves its previous ScrollContent size during drag"
+    );
+    assert_eq!(frame_of(&drag_batch, 4), None);
+    assert!(
+        !drag_batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Text { .. })),
+        "frozen scroll view emits no text items during drag"
+    );
+    assert_eq!(c.measure(4).unwrap().frame, text_before);
+
+    c.drag_resizes = 0;
+    c.sync_resizing();
+    let end_batch = c.commit().unwrap();
+    assert!(
+        end_batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Text { id: 4, .. })),
+        "scroll children re-measure and emit text once drag ends"
+    );
+    assert!(
+        c.measure(4).unwrap().frame.size.height > text_before.size.height,
+        "child text wraps to the new width after drag ends"
+    );
+    assert!(
+        end_batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::ScrollContent { id: 3, .. })),
+        "ScrollContent updates once drag ends"
+    );
+}

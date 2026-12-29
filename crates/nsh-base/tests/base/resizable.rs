@@ -727,21 +727,12 @@ fn ViewportGroup() -> impl IntoElement {
                         resizable_panel()
                             .size(px(150.0))
                             .size_range(px(100.0)..px(300.0))
-                            .on_layout(move |frame: &Bounds<Points>| {
-                                a.set(frame.size.along(Axis::Horizontal).0.round());
-                            })
                             .on_resize(move |size: &Points| {
                                 panel_reports.update(|r| r.push(shown(&[*size])));
                             })
-                            .child(view().flex_1()),
+                            .child(content(a, Axis::Horizontal)),
                     )
-                    .child(
-                        resizable_panel()
-                            .on_layout(move |frame: &Bounds<Points>| {
-                                b.set(frame.size.along(Axis::Horizontal).0.round());
-                            })
-                            .child(view().flex_1()),
-                    ),
+                    .child(resizable_panel().child(content(b, Axis::Horizontal))),
             ),
         )
         .child(text(move || format!("Widths {} {}", a.get(), b.get())))
@@ -988,21 +979,12 @@ fn DisabledGroupHarness() -> impl IntoElement {
                         resizable_panel()
                             .size(px(150.0))
                             .size_range(px(100.0)..px(300.0))
-                            .on_layout(move |frame: &Bounds<Points>| {
-                                a.set(frame.size.along(Axis::Horizontal).0.round());
-                            })
                             .on_resize(move |size: &Points| {
                                 panel_reports.update(|r| r.push(shown(&[*size])));
                             })
-                            .child(view().flex_1()),
+                            .child(content(a, Axis::Horizontal)),
                     )
-                    .child(
-                        resizable_panel()
-                            .on_layout(move |frame: &Bounds<Points>| {
-                                b.set(frame.size.along(Axis::Horizontal).0.round());
-                            })
-                            .child(view().flex_1()),
-                    ),
+                    .child(resizable_panel().child(content(b, Axis::Horizontal))),
             ),
         )
         .child(view().test_id("park").w(px(40.0)).h(px(20.0)))
@@ -1511,28 +1493,19 @@ fn ThreeColumnSplit() -> impl IntoElement {
                         resizable_panel()
                             .size(px(394.0))
                             .size_range(px(48.0)..px(774.0))
-                            .on_layout(move |frame: &Bounds<Points>| {
-                                a.set(frame.size.along(Axis::Horizontal).0.round());
-                            })
-                            .child(view().flex_1()),
+                            .child(content(a, Axis::Horizontal)),
                     )
                     .child(
                         resizable_panel()
                             .size(px(394.0))
                             .size_range(px(360.0)..px(1086.0))
-                            .on_layout(move |frame: &Bounds<Points>| {
-                                b.set(frame.size.along(Axis::Horizontal).0.round());
-                            })
-                            .child(view().flex_1()),
+                            .child(content(b, Axis::Horizontal)),
                     )
                     .child(
                         resizable_panel()
                             .size(px(394.0))
                             .size_range(px(48.0)..px(774.0))
-                            .on_layout(move |frame: &Bounds<Points>| {
-                                c.set(frame.size.along(Axis::Horizontal).0.round());
-                            })
-                            .child(view().flex_1()),
+                            .child(content(c, Axis::Horizontal)),
                     ),
             ),
         )

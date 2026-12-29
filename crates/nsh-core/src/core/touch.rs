@@ -66,6 +66,12 @@ impl TouchState {
     }
 }
 
+impl TouchState {
+    pub(super) fn responder_node(&self) -> Option<NodeId> {
+        self.responder.map(|(_, node)| node)
+    }
+}
+
 /// Which listener of a responder an event goes to.
 type Pick = fn(&ResponderEl) -> Option<&Listener<ResponderEvent>>;
 

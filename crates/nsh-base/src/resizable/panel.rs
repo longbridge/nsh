@@ -441,7 +441,6 @@ pub fn ResizablePanel(
         })
     };
     view()
-        .__freeze_on_live_resize(true)
         .style_with(move |s| flex.get().apply(s))
         .on_layout(move |frame: &Bounds<Points>| {
             group.edit_notify(|m| ((), m.set_frame(id, *frame)))
@@ -793,16 +792,25 @@ impl Model {
     }
 
     fn set_frame(&mut self, id: u64, frame: Bounds<Points>) -> bool {
+        let axis = self.axis;
         let had_drag = self.drag.is_some();
         let before_min_scale = self.summary.min_scale;
         let before_frames_ready = self.summary.frames_ready;
         let Some(entry) = self.entry_mut(id) else {
             return false;
         };
-        if entry.frame == Some(frame) {
+        let prev = entry.frame;
+        if prev == Some(frame) {
             return false;
         }
+        let main_axis_changed = prev.is_none_or(|old| {
+            old.origin.along(axis) != frame.origin.along(axis)
+                || old.size.along(axis) != frame.size.along(axis)
+        });
         entry.frame = Some(frame);
+        if !main_axis_changed {
+            return false;
+        }
         // Laid out at what the last drag or step decided.
         if !had_drag {
             self.expected = None;
@@ -1895,6 +1903,8 @@ mod tests {
         let mut m = model();
         // Unchanged frame never notifies.
         assert!(!m.set_frame(0, rect(0.0, 0.0, 200.0, 100.0)));
+        // Cross-axis-only frame change on an idle group never notifies.
+        assert!(!m.set_frame(0, rect(0.0, 24.0, 200.0, 180.0)));
         // Main-axis container resize with no drag, expected sizes, pending reset, or min-scale change.
         let (ended, notify) = m.set_container(rect(0.0, 0.0, 700.0, 100.0));
         assert!(ended.is_none() && !notify);

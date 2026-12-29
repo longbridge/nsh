@@ -348,7 +348,12 @@ impl<M: TextEngine> Core<M> {
                 *commit_anchors = self.resize_anchors();
             }
             if self.measure_cache.resizing.is_some() {
-                self.mark_near_screen();
+                if self.window_resizing {
+                    self.mark_near_screen();
+                } else {
+                    self.resizing_commit = self.resizing_commit.wrapping_add(1).max(1);
+                    self.measure_cache.resizing = Some(self.resizing_commit);
+                }
             }
             // Boundaries first: what they give back may dirty what is
             // around them, laid out next.

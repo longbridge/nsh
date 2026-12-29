@@ -39,7 +39,9 @@ impl<M: TextEngine> Core<M> {
         if let Some(layout) = self.nodes[key as usize].layout {
             self.layout.set_freeze_children(layout, false);
         }
-        if !self.nodes[key as usize].view_style.overflow_hidden {
+        if self.nodes[key as usize].kind == Kind::View
+            && !self.nodes[key as usize].view_style.overflow_hidden
+        {
             self.mark(key, dirty::VIEW);
         }
         self.needs_layout = true;
@@ -48,8 +50,19 @@ impl<M: TextEngine> Core<M> {
 
     fn sync_frozen_subtrees(&mut self) {
         let freeze_active = self.drag_resizes > 0 && self.layout.grid().is_none();
-        if freeze_active && self.frozen_nodes.is_empty() && !self.freeze_candidates.is_empty() {
-            let candidates: Vec<(NodeId, Key)> = self
+        if freeze_active && self.frozen_nodes.is_empty() {
+            // Never freeze a container enclosing the active drag responder.
+            let mut excluded = FxHashSet::default();
+            if let Some(resp_id) = self.components.touch.responder_node()
+                && let Ok(mut cur) = self.key(resp_id)
+            {
+                while cur != NO_KEY {
+                    excluded.insert(cur);
+                    cur = self.nodes[cur as usize].parent;
+                }
+            }
+
+            let explicit: Vec<(NodeId, Key)> = self
                 .freeze_candidates
                 .iter()
                 .filter_map(|&id| {
@@ -58,23 +71,55 @@ impl<M: TextEngine> Core<M> {
                     (node.created
                         && node.layout.is_some()
                         && !node.frame.origin.x.0.is_nan()
-                        && !self.displays_none(key))
+                        && !self.displays_none(key)
+                        && !excluded.contains(&key))
                     .then_some((id, key))
                 })
                 .collect();
-            let active_keys: FxHashSet<Key> = candidates.iter().map(|&(_, key)| key).collect();
-            let mut non_leaf = FxHashSet::default();
-            for &(_, key) in &candidates {
+            let explicit_keys: FxHashSet<Key> = explicit.iter().map(|&(_, key)| key).collect();
+            let mut non_leaf_explicit = FxHashSet::default();
+            for &(_, key) in &explicit {
                 let mut cur = self.nodes[key as usize].parent;
                 while cur != NO_KEY {
-                    if active_keys.contains(&cur) {
-                        non_leaf.insert(cur);
+                    if explicit_keys.contains(&cur) {
+                        non_leaf_explicit.insert(cur);
                     }
                     cur = self.nodes[cur as usize].parent;
                 }
             }
-            for (id, key) in candidates {
-                if non_leaf.contains(&key) {
+
+            let mut to_freeze: Vec<(NodeId, Key)> = explicit
+                .into_iter()
+                .filter(|&(_, key)| !non_leaf_explicit.contains(&key))
+                .collect();
+            let mut queued_keys: FxHashSet<Key> = to_freeze.iter().map(|&(_, key)| key).collect();
+
+            for (raw_key, node) in self.nodes.iter() {
+                let key = raw_key as Key;
+                if matches!(node.kind, Kind::Scroll | Kind::List)
+                    && node.created
+                    && node.layout.is_some()
+                    && !node.frame.origin.x.0.is_nan()
+                    && !excluded.contains(&key)
+                    && !self.displays_none(key)
+                    && queued_keys.insert(key)
+                {
+                    to_freeze.push((node.id, key));
+                }
+            }
+
+            // Skip any node that already has a strict ancestor in `to_freeze`.
+            for (id, key) in to_freeze {
+                let mut covered = false;
+                let mut cur = self.nodes[key as usize].parent;
+                while cur != NO_KEY {
+                    if queued_keys.contains(&cur) {
+                        covered = true;
+                        break;
+                    }
+                    cur = self.nodes[cur as usize].parent;
+                }
+                if covered {
                     continue;
                 }
                 self.nodes[key as usize].set_children_frozen(true);
@@ -82,7 +127,9 @@ impl<M: TextEngine> Core<M> {
                 if let Some(layout) = self.nodes[key as usize].layout {
                     self.layout.set_freeze_children(layout, true);
                 }
-                if !self.nodes[key as usize].view_style.overflow_hidden {
+                if self.nodes[key as usize].kind == Kind::View
+                    && !self.nodes[key as usize].view_style.overflow_hidden
+                {
                     self.mark(key, dirty::VIEW);
                 }
             }

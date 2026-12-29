@@ -273,6 +273,15 @@ impl<M: TextEngine> Core<M> {
             }
             self.emit_attached_frames(key, false);
         }
+        // Frozen containers (explicit candidates, `<Scroll>`, `<List>`) keep
+        // their own viewport frame live while skipping child emission and
+        // `ScrollContent` updates until the live resize drag ends.
+        if self.nodes[key as usize].children_frozen() {
+            let node = &mut self.nodes[key as usize];
+            node.escapes = escaping;
+            node.emitted = Some((origin, ratio));
+            return;
+        }
         if kind == Kind::Scroll {
             let (horizontal, centers) = self.nodes[key as usize]
                 .scroll
@@ -283,14 +292,7 @@ impl<M: TextEngine> Core<M> {
             self.set_scroll_content(key, scroll_extent(&l, horizontal, centers));
         }
         // List cells are positioned by `update_lists`, roots by
-        // `layout_roots`; frozen containers skip child frame emission until
-        // the live resize drag ends.
-        if self.nodes[key as usize].children_frozen() {
-            let node = &mut self.nodes[key as usize];
-            node.escapes = escaping;
-            node.emitted = Some((origin, ratio));
-            return;
-        }
+        // `layout_roots`.
         let mut escapes = escaping;
         if kind.is_container() && kind != Kind::List {
             let children = std::mem::take(&mut self.nodes[key as usize].children);

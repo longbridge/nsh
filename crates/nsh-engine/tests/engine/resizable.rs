@@ -142,8 +142,9 @@ fn resizable_and_dock_mount_and_update_without_signal_write_warnings() {
     assert!(warned.is_empty(), "{warned:?}");
 }
 
-fn find_vertical_divider(
+fn find_divider(
     batches: &[nsh_core::MountBatch],
+    axis: nsh_core::geometry::Axis,
 ) -> (u32, nsh_core::Bounds<nsh_core::Points>, Vec<u32>) {
     let mut frames = std::collections::HashMap::<u32, nsh_core::Bounds<nsh_core::Points>>::new();
     let mut parents = std::collections::HashMap::<u32, u32>::new();
@@ -168,12 +169,20 @@ fn find_vertical_divider(
         .into_iter()
         .filter_map(|id| frames.get(&id).copied().map(|f| (id, f)))
         .collect();
-    list.sort_by(|a, b| a.1.origin.x.0.total_cmp(&b.1.origin.x.0));
+    list.sort_by(|a, b| match axis {
+        nsh_core::geometry::Axis::Horizontal => a.1.origin.x.0.total_cmp(&b.1.origin.x.0),
+        nsh_core::geometry::Axis::Vertical => a.1.origin.y.0.total_cmp(&b.1.origin.y.0),
+    });
     let (id, frame) = list
         .iter()
         .copied()
-        .find(|(_, f)| f.size.width.0 < 30.0 && f.size.height.0 > 100.0)
-        .unwrap_or_else(|| panic!("no vertical divider found in {list:?}"));
+        .find(|(_, f)| match axis {
+            nsh_core::geometry::Axis::Horizontal => {
+                f.size.width.0 < 30.0 && f.size.height.0 > 100.0
+            }
+            nsh_core::geometry::Axis::Vertical => f.size.height.0 < 30.0 && f.size.width.0 > 100.0,
+        })
+        .unwrap_or_else(|| panic!("no {axis:?} divider found in {list:?}"));
     let mut path = vec![id];
     let mut cur = id;
     while let Some(&p) = parents.get(&cur) {
@@ -374,8 +383,8 @@ mount(() => {
     .replace("__PARAS__", &para_count.to_string())
 }
 
-fn run_drag_bench(app: &str, label: &str, marker: &str) {
-    use nsh_core::TouchPhase;
+fn run_drag_bench(app: &str, label: &str, marker: &str, axis: nsh_core::geometry::Axis) {
+    use nsh_core::{TouchPhase, geometry::Axis};
     let (engine, rx) = start_with(
         app,
         Environment {
@@ -395,32 +404,33 @@ fn run_drag_bench(app: &str, label: &str, marker: &str) {
     ));
     let mut initial = until(&rx, |b| shows(b, marker));
     initial.extend(crate::components::settle(&rx));
-    let (handle, frame, path) = find_vertical_divider(&initial);
-    let start_x = frame.origin.x.0 + 4.0;
-    let y = frame.origin.y.0 + 100.0;
+    let (handle, frame, path) = find_divider(&initial, axis);
+    let (start_x, start_y) = match axis {
+        Axis::Horizontal => (frame.origin.x.0 + 4.0, frame.origin.y.0 + 100.0),
+        Axis::Vertical => (frame.origin.x.0 + 100.0, frame.origin.y.0 + 4.0),
+    };
+    let at = |d: f32| match axis {
+        Axis::Horizontal => (start_x + d, start_y),
+        Axis::Vertical => (start_x, start_y + d),
+    };
 
     let steps = 20usize;
     let started = std::time::Instant::now();
     engine.control().dispatch_event(
         nsh_core::ROOT_ID,
         EventKind::Touch,
-        touch_on(&path, TouchPhase::Start, start_x, y, 0.0),
+        touch_on(&path, TouchPhase::Start, start_x, start_y, 0.0),
     );
     let mut drag_batches = Vec::new();
     for step in 1..=steps {
-        let dx = step as f32 * 4.0;
+        let d = step as f32 * 4.0;
         // Send a burst of 4 sub-step moves per turn, matching queued drag events under load.
         for sub in 0..4 {
+            let (x, y) = at(d + sub as f32 * 0.5);
             engine.control().dispatch_event(
                 nsh_core::ROOT_ID,
                 EventKind::Touch,
-                touch_on(
-                    &path,
-                    TouchPhase::Move,
-                    start_x + dx + sub as f32 * 0.5,
-                    y,
-                    (step * 16 + sub * 2) as f64,
-                ),
+                touch_on(&path, TouchPhase::Move, x, y, (step * 16 + sub * 2) as f64),
             );
         }
         if let Ok(batch) = rx.recv_timeout(std::time::Duration::from_millis(200)) {
@@ -434,10 +444,11 @@ fn run_drag_bench(app: &str, label: &str, marker: &str) {
     drag_batches.extend(crate::components::settle(&rx));
 
     let end_started = std::time::Instant::now();
+    let (end_x, end_y) = at(80.0);
     engine.control().dispatch_event(
         nsh_core::ROOT_ID,
         EventKind::Touch,
-        touch_on(&path, TouchPhase::End, start_x + 80.0, y, 400.0),
+        touch_on(&path, TouchPhase::End, end_x, end_y, 400.0),
     );
     let mut end_batches = Vec::new();
     if let Ok(first) = rx.recv_timeout(std::time::Duration::from_millis(2000)) {
@@ -468,8 +479,8 @@ fn run_drag_bench(app: &str, label: &str, marker: &str) {
 
 #[test]
 fn live_drag_coalesces_moves_and_defers_offscreen_scroll_text() {
-    use nsh_core::TouchPhase;
-    let check = |app: &str, label: &str, marker: &str, expect_end_text: bool| {
+    use nsh_core::{TouchPhase, geometry::Axis};
+    let check = |app: &str, label: &str, marker: &str, axis: Axis, expect_end_text: bool| {
         let (engine, rx) = start_with(
             app,
             Environment {
@@ -489,27 +500,28 @@ fn live_drag_coalesces_moves_and_defers_offscreen_scroll_text() {
         ));
         let mut initial = until(&rx, |b| shows(b, marker));
         initial.extend(crate::components::settle(&rx));
-        let (_handle, frame, path) = find_vertical_divider(&initial);
-        let start_x = frame.origin.x.0 + 4.0;
-        let y = frame.origin.y.0 + 100.0;
+        let (_handle, frame, path) = find_divider(&initial, axis);
+        let (start_x, start_y) = match axis {
+            Axis::Horizontal => (frame.origin.x.0 + 4.0, frame.origin.y.0 + 100.0),
+            Axis::Vertical => (frame.origin.x.0 + 100.0, frame.origin.y.0 + 4.0),
+        };
+        let at = |d: f32| match axis {
+            Axis::Horizontal => (start_x + d, start_y),
+            Axis::Vertical => (start_x, start_y + d),
+        };
 
         engine.control().dispatch_event(
             nsh_core::ROOT_ID,
             EventKind::Touch,
-            touch_on(&path, TouchPhase::Start, start_x, y, 0.0),
+            touch_on(&path, TouchPhase::Start, start_x, start_y, 0.0),
         );
         // Enqueue a burst of move events back-to-back before the engine turn runs.
         for i in 1..=8 {
+            let (x, y) = at(i as f32 * 5.0);
             engine.control().dispatch_event(
                 nsh_core::ROOT_ID,
                 EventKind::Touch,
-                touch_on(
-                    &path,
-                    TouchPhase::Move,
-                    start_x + i as f32 * 5.0,
-                    y,
-                    i as f64 * 2.0,
-                ),
+                touch_on(&path, TouchPhase::Move, x, y, i as f64 * 2.0),
             );
         }
         let drag_batches = crate::components::settle(&rx);
@@ -524,13 +536,14 @@ fn live_drag_coalesces_moves_and_defers_offscreen_scroll_text() {
         );
         assert_eq!(
             drag_stats.text_items, 0,
-            "[{label}] expected frozen leaf panels to emit zero text items during live drag, got {drag_stats:?}"
+            "[{label}] expected zero text items during live drag, got {drag_stats:?}"
         );
 
+        let (end_x, end_y) = at(40.0);
         engine.control().dispatch_event(
             nsh_core::ROOT_ID,
             EventKind::Touch,
-            touch_on(&path, TouchPhase::End, start_x + 40.0, y, 100.0),
+            touch_on(&path, TouchPhase::End, end_x, end_y, 100.0),
         );
         let end_batches = crate::components::settle(&rx);
         let end_stats = collect_stats(&end_batches);
@@ -544,18 +557,84 @@ fn live_drag_coalesces_moves_and_defers_offscreen_scroll_text() {
 
     check(
         &drag_bench_resizable_app(30),
-        "resizable",
+        "resizable-x",
         "Inspector",
+        Axis::Horizontal,
         true,
     );
-    check(&drag_bench_dock_app(30), "dock", "inspector", true);
+    check(
+        &drag_bench_resizable_app(30),
+        "resizable-y",
+        "Inspector",
+        Axis::Vertical,
+        false,
+    );
+    check(
+        &drag_bench_dock_app(30),
+        "dock-x",
+        "inspector",
+        Axis::Horizontal,
+        true,
+    );
+    check(
+        &drag_bench_dock_app(30),
+        "dock-y",
+        "inspector",
+        Axis::Vertical,
+        false,
+    );
 }
 
 #[test]
 #[ignore]
 fn bench_resizable_and_dock_live_drag() {
-    run_drag_bench(&drag_bench_resizable_app(30), "resizable-30", "Inspector");
-    run_drag_bench(&drag_bench_resizable_app(200), "resizable-200", "Inspector");
-    run_drag_bench(&drag_bench_dock_app(30), "dock-30", "inspector");
-    run_drag_bench(&drag_bench_dock_app(200), "dock-200", "inspector");
+    use nsh_core::geometry::Axis;
+    run_drag_bench(
+        &drag_bench_resizable_app(30),
+        "resizable-x-30",
+        "Inspector",
+        Axis::Horizontal,
+    );
+    run_drag_bench(
+        &drag_bench_resizable_app(200),
+        "resizable-x-200",
+        "Inspector",
+        Axis::Horizontal,
+    );
+    run_drag_bench(
+        &drag_bench_resizable_app(30),
+        "resizable-y-30",
+        "Inspector",
+        Axis::Vertical,
+    );
+    run_drag_bench(
+        &drag_bench_resizable_app(200),
+        "resizable-y-200",
+        "Inspector",
+        Axis::Vertical,
+    );
+    run_drag_bench(
+        &drag_bench_dock_app(30),
+        "dock-x-30",
+        "inspector",
+        Axis::Horizontal,
+    );
+    run_drag_bench(
+        &drag_bench_dock_app(200),
+        "dock-x-200",
+        "inspector",
+        Axis::Horizontal,
+    );
+    run_drag_bench(
+        &drag_bench_dock_app(30),
+        "dock-y-30",
+        "inspector",
+        Axis::Vertical,
+    );
+    run_drag_bench(
+        &drag_bench_dock_app(200),
+        "dock-y-200",
+        "inspector",
+        Axis::Vertical,
+    );
 }
