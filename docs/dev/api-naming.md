@@ -1256,5 +1256,5 @@ for now (`TestStep::PressButton` carries it to a real host; `Native::press_butto
 `PickedVideo` is `PickedImage`'s `{ file, size }` and `duration` in seconds, as `<Video>`'s `onLoad` gives it. `file` is
 a `File` whose bytes stay on disk, where Flutter's `XFile` and Expo's `ImagePicker` give a path or a URI: an app reads,
 plays and uploads a `File` without a grant for a path, and nobody has to delete it. Rust's `photos::pick_video()` gives
-`PickedVideo { file, duration }`, whose `file.size` is the size in pixels, as for a picked image. GPUI Kit has no
-counterpart.
+`PickedVideo { file, duration }`, whose `file.size` is the size in pixels, as for a picked image. `duration` is 0
+when the file does not say it, which some recordings on Android do not. GPUI Kit has no counterpart.
