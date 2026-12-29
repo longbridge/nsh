@@ -296,7 +296,11 @@ when the pixel scale changes.
   takes the keys it uses (they come as `VK_PROCESSKEY`), so a return that commits a composition submits nothing; one
   that comes anyway with a composition pending only completes it (`CPS_COMPLETE`), and the commit is reported as the
   IME's are. Escape is reported and goes on.
-  Characters come as `WM_CHAR`; control characters (Ctrl+Backspace's 0x7F, Return's `\r`, Tab) are dropped there.
+  `window/characters.rs` accepts UTF-16 code units from `WM_CHAR` and Unicode scalars from `WM_UNICHAR`.
+  A `UNICODE_NOCHAR` probe returns true without typing. The high half of a surrogate pair waits in the
+  receiving window only until its next character, native focus loss or an IME composition message.
+  Both halves must address the same live view or focused dialog input. Incomplete pairs are discarded.
+  Both paths use the same text handlers, which drop control characters (Ctrl+Backspace's 0x7F, Return's `\r`, Tab).
   Typing, editing keys, IME messages, edit-menu `Menu` / `Shift+F10`, keymap editing / composing checks, keyboard
   scroll suppression and caret activation all apply only to a focused field in the window receiving the input
   (`Surface::input_root`, or the IME message's window).
@@ -328,6 +332,11 @@ under non-Latin layouts (Cyrillic, Greek), so Ctrl+C is the same key on all of t
 RichEdit can report a selection change outside a window message, leaving it queued on `NOTES_LATER`.
 Before a right click, Shift+F10, the Menu key or UI Automation opens a field's context menu,
 NSH flushes the focused field's pending notifications in that window so `onContextMenu` sees the latest selection.
+
+Copy and Cut in an input or drawn alert field read the selected UTF-16 range through RichEdit's Text Object
+Model. NSH uses the story length to leave out the implicit final paragraph mark. If the range read fails
+or returns too little text, NSH takes the same slice from the full text. Cut deletes the selection only after
+the clipboard write succeeds.
 
 **App shortcuts** (`nsh`'s `keymap`, `keymap.rs`): `input::key` matches every key down against the mounted table
 (`Keymap::find`) right after the window's shortcuts (`Surface::shortcuts`: full screen, the dev host's reload) and
@@ -465,6 +474,17 @@ show without activating and nothing brings them to the foreground, so the keyboa
 in. The window that would have the keyboard is kept in `window.rs` ("Running in the background"): its fields show
 their caret, the agent's keys go to it, and `WindowState.focused` and `closeOnBlur` follow it. `lifecycle()` stays
 `inactive`.
+
+`nsh test` also passes `--display` (the display `nsh test --display` names, 1-based, else `secondary`) and
+`--keep-window-size` (`AppOptions::display`, `WindowDisplay`, `AppOptions::keep_size`). `Screens::resolve`
+(`window_state/screens.rs`) maps `WindowDisplay::Index` to the 0-based monitor list (primary at index `0`) and
+`WindowDisplay::Secondary` to the first non-primary monitor that does not overlap the primary monitor's bounds, falling
+back to the primary monitor when none exists. Both `place_main_window` (`app.rs`) and `<Window>` placement
+(`app_window.rs`) center windows without an explicit position, display, parent-centered dialog owner or restored
+placement on the resolved host display, using `place_at` (`PLACING` guard) so cross-DPI moves are not double-scaled by
+`WM_DPICHANGED`. With `keep_size`, `opening_rect_in`, `open_in_work_area`, `shell::set_content_size` and
+`WM_GETMINMAXINFO` (`ptMaxTrackSize`) preserve the requested content size even when it exceeds the target display's work
+area, keeping the top-left corner inside the work area when centering.
 
 ```sh
 target\debug\nsh test examples\gallery --target windows
@@ -768,11 +788,19 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   window never reaches these events.
 - **Accessibility** (UI Automation): an input's Text pattern uses RichEdit's
   displayed rows for point queries, visible ranges, bounding rectangles and
-  `TextUnit_Line`. Line movement and expansion query the current RichEdit
+  `TextUnit_Line`. Character movement and expansion follow the same clusters
+  as `nsh_core::text_edit`. The input caches their boundaries on first use
+  with its UTF-16 snapshot. Range offsets and `GetText` limits stay in UTF-16
+  units. Line movement and expansion query the current RichEdit
   layout by UTF-16 offset and row number, including rows outside the viewport.
   A caret or endpoint can reach the end of the text. A non-empty range stops
   on the last row with text. Paragraphs and fields without a matching native
   layout use hard breaks.
+  `ITextProvider2::GetCaretRange` returns a collapsed range at the active end
+  of the selection in a plain input or a drawn alert's field. RichEdit's
+  selection flags distinguish a backward selection from a forward one.
+  The field keeps its position when inactive. Secure inputs and editor
+  keyboard sinks do not advertise TextPattern2.
   `ScrollIntoView` scrolls ranges into view (top- or bottom-aligned) without
   changing focus or selection. Rectangles respect the input and its clipping
   ancestors, without testing other windows for

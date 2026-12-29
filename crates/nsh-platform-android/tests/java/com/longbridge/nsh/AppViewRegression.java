@@ -10,6 +10,7 @@ import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -81,7 +82,7 @@ public final class AppViewRegression extends Instrumentation {
         Files.createDirectories(dir.toPath());
         for (String name : new String[] {"bundle.js", "capabilities.json"}) {
             try (InputStream asset = getTargetContext().getAssets().open(app + "/" + name)) {
-                Files.write(new File(dir, name).toPath(), asset.readAllBytes());
+                Files.copy(asset, new File(dir, name).toPath(), StandardCopyOption.REPLACE_EXISTING);
             }
         }
         return new File(dir, "bundle.js");

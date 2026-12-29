@@ -9,6 +9,8 @@ mod nshm;
 mod open_files;
 mod platform;
 #[cfg(unix)]
+mod output_links;
+#[cfg(unix)]
 mod runtime;
 #[cfg(unix)]
 mod tui;
