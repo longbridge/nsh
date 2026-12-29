@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 
-use dispatch2::MainThreadBound;
+use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
 use nsh_core::{NodeId, ROOT_ID};
 use objc2::{MainThreadMarker, rc::Retained};
 use objc2_ui_kit::{UIApplication, UIView, UIViewController, UIWindow, UIWindowScene};
@@ -102,7 +102,7 @@ fn look(
     }
     let mtm = MainThreadMarker::from(&*view);
     let next = MainThreadBound::new((view, controller, failed), mtm);
-    crate::replace::after(LOOK_MS, move || {
+    after(LOOK_MS, move || {
         if let Some(mtm) = MainThreadMarker::new() {
             let (view, controller, failed) = next.into_inner(mtm);
             look(view, controller, failed, looks + 1);
@@ -123,4 +123,11 @@ fn key_window(mtm: MainThreadMarker) -> Option<Retained<UIWindow>> {
         }
     }
     None
+}
+
+fn after(ms: u64, f: impl FnOnce() + Send + 'static) {
+    let when = DispatchTime::NOW.time((ms * 1_000_000) as i64);
+    if let Err(err) = DispatchQueue::main().after(when, f) {
+        log::error!("cannot wait to present: {err:?}");
+    }
 }
