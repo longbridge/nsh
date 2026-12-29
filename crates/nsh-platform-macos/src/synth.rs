@@ -370,6 +370,13 @@ pub(crate) fn key_event(
 ) {
     // The window holding the focus: an overlay's panel ([`crate::popup`]).
     let window = &*crate::popup::focus_window(window);
+    if flags.contains(NSEventModifierFlags::Command)
+        && matches!(chars, "c" | "x" | "v" | "V")
+        && surface.test_clipboard().is_some()
+        && crate::text_input::secure_clipboard_key(window, chars)
+    {
+        return;
+    }
     let s = NSString::from_str(chars);
     for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
         let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(

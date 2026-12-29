@@ -719,6 +719,15 @@ fn hide_status(ui: &RefCell<DevUi>) {
     }
 }
 
+fn error_clipboard(key: u64) -> Option<Arc<dyn nsh_core::clipboard::ClipboardBackend>> {
+    session(key)?
+        .borrow()
+        .view
+        .upgrade()?
+        .surface()
+        .test_clipboard()
+}
+
 define_class!(
     /// The error overlay's text: selectable; a click that selects nothing
     /// dismisses the overlay.
@@ -731,6 +740,19 @@ define_class!(
     unsafe impl NSObjectProtocol for ErrorText {}
 
     impl ErrorText {
+        #[unsafe(method(copy:))]
+        fn copy(&self, sender: Option<&AnyObject>) {
+            if let Some(clipboard) = error_clipboard(*self.ivars()) {
+                let range = self.selectedRange();
+                if range.length != 0 {
+                    clipboard.set_text(Some(self.string().substringWithRange(range).to_string()));
+                }
+                return;
+            }
+            // SAFETY: NSTextView's own method.
+            let _: () = unsafe { msg_send![super(self), copy: sender] };
+        }
+
         /// A click in an inactive window dismisses too (the app's views
         /// take first clicks as well).
         #[unsafe(method(acceptsFirstMouse:))]
@@ -786,7 +808,7 @@ define_class!(
     /// pasteboard (selecting a long stack trace by hand is error-prone).
     #[unsafe(super(NSButton, NSControl, NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = String]
+    #[ivars = (u64, String)]
     #[name = "NshDevErrorCopy"]
     struct CopyButton;
 
@@ -800,12 +822,17 @@ define_class!(
 
         #[unsafe(method(copyError:))]
         fn copy_error(&self, _sender: Option<&AnyObject>) {
-            let pasteboard = NSPasteboard::generalPasteboard();
-            pasteboard.clearContents();
-            // SAFETY: an immutable AppKit constant.
-            pasteboard.setString_forType(&NSString::from_str(self.ivars()), unsafe {
-                NSPasteboardTypeString
-            });
+            let (key, text) = self.ivars();
+            if let Some(clipboard) = error_clipboard(*key) {
+                clipboard.set_text(Some(text.clone()));
+            } else {
+                let pasteboard = NSPasteboard::generalPasteboard();
+                pasteboard.clearContents();
+                // SAFETY: an immutable AppKit constant.
+                pasteboard.setString_forType(&NSString::from_str(text), unsafe {
+                    NSPasteboardTypeString
+                });
+            }
             set_copy_label(self, "Copied");
         }
 
@@ -843,8 +870,8 @@ fn set_copy_label(button: &NSButton, label: &str) {
 /// on the title's line just after it: it scrolls with the text and keeps
 /// clear of the window's corners, where a custom title bar puts its
 /// buttons.
-fn add_copy_button(view: &NSTextView, title_len: usize, text: String, mtm: MainThreadMarker) {
-    let button = CopyButton::alloc(mtm).set_ivars(text);
+fn add_copy_button(view: &ErrorText, title_len: usize, text: String, mtm: MainThreadMarker) {
+    let button = CopyButton::alloc(mtm).set_ivars((*view.ivars(), text));
     // SAFETY: NSButton's designated initializer.
     let button: Retained<CopyButton> =
         unsafe { msg_send![super(button), initWithFrame: NSRect::ZERO] };
