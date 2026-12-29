@@ -340,7 +340,8 @@
   (`svg::rasterize_oversampled`), since they cache one bitmap per location. The premultiplied RGBA raster then takes
   the bitmap path (blur, color matrix, tint through alpha, cache). `onLoad` and `Image.getSize` report the intrinsic
   size in whole points (`svg::size`: `width` / `height`, one of them plus the `viewBox`'s ratio, or the `viewBox`;
-  `svg::reported_size` rounds it), measured off the main thread; layout and fitting use it unrounded, and a file
+  `svg::reported_size` rounds it; usvg converts the root's tag alone for it, but the whole document where what is
+  drawn or a stylesheet has a say in the size, or where usvg may refuse the document: `svg/root.rs`), measured off the main thread; layout and fitting use it unrounded, and a file
   name's `@2x` does not apply. The bundler sizes `.svg` imports with the same `svg::size` and warns (`nsh::build`)
   about animation (SMIL elements, CSS `animation` and `@keyframes`), an `<image>` that references a file, URL or
   nested SVG, and `<foreignObject>`, which the native rasterizer leaves out. A canvas draws an SVG as the raster its

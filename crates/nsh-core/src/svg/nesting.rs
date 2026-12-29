@@ -51,6 +51,10 @@ pub(super) struct Nesting {
     /// Whether elements may refer to each other in a cycle. usvg cuts those,
     /// some of them only once they are [`MAX_NESTED`] deep.
     pub(super) cyclic: bool,
+    /// How many XML nodes the document has.
+    pub(super) nodes: usize,
+    /// Whether one is a `<use>`, of which usvg may make any number.
+    pub(super) uses: bool,
 }
 
 impl Nesting {
@@ -274,6 +278,10 @@ struct Graph<'a> {
     anywhere: HashSet<usize>,
     /// Whether a shape's paint may be drawn in its marker (`context-fill`).
     context: bool,
+    /// See [`Nesting::nodes`].
+    nodes: usize,
+    /// See [`Nesting::uses`].
+    uses: bool,
     /// How many vertices and references there are, up to [`MAX_LINKS`].
     links: usize,
 }
@@ -387,6 +395,7 @@ impl<'a> Graph<'a> {
         let mut containers = HashSet::new();
         for node in doc.descendants().filter(Node::is_element) {
             let is_use = node.tag_name().name() == "use";
+            self.uses |= is_use;
             let is_container =
                 LazyCell::new(|| is_use || node.children().any(|child| child.is_element()));
             let mut refer = |graph: &mut Self, name: &str, value: &'a str| -> Option<()> {
@@ -520,6 +529,7 @@ impl<'a> Graph<'a> {
             }
             nodes.push((level, vertex));
         }
+        self.nodes = nodes.len();
         for (node, mut edge) in self.references.drain(..) {
             let (level, vertex) = nodes[node.get_usize()];
             let vertex = &mut self.vertices[vertex];
@@ -625,7 +635,12 @@ impl<'a> Graph<'a> {
                     + again.saturating_mul(count + 1),
             );
         }
-        Nesting { levels, cyclic }
+        Nesting {
+            levels,
+            cyclic,
+            nodes: self.nodes,
+            uses: self.uses,
+        }
     }
 
     /// The levels of the longest way from each vertex that enters no resource.
