@@ -2,6 +2,8 @@
 
 use std::time::Instant;
 
+use markdown::{Constructs, ParseOptions};
+
 use super::super::{
     Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, Inline, ListItem,
     MarkdownExtension, MarkdownOptions, MarkdownPlugin, ParseContext, Parser, Table, TableCell,
@@ -177,6 +179,17 @@ fn emphasis_beside_cjk_text() {
             t("中文"),
         ])]
     );
+    // Neither is a URL for the parser.
+    assert_eq!(
+        blocks("以**https://**开头，见**http://a_b/**这里"),
+        vec![p(vec![
+            t("以"),
+            strong(vec![t("https://")]),
+            t("开头，见"),
+            strong(vec![t("http://a_b/")]),
+            t("这里"),
+        ])]
+    );
     // `_` reads as in CommonMark: not inside words.
     assert_eq!(blocks("中_“x”_中"), vec![p(vec![t("中_“x”_中")])]);
     // Code, HTML and links keep their text as written.
@@ -189,6 +202,50 @@ fn emphasis_beside_cjk_text() {
     let doc =
         md("[中**“x”**中](https://a.dev/中**“x”**中 \"中**：**x\")\n\n```\n**涨幅：**5%\n```");
     assert!(!format!("{doc:?}").contains('\u{FDD0}'), "{doc:?}");
+}
+
+#[test]
+fn cjk_text_in_what_a_plugin_turned_off() {
+    struct Without(fn(&mut Constructs));
+    impl MarkdownPlugin for Without {
+        fn name(&self) -> &str {
+            "without"
+        }
+        fn configure(&self, options: &mut ParseOptions) {
+            (self.0)(&mut options.constructs);
+        }
+    }
+    let bold = || strong(vec![t("注意!")]);
+    let url = "https://a.dev/|中文";
+    for (text, plugin, read) in [
+        ("`**注意!**继续`", Without(|c| c.code_text = false), bold()),
+        (
+            "~~~\n**注意!**继续\n~~~",
+            Without(|c| c.code_fenced = false),
+            bold(),
+        ),
+        (
+            "[a](**注意!**继续)",
+            Without(|c| c.label_start_link = false),
+            bold(),
+        ),
+        (
+            "https://a.dev/**注意!**继续",
+            Without(|c| c.gfm_autolink_literal = false),
+            bold(),
+        ),
+        (
+            "a|b\n-|-\nhttps://a.dev/|中文",
+            Without(|c| c.gfm_table = false),
+            link(url, vec![t(url)]),
+        ),
+    ] {
+        let doc = Parser::new().plugin(plugin).markdown(text);
+        assert!(
+            matches!(&doc.blocks[..], [Block::Paragraph { content, .. }] if content.contains(&read)),
+            "{doc:?}"
+        );
+    }
 }
 
 /// Each node of `text`'s tree, in order, as its kind and the text its

@@ -160,7 +160,7 @@ image(move || user.with(|u| u.avatar_url.clone()))
 
 缓存遵循服务器的 HTTP 缓存头：
 
-- 图片会被保存，除非响应带有 `Cache-Control: no-store`。
+- 图片会被保存，除非响应带有 `Cache-Control: no-store`。用用户的 Cookie 下载的图片（macOS、iOS）也一样：如果图片不应在用户退出登录后留在磁盘上，请让服务器随图片返回 `no-store`。
 - 在新鲜期内直接使用，不发请求：新鲜期为 `max-age`，否则到 `Expires` 为止，否则为距 `Last-Modified` 时长的十分之一（最多一周）。
 - 过期后向服务器确认（用它的 `ETag` 发 `If-None-Match`，用它的 `Last-Modified` 发 `If-Modified-Since`）：未变的图片（`304`）无需下载即可再次使用，变了的则被替换。
 - 请求失败（没有网络）或服务器出错（`5xx`）时，显示保存的副本，除非响应声明了 `must-revalidate` 或 `no-cache`。
