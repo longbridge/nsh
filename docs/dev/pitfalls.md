@@ -1819,7 +1819,9 @@ Things that were found the hard way. Read the section of the area you change bef
 - **AppKit's caret is as tall as a line fragment**, and a fragment with a minimum line height holds the extra space above
   the text (15 pt system font, 24 pt lines: `NSTextInsertionIndicator` 24 tall, text 18 tall at the fragment's bottom). A
   fragment of the font's height with `lineSpacing`, and half of it as the container's inset, gives a caret as tall as
-  the text and text in the middle of the same 24 pt lines (`LineBox`).
+  the text and text in the middle of the same 24 pt lines (`LineBox`). TextKit adds the font's line gap below each of
+  them too (7 pt for Hiragino Sans at 14 pt), so under a `lineHeight` such a font is laid out without its leading
+  (`usesFontLeading`). Fonts without a gap keep it: the system font at 16 pt stands a point higher with it off.
 
 ## Testing on simulators and emulators
 

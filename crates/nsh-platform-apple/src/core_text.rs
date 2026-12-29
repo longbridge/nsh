@@ -2194,6 +2194,8 @@ pub fn line_metrics(line: &CTLine) -> (CGFloat, CGFloat) {
 }
 
 /// The box of a laid out line, as `TextEngine::lines` reports it.
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct LineExtent {
     /// How far it reaches above its baseline.
     pub ascent: CGFloat,

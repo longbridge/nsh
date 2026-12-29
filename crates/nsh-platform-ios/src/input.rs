@@ -3516,10 +3516,11 @@ fn apply_field_attributes(field: &UITextField, config: &InputConfig, kern: Optio
 ///
 /// Each line is as tall as the core's first: a fragment of the paragraph's
 /// minimum and maximum line height, and the font's leading that TextKit
-/// adds below it. Without a `lineHeight`, the core steps the lines after the
-/// first of a font with a leading (Hiragino Sans) that much further apart;
-/// TextKit's lines stay that much closer, as spacing between them would also
-/// go under an empty text view's line and make it outgrow its box.
+/// adds below it, `font`'s also under text drawn in a fallback font. Without
+/// a `lineHeight`, the core steps the lines after the first of a font with a
+/// leading (Hiragino Sans) that much further apart; TextKit's lines stay that
+/// much closer, as spacing between them would also go under an empty text
+/// view's line and make it outgrow its box.
 ///
 /// TextKit sets the glyphs on the bottom of their fragment, where the core
 /// centers them in their line: the text container's `top` (negative) lifts
@@ -4530,7 +4531,11 @@ mod tests {
         let mut laid = Vec::new();
         for family in [None, Some("Helvetica"), Some("Times New Roman")] {
             for line_height in [0.0, 28.0] {
-                for value in ["", "Ask anything", "One\nTwo\nThree\nFour\nFive\nSix"] {
+                // Thai is drawn in a font with a leading, which the core
+                // counts without a `lineHeight` and TextKit never does.
+                let thai = (line_height > 0.0).then_some("หนึ่ง\nสอง\nสาม\nสี่\nห้า\nหก");
+                let latin = ["", "Ask anything", "One\nTwo\nThree\nFour\nFive\nSix"];
+                for value in latin.into_iter().chain(thai) {
                     let style = ResolvedTextStyle {
                         font_size: Points(16.0),
                         line_height: Points(line_height),
