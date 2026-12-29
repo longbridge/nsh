@@ -1101,21 +1101,16 @@ fn component_roots_mounted_at_once_are_made_once() {
     assert_eq!(tips, 50);
 }
 
-/// `batch`, a first batch: every view in it is made once, before it is
-/// inserted, and is still in the tree (none removed in the batch left
-/// its `Create` or `Insert`); one put below a sibling finds it there, or
-/// the platform would put it last. Each view's children, as inserted.
-fn made_once_before_inserted(
-    c: &Core<FakeEngine>,
-    batch: &MountBatch,
-) -> HashMap<NodeId, Vec<NodeId>> {
+/// Each view's children after `items`, as the platform has them: a view is
+/// made before it is inserted, and one put below a sibling finds it there, or
+/// the platform would put it last.
+fn native_children(items: &[MountItem]) -> HashMap<NodeId, Vec<NodeId>> {
     let mut made = std::collections::HashSet::new();
     let mut mounted: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
-    for item in &batch.items {
-        let id = match item {
+    for item in items {
+        match item {
             MountItem::Create { id, .. } => {
-                assert!(made.insert(*id), "{id:?} made twice: {:?}", batch.items);
-                *id
+                assert!(made.insert(*id), "{id:?} made twice: {items:?}");
             }
             MountItem::Insert {
                 parent,
@@ -1124,25 +1119,40 @@ fn made_once_before_inserted(
             } => {
                 assert!(
                     made.contains(child),
-                    "{child:?} inserted before it is made: {:?}",
-                    batch.items
+                    "{child:?} inserted before it is made: {items:?}"
                 );
                 let siblings = mounted.entry(*parent).or_default();
                 siblings.retain(|c| c != child);
                 let at = before.map_or(siblings.len(), |b| {
                     let at = siblings.iter().position(|c| *c == b);
-                    at.unwrap_or_else(|| {
-                        panic!("{child:?} put below {b:?}, not there: {:?}", batch.items)
-                    })
+                    at.unwrap_or_else(|| panic!("{child:?} put below {b:?}, not there: {items:?}"))
                 });
                 siblings.insert(at, *child);
-                *child
             }
-            _ => continue,
-        };
-        assert!(c.key(id).is_ok(), "{id:?} is gone: {:?}", batch.items);
+            MountItem::Remove { id } | MountItem::Delete { id } => {
+                for siblings in mounted.values_mut() {
+                    siblings.retain(|c| c != id);
+                }
+                if matches!(item, MountItem::Delete { .. }) {
+                    mounted.remove(id);
+                }
+            }
+            _ => {}
+        }
     }
     mounted
+}
+
+/// `batch`, a first batch: every view in it is made once, before it is
+/// inserted, and is still in the tree (none removed in the batch left
+/// its `Create` or `Insert`).
+fn made_once_before_inserted(c: &Core<FakeEngine>, batch: &MountBatch) {
+    native_children(&batch.items);
+    for item in &batch.items {
+        if let MountItem::Create { id, .. } | MountItem::Insert { child: id, .. } = item {
+            assert!(c.key(*id).is_ok(), "{id:?} is gone: {:?}", batch.items);
+        }
+    }
 }
 
 /// The views of `kind` made in `batch`.
@@ -1339,6 +1349,8 @@ fn StackHolder(props: HolderProps) -> impl IntoElement {
 }
 
 thread_local! {
+    /// The `z_index` of each text of [`InRegions`].
+    static LAYERS: Cell<[i32; 3]> = const { Cell::new([0; 3]) };
     /// What shows each region of [`InRegions`].
     static REGIONS: Cell<Option<[Signal<bool>; 6]>> = const { Cell::new(None) };
 }
@@ -1376,7 +1388,9 @@ fn InRegions() -> impl IntoElement {
             shown.get().then(|| match i % 2 {
                 1 => Rooted::element(RootedProps { at: (i / 2).into() }).into_element(),
                 _ if stacked => screen().into_element(),
-                _ => text("text").into_element(),
+                _ => text("text")
+                    .z_index(LAYERS.with(Cell::get)[i as usize / 2])
+                    .into_element(),
             })
         })
     });
@@ -1387,15 +1401,17 @@ fn InRegions() -> impl IntoElement {
     }
 }
 
-/// `batch`, all since the first one: its views are mounted in tree order.
+/// `batch`, all since the first one: its views are mounted in tree order,
+/// layer by layer.
 fn mounted_in_tree_order(c: &Core<FakeEngine>, batch: &MountBatch) {
-    for (parent, mut mounted) in made_once_before_inserted(c, batch) {
+    for (parent, mut mounted) in native_children(&batch.items) {
         // The platform places dialogs elsewhere.
         mounted.retain(|id| c.nodes[c.key(*id).unwrap() as usize].kind != Kind::Modal);
         let mut tree: Vec<_> = (c.nodes[c.key(parent).unwrap() as usize].children.iter())
             .map(|&k| c.nodes[k as usize].id)
             .collect();
         tree.retain(|id| mounted.contains(id));
+        tree.sort_by_key(|id| c.nodes[c.key(*id).unwrap() as usize].stack_rank());
         assert_eq!(mounted, tree, "{:?}", batch.items);
     }
 }
@@ -1426,47 +1442,68 @@ fn component_roots_taking_their_kind_are_mounted_in_tree_order() {
         let batch = c.commit().expect("a batch");
         mounted_in_tree_order(&c, &batch);
 
-        shown_in_order(roots, [5, 4, 3, 2, 1, 0]);
+        toggled_in_order(roots, 0, [5, 4, 3, 2, 1, 0]);
     }
 }
 
-/// The regions of [`InRegions`] with `roots`, shown in `order` in one
-/// batch, are mounted in tree order.
-fn shown_in_order(roots: [Tag; 3], order: [usize; 6]) {
+/// The regions of [`InRegions`] with `roots`, of which those in the bits of
+/// `shown` show already, are mounted in tree order once all are toggled in
+/// `order` in one batch.
+fn toggled_in_order(roots: [Tag; 3], shown: usize, order: [usize; 6]) {
     ROOTS.with(|r| r.set(roots));
     let mut c = core();
     c.mount_root(&Root::new::<InRegions>(|| ()));
     let mut batch = c.commit().expect("a batch");
-    {
-        let _entered = c.components.runtime.enter();
-        let shown = REGIONS.with(Cell::take).expect("the regions");
-        for i in order {
-            shown[i].set(true);
+    let regions = REGIONS.with(Cell::take).expect("the regions");
+    let is_shown = |i: usize| shown & (1 << i) != 0;
+    let turns: [Vec<usize>; 2] = [(0..6).filter(|&i| is_shown(i)).collect(), order.into()];
+    for (turn, toggled) in turns.iter().enumerate() {
+        {
+            let _entered = c.components.runtime.enter();
+            for &i in toggled {
+                regions[i].set(turn == 0 || !is_shown(i));
+            }
         }
+        batch
+            .items
+            .extend(c.commit().into_iter().flat_map(|b| b.items));
     }
-    batch.items.extend(c.commit().expect("a batch").items);
     mounted_in_tree_order(&c, &batch);
 }
 
-/// So they do whichever is put in the tree first: the sibling after one
-/// that leaves its place may come later than the one before it.
+/// The `nth` order of six.
+fn order(mut nth: usize) -> [usize; 6] {
+    let mut left = vec![0, 1, 2, 3, 4, 5];
+    [6, 5, 4, 3, 2, 1].map(|n| {
+        let i = left.remove(nth % n);
+        nth /= n;
+        i
+    })
+}
+
+/// So they do whichever is put in the tree first, the sibling after one that
+/// leaves its place maybe later than the one before it, also when siblings go
+/// in the same batch, and with texts in other layers.
 #[test]
-fn component_roots_shown_in_any_order_are_mounted_in_tree_order() {
-    for roots in [
+fn component_roots_toggled_in_any_order_are_mounted_in_tree_order() {
+    let roots = [
         [Tag::Text, Tag::Overlay, Tag::Input],
         [Tag::Overlay, Tag::Modal, Tag::Overlay],
         [Tag::Screen; 3],
-    ] {
+    ];
+    for (roots, layers) in roots
+        .map(|roots| (roots, [0; 3]))
+        .into_iter()
+        .chain([(roots[1], [1, -1, 0]), (roots[1], [-1, 0, -1])])
+    {
+        LAYERS.with(|l| l.set(layers));
         for nth in 0..720 {
-            let (mut left, mut nth) = (vec![0, 1, 2, 3, 4, 5], nth);
-            shown_in_order(
-                roots,
-                [6, 5, 4, 3, 2, 1].map(|n| {
-                    let i = left.remove(nth % n);
-                    nth /= n;
-                    i
-                }),
-            );
+            toggled_in_order(roots, 0, order(nth));
+        }
+        for shown in 1..63 {
+            for nth in (shown % 29..720).step_by(29) {
+                toggled_in_order(roots, shown, order(nth));
+            }
         }
     }
 }
