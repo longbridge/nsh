@@ -31,8 +31,10 @@ custom or native path; tables with no renderer anywhere skip it. Native cells ge
 `tests/base/data_table.rs` and `tests/compat/cases/base/base-data-table-render.tsx` cover it.
 
 For `renderCell`, a row hash covers fields the app may read even if no column shows them. A sparse table
-indexes its fields and dense columns on the first hash. Later hashes visit those columns and only the loose
-cells in the requested row. Replacing a column through a Rust builder invalidates the index.
+indexes its field names and dense columns on the first hash. Later hashes visit those columns and only the
+loose cells in the requested row. Each value is hashed with its field name or array position. The field hashes
+are added in any order, so swapping the first occurrences of two names in other rows leaves this row alone.
+Replacing a column through a Rust builder invalidates the index.
 
 ## Layers
 

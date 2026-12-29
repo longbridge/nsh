@@ -6,7 +6,7 @@ after `nsh test --trace` timings and item counts (`nsh trace` before it, in the 
 
 DataTable row hashes for custom cells (`nsh-base` `data_table/data.rs`, 2026-12-29, Apple M5, against
 `eb705aec5`). Loading 20,000 objects with a shared `name` and a different field per row into a 580-point
-table with one `renderCell` column took 29.14 ms before and 5.30 ms after indexing the columns once.
+table with one `renderCell` column took 29.864 ms before and 5.734 ms after indexing the columns once.
 Medians of the load commit in seven alternating pairs of headless debug `nsh test --trace` runs. Both
 emitted 155 ops, 380 mount items and 111 nodes.
 

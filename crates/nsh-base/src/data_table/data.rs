@@ -11,7 +11,7 @@
 
 use std::{
     cell::RefCell,
-    hash::{Hash, Hasher},
+    hash::{BuildHasher, DefaultHasher, Hash, Hasher},
     rc::Rc,
     sync::{Arc, OnceLock},
 };
@@ -310,35 +310,45 @@ impl PartialEq for LooseCells {
     }
 }
 
-/// What every row shares when hashing a sparse table. The fields identify
-/// each column by name or position, so rows need only hash column ids.
+/// Column ids depend on which row first brought each field. Keep them
+/// for lookup only, so changing another row cannot renumber this row's
+/// fields in its hash.
 #[derive(Debug, Clone)]
 struct HashColumns {
-    fields: u64,
+    names: Vec<u64>,
     dense: Vec<ColumnId>,
 }
 
 impl HashColumns {
     fn new(rows: &DataTableRows) -> Self {
-        let mut fields = FxHasher::default();
-        rows.indexed.len().hash(&mut fields);
-        for pair in &rows.names {
-            pair.hash(&mut fields);
-        }
-        // Same order as LooseCells, even when a column gains places.
+        let mut names = vec![0; rows.named.len()];
         let mut dense = Vec::new();
-        for i in 0..rows.named.len().max(rows.indexed.len()) {
-            if rows.named.get(i).is_some_and(|c| !c.is_empty()) {
+        for (name, &i) in &rows.names {
+            names[i] = rows.names.hasher().hash_one(name);
+            if !rows.named[i].is_empty() {
                 dense.push(ColumnId::named(i));
             }
-            if rows.indexed.get(i).is_some_and(|c| !c.is_empty()) {
+        }
+        for (i, column) in rows.indexed.iter().enumerate() {
+            if !column.is_empty() {
                 dense.push(ColumnId::indexed(i));
             }
         }
-        Self {
-            fields: fields.finish(),
-            dense,
+        Self { names, dense }
+    }
+
+    fn field(&self, id: ColumnId, cell: &Cell) -> u64 {
+        // Mix the key and its value together before combining fields.
+        // Swapping two values in the same row must change its hash.
+        let mut h = DefaultHasher::new();
+        let at = (id.0 >> 1) as usize;
+        if id.0 & 1 == 0 {
+            (0u8, self.names[at]).hash(&mut h);
+        } else {
+            (1u8, at).hash(&mut h);
         }
+        hash_cell(Some(cell), &mut h);
+        h.finish()
     }
 }
 
@@ -488,45 +498,35 @@ impl DataTableRows {
         h.finish()
     }
 
-    /// Merge the columns with places and just this row's loose cells.
-    /// Skipping gaps keeps the hash stable as a field gains places.
+    /// Add the hashes of the fields present, in any order. A field can
+    /// move between dense and loose storage when other rows change.
     #[cold]
     #[inline(never)]
     fn loose_row_hash(&self, row: usize, loose: &LooseCells) -> u64 {
         let columns = loose.hash_columns.get_or_init(|| HashColumns::new(self));
-        let mut h = FxHasher::default();
-        columns.fields.hash(&mut h);
-        let mut write = |id: ColumnId, cell: &Cell| {
-            if !matches!(cell, Cell::Empty) {
-                id.hash(&mut h);
-                hash_cell(Some(cell), &mut h);
-            }
-        };
-        let mut cells = loose.row(row);
+        let mut hash = 0u64;
         for &id in &columns.dense {
-            while let Some((first, rest)) = cells.split_first()
-                && first.column <= id
-            {
-                // A Rust builder can replace a formerly loose field.
-                if first.column != id {
-                    write(first.column, &first.cell);
-                }
-                cells = rest;
-            }
             let at = (id.0 >> 1) as usize;
             let column = if id.0 & 1 == 0 {
                 &self.named[at]
             } else {
                 &self.indexed[at]
             };
-            if let Some(cell) = column.get(row) {
-                write(id, cell);
+            if let Some(cell) = column.get(row)
+                && !matches!(cell, Cell::Empty)
+            {
+                hash = hash.wrapping_add(columns.field(id, cell));
             }
         }
-        for cell in cells {
-            write(cell.column, &cell.cell);
+        for cell in loose.row(row) {
+            // A Rust builder can replace a formerly loose named field.
+            let id = cell.column;
+            if id.0 & 1 == 0 && !self.named[(id.0 >> 1) as usize].is_empty() {
+                continue;
+            }
+            hash = hash.wrapping_add(columns.field(id, &cell.cell));
         }
-        h.finish()
+        hash
     }
 
     /// The cells of `row` by field.
@@ -591,7 +591,7 @@ impl PartialEq for DataTableRows {
     }
 }
 
-fn hash_cell(cell: Option<&Cell>, h: &mut FxHasher) {
+fn hash_cell(cell: Option<&Cell>, h: &mut impl Hasher) {
     match cell {
         None | Some(Cell::Empty) => 0u8.hash(h),
         Some(Cell::Number(n)) => (1u8, n.to_bits()).hash(h),
@@ -1236,6 +1236,40 @@ mod tests {
             assert_ne!(before.row_hash(1), after.row_hash(1));
             assert_eq!(before.row_hash(2), after.row_hash(2));
         }
+    }
+
+    #[test]
+    fn trading_fields_keeps_unchanged_sparse_rows_hashes() {
+        let build = |first: &str, second: &str| {
+            let mut data = one_column(128);
+            for (r, key) in [first, second].into_iter().enumerate() {
+                data.put(
+                    r,
+                    &RowCells::Object(vec![
+                        ("shown".into(), Cell::Bool(true)),
+                        (key.into(), Cell::Number(1.0)),
+                    ]),
+                );
+            }
+            for (r, a, b) in [(2, 1.0, 2.0), (3, 2.0, 1.0)] {
+                data.put(
+                    r,
+                    &RowCells::Object(vec![
+                        ("a".into(), Cell::Number(a)),
+                        ("b".into(), Cell::Number(b)),
+                    ]),
+                );
+            }
+            data.finish()
+        };
+        let before = build("a", "b");
+        let after = build("b", "a");
+        assert_eq!(kept(&before), (128, 6));
+        assert_eq!(before.row_hash(2), after.row_hash(2));
+        assert_eq!(before.row_hash(3), after.row_hash(3));
+        assert_eq!(before.row_hash(4), after.row_hash(4));
+        assert_ne!(before.row_hash(0), after.row_hash(0));
+        assert_ne!(before.row_hash(2), before.row_hash(3));
     }
 
     #[test]
