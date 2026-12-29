@@ -2165,7 +2165,7 @@ const TOUCH_STRIDE: usize = 10;
 
 /// Doubles per merged sample in `Native.touch`'s `samples`: the finger's
 /// index, pageX, pageY, pressure, tiltX, tiltY, time (uptime ms, the clock
-/// of the event's `time`).
+/// of the event's `time`), and with `placed` locationX and locationY.
 const SAMPLE_STRIDE: usize = 7;
 
 /// Touches for the JS responder system (see `Native.touch`).
@@ -2182,6 +2182,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
     paths: jni::objects::JIntArray<'_>,
     coords: JFloatArray<'_>,
     samples: jni::objects::JDoubleArray<'_>,
+    placed: jni::sys::jboolean,
     changed: jni::objects::JBooleanArray<'_>,
     time: jlong,
     activated: jint,
@@ -2205,10 +2206,11 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
     let n = ids.len();
     let mut c = vec![0.0; n * TOUCH_STRIDE];
     let mut flags = vec![0u8; n];
+    let stride = SAMPLE_STRIDE + if placed != 0 { 2 } else { 0 };
     let mut merged = vec![0.0; env.get_array_length(&samples).unwrap_or(0).max(0) as usize];
     if targets.len() != n
         || path_lengths.len() != n
-        || !merged.len().is_multiple_of(SAMPLE_STRIDE)
+        || !merged.len().is_multiple_of(stride)
         || env.get_float_array_region(&coords, 0, &mut c).is_err()
         || env
             .get_double_array_region(&samples, 0, &mut merged)
@@ -2251,7 +2253,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
             }
         })
         .collect();
-    for s in merged.as_chunks::<SAMPLE_STRIDE>().0 {
+    for s in merged.chunks_exact(stride) {
         if let Some(p) = points.get_mut(s[0] as usize) {
             p.push_coalesced(
                 point(px(s[1] as f32), px(s[2] as f32)),
@@ -2260,6 +2262,12 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
                 s[5] as f32,
                 s[6],
             );
+            // Not as far from the page's as this point's: in a scaled view the two differ.
+            if let (Some(sample), [.., x, y]) = (p.coalesced.last_mut(), s)
+                && placed != 0
+            {
+                sample.location = point(px(*x as f32), px(*y as f32));
+            }
         }
     }
     if phase == 0 {

@@ -3752,6 +3752,33 @@ fn builds_go_to_cargo_target_dir_else_the_app_s_target() {
 }
 
 #[test]
+fn a_build_s_artifact_is_the_one_its_cargo_wrote() {
+    let (asked, own) = (PathBuf::from("/home/target"), PathBuf::from("/ws/target"));
+    let root = |held: &[&PathBuf], reported: Option<&PathBuf>| {
+        super::built_root(
+            asked.clone(),
+            own.clone(),
+            |root| held.iter().any(|h| *h == root),
+            |_| reported.cloned(),
+        )
+    };
+    // Cargo builds where it is asked to, and is not asked where that is.
+    let known = super::built_root(asked.clone(), own.clone(), |r| r == asked, |_| panic!());
+    assert_eq!(known, Ok(asked.clone()));
+    // One that ignores CARGO_TARGET_DIR leaves another cargo's artifact
+    // there: it is not this build's.
+    assert_eq!(root(&[&asked, &own], Some(&own)), Ok(own.clone()));
+    // One that does not, beside what such a cargo left in the workspace.
+    assert_eq!(root(&[&asked, &own], Some(&asked)), Ok(asked.clone()));
+    // Built elsewhere altogether, or where only its metadata is wrong.
+    let elsewhere = PathBuf::from("/cache/target");
+    assert_eq!(root(&[&elsewhere], Some(&elsewhere)), Ok(elsewhere.clone()));
+    assert_eq!(root(&[&own], Some(&asked)), Ok(own.clone()));
+    assert_eq!(root(&[&own], None), Ok(own.clone()));
+    assert_eq!(root(&[], Some(&asked)), Err(asked.clone()));
+}
+
+#[test]
 fn the_app_s_crates_say_where_nsh_comes_from() {
     let dir = std::env::temp_dir().join(format!("nsh-rust-versions-{}", std::process::id()));
     let checkout =

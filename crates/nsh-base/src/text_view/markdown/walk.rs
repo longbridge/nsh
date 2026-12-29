@@ -78,6 +78,7 @@ pub(super) fn walk(text: &str, urls: bool, constructs: &Constructs) -> (Places, 
         text,
         urls: urls && c.gfm_autolink_literal,
         skips,
+        tables: c.gfm_table,
         places: Places::new(),
         found: Found {
             tables: false,
@@ -117,6 +118,8 @@ struct Walk<'a> {
     /// Whether it skips code and links. A plugin can turn off either, which then
     /// is text.
     skips: bool,
+    /// Whether the parser looks for tables, which a plugin can turn off too.
+    tables: bool,
     places: Places,
     found: Found,
     runs: Runs,
@@ -171,7 +174,7 @@ impl Walk<'_> {
         }
         match first {
             b'-' | b':' | b'|' | b'>' if is_delimiter_row(line) => {
-                self.table = true;
+                self.table = self.tables;
                 self.found.tables = true;
             }
             b'<' | b'$' | b'{' => self.fences = false,
@@ -392,14 +395,15 @@ impl Walk<'_> {
     /// ends a cell and all that is in it.
     fn in_row(&mut self, at: usize) -> bool {
         self.table
-            || *self.head.get_or_insert_with(|| {
-                let line = &self.text.as_bytes()[at..];
-                let end = line.iter().position(|&b| is_line_end(b));
-                end.is_some_and(|end| {
-                    let next = &line[end..];
-                    is_delimiter_row(next.strip_prefix(b"\r\n").unwrap_or(&next[1..]))
+            || self.tables
+                && *self.head.get_or_insert_with(|| {
+                    let line = &self.text.as_bytes()[at..];
+                    let end = line.iter().position(|&b| is_line_end(b));
+                    end.is_some_and(|end| {
+                        let next = &line[end..];
+                        is_delimiter_row(next.strip_prefix(b"\r\n").unwrap_or(&next[1..]))
+                    })
                 })
-            })
     }
 }
 
