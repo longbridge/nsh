@@ -19,6 +19,7 @@ use nsh_core::{
     canvas::FillRule,
     element::{PropEnum, Spring},
     geometry::{DefiniteLength, Percentage, REM_SIZE, Radians, Size, relative},
+    platform::Os,
     shader::ShaderLayer,
 };
 use rustc_hash::FxHashMap;
@@ -114,6 +115,12 @@ impl Out {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.first
+    }
+
+    /// Whether a plain Escape cancels an open overlay or a drag, as that
+    /// changes: `["oe", closes]`.
+    pub(crate) fn overlay_escape(&mut self, closes: bool) {
+        self.item("oe").bool(closes).end();
     }
 
     /// An animation output: `["a", id, prop, value]`.
@@ -584,11 +591,20 @@ fn gradient(g: &Gradient) -> String {
             if right { "right" } else { "left" }
         ),
         GradientKind::Radial { circle, size, x, y } => {
+            let explicit;
             let size = match size {
                 GradientSize::ClosestSide => "closest-side",
                 GradientSize::ClosestCorner => "closest-corner",
                 GradientSize::FarthestSide => "farthest-side",
                 GradientSize::FarthestCorner => "farthest-corner",
+                GradientSize::Radii { x, y } => {
+                    explicit = if circle {
+                        origin(x)
+                    } else {
+                        format!("{} {}", origin(x), origin(y))
+                    };
+                    &explicit
+                }
             };
             format!(
                 "{repeating}radial-gradient({} {size} at {}% {}%, {stops})",
@@ -1210,6 +1226,10 @@ fn props_json(p: &ViewProps) -> String {
         Some(nsh_core::geometry::Axis::Horizontal) => s.push_str(",\"screenOrder\":\"horizontal\""),
         None => {}
     }
+    // A horizontal scroll view read from its right (`orderReading`).
+    if p.right_to_left {
+        s.push_str(",\"rightToLeft\":true");
+    }
     s.push('}');
     s
 }
@@ -1218,7 +1238,7 @@ fn input_json(c: &InputConfig) -> String {
     let mut s = String::from("{");
     let _ = write!(
         s,
-        "\"placeholder\":{},\"secure\":{},\"keyboard\":{},\"returnKey\":{},\"multiline\":{},\"editable\":{},\"submit\":{},\"autoFocus\":{},\"autoCapitalize\":{},\"autoCorrect\":{},\"placeholderColor\":{}",
+        "\"placeholder\":{},\"secure\":{},\"keyboard\":{},\"returnKey\":{},\"multiline\":{},\"editable\":{},\"submit\":{},\"autoFocus\":{},\"autoCapitalize\":{},\"autoCorrect\":{},\"spellCheck\":{},\"placeholderColor\":{}",
         json_str(&c.placeholder),
         c.secure,
         json_str(enum_name(&c.keyboard)),
@@ -1229,6 +1249,7 @@ fn input_json(c: &InputConfig) -> String {
         c.auto_focus,
         json_str(enum_name(&c.auto_capitalize)),
         c.auto_correct,
+        c.checks_spelling(Os::Web),
         c.placeholder_color.is_some(),
     );
     if let Some(m) = c.max_length {
@@ -2761,6 +2782,28 @@ mod tests {
     }
 
     #[test]
+    fn radial_gradient_radii_keep_their_units() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set(
+                "backgroundImage",
+                nsh_core::StyleValue::Str(
+                    "radial-gradient(2rem, red, blue), repeating-radial-gradient(25% 20px at left, red, blue)",
+                ),
+            )
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(
+            css.contains("radial-gradient(circle 32px at 50% 50%,"),
+            "{css}"
+        );
+        assert!(
+            css.contains("repeating-radial-gradient(ellipse 25% 20px at 0% 50%,"),
+            "{css}"
+        );
+    }
+
+    #[test]
     fn background_clip_text_clips_to_glyphs() {
         let mut style = nsh_core::Style::default();
         style
@@ -2827,6 +2870,21 @@ mod tests {
         config.style.color = Color(0);
         let css = field_css(&config);
         assert!(css.contains("opacity:0;overflow:hidden;"), "{css}");
+    }
+
+    #[test]
+    fn input_spelling_is_resolved_for_the_dom() {
+        let mut config = InputConfig::default();
+        config.auto_correct = false;
+        assert!(input_json(&config).contains("\"spellCheck\":false"));
+        config.spell_check = Some(true);
+        assert!(input_json(&config).contains("\"spellCheck\":true"));
+        config.auto_correct = true;
+        config.spell_check = Some(false);
+        assert!(input_json(&config).contains("\"spellCheck\":false"));
+        config.spell_check = Some(true);
+        config.auto_fill = nsh_core::AutoFill::Password;
+        assert!(input_json(&config).contains("\"spellCheck\":false"));
     }
 
     /// A field's `selectionColor` is its `::selection`'s background, by
@@ -2989,6 +3047,14 @@ mod tests {
         assert!(!props_json(&props).contains("tabAfter"));
         props.tab_after = Some(6);
         assert!(props_json(&props).contains(r#","tabAfter":6"#));
+    }
+
+    #[test]
+    fn a_scroll_view_read_from_the_right_tells_the_player() {
+        let mut props = ViewProps::default();
+        assert!(!props_json(&props).contains("rightToLeft"));
+        props.right_to_left = true;
+        assert!(props_json(&props).contains(r#","rightToLeft":true"#));
     }
 
     #[test]

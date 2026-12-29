@@ -136,6 +136,13 @@ function App() {
           <View testID="ratio-fill-a" style={{ width: "100%", height: "100%" }} />
         </View>
       </Frame>
+      {/* the ratio is of the width a maximum leaves, for what comes after the box too */}
+      <Frame id="ratio-max" style={{ height: 160, alignItems: "flex-start" }}>
+        <View style={{ width: 200 }}>
+          <View testID="ratio-max-a" style={{ width: 400, maxWidth: "100%", aspectRatio: 4 }} />
+        </View>
+        <Box id="ratio-max-b" />
+      </Frame>
       {/* position: absolute boxes leave the flow, inset from the frame's edges */}
       <Frame id="absolute" style={{ padding: 4 }}>
         <Box id="absolute-tl" style={{ position: "absolute", top: 10, left: 20 }} />

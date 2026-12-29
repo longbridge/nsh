@@ -64,13 +64,7 @@ impl SurfaceGpu {
             let ticking = Arc::clone(ticking);
             views.on_ready(move || {
                 if !ticking.load(Ordering::SeqCst) {
-                    // Always asynchronous (unlike `MainContext::invoke`, which
-                    // runs synchronously when called on the main thread).
-                    glib::idle_add_once(move || {
-                        if let Some(surface) = Surface::by_key(surface_key) {
-                            ready(&surface);
-                        }
-                    });
+                    ready_soon(surface_key);
                 }
             });
             views
@@ -201,6 +195,17 @@ fn sync(surface: &Surface) -> bool {
     views.wants_frame()
 }
 
+/// Calls [`ready`] from the main loop, from any thread: a later turn's on the
+/// main thread too, unlike [`crate::surface::run_on_main`].
+fn ready_soon(surface_key: u64) {
+    glib::idle_add_full(crate::surface::DRAIN_PRIORITY, move || {
+        if let Some(surface) = Surface::by_key(surface_key) {
+            ready(&surface);
+        }
+        glib::ControlFlow::Break
+    });
+}
+
 /// The render thread or an external [`nsh_gpu::GpuWaker`] signalled readiness
 /// while the tick callback was idle: deliver any pending events and restart
 /// ticking if a view wants a frame.
@@ -209,31 +214,19 @@ fn ready(surface: &Rc<Surface>) {
         Ok(mut gpu) => gpu
             .views
             .as_mut()
-            .map(GpuViews::take_events)
+            .map(GpuViews::take_view_events)
             .unwrap_or_default(),
         // Re-schedule instead of dropping a coalesced wake if `surface.gpu` is
         // transiently borrowed.
-        Err(_) => {
-            let key = surface.key();
-            glib::idle_add_once(move || {
-                if let Some(surface) = Surface::by_key(key) {
-                    ready(&surface);
-                }
-            });
-            return;
-        }
+        Err(_) => return ready_soon(surface.key()),
     };
     send_events(surface, events);
     start(surface);
 }
 
-fn send_events(surface: &Surface, events: Vec<(NodeId, Arc<str>, JsonValue)>) {
-    for (id, name, data) in events {
-        surface.event(
-            id,
-            EventKind::NativeEvent,
-            EventPayload::Native { name, data },
-        );
+fn send_events(surface: &Surface, events: Vec<(NodeId, EventKind, EventPayload)>) {
+    for (id, kind, payload) in events {
+        surface.event(id, kind, payload);
     }
 }
 
@@ -279,7 +272,7 @@ fn start(surface: &Surface) {
             let events = gpu
                 .views
                 .as_mut()
-                .map(GpuViews::take_events)
+                .map(GpuViews::take_view_events)
                 .unwrap_or_default();
             let more = gpu.views.as_ref().is_some_and(GpuViews::wants_frame);
             if more {
@@ -329,7 +322,7 @@ fn frame(surface: &Rc<Surface>) -> bool {
                 view.redraw();
             }
         }
-        views.take_events()
+        views.take_view_events()
     };
     send_events(surface, events);
     surface

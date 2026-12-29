@@ -264,6 +264,10 @@ fn animation(
     }))
 }
 
+/// The most a still image takes decoded: over a photo of 200 megapixels. A
+/// file tells its size in a few bytes, and the decoder makes all of it.
+const MAX_STILL_BYTES: u64 = 1 << 30;
+
 /// Decodes a still image (any format the `image` crate reads), turned
 /// upright as its EXIF orientation says, its longest side at most
 /// `longest` pixels (0: its own).
@@ -274,6 +278,10 @@ fn decode_still(bytes: &[u8], longest: u32) -> Result<Pixels, String> {
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
     let mut decoder = reader.into_decoder().map_err(error)?;
+    if decoder.total_bytes() > MAX_STILL_BYTES {
+        let (w, h) = decoder.dimensions();
+        return Err(format!("an image of {w} × {h} pixels is too large"));
+    }
     let orientation = decoder.orientation().ok();
     let mut image = image::DynamicImage::from_decoder(decoder).map_err(error)?;
     if let Some(orientation) = orientation {
@@ -294,36 +302,6 @@ fn decode_still(bytes: &[u8], longest: u32) -> Result<Pixels, String> {
         0,
         Natural::Pixels(size.0, size.1),
     ))
-}
-
-/// The natural size the header of `bytes` tells, turned as its EXIF
-/// orientation says (a photo taken sideways reports its upright size, as
-/// it is shown).
-fn upright(bytes: &[u8]) -> Option<Natural> {
-    use image::{ImageDecoder, metadata::Orientation};
-    let natural = Natural::of(bytes)?;
-    let Natural::Pixels(w, h) = natural else {
-        return Some(natural);
-    };
-    let orientation = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()
-        .and_then(|reader| reader.into_decoder().ok())
-        .and_then(|mut decoder| decoder.orientation().ok());
-    let turned = matches!(
-        orientation,
-        Some(
-            Orientation::Rotate90
-                | Orientation::Rotate270
-                | Orientation::Rotate90FlipH
-                | Orientation::Rotate270FlipH
-        )
-    );
-    Some(if turned {
-        Natural::Pixels(h, w)
-    } else {
-        natural
-    })
 }
 
 /// Draws an SVG, its longest side `longest` pixels (premultiplied RGBA),
@@ -1201,7 +1179,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             &context,
             Priority::Prefetch,
             None,
-            Box::new(move |bytes| match bytes.map(|b| upright(&b)) {
+            Box::new(move |bytes| match bytes.map(|b| Natural::of(&b)) {
                 Ok(Some(natural)) => report(Ok(natural)),
                 Ok(None) => images()
                     .load(decode, Box::new(move |r| report(r.map(|(d, _)| d.natural))))
@@ -2254,6 +2232,16 @@ mod tests {
     }
 
     #[test]
+    fn a_canvas_too_large_is_refused_before_it_is_made() {
+        // A GIF of one 1 × 1 frame that says it is 65535 a side: 16 GiB.
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend([255, 255, 255, 255, 0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
+        gif.extend([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3b]);
+        let error = decoded(&gif, 64).err().unwrap();
+        assert!(error.contains("is too large"), "{error}");
+    }
+
+    #[test]
     fn decodes_pngs_as_bgra() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../examples/gallery/logo@2x.png");
@@ -2306,9 +2294,8 @@ mod tests {
         // 5–8 turn the picture a quarter: its sides swap, as the decode's do.
         for orientation in 5..=8 {
             let bytes = jpeg_turned(orientation);
-            assert_eq!(Natural::of(&bytes), Some(Natural::Pixels(4, 2)));
             assert_eq!(
-                upright(&bytes),
+                Natural::of(&bytes),
                 Some(Natural::Pixels(2, 4)),
                 "{orientation}"
             );
@@ -2317,7 +2304,7 @@ mod tests {
         for orientation in 1..=4 {
             let bytes = jpeg_turned(orientation);
             assert_eq!(
-                upright(&bytes),
+                Natural::of(&bytes),
                 Some(Natural::Pixels(4, 2)),
                 "{orientation}"
             );

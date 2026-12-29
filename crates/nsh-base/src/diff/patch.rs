@@ -5,6 +5,8 @@
 //! line breaks keep their `\r` as content (what applying them needs), and
 //! only the header lines lose it.
 
+use std::borrow::Cow;
+
 use super::model::Hunk;
 
 /// One file of a unified diff (`git diff`, `diff -u`).
@@ -28,6 +30,8 @@ pub(crate) struct FilePatch {
     pub(crate) copied: bool,
     /// How alike the old and new files are, in percent, for a rename or copy (`similarity index`).
     pub(crate) similarity: Option<u32>,
+    /// The patch writes the paths without git's prefixes: a `diff -u` file, or a git one of `--no-prefix`.
+    whole_paths: bool,
 }
 
 /// One hunk of a [`FilePatch`].
@@ -61,102 +65,233 @@ pub(crate) enum PatchLine {
 }
 
 /// Reads the files a unified diff changes, in order: those of `git diff` and `git format-patch` (renames, copies,
-/// modes, new, deleted and binary files; text before the first file, as a commit message, is skipped) and those of
-/// `diff -u`. Errors name the patch's line (from 1).
+/// modes, new, deleted and binary files) and those of `diff -u`. Every file `git apply` would change is one of them,
+/// one of a diff in a commit message too: git applies it as any other. Other text is skipped, as is a diff in a
+/// message that is not whole, which git does not apply. The paths are those `git apply` changes; a patch without any
+/// prefix (`-p0`) keeps its paths. Errors name the patch's line (from 1).
 pub(crate) fn parse_patch(text: &str) -> Result<Vec<FilePatch>, String> {
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    if text.ends_with('\n') {
-        lines.pop();
-    }
+    let lines = split_lines(text);
     let mut files: Vec<FilePatch> = Vec::new();
-    // Whether the current file has a `diff --git` header: its names have
-    // git's `a/` and `b/` prefixes.
-    let mut git = false;
+    // In the last file's git header, which the first line git does not know
+    // ends.
+    let mut header = false;
+    // The last `diff --git` line, and whether other text followed at once.
+    let mut named_at = 0;
+    let mut lone = false;
+    // In a mail of format-patch, before its first `diff --git`: what looks
+    // like a diff may be a part of one the message quotes.
+    let mut message = false;
+    // The first hunk of a message that does not read. Without a git file
+    // after it the mail's own diff is the broken one.
+    let mut broken = None;
+    // Where a message's hunk may start: after its file's names or a hunk.
+    let mut hunk_at = 0;
     let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i].strip_suffix('\r').unwrap_or(lines[i]);
-        if let Some(names) = line.strip_prefix("diff --git ") {
-            git = true;
-            let mut file = FilePatch::default();
-            if let Some((old, new)) = git_names(names) {
-                (file.old_path, file.new_path) = (Some(old), Some(new));
-            }
-            files.push(file);
-        } else if git
-            && let Some(file) = files.last_mut()
-            && file.hunks.is_empty()
-            && extended_header(file, line)
-        {
-            // Read into the file: modes, renames, copies, binary.
-        } else if line.starts_with("--- ")
-            && lines
-                .get(i + 1)
-                .is_some_and(|next| next.starts_with("+++ "))
-        {
-            // A `diff -u` file starts here, or a git file's names follow
-            // its extended header.
-            if files
-                .last()
-                .is_none_or(|file| !file.hunks.is_empty() || !git)
+    loop {
+        if !header && lines.get(i).is_some_and(|line| !may_start(line)) {
+            i += text_lines(&lines[i..]);
+        }
+        let Some(line) = lines.get(i).map(|line| trim_cr(line)) else {
+            break;
+        };
+        let start = line.as_bytes().first_chunk();
+        if header {
+            // Names, modes, renames, copies, binary (the last line).
+            if !matches!(start, Some(b"@@ -" | b"diff" | b"From"))
+                && let Some(file) = files.last_mut()
+                && extended_header(file, line)
             {
-                git = false;
-                files.push(FilePatch::default());
-            }
-            let next = lines[i + 1].strip_suffix('\r').unwrap_or(lines[i + 1]);
-            let file = files.last_mut().expect("a file was just pushed");
-            file.old_path = patch_name(&line[4..], git.then_some("a/"));
-            file.new_path = patch_name(&next[4..], git.then_some("b/"));
-            i += 1;
-        } else if line.starts_with("@@ ") {
-            if files.is_empty() {
-                files.push(FilePatch::default());
-            }
-            let header_line = i + 1;
-            let mut hunk = hunk_header(line).map_err(|error| format!("line {}: {error}", i + 1))?;
-            let (mut old_left, mut new_left) = (hunk.old_count, hunk.new_count);
-            while let Some(&next) = lines.get(i + 1) {
-                if old_left == 0 && new_left == 0 && !next.starts_with('\\') {
-                    break;
+                header = !file.binary;
+                if message {
+                    message = false;
+                    broken = None;
                 }
-                let content = || next.get(1..).unwrap_or("").to_string();
-                let parsed = match next.as_bytes().first() {
-                    Some(b'\\') => PatchLine::NoNewline,
-                    Some(b'+') => PatchLine::Added(content()),
-                    Some(b'-') => PatchLine::Deleted(content()),
-                    Some(b' ') => PatchLine::Context(content()),
-                    // A blank line of both files, whose space a tool
-                    // stripped.
-                    None => PatchLine::Context(String::new()),
-                    Some(b'\r') if next == "\r" => PatchLine::Context(next.to_string()),
-                    _ => return Err(format!("line {}: unexpected {next:?} in a hunk", i + 2)),
-                };
-                let (old, new) = match parsed {
-                    PatchLine::Context(_) => (1, 1),
-                    PatchLine::Deleted(_) => (1, 0),
-                    PatchLine::Added(_) => (0, 1),
-                    PatchLine::NoNewline => (0, 0),
-                };
-                if old > old_left || new > new_left {
-                    return Err(format!(
-                        "line {}: the hunk at line {header_line} has more lines than its header counts",
-                        i + 2
-                    ));
-                }
-                (old_left, new_left) = (old_left - old, new_left - new);
-                hunk.lines.push(parsed);
                 i += 1;
+                continue;
             }
-            if old_left > 0 || new_left > 0 {
-                return Err(format!("line {}: the hunk {line:?} ends early", i + 1));
+            header = false;
+            lone = i == named_at + 1;
+            if message {
+                // Without another line of a header git takes the
+                // `diff --git` of a message for text.
+                files.pop();
+                lone = false;
             }
-            files.last_mut().expect("a file exists").hunks.push(hunk);
+        }
+        match start {
+            Some(b"From") if line.ends_with(" Mon Sep 17 00:00:00 2001") => message = true,
+            Some(b"diff") => {
+                if let Some(names) = line.strip_prefix("diff --git ") {
+                    files.push(git_file(names));
+                    header = true;
+                    named_at = i;
+                    lone = false;
+                }
+            }
+            Some(b"--- ") => {
+                if let Some(next) = lines.get(i + 1).map(|next| trim_cr(next))
+                    && next.starts_with("+++ ")
+                    && (!message
+                        || lines
+                            .get(i + 2)
+                            .is_some_and(|next| next.starts_with("@@ -")))
+                {
+                    if let Some(file) = files
+                        .last_mut()
+                        .filter(|file| lone && file.hunks.is_empty())
+                    {
+                        // Other text came between the header's lines.
+                        extended_header(file, line);
+                        extended_header(file, next);
+                    } else {
+                        files.push(FilePatch {
+                            old_path: patch_name(&line[4..]).map(Cow::into_owned),
+                            new_path: patch_name(&next[4..]).map(Cow::into_owned),
+                            whole_paths: true,
+                            ..Default::default()
+                        });
+                    }
+                    lone = false;
+                    i += 1;
+                    hunk_at = i + 1;
+                }
+            }
+            Some(b"@@ -") if !message || i == hunk_at => {
+                if files.is_empty() {
+                    files.push(FilePatch {
+                        whole_paths: true,
+                        ..Default::default()
+                    });
+                }
+                let file = files.last_mut().expect("a file exists");
+                match read_hunk(&lines, i) {
+                    Ok((hunk, end)) => {
+                        file.hunks.push(hunk);
+                        i = end;
+                        hunk_at = i + 1;
+                    }
+                    Err(error) if message => {
+                        if file.hunks.is_empty() {
+                            files.pop();
+                        }
+                        broken.get_or_insert(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            _ => {}
         }
         i += 1;
+    }
+    if header && message {
+        files.pop();
+    }
+    if let Some(error) = broken {
+        return Err(error);
+    }
+    // Git takes the same prefix off every path of a patch.
+    if files.iter().any(|file| !file.whole_paths) {
+        for file in files
+            .iter_mut()
+            .filter(|file| file.whole_paths && !file.moved())
+        {
+            for path in [&mut file.old_path, &mut file.new_path]
+                .into_iter()
+                .flatten()
+            {
+                let prefix = path.len() - without_prefix(path).len();
+                path.drain(..prefix);
+            }
+        }
     }
     Ok(files)
 }
 
+/// The text's lines. Its own function, as [`text_lines`]: their loops are slower inside of the parser's.
+#[inline(never)]
+fn split_lines(mut text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    while let Some((line, rest)) = text.split_once('\n') {
+        lines.push(line);
+        text = rest;
+    }
+    if !text.is_empty() {
+        lines.push(text);
+    }
+    lines
+}
+
+/// How many lines there are before one a file, a hunk or a mail may start at: a message's, mostly.
+#[inline(never)]
+fn text_lines(lines: &[&str]) -> usize {
+    lines
+        .iter()
+        .position(|line| may_start(line))
+        .unwrap_or(lines.len())
+}
+
+/// Whether a file, a hunk or a mail may start at `line`: false for most of a message's lines, at little cost.
+fn may_start(line: &str) -> bool {
+    matches!(
+        line.as_bytes().first_chunk(),
+        Some(b"diff" | b"--- " | [b'@', b'@', b' ', _] | b"From")
+    )
+}
+
+fn trim_cr(line: &str) -> &str {
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+/// Reads the hunk whose header is `lines[at]`, and gives the index of its last line.
+fn read_hunk(lines: &[&str], at: usize) -> Result<(PatchHunk, usize), String> {
+    let line = trim_cr(lines[at]);
+    let mut i = at;
+    let mut hunk = hunk_header(line).map_err(|error| format!("line {}: {error}", i + 1))?;
+    let (mut old_left, mut new_left) = (hunk.old_count, hunk.new_count);
+    while let Some(&next) = lines.get(i + 1) {
+        if old_left == 0 && new_left == 0 && !next.starts_with('\\') {
+            break;
+        }
+        let content = || next.get(1..).unwrap_or("").to_string();
+        let parsed = match next.as_bytes().first() {
+            Some(b'\\') => PatchLine::NoNewline,
+            Some(b'+') => PatchLine::Added(content()),
+            Some(b'-') => PatchLine::Deleted(content()),
+            Some(b' ') => PatchLine::Context(content()),
+            // A blank line of both files, whose space a tool stripped.
+            None => PatchLine::Context(String::new()),
+            Some(b'\r') if next == "\r" => PatchLine::Context(next.to_string()),
+            _ => return Err(format!("line {}: unexpected {next:?} in a hunk", i + 2)),
+        };
+        let (old, new) = match parsed {
+            PatchLine::Context(_) => (1, 1),
+            PatchLine::Deleted(_) => (1, 0),
+            PatchLine::Added(_) => (0, 1),
+            PatchLine::NoNewline => (0, 0),
+        };
+        if old > old_left || new > new_left {
+            return Err(format!(
+                "line {}: the hunk at line {} has more lines than its header counts",
+                i + 2,
+                at + 1
+            ));
+        }
+        (old_left, new_left) = (old_left - old, new_left - new);
+        hunk.lines.push(parsed);
+        i += 1;
+    }
+    if old_left > 0 || new_left > 0 {
+        return Err(format!("line {}: the hunk {line:?} ends early", i + 1));
+    }
+    Ok((hunk, i))
+}
+
 impl FilePatch {
+    /// Renamed or copied: the header's lines give both paths, without a prefix.
+    fn moved(&self) -> bool {
+        self.renamed || self.copied
+    }
+
     /// The old and new texts the hunks show (only the hunks' lines, in order: what a pull request's diff gives
     /// without the files), and for each hunk the line its lines start at in the files, from 0 (to number the lines
     /// as in the files): `(old_text, new_text, Vec<(old_first_line_in_file, new_first_line_in_file)>)`. A line
@@ -406,7 +541,7 @@ fn file_line(start: usize, count: usize) -> usize {
     }
 }
 
-/// Reads one of git's extended header lines into `file`; false when `line` is not one.
+/// Reads a line of a git file's header after the first into `file`; false when `line` is not one.
 fn extended_header(file: &mut FilePatch, line: &str) -> bool {
     let rest = |prefix: &str| line.strip_prefix(prefix);
     if let Some(mode) = rest("new file mode ") {
@@ -419,18 +554,28 @@ fn extended_header(file: &mut FilePatch, line: &str) -> bool {
         file.old_mode = Some(mode.to_string());
     } else if let Some(mode) = rest("new mode ") {
         file.new_mode = Some(mode.to_string());
-    } else if let Some(name) = rest("rename from ") {
+    } else if line.starts_with("index ") || line.starts_with("dissimilarity index ") {
+        // Nothing the view shows.
+    } else if let Some(name) = rest("--- ") {
+        if !file.moved() {
+            header_name(&mut file.old_path, name, &mut file.whole_paths);
+        }
+    } else if let Some(name) = rest("+++ ") {
+        if !file.moved() {
+            header_name(&mut file.new_path, name, &mut file.whole_paths);
+        }
+    } else if let Some(name) = rest("rename from ").or_else(|| rest("rename old ")) {
         file.renamed = true;
-        file.old_path = Some(unquote_name(name));
-    } else if let Some(name) = rest("rename to ") {
+        moved_name(&mut file.old_path, name);
+    } else if let Some(name) = rest("rename to ").or_else(|| rest("rename new ")) {
         file.renamed = true;
-        file.new_path = Some(unquote_name(name));
+        file.whole_paths = moved_name(&mut file.new_path, name);
     } else if let Some(name) = rest("copy from ") {
         file.copied = true;
-        file.old_path = Some(unquote_name(name));
+        moved_name(&mut file.old_path, name);
     } else if let Some(name) = rest("copy to ") {
         file.copied = true;
-        file.new_path = Some(unquote_name(name));
+        file.whole_paths = moved_name(&mut file.new_path, name);
     } else if let Some(index) = rest("similarity index ") {
         file.similarity = index.trim_end_matches('%').parse().ok();
     } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
@@ -441,68 +586,118 @@ fn extended_header(file: &mut FilePatch, line: &str) -> bool {
     true
 }
 
+/// Reads a name of a renamed or copied file into `path`, so far the one of the `diff --git` line. It is always the
+/// whole path: returns whether that line has it whole too, so has no prefixes.
+fn moved_name(path: &mut Option<String>, name: &str) -> bool {
+    let name = unquote_name(name);
+    let whole = path.as_deref() != Some(&*name);
+    if whole {
+        *path = Some(name.into_owned());
+    }
+    whole
+}
+
+/// The file of a `diff --git` line. An unchanged path twice verbatim, even quoted, has no prefixes (`--no-prefix`).
+fn git_file(names: &str) -> FilePatch {
+    let mut file = FilePatch::default();
+    if let Some((old, new)) = git_halves(names)
+        && old == new
+    {
+        let path = unquote_name(old).into_owned();
+        (file.old_path, file.new_path) = (Some(path.clone()), Some(path));
+        file.whole_paths = true;
+    } else {
+        (file.old_path, file.new_path) = git_names(names).unzip();
+    }
+    file
+}
+
+/// For an unchanged path the separator is in the middle, even when the
+/// path has spaces. The caller checks whether the two halves match.
+fn git_halves(names: &str) -> Option<(&str, &str)> {
+    let half = names.len() / 2;
+    (names.len() % 2 == 1 && names.as_bytes()[half] == b' ')
+        .then(|| (&names[..half], &names[half + 1..]))
+}
+
 /// The names of `diff --git a/x b/x`, without their prefixes.
 fn git_names(names: &str) -> Option<(String, String)> {
-    let strip = |name: String, prefix: &str| {
-        name.strip_prefix(prefix)
-            .map(str::to_string)
-            .unwrap_or(name)
+    let paths = |old: &str, new: &str| {
+        Some((
+            without_prefix(old).to_string(),
+            without_prefix(new).to_string(),
+        ))
     };
     // Git quotes names, as C strings, when they hold quotes, control
     // characters or (by default) bytes past ASCII.
     if names.starts_with('"') {
         let (old, rest) = unquote(names)?;
-        let rest = rest.strip_prefix(' ')?;
-        let new = if rest.starts_with('"') {
-            unquote(rest)?.0
-        } else {
-            rest.to_string()
-        };
-        return Some((strip(old, "a/"), strip(new, "b/")));
+        return paths(&old, &unquote_name(rest.strip_prefix(' ')?));
     }
-    if let Some(at) = names.find(" \"b/") {
-        let new = unquote(&names[at + 1..])?.0;
-        return Some((strip(names[..at].to_string(), "a/"), strip(new, "b/")));
+    if let Some(at) = names.find(" \"") {
+        return paths(&names[..at], &unquote(&names[at + 1..])?.0);
     }
-    // Unless renamed (which `rename` lines then say), the two names are
-    // equal but for their prefixes, which finds the space between them
-    // even when the names hold spaces.
-    let half = names.len() / 2;
-    if names.len() % 2 == 1
-        && names.as_bytes()[half] == b' '
-        && let (Some(old), Some(new)) = (names.get(..half), names.get(half + 1..))
-        && old.strip_prefix("a/").unwrap_or(old) == new.strip_prefix("b/").unwrap_or(new)
+    if let Some((old, new)) = git_halves(names)
+        && without_prefix(old) == without_prefix(new)
     {
-        return Some((strip(old.to_string(), "a/"), strip(new.to_string(), "b/")));
+        return paths(old, new);
     }
-    let at = names.find(" b/")?;
-    Some((
-        strip(names[..at].to_string(), "a/"),
-        names[at + 3..].to_string(),
-    ))
+    if let Some(at) = names.find(" b/") {
+        return paths(&names[..at], &names[at + 1..]);
+    }
+    let (old, new) = names.split_once(' ')?;
+    if old.contains('/') && new.contains('/') && !new.contains(' ') {
+        paths(old, new)
+    } else {
+        None
+    }
 }
 
-/// The name of a `---` or `+++` line: `None` for `/dev/null`; a tab ends it (`diff -u` puts the time after one).
-fn patch_name(name: &str, prefix: Option<&str>) -> Option<String> {
-    let name = name.split('\t').next().unwrap_or(name).trim_end();
-    if name == "/dev/null" {
-        return None;
+/// A path without its first directory: git's `a/` or `b/`, or the prefix `diff.mnemonicPrefix` gives (`i/`, `w/`).
+fn without_prefix(path: &str) -> &str {
+    match path.find('/') {
+        Some(at) if at > 0 => &path[at + 1..],
+        _ => path,
     }
-    let name = unquote_name(name);
-    Some(match prefix {
-        Some(prefix) => name
-            .strip_prefix(prefix)
-            .map(str::to_string)
-            .unwrap_or(name),
-        None => name,
-    })
+}
+
+/// The name of a `---` or `+++` line: `None` for `/dev/null`, whatever follows it; a tab ends it (`diff -u` puts the
+/// time after one).
+fn patch_name(name: &str) -> Option<Cow<'_, str>> {
+    let name = name.split('\t').next().unwrap_or(name);
+    let none = name
+        .strip_prefix("/dev/null")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+    (!none).then(|| unquote_name(name))
+}
+
+/// Reads the name of a `---` or `+++` line of a git header into `path`, so far the one of the `diff --git` line.
+/// That one stays when only it has a prefix to leave out: git changes it. When only the name has one, the path is not
+/// `whole`: the patch has prefixes.
+fn header_name(path: &mut Option<String>, name: &str, whole: &mut bool) {
+    let Some(name) = patch_name(name) else {
+        *path = None;
+        return;
+    };
+    let short = without_prefix(&name);
+    if let Some(path) = path {
+        if *whole && path != &*name && path == short {
+            *whole = false;
+        }
+        if path == if *whole { &*name } else { short }
+            || !name.contains('/') && (!*whole || path.contains('/'))
+        {
+            return;
+        }
+    }
+    *path = Some(if *whole { &*name } else { short }.to_string());
 }
 
 /// A name git may have quoted: unquoted, or as it is.
-fn unquote_name(name: &str) -> String {
+fn unquote_name(name: &str) -> Cow<'_, str> {
     match unquote(name) {
-        Some((unquoted, "")) => unquoted,
-        _ => name.to_string(),
+        Some((unquoted, "")) => unquoted.into(),
+        _ => name.into(),
     }
 }
 
@@ -557,17 +752,19 @@ fn hunk_header(line: &str) -> Result<PatchHunk, String> {
     let malformed = || format!("malformed hunk header {line:?}");
     let body = line.strip_prefix("@@ ").ok_or_else(malformed)?;
     let end = body.find(" @@").ok_or_else(malformed)?;
-    let mut ranges = body[..end].split_whitespace();
+    let mut ranges = body[..end].split_ascii_whitespace();
     let (Some(old), Some(new), None) = (ranges.next(), ranges.next(), ranges.next()) else {
         return Err(malformed());
     };
     let range = |text: Option<&str>| -> Result<(usize, usize), String> {
         let text = text.ok_or_else(malformed)?;
         let (start, count) = text.split_once(',').unwrap_or((text, "1"));
-        Ok((
-            start.parse().map_err(|_| malformed())?,
-            count.parse().map_err(|_| malformed())?,
-        ))
+        // The same hunks read on the web, where `usize` has 32 bits.
+        let number = |text: &str| match text.parse::<u64>() {
+            Ok(number) => Ok(usize::try_from(number).unwrap_or(usize::MAX)),
+            Err(_) => Err(malformed()),
+        };
+        Ok((number(start)?, number(count)?))
     };
     let (old_start, old_count) = range(old.strip_prefix('-'))?;
     let (new_start, new_count) = range(new.strip_prefix('+'))?;
@@ -853,6 +1050,58 @@ index 1111111..2222222 100644
     }
 
     #[test]
+    fn git_no_prefix_keeps_directories_named_a_and_b() {
+        let patch = r#"diff --git a/old file a/old file
+deleted file mode 100644
+--- a/old file
++++ /dev/null
+@@ -1 +0,0 @@
+-old
+diff --git "b/\346\226\207.txt" "b/\346\226\207.txt"
+--- "b/\346\226\207.txt"
++++ "b/\346\226\207.txt"
+@@ -1 +1 @@
+-a
++b
+diff --git b/data.bin b/data.bin
+Binary files b/data.bin and b/data.bin differ
+diff --git a/old b/new
+similarity index 80%
+rename from a/old
+rename to b/new
+--- a/old
++++ b/new
+@@ -1 +1 @@
+-a
++b
+diff --git a/source b/copy
+similarity index 80%
+copy from a/source
+copy to b/copy
+--- a/source
++++ b/copy
+@@ -1 +1 @@
+-a
++b
+"#;
+        let files = parse_patch(patch).unwrap();
+        let paths: Vec<_> = files
+            .iter()
+            .map(|f| (f.old_path.as_deref(), f.new_path.as_deref()))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                (Some("a/old file"), None),
+                (Some("b/文.txt"), Some("b/文.txt")),
+                (Some("b/data.bin"), Some("b/data.bin")),
+                (Some("a/old"), Some("b/new")),
+                (Some("a/source"), Some("b/copy")),
+            ]
+        );
+    }
+
+    #[test]
     fn no_newline_at_end_of_file() {
         // The old file lacks the final line break, the new one has it.
         let patch = "\
@@ -939,6 +1188,228 @@ index 1111111..2222222 100644
             "one\ndeux\nthree\n"
         );
         assert_eq!(files[1].apply("x\n").unwrap(), "y\n");
+    }
+
+    /// Each file's paths and how many hunks it has.
+    fn listed(patch: &str) -> Vec<(Option<String>, Option<String>, usize)> {
+        let files = parse_patch(patch).unwrap();
+        files
+            .into_iter()
+            .map(|file| (file.old_path, file.new_path, file.hunks.len()))
+            .collect()
+    }
+    fn modified(path: &str) -> (Option<String>, Option<String>, usize) {
+        (Some(path.to_string()), Some(path.to_string()), 1)
+    }
+
+    const HUNK: &str = "@@ -1 +1 @@\n-old\n+new\n";
+
+    #[test]
+    fn format_patch_lists_a_diff_in_the_commit_message() {
+        // `git apply` and `git am` change `config` too.
+        let mail = format!(
+            "\
+From 1234 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] Explain a previous change
+
+The earlier change was:
+
+--- a/config
++++ b/config
+{HUNK}---
+ file | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/file b/file
+--- a/file
++++ b/file
+{HUNK}-- 
+2.50.0
+
+"
+        );
+        let expected = [modified("config"), modified("file")];
+        assert_eq!(listed(&mail), expected);
+        assert_eq!(listed(&mail.replace('\n', "\r\n")), expected);
+        assert_eq!(listed(&mail.repeat(2)), [&expected[..], &expected].concat());
+
+        // After a file, without any message.
+        let patch = format!(
+            "\
+diff --git a/file b/file
+--- a/file
++++ b/file
+{HUNK}From 1234 Mon Sep 17 00:00:00 2001
+--- a/config
++++ b/config
+{HUNK}diff --git a/other b/other
+--- a/other
++++ b/other
+{HUNK}"
+        );
+        assert_eq!(
+            listed(&patch),
+            [modified("file"), modified("config"), modified("other")]
+        );
+    }
+
+    #[test]
+    fn format_patch_skips_a_part_of_a_diff_in_the_commit_message() {
+        for quote in [
+            // Only its names, a hunk without them, or a `diff --git` line.
+            "--- before\n+++ after\n",
+            "@@ -1 +1 @@\n-old\n+new\n",
+            "@@ something @@\n",
+            "--- before\n+++ after\n@@ ... @@\n-old\n+new\n",
+            "diff --git a/quoted b/quoted\n",
+            // A hunk git cannot read.
+            "--- before\n+++ after\n@@ -1,9 +1,9 @@\n-old\n+new\n...\n",
+            "--- before\n+++ after\n@@ -... @@\n-old\n+new\n",
+        ] {
+            let mail = format!(
+                "\
+From 1234 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] Explain a previous change
+
+{quote}
+---
+diff --git a/file b/file
+--- a/file
++++ b/file
+{HUNK}"
+            );
+            assert_eq!(listed(&mail), [modified("file")], "{quote}");
+        }
+    }
+
+    #[test]
+    fn a_broken_hunk_is_an_error_where_a_file_has_it() {
+        let git =
+            "From 1234 Mon Sep 17 00:00:00 2001\n\ndiff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -bad\n";
+        assert!(parse_patch(git).unwrap_err().starts_with("line 6:"));
+        // The mail's own diff, when no git file follows.
+        let plain = "From 1234 Mon Sep 17 00:00:00 2001\n\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n a\n";
+        assert!(parse_patch(plain).unwrap_err().contains("ends early"));
+    }
+
+    #[test]
+    fn a_git_header_ends_at_a_line_git_does_not_know() {
+        // The mode change is one file, the plain diff after it another.
+        for between in [
+            "\n",
+            "From 1234 Mon Sep 17 00:00:00 2001\nrename to message\n\n",
+        ] {
+            let patch = format!(
+                "\
+diff --git a/run.sh b/run.sh
+old mode 100644
+new mode 100755
+{between}--- a/config
++++ b/config
+{HUNK}"
+            );
+            let files = parse_patch(&patch).unwrap();
+            assert_eq!(files.len(), 2, "{files:?}");
+            assert_eq!(files[0].new_path.as_deref(), Some("run.sh"));
+            assert_eq!(files[0].new_mode.as_deref(), Some("100755"));
+            assert_eq!(files[1].new_path.as_deref(), Some("config"));
+            assert_eq!(
+                (files[1].new_mode.as_deref(), files[1].hunks.len()),
+                (None, 1)
+            );
+        }
+        // So are a binary file and a plain diff.
+        let patch = format!(
+            "diff --git a/none b/none\ndiff --git a/logo b/logo\nindex 1..2 100644\nBinary files a/logo and b/logo differ\n\
+             --- a/config\n+++ b/config\n{HUNK}"
+        );
+        assert_eq!(
+            listed(&patch),
+            [
+                (Some("none".into()), Some("none".into()), 0),
+                (Some("logo".into()), Some("logo".into()), 0),
+                modified("config")
+            ]
+        );
+        // Not without another line: the names after other text are its own.
+        let patch = format!("diff --git a/x b/x\n\n--- a/x\n+++ b/x\n{HUNK}");
+        assert_eq!(listed(&patch), [modified("x")]);
+        // The names are header lines as the others, in any order.
+        let patch = format!(
+            "\
+diff --git a/x b/x
+--- a/config
+old mode 100644
++++ b/config
+new mode 100755
+{HUNK}"
+        );
+        assert_eq!(listed(&patch), [modified("config")]);
+        assert_eq!(one(&patch).new_mode.as_deref(), Some("100755"));
+    }
+
+    #[test]
+    fn paths_are_those_git_changes() {
+        let file =
+            |old: &str, new: &str| format!("diff --git {old} {new}\n--- {old}\n+++ {new}\n{HUNK}");
+        // `git apply` takes the first directory off every path of a patch.
+        let patch = [
+            file("a/a/x", "b/a/x"),
+            file("a/config", "a/config"),
+            file("src/y", "src/y"),
+            format!("--- a/plain\n+++ b/plain\n{HUNK}"),
+        ]
+        .concat();
+        assert_eq!(
+            listed(&patch),
+            ["a/x", "config", "y", "plain"].map(modified)
+        );
+        // A rename has prefixes too, in its first line.
+        for names in ["a/x b/y", "i/x w/y"] {
+            let patch = format!(
+                "diff --git {names}\nrename from x\nrename to y\n{}",
+                file("a/z", "a/z")
+            );
+            assert_eq!(
+                listed(&patch),
+                [(Some("x".into()), Some("y".into()), 0), modified("z")]
+            );
+        }
+        // Only the names have them.
+        let patch = format!(
+            "diff --git src/x src/x\n--- a/src/x\n+++ b/src/x\n{HUNK}{}",
+            file("a/z", "a/z")
+        );
+        assert_eq!(listed(&patch), ["src/x", "z"].map(modified));
+        // `diff.mnemonicPrefix`.
+        assert_eq!(listed(&file("i/src/x", "w/src/x")), [modified("src/x")]);
+        assert_eq!(
+            listed("diff --git i/run.sh w/run.sh\nold mode 100644\nnew mode 100755\n"),
+            [(Some("run.sh".into()), Some("run.sh".into()), 0)]
+        );
+        // A file deleted, with the time after a space.
+        let patch = "--- config\n+++ /dev/null 1970-01-01 00:00:00 +0000\n@@ -1 +0,0 @@\n-old\n";
+        assert_eq!(listed(patch), [(Some("config".into()), None, 1)]);
+        // Without prefixes at all the patch needs `-p0`.
+        let patch = [file("a/x", "a/x"), file("src/y", "src/y")].concat();
+        assert_eq!(listed(&patch), ["a/x", "src/y"].map(modified));
+    }
+
+    #[test]
+    fn mail_without_a_git_header_keeps_its_unified_diff() {
+        let patch = "\
+From 1234 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] Edited mail
+
+--- before
++++ after
+@@ -1 +1 @@
+-old
++new
+";
+        let file = one(patch);
+        assert_eq!(file.new_path.as_deref(), Some("after"));
+        assert_eq!(file.apply("old\n").unwrap(), "new\n");
     }
 
     #[test]

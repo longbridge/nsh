@@ -809,7 +809,8 @@ scroll view, and the sticky cells draw and take the pointer after the other chil
 innermost first. A reveal leaves a fully visible target in place. When vertical scrolling is needed, it centers
 the target in the viewport, clamped to the content limits, keeping it away from app overlays at the edges.
 Horizontal reveals and targets too large to center retain the core's reveal margin (16 points, capped at a
-quarter of the viewport) and favor the target's start when it does not fit.
+quarter of the viewport, and at half of what a target that fits leaves free) and favor the target's start when it
+does not fit.
 Paging and endpoint keys act on the innermost Scroll around focus, or around the search point
 when a plain-text match holds it. With neither in a Scroll, they use the first Scroll in the active focus scope.
 Paging moves focus to the visible control nearest its old relative row in the viewport (relative column
@@ -1157,7 +1158,8 @@ covering views. Removed text endpoints clear the selection through the shared mo
 ## Syntax highlighting
 
 The terminal runtime enables `nsh-base`'s built-in highlighting, as the desktop backends do.
-Editor, DiffView and TextView code blocks draw their language token colors at the terminal's color depth in both appearances.
+A token's color is a run's color like any other, so Editor, DiffView and TextView code blocks draw it as its meaning in both appearances:
+a saturated one is the terminal's accent of its hue, at every color depth. Tokens whose colors share a hue band look the same.
 
 ## Text fields
 
@@ -1275,7 +1277,7 @@ permit clipboard writes; `nsh test` uses memory and never writes to the machine'
 | Input-method composition | Terminal emulator composition, committed text delivered to the field |
 | Input accessories (`InputAccessoryView`) | Left unmounted, as on the desktops: no software keyboard to show them over |
 | Clipboard | OSC 52 writes, desktop reads when available and an in-process copy |
-| Syntax highlighting | The built-in Editor, DiffView and TextView token colors |
+| Syntax highlighting | The built-in Editor, DiffView and TextView tokens, their colors read as meanings like any text's |
 | Inline attachments, mentions and inline math | Measured child content placed in whole Cells, wrapping with the surrounding text |
 | Font size, family, line height and letter spacing | Terminal font, display width and one row per line; imported fonts load from adjacent `assets/` or the development server |
 | Blur, materials, filters, backdrop effects, 3D transforms and blend modes | Left out |

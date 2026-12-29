@@ -13,7 +13,7 @@ Every tag is a component in scope (`native-pipeline.md`): the primitives `View`,
 | `<Canvas draw>` | `CanvasView` (drawRect replay) | see [canvas.md](canvas.md) |
 | `<Shader source>` | `NshView` + a sublayer with the rendered frame | a WGSL `shade(uv)` drawn under the children; `uniforms`, `paused`; see [shaders.md](shaders.md) |
 | `<List each>` | UIScrollView + recycled cells | see [scrolling-and-lists.md](scrolling-and-lists.md) |
-| `<Input>` | UITextField / UITextView in a container | `value` / `defaultValue` / `onChange` (`{ value }`) / `onSubmit` / `onFocus` / `onBlur`, `placeholder` (its color: the `placeholderColor` style key, `placeholder:text-*`), `masked`, `keyboardType` (React Native's values: `number-pad` digits only, `decimal-pad`, `numeric` = iOS's decimal pad / Android's signed decimal, `numbers-and-punctuation` = iOS's numbers and punctuation / Android's signed decimal; Android's decimal types take `.` or the locale's own decimal separator (`,` in pt-BR) as the one decimal point, `NumberKeys`, `email-address`, `phone-pad`, `url`), `ios={{ keyboardAppearance }}` (`default` / `light` / `dark`; Android's keyboards follow the system theme), `returnKeyType`, `autoCapitalize`, `autoCorrect`, `multiline`, `maxLength`, `readonly`, `autoFocus`, `selectTextOnFocus` (decided natively as the focus arrives: a plain focusing click selects once the platform's own click tracking ends, keeping a drag's, a Shift-click's or a double click's selection), the `selectionColor` style key (`selection:bg-*`), `submitBehavior` (`submit` / `blurAndSubmit` / `newline`, resolved with `multiline` by `InputConfig::submit()`, which is all platforms read; a multiline input that submits takes no line break from return, but does from Shift / Option / Alt+Return on hardware keyboards, and a return that commits an IME composition never submits), `selectedRange` + `onSelectionChange` (UTF-16 `start` / `end`), `onCaretMove` (where the caret is: `bounds` in the input, `pageBounds` in the root view; "Caret" below), `onPaste` + `pasteBehavior` (what was pasted, and whether the input inserts its text; "Paste" below), `onKeyPress` (`key`: the text, `Backspace`, `Enter`), `onCompositionChange` (`composing`, `text`: an input method's composition as it starts, changes and ends, its end after the `onChange` of the committed text; each platform tracks the composition natively and holds a `value` the app sets during one until it ends, since setting the text would end it and commit the text being composed), `autoComplete` (autofill; `ios={{ textContentType }}` for iOS's names), `caret` (`false` hides the caret), `onContentSizeChange` (the value's size, for growing inputs: reported by the core after any layout that follows a change of the text or the content width, one empty line's for an empty input though it is sized by its placeholder); ref `setSelection(start, end)`, `insertText(text)`, `commitComposition()` (ends the composition as the user's commit would, so a value held for its end applies now: iOS sets the held value, which ends the marked text, or unmarks it and counts UIKit's change callback that finds the known text as no edit; Android drops the composing spans and restarts the input; macOS unmarks after `discardMarkedText`; the web sets the held value or blurs and refocuses the field unreported; Windows `CPS_COMPLETE`, or `CPS_CANCEL` with a held value, which then replaces it; Linux resets the input method and sets a held value) |
+| `<Input>` | UITextField / UITextView in a container | `value` / `defaultValue` / `onChange` (`{ value }`) / `onSubmit` / `onFocus` / `onBlur`, `placeholder` (its color: the `placeholderColor` style key, `placeholder:text-*`), `masked`, `keyboardType` (React Native's values: `number-pad` digits only, `decimal-pad`, `numeric` = iOS's decimal pad / Android's signed decimal, `numbers-and-punctuation` = iOS's numbers and punctuation / Android's signed decimal; Android's decimal types take `.` or the locale's own decimal separator (`,` in pt-BR) as the one decimal point, `NumberKeys`, `email-address`, `phone-pad`, `url`), `ios={{ keyboardAppearance }}` (`default` / `light` / `dark`; Android's keyboards follow the system theme), `returnKeyType`, `autoCapitalize`, `autoCorrect`, `spellCheck` (spelling underlines and suggestions; unset follows `autoCorrect` on Android, Windows, the web and macOS multiline fields, is the system's choice on iOS (no underlines while `autoCorrect` is off), and keeps AppKit's own state on macOS single-line fields; Linux ignores it and draws no underline; passwords and read-only Windows fields never check), `multiline`, `maxLength`, `readonly`, `autoFocus`, `selectTextOnFocus` (decided natively as the focus arrives: a plain focusing click selects once the platform's own click tracking ends, keeping a drag's, a Shift-click's or a double click's selection), the `selectionColor` style key (`selection:bg-*`), `submitBehavior` (`submit` / `blurAndSubmit` / `newline`, resolved with `multiline` by `InputConfig::submit()`, which is all platforms read; a multiline input that submits takes no line break from return, but does from Shift / Option / Alt+Return on hardware keyboards, and a return that commits an IME composition never submits), `selectedRange` + `onSelectionChange` (UTF-16 `start` / `end`), `onCaretMove` (where the caret is: `bounds` in the input, `pageBounds` in the root view; "Caret" below), `onPaste` + `pasteBehavior` (what was pasted, and whether the input inserts its text; "Paste" below), `onKeyPress` (`key`: the text, `Backspace`, `Enter`), `onCompositionChange` (`composing`, `text`: an input method's composition as it starts, changes and ends, its end after the `onChange` of the committed text; each platform tracks the composition natively and holds a `value` the app sets during one until it ends, since setting the text would end it and commit the text being composed), `autoComplete` (autofill; `ios={{ textContentType }}` for iOS's names), `caret` (`false` hides the caret), `onContentSizeChange` (the value's size, for growing inputs: reported by the core after any layout that follows a change of the text or the content width, one empty line's for an empty input though it is sized by its placeholder); ref `setSelection(start, end)`, `insertText(text)`, `commitComposition()` (ends the composition as the user's commit would, so a value held for its end applies now: iOS sets the held value, which ends the marked text, or unmarks it and counts UIKit's change callback that finds the known text as no edit; Android drops the composing spans and restarts the input; macOS unmarks after `discardMarkedText`; the web sets the held value or blurs and refocuses the field unreported; Windows `CPS_COMPLETE`, or `CPS_CANCEL` with a held value, which then replaces it; Linux resets the input method and sets a held value) |
 | `<NavStack>` / `<NavPage>` | UINavigationController | `createNavStack(routes)`: `push` / `pop` / `popToRoot` / `replace` / `setRoutes` / `remove`; pages keep their state while stacked; on iOS and Android the system header (content below the header UIKit shows: the platform measures it, `Core::set_screen_header`; `title`, `headerLeft` / `headerRight` / `headerTitle` elements, `headerTransparent`, `headerVisible`, `headerBackVisible`, `headerLargeTitle`, `headerBackTitle`, colors from `headerStyle` / `headerClass`, in Rust `header_style_with(|s| ..)`: typed styles in `headerClass`'s place); on the desktops and the web the page's `header` slot (the app's element, which the core places at the top of the page, full width, with the content below it; NSH draws nothing else there); swipe back (`popOnSwipe`: the interactive gesture only); `statusBar` (below); `popOnBack={false}` keeps the user on a page (no swipe; the back buttons and keys send `onBackPress` instead of popping); `onBackPress` is sent on every back press while the app listens; `onDismiss` after the user popped it |
 | `<SplitView>` | UISplitViewController | `nsh/base`'s, a Rust component: `sidebar`, `content` (optional: three columns), `detail` slots, each a `NavStack`; `columnVisibility` (`"automatic"` / `"all"` / `"doubleColumn"` / `"detailOnly"`) with `onColumnVisibilityChange({ columnVisibility })`, controlled (what the user shows and the app does not take is shown again, `automatic` aside). On iOS and Mac Catalyst a native component (`SPLIT_VIEW_COMPONENT`) whose columns are the stacks' `UINavigationController`s, collapsed into one compact stack of their pages where the window is horizontally compact; elsewhere a dock area (the sidebar its left dock) of fixed widths, one column at a time where the window is horizontally compact (`horizontalSizeClass()`); see [dock.md](dock.md) "SplitView" |
 | `<Dialog>` | presented UIViewController | `open` (default true), `animation`, `onOpen`, `onClose`, `onCancel` (every close attempt), `onOpenChange({ open, reason })` (`"cancel"` / `"backdropPress"` / `"swipe"`); `autoFocus` (default true: on the desktops and the web the core gives an opening dialog's first control the focus; `false` focuses none, Tab moves in); `closeOnEscape` / `closeOnBackdropPress` / `closeOnSwipe` (default true; iOS sheets swipe away, Escape and Android back close natively, then `onCancel` + `onOpenChange({ open: false, reason })` + `onClose`; on iOS, a dismissal by other code (AVKit's close button of a video filling it) is reported as Escape's, `"cancel"`, from `ModalController`'s `viewDidDisappear:`; the renderer keeps a removed dialog's `onClose` until the platform reports it, `dom.rs` `dismissed`); `class` / `style` style the popup (the view holding the children), `backdropClass` / `backdropStyle` add a backdrop part behind it (none otherwise) whose presses are close attempts; `presentation` (iOS: `fullScreen` over a clear background, `pageSheet` / `formSheet` keep the system's sheet background; ignored on Android, the desktops and the web, where a dialog is a transparent layer over the whole window); `detents` / `detent` / `defaultDetent` / `grabber` / `largestUndimmedDetent` / `onDetentChange({ detent })` (iOS sheets: the sheet presentation controller's detents and grabber, the core's `SheetDetent` that `Sheet` shares; ignored elsewhere, where `Sheet` is the app's sheet); a `NavStack` inside a dialog is the dialog controller's child navigation controller; `statusBar` (below); `ios={{ supportedOrientations }}`, `android={{ statusBarTranslucent }}` (otherwise the content starts below the status bar) |
@@ -74,7 +74,11 @@ holding a JS function (`HostInput::callback`) asked once per drag with `Callback
 source is its JSON (`HostInput::json`), carried in `EventPayload::Drag`. `dragPreview` is an overlay the core makes
 inside the source, as for `tooltip`, hidden until the drag (`OverlayProp::DragPreview`, which Rust's `drag_preview`
 sets on its own overlay). Destinations are hit tested from the last layout on every move and every ~16 ms tick, which
-also steps the scroll view or list near whose edge the pointer is.
+also steps the scroll view or list near whose edge the pointer is. Both skip what the views around it clip under the
+pointer (`Core::shows_at`): each clip counts where it is drawn, translations and sticky pinning included, and not at all
+where the core cannot tell (a scale, a rotation, an animated value, a mirrored list's rows). While a drag goes on, the
+core binds Escape in its window with every combination of modifiers, over the app's, the views' and the overlays'
+bindings.
 
 ## WebView downloads
 
@@ -157,7 +161,7 @@ Some callbacks are questions the system wants answered on the spot (may this
 text change, may the back button pop, may the sheet close, may this gesture begin, may the web view navigate): they are
 answered natively from props mounted beforehand, never by asking JS (blocking the main thread drops frames, can deadlock
 and reorders fast input). Events tell JS afterwards. Existing answers: input `maxLength` (`shouldChangeCharactersIn`,
-`InputFilter`), `submitBehavior` (`textFieldShouldReturn`, `textView:shouldChangeTextInRange:`, Android's `OnEditorActionListener` and input connection, AppKit's `doCommandBySelector:`), `popOnSwipe` / `popOnBack` (`gestureRecognizerShouldBegin`,
+`InputFilter`), `submitBehavior` (`textFieldShouldReturn`, `textView:shouldChangeTextInRange:`, Android's `OnEditorActionListener`, AppKit's `doCommandBySelector:`), `popOnSwipe` / `popOnBack` (`gestureRecognizerShouldBegin`,
 `navigationBar:shouldPopItem:`, Android `wantsBack()`: the `OnBackInvokedCallback` registration, or, where the window dispatches the back key instead (below 13, `enableOnBackInvokedCallback` off), taking the key in `NshView`'s unhandled key listener, before the activity's `onBackPressed`), `closeOnEscape` / `closeOnBackdropPress` / `closeOnSwipe`
 (`presentationControllerShouldDismiss`, the dialog's back; on Android also a keyboard's Escape that nothing in the
 dialog's window took, `ModalHost`'s `onKeyDown`), `pan` / `pinch` / `hitSlop` / the `pointerEvents` style /
@@ -242,12 +246,19 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   when no scroll view (nor a multiline field on Windows / GPUI, nor a hosted widget scrolling itself on Linux / macOS)
   is nearer or is the listener itself, and, when its `panActivation` names one axis (`PanActivation::axis`), the
   wheel goes along that axis or Ctrl is held (`input::wheel_along`); otherwise the scroll views around it take it. A listening scroll view, or a listener around one, only observes. One scroll
-  stays where it went, as a scroll view's does (`input::WheelLatch`, every backend's `wheel_event`): a view that took
-  it keeps the rest of it wherever the pointer goes, a trackpad gesture from its first move through the system's
-  momentum (macOS, GPUI), steps while they keep coming (`WHEEL_LATCH`; mouse notches along their axis, a touchpad's
-  whichever way they turn; Linux until the touchpad scroll stops); and a scroll a scroll view has started is not
-  taken over by a listener that comes under the pointer meanwhile, which only observes it. There is no
-  `preventDefault`: events reach JS after the fact, so the rule is what is mounted, as with `onContextMenu`. Linux
+  stays where it went, as a scroll view's does (`input::WheelLatch`, every backend's `wheel_event`): the view that
+  hears its first move, whether it takes the scroll or observes it, hears the rest of it whatever moves under the
+  pointer (rows of the list it scrolls), a trackpad gesture through the system's momentum (macOS, GPUI), steps while
+  they keep coming (`WHEEL_LATCH`; mouse notches along their axis, a touchpad's whichever way they turn; Linux until
+  the touchpad scroll stops). On macOS, Windows and Linux, and within a GPUI surface, a mouse notch at least 10 points
+  from the first starts a new scroll under the pointer. Call `WheelLatch::retarget` before routing the notch and
+  release the scroll view latch too. Smaller movements keep the target. Touchpad gestures including momentum and
+  precise steps keep it wherever the pointer goes, as do consecutive notches on the web. A scroll a scroll view has
+  started is not taken over by a listener that comes under the pointer meanwhile, which observes it only if no view
+  heard it before. Steps nothing scrolls by go to the listener under the pointer, one by one, until one takes them. A
+  view that leaves the tree hears no more of the scroll, though a removal animation still shows it
+  (`WheelLatch::removed`), and the next one found observes the rest. There is no `preventDefault`: events reach JS
+  after the fact, so the rule is what is mounted, as with `onContextMenu`. Linux
   `scroll_event`, macOS `scroll_event` (momentum included; a gesture going on still ends), Windows `input::wheel`
   (`WM_MOUSEWHEEL` notches as lines of 16 points), GPUI `events.rs` (GPUI's `ScrollDelta` unit), the web `nsh.js`
   `wheelEvent` (`DOM_DELTA_PAGE` as points of the viewport's height), Android `Mounter.wheel` (a mouse's `ACTION_SCROLL`
@@ -409,16 +420,23 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   platform reports the span's node `FOCUSED` (`set_states`, so `focus:` and `focus-within` follow) and `Focus` /
   `Blur`, and Return presses it (`PressDown` / `PressUp` / `Press` to the span, as a click on its characters). The
   headless driver walks links (`Screen::tab_stops`), the TUI, the web (`linkStops`, the browser's ring on the link's
-  elements) and Android too (`Mounter.moveFocus`: the text has Android's focus and `TextBox.focusedLink` is the link,
-  drawn in the highlight color as Android's own texts draw theirs); macOS, Windows, Linux and GPUI follow in a later
-  change, drawing their focus cue over the link's rects.
+  elements), Android (`Mounter.moveFocus`: the text has Android's focus and `TextBox.focusedLink` is the link, drawn in
+  the highlight color as Android's own texts draw theirs) and Windows (`keyboard::focus_link`: `Keyboard` holds the
+  owning text view and link node, `DrawnText::focused_link` paints a rounded accent focus ring over the link's trimmed
+  line rects, and UI Automation exposes the link's keyboard-focusable and focused state); macOS, Linux and GPUI follow
+  in a later change, drawing their focus cue over the link's rects.
   A ref's `focus()` on a stop moves the keyboard focus to it as Tab does (`focus:`, `onFocus`; a popup gives it back to
   its trigger), and `blur()` takes it off: `Command::Focus` / `Blur` reach the platforms for any view, and AppKit makes
   the view first responder (`input::focus_control`, past a field that edits), the browser focuses the element with
   `focusVisible` and treats it as keyboard focus whatever its heuristics say after a click (`focusPressable`), the
   headless driver moves its focus (`focus_calls`); on a view that is not a stop it does nothing. A `blur()` takes the
   focus off its own view only: on a view without the focus it leaves an input editing elsewhere alone; only the
-  root's (`dismiss_keyboard`) ends any editing. Linux grabs the
+  root's (`dismiss_keyboard`) ends any editing. On macOS a web view has the focus while its page does
+  (`native::focused_web`), so its `blur()` takes the keyboard back from the page, and its `focus()` makes the
+  `WKWebView` the first responder (`input::focus_page`; `focusable={false}` keeps it out): one asked for before the
+  `WKWebView` is made waits for it, unless a later `focus()`, `blur()` or `dismiss_keyboard`, or the user, moves the focus first (`native::WaitingFocus`). A page that takes the
+  keyboard by itself, as from a click, is a focus of its web view too, which `focus-within`, `onFocusIn` and `onFocusOut` around it hear: the
+  `WKWebView`s are of a subclass that reports it (`native::web_view_class`). Linux grabs the
   stop's widget (`key_focus::focus`), Android requests the native focus on a managed stop
   (`Mounter.focusManaged`, focusable in touch mode for that session), and keeps a request for a view not shown yet (a
   page in the batch that pushes it or under its transition shader, a dialog's content before its window shows) until
@@ -463,7 +481,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (`MountItem::Overflow`, in the view's coordinates, from the layout frames and the descendants' `hitSlop`, only
   when it changes; clipping views, scroll views, lists and stacks have none). When a view is made after layout
   (a paced list row, culled content or a command for it) or reclaimed, the same batch updates the hit areas of its
-  ancestors, as it does when hit slop changes without layout (`Core::flush_overflow`). A child's slop reaching out of its parent
+  ancestors, as it does when hit slop changes without layout, or a relayout boundary laid out on its own covers another
+  area (`Core::flush_overflow`). A child's slop reaching out of its parent
   so takes touches through every view around it that does not clip; siblings keep their order (the topmost first). `NshView`'s `hitTest` looks in its subviews when the point is outside its
   bounds (and hit slop) but in that area, and never returns the view itself there; Android's `Box` delivers the touch
   (and the rest of the gesture) to the child whose area holds it, which passes it on to its children only, and the touch
@@ -521,7 +540,15 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   finger's path, so it would take a 1.5:1 diagonal before the gate saw 10 points sideways. Android: the root's
   `TouchTracker` decides on each move before the views below see it and, on activation, blocks the `ScrollBox`es
   around (`gateBlocked`) and disallows their
-  interception; a scroll view that intercepts first (past its touch slop) wins as before. The gated `Box` takes the
+  interception; a scroll view that intercepts first (past its touch slop) wins as before, and one inside a non-edge
+  pan that can still move for the drag along the pan's axis (`TouchTracker.innerScrollTakes`) wins too when one quick
+  move passes its slop and the pan's offset together: the gate fails. An edge pan goes before the scroll views inside:
+  from a finger down at its edge until the gate decides, those that scroll along its axis wait (`ScrollBox.gateWaits`),
+  then scroll the whole drag if it fails, and come to rest if it activates (a page caught turning); a second finger ends
+  the wait. The tracker decides an edge pan also when nothing on the finger's path listens to touches (a drawer with
+  only `onPanStart`); without an edge, such a view's pan is left to `Box.panStarts`, after the scroll views inside. A
+  scroll view inside that the activation blocks also gives up the touch it claimed on the down (`ScrollBox.letGo`), or
+  the gated `Box` could not intercept the drag for its own pan. The gated `Box` takes the
   touches that go down on it, so a scroll view it lies over (a sibling under it) never gets them, and hands a tap
   (no activation, within the touch slop) to the nearest pressable `Box` around it. Web: `nsh.js` defers its
   drag scrolling while the gate is undecided. The activation travels with the touches (`TouchEvent::activated`; the
@@ -562,8 +589,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `accessibilityLevel` (`aria-level`: a heading's level, a tree item's depth). Per platform: macOS a toggle is
   `AXCheckBox` / `AXToggle` with its pressed value, `region` / `navigation` are `AXGroup` with WebKit's landmark
   subroles, a tree is a list of static-text items (as options: AppKit's outline rows need its rows and columns) with
-  their disclosure level, `current` and a heading's level are not exposed (AppKit has no attribute for the first, and a
-  heading's value is its text, which VoiceOver reads), `invalid` is WebKit's `AXInvalid` attribute, which the view
+  their disclosure level, a heading's level is its value, a number, as WebKit's and Chromium's are, and its text
+  then its label (without a level its text is its value, as static text's), `current` is not exposed
+  (AppKit has no attribute for it), `invalid` is WebKit's `AXInvalid` attribute, which the view
   answers itself (`view.rs`); iOS a pressed toggle carries the selected trait (UIKit's toggle
   trait is iOS 17's), mixed, `current` and `invalid` are spoken in the value (an input's `invalid` in the hint, its value
   being its text: with VoiceOver's hints turned off it is not spoken), `group` / `region` / `navigation` / `tree` /
@@ -618,10 +646,12 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   are in the language of the app's text, as NSH's menus on the desktops are (`i18n::text_locale`): the core sends
   `Command::TextLocale` on the root of those surfaces when it changes, and the words of mounted views follow it the
   next time a screen reader reads them.
-  The `increment` / `decrement` actions make an element adjustable whatever its
+  On iOS and Android, the `increment` / `decrement` actions make an element adjustable whatever its
   role: iOS adds the adjustable trait to the traits of its role (`native_view.rs` `traits`), so VoiceOver's swipe up /
-  down performs them (an `image`, `Plot`'s role, stays an image), Android offers scroll forward / backward, Windows
-  makes its range value writable.
+  down performs them (an `image`, `Plot`'s role, stays an image), and Android offers scroll forward / backward.
+  On Windows, either action makes the UI Automation range writable. Screen readers use `RangeValue.SetValue`
+  to request one step in the given direction. The provider accepts changes up to `SmallChange` (one twentieth
+  of the range, allowing for rounding) and rejects larger jumps. The app chooses the actual step size.
 - **Frames**: `requestAnimationFrame` / `cancelAnimationFrame` follow the display (CADisplayLink / Choreographer).
 - **Back button** (`nsh/mobile`): `BackHandler.on("press", listener)` (returns the function that removes it; a
   listener added while a component renders goes with it, as `keymap.bind`'s bindings do), after modals, the top
@@ -829,7 +859,7 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   and the line rules applied, `onChangeText` reporting it, no key, and a step of the platform's undo history, which a
   new value is not. Linux: the editors' `delete-from-cursor` / `insert-at-cursor` signals (`GtkText`; inserting
   from outside an edit would clear its history) or one user action on the `GtkTextBuffer`; web: `execCommand("insertText")`;
-  Android: `Editable.replace` on the selection (filters such as `maxLength` apply); headless: at the end, as a paste; Windows and GPUI insert nothing yet and log a warning.
+  Android: `Editable.replace` on the selection (filters such as `maxLength` apply); Windows: the edit control's replacement of its selection, one step of its undo; headless: at the end, as a paste; GPUI inserts nothing yet and logs a warning.
   During an input method's composition Linux and the web insert nothing and log a warning. With `"insert"` the
   input has inserted the paste already, so an `insertText` from `onPaste` inserts it a second time. Where Paste is offered, it is offered for images and files too while
   the app listens. iOS: `Field` / `Area` override `paste:` (`system::pasted`: strings, `IMAGE_TYPES` data else
@@ -908,7 +938,8 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   against what the view draws: the box around its children with its padding and border, along an axis its style leaves
   `auto` (a wrapper its parent stretches); the element that takes a component's slot goes by its own box, whether a
   TSX or a Rust app passed it (`Core::content_anchor`: the slot's holder is that wrapper). The anchor's frame is
-  `Core::measure`'s (scroll offsets and zoom applied, transforms not), so the overlay follows it as it scrolls and moves:
+  where `Core::measure` places it, as large as the zoom of the scroll views around it shows it (scroll offsets and zoom
+  applied, transforms not), so the overlay follows it as it scrolls, zooms and moves:
   `place_overlays` places anchored overlays again at the end of every commit (after the lists and the scroll offsets
   the platform reported). `onPosition` reports where it went (`placement`, the frame as `bounds`, `available`:
   the room on that side, what a menu may grow to). An overlay whose max size along its side is the `available` it was

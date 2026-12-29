@@ -85,10 +85,14 @@ A crate can call the browser's own APIs through [wasm-bindgen](https://wasm-bind
 its `web-sys` and `js-sys` crates, behind `#[cfg(target_arch = "wasm32")]`: a WebSocket, `IndexedDB`, the
 clipboard, any Web API, and JS of the crate's own (`#[wasm_bindgen(inline_js = …)]`, `module = "/js/…"`). When the
 app's web runtime calls JS this way (including `JsValue` conversions), `nsh` runs the `wasm-bindgen` CLI on it and
-ships its glue and the crate's JS next to the runtime, in development and in published sites alike. The CLI's version is the one of the `wasm-bindgen`
-crate the runtime links, which `nsh` names: `cargo install wasm-bindgen-cli --version <version> --locked` installs it
-(`NSH_WASM_BINDGEN` names a CLI elsewhere than on `PATH`). A runtime that links wasm-bindgen and calls no JS through
-it (through a dependency's default features) builds as every other runtime does.
+ships its glue and the crate's JS next to the runtime, in development and in published sites alike.
+A runtime that links wasm-bindgen but makes no such calls needs no CLI.
+
+The CLI must match the version of the `wasm-bindgen` crate the runtime links. Set `NSH_WASM_BINDGEN` to use a
+specific executable. Otherwise `nsh` looks for a matching CLI on `PATH`. For 0.2.129, if none matches, `nsh`
+downloads the official build, checks its SHA-256 and caches it on macOS and Linux (x86-64 and Arm64) and
+Windows (x86-64). For other versions or hosts, or to build offline, install the matching CLI ahead of time
+with `cargo install wasm-bindgen-cli --version <version> --locked`.
 
 The crate names the APIs it uses as `web-sys` features, and pinning `wasm-bindgen` keeps its version, and so the
 CLI's, the same from build to build:
@@ -207,9 +211,9 @@ extra.
 
 Packaging links each app its own `nsh.<digest>.wasm`, holding the engine and the `nsh/base` components, standard
 modules and shaders the app's first screen imports. What the app's other screens import is downloaded in the
-background once the first screen shows. An app whose crates call [browser APIs from Rust](#browser-apis-from-rust)
-gets the whole runtime, its crates included, in its `nsh.<digest>.wasm`. Measured with `nsh package --target web`
-(MB = 10^6 bytes):
+background once the first screen shows. The runtime of an app whose crates call
+[browser APIs from Rust](#browser-apis-from-rust) is trimmed and split the same way, and also holds those crates.
+Measured with `nsh package --target web` (MB = 10^6 bytes):
 
 | App | Uses | `nsh.<digest>.wasm` | gzip | Brotli |
 |---|---|---|---|---|
@@ -274,7 +278,8 @@ At a path with several segments (`/sports/football`), the page loads its files f
 An app published for the web runs like a packaged native app: as a release, with the capabilities its `nsh.json` declares
 ([Sandbox and capabilities](./sandbox-and-capabilities.md)), a TSX app on the browser's JavaScript engine. When they restrict `network`, the page also carries a
 Content-Security-Policy `connect-src` with the declared hosts (and the page's own origin, and the origin of `--asset-url`), so the browser itself
-refuses requests and redirect hops to any other host. An error that keeps it from starting is shown on the page;
+refuses requests and redirect hops to any other host. When they list the hosts web views may show, its `frame-src`
+holds them to those hosts ([`webview`](./sandbox-and-capabilities.md#webview)). An error that keeps it from starting is shown on the page;
 later errors go to the browser's console.
 
 #### Under a strict content policy
@@ -510,7 +515,7 @@ The host looks each name up as it is in a table of its functions, as above, and 
 
 Events sent before the app runs, such as from `createHost` itself, are delivered in order as soon as it starts, so the app's top-level `host.on` listeners receive them. An event sent before a listener registers is not replayed to it: an app reads the state it starts with through a call (`host.call("user.info")`) and follows its changes through events.
 
-The host module runs in the app's page and shares its Content-Security-Policy: when the app's capabilities restrict `network`, the page's `connect-src` holds the page's origin, the origin of `--asset-url`, the hosts `capabilities.network` lists and the hosts `web.connect` lists. `web.connect` names the hosts the host module's own requests (`fetch`, `XMLHttpRequest`, `WebSocket`) reach, as patterns like those of `capabilities.network.hosts` (`api.example.com`, `*.example.com`, `"*"`), as `api.example.com` above; the app's own requests stay checked against its `capabilities`.
+The host module runs in the app's page and shares its Content-Security-Policy: when the app's capabilities restrict `network`, the page's `connect-src` holds the page's origin, the origin of `--asset-url`, the hosts `capabilities.network` lists and the hosts `web.connect` lists. `web.connect` names the hosts the host module's own requests (`fetch`, `XMLHttpRequest`, `WebSocket`) reach, as patterns like those of `capabilities.network.hosts` (`api.example.com`, `*.example.com`, `"*"`), as `api.example.com` above; the app's own requests stay checked against its `capabilities`. When the page has a `frame-src` for the app's [web views](./sandbox-and-capabilities.md#webview), a frame (`<iframe>`) the host module adds shows only the hosts `capabilities.webview` lists too.
 
 The module is copied as it is, so it imports other code by absolute URL. The app still needs its `host` [capability](./sandbox-and-capabilities.md) for each function it calls. `nsh run --target web` runs it on the development page, and `nsh test` runs the same module for every app its tests open, headless or in a browser (`--target web`), so the app and its host are tested together ([Testing](./testing-and-trace.md#the-pages-host)).
 
@@ -529,7 +534,7 @@ The page reports the rest of the environment, and keeps it current:
 |---|---|
 | Locale (`Intl`'s default) | `navigator.languages[0]` |
 | Time zone (`Date`'s local time, `Intl`'s default `timeZone`) | the browser's (`Intl.DateTimeFormat().resolvedOptions().timeZone`), daylight saving time included |
-| The layout direction (`rtl:` / `ltr:`) | `<html dir>` when set, else the locale's script |
+| The layout direction (`rtl:` / `ltr:`) | `<html dir>` when set, else [the language the app shows](./device-and-environment.md#right-to-left) |
 | `reduceMotion()` | `prefers-reduced-motion` |
 | `fontScale()` | the root element's font size / 16 px (the browser's text size setting) |
 | `pixelRatio()` | `devicePixelRatio` (it changes with zoom and screens) |
@@ -549,6 +554,40 @@ The page reports the rest of the environment, and keeps it current:
 - **Cookies** (and HTTP authentication) are sent to the page's own origin only (`credentials: "same-origin"`), and headers browsers forbid (`Cookie`, `User-Agent`, `Host`, ...) are dropped.
 - **Redirects** are followed by the browser. A redirected request that must not follow it fails: `redirect: "manual"` and `"error"`, and requests of an app whose capabilities restrict `network` (NSH checks every hop, and browsers do not reveal a redirect before following it).
 - **Request bodies** that are a `ReadableStream` are collected first and sent in one piece; response bodies stream as they arrive.
+
+## Web workers
+
+TSX code can start the browser's own `Worker`, for example to use SQLite with OPFS storage. `nsh` does not build
+workers. A worker named by `new URL("./worker.ts", import.meta.url)` is not in the published site, and the build warns
+about it. Bundle the worker into one JavaScript file first, with any bundler:
+
+```sh
+bun build worker.ts --target browser --outfile gen/worker.js
+```
+
+Then import that file with [`?url`](./images-and-assets.md#other-assets), which ships it with the app. Browsers
+start no worker from an `asset:/` URL, so read the file and start the worker from a `blob:` URL:
+
+```tsx
+import workerUrl from "./gen/worker.js?url";
+
+declare const Worker: any; // a browser global that NSH's types leave out
+
+async function startWorker() {
+  const code = await (await fetch(workerUrl)).text();
+  const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+  return new Worker(url, { type: "module" });
+}
+```
+
+- Only browsers have `Worker`. Check `platform.os === "web"` first in an app that also runs on other platforms.
+- A page with a [strict content policy](#under-a-strict-content-policy) needs `worker-src 'self' blob:`.
+- A worker cannot read the app's `asset:/` URLs, and relative URLs do not work in a worker started from a `blob:` URL.
+  When it needs a file of the app, such as a `.wasm` file, `fetch` the file in the app and post its bytes to the worker.
+- `nsh check` also checks the worker's source when it is in the app's directory. Declare the globals it uses there too
+  (`declare const self: any;`).
+
+If your server has a worker file of its own, name it by its path on the server: `new Worker("/worker.js")`.
 
 ## Split bundles
 
@@ -681,7 +720,7 @@ fn show_title(title: &str) {
 
 The browser decides these, and the web backend follows it:
 
-- **Web views of other sites**: `WebView` is an `<iframe>`. Inline HTML (`html`) gets everything: `onMessage`, `postMessage`, `injectJavaScript`, the injected scripts and load events (it runs with an origin of its own, apart from the page). A page of another site only gets `postMessage` and load events with the URL it was given: browsers hide its navigations, title, history and errors from the page around it, and `userAgent` cannot be set.
+- **Web views of other sites**: `WebView` is an `<iframe>`. Inline HTML (`html`) gets everything: `onMessage`, `postMessage`, `injectJavaScript`, the injected scripts and load events (it runs with an origin of its own, apart from the page). What the app posts is kept until the HTML has loaded (the last 1,000 messages), and reaches that HTML only, not a page of another site it went to. A page of another site only gets `postMessage` and load events with the URL it was given: browsers hide its navigations, title, history and errors from the page around it, and `userAgent` cannot be set.
 - **Videos with sound that start on their own**: `Video` is a `<video>` with every prop and event, but browsers only start a video with sound after a user gesture (muted videos play).
 - **Native components**: the page registers them by name with `player.registerComponent` ([Registering on the web](./native-components.md#registering-on-the-web-javascript)); a name it does not register leaves its view empty, with a warning in the console.
 - **Platform services**: reading the clipboard (`Clipboard.readText`, also `hasText`) needs a secure context (HTTPS) and may ask the user. Images do not report `onProgress`.

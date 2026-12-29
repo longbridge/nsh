@@ -66,7 +66,7 @@ use crate::{
         task::{Action, Task, act_after},
     },
     geometry::{Bounds, Point, Points, Size, point, px, rect},
-    keymap::{KeyBinding, Keystroke, When},
+    keymap::{Key as KeyName, KeyBinding, Keystroke, Modifiers, When},
     mount::MountItem,
     ops::{Op, OverlayProp},
     overlay::{
@@ -142,18 +142,23 @@ pub(super) struct CoreTooltip {
     content: Option<NodeId>,
 }
 
+/// The binding id of Escape, whatever modifiers are held, while a drag and
+/// drop goes on (`drag.rs`). Not an overlay's: matched in a table the end
+/// of the drag has since replaced, it cancels nothing else.
+pub(super) const DRAG_ESCAPE_BINDING: u32 = u32::MAX;
+
 /// The binding id of Escape while an overlay listens to `onCancel`, in the
 /// main window ([`crate::ROOT_ID`]): above any JS gives and any view's
 /// ([`crate::element::keys::FIRST_ID`] counts up). The other windows'
 /// count down from it by their root's id ([`escape_binding`]).
-pub(super) const ESCAPE_BINDING: u32 = u32::MAX;
+pub(super) const ESCAPE_BINDING: u32 = crate::keymap::OVERLAY_ESCAPE;
 
 /// The binding id of Escape in window `window` (its root node), derived
 /// from the window itself: a key the platform matched in a table since
 /// replaced still names the window it was pressed in. Node ids count up
 /// from [`crate::ROOT_ID`] and stay far below 2^31, and JS's binding ids
 /// are below [`crate::element::keys::FIRST_ID`] (2^31) while the views'
-/// count up from it, so these, counting down from `u32::MAX`, stay apart
+/// count up from it, so these, counting down from [`ESCAPE_BINDING`], stay apart
 /// from both (`Core::keymap` checks it in debug builds).
 pub(super) fn escape_binding(window: NodeId) -> u32 {
     debug_assert!(window >= crate::ROOT_ID);
@@ -2395,6 +2400,11 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             let _ = self.release(made.overlay);
+            // The commit has let go of released children already: what it
+            // reads next (names, texts) finds no released one in `id`.
+            if let Ok(key) = self.key(id) {
+                self.flush_detached_node(key);
+            }
             let mut made = made;
             made.overlay = content;
             self.overlay_state.tooltips.insert(id, made);
@@ -2426,7 +2436,9 @@ impl<M: TextEngine> Core<M> {
     /// the main window or one of the app's own open now. A window closed
     /// since the key was matched is none: the id is no binding any more.
     pub(super) fn escape_window(&self, binding: u32) -> Option<NodeId> {
-        let window = (ESCAPE_BINDING - binding).checked_add(crate::ROOT_ID)?;
+        let window = ESCAPE_BINDING
+            .checked_sub(binding)?
+            .checked_add(crate::ROOT_ID)?;
         (window == crate::ROOT_ID || self.window_ids.values().any(|(root, _)| *root == window))
             .then_some(window)
     }
@@ -2435,38 +2447,60 @@ impl<M: TextEngine> Core<M> {
     /// listens to `onCancel`: it fires only for a key pressed there, as a
     /// view's binding of its window does. Hints bind no key, as the
     /// desktops' tooltips take none: Escape does with one shown what it
-    /// does without it.
+    /// does without it. Last, over those, the bindings of a drag and drop
+    /// going on ([`Self::drag_key_bindings`]).
     pub(super) fn overlay_key_bindings(&self) -> Vec<KeyBinding> {
-        let Ok(escape) = Keystroke::parse_with("escape", false) else {
-            return Vec::new();
+        let escape = Keystroke {
+            modifiers: Modifiers::default(),
+            key: KeyName::Escape,
         };
-        // A drag and drop going on is cancelled by Escape in its window
-        // (`drag.rs`), as a popup there is.
-        let dragging = self
-            .drag
-            .escape_window()
-            .filter(|w| !self.overlay_state.cancel.contains(w));
         self.overlay_state
             .cancel
             .iter()
-            .copied()
-            .chain(dragging)
-            .filter_map(|window| {
-                // The focused content takes Escape itself: no binding above
-                // it in its window.
-                if self.overlay_state.escape_to_focus == Some(window) {
-                    return None;
-                }
-                let binding = KeyBinding::new(escape_binding(window), escape, When::Always, false);
-                // Without windows of the app's own there is one window,
-                // whatever the platform names it.
-                Some(if self.window_ids.is_empty() {
-                    binding
-                } else {
-                    binding.in_window(window)
+            // The focused content takes Escape itself: no binding above it
+            // in its window.
+            .filter(|&&window| self.overlay_state.escape_to_focus != Some(window))
+            .map(|&window| self.escape_in(window, escape_binding(window), escape))
+            .chain(self.drag_key_bindings())
+            .collect()
+    }
+
+    /// Escape in the window of the drag and drop going on (`drag.rs`),
+    /// alone and with every combination of modifiers: a user holds them to
+    /// say what a drag does (Ctrl or Option to copy, Shift or Command to
+    /// move), and Escape cancels it all the same.
+    fn drag_key_bindings(&self) -> impl Iterator<Item = KeyBinding> + '_ {
+        self.drag
+            .escape_window()
+            .into_iter()
+            .flat_map(move |window| {
+                (0..16u8).map(move |held| {
+                    let keystroke = Keystroke {
+                        modifiers: Modifiers {
+                            ctrl: held & 1 != 0,
+                            alt: held & 2 != 0,
+                            shift: held & 4 != 0,
+                            cmd: held & 8 != 0,
+                            alt_graph: false,
+                        },
+                        key: KeyName::Escape,
+                    };
+                    self.escape_in(window, DRAG_ESCAPE_BINDING, keystroke)
                 })
             })
-            .collect()
+    }
+
+    /// Binding `id` of `keystroke` (Escape) pressed in `window`, in a text
+    /// input too.
+    fn escape_in(&self, window: NodeId, id: u32, keystroke: Keystroke) -> KeyBinding {
+        let binding = KeyBinding::new(id, keystroke, When::Always, false);
+        // Without windows of the app's own there is one window, whatever
+        // the platform names it.
+        if self.window_ids.is_empty() {
+            binding
+        } else {
+            binding.in_window(window)
+        }
     }
 
     /// The window (root node) whose top shown overlay listening to
@@ -3059,33 +3093,16 @@ impl<M: TextEngine> Core<M> {
                 },
             }),
             OverlayAnchor::Bounds(bounds) => Some(bounds),
-            OverlayAnchor::Node(id) => self.measure(id).map(|m| Bounds {
-                origin: m.page,
-                size: m.frame.size,
-            }),
+            OverlayAnchor::Node(id) => self.shown_bounds(id),
             OverlayAnchor::Content(id) => self.content_bounds(self.content_anchor(id)),
             OverlayAnchor::Beside { node, edges } => {
-                match (self.measure(node), self.measure(edges)) {
+                match (self.shown_bounds(node), self.shown_bounds(edges)) {
                     (Some(n), Some(e)) => Some(if config.placement.is_horizontal() {
-                        rect(
-                            e.page.x.0,
-                            n.page.y.0,
-                            e.frame.size.width.0,
-                            n.frame.size.height.0,
-                        )
+                        rect(e.origin.x.0, n.origin.y.0, e.size.width.0, n.size.height.0)
                     } else {
-                        rect(
-                            n.page.x.0,
-                            e.page.y.0,
-                            n.frame.size.width.0,
-                            e.frame.size.height.0,
-                        )
+                        rect(n.origin.x.0, e.origin.y.0, n.size.width.0, e.size.height.0)
                     }),
-                    (Some(n), None) => Some(Bounds {
-                        origin: n.page,
-                        size: n.frame.size,
-                    }),
-                    _ => None,
+                    (n, _) => n,
                 }
             }
         };
@@ -3716,37 +3733,41 @@ impl<M: TextEngine> Core<M> {
         size: Size<Points>,
     ) -> Option<Bounds<Points>> {
         let cover = config.cover?;
-        let inner = self.measure(cover)?;
+        let inner = self.key(cover).ok()?;
+        let (shown, _) = self.shown(inner)?;
         // Its frame in its parent: a scroll moves the parent's content,
         // not this; a row inserted before it does. Its size too: placed
         // while the overlay's own frame is out, the view still has its
         // former one (its frame comes out after), and the end of the
         // commit, which places the overlay again, must not keep that.
-        let place = inner.frame;
+        let place = self.nodes[inner as usize].frame;
         if let Some((at, kept, was)) = self.overlay(key)?.covered
             && kept == size
             && was == place
         {
             return Some(at);
         }
-        let id = self.nodes[key as usize].id;
-        let outer = self.measure(id)?;
+        let (outer, _) = self.shown(key)?;
         let at = Bounds {
-            origin: point(inner.page.x - outer.page.x, inner.page.y - outer.page.y),
-            size: inner.frame.size,
+            origin: point(
+                shown.origin.x - outer.origin.x,
+                shown.origin.y - outer.origin.y,
+            ),
+            size: shown.size,
         };
         self.overlay_mut(key)?.covered = Some((at, size, place));
         Some(at)
     }
 
-    /// The box around what view `id` draws in its root view: around its
+    /// The box around what view `id` draws in its root view, as large as
+    /// it shows there ([`Self::shown_bounds`]): around its
     /// children's frames, or its own while it has none (laid out ones only).
     /// Only along an axis its style leaves the size `auto` (a wrapper its
     /// parent stretches): along one it sets (a trigger 28 points tall with
     /// its label centered), its own box is what shows.
     fn content_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
-        let own = self.measure(id)?;
         let key = self.key(id).ok()?;
+        let (own, zoom) = self.shown(key)?;
         let mut out: Option<(f32, f32, f32, f32)> = None;
         let count = self.nodes[key as usize].children.len();
         for i in 0..count {
@@ -3758,11 +3779,11 @@ impl<M: TextEngine> Core<M> {
             if n.is_overlay() || n.layout.is_none() {
                 continue;
             }
-            let Some(m) = self.measure(n.id) else {
+            let Some((shown, _)) = self.shown(c) else {
                 continue;
             };
-            let (x0, y0) = (m.page.x.0, m.page.y.0);
-            let (x1, y1) = (x0 + m.frame.size.width.0, y0 + m.frame.size.height.0);
+            let (x0, y0) = (shown.origin.x.0, shown.origin.y.0);
+            let (x1, y1) = (shown.right().0, shown.bottom().0);
             out = Some(match out {
                 None => (x0, y0, x1, y1),
                 Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
@@ -3773,33 +3794,29 @@ impl<M: TextEngine> Core<M> {
             // around them (a trigger draws those too), within its frame.
             Some((x0, y0, x1, y1)) => {
                 let l = self.rounded_layout(self.nodes[key as usize].layout?);
-                let (left, top) = (own.page.x.0, own.page.y.0);
-                let (right, bottom) =
-                    (left + own.frame.size.width.0, top + own.frame.size.height.0);
+                let (left, top) = (own.origin.x.0, own.origin.y.0);
+                let (right, bottom) = (own.right().0, own.bottom().0);
                 let size = self.layout.style(self.nodes[key as usize].layout?).size;
                 let auto = taffy::Dimension::auto();
                 let (x0, x1) = if size.width == auto {
                     (
-                        (x0 - l.padding.left - l.border.left).max(left),
-                        (x1 + l.padding.right + l.border.right).min(right),
+                        (x0 - (l.padding.left + l.border.left) * zoom).max(left),
+                        (x1 + (l.padding.right + l.border.right) * zoom).min(right),
                     )
                 } else {
                     (left, right)
                 };
                 let (y0, y1) = if size.height == auto {
                     (
-                        (y0 - l.padding.top - l.border.top).max(top),
-                        (y1 + l.padding.bottom + l.border.bottom).min(bottom),
+                        (y0 - (l.padding.top + l.border.top) * zoom).max(top),
+                        (y1 + (l.padding.bottom + l.border.bottom) * zoom).min(bottom),
                     )
                 } else {
                     (top, bottom)
                 };
                 rect(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
             }
-            None => Bounds {
-                origin: own.page,
-                size: own.frame.size,
-            },
+            None => own,
         })
     }
 

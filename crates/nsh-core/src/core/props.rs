@@ -244,6 +244,18 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether node `key` is a web view and `url` a `javascript:` address,
+    /// which is then reported as refused.
+    fn is_script_page(&mut self, key: Key, url: &str) -> bool {
+        let node = &self.nodes[key as usize];
+        let (id, kind) = (node.id, node.kind);
+        let script = kind == Kind::WebView && crate::access::is_script_address(url);
+        if script {
+            self.report_access_denied(id, SCRIPT_ADDRESS.into());
+        }
+        script
+    }
+
     /// `prop` with what the app may not reach removed: a refused image,
     /// video or web view source shows nothing and fails (`onError` with
     /// `code` `ERR_ACCESS_DENIED`).
@@ -260,6 +272,16 @@ impl<M: TextEngine> Core<M> {
                         Prop::Native(NativeProp::AllowNavigation(None))
                     }
                 }
+            }
+            // Whatever the app may reach: such an address is no page, and an
+            // app without capabilities is not checked below.
+            Prop::Native(NativeProp::Src(Some(url))) if self.is_script_page(key, &url) => {
+                Prop::Native(NativeProp::Src(None))
+            }
+            Prop::Native(NativeProp::Source(crate::WebSource::Uri(url)))
+                if self.is_script_page(key, &url) =>
+            {
+                Prop::Native(NativeProp::Source(crate::WebSource::None))
             }
             prop => prop,
         };
@@ -456,6 +478,34 @@ impl<M: TextEngine> Core<M> {
             }
             _ => false,
         }
+    }
+
+    /// Why web view `id` may not download from `url`, which reaches a host:
+    /// what a page there would be refused for (`None`: it may).
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
+    pub(super) fn refuses_download(&self, id: NodeId, url: &str) -> Option<String> {
+        let key = self.key(id).ok();
+        let props = key.and_then(
+            |key| match self.nodes[key as usize].rare().control.as_deref() {
+                Some(NativeProps::WebView(p)) => Some(p),
+                _ => None,
+            },
+        );
+        // It only narrows, also for an app that declares no capabilities.
+        if let Some(hosts) = props.and_then(|p| p.allow_navigation.as_ref())
+            && !hosts.allows(url)
+        {
+            return Some(format!(
+                "the download {url} is not granted: the web view's `allowNavigation` does not \
+                 name its host"
+            ));
+        }
+        let granted = self.access.is_unrestricted()
+            || self
+                .access
+                .allows_webview_with(url, props.and_then(|p| p.allow_origin.as_ref()))
+            || key.is_some_and(|key| self.serves_web_url(key, url));
+        (!granted).then(|| super::not_granted("the download", url, "webview.hosts"))
     }
 
     /// Whether the platform's web views serve URL schemes: Android's and
@@ -1324,12 +1374,13 @@ impl<M: TextEngine> Core<M> {
                 if source.is_none() {
                     log::warn!(target: "js", "no GPU renderer is registered as `{name}`; the view draws nothing");
                 }
-                self.set_gpu_source(key, source);
+                let missing = source.is_none().then_some(name);
+                self.set_gpu_source(key, source, missing);
                 return Ok(());
             }
             Prop::GpuRenderer(source) => {
                 if self.nodes[key as usize].kind == Kind::GpuView {
-                    self.set_gpu_source(key, source);
+                    self.set_gpu_source(key, source, None);
                 } else {
                     log::warn!("a GPU renderer on node {id}, which is no GPU view");
                 }
@@ -1548,6 +1599,10 @@ impl<M: TextEngine> Core<M> {
                     self.columns.clear();
                     flags |= dirty::SCROLL;
                     let rtl = node.rtl;
+                    if rtl {
+                        // Whether it is read from the right.
+                        flags |= dirty::VIEW_PROPS;
+                    }
                     if let Some(list) = node.list.as_mut() {
                         list.set_mirrored(horizontal && rtl);
                         list.set_horizontal(horizontal);
@@ -1593,7 +1648,16 @@ impl<M: TextEngine> Core<M> {
                         ScrollProp::Deceleration(r) => b.deceleration = r,
                         ScrollProp::Bounces(on) => b.bounces = on,
                         ScrollProp::ScrollsToTop(on) => b.scrolls_to_top = on,
-                        ScrollProp::SmoothWheel(on) => b.smooth_wheel = on,
+                        ScrollProp::SmoothWheel(on) => {
+                            b.smooth_wheel = on == Some(true);
+                            if on.is_some() {
+                                node.prop_bits |= prop_bit::OWN_SMOOTH_WHEEL;
+                            } else {
+                                // The window's again.
+                                node.prop_bits &= !prop_bit::OWN_SMOOTH_WHEEL;
+                                self.smooth_stale |= self.smooth_windows;
+                            }
+                        }
                         ScrollProp::WheelMomentum(on) => b.wheel_momentum = on,
                         ScrollProp::WheelLineHeight(h) => b.wheel_line_height = h.max(Points::ZERO),
                         ScrollProp::ContentInset(i) => b.content_inset = i,
@@ -1849,8 +1913,8 @@ impl<M: TextEngine> Core<M> {
                 flags |= dirty::PAN;
             }
             Prop::PanEnabled(enabled) => {
-                if node.pan_enabled != enabled {
-                    node.pan_enabled = enabled;
+                if (node.prop_bits & prop_bit::PAN_DISABLED == 0) != enabled {
+                    node.prop_bits ^= prop_bit::PAN_DISABLED;
                     flags |= dirty::PAN | dirty::EVENTS;
                 }
             }
@@ -2200,8 +2264,8 @@ impl<M: TextEngine> Core<M> {
             Prop::CopyText(value) => {
                 if node.rare().copy_text != value {
                     node.set_rare(value, |r| &mut r.copy_text);
-                    // Its block's text holds it; a render's content's is
-                    // its placeholder's (`Core::attachment_copy_text`).
+                    // Its block's text holds it, also of a view shown in an
+                    // attachment (`Core::attachment_copy_text`).
                     copy_text_changed = true;
                 }
             }
@@ -2268,6 +2332,7 @@ impl<M: TextEngine> Core<M> {
                 if props.selection_document != document {
                     props.selection_document = document;
                     flags |= dirty::VIEW_PROPS;
+                    self.selected_texts_changed(key);
                 }
             }
             Prop::DocumentLine(line) => {
@@ -2282,6 +2347,7 @@ impl<M: TextEngine> Core<M> {
                 if props.continues_text != value {
                     props.continues_text = value;
                     flags |= dirty::VIEW_PROPS;
+                    self.selected_texts_changed(key);
                 }
             }
             Prop::Accessibility(prop) => {
@@ -2811,6 +2877,10 @@ impl<M: TextEngine> Core<M> {
                     }
                     Prop::AutoCorrect(on) => {
                         c.auto_correct = on;
+                        false
+                    }
+                    Prop::SpellCheck(on) => {
+                        c.spell_check = on;
                         false
                     }
                     Prop::MaxLength(len) => {

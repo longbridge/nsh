@@ -29,7 +29,7 @@ function App() {
         }}
         onCompositionChange={(e) => composing.set(e.text)}
       />
-      <Button testID="commit" onPress={() => field?.commitComposition()}>
+      <Button testID="commit" focusable={false} onPress={() => field?.commitComposition()}>
         Commit
       </Button>
       <Text>{`esc=${esc()}`}</Text>

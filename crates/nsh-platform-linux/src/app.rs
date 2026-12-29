@@ -379,12 +379,7 @@ impl AppView {
 
     /// Runs `app`, replacing what ran.
     pub fn load(&self, app: App) {
-        let access = match &app {
-            App::Js(bundle) => bundle.policy.access(),
-            // Native code reaches what the platform allows.
-            App::Rust(_) => nsh_engine::Policy::default().access(),
-        };
-        self.surface.native.set_access(Arc::new(access));
+        self.surface.native.set_access(Arc::new(app.access()));
         let options = self.options.borrow();
         let config = EngineConfig {
             app,
@@ -573,7 +568,7 @@ fn initial_environment() -> Environment {
         webview_requests: cfg!(feature = "webview"),
         web_evaluate: cfg!(feature = "webview"),
         // wgpu, in builds with it, until it finds no GPU.
-        shaders: nsh_engine::shader::LINKED,
+        shaders: nsh_engine::shader::linked(),
         ..Environment::default()
     }
 }

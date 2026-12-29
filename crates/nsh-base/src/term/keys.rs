@@ -45,6 +45,16 @@ const CTRL_KEYS: [&str; 29] = [
     "ctrl+\\", "ctrl+]",
 ];
 
+/// The other control bytes, by the keys that type them on a US keyboard:
+/// `Ctrl+@` (a mark in Emacs and tmux), `Ctrl+^` and `Ctrl+_` (undo in
+/// readline and Emacs), the first and the last also without Shift.
+const CTRL_PUNCTUATION: [(&str, &str); 4] = [
+    ("ctrl+space", "\0"),
+    ("ctrl+shift+6", "\x1e"),
+    ("ctrl+shift+-", "\x1f"),
+    ("ctrl+/", "\x1f"),
+];
+
 /// The function keys as xterm sends them: F1–F4 as `ESC O P`–`S`, the
 /// rest as `ESC [ n ~`.
 const FUNCTION_KEYS: [(&str, &str); 12] = [
@@ -109,6 +119,9 @@ pub(super) fn bindings(apple: bool) -> Vec<(String, KeyBytes)> {
             continue;
         }
         out.push((keys.to_string(), Fixed(bytes)));
+    }
+    for (keys, bytes) in CTRL_PUNCTUATION {
+        out.push((keys.to_owned(), Fixed(bytes)));
     }
     for (keys, bytes) in FUNCTION_KEYS {
         if !apple && keys == "f11" {
@@ -228,6 +241,24 @@ mod tests {
         assert_eq!(sends(true, "cmd+right").as_deref(), Some("\x05"));
         for keys in ["cmd+backspace", "cmd+left", "cmd+right"] {
             assert_eq!(sends(false, keys), None, "{keys} stays the system's");
+        }
+    }
+
+    #[test]
+    fn space_slash_and_underscore_with_control_send_their_bytes() {
+        for apple in [true, false] {
+            let sends = |keys: &str| {
+                bindings(apple)
+                    .into_iter()
+                    .find(|(k, _)| k == keys)
+                    .map(|(_, bytes)| bytes.encode(TerminalModes::default()))
+            };
+            // Emacs' and tmux's mark, a shell's undo.
+            assert_eq!(sends("ctrl+space").as_deref(), Some("\0"));
+            assert_eq!(sends("ctrl+/").as_deref(), Some("\x1f"));
+            assert_eq!(sends("ctrl+shift+-").as_deref(), Some("\x1f"));
+            // Vim's other file (`Ctrl-^`).
+            assert_eq!(sends("ctrl+shift+6").as_deref(), Some("\x1e"));
         }
     }
 

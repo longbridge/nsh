@@ -174,8 +174,8 @@ view()
 |---|---|---|---|
 | `width` | `DimensionValue` | `.w(…)`, `.w_full()`, `.size(…)` | Width. |
 | `height` | `DimensionValue` | `.h(…)`, `.h_full()` | Height. |
-| `minWidth` | `LengthValue` | `.min_w(…)` | Minimum width. |
-| `minHeight` | `LengthValue` | `.min_h(…)` | Minimum height. |
+| `minWidth` | `DimensionValue` | `.min_w(…)` | Minimum width, 0 by default. `"auto"` is CSS's automatic minimum: a flex item does not shrink below its content's smallest width. |
+| `minHeight` | `DimensionValue` | `.min_h(…)` | Minimum height, 0 by default. `"auto"` as for `minWidth`. |
 | `maxWidth` | `LengthValue` | `.max_w(…)`, `.max_w_full()` | Maximum width. |
 | `maxHeight` | `LengthValue` | `.max_h(…)`, `.max_h_full()` | Maximum height. |
 | `aspectRatio` | `number \| "auto" \| "16 / 9"` | `.aspect_ratio(r)`, `.aspect_square()` | Width divided by height, a number (`1.5`) or CSS's ratio (`"16 / 9"`); the missing dimension is computed from the other one. `"auto"` sets none. |
@@ -360,7 +360,7 @@ const angle = createAnimatedValue(0);
 
 | Key | Type | Rust | Description |
 |---|---|---|---|
-| `filter` | `string` | `.blur(r)`, `.brightness(…)`, `.contrast(…)`, `.grayscale(…)`, `.hue_rotate(…)`, `.invert(…)`, `.saturate(…)`, `.sepia(…)` | CSS filters of the view and its content: `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `saturate()`, `sepia()`, `opacity()`, `blur()`, `drop-shadow()`. With `transitionProperty: "filter"` (`.transition_filter()`, `.transition()`, or `"all"`), the native transition engine animates a lone `blur()` radius (including to or from `"none"`) on backends that draw foreground blur at draw time (Linux and Windows) and applies other filter lists at once; Web forwards CSS `transition-property: filter` to the browser. |
+| `filter` | `string` | `.blur(r)`, `.brightness(…)`, `.contrast(…)`, `.grayscale(…)`, `.hue_rotate(…)`, `.invert(…)`, `.saturate(…)`, `.sepia(…)` | CSS filters of the view and its content: `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `saturate()`, `sepia()`, `opacity()`, `blur()`, `drop-shadow()`. With `transitionProperty: "filter"` (`.transition_filter()`, `.transition()`, or `"all"`), Windows and Linux animate lists with the same functions in the same order, and changes to or from `"none"`. Other lists change at once. The web uses CSS transitions. |
 | `backdropFilter` | `string` | `.backdrop_blur(r)`, `.backdrop_brightness(…)`, ... | CSS filters of what is behind the view, such as `"blur(10px)"` for frosted glass. |
 | `maskImage` | `string` | `.mask_linear(angle, stops)`, `.mask_radial(stops)`, `.mask_none()` | A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. A transition animates it (`transitionProperty: "mask-image"`, `.transition_mask()`) between gradients of the same kind and number of stops, stop by stop; any other change, and to or from `"none"`, applies at once, as in CSS. Not drawn on GPUI. |
 | `glassEffect` | `"none" \| "regular" \| "clear" \| "regular interactive" \| "clear interactive"` | `.glass_effect(GlassEffect::Regular)` | Liquid Glass behind the view's content on iOS 26 and macOS 26 and later, and a matching glass material on Android 13 and later. `"regular"` uses the standard material; `"clear"` takes less color from the background. `"none"` is the default. `interactive` (Rust `GlassEffect::Regular.interactive()`) lets the glass react to presses on iOS 26, macOS 27 and Android 13 and later and clips its content to the glass shape; elsewhere it is the plain material. Pair with `backdropFilter` for the blur shown on earlier systems and other platforms. |

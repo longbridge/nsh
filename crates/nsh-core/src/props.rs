@@ -505,6 +505,11 @@ pub struct ViewProps {
     /// recycles its cells, so in the tree they are not in their rows'
     /// order. Scroll views read their content so without it.
     pub screen_order: Option<crate::geometry::Axis>,
+    /// A horizontal scroll view laid out right to left: its content is read
+    /// from the right. Its children's frames count from the left either way
+    /// (a list's from its start). Set by the core.
+    #[doc(hidden)]
+    pub right_to_left: bool,
     /// The `disabled` prop. `accessibility.state.disabled` says it too, but
     /// also what the app only tells assistive technologies
     /// (`accessibilityState`). Set by the core.
@@ -1019,7 +1024,8 @@ pub struct LayoutTransition {
 }
 
 /// Animates the layout changes of the next commit
-/// (`LayoutAnimation.configureNext`).
+/// (`LayoutAnimation.configureNext`). With reduced motion they happen at
+/// once, unless they follow the software keyboard ([`LayoutCurve::Keyboard`]).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct LayoutAnimation {
     /// Views inserted by the commit.

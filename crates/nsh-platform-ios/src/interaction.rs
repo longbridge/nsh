@@ -98,6 +98,26 @@ pub(crate) fn value(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObjec
     unsafe { msg_send![layer, valueForKey: key] }
 }
 
+/// A press and its release can arrive before the first frame. Even if
+/// the layer already shows the new value, an earlier transition may still
+/// be headed elsewhere. Additive animations have relative destinations.
+fn needs_change(layer: &CALayer, key: &NSString, from: &AnyObject, to: &AnyObject) -> bool {
+    // SAFETY: NSObject's equality test on values of the same property.
+    let at_target = |value: &AnyObject| -> bool { unsafe { msg_send![value, isEqual: to] } };
+    if !at_target(from) {
+        return true;
+    }
+    // SAFETY: only reads the animation installed for this property.
+    let pending = unsafe { layer.animationForKey(key) }
+        .and_then(|a| a.downcast::<CABasicAnimation>().ok())
+        .filter(|a| !a.isAdditive())
+        .and_then(|a| a.toValue());
+    if pending.is_some_and(|end| !at_target(&end)) {
+        layer.removeAnimationForKey(key);
+    }
+    false
+}
+
 /// One property's change as an animation from `from` to `to`.
 fn change(
     key: &NSString,
@@ -159,9 +179,7 @@ pub(crate) fn animate_geometry(layer: &CALayer, key: &NSString, apply: impl FnOn
     let (Some(from), Some(to)) = (from, value(layer, key)) else {
         return;
     };
-    // SAFETY: `isEqual:` of NSObject.
-    let same: bool = unsafe { msg_send![&*from, isEqual: &*to] };
-    if same {
+    if !needs_change(layer, key, &from, &to) {
         return;
     }
     let animation = match SPRING.get() {
@@ -214,9 +232,7 @@ pub(crate) fn transition(view: &UIView, t: &Transition, apply: impl FnOnce()) {
         let (Some(from), Some(to)) = (from, value(&layer, key)) else {
             continue;
         };
-        // SAFETY: `isEqual:` of NSObject.
-        let same: bool = unsafe { msg_send![&*from, isEqual: &*to] };
-        if same {
+        if !needs_change(&layer, key, &from, &to) {
             continue;
         }
         let a = match spring {
@@ -506,4 +522,95 @@ pub(crate) fn pointer_style(
             unsafe { UIPointerStyle::styleWithEffect_shape(&effect, None) }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2_quartz_core::CATransform3D;
+
+    use super::*;
+    use crate::test_tree::TestTree;
+
+    /// A quick tap can end before the pressed state has ever appeared.
+    #[test]
+    fn release_before_the_first_frame_cancels_the_press() {
+        // SAFETY: the view lives on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let tree = TestTree::new();
+        let mut t = Transition::default();
+        t.properties = TransitionProps(TransitionProps::TRANSFORM);
+        t.duration = 48.0;
+        let key = ns_string!("transform");
+        for spring in [None, Some(Spring::default())] {
+            let view = UIView::new(mtm);
+            let layer = view.layer();
+            tree.hold(&layer);
+            let rest = layer.transform();
+            let pressed = CATransform3D::new_scale(0.8, 0.8, 1.0);
+            // SAFETY: only reads the animation installed by the transition.
+            let moving = || unsafe { layer.animationForKey(key) }.is_some();
+            CATransaction::begin();
+            t.spring = spring;
+            transition(&view, &t, || layer.setTransform(pressed));
+            assert!(moving());
+            t.spring = Some(Spring::default());
+            transition(&view, &t, || layer.setTransform(rest));
+            let stale = moving();
+            CATransaction::commit();
+            assert!(!stale, "the view would shrink after release");
+        }
+    }
+
+    #[test]
+    fn reverting_geometry_leaves_other_transitions_alone() {
+        let tree = TestTree::new();
+        let layer = CALayer::new();
+        tree.hold(&layer);
+        let radius = ns_string!("cornerRadius");
+        let opacity = ns_string!("opacity");
+        let set_radius = |r| {
+            animate_geometry(&layer, radius, || {
+                crate::decor::quiet(|| layer.setCornerRadius(r));
+            });
+        };
+        // SAFETY: only reads animations for the two properties under test.
+        let moving = |key| unsafe { layer.animationForKey(key) }.is_some();
+        CATransaction::begin();
+        set_radius(6.0);
+        animate_geometry(&layer, opacity, || {
+            crate::decor::quiet(|| layer.setOpacity(0.5));
+        });
+        assert!(moving(radius) && moving(opacity));
+        set_radius(0.0);
+        let stale = moving(radius);
+        let untouched = moving(opacity);
+        CATransaction::commit();
+        assert!(!stale, "the radius would grow after reverting");
+        assert!(untouched, "the opacity should still animate");
+    }
+
+    #[test]
+    fn matching_and_additive_animations_survive_a_restyle() {
+        let tree = TestTree::new();
+        let layer = CALayer::new();
+        tree.hold(&layer);
+        let key = ns_string!("opacity");
+        for (end, additive) in [(1.0, false), (0.25, true)] {
+            let animation = change(
+                key,
+                &NSNumber::new_f64(0.5),
+                &NSNumber::new_f64(end),
+                10.0,
+                None,
+            );
+            animation.setAdditive(additive);
+            CATransaction::begin();
+            layer.addAnimation_forKey(&animation, Some(key));
+            animate_geometry(&layer, key, || {});
+            // SAFETY: only reads the animation just installed.
+            let kept = unsafe { layer.animationForKey(key) }.is_some();
+            CATransaction::commit();
+            assert!(kept, "end={end}, additive={additive}");
+        }
+    }
 }

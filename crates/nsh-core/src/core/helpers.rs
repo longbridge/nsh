@@ -45,6 +45,10 @@ pub(super) fn not_granted(what: &str, uri: &str, capability: &str) -> String {
     format!("{what} {uri} is not granted: {advice}")
 }
 
+/// The message for a web view source that is a script and not a page
+/// (`access::is_script_address`).
+pub(super) const SCRIPT_ADDRESS: &str = "a web view loads no `javascript:` address, which runs code in the page it shows: run scripts with `injectJavaScript`";
+
 /// The message for a refused media source, read against `base` as
 /// `Access::media_url` reads it.
 pub(super) fn media_not_granted(what: &str, uri: &str, base: Option<&str>) -> String {
@@ -138,6 +142,28 @@ pub(super) fn scaled(mut style: ResolvedTextStyle, multiplier: f32) -> ResolvedT
     style
 }
 
+/// [`scaled`] for a text under a font curve: each span grows by the factor
+/// of its own size, the text's own font by `block`. A span's line height may
+/// be the text's, which grows with the text's font, not with a smaller one
+/// that grows more. Out of line: most text has no curve.
+#[cold]
+#[inline(never)]
+pub(super) fn scale_by_curve(
+    text: &mut AttributedText,
+    paragraph: &Paragraph,
+    scaling: &crate::platform::FontScaling,
+    block: f32,
+) {
+    if let Some(strut) = &mut text.paragraph_strut {
+        *strut = scaled(*strut, block);
+    }
+    for span in &mut text.spans {
+        let own = paragraph.font_multiplier(scaling, span.style.font_size);
+        span.style.font_size *= own;
+        span.style.line_height *= own.min(block);
+    }
+}
+
 pub(super) fn root_style(viewport: Size<Points>) -> taffy::Style {
     let mut style = taffy::Style {
         size: taffy::Size {
@@ -199,7 +225,7 @@ pub(super) const PRESSES: [EventKind; 4] = [
 ];
 
 /// The events a `disabled` view does not mount ([`Node::mounted_events`]).
-pub(super) const DISABLED_OFF: [EventKind; 9] = [
+pub(super) const DISABLED_OFF: [EventKind; 10] = [
     EventKind::Press,
     EventKind::LongPress,
     EventKind::PressDown,
@@ -207,6 +233,7 @@ pub(super) const DISABLED_OFF: [EventKind; 9] = [
     EventKind::AuxClick,
     EventKind::ContextMenu,
     EventKind::FileDragEnter,
+    EventKind::FileDragOver,
     EventKind::FileDragLeave,
     EventKind::FileDrop,
 ];
@@ -607,10 +634,17 @@ pub(super) struct TextAttachments<'a> {
     pub(super) alignments: crate::AttachmentAlignments,
     /// The empty attachments standing for spans' horizontal padding.
     pub(super) spacers: Vec<u32>,
-    /// The baselines of their own the views holding text stand by
-    /// ([`Core::attachment_baselines`]).
-    pub(super) baselines: &'a [(Key, Points)],
-    /// The first of `baselines` not met yet: they are in the attachments'
-    /// order ([`Core::attachments_of`]).
-    pub(super) next_baseline: usize,
+    /// How those not met yet stand in their line, in the order they are met
+    /// ([`Core::attachments_of`]).
+    pub(super) in_line: std::slice::Iter<'a, InLine>,
+}
+
+/// How an attachment stands in its line ([`Core::attachments_in_line`]).
+pub(super) struct InLine {
+    pub(super) key: Key,
+    /// The view it shows, if it only wraps one
+    /// ([`Core::attachment_content`]).
+    pub(super) content: Option<Key>,
+    /// The baseline of its own it stands by.
+    pub(super) baseline: Option<Points>,
 }

@@ -533,6 +533,9 @@ pub(crate) struct Surface {
     /// The surface fills the standalone runner's window ([`crate::run_app`]),
     /// not a view of a host app.
     pub(crate) standalone: Cell<bool>,
+    /// The app's windows keep the size they are opened at, whether or not
+    /// they fit on their display ([`crate::AppOptions::keep_size`]).
+    pub(crate) keep_size: Cell<bool>,
     /// The overlays shown beyond their windows, in panels of their own
     /// ([`crate::popup`]).
     pub(crate) popups: crate::popup::Popups,
@@ -550,6 +553,8 @@ pub(crate) struct Surface {
     pub(crate) media_session: crate::media_session::Session,
     /// The disk cache of downloaded images ([`crate::image::set_disk_cache`]).
     pub(crate) image_cache: RefCell<Option<nsh_core::image::DiskCache>>,
+    /// How its images download: `None`, as the process's own app's.
+    pub(crate) image_transport: RefCell<Option<Arc<dyn nsh_core::image::loader::Transport>>>,
     /// The roots the app's `<Image>` files are read under
     /// ([`nsh_engine::Engine::media_files`]).
     pub(crate) media_files: RefCell<Arc<nsh_core::access::MediaFiles>>,
@@ -675,6 +680,7 @@ impl Surface {
             resized: RefCell::default(),
             background: Cell::new(None),
             standalone: Cell::new(false),
+            keep_size: Cell::new(false),
             popups: Default::default(),
             transparent: Cell::new(false),
             on_error: RefCell::new(None),
@@ -683,6 +689,7 @@ impl Surface {
             audio: Default::default(),
             media_session: Default::default(),
             image_cache: RefCell::new(None),
+            image_transport: RefCell::new(None),
             media_files: RefCell::default(),
             native: Default::default(),
             keymap: Default::default(),
@@ -746,6 +753,8 @@ impl Surface {
 
     /// Starts `config`'s app, replacing what ran.
     pub(crate) fn start(self: &Rc<Self>, mut config: EngineConfig) {
+        *self.image_transport.borrow_mut() =
+            (config.network.as_ref()).and_then(|network| network.image_transport());
         self.stop();
         let mut env = self.environment.get();
         // The app that ran may have left an appearance it forced, which is a
@@ -2895,6 +2904,44 @@ mod tests {
         surface.apply(&delete(10..=10));
         assert!(!surface.defers_batches());
         idle_frames(&surface);
+    }
+
+    #[test]
+    fn views_deleted_faster_than_frames_free_them_do_not_pile_up() {
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        // A chart built again every second in a window that does not show,
+        // with a frame a second: the system slows a hidden app down (#8563).
+        const COLUMNS: u32 = 200;
+        const EACH: u32 = COLUMNS * 3;
+        let start = surface.now();
+        let mut most = 0;
+        for second in 1..=40 {
+            let first = second * 1000;
+            for column in 0..COLUMNS {
+                let id = first + column * 3;
+                idle_view(&surface, id, nsh_core::ROOT_ID);
+                // The column still holds its bars when their turn comes.
+                idle_view(&surface, id + 1, id);
+                idle_view(&surface, id + 2, id);
+            }
+            surface.apply(&MountBatch {
+                items: (first..first + EACH)
+                    .map(|id| MountItem::Delete { id })
+                    .collect(),
+            });
+            surface.frame(start + f64::from(second), 1.0, false);
+            most = most.max(surface.mounter.borrow().waiting_to_be_freed());
+        }
+        // What eight seconds delete, until freeing is found to be behind.
+        assert!(
+            most <= 10 * EACH as usize,
+            "{most} deleted views waited to be freed, {EACH} deleted a second"
+        );
+        for frame in 1..=600 {
+            surface.frame(start + 40.0 + f64::from(frame) / 60.0, 1.0 / 60.0, true);
+        }
+        assert_eq!(surface.mounter.borrow().waiting_to_be_freed(), 0);
     }
 
     #[test]

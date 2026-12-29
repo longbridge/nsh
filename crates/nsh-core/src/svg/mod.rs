@@ -37,13 +37,7 @@
 //! else its `viewBox`) is one point. Icons and logos carry a `viewBox`; one
 //! without a size and a `viewBox` reaches as far as what it draws.
 
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-    fmt,
-    io::Read,
-    panic,
-};
+use std::{borrow::Cow, collections::HashSet, fmt, io::Read, panic};
 
 use resvg::{tiny_skia, usvg};
 
@@ -54,13 +48,22 @@ mod drawing;
 pub(crate) mod drawings;
 mod fonts;
 mod layers;
+mod limits;
 mod nesting;
+mod references;
 mod sniff;
 #[cfg(test)]
 mod tests;
 
 pub use self::drawing::drawing;
-use self::{nesting::Nesting, sniff::sniff_text};
+use self::{
+    nesting::Nesting,
+    references::{
+        Cut, Element, Expanded, Link, References, Resource, ResourceKind, Target, attribute,
+        func_iris,
+    },
+    sniff::sniff_text,
+};
 
 /// How much of a compressed SVG (`.svgz`) [`sniff`] inflates to find the
 /// root element.
@@ -83,7 +86,10 @@ pub const MAX_TEXT_CHARS: usize = 64 * 1024;
 /// recurses through several of the walk's frames, so it must stop sooner.
 const MAX_DEPTH: u32 = 1024;
 
-/// The xlink namespace: `<use>` and `<tref>` take `xlink:href` over `href`.
+/// The namespace of SVG elements.
+const SVG_NS: &str = "http://www.w3.org/2000/svg";
+
+/// The xlink namespace, for `xlink:href`.
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
 /// The longest side of a raster, in pixels: a sanity limit, as large as
@@ -130,7 +136,8 @@ pub enum Error {
     /// The bytes are no SVG document: not UTF-8, malformed XML or gzip
     /// data, or a root that is not `<svg>`; what the parser said.
     Invalid(String),
-    /// The document is larger than [`MAX_BYTES`] (a `.svgz` once inflated).
+    /// The document is larger than [`MAX_BYTES`] (a `.svgz` once inflated), or
+    /// its XML entities repeat too much text.
     TooLarge,
     /// The document holds more than [`MAX_TEXT_CHARS`] characters of text.
     TooMuchText,
@@ -148,7 +155,10 @@ pub enum Error {
     /// Walking or drawing it would visit more nodes than a document may
     /// hold, or nest deeper than 1024 elements or than its references may
     /// lead: a `<use>` target counts at each use, and shared patterns, masks
-    /// and clip paths count each time they are drawn.
+    /// and clip paths count each time they are drawn. Also an element of more
+    /// than 1024 attributes, more or longer namespaces than a drawing needs,
+    /// and styles that take the CSS parser seconds. Its [`drawing`] may also
+    /// exceed the limit on path segments stored or replayed.
     TooManyNodes,
     /// The parser or the renderer panicked on it.
     Panicked,
@@ -160,7 +170,8 @@ impl fmt::Display for Error {
             Error::Invalid(reason) => write!(f, "invalid SVG: {reason}"),
             Error::TooLarge => write!(
                 f,
-                "the SVG document is larger than {} MiB (a .svgz once inflated)",
+                "the SVG document is larger than {} MiB (a .svgz once inflated), or its entities \
+                 repeat too much text",
                 MAX_BYTES >> 20
             ),
             Error::TooMuchText => write!(
@@ -179,8 +190,9 @@ impl fmt::Display for Error {
             ),
             Error::TooManyNodes => write!(
                 f,
-                "walking or drawing the SVG would visit more than {} nodes, or nest more than \
-                 {MAX_DEPTH} elements deep",
+                "walking or drawing the SVG would visit more than {} nodes or too many path \
+                 segments, or nest more than {MAX_DEPTH} elements deep, or its attributes, \
+                 namespaces or styles take too long to read",
                 layers::MAX_VISITS
             ),
             Error::Panicked => write!(f, "the SVG renderer panicked on this document"),
@@ -389,9 +401,11 @@ fn parse(doc: roxmltree::Document<'_>, text: &str) -> Result<usvg::Tree, Error> 
 }
 
 /// Parses an SVG for a canvas drawing, which drops text, without loading the
-/// system fonts.
+/// system fonts. `text` is one that [`guarded`] checked, but for an attribute.
 pub(crate) fn parse_drawing(text: &str) -> Result<usvg::Tree, Error> {
-    parse_text(text, &usvg::Options::default(), &resolvers())
+    let doc = xml_checked(text)?;
+    check_text(&doc)?;
+    parse_tree(doc, text, &usvg::Options::default(), &resolvers())
 }
 
 /// The document's text, decompressed and validated: a `.svgz` is inflated.
@@ -415,14 +429,7 @@ fn parse_with(
     options: &usvg::Options,
     resolvers: &usvg::Resolvers<'_>,
 ) -> Result<usvg::Tree, Error> {
-    parse_text(&text_of(bytes)?, options, resolvers)
-}
-
-fn parse_text(
-    text: &str,
-    options: &usvg::Options,
-    resolvers: &usvg::Resolvers<'_>,
-) -> Result<usvg::Tree, Error> {
+    let text = &*text_of(bytes)?;
     let doc = xml(text)?;
     check_text(&doc)?;
     parse_tree(doc, text, options, resolvers)
@@ -448,7 +455,7 @@ fn parse_tree(
         None => side.given(convert(&doc, options, resolvers)?.size()),
     };
     let completed = side.completed(text, given);
-    let doc = xml(&completed)?;
+    let doc = xml_checked(&completed)?;
     check_text(&doc)?;
     convert(&doc, options, resolvers)
 }
@@ -462,52 +469,40 @@ fn parse_tree(
 /// `<use>` copies its target subtree and `<tref>` takes the text of another
 /// element, so counting only the source `<text>` nodes undercounts what usvg
 /// lays out. This walk expands both references, memoising a target's
-/// expansion by (id, inside text) so a fan-out is counted once per target
-/// rather than once per path. Text in a resource (a clip path, mask, pattern,
+/// expansion by (element, inside text) so a fan-out is counted once per target
+/// rather than once per path; one that a cycle cut short is kept only where the
+/// same elements are being expanded. Text in a resource (a clip path, mask, pattern,
 /// marker or filter) is laid out when the resource is converted, not where it
 /// is written, so a reference from an element adds the resource's expansion;
 /// a marker is laid out once per vertex. The document is also walked no deeper
 /// than usvg parses it, so a deep `<use>` chain is refused before it can
 /// overflow the stack. Every visited element also counts against
 /// [`layers::MAX_VISITS`], the bound usvg itself lays a document out under.
+///
+/// What an element refers to is read from its attributes a few times at most
+/// ([`References`]), not at each visit, and every step of the walk counts
+/// against [`MAX_STEPS`], so its time is bounded whatever the document says.
 fn check_text(doc: &roxmltree::Document<'_>) -> Result<bool, Error> {
-    // `<use>` and `<tref>` resolve an id to the first element that carries
-    // it; every other link (`clip-path`, `mask`, `filter`, markers, paints,
-    // `feImage` and resource `href`s) goes through svgtree's link table,
-    // where the last one wins.
-    let mut ids: HashMap<&str, roxmltree::Node<'_, '_>> = HashMap::new();
-    let mut links: HashMap<&str, roxmltree::Node<'_, '_>> = HashMap::new();
-    for node in doc.descendants().filter(roxmltree::Node::is_element) {
-        if let Some(id) = node.attribute("id") {
-            ids.entry(id).or_insert(node);
-            links.insert(id, node);
-        }
-    }
-    let mut resources = HashMap::new();
-    for (&id, &node) in &links {
-        if let Some(kind) = ResourceKind::of(node.tag_name().name()) {
-            resources.insert(id, Resource { kind, node });
-        }
-    }
     let mut scan = TextScan {
-        ids,
-        links,
-        resources,
-        memo: HashMap::new(),
-        link_memo: HashMap::new(),
-        text_memo: HashMap::new(),
-        resource_memo: HashMap::new(),
-        counted: HashSet::new(),
+        references: References::of(doc),
+        visiting: Vec::new(),
+        cut: usize::MAX,
+        counted: 0,
         visits: 0,
+        steps: 0,
     };
     let mut total = Expansion::default();
-    let mut visiting = Vec::new();
     for child in doc.root().children() {
-        total.add(scan.expand(child, false, false, 0, &mut visiting)?)?;
+        total.add(scan.expand(child, false, false, 0)?)?;
     }
-    scan.stylesheet_references(doc, &mut total, &mut visiting)?;
+    scan.stylesheet_references(doc, &mut total)?;
     Ok(total.has_text)
 }
+
+/// The most steps [`check_text`] takes: nodes of any kind (comments and text
+/// too), references of elements and the resources they lead to, at each visit.
+/// Reading every node of the largest document once stays below it.
+const MAX_STEPS: u32 = 8 * layers::MAX_VISITS;
 
 /// What a rendered subtree expands to: its text, and the elements usvg
 /// creates for it (a `<use>` copies its target).
@@ -581,140 +576,124 @@ impl Expansion {
     }
 }
 
-/// The resource elements whose content usvg lays out away from where it is
-/// written.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ResourceKind {
-    ClipPath,
-    Mask,
-    Pattern,
-    Marker,
-    Filter,
-}
-
-impl ResourceKind {
-    fn of(tag: &str) -> Option<Self> {
-        Some(match tag {
-            "clipPath" => Self::ClipPath,
-            "mask" => Self::Mask,
-            "pattern" => Self::Pattern,
-            "marker" => Self::Marker,
-            "filter" => Self::Filter,
-            _ => return None,
-        })
-    }
-
-    /// The presentation attribute or style property naming this resource.
-    /// CSS property names are case-insensitive.
-    fn property(name: &str) -> Option<Self> {
-        if name.eq_ignore_ascii_case("clip-path") {
-            Some(Self::ClipPath)
-        } else if name.eq_ignore_ascii_case("mask") {
-            Some(Self::Mask)
-        } else if name.eq_ignore_ascii_case("filter") {
-            Some(Self::Filter)
-        } else if name.eq_ignore_ascii_case("fill") || name.eq_ignore_ascii_case("stroke") {
-            Some(Self::Pattern)
-        } else if name.eq_ignore_ascii_case("marker-start")
-            || name.eq_ignore_ascii_case("marker-mid")
-            || name.eq_ignore_ascii_case("marker-end")
-        {
-            Some(Self::Marker)
-        } else {
-            None
-        }
-    }
-
-    /// Whether usvg converts the resource once and caches it for every
-    /// reference, rather than converting it once per reference.
-    fn cached(self, node: roxmltree::Node<'_, '_>) -> bool {
-        match self {
-            Self::ClipPath => node.attribute("clipPathUnits") != Some("objectBoundingBox"),
-            // `maskContentUnits` defaults to userSpaceOnUse, so only an
-            // explicit objectBoundingBox makes the mask uncacheable.
-            Self::Mask => {
-                node.attribute("maskUnits") == Some("userSpaceOnUse")
-                    && node.attribute("maskContentUnits") != Some("objectBoundingBox")
-            }
-            // `filterUnits` defaults to objectBoundingBox and
-            // `primitiveUnits` to userSpaceOnUse.
-            Self::Filter => {
-                node.attribute("filterUnits") == Some("userSpaceOnUse")
-                    && node.attribute("primitiveUnits") != Some("objectBoundingBox")
-            }
-            Self::Pattern => true,
-            Self::Marker => false,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Resource<'a, 'input> {
-    kind: ResourceKind,
-    node: roxmltree::Node<'a, 'input>,
-}
-
 struct TextScan<'a, 'input> {
-    /// First element per id, for `<use>` and `<tref>`.
-    ids: HashMap<&'a str, roxmltree::Node<'a, 'input>>,
-    /// Last element per id, for resource links and `<feImage>`.
-    links: HashMap<&'a str, roxmltree::Node<'a, 'input>>,
-    resources: HashMap<&'a str, Resource<'a, 'input>>,
-    /// A referenced subtree's expansion by (id, inside text): a `<use>` chain
-    /// that fans out is counted once per target, not once per path.
-    memo: HashMap<(&'a str, bool), Expansion>,
-    /// The same for a link resolved by its last definition.
-    link_memo: HashMap<(&'a str, bool), Expansion>,
-    /// The text content of a `<tref>` target, by id.
-    text_memo: HashMap<&'a str, usize>,
-    /// A resource's own content, before references multiply it.
-    resource_memo: HashMap<&'a str, Expansion>,
-    /// Resources usvg converts once and reuses.
-    counted: HashSet<&'a str>,
+    references: References<'a, 'input>,
+    /// The referenced elements being expanded, as [`Target::Id`], to end a
+    /// cycle.
+    visiting: Vec<u32>,
+    /// The first of `visiting` a cycle ended at since the innermost one began.
+    cut: usize,
+    /// How many resources are [`counted`](Resource::counted).
+    counted: u32,
     visits: u32,
+    steps: u32,
 }
 
 impl<'a, 'input> TextScan<'a, 'input> {
+    fn step(&mut self) -> Result<(), Error> {
+        self.steps += 1;
+        if self.steps > MAX_STEPS {
+            return Err(Error::TooManyNodes);
+        }
+        Ok(())
+    }
+
+    /// What the reference to `target` expands to, by `expand` unless it is
+    /// known.
+    #[inline]
+    fn expand_target(
+        &mut self,
+        target: u32,
+        how: Expanded,
+        expand: impl FnOnce(&mut Self) -> Result<Expansion, Error>,
+    ) -> Result<Expansion, Error> {
+        let known = self.references.known(target, how, self.visiting.len());
+        if let Some((expansion, cut)) = known {
+            self.cut = self.cut.min(cut);
+            return Ok(*expansion);
+        }
+        self.expand_unknown(target, how, expand)
+    }
+
+    /// If `target` is in a cycle entered elsewhere, which ends inside it, the
+    /// result is not all of it: a reference to it from another place lays out
+    /// more. It is kept as long as the same elements are being expanded: the
+    /// siblings of the reference need no other walk. That is also right if what
+    /// is known or counted has grown since, which only changes how often the
+    /// walk repeats a resource usvg converts once.
+    #[inline(never)]
+    fn expand_unknown(
+        &mut self,
+        target: u32,
+        how: Expanded,
+        expand: impl FnOnce(&mut Self) -> Result<Expansion, Error>,
+    ) -> Result<Expansion, Error> {
+        let index = self.visiting.len();
+        let counted = self.counted;
+        // Several numbers at a time, unlike `position`: a chain of references
+        // can be hundreds long.
+        let (expansion, cut) = if self.visiting.contains(&target) {
+            let first = self.visiting.iter().position(|&of| of == target);
+            (Expansion::default(), first.unwrap_or_default())
+        } else {
+            let cuts = self.references.cuts();
+            self.visiting.push(target);
+            let outer = std::mem::replace(&mut self.cut, usize::MAX);
+            let expansion = expand(self)?;
+            let cut = std::mem::replace(&mut self.cut, outer);
+            self.visiting.pop();
+            self.references.forget_cuts(cuts);
+            (expansion, cut)
+        };
+        if cut >= index {
+            self.references.set_known(target, how, expansion);
+            return Ok(expansion);
+        }
+        self.cut = self.cut.min(cut);
+        // A resource that is counted once is not in what a sibling expands to.
+        if self.counted == counted {
+            let cut = Cut {
+                expansion,
+                cut,
+                depth: index,
+                target,
+                how,
+                outer: 0,
+            };
+            self.references.set_cut(cut);
+        }
+        Ok(expansion)
+    }
+
+    /// What `node` refers to.
+    fn element(&mut self, node: roxmltree::Node<'a, 'input>, tag: &str) -> Element {
+        self.references
+            .element(node, tag, !self.visiting.is_empty())
+    }
+
     fn expand_ref(
         &mut self,
-        id: &'a str,
+        target: Target,
         in_text: bool,
         depth: u32,
-        last: bool,
-        visiting: &mut Vec<&'a str>,
     ) -> Result<Expansion, Error> {
         if depth > MAX_DEPTH {
             return Err(Error::TooManyNodes);
         }
-        if visiting.contains(&id) {
-            return Ok(Expansion::default());
-        }
-        let cached = if last {
-            self.link_memo.get(&(id, in_text)).copied()
-        } else {
-            self.memo.get(&(id, in_text)).copied()
-        };
-        if let Some(expansion) = cached {
-            return Ok(expansion);
-        }
-        let target = if last {
-            self.links.get(id).copied()
-        } else {
-            self.ids.get(id).copied()
-        };
-        let Some(target) = target else {
+        let Target::Id(target) = target else {
             return Ok(Expansion::default());
         };
-        visiting.push(id);
-        let expansion = self.expand(target, in_text, true, depth, visiting);
-        visiting.pop();
-        let expansion = expansion?;
-        if last {
-            self.link_memo.insert((id, in_text), expansion);
+        let how = if in_text {
+            Expanded::InText
         } else {
-            self.memo.insert((id, in_text), expansion);
-        }
-        Ok(expansion)
+            Expanded::Drawn
+        };
+        self.expand_target(target, how, |scan| {
+            let Some(node) = scan.references.target(target) else {
+                return Ok(Expansion::default());
+            };
+            scan.expand(node, in_text, true, depth)
+        })
     }
 
     fn expand(
@@ -723,22 +702,23 @@ impl<'a, 'input> TextScan<'a, 'input> {
         in_text: bool,
         expanded: bool,
         depth: u32,
-        visiting: &mut Vec<&'a str>,
     ) -> Result<Expansion, Error> {
         if depth > MAX_DEPTH {
             return Err(Error::TooManyNodes);
         }
+        self.step()?;
         if node.is_text() {
             return self.text_node(node, in_text);
         }
         if !node.is_element() {
             return Ok(Expansion::default());
         }
-        self.visits = self.visits.saturating_add(1);
+        self.visits += 1;
         if self.visits > layers::MAX_VISITS {
             return Err(Error::TooManyNodes);
         }
-        match node.tag_name().name() {
+        let tag = node.tag_name().name();
+        match tag {
             // Definitions are not drawn where they are written; `<use>`
             // reaches them from its own position, and a presentation
             // attribute reaches a resource from the element that names it.
@@ -750,10 +730,10 @@ impl<'a, 'input> TextScan<'a, 'input> {
             // The branches are separate functions so the recursive walk
             // keeps its frames small: a document at the depth limit must not
             // overflow the stack of the thread parsing it.
-            "text" => self.expand_text(node, depth, visiting),
-            "tref" => self.expand_tref(node, depth, visiting),
-            "use" => self.expand_use(node, in_text, depth, visiting),
-            _ => self.expand_children(node, in_text, depth, visiting),
+            "text" => self.expand_text(node, depth),
+            "tref" => self.expand_tref(node, depth),
+            "use" => self.expand_use(node, in_text, depth),
+            _ => self.expand_children(node, tag, in_text, depth),
         }
     }
 
@@ -779,7 +759,6 @@ impl<'a, 'input> TextScan<'a, 'input> {
         &mut self,
         node: roxmltree::Node<'a, 'input>,
         depth: u32,
-        visiting: &mut Vec<&'a str>,
     ) -> Result<Expansion, Error> {
         let mut out = Expansion {
             nodes: 1,
@@ -787,9 +766,10 @@ impl<'a, 'input> TextScan<'a, 'input> {
             ..Expansion::default()
         };
         for child in node.children() {
-            out.add(self.expand(child, true, false, depth + 1, visiting)?)?;
+            out.add(self.expand(child, true, false, depth + 1)?)?;
         }
-        out.add(self.references(node, MarkerTarget::default(), depth, visiting)?)?;
+        let element = self.element(node, "text");
+        self.add_references(&mut out, element, MarkerTarget::default(), depth)?;
         Ok(out)
     }
 
@@ -797,19 +777,21 @@ impl<'a, 'input> TextScan<'a, 'input> {
         &mut self,
         node: roxmltree::Node<'a, 'input>,
         depth: u32,
-        visiting: &mut Vec<&'a str>,
     ) -> Result<Expansion, Error> {
-        let Some(id) = href(node) else {
-            return Ok(Expansion::default());
+        let element = self.element(node, "tref");
+        let target = match element.target {
+            Target::None => return Ok(Expansion::default()),
+            Target::Missing => None,
+            Target::Id(target) => Some(target),
         };
-        let chars = self.text_chars(id)?;
+        let chars = target.map_or(Ok(0), |target| self.text_chars(target))?;
         let mut out = Expansion {
             chars,
             nodes: 1,
             has_text: chars > 0,
             ..Expansion::default()
         };
-        out.add(self.references(node, MarkerTarget::default(), depth, visiting)?)?;
+        self.add_references(&mut out, element, MarkerTarget::default(), depth)?;
         Ok(out)
     }
 
@@ -818,244 +800,142 @@ impl<'a, 'input> TextScan<'a, 'input> {
         node: roxmltree::Node<'a, 'input>,
         in_text: bool,
         depth: u32,
-        visiting: &mut Vec<&'a str>,
     ) -> Result<Expansion, Error> {
-        let Some(id) = href(node) else {
+        let element = self.element(node, "use");
+        if let Target::None = element.target {
             return Ok(Expansion::default());
-        };
+        }
         // `parse_svg_use_element` parses the target one level deeper than
         // the element that referred to it, so a use counts two.
-        let mut out = self.expand_ref(id, in_text, depth + 2, false, visiting)?;
-        out.add(Expansion {
-            nodes: 1,
-            ..Expansion::default()
-        })?;
+        let mut out = self.expand_ref(element.target, in_text, depth + 2)?;
+        // What it is added to checks the limit.
+        out.nodes += 1;
         let target = out.marker_target();
-        out.add(self.references(node, target, depth, visiting)?)?;
+        self.add_references(&mut out, element, target, depth)?;
         Ok(out)
     }
 
     fn expand_children(
         &mut self,
         node: roxmltree::Node<'a, 'input>,
+        tag: &str,
         in_text: bool,
         depth: u32,
-        visiting: &mut Vec<&'a str>,
     ) -> Result<Expansion, Error> {
+        let element = self.element(node, tag);
+        let vertices = u64::from(element.vertices);
         let mut out = Expansion {
             nodes: 1,
-            shapes: u64::from(is_marker_shape(node)),
-            vertices: vertex_bound(node),
+            shapes: u64::from(vertices > 0),
+            vertices,
             ..Expansion::default()
         };
         for child in node.children() {
-            out.add(self.expand(child, in_text, false, depth + 1, visiting)?)?;
+            out.add(self.expand(child, in_text, false, depth + 1)?)?;
         }
         let target = out.marker_target();
-        out.add(self.references(node, target, depth, visiting)?)?;
-        Ok(out)
-    }
-
-    /// The text a node draws through its own attributes: a clip path, mask,
-    /// filter, pattern or marker it names, and an `<feImage>` it embeds.
-    fn references(
-        &mut self,
-        node: roxmltree::Node<'a, 'input>,
-        target: MarkerTarget,
-        depth: u32,
-        visiting: &mut Vec<&'a str>,
-    ) -> Result<Expansion, Error> {
-        let mut out = Expansion::default();
-        if node.tag_name().name() == "feImage"
-            && let Some(id) = href(node)
-        {
-            let mut image = self.expand_ref(id, false, depth + 2, true, visiting)?;
+        // Only an `<feImage>` has a target here.
+        if !matches!(element.target, Target::None) {
+            let mut image = self.expand_ref(element.target, false, depth + 2)?;
             // What `feImage` draws is not part of the marker inheritance of
             // the element that embeds it.
             image.shapes = 0;
             image.vertices = 0;
             out.add(image)?;
         }
-        for attribute in node.attributes() {
-            match attribute.name() {
-                "style" => {
-                    out.add(self.inline_style(
-                        attribute.value(),
-                        node,
-                        target,
-                        depth,
-                        visiting,
-                    )?)?;
-                }
-                name => {
-                    out.add(self.property_use(
-                        node,
-                        name,
-                        attribute.value(),
-                        target,
-                        depth,
-                        visiting,
-                    )?)?;
-                }
-            }
-        }
+        self.add_references(&mut out, element, target, depth)?;
         Ok(out)
     }
 
-    /// One presentation attribute or style declaration, resolving
-    /// `inherit` and walking every URL in a `filter` list.
-    fn property_use(
+    /// Adds the text an element draws through its own attributes: a clip path,
+    /// mask, filter, pattern or marker it names. Most name none.
+    #[inline]
+    fn add_references(
         &mut self,
-        node: roxmltree::Node<'a, 'input>,
-        name: &str,
-        value: &'a str,
+        out: &mut Expansion,
+        element: Element,
         target: MarkerTarget,
         depth: u32,
-        visiting: &mut Vec<&'a str>,
-    ) -> Result<Expansion, Error> {
-        let Some(kind) = ResourceKind::property(name) else {
-            return Ok(Expansion::default());
-        };
-        let value = value.trim();
-        if value.eq_ignore_ascii_case("inherit") {
-            // An inherited marker reference is counted by the ancestor that
-            // sets it, over this whole subtree.
-            if kind == ResourceKind::Marker {
-                return Ok(Expansion::default());
-            }
-            let Some(value) = inherited_value(node, name) else {
-                return Ok(Expansion::default());
-            };
-            return self.value_use(name, kind, value, target, depth, visiting);
+    ) -> Result<(), Error> {
+        if element.values.range().is_empty() {
+            return Ok(());
         }
-        self.value_use(name, kind, value, target, depth, visiting)
+        self.add_values(out, element, target, depth)
     }
 
-    fn value_use(
+    #[inline(never)]
+    fn add_values(
         &mut self,
-        name: &str,
-        kind: ResourceKind,
-        value: &'a str,
+        out: &mut Expansion,
+        element: Element,
         target: MarkerTarget,
         depth: u32,
-        visiting: &mut Vec<&'a str>,
-    ) -> Result<Expansion, Error> {
-        let mut out = Expansion::default();
-        // A `filter` value is a list: `url(#a) url(#b)` converts and lays
-        // out both.
-        if kind == ResourceKind::Filter {
-            for id in func_iris(value) {
-                out.add(self.resource_use(id, kind, name, target, depth, visiting)?)?;
-            }
-        } else if let Some(id) = func_iri(value) {
-            out.add(self.resource_use(id, kind, name, target, depth, visiting)?)?;
-        }
-        Ok(out)
-    }
-
-    fn inline_style(
-        &mut self,
-        style: &'a str,
-        node: roxmltree::Node<'a, 'input>,
-        target: MarkerTarget,
-        depth: u32,
-        visiting: &mut Vec<&'a str>,
-    ) -> Result<Expansion, Error> {
-        let mut out = Expansion::default();
-        // usvg parses a style attribute with simplecss: comments before a
-        // name are skipped, a leading `*` is dropped, and `marker` expands
-        // to the three marker properties.
-        for declaration in simplecss::DeclarationTokenizer::from(style) {
-            if declaration.name.eq_ignore_ascii_case("marker") {
-                for property in ["marker-start", "marker-mid", "marker-end"] {
-                    out.add(self.property_use(
-                        node,
-                        property,
-                        declaration.value,
-                        target,
-                        depth,
-                        visiting,
-                    )?)?;
-                }
-            } else {
-                out.add(self.property_use(
-                    node,
-                    declaration.name,
-                    declaration.value,
-                    target,
-                    depth,
-                    visiting,
-                )?)?;
+    ) -> Result<(), Error> {
+        for value in element.values.range() {
+            for link in self.references.value_links[value].range() {
+                self.step()?;
+                out.add(self.resource_use(link, target, depth)?)?;
             }
         }
-        Ok(out)
+        Ok(())
     }
 
+    /// What the reference `links[link]` lays out.
     fn resource_use(
         &mut self,
-        id: &'a str,
-        kind: ResourceKind,
-        property: &str,
+        link: usize,
         target: MarkerTarget,
         depth: u32,
-        visiting: &mut Vec<&'a str>,
     ) -> Result<Expansion, Error> {
-        let Some(resource) = self.resources.get(id).copied() else {
-            return Ok(Expansion::default());
-        };
-        if resource.kind != kind {
-            return Ok(Expansion::default());
-        }
-        if resource.kind.cached(resource.node) && !self.counted.insert(id) {
+        let Link { resource, middle } = self.references.links[link];
+        let index = resource as usize;
+        if self.references.resources[index].counted {
             return Ok(Expansion::default());
         }
-        let mut body = self.resource_body(id, resource, depth + 4, visiting)?;
+        let mut body = self.resource_body(index, depth + 4)?;
+        // Not when a cycle ended in it: see `expand_unknown`.
+        let cached = self.references.is_cached(index);
+        let whole = self.references.is_whole(index);
+        let resource = &mut self.references.resources[index];
+        resource.counted = cached && whole;
+        self.counted += u32::from(resource.counted);
         // A resource's shapes are drawn where it is used, not as marker
         // targets of the element that references it.
         body.shapes = 0;
         body.vertices = 0;
-        let multiplier = if kind == ResourceKind::Marker {
-            marker_multiplier(property, target)
-        } else {
-            1
+        // A marker is laid out once at each end, and once per vertex for
+        // middle markers. The counts are the subtree's expanded ones, so
+        // `<use>` copies count.
+        let multiplier = match resource.kind {
+            ResourceKind::Marker if middle => target.vertices.max(1),
+            ResourceKind::Marker => target.shapes.max(1),
+            _ => 1,
         };
         body.scaled(multiplier)
     }
 
-    fn resource_body(
-        &mut self,
-        id: &'a str,
-        resource: Resource<'a, 'input>,
-        depth: u32,
-        visiting: &mut Vec<&'a str>,
-    ) -> Result<Expansion, Error> {
-        if let Some(body) = self.resource_memo.get(id) {
-            return Ok(*body);
-        }
-        if visiting.contains(&id) {
-            return Ok(Expansion::default());
-        }
-        if depth > MAX_DEPTH {
-            return Err(Error::TooManyNodes);
-        }
-        visiting.push(id);
-        let mut body = Expansion::default();
-        if let Some(link) = href(resource.node)
-            && let Some(linked) = self.resources.get(link).copied()
-            && linked.kind == resource.kind
-        {
-            body.add(self.resource_body(link, linked, depth + 4, visiting)?)?;
-        }
-        for child in resource.node.children() {
-            body.add(self.expand(child, false, true, depth + 1, visiting)?)?;
-        }
-        // A clip path can name another clip path in `clip-path`, and a mask
-        // another mask in `mask`; usvg converts the linked resource too.
-        let target = body.marker_target();
-        body.add(self.references(resource.node, target, depth, visiting)?)?;
-        visiting.pop();
-        self.resource_memo.insert(id, body);
-        Ok(body)
+    fn resource_body(&mut self, index: usize, depth: u32) -> Result<Expansion, Error> {
+        let Resource { node, id, .. } = self.references.resources[index];
+        self.expand_target(id, Expanded::Content, |scan| {
+            scan.step()?;
+            if depth > MAX_DEPTH {
+                return Err(Error::TooManyNodes);
+            }
+            let mut body = Expansion::default();
+            if let Some(linked) = scan.references.linked(index) {
+                body.add(scan.resource_body(linked, depth + 4)?)?;
+            }
+            for child in node.children() {
+                body.add(scan.expand(child, false, true, depth + 1)?)?;
+            }
+            // A clip path can name another clip path in `clip-path`, and a
+            // mask another mask in `mask`; usvg converts the linked resource
+            // too.
+            let target = body.marker_target();
+            let element = scan.element(node, node.tag_name().name());
+            scan.add_references(&mut body, element, target, depth)?;
+            Ok(body)
+        })
     }
 
     /// Text in a resource named by a `<style>` element can be laid out for
@@ -1063,10 +943,12 @@ impl<'a, 'input> TextScan<'a, 'input> {
     /// element, and a marker once per vertex of every shape.
     fn stylesheet_references(
         &mut self,
-        doc: &roxmltree::Document<'_>,
+        doc: &'a roxmltree::Document<'input>,
         total: &mut Expansion,
-        visiting: &mut Vec<&'a str>,
     ) -> Result<(), Error> {
+        if self.references.resources.is_empty() || !self.references.has_styles {
+            return Ok(());
+        }
         let mut mentioned: HashSet<&str> = HashSet::new();
         for style in doc
             .descendants()
@@ -1077,32 +959,36 @@ impl<'a, 'input> TextScan<'a, 'input> {
             };
             mentioned.extend(func_iris(text));
         }
-        let resources: Vec<(&'a str, Resource<'a, 'input>)> = self
-            .resources
-            .iter()
-            .filter(|(id, _)| mentioned.contains(**id))
-            .map(|(&id, &resource)| (id, resource))
-            .collect();
-        if resources.is_empty() {
+        if mentioned.is_empty() {
             return Ok(());
         }
         // A stylesheet can apply to every expanded element, including the
         // copies a `<use>` makes; the walk's node and vertex counts bound it.
         let expanded = total.nodes.max(1);
         let vertices = total.vertices.max(1);
-        for (id, resource) in resources {
-            if resource.kind.cached(resource.node) && self.counted.contains(id) {
+        for index in 0..self.references.resources.len() {
+            let Resource {
+                kind,
+                node,
+                counted,
+                ..
+            } = self.references.resources[index];
+            if counted
+                || !attribute(node, "id").is_some_and(|id| mentioned.contains(id))
+                || !self.references.is_named(index)
+            {
                 continue;
             }
-            let body = self.resource_body(id, resource, 0, visiting)?;
-            let multiplier = match resource.kind {
+            let body = self.resource_body(index, 0)?;
+            let cached = self.references.is_cached(index);
+            let multiplier = match kind {
                 // A marker is laid out once per end and vertex of every
                 // element the rule matches.
                 ResourceKind::Marker => vertices,
                 // A cached resource is converted once however many rules
                 // name it; an objectBoundingBox clip path or mask is
                 // converted per element.
-                kind if kind.cached(resource.node) => 1,
+                _ if cached => 1,
                 _ => expanded,
             };
             total.add(body.scaled(multiplier)?)?;
@@ -1110,107 +996,49 @@ impl<'a, 'input> TextScan<'a, 'input> {
         Ok(())
     }
 
-    /// The characters a `<tref>` to `id` lays out: every text node under the
-    /// referenced element. Unlike a `<use>`, a `tref` reads the target's text
-    /// without expanding it, so it cannot cycle.
-    fn text_chars(&mut self, id: &'a str) -> Result<usize, Error> {
-        if let Some(chars) = self.text_memo.get(id) {
-            return Ok(*chars);
+    /// The characters a `<tref>` to `target` lays out: every text node under
+    /// the referenced element. Unlike a `<use>`, a `tref` reads the target's
+    /// text without expanding it, so it cannot cycle.
+    fn text_chars(&mut self, target: u32) -> Result<usize, Error> {
+        if let Some((text, _)) = self.references.known(target, Expanded::Text, 0) {
+            return Ok(text.chars);
         }
-        let Some(target) = self.ids.get(id).copied() else {
-            return Ok(0);
-        };
         let mut chars = 0usize;
-        for node in target.descendants().filter(roxmltree::Node::is_text) {
-            chars = chars.saturating_add(node.text().unwrap_or_default().chars().count());
-            if chars > MAX_TEXT_CHARS {
-                return Err(Error::TooMuchText);
+        let element = self.references.target(target);
+        for node in element.iter().flat_map(roxmltree::Node::descendants) {
+            self.step()?;
+            if node.is_text() {
+                chars = chars.saturating_add(node.text().unwrap_or_default().chars().count());
+                if chars > MAX_TEXT_CHARS {
+                    return Err(Error::TooMuchText);
+                }
             }
         }
-        self.text_memo.insert(id, chars);
+        let text = Expansion {
+            chars,
+            ..Expansion::default()
+        };
+        self.references.set_known(target, Expanded::Text, text);
         Ok(chars)
     }
 }
 
-/// How many times a marker is laid out for `user`: once at each end, and once
-/// per vertex for middle markers. The shape and vertex counts are the
-/// subtree's expanded ones, so `<use>` copies count.
-fn marker_multiplier(property: &str, target: MarkerTarget) -> u64 {
-    if property.eq_ignore_ascii_case("marker-start") || property.eq_ignore_ascii_case("marker-end")
-    {
-        target.shapes.max(1)
-    } else {
-        target.vertices.max(1)
-    }
-}
-
-fn is_marker_shape(node: roxmltree::Node<'_, '_>) -> bool {
-    matches!(
-        node.tag_name().name(),
-        "path" | "line" | "polyline" | "polygon" | "rect" | "circle" | "ellipse"
-    )
-}
-
-/// An upper bound on the vertices a shape has, for counting middle markers:
-/// the length of its path data or points list, as counting characters cannot
-/// overrun the number of vertices.
-fn vertex_bound(node: roxmltree::Node<'_, '_>) -> u64 {
-    match node.tag_name().name() {
-        "path" => node.attribute("d").map_or(1, |d| d.len().max(1) as u64),
-        "polyline" | "polygon" => node
-            .attribute("points")
-            .map_or(1, |p| p.len().max(1) as u64),
-        "line" => 2,
-        "rect" | "circle" | "ellipse" => 8,
-        _ => 0,
-    }
-}
-
-/// The parent's computed value of a property when a node says `inherit`.
-/// `clip-path`, `mask` and `filter` are not inherited: only a direct parent
-/// with an explicit value supplies one, and a parent that itself says
-/// `inherit` resolves up the chain.
-fn inherited_value<'a, 'input>(
-    node: roxmltree::Node<'a, 'input>,
-    property: &str,
-) -> Option<&'a str> {
-    let mut parent = node.parent_element()?;
-    loop {
-        match property_value(parent, property) {
-            Some(value) if value.trim().eq_ignore_ascii_case("inherit") => {
-                parent = parent.parent_element()?;
-            }
-            value => return value,
-        }
-    }
-}
-
-/// A property's presentation-attribute or inline-style value, as usvg reads
-/// a style attribute (simplecss declarations).
-fn property_value<'a, 'input>(
-    node: roxmltree::Node<'a, 'input>,
-    property: &str,
-) -> Option<&'a str> {
-    if let Some(value) = node.attribute(property) {
-        return Some(value);
-    }
-    let style = node.attribute("style")?;
-    let mut value = None;
-    for declaration in simplecss::DeclarationTokenizer::from(style) {
-        if declaration.name.eq_ignore_ascii_case(property) {
-            value = Some(declaration.value);
-        }
-    }
-    value
-}
-
 /// The id a `<use>`, `<tref>` or resource `href` refers to, when it is in
-/// this document. usvg takes `xlink:href` before `href`, then parses the value
-/// as an IRI: spaces around it are ignored and the id runs to the first space.
-fn href<'a, 'input>(node: roxmltree::Node<'a, 'input>) -> Option<&'a str> {
-    let value = node
-        .attribute((XLINK_NS, "href"))
-        .or_else(|| node.attribute("href"))?;
+/// this document. usvg takes `href` before `xlink:href`; for a `<tref>` it takes
+/// `xlink:href` first, then the first `href` in any namespace. It parses the
+/// value as an IRI: spaces around it are ignored and the id runs to the first
+/// space.
+fn href<'a>(node: roxmltree::Node<'a, '_>, tag: &str) -> Option<&'a str> {
+    let value = |namespace| {
+        node.attributes()
+            .find(|attribute| attribute.name() == "href" && attribute.namespace() == namespace)
+            .map(|attribute| attribute.value())
+    };
+    let value = if tag == "tref" {
+        value(Some(XLINK_NS)).or_else(|| node.attribute("href"))
+    } else {
+        value(None).or_else(|| value(Some(XLINK_NS)))
+    }?;
     iri(value)
 }
 
@@ -1225,44 +1053,20 @@ fn iri(value: &str) -> Option<&str> {
     Some(id)
 }
 
-/// The id in a `url(#id)` value, ignoring surrounding quotes and spaces.
-fn func_iri(value: &str) -> Option<&str> {
-    let start = value.find("url(")? + "url(".len();
-    let rest = value[start..].trim_start();
-    let (rest, quote) = match rest.chars().next() {
-        Some(quote @ ('\'' | '"')) => (&rest[quote.len_utf8()..], Some(quote)),
-        _ => (rest, None),
-    };
-    let rest = rest.trim_start();
-    let rest = rest.strip_prefix('#')?;
-    let end = rest
-        .char_indices()
-        .find(|&(_, c)| Some(c) == quote || c == ')' || c.is_ascii_whitespace())
-        .map(|(index, _)| index)?;
-    if end == 0 {
-        return None;
-    }
-    Some(&rest[..end])
-}
-
-/// Every `url(#id)` in a stylesheet's text.
-fn func_iris(text: &str) -> Vec<&str> {
-    let mut ids = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("url(") {
-        if let Some(id) = func_iri(&rest[start..]) {
-            ids.push(id);
-        }
-        let after = &rest[start + "url(".len()..];
-        rest = match after.find(')') {
-            Some(end) => &after[end + 1..],
-            None => break,
-        };
-    }
-    ids
-}
-
+/// Parses the document's XML. What simplecss would take for its styles is
+/// checked here, as [`Nesting`] reads them before usvg does.
 fn xml(text: &str) -> Result<roxmltree::Document<'_>, Error> {
+    if limits::is_short(text) {
+        return xml_checked(text);
+    }
+    limits::check_xml(text)?;
+    let doc = xml_checked(text)?;
+    limits::check_css(&doc)?;
+    Ok(doc)
+}
+
+/// Parses XML whose text [`xml`] checked, before an attribute was added to it.
+fn xml_checked(text: &str) -> Result<roxmltree::Document<'_>, Error> {
     let options = roxmltree::ParsingOptions {
         allow_dtd: true,
         ..roxmltree::ParsingOptions::default()

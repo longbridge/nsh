@@ -118,7 +118,7 @@ nsh update nsh-omarchy     # 只更新这一个
 nsh remove nsh-omarchy     # 从 nsh.json、nsh.lock 和应用的 crate 中移除
 ```
 
-每个版本在一台机器上只安装一次，放在 `~/.nsh/nshms`（`NSH_HOME` 可以改 `~/.nsh` 的位置），所有用到它的应用共享这一份：来自 crates.io 的是 `nsh-omarchy/0.3.2/`，来自标签的是 `github.com/acme/ui/1.4.0/`，来自提交的是 `github.com/acme/ui/<提交>/`。用 `--path` 添加的目录就地读取。
+每个版本在一台机器上只安装一次，放在 `~/.nsh/nshms`（`NSH_HOME` 可以改 `~/.nsh` 的位置），所有用到它的应用共享这一份：来自 crates.io 的是 `nsh-omarchy/0.3.2/`，来自 Git 的是 `github.com/acme/ui/<提交>/`。Git nshm 按提交安装，所以即使标签后来移动过，每次构建用的仍是 `nsh.lock` 锁定的提交。用 `--path` 添加的目录就地读取。
 
 如果某个目标平台的 Rust 依赖全部来自已安装的 nshm，框架会在 `~/.nsh/builds` 中以优化方式构建一次，供使用相同 nshm 的应用共享。第一次 `nsh run` 之后，直到 nshm 或 nsh 有更新才需要重新编译。切换到这个平台时，其他平台链接应用自有 crate 所用的本地 Cargo 工作区会保留。共享构建连续 30 天未使用后会被清理。
 
@@ -174,7 +174,7 @@ nshm（TSX nshm 在每个 target 上都是 bundle 的一部分），也只用于
 |---|---|---|
 | `camera` | `Camera` | 在 iOS 和 Android 上用系统相机拍一张照片 |
 | `location` | `Location` | 在用户允许后读取设备位置，支持 macOS、iOS、Android、Windows 和 Web |
-| `photos` | `Photos` | 在用户允许后读取 iOS 上用户最近的照片 |
+| `photos` | `Photos` | 在用户允许后读取 iOS 上用户最近的照片，并让用户选择一个视频 |
 | `push` | `Push` | 在 iOS 上接收任意推送服务发来的远程通知，在 Android 上通过该服务的绑定接收 |
 | `share` | `Share` | 在 iOS、Android、macOS、Windows 和 Web 上把文本、链接或本地文件交给系统的分享面板 |
 | `speech` | `Speech` | 在 macOS、iOS、Android、Windows 和 Web 上把用户说的话随说随转成文字 |
@@ -268,6 +268,39 @@ Photos.on("change", () => refreshStrip());
 - 声明了 `"capabilities"` 的应用用 [`"picker": true`](./sandbox-and-capabilities.md#picker) 授予 `Photos`，和 `Picker` 用的是同一项能力：除 `access()` 外的每个函数都会先检查它。
 
 开启这个 feature 后，打包的 iOS 应用会带上相册的用途说明（应用可以在 `ios.infoPlist` 里写自己的 `NSPhotoLibraryUsageDescription` 文案）。Rust 代码使用 `nsh_extra::photos`；用 `set_backend` 设置的 `PhotosBackend` 会代替系统相册应答（嵌入方自己的相册，或测试的照片）。
+
+#### 选择视频
+
+`Photos.pickVideo()` 显示系统的照片选择器，只列出用户的视频，并以用户选中的那个 resolve；用户取消时为 `null`。它不需要相册权限，所以应用不用询问。
+
+```tsx
+import { signal, Text, Video, View } from "nsh";
+import { Photos } from "nsh-extra";
+
+function Clip() {
+  const src = signal("");
+  const pick = async () => {
+    const video = await Photos.pickVideo();
+    // video.size 以像素计，方向已摆正；video.duration 以秒计。
+    if (video) src.set(URL.createObjectURL(video.file));
+  };
+  return (
+    <View>
+      <View onPress={pick}><Text>选择视频</Text></View>
+      <Video src={src()} class="h-80" />
+    </View>
+  );
+}
+```
+
+- `file` 是一个 `File`，带视频的名称、类型和字节数。字节留在磁盘上，所以几百 MB 的视频不会占满应用的内存；应用不再持有这个 `File` 后，文件随之删除。不再需要时撤销它的 object URL。
+- 视频的元数据里可能有拍摄地点。把视频交给他人之前请将其去除。
+- 选择器关闭之后 promise 才 resolve：只存在 iCloud 上的视频会先下载，HEVC 视频会转换为 H.264，较长的视频需要一些时间。请在界面上显示应用正在等待。
+- 视频读取失败时 reject；设备没有足够空间时错误码是 `ENOSPC`。取消始终是 `null`。同一时间只显示一个选择器。
+- 目前在 iOS 上可用。其他平台以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝；桌面应用用 `FileDialog.openFile` 选择视频，Web 应用用 `Picker.pickFiles`。
+- 和 `Photos` 的其他函数一样需要 `picker` 能力。
+
+Rust 代码调用 `nsh_extra::photos::pick_video`，得到的 `PickedVideo` 包含 `file`（带字节和以像素计的尺寸）和 `duration`；`PhotosBackend` 用它的 `pick_video` 应答。
 
 #### 内嵌的照片选择器
 
@@ -910,6 +943,8 @@ include = ["nsh.json", "src/**"]
 这个 `nsh.json` 不写 `name` 和 `version`，它们取自 crate。用 `cargo publish` 发布后，应用运行 `nsh add acme-badge` 就能安装。crate 只用来携带 TSX，所以这些应用仍然不需要 Rust，但需要 NSH 0.9 或更高版本。
 
 Rust nshm 也可以导出 TSX：在 `Cargo.toml` 旁放一个带同样 `"exports"` 的 `nsh.json`，写基于其原生模块的 TSX 辅助代码。这时它的名字和版本取自 crate。
+
+自带多语言界面文案的 TSX nshm 通过 `addTranslations` 加载译文，并在 `nsh/i18n` 的 `Translations` 接口中声明自己的 key，使带有 `locales/` 的宿主应用通过 `nsh check`（[包中的翻译](./i18n.md#translations-in-packages)）。
 
 ### 依赖
 

@@ -118,6 +118,9 @@ impl<M: TextEngine> Core<M> {
                 self.flush_dirty();
             }
         }
+        // Before the shared elements pair: an old view that fades out on its
+        // way from such a cell does so with an animation of its own.
+        self.drop_left_rows();
         // The shared elements pair once the commit is laid out: the copies
         // of their content laid out at their other ends take the states
         // equal texts shared in its rounds.
@@ -326,7 +329,15 @@ impl<M: TextEngine> Core<M> {
         if !self.relators.is_empty() {
             self.sync_relations();
         }
+        if std::mem::take(&mut self.smooth_stale) {
+            self.sync_smooth_wheel();
+        }
         self.flush_dirty();
+        // The views of a text's attachments are put back as it is flushed.
+        if std::mem::take(&mut self.smooth_stale) {
+            self.sync_smooth_wheel();
+            self.flush_dirty();
+        }
         self.lap(Phase::Flush);
         let relayout = self.needs_layout;
         if relayout {
@@ -359,6 +370,14 @@ impl<M: TextEngine> Core<M> {
             self.layout_cells();
             for key in relaid {
                 self.emit_frames(key);
+                // The walk stops at the boundary, whose parent may not have
+                // been laid out again. The boundary's own area, if it
+                // changed, is the last item the walk mounts.
+                if let Some(MountItem::Overflow { id, .. }) = self.mount.last()
+                    && *id == self.nodes[key as usize].id
+                {
+                    self.queue_parent_overflow(key);
+                }
             }
             if !commit_anchors.is_empty() {
                 self.keep_resize_anchors(commit_anchors);
@@ -675,7 +694,11 @@ impl<M: TextEngine> Core<M> {
                             clipboard.set_item(Some(item.clone()));
                             self.answer_clipboard_write(crate::element::ClipboardWrite::Written);
                         }
-                        Command::SetClipboardImage(_) => clipboard.set_item(None),
+                        Command::SetClipboardImage(uri) => {
+                            if let Some(image) = crate::platform::clipboard::kept_image(uri) {
+                                clipboard.set_image(image);
+                            }
+                        }
                         Command::ReadClipboard {
                             id: request,
                             has_only,
@@ -688,8 +711,20 @@ impl<M: TextEngine> Core<M> {
                             };
                             self.answer_clipboard(*request, answer);
                         }
-                        Command::ReadClipboardImage { id: request, .. }
-                        | Command::ReadClipboardFiles { id: request } => {
+                        Command::ReadClipboardImage {
+                            id: request,
+                            has_only,
+                        } => {
+                            let image = clipboard.image();
+                            let answer = crate::platform::clipboard::kept_image_answer(
+                                *request,
+                                image.as_ref(),
+                                *has_only,
+                            );
+                            let answer = components::ClipboardAnswer::from_payload(&answer);
+                            self.answer_clipboard(*request, answer);
+                        }
+                        Command::ReadClipboardFiles { id: request } => {
                             self.answer_clipboard(*request, components::ClipboardAnswer::default());
                         }
                         _ => {}
@@ -716,6 +751,10 @@ impl<M: TextEngine> Core<M> {
                 }
                 Command::SendInput(_) if !self.access.allows_web_input() => {
                     self.deny("trusted web view input is not granted: add `\"input\": true` to capabilities.webview in nsh.json".into());
+                    continue;
+                }
+                Command::Load(load) if crate::access::is_script_address(&load.src) => {
+                    self.deny(SCRIPT_ADDRESS.into());
                     continue;
                 }
                 // As a `src` the capability does not allow: the page is

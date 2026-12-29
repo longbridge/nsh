@@ -115,7 +115,15 @@ fn decode(bytes: &ImageData, target: &Target) -> Result<(Picture, Natural), Stri
             Natural::Vector(raster.size),
         ));
     }
-    let image = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let mut image = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    // The header said the sides are swapped: stored sideways. Others are not
+    // asked, which takes a second decoder.
+    if image.width() != image.height()
+        && target.natural == Some(Natural::Pixels(image.height(), image.width()))
+        && let Some(turn) = orientation(bytes)
+    {
+        image.apply_orientation(turn);
+    }
     let (width, height) = (image.width(), image.height());
     let longest = target.longest;
     let image = if longest > 0 && longest < width.max(height) {
@@ -131,6 +139,14 @@ fn decode(bytes: &ImageData, target: &Target) -> Result<(Picture, Natural), Stri
         Picture::new(w, h, image.into_raw()),
         Natural::Pixels(width, height),
     ))
+}
+
+/// How the EXIF of `bytes` turns the picture.
+fn orientation(bytes: &[u8]) -> Option<image::metadata::Orientation> {
+    use image::ImageDecoder;
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes));
+    let mut decoder = reader.with_guessed_format().ok()?.into_decoder().ok()?;
+    decoder.orientation().ok()
 }
 
 /// Straight RGBA to premultiplied.
@@ -1153,6 +1169,35 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_photo_stored_sideways_is_turned() {
+        use image::ImageEncoder;
+        // Red over blue once turned a quarter clockwise (orientation 6).
+        let stored = image::RgbImage::from_fn(32, 16, |x, _| match x {
+            0..16 => image::Rgb([255, 0, 0]),
+            _ => image::Rgb([0, 0, 255]),
+        });
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut bytes);
+        let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0".to_vec();
+        exif.extend([0; 6]);
+        encoder.set_exif_metadata(exif).unwrap();
+        encoder
+            .write_image(&stored, 32, 16, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let target = Target {
+            natural: Natural::of(&bytes),
+            longest: 0,
+            frames: Frames::All,
+        };
+        let (picture, natural) = decode(&ImageData::new(bytes), &target).unwrap();
+        assert_eq!(natural, Natural::Pixels(16, 32));
+        let rgba = &picture.0.rgba;
+        assert!(rgba[0] > 200 && rgba[2] < 60);
+        let last = rgba.len() - 4;
+        assert!(rgba[last] < 60 && rgba[last + 2] > 200);
     }
 
     #[test]

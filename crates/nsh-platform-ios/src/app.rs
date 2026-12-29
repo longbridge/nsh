@@ -364,6 +364,7 @@ fn connect(mtm: MainThreadMarker, scene: &UIWindowScene) {
             limits: nsh_engine::Limits::standalone(),
             handoff: nsh_platform_apple::handoff::declared(),
             host: options.host,
+            own_app: true,
             ..SurfaceOptions::default()
         },
     );
@@ -412,6 +413,7 @@ fn hide_title(scene: &UIWindowScene) {
 /// ([`crate::on_application_event`]).
 pub fn run_app(source: AppSource, options: AppOptions) -> ! {
     let mtm = MainThreadMarker::new().expect("run_app must be called on the main thread");
+    nsh_platform_apple::http_store::guard_shared_cache();
     *LAUNCH.lock().expect("launch lock") = Some((source, options));
     let delegate = NSString::from_str(
         crate::application::delegate_class()

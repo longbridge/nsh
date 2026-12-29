@@ -7,11 +7,17 @@
 #[path = "accessibility/actions.rs"]
 mod actions;
 #[cfg(target_os = "macos")]
+#[path = "accessibility/behind_dialog.rs"]
+mod behind_dialog;
+#[cfg(target_os = "macos")]
 #[path = "support/display.rs"]
 mod display;
 #[cfg(target_os = "macos")]
 #[path = "accessibility/editor.rs"]
 mod editor;
+#[cfg(target_os = "macos")]
+#[path = "accessibility/heading_level.rs"]
+mod heading_level;
 #[cfg(target_os = "macos")]
 #[path = "accessibility/initial_disabled.rs"]
 mod initial_disabled;
@@ -39,13 +45,18 @@ mod sink_text;
 #[cfg(target_os = "macos")]
 #[path = "accessibility/table.rs"]
 mod table;
+#[cfg(target_os = "macos")]
+#[path = "support/window.rs"]
+mod test_window;
 
 #[cfg(target_os = "macos")]
 fn main() {
     macos::run();
+    heading_level::run();
     table::run();
     input_confirm::run();
     actions::run();
+    behind_dialog::run();
     leaf_frames::run();
     overlap::run();
     ruled_rows::run();
@@ -53,12 +64,7 @@ fn main() {
     rich_editor::run();
     editor::run();
     other_thread::run();
-    // Reads through hit tests alone.
-    if display::asleep() {
-        println!("accessibility initial disabled: skipped, the display is asleep");
-    } else {
-        initial_disabled::run();
-    }
+    initial_disabled::run();
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -827,7 +833,7 @@ mod macos {
             },
         );
         window.setContentView(Some(&app.view()));
-        window.orderFrontRegardless();
+        crate::test_window::show_background(&window);
         app.load(Root::of::<Screen>().into());
         let root = app.view();
 

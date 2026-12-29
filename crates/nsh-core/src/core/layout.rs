@@ -116,22 +116,15 @@ impl<M: TextEngine> Core<M> {
     }
 
     pub(super) fn layout_origin(&self, layout: LayoutId) -> taffy::Point<f32> {
-        let mut above = Vec::new();
-        let mut at = self.positioning_parent(layout);
-        while let Some(node) = at {
-            above.push(node);
-            at = self.positioning_parent(node);
+        let Some(around) = self.positioning_parent(layout) else {
+            return taffy::Point::ZERO;
+        };
+        let origin = self.layout_origin(around);
+        let l = self.layout.unrounded_layout(around);
+        taffy::Point {
+            x: origin.x + l.location.x,
+            y: origin.y + l.location.y,
         }
-        above
-            .iter()
-            .rev()
-            .fold(taffy::Point::ZERO, |origin, &node| {
-                let l = self.layout.unrounded_layout(node);
-                taffy::Point {
-                    x: origin.x + l.location.x,
-                    y: origin.y + l.location.y,
-                }
-            })
     }
 
     /// `layout`'s layout, rounded to the surface's device pixels as Taffy's
@@ -327,30 +320,61 @@ impl<M: TextEngine> Core<M> {
         depth
     }
 
-    /// How far the system UI at the top (status bar) reaches into `key`:
-    /// its root's top inset minus its offset in that root.
+    /// How far what covers the top of the window, or of the page, around
+    /// `key` reaches into it: the status bar, or the page's native header,
+    /// less how far down `key` starts. A page without a header passes on what
+    /// covers its own stack.
     pub(super) fn top_overlap(&self, key: Key) -> f32 {
+        // Where a box starts in its layout root, on the pixel its frame is.
+        // Every page asks for it in every layout, and most stacks are at the
+        // very top of theirs: only what is not is added up and rounded.
+        let ratio = self.frame_ratio().height;
+        let top = |layout| {
+            if self.layout.starts_at_top(layout) {
+                return 0.0;
+            }
+            let l = self.layout.unrounded_layout(layout);
+            let y = self.layout_origin(layout).y + l.location.y;
+            (edges(y, l.size.height, ratio).0 / f64::from(ratio)) as f32
+        };
         let mut y = 0.0;
         let mut k = key;
         loop {
-            let n = &self.nodes[k as usize];
-            if k == self.root {
-                return (self.safe_area.top.0 - y).max(0.0);
+            // Where it starts in its layout root, by this round's layout: the
+            // frames of what was laid out alone follow at the round's end.
+            y += self.nodes[k as usize].layout.map_or(0.0, top);
+            let mut n = &self.nodes[k as usize];
+            while k != self.root && !n.is_layout_root() && n.kind != Kind::Cell {
+                if n.parent == NO_KEY {
+                    return 0.0;
+                }
+                k = n.parent;
+                n = &self.nodes[k as usize];
             }
-            if n.is_layout_root() {
-                let inset = match n.kind {
-                    Kind::Modal => n.root.as_ref().map_or(0.0, |r| r.insets.top.0),
-                    _ => 0.0,
-                };
-                return (inset - y).max(0.0);
-            }
-            if !n.frame.origin.y.0.is_nan() {
-                y += n.frame.origin.y.0;
-            }
-            if n.parent == NO_KEY {
-                return 0.0;
-            }
-            k = n.parent;
+            y -= n.layout.map_or(0.0, top);
+            let inset = match (n.kind, n.root.as_ref()) {
+                _ if k == self.root => self.safe_area.top.0,
+                (Kind::Modal, Some(r)) => r.insets.top.0,
+                // Its content starts below the header, or under it.
+                (Kind::Screen, Some(r)) if r.screen.header_visible => {
+                    r.laid_out.map_or(0.0, |(_, header)| header)
+                }
+                // It fills its stack.
+                (Kind::Screen, Some(_)) if n.parent != NO_KEY => {
+                    k = n.parent;
+                    continue;
+                }
+                // Its list places it.
+                (Kind::Cell, _) if n.parent != NO_KEY => {
+                    if !n.frame.origin.y.0.is_nan() {
+                        y += n.frame.origin.y.0;
+                    }
+                    k = n.parent;
+                    continue;
+                }
+                _ => 0.0,
+            };
+            return (inset - y).max(0.0);
         }
     }
 
@@ -373,8 +397,18 @@ impl<M: TextEngine> Core<M> {
         let parent = self.nodes[key as usize].parent;
         let p = self.nodes.get(parent as usize)?;
         let stack_layout = p.layout.filter(|_| p.kind == Kind::Stack)?;
-        let s = self.rounded_layout(stack_layout).size;
-        Some(size_pt(s.width, s.height))
+        // [`rounded`]'s size alone: every page asks for it in every layout.
+        let l = self.layout.unrounded_layout(stack_layout);
+        let origin = self.layout_origin(stack_layout);
+        let ratio = self.frame_ratio();
+        let length = |start: f32, len: f32, ratio: f32| {
+            let (from, to) = edges(start, len, ratio);
+            ((to - from) / f64::from(ratio)) as f32
+        };
+        Some(size_pt(
+            length(origin.x + l.location.x, l.size.width, ratio.width),
+            length(origin.y + l.location.y, l.size.height, ratio.height),
+        ))
     }
 
     /// The `header` slot item of screen `key`, once created.
@@ -1313,18 +1347,7 @@ impl<M: TextEngine> Core<M> {
                         },
                         size.height,
                     );
-                    let trials = std::cell::Cell::new(0);
-                    let text = Arc::new(fitted(
-                        engine,
-                        &cx.text,
-                        &cx.alignments,
-                        &cx.options,
-                        fit_size,
-                        min,
-                        &trials,
-                    ));
-                    cache.prepares += trials.get() + 1;
-                    let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
+                    let (text, prepared) = fitted(engine, cache, cx, fit_size, min);
                     let text_layout = engine.layout(&prepared, fit_size);
                     commit_text(
                         engine,

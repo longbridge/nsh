@@ -76,20 +76,31 @@ export function segmentedLook(o?: SegmentedLookOptions) {
   const height = pointer ? (small ? 24 : 30) : small ? 32 : 36;
   const corner = (height - 2 * inset) / 2;
   const thumb = (): ViewStyle => ({ borderRadius: corner, borderCurve: "continuous", borderWidth: 1, ...finish.thumb });
+  const track = (): ViewStyle => ({
+    height,
+    alignSelf: spread ? "stretch" : "flex-start",
+    borderRadius: corner + inset,
+    borderCurve: "continuous",
+    backgroundColor: colors.well,
+  });
+  const strip: ViewStyle = { flexDirection: "row", padding: inset, gap: inset };
   return {
+    /** It spans the row (a touch screen, or `fill`). */
+    spread,
     class: stripClass,
     indicatorClass: thumbDrop,
     get style(): ViewStyle {
-      return {
-        height,
-        flexDirection: "row",
-        alignSelf: spread ? "stretch" : "flex-start",
-        padding: inset,
-        gap: inset,
-        borderRadius: corner + inset,
-        borderCurve: "continuous",
-        backgroundColor: colors.well,
-      };
+      return { ...track(), ...strip };
+    },
+    /**
+     * For labels that may not fit the row: the track on a horizontal scroll view and, on the `Tabs` in it,
+     * the segments' row (`stripStyle`), which scrolls inside the track.
+     */
+    get trackStyle(): ViewStyle {
+      return track();
+    },
+    get stripStyle(): ViewStyle {
+      return { ...strip, height, flexGrow: 1 };
     },
     /** The thumb as `Tabs`' indicator, which the core springs to the selected tab. */
     get indicatorStyle(): ViewStyle {
@@ -101,7 +112,9 @@ export function segmentedLook(o?: SegmentedLookOptions) {
     },
     segment(_state: TabState): TabLook {
       return {
-        class: "group",
+        // `min-w-auto`: equal shares, but never narrower than the label. Labels that do not fit the row
+        // widen the strip (`Segmented` scrolls it) instead of running into each other.
+        class: spread ? "group min-w-auto" : "group",
         // A clear edge the thumb's takes over, so a checked segment keeps its size.
         style: {
           ...(spread ? { flex: 1, paddingHorizontal: 7 } : { paddingHorizontal: 9 }),
@@ -126,11 +139,12 @@ export function segmentedLook(o?: SegmentedLookOptions) {
         get class(): string {
           return labelClass(!!read(selected));
         },
-        style: { numberOfLines: 1, fontSize: pointer ? 12 : small ? 13 : 14, fontWeight: "500" } as TextStyle,
+        // `max-content`: its segment is at least as wide as the whole label, not as its longest word.
+        style: { width: "max-content", numberOfLines: 1, fontSize: pointer ? 12 : small ? 13 : 14, fontWeight: "500" } as TextStyle,
       };
     },
     get count(): TextStyle {
-      return { fontSize: pointer ? 11 : 12, color: colors.faint, fontVariant: ["tabular-nums"] };
+      return { width: "max-content", numberOfLines: 1, fontSize: pointer ? 11 : 12, color: colors.faint, fontVariant: ["tabular-nums"] };
     },
   };
 }

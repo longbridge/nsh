@@ -42,6 +42,19 @@ fn scratch(test: &str) -> PathBuf {
 }
 
 #[test]
+fn a_namespace_may_end_in_any_character() {
+    // With a `use`, however short, the namespaces are checked.
+    for name in ["urn:é", "urn:名", "é", ""] {
+        for quote in ['"', '\''] {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:x={quote}{name}{quote} width="10" height="10"><defs><rect id="a" width="1" height="1"/></defs><use href="#a"/></svg>"##
+            );
+            assert_eq!(size(svg.as_bytes()), Ok(pt(10.0, 10.0)), "{svg}");
+        }
+    }
+}
+
+#[test]
 fn svg_raster_sniffs_bytes_not_names() {
     assert!(sniff(ICON));
     assert!(
@@ -751,22 +764,30 @@ fn svg_safety_text_reference_fan_out_is_bounded() {
 
 #[test]
 fn svg_safety_text_reference_spelling_matches_usvg() {
-    // usvg takes `xlink:href` before `href`, and its IRI parser ignores spaces
-    // around the `#id`. The walk must resolve the same references, or 100 uses
-    // of a 1000-character text lay out 100 000 characters uncounted.
+    // usvg takes `href` before `xlink:href`. A `tref` takes `xlink:href`
+    // first, then the first `href` in any namespace. The IRI parser ignores
+    // spaces around the `#id`. The walk must resolve the same references, or
+    // 100 uses of a 1000-character text lay out 100 000 characters uncounted.
     let text = "a".repeat(1000);
     let doc = |uses: &str| {
         format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><defs><text id="t">{text}</text><g id="e"/></defs>{uses}</svg>"##
+            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:x="urn:x" width="10" height="10"><defs><text id="t">{text}</text><g id="e"/></defs>{uses}</svg>"##
         )
     };
     for uses in [
         r##"<use href=" #t"/>"##.repeat(100),
         r##"<use href="#t "/>"##.repeat(100),
-        r##"<use href="#e" xlink:href="#t"/>"##.repeat(100),
+        r##"<use href="#t" xlink:href="#e"/>"##.repeat(100),
+        r##"<use xlink:href="#e" href="#t"/>"##.repeat(100),
+        r##"<text><tref href="#e" xlink:href="#t"/></text>"##.repeat(100),
+        r##"<text><tref x:href="#t"/></text>"##.repeat(100),
+        r##"<text><tref x:href="#t" href="#e"/></text>"##.repeat(100),
     ] {
         assert_eq!(size(doc(&uses).as_bytes()), Err(Error::TooMuchText));
     }
+    // A `use` ignores an `href` in another namespace, so it copies nothing.
+    let ignored = r##"<use x:href="#t"/>"##.repeat(100);
+    assert!(size(doc(&ignored).as_bytes()).is_ok());
 }
 
 #[test]
@@ -780,6 +801,110 @@ fn svg_safety_text_tref_does_not_stop_at_a_cycle() {
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><g id="A">{text}<text x="0" y="9"><tref href="#A"/></text></g></defs>{uses}</svg>"##
     );
     assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText));
+}
+
+#[test]
+fn svg_safety_text_in_a_cycle_is_bounded() {
+    // `a` leads to `b` and `b` back to `a`. What is counted for `b` inside `a`
+    // stops at `a`; that is not what `b` lays out where it is used itself.
+    let text = format!(r#"<text y="9">{}</text>"#, "a".repeat(1000));
+    let b = r##"<g id="b"><use href="#a"/></g>"##;
+    for a in [
+        format!(
+            r##"<filter id="f"><feImage href="#b"/></filter><g id="a">{text}<rect filter="url(#f)"/></g>"##
+        ),
+        format!(
+            r##"<mask id="m"><use href="#b"/></mask><g id="a">{text}<rect mask="url(#m)"/></g>"##
+        ),
+        format!(
+            r##"<clipPath id="c"><use href="#b"/></clipPath><g id="a">{text}<rect clip-path="url(#c)"/></g>"##
+        ),
+    ] {
+        let doc = format!(
+            r##"{OPEN}<defs>{a}{b}</defs><use href="#a"/>{}</svg>"##,
+            r##"<use href="#b"/>"##.repeat(100)
+        );
+        assert_eq!(check(&doc), Err(Error::TooMuchText), "{a}");
+    }
+}
+
+#[test]
+fn svg_safety_long_resource_links_in_a_cycle_are_bounded() {
+    // Seven groups lead to each other, so each is counted in every order of the
+    // others, and `f0` to `f3` with it: their `href`s lead back to the filter
+    // that all of it is in, so a count of them is kept for one order only. Each
+    // link is a step, or a small document takes minutes.
+    let count = 7;
+    let doc = |links: usize| {
+        let links: String = (0..links)
+            .map(|i| format!(r##"<filter id="f{i}" href="#f{}"/>"##, i + 1))
+            .chain([format!(r#"<filter id="f{links}" filter="url(#R)"/>"#)])
+            .collect();
+        let groups: String = (0..count)
+            .map(|i| {
+                let images: String = (0..count)
+                    .filter(|other| *other != i)
+                    .map(|other| format!(r##"<feImage href="#g{other}"/>"##))
+                    .collect();
+                format!(r#"<g id="g{i}" filter="url(#f0) url(#f1) url(#f2) url(#f3)">{images}</g>"#)
+            })
+            .collect();
+        format!(r#"{OPEN}{links}<filter id="R">{groups}</filter><g filter="url(#R)"/></svg>"#)
+    };
+    assert_eq!(check(&doc(10)), Ok(false));
+    assert_eq!(check(&doc(240)), Err(Error::TooManyNodes));
+}
+
+#[test]
+fn svg_safety_siblings_in_a_cycle_are_counted_once() {
+    // What `b` expands to inside `a` is counted for the first of its uses there.
+    // Counting it for each takes the product of the uses and of what is in `b`,
+    // over the limit though little of it is drawn.
+    let blank = "<desc/>".repeat(8000);
+    let uses = |ids: &[&str], count| -> String {
+        let uses = ids.iter().map(|id| format!(r##"<use href="#{id}"/>"##));
+        uses.collect::<String>().repeat(count)
+    };
+    let rects = |id, count| format!(r#"<rect mask="url(#{id})"/>"#).repeat(count);
+    for body in [
+        format!(
+            r#"<defs><g id="a"><g id="b">{blank}{}</g>{}</g></defs>{}"#,
+            uses(&["a", "b"], 1),
+            uses(&["b"], 1000),
+            uses(&["a"], 1)
+        ),
+        // Counting `c` inside `b` must not replace what it is in `a`.
+        format!(
+            r#"<defs><g id="a">{blank}{}</g><g id="b">{blank}{}</g><g id="c">{blank}{}</g></defs>{}"#,
+            uses(&["b", "c"], 40),
+            uses(&["c", "a"], 40),
+            uses(&["a", "b"], 40),
+            uses(&["a"], 1)
+        ),
+        format!(
+            r#"<mask id="a">{}</mask><mask id="b">{blank}{}</mask>{}"#,
+            rects("b", 1000),
+            rects("a", 1),
+            rects("a", 1)
+        ),
+    ] {
+        assert_eq!(
+            check(&format!("{OPEN}{body}</svg>")),
+            Ok(false),
+            "{}",
+            &body[..40]
+        );
+    }
+}
+
+#[test]
+fn svg_a_clip_path_in_a_cycle_is_counted_once() {
+    // usvg converts the clip path once, for the first of the uses of `b`.
+    let text = "a".repeat(super::MAX_TEXT_CHARS / 2 + 1);
+    let doc = format!(
+        r##"{OPEN}<clipPath id="c"><text>{text}</text></clipPath><defs><g id="a"><use href="#b"/><use href="#b"/></g><g id="b" clip-path="url(#c)"><use href="#a"/></g></defs><use href="#a"/></svg>"##
+    );
+    assert_eq!(check(&doc), Ok(true));
 }
 
 #[test]
@@ -1374,7 +1499,9 @@ fn svg_safety_references_in_a_document_are_limited() {
         ),
     ];
     for (doc, at) in docs.iter().zip(0..) {
-        assert_eq!(Nesting::of(&xml(doc).unwrap()), None, "{at}");
+        // Not with `xml`, which refuses the styles of one before this.
+        let xml = roxmltree::Document::parse(doc).unwrap();
+        assert_eq!(Nesting::of(&xml), None, "{at}");
         assert_eq!(
             size(doc.as_bytes()).err(),
             Some(Error::TooManyNodes),
@@ -1398,7 +1525,8 @@ fn svg_safety_references_in_a_document_are_limited() {
     }
 }
 
-/// `check_text` ignores the case of a property, where usvg does not.
+/// The bound ignores the case of a property, where usvg does not: it may only
+/// count too much.
 #[test]
 fn svg_safety_inherit_in_capitals_is_followed() {
     let doc = |name: &str| {
@@ -2130,5 +2258,146 @@ mod as_drawing {
     fn svg_drawing_of_no_svg_fails() {
         assert!(matches!(drawing("<html/>"), Err(Error::Invalid(_))));
         assert!(drawing("not xml").is_err());
+    }
+
+    /// A shared `userSpaceOnUse` `<clipPath>` referenced across `<use>` groups
+    /// is deduplicated via `Arc<[PathOp]>`, bounded by `MAX_STORED` and `MAX_REPLAYED`, and
+    /// accounted for by `drawings::cost()`.
+    #[test]
+    fn svg_drawing_dedups_and_bounds_shared_clip_path_ops_and_cache_cost() {
+        use std::sync::Arc;
+
+        use rustc_hash::FxHashSet;
+
+        use crate::canvas::PathOp;
+
+        let make_dag = |segments: usize, levels: usize| -> String {
+            let mut d = String::from("M0 0");
+            for i in 0..segments {
+                let x = (i % 10) + 1;
+                d.push_str(&format!(" L{x} 1"));
+            }
+            let mut defs = format!(
+                r##"<clipPath id="c"><path d="{d}"/></clipPath><g id="g0" clip-path="url(#c)"><rect width="5" height="5"/></g>"##
+            );
+            for level in 1..=levels {
+                let prev = level - 1;
+                defs.push_str(&format!(
+                    r##"<g id="g{level}"><use href="#g{prev}"/><use href="#g{prev}"/><use href="#g{prev}"/></g>"##
+                ));
+            }
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs>{defs}</defs><use href="#g{levels}"/></svg>"##
+            )
+        };
+
+        // 2,000 segments × 3^5 (243) groups = ~486k emitted PathOps:
+        // succeeds, deduplicates all 243 clips onto one shared `Arc<[PathOp]>`,
+        // and reports accurate cache cost charging that shared clip exactly once.
+        let within_cap = make_dag(2_000, 5);
+        let d = drawing(&within_cap).unwrap();
+        let baseline_small_clip = drawing(&make_dag(1, 5)).unwrap();
+        let clip_paths: Vec<_> = d
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                CanvasOp::Clip(Some(p), _) => Some(p),
+                _ => None,
+            })
+            .collect();
+        let baseline_clip_paths: Vec<_> = baseline_small_clip
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                CanvasOp::Clip(Some(p), _) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clip_paths.len(), 243);
+        assert_eq!(d.ops.len(), baseline_small_clip.ops.len());
+        assert_eq!(d.ops.capacity(), baseline_small_clip.ops.capacity());
+        let unique_ptrs: FxHashSet<usize> = clip_paths
+            .iter()
+            .map(|p| Arc::as_ptr(p) as *const () as usize)
+            .collect();
+        assert_eq!(
+            unique_ptrs.len(),
+            1,
+            "shared clipPath should share one Arc<[PathOp]>"
+        );
+        let expected_clip_delta =
+            (clip_paths[0].len() - baseline_clip_paths[0].len()) * std::mem::size_of::<PathOp>();
+        let cost_delta =
+            super::super::drawings::cost(&d) - super::super::drawings::cost(&baseline_small_clip);
+        assert_eq!(
+            cost_delta, expected_clip_delta,
+            "shared clipPath should be charged once in cache cost (delta {cost_delta} vs {expected_clip_delta})"
+        );
+
+        // A single large unshared path's `PathOp` storage is also counted in `cost()`.
+        let mut big_d = String::from("M0 0");
+        for i in 0..20_000 {
+            big_d.push_str(&format!(" L{} 1", (i % 10) + 1));
+        }
+        let single_big = drawing(&format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="{big_d}"/></svg>"##
+        ))
+        .unwrap();
+        let single_path_bytes = 20_001 * std::mem::size_of::<PathOp>();
+        let single_cost = super::super::drawings::cost(&single_big);
+        assert!(
+            single_cost >= single_path_bytes,
+            "cache cost {single_cost} must include path bytes {single_path_bytes}"
+        );
+
+        // 10,000 segments x 243 groups replay 2.43M PathOps but store one
+        // clip path: drawn. 40,000 segments replay 9.7M: refused.
+        assert!(drawing(&make_dag(10_000, 5)).is_ok());
+        let err = drawing(&make_dag(40_000, 5)).unwrap_err();
+        assert!(matches!(err, Error::TooManyNodes), "{err}");
+
+        // `<use>` copies a path's segments: 6,000 x 243 store 1.46M. A fill and
+        // a stroke share one copy, and a stretched radial gradient stores only
+        // the transformed one: 3,000 x 243 store 729k either way.
+        let copied = |segments: usize, paint: &str| {
+            let d = "l1 1-1 2".repeat(segments / 2);
+            let mut defs = format!(
+                r##"<radialGradient id="rg"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></radialGradient><g id="g0"><path d="M0 0{d}" {paint}/></g>"##
+            );
+            for level in 1..=5 {
+                let used = format!(r##"<use href="#g{}"/>"##, level - 1).repeat(3);
+                defs.push_str(&format!(r##"<g id="g{level}">{used}</g>"##));
+            }
+            drawing(&format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs>{defs}</defs><use href="#g5"/></svg>"##
+            ))
+        };
+        assert!(matches!(
+            copied(6_000, r##"fill="red""##),
+            Err(Error::TooManyNodes)
+        ));
+        assert!(copied(3_000, r##"fill="red" stroke="black""##).is_ok());
+        assert!(copied(3_000, r##"fill="url(#rg)""##).is_ok());
+    }
+
+    /// A large document that repeats nothing is drawn, however many segments
+    /// it writes out: the limit on stored segments grows with its length.
+    #[test]
+    fn svg_drawing_keeps_large_documents_without_repeats() {
+        let line = format!(r##"<path d="M0 0{}"/>"##, "l1 1-1 2".repeat(1_000));
+        let map = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><g fill="red" stroke="black">{}</g></svg>"##,
+            line.repeat(600)
+        );
+        let stored: usize = drawing(&map)
+            .unwrap()
+            .ops
+            .iter()
+            .map(|op| match op {
+                CanvasOp::Fill(Some(p), _) => p.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(stored > 1 << 20, "{stored}");
     }
 }

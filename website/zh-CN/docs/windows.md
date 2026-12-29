@@ -74,6 +74,7 @@ nsh package App.tsx --target windows [--run]   # TSX 应用
   nsh\bundle.nshc         编译后的 TSX 应用
   nsh\assets\…           应用导入的资源（也包括 Rust crate 的 `assets!()`）
   nsh\app.json           窗口标题、应用 id、版本、外观和 nsh.json 中的窗口设置
+  WebView2Loader.dll     启动 WebView2；使用 nsh 的 x86_64 发布版运行器且应用可能显示 Web 视图时才有，许可证放在旁边
 .nsh\out\<Name>.zip
 .nsh\out\<Name>.iss        安装程序的 Inno Setup 脚本
 .nsh\out\<Name>-setup.exe  安装程序，装有 Inno Setup 6 时生成
@@ -252,6 +253,8 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 | 方向键；Page Up / Down、Space、Shift+Space；Home / End、Ctrl+Home / End | 滚动有焦点的视图所在或鼠标下方的滚动视图：一行、一页、到开头 / 结尾（输入框有焦点时不滚动） |
 | F11、Alt+F4 | 让有键盘焦点的窗口全屏（该窗口可调整大小并可最大化时）、关闭窗口（`nsh package` 和 `nsh run` 的应用） |
 | Ctrl+R、F5 | 重新加载最新的构建（`nsh run`） |
+
+在可选文本和 `RichEditor` 中，双击中文或日文时，Windows 会用系统词典选中整个词。例如，在「选择这一句话」中双击「择」，就会选中「选择」。
 
 快捷键适用于任何键盘布局（在西里尔或希腊字母布局下，Ctrl+C 是美式布局中输入 C 的那个键）。确认输入法组合文字（中文、日文等）的回车
 不会提交。`onKeyPress` 报告的与 React Native 一致：输入的文字、`"Enter"`、`"Backspace"` 和 `"Escape"`；粘贴的文字不报告。

@@ -33,7 +33,7 @@ WORKFLOWS = {
         ],
         # Pull requests build the site only when it or the web runtime changes:
         # Rust application's `web` job builds the web runtime for every change
-        # to the crates, and main's deployment builds the site after a merge.
+        # to the crates, and main's run builds the site after a merge.
         "pull_request": [
             "website/**", "skills/**", "examples/tasks/**", "examples/tasks-rs/**",
             "crates/nsh-platform-web/**",
@@ -105,6 +105,7 @@ WORKFLOWS = {
         "files": [
             "examples/gallery/fonts/**",
             "crates/nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf",
+            ".github/ci/apple-cc.sh",
         ],
         "target_os": "ios",
     },
@@ -127,7 +128,7 @@ WORKFLOWS = {
             "examples/counter/**", "examples/gallery/**", "examples/gallery-rs/**",
             "examples/rust-exports/**", "examples/post-editor/**", "examples/tasks-rs/**",
             "examples/extra/**", "tests/compat/rust/generic-maps/**", "tests/compat/rust/tagged-enum/**", ".github/ci/wasi-test.mjs",
-            "tests/web/tree/**",
+            "tests/web/random/**", "tests/web/tree/**",
         ],
     },
 }

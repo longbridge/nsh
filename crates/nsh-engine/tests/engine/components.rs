@@ -729,6 +729,34 @@ fn a_components_event_handler_error_is_reported() {
     );
 }
 
+/// Items without an end (one holding itself, a tree of data that nests
+/// thousands deep) are a prop refused with a warning, not the end of the
+/// app's process.
+#[test]
+fn items_nested_without_an_end_are_refused() {
+    let (_engine, rx) = start(
+        r#"import { mount, Text, View } from "nsh";
+import { MenuButton, Tree } from "nsh/base";
+const circle: any = { id: "a", label: "a" };
+circle.children = [circle];
+let deep: any = { id: "end", label: "end" };
+for (let i = 0; i < 5000; i++) deep = { id: `${i}`, label: "a", children: [deep] };
+const menu: any = { id: "a", label: "a" };
+menu.items = [menu];
+mount(() => (
+  <View>
+    <Tree items={[circle]} />
+    <Tree items={[deep]} />
+    <MenuButton items={[menu]}><Text>More</Text></MenuButton>
+    <Text>ready</Text>
+  </View>
+));
+"#,
+    );
+    let batches = until(&rx, |b| shows(b, "ready"));
+    assert!(batches.iter().any(|b| shows(b, "ready")));
+}
+
 const LAZY_SHEET: &str = r#"import { mount, signal, untracked, Text } from "nsh";
 import { Sheet } from "test/ui";
 
@@ -3228,6 +3256,8 @@ fn the_apps_font_scale_overrides_the_systems() {
     // The system's text size changes: the app's holds.
     engine.control().set_environment(Environment {
         font_scale: 2.0,
+        // Android's at 2: large text grows less.
+        font_curve: Some([16.0, 20.0, 24.0, 26.0, 30.0, 34.0, 36.0, 38.0, 100.0].map(px)),
         color_scheme: nsh_core::platform::ColorScheme::Dark,
         ..Environment::default()
     });
@@ -3248,7 +3278,7 @@ fn the_apps_font_scale_overrides_the_systems() {
         system.iter().any(|b| shows(b, "scale 2 dark")),
         "{system:?}"
     );
-    assert_eq!(sample(&system), Some(size * 2.0));
+    assert_eq!((size, sample(&system)), (14.0, Some(26.0)));
 }
 
 const TOKENS: &str = r#"import { mount, Text, token } from "nsh";
@@ -4298,6 +4328,64 @@ fn set_locale_lays_a_js_app_out_in_its_languages_direction() {
         })
         .next_back();
     assert_eq!(last, Some(true));
+}
+
+/// An app in English, whose translations change (`CHANGE`) when pressed.
+const LANGUAGE_PACK: &str = r#"import { mount, Text, View } from "nsh";
+import { addTranslations, t } from "nsh/i18n";
+import { i18n } from "nsh:rt";
+
+i18n(JSON.stringify({ translations: { en: { hello: "Hello" } } }));
+
+mount(() => (
+  <View>
+    <Text onPress={() => CHANGE}>{t("hello")}</Text>
+  </View>
+));
+"#;
+
+#[test]
+fn a_js_app_is_laid_out_in_the_direction_of_the_language_it_shows() {
+    let arabic = nsh_engine::Locale::parse("ar-SA").unwrap();
+    let mut environment = Environment {
+        locale: arabic,
+        rtl: true,
+        ..Environment::default()
+    };
+    environment.locale_settings.languages = nsh_engine::Languages::one(arabic);
+    // The root's direction by the time `text` shows, and the text's id.
+    let shown = |rx: &Receiver<MountBatch>, text: &str| {
+        let batches = until(rx, |b| shows(b, text));
+        let items = batches.iter().flat_map(|b| &b.items);
+        let direction = items.rev().find_map(|item| match item {
+            MountItem::LayoutDirection { rtl } => Some(*rtl),
+            _ => None,
+        });
+        let id = text_ids(batches.last().unwrap(), text).unwrap();
+        (direction, id)
+    };
+    // It gets Arabic, or has no translations left: then the user's counts.
+    for (change, after) in [
+        (r#"addTranslations({ ar: { hello: "مرحبا" } })"#, "مرحبا"),
+        (
+            r#"i18n(JSON.stringify({ translations: {} }))"#,
+            "ar-SA.hello",
+        ),
+    ] {
+        let (engine, rx) = start_in(&LANGUAGE_PACK.replace("CHANGE", change), environment);
+        // It has no Arabic: its English, left to right.
+        let (direction, id) = shown(&rx, "Hello");
+        assert_eq!(direction, Some(false));
+        engine
+            .control()
+            .dispatch_event(id, EventKind::Press, EventPayload::None);
+        assert_eq!(shown(&rx, after).0, Some(true), "{change}");
+    }
+    // A page's own direction stays, also where it is that of the user's
+    // Arabic.
+    environment.explicit_direction = true;
+    let (_engine, rx) = start_in(&LANGUAGE_PACK.replace("CHANGE", "{}"), environment);
+    assert_eq!(shown(&rx, "Hello").0, Some(true));
 }
 
 /// Persian's data, as the bundle of an app listing it carries it: numbers
@@ -14929,4 +15017,60 @@ setTimeout(() => source.set("two"), 0);
     assert_eq!(warned.len(), 1, "{warned:?}");
     // The bundle's location is mapped back to the app's file and line.
     assert!(warned[0].contains(".tsx:5:"), "{warned:?}");
+}
+
+const SPELL_CHECK_INPUTS: &str = r#"import { mount, View } from "nsh";
+import { Input } from "nsh/base";
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <Input testID="plain" multiline />
+    <Input testID="prose" multiline autoCorrect={false} spellCheck={true} />
+    <Input testID="code" multiline autoCorrect={true} spellCheck={false} />
+    <Input testID="password" multiline autoComplete="current-password" spellCheck={true} />
+  </View>
+));
+"#;
+
+#[test]
+fn input_spell_check_prop_reaches_the_native_config() {
+    use nsh_core::platform::Os;
+    let (_engine, rx) = start(SPELL_CHECK_INPUTS);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let test_id = |id: u32| {
+        first.items.iter().find_map(|i| match i {
+            MountItem::ViewProps { id: at, props } if *at == id => props.test_id.clone(),
+            _ => None,
+        })
+    };
+    let config = |name: &str| {
+        first
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Input { id, config } if test_id(*id).as_deref() == Some(name) => {
+                    Some((**config).clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the {name} input's config"))
+    };
+    let plain = config("plain");
+    assert_eq!(plain.spell_check, None);
+    assert!(plain.auto_correct);
+    assert!(plain.checks_spelling(Os::MacOs));
+    let prose = config("prose");
+    assert_eq!(prose.spell_check, Some(true));
+    assert!(!prose.auto_correct);
+    assert!(prose.checks_spelling(Os::MacOs));
+    let code = config("code");
+    assert_eq!(code.spell_check, Some(false));
+    assert!(code.auto_correct);
+    assert!(!code.checks_spelling(Os::MacOs));
+    let password = config("password");
+    assert_eq!(password.spell_check, Some(true));
+    assert!(password.visible_password());
+    assert!(!password.checks_spelling(Os::MacOs));
+    assert!(!password.checks_spelling(Os::Ios));
 }

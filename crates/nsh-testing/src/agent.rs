@@ -36,6 +36,7 @@ use nsh_core::time::Instant;
 use nsh_core::{
     MountBatch, NodeId,
     geometry::{Bounds, Point, Points, Size, point, px},
+    platform::Os,
 };
 use nsh_dev::protocol::{
     AccessibilityNode, LayoutNode, PickTarget, SceneQuery, SpanStyle, StepOutcome,
@@ -332,7 +333,6 @@ struct Setup {
     viewport: Option<Size<Points>>,
 }
 
-#[derive(Default)]
 struct State {
     screen: Screen,
     /// Batches applied so far.
@@ -347,6 +347,36 @@ struct State {
     /// without a step looking.
     errors: Vec<String>,
 }
+
+impl Default for State {
+    fn default() -> Self {
+        let mut screen = Screen::default();
+        screen.set_os(OS);
+        State {
+            screen,
+            batches: 0,
+            last: None,
+            started_at: 0,
+            errors: Vec::new(),
+        }
+    }
+}
+
+/// The platform of the host a [`Model`] is built into: on the web the page
+/// has it, not the process that runs the tests.
+const OS: Os = if cfg!(target_arch = "wasm32") {
+    Os::Web
+} else if cfg!(target_os = "android") {
+    Os::Android
+} else if cfg!(target_os = "ios") {
+    Os::Ios
+} else if cfg!(target_os = "macos") {
+    Os::MacOs
+} else if cfg!(target_os = "windows") {
+    Os::Windows
+} else {
+    Os::Linux
+};
 
 /// How many of the app's errors a [`Model`] keeps for the next step.
 const KEPT_ERRORS: usize = 64;
@@ -1028,9 +1058,9 @@ pub trait Scene: Send + Sync {
         false
     }
     /// Whether a test holds the manual clock ([`Model::move_clock`] with
-    /// [`ClockChange::Pause`]): then no step and no wait moves it, and the
-    /// animations, which a platform times by it, are not a change to wait
-    /// for.
+    /// [`ClockChange::Pause`]): then no wait moves it, and a step only as
+    /// its gesture plays ([`Agent::play`]), and the animations, which a
+    /// platform times by it, are not a change to wait for.
     fn clock_held(&self) -> bool {
         false
     }
@@ -1764,9 +1794,12 @@ pub trait Native: Send + Sync {
     /// bounds so the agent can scroll them into view; `None` means the
     /// platform has no displayed view for this node.
     fn bounds(&self, id: NodeId) -> Option<Bounds<Points>>;
-    /// The frame in window coordinates for `app.layout`, including native
+    /// The frame in the app's root for `app.layout`, including native
     /// scrolling. Backends that apply visual transforms in `bounds` can
-    /// supply the frame before those transforms here.
+    /// supply the frame before those transforms here. Backends whose root
+    /// may be anywhere in an embedding app's window supply the frame in the
+    /// root here. A modal in a separate window uses that window's
+    /// coordinates.
     fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
         self.bounds(id)
     }
@@ -2906,7 +2939,7 @@ impl Agent {
         layout.clipped = scrollers.iter().any(|&(scroller, _)| {
             self.native
                 .layout_bounds(scroller)
-                .is_some_and(|b| b.intersect(&bounds) != bounds)
+                .is_some_and(|b| crate::screen::cuts(&b, &bounds))
         });
         Ok(Some(layout))
     }
@@ -3295,7 +3328,7 @@ impl Agent {
                 Point::new(Points(0.0), Points(step))
             };
             self.clear_quiet();
-            self.native.scroll(middle, delta);
+            self.play(|| self.native.scroll(middle, delta))?;
             self.stopped(id)?;
             before = Some(at);
         }
@@ -3435,6 +3468,39 @@ impl Agent {
         moved.and_then(|()| self.settled())
     }
 
+    /// Plays a gesture, which takes the platform some frames. While a test
+    /// holds the app's clock, the clock moves along by the time it takes, a
+    /// display frame at a time, as headless: the platform times by it where
+    /// the gesture brings what it moves.
+    fn play<T: Send>(&self, gesture: impl FnOnce() -> T + Send) -> Result<T, String> {
+        if !self.scene.clock_held() {
+            return Ok(gesture());
+        }
+        let mut at = Instant::now();
+        let mut move_to = |now: Instant| {
+            let ms = now.saturating_duration_since(at).as_millis() as u64;
+            at += Duration::from_millis(ms);
+            self.scene
+                .move_clock(nsh_dev::protocol::ClockChange::RunFor { ms })
+        };
+        std::thread::scope(|s| {
+            let gesture = s.spawn(|| (gesture(), Instant::now()));
+            loop {
+                std::thread::sleep(FRAME);
+                if gesture.is_finished() {
+                    break;
+                }
+                move_to(Instant::now())?;
+            }
+            let (done, ended) = gesture
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e));
+            // No further, however long the app took over the last frame:
+            // the test moves the clock from there.
+            move_to(ended).map(|()| done)
+        })
+    }
+
     /// Focuses the input `selector` names by pressing it.
     fn focus(&self, selector: &str) -> Result<(), String> {
         let (id, at) = self.find(selector, "input", PickTarget::Input)?;
@@ -3491,7 +3557,7 @@ impl Agent {
         } else {
             Point::new(Points(0.0), Points(distance))
         };
-        self.native.scroll(at, delta);
+        self.play(|| self.native.scroll(at, delta))?;
         self.settled()
     }
 
@@ -3612,7 +3678,7 @@ impl Agent {
         self.release_held()?;
         let (_, at) = self.find(selector, "view", PickTarget::View)?;
         let to = Point::new(at.x + Points(x), at.y + Points(y));
-        self.native.drag_and_hold(at, to, options)?;
+        self.play(|| self.native.drag_and_hold(at, to, options))??;
         *self.held.lock().unwrap() = Some(to);
         self.settled()
     }
@@ -3637,7 +3703,7 @@ impl Agent {
         self.release_held()?;
         let (_, at) = self.find(selector, "view", PickTarget::View)?;
         let to = Point::new(at.x + Points(x), at.y + Points(y));
-        self.native.drag(at, to, options)?;
+        self.play(|| self.native.drag(at, to, options))??;
         self.settled()
     }
 
@@ -3994,6 +4060,11 @@ mod tests {
     /// gives them, as the engine's events.
     struct Fake(EngineControl, Arc<Mutex<Vec<String>>>, Option<Arc<Model>>);
 
+    impl Fake {
+        /// How long a scroll or a drag takes.
+        const GESTURE: Duration = Duration::from_millis(100);
+    }
+
     impl Native for Fake {
         fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
             Some(Bounds::new(
@@ -4020,8 +4091,11 @@ mod tests {
             }
         }
         fn long_press(&self, _: Point<Points>, _: Duration) {}
-        fn scroll(&self, _: Point<Points>, _: Point<Points>) {}
+        fn scroll(&self, _: Point<Points>, _: Point<Points>) {
+            std::thread::sleep(Fake::GESTURE);
+        }
         fn drag(&self, _: Point<Points>, _: Point<Points>, _: DragOptions) -> Result<(), String> {
+            std::thread::sleep(Fake::GESTURE);
             Ok(())
         }
         fn type_text(&self, text: &str) {
@@ -4052,6 +4126,68 @@ mod tests {
             Ok(())
         }
         fn quit(&self) {}
+    }
+
+    #[component]
+    fn Rows() -> impl IntoElement {
+        // Is busy for longer than the gesture that comes to it takes.
+        set_timeout(Fake::GESTURE / 2, || {
+            std::thread::sleep(Fake::GESTURE * 3);
+        });
+        scroll().child(text("Row"))
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_gesture_moves_a_held_clock_by_the_time_it_takes() {
+        use nsh_dev::protocol::ClockChange;
+        let model = Arc::new(Model::default());
+        let mut environment = nsh_dev::protocol::TestEnvironment::default();
+        environment.clock = Some(0.0);
+        model.set_up(Vec::new(), false, environment, Arc::new(|_| {}));
+        let mut config = EngineConfig::new(crate::windowed_root::<Rows>());
+        model.set_up_engine(&mut config);
+        let clock = config.clock.clone();
+        let (engine, batches) = crate::start(config).unwrap();
+        model.engine_started(engine.control());
+        let feeding = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                feeding.apply(&batch);
+            }
+        });
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(Fake(engine.control(), Arc::default(), Some(model.clone()))),
+        );
+        let moved = |step: TestStep| {
+            let before = clock.now();
+            let done = StepOutcome::Done {
+                value: serde_json::Value::Null,
+            };
+            assert_eq!(agent.take(step), done);
+            clock.now() - before
+        };
+        moved(TestStep::Ready { timeout_ms: 5000 });
+        moved(TestStep::Clock {
+            change: ClockChange::Pause,
+        });
+        let scroll = TestStep::Scroll {
+            selector: "Row".into(),
+            distance: 100.0,
+        };
+        let by = moved(scroll);
+        assert!(
+            (Fake::GESTURE..Fake::GESTURE * 3).contains(&by),
+            "no longer than the gesture: {by:?}"
+        );
+        let drag = TestStep::Drag {
+            selector: "Row".into(),
+            x: 0.0,
+            y: 100.0,
+            hold_ms: None,
+        };
+        assert!(moved(drag) >= Fake::GESTURE);
     }
 
     #[test]

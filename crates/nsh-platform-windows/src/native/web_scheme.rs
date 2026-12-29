@@ -46,11 +46,16 @@
 //! web view, never with a new page's request by mistake.
 //!
 //! An answer is an HTTP 200 response with its `Content-Type`,
-//! `Content-Length` and `Access-Control-Allow-Origin: *` headers, whose
+//! `Content-Length` and, as `Access-Control-Allow-Origin`, the page's own
+//! origin ([`reader_origin`]: a frame of another site cannot read it), whose
 //! bytes WebView2 reads where the app's answer holds them
-//! ([`BytesStream`]). WebView2 has no way to fail a request with a network
-//! error, so a failed or cancelled request is answered 404: an image fails
-//! to load, and a `fetch` resolves with a response that is not `ok`.
+//! ([`BytesStream`]). The page is known when WebView2 reports its document
+//! ([`Pages`]), which can be after its first requests: one whose `Origin` is
+//! that of the page a navigation goes to is answered once WebView2 reports
+//! the new document or the end of the navigation. WebView2 has no way to
+//! fail a request with a network error, so a failed or cancelled request is
+//! answered 404: an image fails to load, and a `fetch` resolves with a
+//! response that is not `ok`.
 
 use std::{
     cell::{Cell, RefCell},
@@ -62,17 +67,22 @@ use std::{
     },
 };
 
-use nsh_core::web_resource::{WebResource, WebResourceCancel, WebResourceRequest, WebUrlScheme};
+use nsh_core::web_resource::{
+    WebResource, WebResourceCancel, WebResourceRequest, WebUrlScheme, reader_origin,
+};
 use webview2_com::{
     ContentLoadingEventHandler, CoreWebView2CustomSchemeRegistration,
     CoreWebView2EnvironmentOptions,
     Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-        ICoreWebView2, ICoreWebView2_22, ICoreWebView2CustomSchemeRegistration,
-        ICoreWebView2Deferral, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+        COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2, ICoreWebView2_22,
+        ICoreWebView2CustomSchemeRegistration, ICoreWebView2Deferral, ICoreWebView2Environment,
+        ICoreWebView2EnvironmentOptions, ICoreWebView2WebResourceRequest,
         ICoreWebView2WebResourceRequestedEventArgs, ICoreWebView2WebResourceResponse,
     },
-    NavigationStartingEventHandler, WebResourceRequestedEventHandler, take_pwstr,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::{
     Win32::{
@@ -85,7 +95,7 @@ use windows::{
             STREAM_SEEK_SET,
         },
     },
-    core::{HRESULT, HSTRING, Interface, PWSTR, Ref, implement},
+    core::{HRESULT, HSTRING, Interface, PWSTR, Ref, implement, w},
 };
 
 use crate::window::UiThread;
@@ -209,12 +219,77 @@ struct Pending {
     args: ICoreWebView2WebResourceRequestedEventArgs,
     deferral: ICoreWebView2Deferral,
     env: ICoreWebView2Environment,
+    /// The origin whose scripts may read the answer ([`reader_origin`]);
+    /// `None` for a document or an image shown as it is, asked for while a
+    /// navigation is under way: whose page it is of is not known.
+    origin: Option<String>,
+    /// The request waits for the page to be known ([`settle`]), with the
+    /// app's answer once it came.
+    waits: bool,
+    answer: Option<Option<WebResource>>,
     cancel: WebResourceCancel,
+}
+
+/// Whose scripts read what a web view's schemes serve.
+struct Pages {
+    /// The origin of the page shown ([`shown_origin`]), taken when it came:
+    /// a request then costs no URL to read.
+    shown: String,
+    /// The navigation under way: its id and the origin of the page it goes
+    /// to.
+    next: Option<(u64, String)>,
+}
+
+/// Whether a request of `asks` (its `Origin` header) waits for the
+/// navigation to `next`: `shown` is not its page, the next one may be.
+fn waits(asks: Option<&str>, shown: &str, next: &str) -> bool {
+    asks.is_some_and(|asks| asks != shown && next == asks)
+}
+
+/// The origin of the page `webview` shows ([`reader_origin`]).
+fn shown_origin(webview: &ICoreWebView2) -> String {
+    let mut page = PWSTR::null();
+    // SAFETY: a WebView2 getter on the live web view; the string is taken
+    // over.
+    let page = unsafe { webview.Source(&mut page).map(|()| take_pwstr(page)) };
+    reader_origin(&page.unwrap_or_default())
+}
+
+/// Takes the page `webview` shows now, and answers the requests of server
+/// `server` that waited for it.
+fn settle(server: u64, webview: Option<&ICoreWebView2>, pages: &RefCell<Pages>) {
+    let Some(webview) = webview else {
+        return;
+    };
+    let origin = shown_origin(webview);
+    pages.borrow_mut().shown.clone_from(&origin);
+    let answered: Vec<Pending> = PENDING.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        for p in pending
+            .values_mut()
+            .filter(|p| p.server == server && p.waits)
+        {
+            p.waits = false;
+            p.origin = Some(origin.clone());
+        }
+        pending
+            .extract_if(|_, p| !p.waits && p.answer.is_some())
+            .map(|(_, p)| p)
+            .collect()
+    });
+    for mut p in answered {
+        let answer = p.answer.take().flatten();
+        p.finish(answer.as_ref());
+    }
 }
 
 impl Pending {
     /// Ends the request with `answer` (`None`: it failed).
     fn finish(self, answer: Option<&WebResource>) {
+        let cors = match &self.origin {
+            Some(origin) => format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin"),
+            None => "Vary: Origin".to_owned(),
+        };
         let response = match answer {
             Some(resource) => response(
                 &self.env,
@@ -222,12 +297,12 @@ impl Pending {
                 200,
                 "OK",
                 &format!(
-                    "Content-Type: {}\r\nContent-Length: {}\r\n{CORS}",
+                    "Content-Type: {}\r\nContent-Length: {}\r\n{cors}",
                     resource.mime_type_or_default(),
                     resource.bytes.len()
                 ),
             ),
-            None => response(&self.env, None, 404, "Not Found", CORS),
+            None => response(&self.env, None, 404, "Not Found", &cors),
         };
         // SAFETY: WebView2 calls on the held event, on its thread.
         unsafe {
@@ -261,6 +336,7 @@ pub(super) struct SchemeServer {
     requested: i64,
     starting: i64,
     loading: i64,
+    completed: i64,
 }
 
 impl Drop for SchemeServer {
@@ -271,6 +347,7 @@ impl Drop for SchemeServer {
             let _ = self.webview.remove_WebResourceRequested(self.requested);
             let _ = self.webview.remove_NavigationStarting(self.starting);
             let _ = self.webview.remove_ContentLoading(self.loading);
+            let _ = self.webview.remove_NavigationCompleted(self.completed);
         }
         cancel_pending(self.id, u64::MAX);
     }
@@ -308,11 +385,16 @@ pub(super) fn serve(
     let served = schemes.to_vec();
     let env = env.clone();
     let ui = UiThread::current();
+    let pages = Rc::new(RefCell::new(Pages {
+        shown: shown_origin(webview),
+        next: None,
+    }));
+    let readers = pages.clone();
     let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
         if let Some(args) = args
             && !own(&args)
         {
-            start(id, &served, &env, ui, args);
+            start(id, &served, &env, ui, &readers, args);
         }
         Ok(())
     }));
@@ -326,16 +408,54 @@ pub(super) fn serve(
     // view goes, rather than risk failing a request the new page needs.
     let started = Rc::new(Cell::new(0));
     let starting = NavigationStartingEventHandler::create(Box::new({
-        let started = started.clone();
-        move |_, _| {
+        let (started, pages) = (started.clone(), pages.clone());
+        move |_, args| {
             started.set(NEXT_ID.load(Ordering::Relaxed));
+            let next = args.and_then(|args| {
+                let (mut nav, mut uri) = (0, PWSTR::null());
+                // SAFETY: WebView2 getters on the live event; the string is
+                // taken over.
+                let uri = unsafe {
+                    args.NavigationId(&mut nav).ok()?;
+                    args.Uri(&mut uri).ok()?;
+                    take_pwstr(uri)
+                };
+                Some((nav, reader_origin(&uri)))
+            });
+            pages.borrow_mut().next = next;
             Ok(())
         }
     }));
-    let loading = ContentLoadingEventHandler::create(Box::new(move |_, _| {
-        // A new document replaces the page: what the old one asked for is
-        // no longer needed.
-        cancel_pending(id, started.get());
+    let loading = ContentLoadingEventHandler::create(Box::new({
+        let pages = pages.clone();
+        move |webview, args| {
+            // A new document replaces the page: what the old one asked for
+            // is no longer needed.
+            cancel_pending(id, started.get());
+            let mut nav = 0;
+            // SAFETY: a WebView2 getter on the live event.
+            let known = args.is_some_and(|args| unsafe { args.NavigationId(&mut nav) }.is_ok());
+            // The app may already have asked for another page.
+            pages
+                .borrow_mut()
+                .next
+                .take_if(|(id, _)| !known || *id == nav);
+            settle(id, webview.as_ref(), &pages);
+            Ok(())
+        }
+    }));
+    // A navigation that ended with no new document: the page stays.
+    let completed = NavigationCompletedEventHandler::create(Box::new(move |webview, args| {
+        let mut nav = 0;
+        // SAFETY: a WebView2 getter on the live event.
+        let known = args.is_some_and(|args| unsafe { args.NavigationId(&mut nav) }.is_ok());
+        let last = pages
+            .borrow_mut()
+            .next
+            .take_if(|(id, _)| known && *id == nav);
+        if last.is_some() {
+            settle(id, webview.as_ref(), &pages);
+        }
         Ok(())
     }));
     let mut server = SchemeServer {
@@ -344,6 +464,7 @@ pub(super) fn serve(
         requested: 0,
         starting: 0,
         loading: 0,
+        completed: 0,
     };
     let with_kinds = webview.cast::<ICoreWebView2_22>().ok();
     // SAFETY: WebView2 calls on the live web view, on its thread; the
@@ -374,6 +495,7 @@ pub(super) fn serve(
         }
         let _ = webview.add_NavigationStarting(&starting, &mut server.starting);
         let _ = webview.add_ContentLoading(&loading, &mut server.loading);
+        let _ = webview.add_NavigationCompleted(&completed, &mut server.completed);
     }
     Some(server)
 }
@@ -385,10 +507,11 @@ fn start(
     served: &[WebUrlScheme],
     env: &ICoreWebView2Environment,
     ui: UiThread,
+    pages: &RefCell<Pages>,
     args: ICoreWebView2WebResourceRequestedEventArgs,
 ) {
     // SAFETY: WebView2 calls on the event's live objects.
-    let (url, method) = unsafe {
+    let (request, url, method) = unsafe {
         let Ok(request) = args.Request() else {
             return;
         };
@@ -402,7 +525,7 @@ fn start(
             Ok(()) => take_pwstr(method),
             Err(_) => "GET".to_owned(),
         };
-        (url, method)
+        (request, url, method)
     };
     let Some(scheme) = scheme_of(&url) else {
         return;
@@ -412,6 +535,25 @@ fn start(
         .find(|s| s.scheme().eq_ignore_ascii_case(scheme))
     else {
         return;
+    };
+    // Who asks matters only while a navigation is under way: any other
+    // request is of the page shown, and costs nothing more to read.
+    let going = pages.borrow().next.is_some();
+    let asked = going.then(|| asked_by(&args, &request));
+    let (origin, waits) = {
+        let Pages { shown, next } = &*pages.borrow();
+        match (asked, next) {
+            (Some((asks, context)), Some((_, next))) => {
+                // Scripts read neither the documents a frame or the web view
+                // goes to (whose navigation would wait for itself) nor
+                // images shown as they are.
+                let read = context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
+                    && (context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE || asks.is_some());
+                let waits = read && waits(asks.as_deref(), shown, next);
+                (read.then(|| shown.clone()), waits)
+            }
+            _ => (Some(shown.clone()), false),
+        }
     };
     // SAFETY: a WebView2 call on the live event: it stays open until the
     // deferral completes.
@@ -438,6 +580,9 @@ fn start(
                 args,
                 deferral,
                 env: env.clone(),
+                origin,
+                waits,
+                answer: None,
                 cancel,
             },
         )
@@ -445,16 +590,41 @@ fn start(
     handler.handle(request);
 }
 
-/// Answers the request `id`, if it is still under way.
-fn finish(id: u64, answer: Option<WebResource>) {
-    if let Some(pending) = PENDING.with(|pending| pending.borrow_mut().remove(&id)) {
-        pending.finish(answer.as_ref());
+/// The `Origin` header of `request` (those of scripts and `crossorigin`
+/// images name one) and what it is for.
+fn asked_by(
+    args: &ICoreWebView2WebResourceRequestedEventArgs,
+    request: &ICoreWebView2WebResourceRequest,
+) -> (Option<String>, COREWEBVIEW2_WEB_RESOURCE_CONTEXT) {
+    let mut asks = PWSTR::null();
+    let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+    // SAFETY: WebView2 getters on the event's live objects; the string is
+    // taken over.
+    unsafe {
+        let asks = request
+            .Headers()
+            .and_then(|headers| headers.GetHeader(w!("Origin"), &mut asks))
+            .ok()
+            .map(|()| take_pwstr(asks));
+        let _ = args.ResourceContext(&mut context);
+        (asks, context)
     }
 }
 
-/// The header that lets scripts of any origin read an answer (a page loaded
-/// from HTML has an opaque one).
-const CORS: &str = "Access-Control-Allow-Origin: *";
+/// Answers the request `id`, if it is still under way.
+fn finish(id: u64, answer: Option<WebResource>) {
+    let ready = PENDING.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        if let Some(waiting) = pending.get_mut(&id).filter(|p| p.waits) {
+            waiting.answer = Some(answer);
+            return None;
+        }
+        Some((pending.remove(&id)?, answer))
+    });
+    if let Some((pending, answer)) = ready {
+        pending.finish(answer.as_ref());
+    }
+}
 
 /// A response of `status` (`reason`) with `body` and `headers` (one per
 /// line). WebView2 reads the body where it is ([`BytesStream`]).
@@ -646,6 +816,18 @@ mod tests {
         assert_eq!(r.want(["late", "gallery"]), ["late"]);
         assert!(r.want(["late"]).is_empty());
         assert_eq!(r.fix(), ["app-image", "gallery"]);
+    }
+
+    #[test]
+    fn a_request_of_the_next_page_waits_for_it() {
+        let (old, new) = ("https://old.example", "https://new.example");
+        assert!(waits(Some(new), old, new));
+        // The page shown reads at once, also while it goes elsewhere.
+        assert!(!waits(Some(old), old, new));
+        assert!(!waits(Some(new), new, new));
+        // A frame of another site, and a request that names no origin.
+        assert!(!waits(Some("https://other.example"), old, new));
+        assert!(!waits(None, old, new));
     }
 
     #[test]

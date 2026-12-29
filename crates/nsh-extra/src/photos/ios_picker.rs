@@ -16,6 +16,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    path::Path,
     rc::{Rc, Weak},
     sync::{Arc, Mutex},
 };
@@ -41,7 +42,7 @@ use super::{
 
 /// `PHPickerConfigurationAssetRepresentationModeCompatible`: HEIC comes as
 /// JPEG, as `Picker.pickImages` asks.
-const COMPATIBLE: isize = 2;
+pub(super) const COMPATIBLE: isize = 2;
 
 /// `PHPickerConfigurationSelectionContinuousAndOrdered` (iOS 17): each
 /// change is reported as it happens, and each photo selected shows its
@@ -435,7 +436,7 @@ impl Drop for PickerComponent {
 }
 
 /// An `NSItemProvider` read from any thread.
-struct SentProvider(Retained<AnyObject>);
+pub(super) struct SentProvider(pub(super) Retained<AnyObject>);
 
 // SAFETY: `NSItemProvider` is documented thread-safe (Sendable), and its
 // loading methods may be called from any thread.
@@ -482,59 +483,11 @@ impl Drop for Loading {
 
 impl PickedSource for ProviderSource {
     fn load(&self, request: PhotoRequest) -> PhotosFuture<PickedFile> {
-        let provider = &self.provider.0;
-        // SAFETY: `NSItemProvider`'s documented property (iOS 11).
-        let suggested: Option<Retained<NSString>> = unsafe { msg_send![provider, suggestedName] };
-        let name = suggested.map(|name| name.to_string()).unwrap_or_default();
-        let (answer, answered) = oneshot::channel::<Result<(Vec<u8>, String), PhotosError>>();
-        let answer = Mutex::new(Some(answer));
-        let handler = RcBlock::new(move |url: *mut NSURL, error: *mut NSError| {
-            let Some(answer) = answer.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-                return;
-            };
-            // SAFETY: the URL of the file the provider wrote and an error,
-            // each nil or valid until this returns.
-            let (url, error) = unsafe { (url.as_ref(), error.as_ref()) };
-            // The file goes when this returns: its bytes are read now.
-            let read = match url.and_then(|url| url.path()) {
-                Some(path) => {
-                    let path = path.to_string();
-                    let extension = path.rsplit_once('.').map(|(_, e)| e.to_owned());
-                    let file_name = match (name.is_empty(), extension) {
-                        (false, Some(extension)) => format!("{name}.{extension}"),
-                        (false, None) => name.clone(),
-                        (true, _) => path.rsplit('/').next().unwrap_or("photo").to_owned(),
-                    };
-                    std::fs::read(&path)
-                        .map(|bytes| (bytes, file_name))
-                        .map_err(|e| PhotosError::failed(format!("the photo cannot be read: {e}")))
-                }
-                None => Err(PhotosError::failed(match error {
-                    Some(error) => {
-                        format!("the photo cannot be read: {}", error.localizedDescription())
-                    }
-                    None => "the photo cannot be read".into(),
-                })),
-            };
-            drop(answer.send(read));
+        let read = load_file(&self.provider, "public.image", "photo", |path, name| {
+            std::fs::read(path).map(|bytes| (bytes, name))
         });
-        let image = NSString::from_str("public.image");
-        // SAFETY: `NSItemProvider`'s documented API (iOS 11); the handler
-        // runs once, on a queue of the provider's.
-        let progress: Option<Retained<AnyObject>> = unsafe {
-            msg_send![
-                provider,
-                loadFileRepresentationForTypeIdentifier: &*image,
-                completionHandler: &*handler
-            ]
-        };
-        let loading = Loading(progress);
         Box::pin(async move {
-            let read = answered
-                .await
-                .map_err(|_| PhotosError::failed("the photo's read ended without its file"));
-            loading.ended();
-            let (bytes, name) = read??;
+            let (bytes, name) = read.await?;
             blocking(move || {
                 autoreleasepool(|_| {
                     nsh_platform_ios::prepare_image(bytes, &name, &request.pick_request())
@@ -545,4 +498,74 @@ impl PickedSource for ProviderSource {
             .map_err(|error| PhotosError::failed(format!("cannot prepare the photo: {error}")))?
         })
     }
+}
+
+/// Has `provider` write its file of type `kind` (a uniform type identifier)
+/// and resolves with what `read` makes of it, given its path and its name.
+/// The file goes when `read` returns, which runs on a queue of the
+/// provider's. `what` names the item in errors. Dropping the future cancels
+/// the load.
+pub(super) fn load_file<T: Send + 'static>(
+    provider: &SentProvider,
+    kind: &str,
+    what: &'static str,
+    read: impl FnOnce(&Path, String) -> std::io::Result<T> + Send + 'static,
+) -> PhotosFuture<T> {
+    let provider = &provider.0;
+    // SAFETY: `NSItemProvider`'s documented property (iOS 11).
+    let suggested: Option<Retained<NSString>> = unsafe { msg_send![provider, suggestedName] };
+    let name = suggested.map(|name| name.to_string()).unwrap_or_default();
+    let (answer, answered) = oneshot::channel::<Result<T, PhotosError>>();
+    let once = Mutex::new(Some((answer, read)));
+    let handler = RcBlock::new(move |url: *mut NSURL, error: *mut NSError| {
+        let Some((answer, read)) = once.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        // SAFETY: the URL of the file the provider wrote and an error,
+        // each nil or valid until this returns.
+        let (url, error) = unsafe { (url.as_ref(), error.as_ref()) };
+        let file = match url.and_then(|url| url.path()) {
+            Some(path) => {
+                let path = path.to_string();
+                let extension = path.rsplit_once('.').map(|(_, e)| e.to_owned());
+                let file_name = match (name.is_empty(), extension) {
+                    (false, Some(extension)) => format!("{name}.{extension}"),
+                    (false, None) => name.clone(),
+                    (true, _) => path.rsplit('/').next().unwrap_or(what).to_owned(),
+                };
+                read(Path::new(&path), file_name).map_err(|e| PhotosError {
+                    code: nsh_core::element::io_code(&e).map(Into::into),
+                    message: format!("the {what} cannot be read: {e}"),
+                })
+            }
+            None => Err(PhotosError::failed(match error {
+                Some(error) => {
+                    format!(
+                        "the {what} cannot be read: {}",
+                        error.localizedDescription()
+                    )
+                }
+                None => format!("the {what} cannot be read"),
+            })),
+        };
+        drop(answer.send(file));
+    });
+    let kind = NSString::from_str(kind);
+    // SAFETY: `NSItemProvider`'s documented API (iOS 11); the handler
+    // runs once, on a queue of the provider's.
+    let progress: Option<Retained<AnyObject>> = unsafe {
+        msg_send![
+            provider,
+            loadFileRepresentationForTypeIdentifier: &*kind,
+            completionHandler: &*handler
+        ]
+    };
+    let loading = Loading(progress);
+    Box::pin(async move {
+        let file = answered
+            .await
+            .map_err(|_| PhotosError::failed(format!("the {what}'s read ended without its file")));
+        loading.ended();
+        file?
+    })
 }

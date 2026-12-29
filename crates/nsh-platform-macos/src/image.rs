@@ -61,7 +61,10 @@ use nsh_core::{
         loader::{Context, Get, Priority, Ticket, Transport, loader},
     },
 };
-use nsh_platform_apple::image_source::{self, source_size};
+use nsh_platform_apple::{
+    http_store,
+    image_source::{self, source_size},
+};
 use objc2::{
     AnyThread, DefinedClass, define_class, msg_send,
     rc::{Retained, Weak},
@@ -77,9 +80,9 @@ use objc2_core_graphics::{
     CGImageComponentInfo, kCGColorSpaceDisplayP3, kCGColorSpaceSRGB,
 };
 use objc2_foundation::{
-    NSData, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSObject, NSObjectProtocol, NSString,
-    NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse, NSURLSession,
-    NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
+    NSCachedURLResponse, NSData, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSObject,
+    NSObjectProtocol, NSString, NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse,
+    NSURLSession, NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
     NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate,
 };
 use objc2_image_io::{
@@ -153,14 +156,23 @@ fn context(surface: &Surface, uri: &str) -> Context {
         disk: remote
             .then(|| surface.image_cache.borrow().clone())
             .flatten(),
-        transport: None,
+        transport: surface.image_transport.borrow().clone(),
     }
 }
 
 /// Has the core loader download with `NSURLSession` ([`UrlSession`]), for
 /// every load of the process (the engine's `svg()` too).
 pub(crate) fn install_transport() {
-    nsh_core::image::loader::set_transport(Arc::new(UrlSession));
+    nsh_core::image::loader::set_transport(transport(
+        nsh_platform_apple::http_store::shared_session,
+    ));
+}
+
+/// Downloads images in the session `session` returns, with its cookies.
+pub(crate) fn transport(
+    session: impl Fn() -> Retained<NSURLSession> + Send + Sync + 'static,
+) -> Arc<dyn Transport> {
+    Arc::new(UrlSession(session))
 }
 
 /// What a download's delegate hears (on the session's queue).
@@ -243,6 +255,17 @@ define_class!(
     }
 
     unsafe impl NSURLSessionDataDelegate for ImageDownload {
+        #[unsafe(method(URLSession:dataTask:willCacheResponse:completionHandler:))]
+        fn will_cache_response(
+            &self,
+            session: &NSURLSession,
+            task: &NSURLSessionDataTask,
+            proposed: &NSCachedURLResponse,
+            completion: &block2::DynBlock<dyn Fn(*mut NSCachedURLResponse)>,
+        ) {
+            http_store::store_image(session, task, proposed, completion);
+        }
+
         #[unsafe(method(URLSession:dataTask:didReceiveResponse:completionHandler:))]
         fn did_receive_response(
             &self,
@@ -294,15 +317,16 @@ fn cache_headers(response: &NSHTTPURLResponse) -> CacheHeaders {
     CacheHeaders::from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
 }
 
-/// Downloads with the shared `NSURLSession`: the system's proxies,
+/// Downloads with an `NSURLSession`, the shared one or an embedded app's
+/// ([`crate::net::embedded_network`]): the system's proxies,
 /// authentication and App Transport Security apply. The core loader keeps
 /// the policy; this keeps its limits: every redirect checked
 /// ([`nsh_core::image::loader::redirect`]), at most
 /// [`nsh_core::image::loader::MAX_BYTES`], a [`nsh_core::image::loader::TIMEOUT`]
 /// a request, and the task cancelled as soon as nobody waits for it.
-struct UrlSession;
+struct UrlSession<S>(S);
 
-impl Transport for UrlSession {
+impl<S: Fn() -> Retained<NSURLSession> + Send + Sync> Transport for UrlSession<S> {
     fn get(&self, get: Get<'_>) -> Result<Fetched, String> {
         use nsh_core::image::loader::{MAX_BYTES, TIMEOUT};
         let ns = NSURL::URLWithString(&NSString::from_str(get.url))
@@ -328,7 +352,7 @@ impl Transport for UrlSession {
                 &NSString::from_str(name),
             );
         }
-        let task = NSURLSession::sharedSession().dataTaskWithRequest(&request);
+        let task = (self.0)().dataTaskWithRequest(&request);
         // The task keeps its delegate until it completes.
         task.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         task.resume();
@@ -568,8 +592,8 @@ impl SurfacePicture {
 enum Frame {
     /// 8-bit sRGB / Display P3 pixels in an `IOSurface`.
     Surface(SurfacePicture),
-    /// A `CGImage` (HDR / >8 bpc, non-sRGB/P3 color spaces, zero-copy opaque
-    /// RGBA, filtered variants, or allocation fallback).
+    /// A `CGImage` (HDR / >8 bpc, non-sRGB/P3 color spaces, filtered
+    /// variants, or allocation fallback).
     Image(CFRetained<CGImage>),
 }
 
@@ -1091,6 +1115,23 @@ fn images() -> &'static Images<Picture> {
     &IMAGES
 }
 
+/// Pixel buffers to bake a look into, in the same budget: a filter reads a
+/// `CGImage`, so they are images over the buffer itself where [`images`] would
+/// first copy them into a surface to show.
+fn filter_sources() -> &'static Images<Picture> {
+    static SOURCES: LazyLock<Images<Picture>> = LazyLock::new(|| {
+        Images::new(
+            nsh_core::image::budget(),
+            |bytes: &ImageData, _: &Target| {
+                let picture = rgba_filter_source(bytes)?;
+                let cost = picture.cost();
+                Ok((picture.clone(), picture.natural, cost))
+            },
+        )
+    });
+    &SOURCES
+}
+
 /// Pictures with a look, in the same budget.
 fn variants() -> &'static MemoryCache<VariantKey, Picture> {
     static VARIANTS: LazyLock<MemoryCache<VariantKey, Picture>> =
@@ -1257,17 +1298,21 @@ fn fetch_inner(
         .and_then(|d| d.rgba())
         .map(|(w, h, _)| Natural::Pixels(w, h));
     let transient = rgba_natural.is_some();
+    let images = match transient && !look.plain() {
+        true => filter_sources(),
+        false => images(),
+    };
     // In memory: here and now, as the callers expect.
     if let Some(natural) = rgba_natural
         && !look.plain()
         && let Some(hit) =
-            get_live_transient_variant(&look.variant(images().key_of(&request, natural)))
+            get_live_transient_variant(&look.variant(images.key_of(&request, natural)))
     {
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
         done(Ok(hit));
         return (None, None);
     }
-    if let Some((decoded, key, lease)) = images().cached_keyed(&request) {
+    if let Some((decoded, key, lease)) = images.cached_keyed(&request) {
         let hit = match look.plain() {
             true => Some((decoded.value, DisplayLease::from_lease(lease))),
             false if !transient => variants()
@@ -1286,7 +1331,7 @@ fn fetch_inner(
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
         done(result);
     });
-    let ticket = images().load_keyed(
+    let ticket = images.load_keyed(
         request,
         Box::new(move |result| {
             let (decoded, key, lease) = match result {
@@ -1371,6 +1416,34 @@ fn animation_plays(source: &CGImageSource) -> u32 {
     0
 }
 
+fn too_large((width, height): (u32, u32)) -> String {
+    format!("the image is too large: {width} × {height}")
+}
+
+/// The longest side the `count` frames of an image `size` pixels large
+/// decode at for `target` (0: their own). Over
+/// [`image_source::MAX_DECODED_BYTES`] together, they decode as small as
+/// they fit, as [`nsh_core::image::animation`]'s do. A canvas counts on the
+/// size of what it draws ([`Frames::First`]): that fails instead.
+fn fitting(target: &Target, size: (u32, u32), count: usize) -> Result<u32, String> {
+    let max = image_source::MAX_DECODED_BYTES as f64;
+    let side = size.0.max(size.1);
+    let shown = f64::from(match target.longest {
+        0 => side,
+        longest => longest.min(side),
+    });
+    let scale = shown / f64::from(side.max(1));
+    let area = (f64::from(size.0) * scale).ceil() * (f64::from(size.1) * scale).ceil();
+    let bytes = area * 4.0 * count as f64;
+    if bytes <= max {
+        return Ok(target.longest);
+    }
+    match target.frames {
+        Frames::First => Err(too_large(size)),
+        Frames::All => Ok(((shown * (max / bytes).sqrt()).floor() as u32).max(1)),
+    }
+}
+
 /// Decodes `bytes` at `target` with ImageIO (a thumbnail when it shrinks:
 /// `CGImageSourceCreateThumbnailAtIndex`), every frame of an animation
 /// when it asks, the one image of a still file of several (an icon's that
@@ -1394,9 +1467,13 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
         };
         let shown = image_source::shown(&source, target.longest, max_frames);
         let (w, h) = image_source::image_size(&source, shown.start);
+        if image_source::too_large_for_thumbnail(bytes, (w, h)) {
+            return Err(too_large((w, h)));
+        }
+        let longest = fitting(target, (w, h), shown.len())?;
         // Never above its own size (a thumbnail can grow it).
-        let shrinks = target.longest > 0 && target.longest < w.max(h);
-        let max = CFNumber::new_cgfloat(target.longest as CGFloat);
+        let shrinks = longest > 0 && longest < w.max(h);
+        let max = CFNumber::new_cgfloat(longest as CGFloat);
         let mut keys: Vec<&CFString> = vec![
             kCGImageSourceCreateThumbnailFromImageAlways,
             kCGImageSourceCreateThumbnailWithTransform,
@@ -1441,12 +1518,13 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
             (0, _) | (_, 0) => Natural::Pixels(first.width() as u32, first.height() as u32),
             (w, h) => Natural::Pixels(w, h),
         };
-        let total: u32 = delays.iter().sum();
+        // Each is any `u32` a file says.
+        let total: u64 = delays.iter().map(|&delay| u64::from(delay)).sum();
         let mut key_times = Vec::with_capacity(frames.len() + 1);
         let mut at = 0;
         for delay in &delays {
             key_times.push(at as f64 / total as f64);
-            at += delay;
+            at += u64::from(*delay);
         }
         key_times.push(1.0);
         let plays = if frames.len() > 1 {
@@ -1471,15 +1549,31 @@ fn from_rgba(data: &ImageData) -> Result<Picture, String> {
 
     let (width, height, pixels) = data.rgba().ok_or("not an RGBA image")?;
     let natural = Natural::Pixels(width, height);
-    if rgba::is_opaque(pixels) {
+    let opaque = rgba::is_opaque(pixels);
+    // Opaque pixels go into a surface too, though an image over the
+    // buffer itself needs no copy here: Core Animation would convert and
+    // copy that image on the main thread, in the commit that shows it.
+    if let Some(surface) = rgba_surface(width as usize, height as usize, pixels, !opaque) {
+        return Ok(Picture::still(Frame::Surface(surface), natural));
+    }
+    if opaque {
         let image = rgba::opaque_image(data).ok_or("cannot make a CGImage")?;
         return Ok(Picture::still(Frame::Image(image), natural));
     }
-    if let Some(surface) = rgba_surface(width as usize, height as usize, pixels, true) {
-        return Ok(Picture::still(Frame::Surface(surface), natural));
-    }
     let image = rgba::premultiplied_image(width, height, pixels).ok_or("cannot make a CGImage")?;
     Ok(Picture::still(Frame::Image(image), natural))
+}
+
+/// A pixel buffer as what a filter reads ([`filter_sources`]): an image over
+/// its own pixels when they are opaque, else over one premultiplied copy; any
+/// thread.
+fn rgba_filter_source(data: &ImageData) -> Result<Picture, String> {
+    let (width, height, _) = data.rgba().ok_or("not an RGBA image")?;
+    let image = nsh_platform_apple::rgba::image(data).ok_or("cannot make a CGImage")?;
+    Ok(Picture::still(
+        Frame::Image(image),
+        Natural::Pixels(width, height),
+    ))
 }
 
 /// Draws an SVG, its longest side `longest` pixels; any thread.
@@ -2647,6 +2741,37 @@ mod tests {
         decode(bytes, &target)
     }
 
+    #[test]
+    fn an_image_decodes_within_the_limit() {
+        let fit = |longest, size, frames, count| {
+            let target = Target {
+                natural: Natural::of(&[]),
+                longest,
+                frames,
+            };
+            fitting(&target, size, count)
+        };
+        // What fits decodes as asked.
+        for frames in [Frames::First, Frames::All] {
+            assert_eq!(fit(0, (16_384, 16_384), frames, 1), Ok(0));
+            assert_eq!(fit(100, (65_535, 65_535), frames, 1), Ok(100));
+            assert_eq!(fit(0, (0, 0), frames, 1), Ok(0));
+        }
+        assert_eq!(fit(0, (640, 480), Frames::All, MAX_FRAMES), Ok(0));
+        // 32768 × 32768 takes 4 GiB: a canvas draws none of it, a view that
+        // has no size yet shows it at half its size.
+        assert!(fit(0, (32_768, 32_768), Frames::First, 1).is_err());
+        assert_eq!(fit(0, (32_768, 32_768), Frames::All, 1), Ok(16_384));
+        assert_eq!(fit(40_000, (32_768, 32_768), Frames::All, 1), Ok(16_384));
+        // An animation shrinks until its frames fit together.
+        for (longest, size) in [(0, (2048, 2048)), (1800, (2048, 1024))] {
+            let side = f64::from(fit(longest, size, Frames::All, MAX_FRAMES).unwrap());
+            let area = side * side * f64::from(size.1) / f64::from(size.0);
+            let used = area * 4.0 * MAX_FRAMES as f64 / image_source::MAX_DECODED_BYTES as f64;
+            assert!((0.95..=1.0).contains(&used), "{size:?} at {side}: {used}");
+        }
+    }
+
     /// The pixels of `image` as premultiplied sRGB RGBA, row by row.
     fn rgba(image: &CGImage) -> (usize, usize, Vec<u8>) {
         use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -2719,17 +2844,64 @@ mod tests {
     }
 
     #[test]
-    fn opaque_rgba_keeps_source_alive_and_renders_without_premultiplication() {
+    fn opaque_rgba_is_ready_to_show_and_keeps_no_source() {
+        let pixels: Arc<[u8]> = Arc::from([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]);
+        let weak = Arc::downgrade(&pixels);
+        let data = pixel_source(3, 1, pixels);
+        let picture = from_rgba(&data).unwrap();
+        // Core Animation shows a surface as it is; it would convert a
+        // `CGImage` on the main thread.
+        assert!(picture.is_surface());
+        assert_eq!(picture.cost(), page_size());
+        drop(data);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(
+            rgba(&picture.cg_image().unwrap()).2,
+            [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]
+        );
+    }
+
+    /// A filter reads a `CGImage`: opaque pixels reach it uncopied, not
+    /// through a surface, and it bakes the same pixels.
+    #[test]
+    fn a_filter_reads_opaque_rgba_from_the_source() {
+        let pixels: Arc<[u8]> = Arc::from([255, 0, 0, 255, 10, 200, 30, 255]);
+        let count = Arc::clone(&pixels);
+        let data = pixel_source(2, 1, pixels);
+        let source = rgba_filter_source(&data).unwrap();
+        assert!(!source.is_surface());
+        assert_eq!(source.pixel_width(), 2);
+
+        let mut invert = [0.0; 20];
+        for channel in 0..3 {
+            invert[channel * 6] = -1.0;
+            invert[channel * 5 + 4] = 1.0;
+        }
+        invert[18] = 1.0;
+        let look = Look {
+            blur: 0.0,
+            matrix: Some(invert),
+        };
+        let baked = |picture: &Picture| rgba(&look.apply(picture).cg_image().unwrap()).2;
+        assert_eq!(baked(&source), baked(&from_rgba(&data).unwrap()));
+
+        // The image shares the buffer, and lets go of it.
+        drop(data);
+        assert!(Arc::strong_count(&count) > 1);
+        drop(source);
+        assert_eq!(Arc::strong_count(&count), 1);
+    }
+
+    /// What opaque pixels fall back to without a surface.
+    #[test]
+    fn opaque_rgba_image_keeps_source_alive_and_copies_nothing() {
         use objc2_core_graphics::CGImageAlphaInfo;
 
         let pixels: Arc<[u8]> = Arc::from([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]);
         let weak = Arc::downgrade(&pixels);
         let data = pixel_source(3, 1, pixels);
-        let picture = from_rgba(&data).unwrap();
-        assert!(!picture.is_surface());
+        let image = nsh_platform_apple::rgba::opaque_image(&data).unwrap();
         drop(data);
-        assert!(weak.upgrade().is_some());
-        let image = picture.cg_image().unwrap();
         assert_eq!(
             CGImage::alpha_info(Some(&image)),
             CGImageAlphaInfo::NoneSkipLast
@@ -2738,7 +2910,6 @@ mod tests {
             rgba(&image).2,
             [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]
         );
-        drop(picture);
         assert!(weak.upgrade().is_some());
         drop(image);
         assert!(weak.upgrade().is_none());
@@ -2795,21 +2966,16 @@ mod tests {
         let mut times = Vec::new();
         for _ in 0..30 {
             let start = Instant::now();
-            let image = if baseline {
-                nsh_platform_apple::rgba::premultiplied_image(
-                    width,
-                    height,
-                    std::hint::black_box(data.rgba().unwrap().2),
-                )
-                .unwrap()
+            let picture = if baseline {
+                let pixels = std::hint::black_box(data.rgba().unwrap().2);
+                let image =
+                    nsh_platform_apple::rgba::premultiplied_image(width, height, pixels).unwrap();
+                Picture::still(Frame::Image(image), Natural::Pixels(width, height))
             } else {
-                from_rgba(std::hint::black_box(&data))
-                    .unwrap()
-                    .cg_image()
-                    .unwrap()
+                from_rgba(std::hint::black_box(&data)).unwrap()
             };
             times.push(start.elapsed().as_secs_f64() * 1000.0);
-            std::hint::black_box(&image);
+            std::hint::black_box(&picture);
         }
         times.sort_by(f64::total_cmp);
         let after = usage();
@@ -3402,6 +3568,17 @@ mod tests {
             0x00, // Trailer
             0x3b,
         ]
+    }
+
+    #[test]
+    fn the_key_times_of_frames_that_show_for_years_are_in_order() {
+        // An ImageIO sequence of two 64 × 64 frames, each patched to show for
+        // 2^31 hundredths of a second: 2^32 together, 0 in 32 bits.
+        let bytes = include_bytes!("../tests/fixtures/long-delays.heics");
+        let picture = decoded(bytes, 0).unwrap();
+        assert_eq!(picture.frame_count(), 2);
+        assert_eq!(*picture.key_times, [0.0, 0.5, 1.0]);
+        assert_eq!(picture.duration, 42_949_672.96);
     }
 
     #[test]

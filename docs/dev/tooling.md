@@ -157,6 +157,9 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
 - The CLI watches sources with notify and pushes every rebuild over WebSocket (`/ws`, default port 8790, or `--port`) to all
   connected hosts; new clients subscribe before receiving the current state, so no event is missed. Protocol: `crates/nsh-dev/src/protocol.rs`
   (JSON text frames + binary frames).
+- A test step sent after a build was published must reach the host after that build. Build events and steps use
+  separate queues. After taking a step the server checks the build queue again before sending the step, since
+  both messages can arrive between polls of the two queues.
 - Without `--port`, `nsh run` and `nsh dev` take the port their app (its entry) had last, else the first free one from
   8790; `nsh dev --server-only` takes 8790, which embedding apps keep in their code. By default `nsh run` and `nsh dev`
   bind to loopback, and `--target ios`, `android` or `web` and `nsh dev --server-only` bind to every address for other
@@ -364,11 +367,12 @@ Writes a split bundle (`native-pipeline.md`, "Split bundles"): `bundle.js` / `.m
 package`, `publish`, the dev server) the bundle holds the whole app.
 
 Hosts serve a chunk the bundle does not hold through `MountSink::load_chunk` (`AppOptions::chunks` on macOS):
-`nsh-macos-host --bundle <path>` reads it from the bundle's directory, the packaged macOS runner from
-`NSH_CHUNK_DIR` (a writable directory an app fills with its own delivered modules — the bundle's resources are
-read-only). File reads run on a global dispatch queue and reply through the requesting engine's
-`EngineControl`, keeping AppKit responsive and replies tied to that engine across app reloads. Chunks always load
-as source: files can be replaced, so bytecode only comes from an app's signed resources (`Bundle::read`).
+`nsh-macos-host --bundle <path>` reads it from the bundle's directory, a debug build of the packaged macOS runner
+from `NSH_CHUNK_DIR`. A release build ignores the variable, as it does `NSH_APP_DIR`: `nsh package` puts the whole app
+in one bundle, and code delivered later comes as a signed package (`signed-packages.md`). File reads run on a global
+dispatch queue and reply through the requesting engine's `EngineControl`, keeping AppKit responsive and replies tied
+to that engine across app reloads. Chunks always load as source: files can be replaced, so bytecode only comes from
+an app's signed resources (`Bundle::read`).
 
 ## Headless runs
 
@@ -386,7 +390,7 @@ hook in place, with its backtrace under `RUST_BACKTRACE`. A panic in the app's o
 catches it and the app keeps running.
 
 Text is laid out with `ApproxTextEngine` (every character `0.55 ×` the font size wide, wrapped at the box's width,
-an inline view or image on the line its character wraps to) unless the test starts the app
+an inline view or image on the line its character wraps to, which is as tall as it needs) unless the test starts the app
 with `Headless::start_with_text_engine`, which takes a function that makes a platform's engine on the engine's thread
 (`CoreTextEngine` on macOS, `DWriteTextEngine` on Windows) so text measures as it does on screen. `Screen::layout_nodes`
 returns the views that are on screen in tree order as layout placed them (`LayoutNode`: kind, `testID`, parent,
@@ -406,13 +410,18 @@ error, never a bare string, so adding a prefix cannot change what an existing se
 written `text:tapped: solo`. `Screen::resolve` lists the matches where a user would look first: the top modal (the last one
 presented, wherever it is in the tree, for presses, Tab and backs too), then the rest in tree
 order below the root (a scroll view's content in the order it is on screen, as the platforms' Tab and
-screen readers take it: a list's recycled cells are not in their rows' order in the tree), of a stack only its top screen, and only the views that show (`Screen::shown`, as Playwright's
-visibility): with an area (a `display: none` view has none), outside `visibility: hidden` (`ViewStyle::hidden`), not
+screen readers take it: a list's recycled cells are not in their rows' order in the tree), of a stack only its top screen, and only the views that show
+(`Screen::shown`): with an area (a `display: none` view has none), outside `visibility: hidden` (`ViewStyle::hidden`), not
 clipped away by `overflow: hidden`, a scroll view the user cannot scroll (`ScrollBehavior::enabled`) or the window
 (`Screen::set_viewport`: the headless viewport; on a host the platform's, which `Agent::sync_viewport` tells the model
 before each step). A scroll view the user can scroll shows all of its content (scrolling brings it in), a modal shows
-over the window wherever it is in the tree, header items and input accessories wherever the platform puts them;
-`opacity` and transforms aside. The spans of a text that take presses (`AttributedText::links`: a nested
+over the window wherever it is in the tree, header items and input accessories wherever the platform puts them.
+For selectors and `texts()`, `Screen::shown` checks each box and clip after applying the view's and its ancestors'
+transforms (`Geometry::Drawn`), regardless of `opacity`. It keeps the matrices on the current path and projects the
+four corners as `drawn_bounds_in_root` does. The start of scrollable content is measured along the scroll view's own
+axis. Tab and keyboard focus use the same walk without transforms (`Geometry::Layout`), as the desktops do: a
+drawer translated off screen keeps its Tab stops and a focused view in it still takes keys.
+The spans of a text that take presses (`AttributedText::links`: a nested
 `<Text onPress>`, a `TextView`'s links) are views of the model too (`Screen::set_spans`), inside their text view (or
 the span around them), found by their characters (`text:`, a bare string) and pressed as the platform presses them:
 the events go to the span's node; they are not texts of their own (`texts()` lists the text view's).
@@ -449,7 +458,9 @@ views that report it:
   test, and each view takes a pointer in its `hitSlop` too, cut where a view around it clips
   (`nsh_core::input::hit_area`, the desktops' own rule); presses of one view within 500 ms count up
   (`clicks` 2 is a double press), as the platforms count them; `TestStep::PressAt` carries a point to a real host,
-  `Headless::press_with` places it headless;
+  `Headless::press_with` places it headless. On Windows the pointer gives the keyboard focus to the nearest
+  stop at the hit before `PressDown` (`Screen::windows_press_focus`), unless the hit is in a
+  `focusable={false}` view. In a terminal the stop under the press takes the focus (`Screen::stop_around`);
 - `long_press`: the match or its nearest ancestor hearing long presses or presses gets `PressIn`, then after its
   `delayLongPress` (500 ms) `LongPress`, and `PressOut` once the finger lifted, at the match's center as `press` does. The finger either
   step sends to the views listening to touches (`Headless::send_touch`) counts its `timestamp` from when it went down,
@@ -526,8 +537,10 @@ views that report it:
   The agent owns the held endpoint, and a following drag or close releases it.
 - `hold_keys` (`headless/keyboard.rs`, `app.keyboard.down` / `up`): the modifiers held, which `press_payload` and
   hover events carry; a drag's press is a full press payload (its start in the pressed view), and the mouse's drag
-  presses at once even in a scroll view. On Linux the agent holds them for its simulated
-  pointer (`input::hold`); other real targets refuse.
+  presses at once even in a scroll view. Headless, the focused view hears each modifier's `KeyDown` or `KeyUp`
+  with the modifiers held after that change. A modifier alone has no shortcut stroke, so only `KeyCapture::All`
+  captures it. Linux and Windows hold the modifiers for the simulated pointer; Linux with XTest also sends the
+  keys (`docs/dev/linux.md`). Other real targets refuse.
 - `press_key` (`headless/keyboard.rs`, `app.keyboard.press`): the keystroke as `nsh`'s `keymap` parses it for the
   environment's OS; on every environment (a hardware keyboard: phones and tablets have one too) the root's keymap
   (`MountItem::Keymap`, `Screen::keymap`) finds the binding that fires where the focus is, among the focused
@@ -552,7 +565,7 @@ views that report it:
   `Headless::modals_closed`; there a view a batch hides, `visibility: hidden` or `display: none` on it or around it,
   gives the focus up, `Headless::leave_hidden_views`), telling the
   views `Blur` / `Focus` and the view its `FOCUSED` state, and Return or Space presses the view it is on when it takes
-  presses (a press of the pointer takes it off; on such a view they reach only the focus' own bindings in the keymap
+  presses (on such a view they reach only the focus' own bindings in the keymap
   above, `Keymap::find_at`, and the application menu not at all), and on the web and Linux Shift+F10 raises `ContextMenu` with no pointer on
   the nearest view around it that listens (`pointerType: null`, at its bottom-start corner); else the focused input takes a character, Backspace or the return key, and
   on the desktops, the web and in a terminal Escape, which it reports (`KeyPress`) and which leaves it (`Blur`), as their
@@ -562,6 +575,10 @@ views that report it:
   of its JS condition), `next_frame` (on a manual clock: one frame of the clock, `wait_frame`, then a moment for a
   batch; what `waitUntil` waits for between calls there until the frames' time reaches its timeout), `idle`
   (until quiet for a while).
+
+On `DesktopCommand::Quit` the headless desktop stops the engine after applying the batch, not when the test
+drops the app. `Engine::__quit` gives the app's quit listeners the same time as on shutdown. The test keeps
+the window model and the storage, so it can check `app.quit()` and read what the listeners saved with `app.storage()`.
 
 A step first applies the batches that came since the last one (they belong to it), then, on the system's clock, has
 the engine run what the step sent (`EngineControl::flush`, again while the batches applied send more back:
@@ -643,8 +660,9 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
   A fake may stand in process-wide, so `Headless` takes a turn for its fakes: apps with other fakes never overlap in
   one process, while apps started with the same fakes (clones of one registry, as one test file's apps) run
   together; fake names are unique across an app's sets (`Registry::merged`);
-- the clipboard holds text (`SetClipboard`, `ReadClipboard` answered with `onClipboard`), modals get `onShow` when
-  inserted;
+- the clipboard holds the text or the image the app copied (`SetClipboard`, `SetClipboardImage`), and reads are
+  answered with `onClipboard`: an image as `platform::clipboard::kept_image` keeps it, as in a `MemoryClipboard`;
+- modals get `onShow` when inserted;
 - with `TestRun::page_host` (`nsh test`'s `--web-host`, else `nsh.json` `web.host`; `TestRequest::page_host` for an
   app's runner) the web page's host answers `nsh`'s `host` (`page_host.rs`, feature `js`): each app `open` starts
   headless gets a host of its own, started before the engine (`createHost(player)` in a QuickJS context of its own on
@@ -693,7 +711,9 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
   `host_module`), a faked export or member (`Export.member`, and a flat default module's object member) becomes the
   stand-in (`host_channel.rs` `stand_in`): a value, a function returning it, or a function whose calls cross as
   `HostBridge::call_module_fake` of `<specifier>#<path>`, its arguments a JSON array, without the `host` capability's
-  check or a time limit, answered by the test's function like a handler's. Their handlers
+  check or a time limit, answered by the test's function like a handler's. Only what it throws differs: a handler's
+  error is its message, as an embedding app's is, a stand-in's keeps its properties, as a module's does
+  (`HostCall::throw` with `Exception::thrown`, made an error again by `host_channel.rs` `rethrown`). Their handlers
   (`HostChannel::handle_module_fake`) are kept apart from the embedding app's: `host.call` never reaches them, and
   they leave the channel unconfigured, so `host.available()` and a page host (`web.host`) stay as they were;
 - images are not loaded: an image's size (`ImageInfo`) is answered with an error, as a failed load (a `TextView` asks
@@ -743,9 +763,10 @@ Only the engine of a test file serves it: an app's bundle cannot import it (the 
   own (`StubNetwork` from `options.network`, or `UreqNetwork` for `"live"`, behind a `RecordingNetwork` for
   `app.requests()`; `EngineConfig::refuse_connections` set to `failure::refuse_connections` unless `"live"`, so `net`
   sockets and both WebSocket APIs fail with `ERR_NSH_TEST_NETWORK` after their capability checks, as `System::
-  check_connection` says; `MemoryStorage` seeded with `options.storage`; the viewport, safe area, color scheme, locale,
-  reduced motion and OS), on a blocking thread; `App`'s async methods are the driver's steps, run there too, and its
-  synchronous ones (`texts`, `shows`, `value`) read the screen after `catch_up`. A route's JS function stays on the
+  check_connection` says; `MemoryStorage` seeded with `options.storage`; a `DataDir` (`data_dir.rs`) as
+  `EngineConfig::data_dir`, but on the web, which `Headless` keeps until its engine stopped; the viewport, safe area,
+  color scheme, locale, reduced motion and OS), on a blocking thread; `App`'s async methods are the driver's steps, run
+  there too, and its synchronous ones (`texts`, `shows`, `value`) read the screen after `catch_up`. A route's JS function stays on the
   VM: its `StubHandler` sends the request and its `StubReply` over a channel (`RouteServer`), and `serve` answers them
   while the step that is waiting on the blocking thread runs (`open`, each step, `waitUntil`), so a request made in a
   step is answered within it, when its function answers within 2 s (`ANSWER_WAIT`, the headless driver's own limit). The
@@ -916,13 +937,16 @@ development session the engine keeps its content culling (`Model::engine_started
 setup). So the steps see the views the app made, and a row far down a long list is found after a `scroll`. A model
 in a development session sees reloads: `Model::engine_started` gives a restarted engine a fresh `Screen` that keeps
 the viewport and system bar (`Screen::restarted`). It keeps the latest 64 errors for the next step (`KEPT_ERRORS`),
-since no step may look for hours. The macOS (AppKit), Linux (GTK), Windows, GPUI and iOS hosts take attached steps. The
-others say `attach: false` and are listed as taking none; the web page's hello has no `attach`. The cost is the model's: each
-batch applied to a `Screen` once more on the main thread, in development hosts only.
+since no step may look for hours. The macOS (AppKit), Linux (GTK), Windows, GPUI, iOS and Android hosts take attached
+steps. The others say `attach: false` and are listed as taking none; the web page's hello has no `attach`. The cost is
+the model's: each batch applied to a `Screen` once more on the main thread (on Android, on the engine thread), in
+development hosts only.
 
 The host's side is `nsh_testing::agent` (feature `agent`: no QuickJS, no network; the dev hosts link it). Its
 `Model` keeps the headless driver's `Screen`, fed every batch the surface applied and every error the app reported,
-so selectors resolve the same everywhere; the `Agent` takes each step on a thread of its own: it resolves the
+so selectors use the same rules. Headless, `Animator::show` also gives the model the current values of transforms
+driven by `Animated`. With `--target` the platform runs the animations and the model receives no per-frame values:
+it uses layout for those entries and still applies the other transforms. The `Agent` takes each step on a thread of its own: it resolves the
 selector on the model, scrolls the view into view when it is not (the innermost scroll view around it, inside the modal it is in, that
 hides it and can still move it, a gesture at a time: one already at the end a gesture would move it towards,
 `Native::scroll_room`, is not dragged past it, where a pull to refresh starts or a page sheet closes; a view under
@@ -987,7 +1011,9 @@ clock that moves with frames (`Clock::moves_with_frames`) is the display's pace 
 platform shows moves it to a frame after the last (`nsh_core::time::FRAME`, 1/60 s) before it runs, and while the
 engine moves it (`Driver::advance` with `frames`) the frames the app waits for run on the way, a frame apart, as a
 headless display's do; the platform's own animations run in real time, as do stubbed responses' delays (the test's
-side holds them, outside the app's clock). While a test holds the clock (`Scene::clock_held`) the agent's waits move it no more, and settling does not wait for the animations, which stand: on Windows, Linux and macOS
+side holds them, outside the app's clock). While a test holds the clock (`Scene::clock_held`) the agent's gestures
+still move it along by the time they take (`Agent::play`), its waits move it no more, and settling does not wait for
+the animations, which stand: on Windows, Linux and macOS
 the surface times them by the engine's clock meanwhile (`Surface::clock`; Linux and macOS leave image fades and
 animated images on real time, macOS's being Core Animation's own; macOS's real-time timers, a scroll offset's commit
 and the pointer's repick, keep real time too), and lets them go on from where they stood once
@@ -1268,6 +1294,8 @@ program that describes them, builds the hosts and runners with them, and does ev
   crate starts from the lock of the nshm it takes by path (`ext/`), on the same conditions; nshm from crates.io or Git
   never give theirs. Cargo can reuse compatible versions and resolve additional host dependencies. Later changes to
   the source lock do not replace the generated one. Reading an nshm's lock for this never writes one beside it.
+  When nsh's crates come from Git (a nightly) and Cargo cannot resolve the workspace with the copy, it is resolved
+  without it and the command warns (`settle_lock`).
   An app or nshm crate whose requirement accepts several NSH releases (`nsh-core = ">=0.7"`) takes the one of the
   running `nsh` in the generated lock (`nsh_lock.rs`), so the app links one `nsh-core`.
   Every crate those workspaces depend on
@@ -1280,9 +1308,13 @@ program that describes them, builds the hosts and runners with them, and does ev
   hot reload hosts keep interpreter, layout and Objective-C bridge performance while application Rust code retains debug
   settings. Objective-C signature checks stay enabled: their encoding parser needs optimization too, since every native
   message checks its signature in debug builds.
-- Before a command on the app (`build`, `test`, `dev`, `run`, `package`, `publish`, `check`) `nsh` builds `describe`
-  ("building the Rust crate …": Cargo decides whether the app's Rust code changed) and runs it when the program is
-  new, keeping its output in `.nsh/rust/description.json` with the program's size and time (`RustApp::describe`). The
+- Before a command on the app (`build`, `test`, `dev`, `run`, `package`, `publish`, `check`) `nsh` describes the app's
+  sets ("building the Rust crate …": Cargo decides whether the app's Rust code changed) and runs the describer when the
+  program is new, keeping its output in `.nsh/rust/description.json` with the program's size and time
+  (`RustApp::describe` / `RustApp::describe_with`). On macOS and Windows `nsh run` / `nsh dev` (and Rust restarts via
+  `RustApp::prebuild`), the generated desktop development host (`macos-host` / `windows-host`) handles `--nsh-describe`
+  before UI initialization, so the session builds and links one binary instead of both `describe` and the host; other
+  commands and platforms build the lightweight `describe` binary. The
   description must be in this `nsh`'s format and of its version, with one set per crate, followed by the submodules it
   serves (`Registry::submodule`, each marked with its crate's set), and a specifier each that is neither one of nsh's
   modules (`nsh`, `nsh/...`, the runtime's registries, `nsh/base`) nor another set's; a
@@ -1321,13 +1353,20 @@ program that describes them, builds the hosts and runners with them, and does ev
   applies what waits first.
 - **Rust apps.** With `"root": "<path in the crate>"` in `nsh.json` (in the first crate `"rust"` lists), the app's
   directory resolves to its `nsh.json` (`entry::resolve`; a named `App.tsx` stays the TSX entry), and the app runs with
-  no JS: `rust_app::RootConfig` (with `"theme"`, `"appearance"`, `"statusBar"` and `"id"`) adds the members `rust-linux`,
-  `rust-macos`, `rust-windows`, `rust-ios` (each the platform's release runner library without its feature `js`, whose
-  `run_rust` mounts the generated `app_root()`), `rust-android` (`nsh::ui_sets!` and `nsh::main!`,
-  `nsh-platform-android` without `js`; the APK's manifest gets the `com.longbridge.nsh.RUST` meta-data `AppActivity`
-  reads) and `rust-web` (`docs/dev/web.md`), and the root to `test` (`app_root()`: `open(".")` of a test
+  no JS: `rust_app::RootConfig` (with `"theme"`, `"appearance"`, `"statusBar"` and `"id"`) adds the members
+  `rust-dev-dylib`, `rust-linux`, `rust-macos`, `rust-windows`, `rust-ios` (each the platform's release runner library
+  without its feature `js`, whose `run_rust` mounts the generated `app_root()`), `rust-android` (`nsh::ui_sets!` and
+  `nsh::main!`, `nsh-platform-android` without `js`; the APK's manifest gets the `com.longbridge.nsh.RUST` meta-data
+  `AppActivity` reads) and `rust-web` (`docs/dev/web.md`), and the root to `test` (`app_root()`: `open(".")` of a test
   starts it). None of them, nor `describe`, links nsh-js, QuickJS, rolldown or the bundler: a Rust app compiles none of
-  them to build, run or package it; `nsh test` runs the crates' `cargo test` and TypeScript tests, so its runner links QuickJS (not the bundler). `RustApp::runtime`, `android` and `web` build those
+  them to build, run or package it; `nsh test` runs the crates' `cargo test` and TypeScript tests, so its runner links
+  QuickJS (not the bundler). Both `nsh run` and `nsh package` trim unused optional platform features based on what the
+  app's Rust code uses and `nsh.json` `"features"` (`rust_runner_features`), and native `nsh run` / `nsh package` skip
+  building `describe` when the crates have no `assets/` directory (even if `tsconfig.json` exists for `App.test.tsx`).
+  On macOS and Linux, debug `nsh run` builds of `rust-macos` / `rust-linux` link dynamically against `rust-dev-dylib`
+  (`--features dev-dylib`, with `-Wl,-rpath` embedded by `build.rs`; `NSH_DEV_DYLIB=0` opts out) so incremental Rust
+  edits link a ~200 KB binary instead of a 100+ MB static executable, while `nsh package` and `--release` stay
+  statically linked. `RustApp::runtime`, `android` and `web` build those
   instead; `nsh package` ships no bundle (`build::rust_root`: the crates' assets only); `nsh run` runs the desktops'
   runner in debug in place (`NSH_APP_DIR`: its `nsh` directory, and the app's logs on stderr; a release build ignores
   it), Catalyst's in an app
@@ -1396,13 +1435,15 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
 - `fetch.rs`: versions and installation in `~/.nsh/nshms` (`nsh_bundler::nshm::installed_dir`, `NSH_HOME`). crates.io
   through its sparse index and `static.crates.io` downloads, checked against the index's sha256; Git through one bare
   clone per repository (`.git/<host>/<path>`), versions from semver tags, installed with `git archive`. Each version
-  goes to its own directory (`<crate>/<version>`, `<host>/<path>/<version>` or `/<commit12>`), written to a sibling
-  and renamed, never changed once there.
+  goes to its own directory (`<crate>/<version>`, `<host>/<path>/<commit>`), written to a sibling and renamed, never
+  changed once there. The directory of a Git nshm is its whole commit, so the one a build reads is the one `nsh.lock`
+  pins without a second record to compare. `repo_dir` gives two repositories two directories: `<host>/<path>` for an
+  `https` address whose host and path are plain names, `<name>+<hash of the address>` for any other. A clone whose `origin` is another repository (`is_clone_of`) is made again.
 - `resolve.rs`: a depth-first search over the app's dependencies and each chosen nshm's, one version per package,
   trying the locked version first (unless the command upgrades that package), then the others newest first, and
-  backtracking out of dead ends. A locked Git commit that no version tag named installs again by its commit, as the
-  search installed it, not by the version its `nsh.json` says (other commits say it too); the lock's `dir` counts
-  only while it is that directory (`Locked::candidate`, `fetch::installs_at`). The app's entry decides a package's
+  backtracking out of dead ends. A locked Git nshm installs by its commit, whatever named it then; the lock's `dir` counts
+  only while it is that commit's directory (`Locked::candidate`, `fetch::installs_at`), so a lock of an earlier nsh,
+  which installed by version, has its `dir` rewritten once. The app's entry decides a package's
   origin; two nshm naming different origins
   without one is an error. Published nshm cannot depend on directories. It also rejects two packages exporting one
   specifier or platform, and specifiers of NSH's own. `nsh.lock` v2 holds each package's version, source, commit,
@@ -1425,11 +1466,14 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
   (`left_out`). The bundler reads the lock's `module`s (`nsh_bundler::nshm::modules`): one the build's UI sets lack
   and no `resolve.alias` replaces is refused in a static import and kept external in an `import()`
   (`NshPlugin::left_out`); the plugin resolves before the alias, so where the nshm is linked its module wins.
-- `rust_app::cargo_nshm`: the Rust nshm the app's own crates (`"rust"`) reach through Cargo alone are linked as well,
+- `rust_app::cargo_nshm` (`cargo_nshm_cached`): the Rust nshm the app's own crates (`"rust"`) reach through Cargo alone are linked as well,
   after the listed crates, by package name: packages of the crates' graph (normal dependencies) that depend on
   `nsh-core` and have a `#[native_module]` at their root (`specifier_of`, the test `manifest.rs` applies). The
   generated crates depend on each where Cargo takes it for the app (its path, registry version or Git reference), with
-  no features of their own; one `"dependencies"` lists too is linked once, as listed (`with_found`).
+  no features of their own; one `"dependencies"` lists too is linked once, as listed (`with_found`). The resolved
+  modules and workspace root are cached on disk in `<app>/.nsh/cargo-nshm-cache.json`, keyed by the running CLI version
+  and the `(size, mtime)` stamps of local manifests, crate roots, and `Cargo.lock`, skipping the full `cargo metadata`
+  subprocess on warm runs.
 - The bundler aliases each locked TSX export to its installed file (`ResolveSetup::with_nshm`, after the app's own
   `resolve.alias`), so it compiles into the app's bundle; `init::write_types` writes `.nsh/types/<specifier>.d.ts`
   re-exporting the source for `nsh check`.
@@ -1452,8 +1496,13 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   `~/.nsh/builds/prebuild.log`): the describing program and this machine's development host, holding
   `.prebuild.lock` in the build; `nsh run` waits on that lock instead of building beside it. Design and the longer-term
   options (prebuilt SDK, native-module ABI): nsh-docs `dev/nshm-builds.md`.
-- Every generated workspace builds the crates the app does not write (`[profile.dev.package."*"]`) optimized; the
-  app's crates and nsh's crates from a checkout stay at `opt-level = 0` with full debug info.
+- Shared workspaces (`~/.nsh/builds/`) build optimized throughout (`opt-level = 3`), as they are built once for
+  installed nshm and shared across apps and `--release`. User workspaces (`.nsh/rust`) keep non-hot dependencies at
+  `opt-level = 0` with line tables only (`[profile.dev.package."*"]`), optimizing only the 4 per-frame/per-message
+  hot-path crates (`DEV_OPTIMIZED_CRATES`: `quickjs-jit-sys`, `taffy`, `objc2`, `objc2-encode`) at `opt-level = 3`,
+  while the app's own crates and checkout nsh crates stay at `opt-level = 0` with full debug info. Pure Rust apps
+  (`"root"`) without crate `assets/` directories skip building and running `describe` on native `nsh run` and
+  `nsh package`.
 - When a command builds no `dev` host, runner or headless runner for this machine to share a build with (packages for
   phones and the web, `nsh build`, `nsh check`, `nsh publish`, `nsh run` / `nsh dev` for another target, GPUI's and the
   terminal's included, and `nsh dev --server-only`), `describe` builds with the generated `describe` profile instead of
@@ -1461,10 +1510,24 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   so build scripts see `PROFILE=release`.
 - `BuiltOnce` skips Cargo for a build whose manifests name only generated or installed paths: it records a fingerprint
   (this nsh's binary, the manifests and lock, the package's generated files, the command line and Cargo's environment)
-  with the binary's size and time in `<workspace>/.built/`, and returns the binary while both hold. The record also
+  with the binary's size and time in `<workspace>/.built/`, and returns the binary while both hold. External path
+  dependencies' file digests are indexed by `(size, mtime)` in `<workspace>/.built/stat-cache.json` (with a 2-second
+  racy-modification window that always re-hashes recently edited files), avoiding re-reading hundreds of megabytes of
+  unchanged source files on every invocation. The record also
   keeps the variables the last build's units read (a build script's `rerun-if-env-changed`, a crate's `env!`), so a
   change to one runs Cargo as it would rebuild those units. Even a no-op Cargo takes a moment, and a Cargo that copies
   its binaries anew each time makes macOS check the signature again on launch.
+- For native host builds (`triple.is_none()`), `apply_fast_linker` automatically passes a faster linker when the user
+  has not configured `RUSTFLAGS` / `CARGO_TARGET_*_LINKER` or set `NSH_FAST_LINKER=0`: `wild` → `mold` → `ld.lld` →
+  NSH's bundled `ld.lld` on Linux, and `lld-link.exe` on Windows (macOS leaves Xcode's `ld` untouched).
+- For generated workspace Cargo builds, `apply_rustc_cache` (`crates/nsh-cli/src/rustc_cache.rs`) wires `nsh` itself as
+  Cargo's `RUSTC_WRAPPER` (with `NSH_RUSTC_CACHE_ACTIVE=~/.nsh/cache/rustc`) when the user has not set `RUSTC_WRAPPER`
+  or `NSH_RUSTC_CACHE=0`. It caches non-primary library and proc-macro `rustc` outputs (`.rlib`, `.rmeta`, `.d`,
+  proc-macro dylibs) keyed by `rustc -vV`, normalized flags (including normalized `-C incremental` and deterministic
+  `.rmeta` extern hashes), source/dep-info file SHA-256s (normalizing `OUT_DIR`-included generated files), and
+  `# env-dep:` variables, restoring blobs via `fs::copy` (APFS copy-on-write on macOS). New projects and sibling
+  workspaces (`.nsh/rust` vs `.nsh/rust-describe`) reuse `nsh-core`, `nsh-base`, `nsh-platform-*`, and all 250+
+  dependencies without recompiling them while preserving `<app>/target`.
 
 `nsh check` does not `cargo check` nshm (only `nsh.json`'s crates outside `~/.nsh/nshms`). Not yet: a registry of TSX nshm, prebuilt
 binaries, cleaning old versions, per-target support checks and an OTA check of the shell's linked modules.
@@ -1619,15 +1682,14 @@ How users get it (`website/docs/installation.md`):
 - `install.sh --source` clones the latest `main` into `~/.nsh/source`, builds the release CLI with
   Cargo's existing configuration and links to that executable. Re-running fetches `main`; dirty checkouts
   are preserved and rejected. The checkout stays available for on-demand native runtime builds.
-- Homebrew: publishing a stable release runs `.github/workflows/packages.yml`, which fills in
+- Homebrew: publishing a stable release runs native-shell/publisher's `nsh-homebrew.yml`, which fills in
   `.github/packages/nsh.rb` with the archives' checksums and pushes it to `longbridge/homebrew-tap` as
   `Formula/nsh.rb`. It validates the tag and checksum sidecars (`.github/packages/formula.sh`), downloads and
-  verifies both archives, then installs and tests the formula on x86_64 Linux before updating the tap, in one job
-  that does not wait for the Apple-silicon install check running alongside it: every job queues behind pull request
-  CI for GitHub's runners, and waiting for two in turn left the tap up to two hours behind the release. The formula supports Apple-silicon macOS and
-  x86_64 Linux, keeps the whole distribution in `libexec` (components are added there when needed), and tests a
+  verifies both archives, then installs and tests the formula on x86_64 Linux before updating the tap.
+  `.github/workflows/packages.yml` here installs and tests it on Apple silicon and x86_64 Linux and writes nothing.
+  The formula supports Apple-silicon macOS and x86_64 Linux, keeps the whole distribution in `libexec` (components are added there when needed), and tests a
   release build and `nsh component list` through the installed symlink.
-  Pull requests and pushes to `main` that change the package files run these checks without writing to the tap.
+  It runs for pull requests that change the package files and for each stable release.
 - Scoop: `scoop install nsh` from Scoop's Main bucket, whose bot follows the GitHub releases. The release job also
   attaches `nsh.json` for `scoop install <url>`.
 - mise: `mise use nsh` from mise's registry (`github:longbridge/nsh`).
@@ -1658,26 +1720,17 @@ alternates the two builds for five rounds over `bench_calls`, `bench_components`
 `crates/nsh-engine/tests/engine`), keeps each metric's fastest value, and marks a metric more than 10% (and more than
 2ns) slower. `bench_gallery_scroll` stays out: it sleeps between frames and takes seconds.
 
-### Homebrew publishing setup and recovery
+### Homebrew publishing and recovery
 
-A maintainer must configure the existing `HOMEBREW_TAP_TOKEN` Actions secret in `longbridge/nsh` (or an organization
-secret made available to this repository). It needs **Contents: read and write** on `longbridge/homebrew-tap` only,
-and permission to push the tap's default branch under its branch rules. The NSH workflow's own `GITHUB_TOKEN` stays
-read-only: it cannot write another repository. Do not grant broader repository access or bypass branch protection.
-The job reports a specific error when the tap secret is missing; invalid or expired credentials still fail at checkout
-or push. Setting credentials is a maintainer step, separate from merging the workflow change.
+The tap is updated in native-shell/publisher only; its README lists the credential. To retry, or to sync the tap with
+a published stable release, run `gh workflow run nsh-homebrew.yml -R native-shell/publisher -f tag=vX.Y.Z` (no tag: the
+latest release). This neither builds nor publishes a release. Drafts and prereleases are refused, an unchanged formula
+makes no commit, and an older version cannot replace a newer formula.
 
-After configuring the secret, run **Packages** from the Actions page on `main`, with the published stable tag to sync
-(or leave it empty for the latest release). This only updates the tap; it does not build or publish a release. Drafts
-and prereleases are refused. Repeating a successful run makes no commit when the formula is unchanged, and an older
-version cannot replace a newer formula. Writers queue serially; if another tap contributor advances the branch during
-the update, a rejected push can be retried with a fresh run. Use a new dispatch on `main` to apply workflow fixes to an
-old release: rerunning an old failed run keeps that run's original workflow revision.
-
-For local generator regression checks, run `python3 -m unittest discover -s .github/packages -v`. The `Packages` PR
-check additionally runs Homebrew style, strict audit, installation and the formula's CLI/web-runtime smoke test on
+For local generator regression checks, run `python3 -m unittest discover -s .github/packages -v`. The `Packages`
+workflow additionally runs Homebrew style, strict audit, installation and the formula's CLI/web-runtime smoke test on
 Apple silicon, and installs and tests it on x86_64 Linux. If the Apple-silicon check fails after a release, the tap
-already has the new formula: fix it, then dispatch **Packages** again.
+already has the new formula: fix it, then run publisher's workflow again.
 
 ## Entries and `cargo run`
 

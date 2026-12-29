@@ -77,7 +77,15 @@ const PATCH = `diff --git a/src/total.rs b/src/total.rs
 
 ## 补丁中的文件
 
+指定文件时，请使用 `files()` 返回的路径。`path` 和 `oldPath` 会去掉 Git 添加的 `a/` 和 `b/` 前缀。如果用 `git diff --no-prefix` 生成补丁，路径中原有的 `a` 和 `b` 目录会保留；应用这样的补丁要用 `git apply -p0`。
+
+视图会列出 `git apply` 会改动的每个文件。如果 `git format-patch` 邮件的提交说明里有一段完整的 diff，Git 也会应用它，所以其中的文件会一起列出。
+
 包含多个文件的补丁把每个文件显示在一个标题行之下：默认显示它的路径（重命名时为 `旧 → 新`）、新增和删除的行数，以及 `▾`；点击标题会把文件折叠到只剩标题（`▸`），或重新展开。`renderFileHeader` 按应用的方式绘制标题（只有一个文件的补丁也会显示标题），并告诉它这个文件（`DiffFile`）：`index`、`path`、`oldPath`（重命名或复制的来源）、`status`（`"modified"`、`"added"`、`"deleted"`、`"renamed"`、`"copied"`）、`binary`（补丁中没有它的行）、`added`、`deleted`、`hunks`、`firstHunk` 和 `collapsed`。应用的标题调用 ref 的 `toggleFile(path)`；`collapseFile` 和 `expandFile` 设置折叠状态，每次变化都由 `onFileToggle({ file })` 报告。新的 `patch` 仍包含某个已折叠的文件时，它保持折叠。
+
+如果 Git 补丁里某个文件有改动却没有 hunk，`DiffView` 会显示一行摘要。例如，`Mode 100644 → 100755` 表示文件获得了执行权限。重命名或复制文件时，如果补丁给出了相似度，摘要会显示百分比，例如 `Renamed (100%)`。摘要显示在默认标题下方，随文件一起折叠。没有标题时，摘要中会带上路径。复制代码时不包含摘要。
+
+`fileHeader` 的样式只作用于标题。设置 `renderFileHeader` 后，`DiffView` 不再显示摘要，由自定义标题说明文件改动。
 
 改动跨文件按顺序计数：一个文件的改动是第 `firstHunk` 到第 `firstHunk + hunks - 1` 处，`goToHunk`、`renderHunkActions` 和 `hunks()` 都用这个序号（`DiffHunk` 的 `file` 是它所在文件的序号，它的行号在该文件中计数），`stats()` 是所有文件之和。`goToHunk` 会先展开已折叠的文件。
 
@@ -148,7 +156,7 @@ const files = signal<DiffFile[]>([]);
 
 ## 应用自己的高亮
 
-`decorations` 用应用自己的高亮器给任一侧文本中的范围着色：TextMate 或 VS Code 主题的颜色、语言服务器的语义记号、应用标出的某个符号。一个装饰就是 [`Editor`](./editor.md#decorations) 的装饰再加上 `side`：`"old"` 或 `"new"`，表示 `range` 按哪一侧的文本计算。行从 0 开始计，列按 UTF-16 码元计，和 JS 字符串及 `Editor` 一样。装饰的 `class` 和 `style` 设置范围内文本的样式；`lineClass` 和 `lineStyle` 设置它在这一侧所覆盖各行的样式，盖在改动底色之上、文本之下。`token` 按内置高亮给这类记号的颜色给文本着色（`comment`、`keyword`、`string`、`number`、`title`、`attr`、`built`、`deletion`）。`highlighting={false}` 关闭内置高亮器：文本不再解析，只由装饰着色。
+`decorations` 用应用自己的高亮器给任一侧文本中的范围着色：TextMate 或 VS Code 主题的颜色、语言服务器的语义记号、应用标出的某个符号。一个装饰就是 [`Editor`](./editor.md#decorations) 的装饰再加上 `side`：`"old"` 或 `"new"`，表示 `range` 按哪一侧的文本计算。行从 0 开始计，列按 UTF-16 码元计，和 JS 字符串及 `Editor` 一样。装饰的 `class` 和 `style` 设置范围内文本的样式；`lineClass` 和 `lineStyle` 设置它在这一侧所覆盖各行的样式，盖在改动底色之上、文本之下。`token` 按内置高亮给这类记号的颜色给文本着色（`comment`、`keyword`、`string`、`number`、`title`、`attr`、`built`、`deletion`、`bold`、`italic`、`operator`）。`highlighting={false}` 关闭内置高亮器：文本不再解析，只由装饰着色。
 
 ```tsx tabs
 import { DiffView, type DiffDecoration } from "nsh/base";

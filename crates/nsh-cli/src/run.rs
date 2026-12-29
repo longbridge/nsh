@@ -750,6 +750,7 @@ fn run_rust_app(
         crate::rust_app::current().context("nsh.json: \"root\" needs \"rust\", the app's crate")?;
     let entry = dunce::canonicalize(entry)?;
     let config = crate::package::read_config(&entry)?;
+    crate::rust_app::set_rust_kept_features(config.features.clone());
     let (name, id) = crate::package::name_and_id(&entry, &config);
     let built = crate::build::rust_root();
     // The package's `nsh` directory for the runners that run in place:
@@ -916,7 +917,6 @@ fn run_rust_app(
             result
         }
         Target::Web => {
-            crate::rust_app::set_rust_kept_features(config.features.clone());
             crate::runtime::web(crate::runtime::WebKind::Dev, true)?.context("no web runtime")?;
             let session = DevSession::start(&entry, listen, false, None, None)?;
             session.print_web_url();
@@ -1429,7 +1429,7 @@ fn android_host_version(
     version
 }
 
-/// The PNGs of the launcher icon `icon`.
+/// The images of the launcher icon `icon`.
 fn android_icon_files(icon: crate::android::Icon<'_>) -> Vec<&Path> {
     use crate::android::{Icon, IconBackground};
     match icon {
@@ -1463,7 +1463,7 @@ fn android_icon_found(icon: crate::android::Icon<'_>) -> bool {
     missing.is_empty()
 }
 
-/// Identifies the launcher icon `icon` by its PNGs' contents and its
+/// Identifies the launcher icon `icon` by its images' contents and its
 /// background color, so the host is built again when it changes.
 fn android_icon_version(icon: crate::android::Icon<'_>) -> String {
     let mut version: Vec<String> = android_icon_files(icon)
