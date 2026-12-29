@@ -220,6 +220,9 @@ fn with_cell(surface: &Surface, view: &NshView, id: nsh_core::NodeId, f: impl Fn
 /// Translates the sticky cells to the offset, a built-in bar to the edge of
 /// what is in sight.
 fn pin_sticky(surface: &Surface, view: &NshView) {
+    if !has_sticky(view) {
+        return;
+    }
     let shift = bar_shift(view, |_| view.resting_visible_bounds());
     pin_cells(surface, view, shift.map(|(shift, _)| shift));
 }
@@ -227,7 +230,9 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
 /// [`pin_sticky`] with the built-in bar `bar_shift` from its edge, or as far
 /// as it is.
 fn pin_cells(surface: &Surface, view: &NshView, bar_shift: Option<Point<Points>>) {
-    if let (Some(shift), Some(s)) = (bar_shift, view.state_mut().scroll.as_mut()) {
+    if let Some(shift) = bar_shift
+        && let Some(s) = view.state_mut().scroll.as_mut()
+    {
         s.bar_shift = shift;
     }
     let state = view.state();

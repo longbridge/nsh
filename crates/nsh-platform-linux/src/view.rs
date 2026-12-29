@@ -1354,7 +1354,11 @@ impl NshView {
     /// against this view's clip or placement so they re-snapshot at the new
     /// viewport instead of reusing stale cached render nodes.
     pub(crate) fn invalidate_culled(&self) {
-        let descendants = std::mem::take(&mut *self.imp().culled_descendants.borrow_mut());
+        let culled = &self.imp().culled_descendants;
+        if culled.borrow().is_empty() {
+            return;
+        }
+        let descendants = std::mem::take(&mut *culled.borrow_mut());
         for (_, weak) in descendants {
             if let Some(view) = weak.upgrade() {
                 view.queue_draw();
