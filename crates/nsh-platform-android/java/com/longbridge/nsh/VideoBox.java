@@ -211,12 +211,8 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         AudioAttributes attributes = audioAttributes();
         if (attributes != null) p.setAudioAttributes(attributes);
         if (mounter.wants(id, Native.LOAD_START)) mounter.event(id, Native.LOAD_START);
-        try {
-            host.setMediaSource(p, source);
-            p.prepareAsync();
-        } catch (Exception e) {
-            mounter.eventMap(id, Native.ERROR, new String[] {"message"}, new Object[] {String.valueOf(e.getMessage())});
-        }
+        host.prepareMedia(p, source, () -> p == player && !silenced, message ->
+                mounter.eventMap(id, Native.ERROR, new String[] {"message"}, new Object[] {message}));
     }
 
     /**

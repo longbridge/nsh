@@ -237,6 +237,9 @@ final class Native {
      */
     static native String mediaRedirect(long handle, String base, String location);
 
+    /** Whether the running app may reach some hosts only: its media's redirects are then checked. */
+    static native boolean restrictsHosts(long handle);
+
     /**
      * The bytes of the in-memory image {@code uri}: a {@code data:} URI's or a
      * {@code blob:} URL's that a view shows, or an {@code Image.getSize}

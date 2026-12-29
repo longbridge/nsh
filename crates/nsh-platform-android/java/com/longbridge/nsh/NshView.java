@@ -2063,10 +2063,28 @@ public class NshView extends FrameLayout {
     }
 
     /**
+     * Has {@code player} load {@code uri} ({@link #setMediaSource}), now or once the redirects of a remote source are
+     * checked ({@link MediaSources}). {@code failed} hears why it cannot, unless {@code current} is false by then.
+     */
+    void prepareMedia(android.media.MediaPlayer player, String uri, java.util.function.BooleanSupplier current,
+            java.util.function.Consumer<String> failed) {
+        if (MediaSources.checked(handle, uri)) {
+            MediaSources.open(getContext(), handle, player, uri, current, failed);
+            return;
+        }
+        try {
+            setMediaSource(player, uri);
+            player.prepareAsync();
+        } catch (java.io.IOException | RuntimeException e) {
+            failed.accept(String.valueOf(e.getMessage()));
+        }
+    }
+
+    /**
      * Points a media player at a URL or an {@code asset:/…} URI (streamed from
      * the dev server, read from the asset directory or from the APK).
      */
-    void setMediaSource(android.media.MediaPlayer player, String uri) throws java.io.IOException {
+    private void setMediaSource(android.media.MediaPlayer player, String uri) throws java.io.IOException {
         if (!uri.startsWith("asset:/")) {
             player.setDataSource(getContext(), android.net.Uri.parse(uri));
             return;

@@ -1356,6 +1356,23 @@ extern "system" fn Java_com_longbridge_nsh_Native_mediaRedirect<'local>(
     }
 }
 
+/// Whether the running app may reach some hosts only.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_restrictsHosts(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) -> jboolean {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let access = host.access.lock().expect("access").clone();
+    let restricts = |capabilities: &nsh_core::access::Capabilities| {
+        let hosts = &capabilities.network.hosts;
+        !hosts.iter().any(|host| host.as_str() == "*")
+    };
+    (restricts(&access.declared) || access.granted.as_ref().is_some_and(restricts)).into()
+}
+
 /// The bytes of the in-memory image `uri` (a source's `data:` URI or blob,
 /// while a view shows it; an `Image.getSize` `data:` URI, decoded), or
 /// null. Called on the image threads.

@@ -628,12 +628,7 @@ final class Audio {
                 if (m == mp) fail("media error " + what + " (" + extra + ")");
                 return true;
             });
-            try {
-                mounter.host.setMediaSource(p, src);
-                p.prepareAsync();
-            } catch (IOException | RuntimeException e) {
-                fail(String.valueOf(e.getMessage()));
-            }
+            mounter.host.prepareMedia(p, src, () -> p == mp, this::fail);
         }
 
         /** Volume and loop, which can change at any time once prepared. */
