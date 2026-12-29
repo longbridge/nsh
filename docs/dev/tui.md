@@ -530,8 +530,8 @@ depends on `TerminalCapabilities::graphics`:
   surface's color (the terminal's background on the page). Below 256 colors the box shows the image's label in
   brackets, dim (`render.rs` `stand_in`).
 - `Graphics::KittyPlaceholders` (24-bit color only): the fitted picture, `cols × cell width` by `rows × cell
-  height` pixels (`cell_pixels`, at most 2048 a side, and fewer where the picture would be enlarged:
-  the terminal enlarges it), is PNG-encoded and transmitted once as a virtual placement
+  height` pixels (`cell_pixels`, at most 2048 a side, and fewer, but at least 256 on the longer one, where the
+  picture would be enlarged: the terminal enlarges it), is PNG-encoded and transmitted once as a virtual placement
   (`ESC _ G a=T,U=1,f=100,q=2,i=ID,c=…,r=…`, base64 in 4096-byte chunks). Each Cell of the box is U+10EEEE with its
   row and column as kitty's combining marks (`DIACRITICS`) and the 24-bit image id as its foreground, so clipping,
   scrolling, overlays and ratatui's diff work on plain Cells; a final pass (`Loader::finish`) restores the id color
@@ -541,8 +541,8 @@ depends on `TerminalCapabilities::graphics`:
   tint changes stays on screen until the new picture is encoded, which goes out under the same id: the terminal
   replaces it in place and the box's Cells do not change. So does that of a new source with its bytes in memory
   (`ImageSource::data`: RGBA buffers, `data:` and `blob:`), so a picture that changes many times a second never shows
-  half blocks; a new source that has to load (a URL, a file) clears it at once, as on the other platforms. One picture is encoded at a time for a view, the newest next. A placement whose
-  Cells or Cell pixels change gets a new id once the new one is encoded; then, or when it is cleared, its view goes,
+  half blocks; a new source that has to load (a URL, a file) clears it at once, as on the other platforms. One picture
+  is encoded at a time for a view, the newest next. A placement whose Cells or Cell pixels change gets a new id once the new one is encoded; then, or when it is cleared, its view goes,
   its source is removed or a new source fails, `a=d,d=I` is queued for its id.
 
 A control whose content is a picture shows its label until the picture has loaded, or where the terminal cannot

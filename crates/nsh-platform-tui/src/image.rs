@@ -1033,6 +1033,10 @@ fn capped(width: u32, height: u32) -> (u32, u32) {
     (side(width), side(height))
 }
 
+/// The longest side below which no picture is sent smaller than its box: its
+/// edges go to whole pixels, and one of a few pixels would change shape.
+const MIN_SIDE: u32 = 256;
+
 /// A picture to fit and encode for the terminal (`Loader::encode`).
 struct Job {
     view: NodeId,
@@ -1074,12 +1078,14 @@ struct Fit {
 impl Fit {
     /// The box of `width` × `height` pixels, smaller in the same proportion
     /// where the picture would be enlarged into it: the terminal enlarges it
-    /// as well, from fewer bytes.
+    /// as well, from fewer bytes. Not below [`MIN_SIDE`].
     fn unenlarged(&self, picture: &Pixels, width: u32, height: u32) -> (u32, u32) {
         let placed = self.mode.fit(self.natural, self.size, self.position).size;
         let across = placed.width.0 / self.size.width.0 * width as f32;
         let down = placed.height.0 / self.size.height.0 * height as f32;
-        let scale = (picture.width as f32 / across).max(picture.height as f32 / down);
+        let scale = (picture.width as f32 / across)
+            .max(picture.height as f32 / down)
+            .max(MIN_SIDE as f32 / width.max(height) as f32);
         // Also an empty picture, which has no scale.
         if !(scale > 0.0 && scale < 1.0) {
             return (width, height);
@@ -1370,6 +1376,20 @@ mod tests {
         let large = picture(3200, 1800, [1, 2, 3, 255]);
         let contain = fit(ResizeMode::Contain, (320.0, 180.0), (160.0, 100.0));
         assert_eq!(contain.unenlarged(&large, 1600, 1000), (1600, 1000));
+    }
+
+    #[test]
+    fn a_very_small_picture_keeps_its_shape() {
+        // One pixel in 16 × 5 Cells of 10 × 20 pixels: a square of 100.
+        let dot = picture(1, 1, [255, 0, 0, 255]);
+        let contain = fit(ResizeMode::Contain, (1.0, 1.0), (128.0, 80.0));
+        let (width, height) = contain.unenlarged(&dot, 160, 100);
+        let rows = alpha(&contain.render(&dot, width, height), width);
+        let square = format!("{}{}{}", ".".repeat(30), "#".repeat(100), ".".repeat(30));
+        assert_eq!(rows, vec![square; 100]);
+        // A box of more pixels is still sent smaller, in its proportions.
+        let icon = picture(16, 16, [255, 0, 0, 255]);
+        assert_eq!(contain.unenlarged(&icon, 1600, 1000), (256, 160));
     }
 
     #[test]
