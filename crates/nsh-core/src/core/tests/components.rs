@@ -1744,6 +1744,101 @@ fn a_slot_passed_on_takes_the_props_of_every_component_it_goes_through() {
     assert_eq!(props_of(&c, 8).accessibility.state.expanded, Some(true));
 }
 
+thread_local! {
+    /// The refs of [`PassedOnAnchored`] and of the one it passes its trigger to.
+    static ANCHORS: Cell<[Option<crate::element::ElementRef>; 2]> = const { Cell::new([None; 2]) };
+}
+
+/// Places its trigger with ref `at` of [`ANCHORS`].
+fn anchored(trigger: crate::element::Prop<Option<Slot>>, at: usize) -> AnyElement {
+    let anchor = element_ref();
+    let mut anchors = ANCHORS.with(Cell::get);
+    anchors[at] = Some(anchor);
+    ANCHORS.with(|a| a.set(anchors));
+    trigger
+        .place(move |t| t.element_ref(&anchor))
+        .into_element()
+}
+
+#[component]
+fn AnchoredInner(props: DisclosureProps) -> impl IntoElement {
+    view().child(anchored(props.trigger, 1))
+}
+
+/// Passes a trigger with a ref on to one that gives it another, while
+/// [`PLACED`].
+#[component]
+fn PassedOnAnchored(props: DisclosureProps) -> impl IntoElement {
+    let placed = signal(true);
+    PLACED.with(|p| p.set(Some(placed)));
+    view().child(when(
+        move || placed.get(),
+        move || anchored_inner().trigger(anchored(props.trigger, 0)),
+    ))
+}
+
+/// Each component's ref is on the app's element, also as the parts of the
+/// others join it and leave it one by one.
+#[test]
+fn a_slot_passed_on_has_the_ref_of_every_component_it_goes_through() {
+    let mut c = mount_host::<PassedOnAnchored>();
+    apply(&mut c, fill_trigger());
+    c.commit().unwrap();
+    let nodes = |c: &Core<FakeEngine>, refs: [Option<crate::element::ElementRef>; 2]| {
+        let _entered = c.components.runtime.enter();
+        refs.map(|r| r.and_then(|r| r.node()))
+    };
+    let refs = |c: &Core<FakeEngine>| nodes(c, ANCHORS.with(Cell::get));
+    assert_eq!(refs(&c), [Some(6); 2]);
+
+    // Another element in its place.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 4,
+                child: 6,
+            },
+            app_view(8),
+            Op::Insert {
+                parent: 4,
+                child: 8,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert_eq!(refs(&c), [Some(8); 2]);
+
+    // Two elements: each holder has its own component's, until one is left.
+    let insert = Op::Insert {
+        parent: 4,
+        child: 6,
+        before: None,
+    };
+    apply(&mut c, vec![insert]);
+    c.commit();
+    assert_eq!(refs(&c), [Some(4), Some(native_parent(&c, 4))]);
+    let remove = Op::Remove {
+        parent: 4,
+        child: 8,
+    };
+    apply(&mut c, vec![remove]);
+    c.commit();
+    assert_eq!(refs(&c), [Some(6); 2]);
+
+    // Both go, and are placed again.
+    let placed = PLACED.with(Cell::get).expect("placed");
+    for on in [false, true] {
+        {
+            let _entered = c.components.runtime.enter();
+            placed.set(on);
+        }
+        c.commit();
+        assert_eq!(refs(&c), [on.then_some(6); 2]);
+    }
+}
+
 /// A Rust app's [`PassedOnHeard`], its trigger a view with a label and a
 /// listener of its own.
 #[component]
