@@ -13,7 +13,7 @@ supplies padding, colors, borders and state feedback through `classes` and `styl
 |---|---|
 | `mod.rs` | The component: `DataTableProps`, `DataTableEvent`, `DataTableApi` (the ref's methods); the values: `DataTableAlign`, `DataTableSortDirection` (`PropEnum`s), `nsh_base::data_table::ColumnFixed` (`None` / `Left` / `Right`, following GPUI Kit's side naming), `DataTableColumn`, `DataTableColumnGroup`, `DataTableSort`, `DataTableSelection`, `DataTableRange`, `DataTableCell`, ... (`JsObject`s) |
 | `parts.rs` | The parts the app styles: one `parts!` list makes `DataTableClasses`, `DataTableStyles` and `DataTablePart` |
-| `data.rs` | `DataTableRows`: the rows from JS (arrays, or objects by the columns' keys) or from Rust a typed column at a time (`new`, `texts`, `numbers`, `bools`, as the core's `Rows::from_columns`), each field as a `Cell` |
+| `data.rs` | `DataTableRows`: the rows from JS (arrays, or objects by the columns' keys) or from Rust a typed column at a time (`new`, `texts`, `numbers`, `bools`, as the core's `Rows::from_columns`), each field as a `Cell`. A column has a place for every row; past 64 columns or so, one with few cells keeps them by row (`Filling`) |
 | `axis.rs` | `Axis`: one axis's real extent against the extent the scroll views get (see "Huge tables") |
 | `columns.rs` | `Columns`: the columns' order (a hidden column keeps its place), widths and prefix sums, the fixed ones, finding the column at an x, resizing, moving |
 | `selection.rs` | `Selection`, `Selectable` (gpui-component's `rowSelectable`, `columnSelectable`, `cellSelectable`), and `Nav`: what a key moves the selection to |
@@ -83,6 +83,9 @@ using the same edge ramp as tab drags, measured between the fixed columns. The p
 from its position at grant, not the moving title. Both the drop line and the drop use `Dt::move_target`
 with the current scroll offset. Releasing the drag, cancelling it or changing `columns` clears `column_drag`
 and stops the timer.
+
+A resize goes on while `columns` keeps its keys, so an app can give back each width `onColumnResize` reports.
+A changed key sequence ends it, since `resizing` holds a definition index.
 
 Rows come from `RowWindow::following` (`window.rs`): the rows and columns in view and a few past each edge. The rows'
 and the scrolling columns' origins move by whole device pixels (`region`, `on_pixel`, `view.rs`). The rows and the

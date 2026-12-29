@@ -37,7 +37,9 @@
   Animated images: iOS decodes up to 600 frames into an animated `UIImage` (frames repeated by their delays' common
   divisor) played by a discrete `CAKeyframeAnimation` on `contents` (a tinted animated image shows its first frame).
   On macOS the keyframe animation uses ImageIO's total play count for GIF and WebP. For finite playback the model layer
-  holds the last frame so removing the animation leaves it visible. Android
+  holds the last frame, which shows once the animation ended. Both keep the animation on the layer
+  (`removedOnCompletion` is `NO`): Core Animation removes any other from a layer in no window with the next commit, also
+  with one of another thread, and the image would stand still once its view enters a window. Android
   (API 28+) uses `ImageDecoder` → `AnimatedImageDrawable`, not cached (each view plays its own copy; no blur); a GIF below
   API 30 (from API 26) plays from a `Movie` of its own (see the pitfall in `pitfalls.md`). Out of sight (its parent not
   shown or wholly off screen) an Android animated image pauses at the frame it reached when it asks for the next, and
@@ -363,7 +365,11 @@
   whose rules copy their declarations for very many selectors, and styles so long that simplecss reads them again for
   seconds, also where each `<use>` copies them. Its `Css` reads as simplecss 0.2 does and `check_copies` follows a
   `<use>` as usvg does, so both must change with them. A text of up to 5 KB without an entity or a `<use>`, as most
-  icons are, cannot take the parsers far and skips this. What usvg takes to convert shared resources is not bounded.
+  icons are, cannot take the parsers far and skips this. For every document, `svg/matching.rs` then bounds what usvg
+  takes to match the rules of the stylesheets with the elements and to apply them, about two seconds and 256 MiB: it
+  matches them with an element that counts, but only if a quick bound does not already tell that there is little to
+  do. It recurses along a selector as simplecss does, so it runs after `svg/nesting.rs`, on the same stack. What usvg
+  takes to convert shared resources is not bounded.
   A document is at most `svg::MAX_BYTES` (16 MiB; a `.svgz` inflates that far and no further), its `<text>` is at
   most `svg::MAX_TEXT_CHARS` (64 Ki) characters as usvg expands `<use>`, `<tref>` and resource references (each
   reference counts what it copies; a clip path, mask, pattern, marker or filter lays out its text where it is used,

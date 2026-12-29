@@ -26,6 +26,9 @@ mod range;
 mod server;
 #[cfg(feature = "server")]
 mod site;
+#[cfg(feature = "server")]
+#[doc(hidden)]
+pub mod terminal;
 
 #[cfg(feature = "client")]
 pub use crate::{
