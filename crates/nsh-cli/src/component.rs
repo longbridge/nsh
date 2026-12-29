@@ -56,6 +56,13 @@ pub(crate) const COMPONENTS: &[Component] = &[
         hosts: None,
     },
     Component {
+        name: "android-link-kit",
+        what: "tree-shaking of Android packages (`nsh package --target android`)",
+        paths: &["runtime/android/release/link"],
+        per_host: false,
+        hosts: None,
+    },
+    Component {
         name: "android-symbols",
         what: "Android runtime's symbols (crash reports, `ndk-stack`)",
         paths: &[
@@ -146,6 +153,12 @@ impl Component {
             let names: Vec<_> = COMPONENTS.iter().map(|c| c.name).collect();
             format!("no component {name} (components: {})", names.join(", "))
         })
+    }
+
+    /// Whether `path`, relative to the distribution's root, is one of its files.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, path: &str) -> bool {
+        self.paths.iter().any(|p| Path::new(path).starts_with(p))
     }
 
     /// Whether it is published for `host`.

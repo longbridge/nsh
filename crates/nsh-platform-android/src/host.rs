@@ -840,8 +840,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         .map(|dir| std::path::PathBuf::from(String::from(dir)));
     let mut ui = UiAnimation::default();
     ui.gpu.set_view(view.clone());
+    // A library linked without shaders opens no Vulkan device to guard.
     #[cfg(feature = "shader")]
-    {
+    if nsh_engine::shader::linked() {
         let vulkan_guard =
             crate::vulkan_guard::init(&mut env, view.as_obj(), support_dir.as_deref());
         ui.shaders.set_vulkan_guard(vulkan_guard.clone());
@@ -872,7 +873,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
             webview_requests: true,
             // wgpu on Vulkan or GLES, in builds with it, until it finds no
             // GPU.
-            shaders: nsh_engine::shader::LINKED,
+            shaders: nsh_engine::shader::linked(),
             ..Environment::default()
         }),
         animation_queue: Mutex::new(VecDeque::new()),

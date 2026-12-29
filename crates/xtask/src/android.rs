@@ -200,13 +200,22 @@ pub(crate) fn root() -> PathBuf {
 /// table for the names in crash reports; `symbols/<abi>` keeps them whole,
 /// for `ndk-stack`, debuggers, Play Console and the AAR (Gradle strips what
 /// it packages and keeps the symbols itself).
+///
+/// `link_kits`: the distribution's release libraries, each from the one
+/// object of a fat LTO build, with its link kit in `link/<abi>`
+/// ([`cargo_lib_with_kit`]).
 pub(crate) fn build(
     release: bool,
     dev: bool,
     abis: &[String],
     dex_only: bool,
+    link_kits: bool,
     runtime: Option<&RuntimeCrate>,
 ) -> anyhow::Result<PathBuf> {
+    ensure!(
+        !link_kits || (release && !dev && runtime.is_none()),
+        "only nsh's own release library has a link kit"
+    );
     let sdk = Sdk::find()?;
     let android_jar = sdk.android_jar()?;
     let profile = if release { "release" } else { "debug" };
@@ -224,7 +233,11 @@ pub(crate) fn build(
     if !dex_only {
         for abi in abis {
             let triple = triple(abi)?;
-            let so = cargo_lib(&sdk, triple, abi, release, dev, runtime)?;
+            let kit = link_kits.then(|| out.join("link").join(abi));
+            let so = match &kit {
+                Some(kit) => cargo_lib_with_kit(&sdk, triple, abi, kit)?,
+                None => cargo_lib(&sdk, triple, abi, release, dev, runtime)?,
+            };
             check_elf(&sdk, &so)?;
             check_exports(&sdk, &so, runtime.is_some())?;
             let dest = out.join("lib").join(abi);
@@ -563,6 +576,46 @@ fn cargo_lib(
         .join("libnsh.so"))
 }
 
+/// The release `libnsh.so` for `triple`, linked from the one object of a fat
+/// LTO build, and its link kit written to `kit` (#1644): the objects and
+/// static libraries of that link, with `link.rsp`. `nsh package` links it
+/// again with only the parts an app uses, in a second and with no NDK.
+///
+/// Only the `cdylib` is built: Cargo does no LTO for a library that is an
+/// `rlib` as well, as `nsh-platform-android` is in a plain build.
+fn cargo_lib_with_kit(sdk: &Sdk, triple: &str, abi: &str, kit: &Path) -> anyhow::Result<PathBuf> {
+    let built = crate::cargo::target_dir()?.join(triple).join("release");
+    let library = built.join("libnsh.so");
+    let link_args = built.join("libnsh.link-args.txt");
+    // Cargo runs rustc again, which prints the link's arguments, only when
+    // the library is not there.
+    for file in [&library, &link_args] {
+        if file.exists() {
+            fs::remove_file(file)?;
+        }
+    }
+    let mut cmd = ndk_cargo(sdk, triple, "rustc");
+    // `--config` wins over the release workflow's `CARGO_PROFILE_RELEASE_*`.
+    cmd.args(["--release", "-p", "nsh-platform-android", "--lib"])
+        .args(["--crate-type", "cdylib", "--target", triple])
+        .args(["--features", "link-gates"])
+        .args(["--config", "profile.release.lto=\"fat\""])
+        .args(["--config", "profile.release.codegen-units=1"])
+        .args(["--", "-C", "save-temps", "--print"])
+        .arg(format!("link-args={}", link_args.display()));
+    term::cargo(&mut cmd, &format!("libnsh.so for {abi}"))?;
+    let step = term::Step::start(format!("making the link kit for {abi}"));
+    term::run(
+        Command::new("node")
+            .arg(root().join("crates/nsh-platform-android/script/link-kit.js"))
+            .arg(&link_args)
+            .arg(sdk.toolchain().join("bin/llvm-ar"))
+            .arg(kit),
+    )?;
+    step.done(format!("made the link kit for {abi}"));
+    Ok(library)
+}
+
 /// Whether `file` exists and is newer than each of `sources`.
 fn up_to_date(file: &Path, sources: &[PathBuf]) -> bool {
     let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
@@ -722,7 +775,7 @@ pub(crate) fn embed(options: EmbedOptions) -> anyhow::Result<PathBuf> {
         &[(false, "nsh.aar"), (true, "nsh-dev.aar")]
     };
     for &(dev, name) in variants {
-        let built = build(true, dev, &abis, false, runtime.as_ref())?;
+        let built = build(true, dev, &abis, false, false, runtime.as_ref())?;
         let aar = out.join(name);
         make_aar(&built, &abis, dev, &aar)?;
         term::done(format!(

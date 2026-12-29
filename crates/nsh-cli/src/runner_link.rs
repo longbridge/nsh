@@ -25,6 +25,13 @@
 //! finds in this machine's library directories, so no `-dev` package is
 //! needed. Its linker, `linker/bin/ld.lld` with the LLVM library it loads, is
 //! the component `linux-linker`; without it, a system `ld.lld` will do.
+//!
+//! Android's release library has a kit per ABI, `runtime/android/release/link/<abi>/`
+//! (the component `android-link-kit`), made by
+//! `crates/nsh-platform-android/script/link-kit.js` with the same `--defsym`
+//! gates (`crates/nsh-platform-android/build.rs`) and the NDK's stubs of the
+//! system's libraries, so packaging needs no NDK. `rust-lld` links for every
+//! system, so its linker is this machine's own ([`HOST_LINKER`]).
 
 use std::{
     fs,
@@ -41,7 +48,30 @@ pub(crate) enum Os {
     Macos,
     Ios,
     Linux,
+    Android,
 }
+
+/// This machine's own linker component, which links Android's library too,
+/// and where the distribution has it. `None`: none is published for it.
+const HOST_LINKER: Option<(&str, &str)> = if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+{
+    Some((
+        "macos-linker",
+        "runtime/macos/nsh-macos-app.link/linker/bin/rust-lld",
+    ))
+} else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    Some((
+        "linux-linker",
+        "runtime/linux/nsh-linux-app.link/linker/bin/ld.lld",
+    ))
+} else if cfg!(all(windows, target_arch = "x86_64")) {
+    Some((
+        "windows-linker",
+        "runtime/windows/nsh-windows-app.link/bin/ld.lld.exe",
+    ))
+} else {
+    None
+};
 
 impl Os {
     /// `rust-lld`'s flavor for the system's linker.
@@ -49,17 +79,19 @@ impl Os {
         match self {
             Os::Windows => "gnu",
             Os::Macos | Os::Ios => "darwin",
-            Os::Linux => "gnu",
+            Os::Linux | Os::Android => "gnu",
         }
     }
 
-    /// The component that holds the kit's linker.
-    fn component(self) -> &'static str {
+    /// The component that holds the kit's linker (`None`: this machine has
+    /// none).
+    fn component(self) -> Option<&'static str> {
         match self {
-            Os::Windows => "windows-linker",
+            Os::Windows => Some("windows-linker"),
             // iOS link kits run on macOS and share the same Mach-O `rust-lld`.
-            Os::Macos | Os::Ios => "macos-linker",
-            Os::Linux => "linux-linker",
+            Os::Macos | Os::Ios => Some("macos-linker"),
+            Os::Linux => Some("linux-linker"),
+            Os::Android => HOST_LINKER.map(|(component, _)| component),
         }
     }
 
@@ -70,17 +102,29 @@ impl Os {
             // Next to `lib/libLLVM.dylib`, which it loads.
             Os::Macos | Os::Ios => kit.join("linker/bin/rust-lld"),
             // With the LLVM library it loads, in `linker/lib`.
-            Os::Linux => kit.join("linker/bin/ld.lld"),
+            Os::Linux | Os::Android => kit.join("linker/bin/ld.lld"),
         }
     }
 
     /// A Rust toolchain's `rust-lld` for the system, under its sysroot.
-    fn toolchain_linker(self) -> &'static str {
-        match self {
-            Os::Windows => "lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe",
-            Os::Macos | Os::Ios => "lib/rustlib/aarch64-apple-darwin/bin/rust-lld",
-            Os::Linux => "lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld",
-        }
+    fn toolchain_linker(self) -> String {
+        let host = match self {
+            Os::Windows => "x86_64-pc-windows-msvc".to_owned(),
+            Os::Macos | Os::Ios => "aarch64-apple-darwin".to_owned(),
+            Os::Linux => "x86_64-unknown-linux-gnu".to_owned(),
+            Os::Android => {
+                let arch = std::env::consts::ARCH;
+                if cfg!(windows) {
+                    format!("{arch}-pc-windows-msvc")
+                } else if cfg!(target_os = "macos") {
+                    format!("{arch}-apple-darwin")
+                } else {
+                    format!("{arch}-unknown-linux-gnu")
+                }
+            }
+        };
+        let exe = if host.contains("windows") { ".exe" } else { "" };
+        format!("lib/rustlib/{host}/bin/rust-lld{exe}")
     }
 }
 
@@ -148,14 +192,75 @@ pub(crate) fn link(
     gates: &[String],
     out: &Path,
 ) -> anyhow::Result<Vec<String>> {
-    let template = fs::read_to_string(kit.join(ARGS))
-        .with_context(|| format!("read {}", kit.join(ARGS).display()))?;
+    let template = read_template(kit)?;
     let (mut args, left_out) = args(&template, &slashes(kit), gates, &slashes(out));
     if matches!(os, Os::Macos | Os::Ios) && !args.iter().any(|a| a == "-dead_strip_dylibs") {
         // Drop unused system frameworks (e.g. CoreLocation, Speech, PhotosUI,
         // Metal) once dead-stripping removes all symbol references to them.
         args.push("-dead_strip_dylibs".to_owned());
     }
+    run(os, kit, &args, out)?;
+    Ok(left_out)
+}
+
+/// Links Android's library from `kit` as [`link`] does, stripped to `out`
+/// and with its symbol table to `symbols`, for the stacks of native crashes.
+/// Both carry one build ID, by which crash tools match them.
+pub(crate) fn link_android(
+    kit: &Path,
+    gates: &[String],
+    out: &Path,
+    symbols: &Path,
+) -> anyhow::Result<Vec<String>> {
+    let template = read_template(kit)?;
+    let (stripped, left_out) = android_args(&template, &slashes(kit), gates, &slashes(out), true);
+    let (whole, _) = android_args(&template, &slashes(kit), gates, &slashes(symbols), false);
+    std::thread::scope(|scope| {
+        let whole = scope.spawn(|| run(Os::Android, kit, &whole, symbols));
+        run(Os::Android, kit, &stripped, out)?;
+        whole
+            .join()
+            .map_err(|_| anyhow::anyhow!("linking the library with its symbols panicked"))?
+    })?;
+    Ok(left_out)
+}
+
+/// [`args`] of Android's library, stripped or not. The linker would take the
+/// build ID from what it writes, which differs between the two, so it is
+/// named here: by this build of nsh, the kit's ABI and the parts left out.
+fn android_args(
+    template: &str,
+    kit: &str,
+    gates: &[String],
+    out: &str,
+    strip: bool,
+) -> (Vec<String>, Vec<String>) {
+    use sha2::Digest as _;
+    let (mut args, left_out) = args(template, kit, gates, out);
+    let mut hash = sha2::Sha256::new();
+    for part in [env!("CARGO_PKG_VERSION"), env!("NSH_GIT_SHA"), template]
+        .into_iter()
+        .chain(left_out.iter().map(String::as_str))
+    {
+        hash.update(part);
+        hash.update([0]);
+    }
+    let id: String = hash.finalize()[..20]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    args.retain(|a| !a.starts_with("--build-id") && (strip || a != "--strip-all"));
+    args.push(format!("--build-id=0x{id}"));
+    (args, left_out)
+}
+
+fn read_template(kit: &Path) -> anyhow::Result<String> {
+    let path = kit.join(ARGS);
+    fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))
+}
+
+/// Runs `kit`'s linker with `args`, which write `out`.
+fn run(os: Os, kit: &Path, args: &[String], out: &Path) -> anyhow::Result<()> {
     let rsp = out.with_extension("rsp");
     fs::write(
         &rsp,
@@ -179,7 +284,7 @@ pub(crate) fn link(
         "linking the runner failed: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
-    Ok(left_out)
+    Ok(())
 }
 
 /// The linker's arguments from `template` (one per line), for the kit in
@@ -290,15 +395,17 @@ fn gate_of_arg(arg: &str) -> Option<(&str, &str, &str, &'static str)> {
     None
 }
 
-/// Shared distribution linker for kits that reuse another target's linker
-/// component (iOS kits reuse `macos-linker`'s Mach-O `rust-lld`).
+/// The distribution's linker for a kit that has none of its own: iOS kits
+/// reuse the macOS kit's, Android's this machine's.
 fn shared_linker(os: Os, kit: &Path) -> Option<PathBuf> {
-    if os != Os::Ios {
-        return None;
-    }
+    let path = match os {
+        Os::Ios => "runtime/macos/nsh-macos-app.link/linker/bin/rust-lld",
+        Os::Android => HOST_LINKER?.1,
+        Os::Windows | Os::Macos | Os::Linux => return None,
+    };
     let root = crate::component::distribution()?;
     kit.starts_with(root.join("runtime"))
-        .then(|| root.join("runtime/macos/nsh-macos-app.link/linker/bin/rust-lld"))
+        .then(|| root.join(path))
 }
 
 /// Adds the kit's linker, the component `windows-linker`, `macos-linker`
@@ -310,24 +417,28 @@ pub(crate) fn ensure_linker(os: Os, kit: &Path) -> anyhow::Result<()> {
     if own.is_file() || std::env::var_os("NSH_LLD").is_some() {
         return Ok(());
     }
+    let Some(component) = os.component() else {
+        return Ok(());
+    };
     if let Some(shared) = shared_linker(os, kit) {
         if shared.is_file() {
             return Ok(());
         }
         if let Some(root) = crate::component::distribution() {
-            return crate::component::ensure(&root, os.component(), &shared);
+            return crate::component::ensure(&root, component, &shared);
         }
     }
     match crate::component::distribution() {
         Some(root) if kit.starts_with(root.join("runtime")) => {
-            crate::component::ensure(&root, os.component(), &own)
+            crate::component::ensure(&root, component, &own)
         }
         _ => Ok(()),
     }
 }
 
 /// The linker: the kit's own, else a shared distribution linker (iOS reuses
-/// `macos-linker`), else `NSH_LLD`, else the `rust-lld` of a Rust toolchain.
+/// `macos-linker`, Android this machine's), else `NSH_LLD`, else for Android
+/// the NDK's, else the `rust-lld` of a Rust toolchain.
 fn linker(os: Os, kit: &Path) -> anyhow::Result<PathBuf> {
     let own = os.own_linker(kit);
     if own.is_file() {
@@ -340,6 +451,13 @@ fn linker(os: Os, kit: &Path) -> anyhow::Result<PathBuf> {
     }
     if let Some(lld) = std::env::var_os("NSH_LLD") {
         return Ok(lld.into());
+    }
+    if os == Os::Android
+        && let Some(lld) = crate::android::Sdk::find()
+            .ok()
+            .and_then(|sdk| sdk.ndk_linker())
+    {
+        return Ok(lld);
     }
     if os == Os::Linux
         && let Some(lld) = std::env::var_os("PATH").and_then(|paths| {
@@ -468,7 +586,7 @@ mod tests {
     #[test]
     fn ios_link_kit_uses_darwin_flavor_and_macos_linker() {
         assert_eq!(Os::Ios.flavor(), "darwin");
-        assert_eq!(Os::Ios.component(), "macos-linker");
+        assert_eq!(Os::Ios.component(), Some("macos-linker"));
         let dir = std::env::temp_dir().join(format!("nsh-ios-link-kit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let kit = dir.join("nsh-ios-app.link");
@@ -481,6 +599,45 @@ mod tests {
         .unwrap();
         assert_eq!(kit_for(&runner), Some(kit));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn this_machines_linker_is_in_the_component_named_for_it() {
+        let Some((name, path)) = HOST_LINKER else {
+            assert_eq!(Os::Android.component(), None);
+            return;
+        };
+        assert_eq!(Os::Android.component(), Some(name));
+        let component = crate::component::Component::named(name).unwrap();
+        assert!(component.holds(path), "{name} does not hold {path}");
+    }
+
+    #[test]
+    fn an_android_library_and_its_symbols_share_a_build_id() {
+        let template = "\"-shared\"\n\"--build-id=sha1\"\n\
+            \"--defsym=nsh_part_editor=nsh_have_editor\"\n\
+            \"--defsym=nsh_feature_shader=nsh_have_feature_shader\"\n\"--strip-all\"\n";
+        let id = |args: &[String]| {
+            let ids: Vec<_> = args
+                .iter()
+                .filter(|a| a.starts_with("--build-id"))
+                .cloned()
+                .collect();
+            assert_eq!(ids.len(), 1);
+            ids[0].clone()
+        };
+        let keep = ["nsh_part_editor".to_owned()];
+        let (stripped, left_out) = android_args(template, "/kit", &keep, "/out/libnsh.so", true);
+        let (whole, _) = android_args(template, "/kit", &keep, "/symbols/libnsh.so", false);
+        assert_eq!(left_out, ["shader"]);
+        assert!(stripped.iter().any(|a| a == "--strip-all"));
+        assert!(!whole.iter().any(|a| a == "--strip-all"));
+        assert_eq!(id(&stripped), id(&whole));
+        // `0x` and 20 bytes, as a SHA-1 one.
+        assert_eq!(id(&whole).len(), "--build-id=0x".len() + 40);
+        // Another set of parts is another library.
+        let (other, _) = android_args(template, "/kit", &[], "/out/libnsh.so", true);
+        assert_ne!(id(&stripped), id(&other));
     }
 
     #[test]

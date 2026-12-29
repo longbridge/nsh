@@ -325,6 +325,23 @@ fn prebuilt_android(dev: bool, abis: &[String], dex_only: bool) -> anyhow::Resul
     android_existing(built, dev)
 }
 
+/// The link kits of the prebuilt Android runtime `prebuilt`, one directory
+/// per ABI ([`crate::runner_link`]), added when the distribution has none
+/// yet; `None` for a runtime made without them.
+pub(crate) fn android_link_kits(prebuilt: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let kits = prebuilt.join("link");
+    let in_distribution = env::var_os("NSH_RUNTIME").is_none()
+        && crate::component::distribution().is_some_and(|root| {
+            prebuilt
+                .canonicalize()
+                .is_ok_and(|dir| dir.starts_with(root.join("runtime")))
+        });
+    if in_distribution && !(kits.is_dir() && distribution_current("android-link-kit")) {
+        add_component("android-link-kit", &kits)?;
+    }
+    Ok(kits.is_dir().then_some(kits))
+}
+
 fn android_existing(dir: PathBuf, dev: bool) -> anyhow::Result<PathBuf> {
     if dir.join("classes.dex").exists() {
         return Ok(dir);

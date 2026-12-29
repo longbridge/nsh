@@ -167,7 +167,7 @@ fn task(task: Task) -> anyhow::Result<()> {
             } else {
                 abi
             };
-            android::build(release, dev, &abis, dex_only, None).map(|_| ())
+            android::build(release, dev, &abis, dex_only, false, None).map(|_| ())
         }
         Task::ClippyAndroid => android::clippy(),
         Task::AndroidEmbed(options) => android::embed(options).map(|out| term::note(out.display())),
