@@ -861,8 +861,8 @@ besides the primary one whose frame is not the primary's (a mirror's is), the pr
 (`AppOptions::display`, `WindowDisplay`), so a run keeps off the screen in use; `nsh run` opens on the main display
 unless `--display` names one. It gets `--keep-window-size` too (`AppOptions::keep_size`): AppKit shrinks a window
 taller than its screen when it shows it, and a test's window keeps the size the test opens it at on any display. The
-GPUI host gets both as well (`test_host::opens_on_a_display`): its windows open centered on that display
-(`docs/dev/gpui.md` "Checking a change"). And the macOS host
+Windows and GPUI hosts get both as well (`test_host::opens_on_a_display`): their windows open centered on that display
+(`docs/dev/windows.md` and `gpui.md`, "Checking a change"). And the macOS host
 gets `--background` unless `nsh test --foreground` (`AppOptions::background`): the app's activation policy is
 `Prohibited` (an `Accessory` app is not guaranteed to stay inactive as its window comes up), so the host does not make
 it the active app, which is meant to leave the keyboard with the app the user types in; its window is ordered in
