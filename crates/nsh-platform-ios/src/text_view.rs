@@ -5,8 +5,9 @@ use nsh_core::{
     transition::{Recolor, TextColor},
 };
 use nsh_platform_apple::core_text::{
-    RunUnderline, decoration_key, is_attachment_run, line_underlines, run_visual_span,
-    strikethrough_key, stroke_decoration, stroke_underline, underline_key,
+    RunUnderline, decoration_key, flush_factor, is_attachment_run, line_underlines,
+    paragraph_is_rtl, run_visual_span, strikethrough_key, stroke_decoration, stroke_underline,
+    underline_key,
 };
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -29,7 +30,7 @@ use objc2_ui_kit::{
     NSWritingDirection, UIAccessibilityTraitStaticText, UIAccessibilityTraits, UIColor, UIEvent,
     UIGraphicsGetCurrentContext, UIKeyInput, UIResponder, UITextInput, UITextInputDelegate,
     UITextInputTokenizer, UITextInputTraits, UITextLayoutDirection, UITextPosition, UITextRange,
-    UITextSelectionRect, UITextStorageDirection, UITouch, UIView,
+    UITextSelectionRect, UITextStorageDirection, UITouch, UIView, UIViewContentMode,
 };
 
 use crate::{
@@ -666,10 +667,21 @@ impl TextView {
             msg_send![super(this), initWithFrame: CGRect::new(CGPoint::ZERO, CGSize::ZERO)]
         };
         view.setOpaque(false);
-        // Text can arrive before the view's frame (a list cell laid out
-        // before it is placed): draw again when the size changes.
-        view.setContentMode(objc2_ui_kit::UIViewContentMode::Redraw);
+        view.pin(UIViewContentMode::TopLeft);
         view
+    }
+
+    /// Keeps its picture at `side` of its box and in its own size. A layout
+    /// animation draws the text once, at the size it ends with: stretched
+    /// over the box, as `UIViewContentMode::Redraw` has it, the letters would
+    /// be out of shape on the way.
+    ///
+    /// Text can arrive before the view's frame (a list cell laid out before
+    /// it is placed): it draws again when the size changes, which setting a
+    /// content mode turns off.
+    fn pin(&self, side: UIViewContentMode) {
+        self.setContentMode(side);
+        self.layer().setNeedsDisplayOnBoundsChange(true);
     }
 
     /// Draws the whole text in `color` (an animated `color`), or in its
@@ -746,6 +758,16 @@ impl TextView {
             .borrow()
             .as_ref()
             .is_none_or(|t| t.text != text.text);
+        // The side its lines are flush with.
+        let rtl = paragraph_is_rtl(text.writing_direction, &text.text, 0);
+        let side = match flush_factor(text.align, text.rtl, rtl) {
+            0.0 => UIViewContentMode::TopLeft,
+            1.0 => UIViewContentMode::TopRight,
+            _ => UIViewContentMode::Top,
+        };
+        if self.contentMode() != side {
+            self.pin(side);
+        }
         *self.ivars().layout.borrow_mut() = Some((layout, content));
         *self.ivars().text.borrow_mut() = Some(text);
         if selectable || self.ivars().selection.is_on() {
