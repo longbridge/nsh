@@ -574,9 +574,9 @@ views that report it:
   on the desktops, the web and in a terminal Escape, which it reports (`KeyPress`) and which leaves it (`Blur`), as their
   fields do, so a dialog around it closes on the next Escape; else Escape goes back when there is something to go back from;
 - `wait`, `wait_for` / `wait_for_gone` / `wait_until` (until a selector matches, matches no more, a condition on the
-  screen holds), `next_change` (one batch or animation frame: what `nsh/test`'s `waitUntil` waits for between calls
-  of its JS condition), `next_frame` (on a manual clock: one frame of the clock, `wait_frame`, then a moment for a
-  batch; what `waitUntil` waits for between calls there until the frames' time reaches its timeout), `idle`
+  screen holds), `next_change` (one batch or animation frame: what `nsh/test`'s `waitFor` and `waitUntil` wait for
+  between two looks), `next_frame` (on a manual clock: one frame of the clock, `wait_frame`, then a moment for a
+  batch; what the two wait for between looks there until the frames' time reaches their timeout), `idle`
   (until quiet for a while).
 
 On `DesktopCommand::Quit` the headless desktop stops the engine after applying the batch, not when the test
@@ -629,9 +629,11 @@ waiting for answers. The clock stands still while the step waits, so the time wa
 settle's own limits. A move (`runFor`) waits the same way before each of its frames, with a deadline per frame.
 Work the app hands to other threads that has not woken the engine yet (the app's own file I/O,
 a task awaiting a thread) is not
-waited for: `waitFor` waits for what it shows. A wait for the screen (`wait_until`, so `waitFor`) moves the clock
+waited for: `waitFor` waits for what it shows. A wait for the screen (`wait_until`, `nsh/test`'s `waitFor`) moves the clock
 a frame at a time
-(`Headless::wait_frame`), looking after each frame, by its timeout at most; `FRAME_LOOK` gives work the clock does not
+(`Headless::wait_frame`, 100 ms at most: `WAIT_STEP`), looking after each frame, by its timeout at most. It looks
+whether or not a batch came, as a native animation brings views on screen without one; `waitUntil` looks again once
+something came (`Headless::next_frame`). `FRAME_LOOK` gives work the clock does not
 bring (such as a route's JS function) 1 ms of real time to arrive. Once the clock has moved by the timeout, it waits
 for the rest of that real-time deadline for work from outside the app. The 2 s settle limits stay, `waitFor` timeouts
 remain real time, and quiet detection stays real time. `Headless::set_viewport` and
@@ -769,9 +771,14 @@ Only the engine of a test file serves it: an app's bundle cannot import it (the 
   check_connection` says; `MemoryStorage` seeded with `options.storage`; a `DataDir` (`data_dir.rs`) as
   `EngineConfig::data_dir`, but on the web, which `Headless` keeps until its engine stopped; the viewport, safe area,
   color scheme, locale, reduced motion and OS), on a blocking thread; `App`'s async methods are the driver's steps, run
-  there too, and its synchronous ones (`texts`, `shows`, `value`) read the screen after `catch_up`. A route's JS function stays on the
+  there too, and its synchronous ones (`texts`, `shows`, `value`) read the screen after `catch_up`. Each holds the app
+  while it runs. `waitFor` and `waitUntil` hold it for one look or one change of the app at a time (`Steps::wait`, the
+  loop they share on the VM), so the test's other steps and reads take their turn between two. Of the steps that end
+  while a dialog or a pick shows, one answers it and the others wait until none is left (`Steps::answer_shown`). A
+  route's JS function stays on the
   VM: its `StubHandler` sends the request and its `StubReply` over a channel (`RouteServer`), and `serve` answers them
-  while the step that is waiting on the blocking thread runs (`open`, each step, `waitUntil`), so a request made in a
+  while the step that is waiting on the blocking thread runs (`open`, each step, all of a `waitFor`, each change a
+  `waitUntil` waits for), so a request made in a
   step is answered within it, when its function answers within 2 s (`ANSWER_WAIT`, the headless driver's own limit). The
   step itself runs on meanwhile, and an answer held longer is owed (`RouteServer::owed`) and passed on in a later step;
   `nsh/host` and module fakes are answered the same way. A function that throws fails the request and the step it throws
@@ -882,7 +889,9 @@ Synthesized input is
 window-relative on macOS (posted `NSEvent`s carry the window's number and a window point; wheels a location that
 makes their window point the agent's), so the tests run the same on any display. A host whose hello says `tests` takes steps:
 `DevServer::step` sends a `ServerMessage::Step` with an id to the test host that connected last and blocks for the
-`ClientMessage::StepDone` with that id; a host that leaves fails its waiting steps.
+`ClientMessage::StepDone` with that id; a host that leaves fails its waiting steps. `DevClient` gives a step it handed
+over 15 ms to be answered before it reads the connection again, so one that is over in a moment (a look at the screen, a
+frame of the clock) is answered then: a `waitFor` on a manual clock takes two of them a frame.
 
 **Headless (`--headless`, `nsh test --target` and `nsh run`).** The platform's own host, with nothing of it on this
 machine's screen and nothing left running after it. Headless is how the host is started, never another renderer: the
@@ -1005,10 +1014,11 @@ the web's `SceneQuery::Clock`, after which the page pumps its engine), which `Mo
 driver does, through `EngineControl::advance_clock` (`Pause` and `Resume` through `EngineControl::hold_clock`: held, the
 display's frames no longer move the clock, and a frame the app asks for waits for the test's next move of it); `wait`
 moves the clock by its time too (`driver.rs`'s `Remote`), not while held, and
-the agent's waits move it as the headless driver's do: `TestStep::WaitFor` a frame (16 ms) at a time between its
-looks (`Agent::next_frame`: `Scene::move_clock`, then `FRAME_LOOK`, 2 ms, for a batch), by its timeout at most,
-failing once as much real time passed too, and `waitUntil` takes `TestStep::NextFrame` between calls of its
-condition (`Remote::next_frame`), counting the frames against its timeout the same way. `Scene::manual_clock` tells the agent: the model knows its setup, the web's
+`waitFor` and `waitUntil` move it a frame (16 ms) between two looks (`TestStep::NextFrame`,
+which `Remote::next_frame` sends and `Agent::next_frame` takes: `Scene::move_clock`, then `FRAME_LOOK`, 2 ms, for a
+batch), by their timeout at most, failing once as much real time passed too. A look of `waitFor` is a
+`TestStep::WaitFor` of 0 ms (`Remote::look_for`), which also fails with what the app threw. With a longer
+`timeout_ms` the host waits by itself, the same way. `Scene::manual_clock` tells the agent: the model knows its setup, the web's
 `RemoteScene` is told by `nsh` (`RemoteScene::with_manual_clock`, from the test's environment). A
 clock that moves with frames (`Clock::moves_with_frames`) is the display's pace on a real platform: each frame the
 platform shows moves it to a frame after the last (`nsh_core::time::FRAME`, 1/60 s) before it runs, and while the
