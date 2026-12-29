@@ -88,6 +88,40 @@ fn a_picture_is_drawn_in_half_blocks_and_reports_its_size() {
     assert_eq!(buffer[(10, 0)].symbol(), " ", "only its box");
 }
 
+/// A pixel buffer, one pixel red over one pixel blue.
+#[component]
+fn Buffer() -> impl IntoElement {
+    let pixels = vec![255, 0, 0, 255, 0, 0, 255, 255];
+    let loaded = signal(String::new());
+    view()
+        .flex_1()
+        .child(text(move || format!("ready {}", loaded.get())))
+        .child(
+            image(nsh_core::element::ImageSrc::rgba(1, 2, pixels))
+                .object_fit(ResizeMode::Stretch)
+                .w(px(80.0))
+                .h(px(16.0))
+                .on_load(
+                    move |size: &nsh_core::Size<nsh_core::geometry::DevicePixels>| {
+                        loaded.set(format!("{}x{}", size.width.0, size.height.0))
+                    },
+                ),
+        )
+}
+
+#[test]
+fn a_pixel_buffer_shows_in_the_first_frame_that_has_its_view() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(12, 4)).unwrap();
+    view.load(App::Rust(Root::new::<Buffer>(|| ()))).unwrap();
+    // The text comes with the view: the picture does not wait for a frame of
+    // its own.
+    draw_until(&mut view, &mut terminal, &rx, "ready");
+    let cell = &terminal.backend().buffer()[(0, 1)];
+    assert_eq!((cell.symbol(), cell.fg, cell.bg), ("▀", RED, BLUE));
+    draw_until(&mut view, &mut terminal, &rx, "ready 1x2");
+}
+
 /// A picture transparent until it has loaded, as an avatar's is.
 #[component]
 fn Hidden() -> impl IntoElement {

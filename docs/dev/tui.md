@@ -541,7 +541,9 @@ depends on `TerminalCapabilities::graphics`:
   tint changes stays on screen until the new picture is encoded, which goes out under the same id: the terminal
   replaces it in place and the box's Cells do not change. So does that of a new source with its bytes in memory
   (`ImageSource::data`: RGBA buffers, `data:` and `blob:`), so a picture that changes many times a second never shows
-  half blocks; a new source that has to load (a URL, a file) clears it at once, as on the other platforms. One picture
+  half blocks; a new source that has to load (a URL, a file) clears it at once, as on the other platforms. A pixel
+  buffer (`ImageSrc::rgba`) has nothing to load or decode: the frame that gets it shows it, or starts its encode,
+  from the app's own bytes. One picture
   is encoded at a time for a view, the newest next. A placement whose Cells or Cell pixels change gets a new id once the new one is encoded; then, or when it is cleared, its view goes,
   its source is removed or a new source fails, `a=d,d=I` is queued for its id.
 

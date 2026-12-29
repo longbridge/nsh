@@ -69,7 +69,25 @@ pub(crate) struct Pixels {
     id: u64,
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    rgba: Rgba,
+}
+
+/// The bytes of [`Pixels`].
+enum Rgba {
+    Decoded(Vec<u8>),
+    /// The app's own pixel buffer (`ImageSrc::rgba`), not copied.
+    Buffer(ImageData),
+}
+
+impl std::ops::Deref for Rgba {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Decoded(rgba) => rgba,
+            Self::Buffer(data) => data.rgba().map_or(&[], |(.., rgba)| rgba),
+        }
+    }
 }
 
 /// A decoded picture, shared by the views that show it.
@@ -77,7 +95,7 @@ pub(crate) struct Pixels {
 pub(crate) struct Picture(Arc<Pixels>);
 
 impl Picture {
-    fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+    fn new(width: u32, height: u32, rgba: Rgba) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         Self(Arc::new(Pixels {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
@@ -108,19 +126,11 @@ fn images() -> &'static Images<Picture> {
     &IMAGES
 }
 
-/// Decodes `bytes` at `target` (any thread): a pixel buffer as it is, an
-/// SVG with the shared rasterizer, other formats with the `image` crate,
-/// shrunk to the target as they are decoded.
+/// Decodes `bytes` at `target` (any thread): an SVG with the shared
+/// rasterizer, other formats with the `image` crate, shrunk to the target as
+/// they are decoded. A pixel buffer does not come here
+/// ([`ImageView::request`]).
 fn decode(bytes: &ImageData, target: &Target) -> Result<(Picture, Natural), String> {
-    if let Some((width, height, rgba)) = bytes.rgba() {
-        if rgba.len() != width as usize * height as usize * 4 {
-            return Err("RGBA of the wrong size".into());
-        }
-        return Ok((
-            Picture::new(width, height, rgba.to_vec()),
-            Natural::Pixels(width, height),
-        ));
-    }
     #[cfg(feature = "svg")]
     if nsh_core::svg::sniff(bytes) {
         let raster =
@@ -128,7 +138,7 @@ fn decode(bytes: &ImageData, target: &Target) -> Result<(Picture, Natural), Stri
         let mut rgba = raster.pixels;
         unpremultiply(&mut rgba);
         return Ok((
-            Picture::new(raster.width, raster.height, rgba),
+            Picture::new(raster.width, raster.height, Rgba::Decoded(rgba)),
             Natural::Vector(raster.size),
         ));
     }
@@ -153,7 +163,7 @@ fn decode(bytes: &ImageData, target: &Target) -> Result<(Picture, Natural), Stri
     let image = image.into_rgba8();
     let (w, h) = image.dimensions();
     Ok((
-        Picture::new(w, h, image.into_raw()),
+        Picture::new(w, h, Rgba::Decoded(image.into_raw())),
         Natural::Pixels(width, height),
     ))
 }
@@ -464,7 +474,8 @@ struct Shown {
     picture: Picture,
     natural: Size<Points>,
     /// Keeps the decoded picture in the cache while it is shown.
-    _lease: Lease,
+    /// Of the decoded images' cache; a pixel buffer is not in it.
+    _lease: Option<Lease>,
 }
 
 /// What a fitted picture was made for.
@@ -553,7 +564,7 @@ impl ImageView {
         }
         self.load = None;
         match result {
-            Ok((picture, natural, lease)) => self.show(id, picture, natural, lease, events),
+            Ok((picture, natural, lease)) => self.show(id, picture, natural, Some(lease), events),
             Err(message) => self.fail(id, message, events),
         }
     }
@@ -575,7 +586,7 @@ impl ImageView {
         self.shown = Some(Shown {
             picture,
             natural: declared.unwrap_or_else(|| natural.points(density)),
-            _lease: lease,
+            _lease: Some(lease),
         });
         self.blocks = None;
     }
@@ -585,7 +596,7 @@ impl ImageView {
         id: NodeId,
         picture: Picture,
         natural: Natural,
-        lease: Lease,
+        lease: Option<Lease>,
         events: &mut Vec<(NodeId, EventKind, EventPayload)>,
     ) {
         let density = self
@@ -631,7 +642,8 @@ impl ImageView {
     }
 
     /// Starts the load for a content box of `cols` × `rows` Cells, unless
-    /// one runs or the picture shown is large enough.
+    /// one runs or the picture shown is large enough. A pixel buffer has
+    /// nothing to load or decode: it shows here and now.
     fn request(&mut self, id: NodeId, cols: i32, rows: i32, cells: CellSize, loader: &mut Loader) {
         let Some(source) = &self.source else {
             return;
@@ -684,12 +696,24 @@ impl ImageView {
                 .push((id, EventKind::LoadStart, EventPayload::None));
         }
         self.refresh = None;
+        if let Some(data) = &source.data
+            && let Some((width, height, _)) = data.rgba()
+        {
+            self.show(
+                id,
+                Picture::new(width, height, Rgba::Buffer(data.clone())),
+                Natural::Pixels(width, height),
+                None,
+                &mut loader.events,
+            );
+            return;
+        }
         if let Some((decoded, key, lease)) = images().cached_keyed(&request) {
             self.show(
                 id,
                 decoded.value,
                 decoded.natural,
-                lease,
+                Some(lease),
                 &mut loader.events,
             );
             let generation = self.generation;
@@ -1126,7 +1150,7 @@ impl Fit {
         let crop_w = ((sx1.ceil() as u32).min(picture.width) - crop_x).max(1);
         let crop_h = ((sy1.ceil() as u32).min(picture.height) - crop_y).max(1);
         let Some(source) =
-            image::RgbaImage::from_raw(picture.width, picture.height, picture.rgba.clone())
+            image::RgbaImage::from_raw(picture.width, picture.height, picture.rgba.to_vec())
         else {
             return out;
         };
@@ -1257,7 +1281,7 @@ mod tests {
             id: 0,
             width,
             height,
-            rgba: color.repeat((width * height) as usize),
+            rgba: Rgba::Decoded(color.repeat((width * height) as usize)),
         }
     }
 
@@ -1329,7 +1353,7 @@ mod tests {
             id: 0,
             width: 2,
             height: 1,
-            rgba: vec![9, 9, 9, 255, 9, 9, 9, 0],
+            rgba: Rgba::Decoded(vec![9, 9, 9, 255, 9, 9, 9, 0]),
         };
         let mut f = fit(ResizeMode::Stretch, (2.0, 1.0), (2.0, 1.0));
         f.tint = Some([0, 128, 255, 255]);
