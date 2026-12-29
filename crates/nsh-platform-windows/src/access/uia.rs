@@ -9301,6 +9301,98 @@ mod tests {
         );
         assert_eq!(super::super::tracked_described_by_count(surface.key()), 0);
 
+        // 4. App-driven `Command::CloseDialog` runs while `mounter` is
+        // borrowed: closing an alert with no underlying change must not wipe
+        // the recorded target to `None` or emit a spurious event, and hiding
+        // the target in a later batch must still notify.
+        apply(vec![props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Work Email".into()),
+                description: Some("Already registered".into()),
+                described_by: Some(5),
+                ..Default::default()
+            },
+        )]);
+        let _ = described_events();
+
+        crate::system::show_dialog(&surface, ROOT_ID, &alert_req(5));
+        let _ = described_events();
+        apply(vec![MountItem::Command {
+            id: ROOT_ID,
+            command: nsh_core::Command::CloseDialog(5),
+        }]);
+        assert!(described_events().is_empty());
+        assert_eq!(
+            read_prop(&field_frag, UIA_DescribedByPropertyId),
+            VarVal::Providers(vec![5])
+        );
+
+        apply(vec![props_item(
+            5,
+            Accessibility {
+                hidden: true,
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            described_events(),
+            vec![RecordedProperty {
+                node: Some(2),
+                property: UIA_DescribedByPropertyId,
+                old: VarVal::Empty,
+                new: VarVal::Empty,
+            }]
+        );
+
+        // Restoring target 5 while covered and closing via `Command::CloseDialog`
+        // reconciles and notifies at the end of the `CloseDialog` batch.
+        crate::system::show_dialog(&surface, ROOT_ID, &alert_req(6));
+        let _ = described_events();
+        apply(vec![props_item(5, Accessibility::default())]);
+        assert!(described_events().is_empty());
+
+        apply(vec![MountItem::Command {
+            id: ROOT_ID,
+            command: nsh_core::Command::CloseDialog(6),
+        }]);
+        assert_eq!(
+            described_events(),
+            vec![RecordedProperty {
+                node: Some(2),
+                property: UIA_DescribedByPropertyId,
+                old: VarVal::Empty,
+                new: VarVal::Providers(vec![5]),
+            }]
+        );
+
+        // 5. Pointing `described_by` at a non-existent node tracks via
+        // `has_described_by`, and clearing it back to `None` untracks cleanly.
+        apply(vec![props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Work Email".into()),
+                described_by: Some(999),
+                ..Default::default()
+            },
+        )]);
+        let _ = described_events();
+        assert_eq!(super::super::tracked_described_by_count(surface.key()), 1);
+
+        apply(vec![props_item(
+            2,
+            Accessibility {
+                role: Role::Textbox,
+                label: Some("Work Email".into()),
+                described_by: None,
+                ..Default::default()
+            },
+        )]);
+        assert!(described_events().is_empty());
+        assert_eq!(super::super::tracked_described_by_count(surface.key()), 0);
+
         crate::system::clear(&surface);
     }
 }
