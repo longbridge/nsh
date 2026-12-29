@@ -219,6 +219,14 @@ impl MountSink for Sink {
         self.send(Message::Batch(batch));
     }
 
+    fn needs_icons(&self) -> bool {
+        true
+    }
+
+    fn decode_icons(&self, icons: Vec<nsh_core::image::Request>) {
+        crate::image::decode_icons(icons);
+    }
+
     fn report_error(&self, message: &str) {
         self.send(Message::Error(message.to_owned()));
     }
