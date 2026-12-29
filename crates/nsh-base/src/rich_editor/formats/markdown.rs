@@ -2,6 +2,8 @@
 //! the `markdown` crate's syntax tree and written as prosemirror-markdown
 //! writes: escaped text, marks opened and closed around runs, whitespace
 //! moved outside delimiters, fences longer than the code's backtick runs.
+//! Emphasis and bare URLs beside Chinese, Japanese and Korean text and
+//! single tildes read as in `TextView` (`text_view::markdown::read_tree`).
 //! Backticks and ASCII whitespace in a code block's language are written as
 //! character references.
 //! A character reference keeps the first space or tab on a paragraph
@@ -47,12 +49,13 @@ use serde_json::Value;
 
 use super::{DocFormat, DomParser, DomSerializer, FormatError, ParseOptions, block_image};
 use crate::{
-    mdast_parse::{html_end, is_punctuation, to_mdast},
+    mdast_parse::{html_end, is_punctuation},
     mdast_tree::{Mdast, plain_text},
     rich_editor::{
         model::{Attrs, Fragment, Mark, Node, Schema},
         tables::{TableMap, TableRole, colspan, rowspan, table_node_types, table_role},
     },
+    text_view::markdown::read_tree,
 };
 
 /// The schema's names for what Markdown expresses. The defaults are the
@@ -269,11 +272,7 @@ const PART: usize = 16 * 1024;
 /// footnote definitions apply to the whole text, so a text whose parts
 /// define any is parsed again as a whole.
 fn read_mdast(input: &str) -> Result<Vec<Mdast>, FormatError> {
-    let parse = |text: &str| {
-        to_mdast(text, markdown::ParseOptions::gfm())
-            .map(Mdast)
-            .map_err(FormatError::Markdown)
-    };
+    let parse = |text: &str| read_tree(text).map_err(FormatError::Markdown);
     let ends = part_ends(input, PART);
     if ends.len() > 1 {
         let mut start = 0;
@@ -2709,6 +2708,135 @@ mod tests {
         let doc = f.parse(&schema, "*__Note__: save*").unwrap();
         let out = f.serialize(&doc).unwrap();
         assert!(doc.eq(&f.parse(&schema, &out).unwrap()), "{out:?}");
+    }
+
+    #[test]
+    fn marks_beside_cjk_punctuation_and_urls_are_read() {
+        for (md, mark, marked) in [
+            ("**注意：**请看", "bold", &["注意："][..]),
+            ("这是*「重点」*吗", "italic", &["「重点」"]),
+            ("~~删除：~~了", "strike", &["删除："]),
+            // Around a URL.
+            (
+                "见 **https://a.dev/文档**, ok",
+                "bold",
+                &["https://a.dev/文档"],
+            ),
+            (
+                "见 *https://a.dev/文档*, ok",
+                "italic",
+                &["https://a.dev/文档"],
+            ),
+            (
+                "见 ~~https://a.dev/文档~~, ok",
+                "strike",
+                &["https://a.dev/文档"],
+            ),
+            (
+                "[**https://a.dev/文档**](https://a.dev/文档)",
+                "bold",
+                &["https://a.dev/文档"],
+            ),
+            // After a URL in code or a link.
+            ("`https://a.dev`**重点**", "bold", &["重点"]),
+            ("`https://a.dev`**「重点」**", "bold", &["「重点」"]),
+            (
+                "[https://a.dev](https://a.dev)**「重点」**",
+                "bold",
+                &["「重点」"],
+            ),
+            (
+                "[**https://a.dev**](https://a.dev)**，请看**",
+                "bold",
+                &["https://a.dev", "，请看"],
+            ),
+            // After a URL inside a destination or a title.
+            (
+                "[跳转](/go?to=https://a.dev)**「重点」**",
+                "bold",
+                &["「重点」"],
+            ),
+            (
+                "[**跳转**](/go?to=https://a.dev)*「重点」*",
+                "italic",
+                &["「重点」"],
+            ),
+            (
+                "![图](/img?src=https://a.dev/b.png)**「重点」**",
+                "bold",
+                &["「重点」"],
+            ),
+            (
+                "[跳转](/go \"见 https://a.dev\")**「重点」**",
+                "bold",
+                &["「重点」"],
+            ),
+            // After code over two lines.
+            ("`a\nb`**注意：**请看`c`", "bold", &["注意："]),
+            (
+                "`a\nb` 和 `https://a.dev`**「重点」**",
+                "bold",
+                &["「重点」"],
+            ),
+        ] {
+            let (doc, _) = round_trip_inline(md);
+            let texts: Vec<_> = doc
+                .child(0)
+                .content()
+                .children()
+                .iter()
+                .filter(|n| n.marks().iter().any(|m| m.ty.name() == mark))
+                .map(|n| n.text().unwrap())
+                .collect();
+            assert_eq!(texts, marked, "{md}");
+        }
+    }
+
+    #[test]
+    fn a_url_ends_with_its_table_cell() {
+        let row = "| https://a.dev | **「重点」** |";
+        for md in [
+            format!("{row}\n| --- | --- |\n"),
+            format!("| a | b |\n| --- | --- |\n{row}\n"),
+        ] {
+            let schema = crate::rich_editor::tables::test_util::schema();
+            let (doc, _) = round_trip_in(schema, &md);
+            let rows = doc.child(0);
+            let cell = rows.child(rows.child_count() - 1).child(1);
+            let text = cell.child(0).child(0);
+            assert_eq!(text.text(), Some("「重点」"), "{md}");
+            assert!(text.marks().iter().any(|m| m.ty.name() == "bold"), "{md}");
+        }
+    }
+
+    #[test]
+    fn single_tildes_are_text() {
+        let (doc, _) = round_trip("1~3天或5~7天");
+        let text = doc.child(0).child(0);
+        assert_eq!(text.text(), Some("1~3天或5~7天"));
+        assert!(text.marks().is_empty());
+    }
+
+    #[test]
+    fn bare_urls_end_where_cjk_text_starts() {
+        let (doc, _) = round_trip("见 https://example.com。下一句");
+        let paragraph = doc.child(0).content();
+        let texts: Vec<_> = paragraph.children().iter().map(Node::text).collect();
+        assert_eq!(texts, ["见 ", "https://example.com", "。下一句"].map(Some));
+    }
+
+    #[test]
+    fn cjk_text_is_read_the_same_after_every_line_ending() {
+        for br in ["\n", "\r", "\r\n"] {
+            let (doc, _) = round_trip(&format!("**注意：**请看{br}www.a.dev很好"));
+            let paragraph = doc.child(0).content();
+            let texts: Vec<_> = paragraph.children().iter().map(Node::text).collect();
+            let between = format!("请看{br}");
+            assert_eq!(
+                texts,
+                ["注意：", between.as_str(), "www.a.dev", "很好"].map(Some)
+            );
+        }
     }
 
     #[test]

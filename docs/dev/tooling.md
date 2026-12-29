@@ -390,7 +390,7 @@ hook in place, with its backtrace under `RUST_BACKTRACE`. A panic in the app's o
 catches it and the app keeps running.
 
 Text is laid out with `ApproxTextEngine` (every character `0.55 ×` the font size wide, wrapped at the box's width,
-an inline view or image on the line its character wraps to) unless the test starts the app
+an inline view or image on the line its character wraps to, which is as tall as it needs) unless the test starts the app
 with `Headless::start_with_text_engine`, which takes a function that makes a platform's engine on the engine's thread
 (`CoreTextEngine` on macOS, `DWriteTextEngine` on Windows) so text measures as it does on screen. `Screen::layout_nodes`
 returns the views that are on screen in tree order as layout placed them (`LayoutNode`: kind, `testID`, parent,
@@ -763,9 +763,10 @@ Only the engine of a test file serves it: an app's bundle cannot import it (the 
   own (`StubNetwork` from `options.network`, or `UreqNetwork` for `"live"`, behind a `RecordingNetwork` for
   `app.requests()`; `EngineConfig::refuse_connections` set to `failure::refuse_connections` unless `"live"`, so `net`
   sockets and both WebSocket APIs fail with `ERR_NSH_TEST_NETWORK` after their capability checks, as `System::
-  check_connection` says; `MemoryStorage` seeded with `options.storage`; the viewport, safe area, color scheme, locale,
-  reduced motion and OS), on a blocking thread; `App`'s async methods are the driver's steps, run there too, and its
-  synchronous ones (`texts`, `shows`, `value`) read the screen after `catch_up`. A route's JS function stays on the
+  check_connection` says; `MemoryStorage` seeded with `options.storage`; a `DataDir` (`data_dir.rs`) as
+  `EngineConfig::data_dir`, but on the web, which `Headless` keeps until its engine stopped; the viewport, safe area,
+  color scheme, locale, reduced motion and OS), on a blocking thread; `App`'s async methods are the driver's steps, run
+  there too, and its synchronous ones (`texts`, `shows`, `value`) read the screen after `catch_up`. A route's JS function stays on the
   VM: its `StubHandler` sends the request and its `StubReply` over a channel (`RouteServer`), and `serve` answers them
   while the step that is waiting on the blocking thread runs (`open`, each step, `waitUntil`), so a request made in a
   step is answered within it, when its function answers within 2 s (`ANSWER_WAIT`, the headless driver's own limit). The

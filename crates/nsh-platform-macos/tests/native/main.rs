@@ -19,6 +19,8 @@ mod backdrop_text;
 #[cfg(target_os = "macos")]
 mod blur_focus;
 #[cfg(target_os = "macos")]
+mod canvas_arc_color;
+#[cfg(target_os = "macos")]
 mod canvas_bounds;
 #[cfg(target_os = "macos")]
 mod canvas_tiles;
@@ -152,6 +154,8 @@ mod pan_input;
 mod popover_input;
 #[cfg(target_os = "macos")]
 mod popover_key_window;
+#[cfg(target_os = "macos")]
+mod popup_focus_blur;
 #[cfg(target_os = "macos")]
 mod popup_key_appearance;
 #[cfg(target_os = "macos")]
@@ -503,6 +507,8 @@ fn main() {
                 popover_input::run();
             } else if std::env::var_os("NSH_POPOVER_KEY_WINDOW_CHECK_ONLY").is_some() {
                 popover_key_window::run();
+            } else if std::env::var_os("NSH_POPUP_FOCUS_BLUR_CHECK_ONLY").is_some() {
+                popup_focus_blur::run();
             } else if std::env::var_os("NSH_POPUP_KEY_APPEARANCE_CHECK_ONLY").is_some() {
                 popup_key_appearance::run();
             } else if std::env::var_os("NSH_OVERLAY_ABOVE_DOCK_CHECK_ONLY").is_some() {
@@ -596,6 +602,8 @@ fn main() {
                 embedded_scroll::run();
             } else if std::env::var_os("NSH_VIEW_SCALE_CHECK_ONLY").is_some() {
                 canvas_bounds::run_scale();
+            } else if std::env::var_os("NSH_CANVAS_ARC_COLOR_CHECK_ONLY").is_some() {
+                canvas_arc_color::run();
             } else if std::env::var_os("NSH_CANVAS_BOUNDS_CHECK_ONLY").is_some() {
                 canvas_bounds::run();
             } else if std::env::var_os("NSH_CANVAS_TILES_CHECK_ONLY").is_some() {
@@ -679,6 +687,7 @@ fn main() {
                 window_screen_effect::run();
                 #[cfg(feature = "shader")]
                 gpu_view::run();
+                canvas_arc_color::run();
                 canvas_bounds::run();
                 canvas_bounds::run_scale();
                 canvas_tiles::run();
@@ -743,6 +752,7 @@ fn main() {
                 pan_input::run();
                 popover_input::run();
                 popover_key_window::run();
+                popup_focus_blur::run();
                 popup_key_appearance::run();
                 overlay_above_dock::run();
                 overlay_menu_bar::run();
