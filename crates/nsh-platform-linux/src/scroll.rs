@@ -2046,7 +2046,7 @@ mod tests {
             let by_rows = |moved: &[NodeId]| {
                 let mounter = surface.mounter.borrow();
                 BarsInSight::new(&mounter.views)
-                    .off_in_rows(moved)
+                    .off_in_rows(moved, |_, _| {})
                     .is_some()
             };
             assert!(by_rows(&rows) && by_rows(&[11]), "rows of one list");
