@@ -189,7 +189,7 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
         net_fetch: env.get_static_method_id(
             net_class,
             "fetch",
-            "(JLjava/lang/String;Ljava/lang/String;[Ljava/lang/String;[BZZ)V",
+            "(JLjava/lang/String;Ljava/lang/String;[Ljava/lang/String;[BJZZ)V",
         )?,
         net_send: env.get_static_method_id(net_class, "send", "(J[B)V")?,
         net_finish: env.get_static_method_id(net_class, "finish", "(J)V")?,
