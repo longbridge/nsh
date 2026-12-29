@@ -927,7 +927,7 @@ final class TextLayouts {
      */
     static final class PlainLine extends Layout {
         /** The directions of a line all left to right, by which {@code Layout} draws it without looking for runs. */
-        private static final Directions LEFT_TO_RIGHT =
+        static final Directions LEFT_TO_RIGHT =
                 StaticLayout.Builder.obtain("a", 0, 1, new TextPaint(), 100).build().getLineDirections(0);
 
         /** The font size asked for, in pixels: the paint's is whole, as {@code AbsoluteSizeSpan} draws ({@link #lines}). */

@@ -345,6 +345,7 @@ impl<M: TextEngine> Core<M> {
                 (false, true) => dirty::VIEW | dirty::SCROLL | dirty::REFRESHING,
             };
             self.mark(key, flags);
+            self.tell_direction(key);
             self.smooth_stale |= !parent && self.smooth_windows;
         }
         if parent {
