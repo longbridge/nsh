@@ -3161,11 +3161,12 @@ impl Mounter {
                 EventKind::Clipboard,
                 crate::system::read_clipboard_image(id, has_only),
             ),
-            (Command::ReadClipboardFiles { id }, _) => self.control.dispatch_event(
-                nsh_core::ROOT_ID,
-                EventKind::Clipboard,
-                crate::system::read_clipboard_files(id),
-            ),
+            (Command::ReadClipboardFiles { id }, _) => {
+                let control = self.control.clone();
+                crate::system::read_clipboard_files(id, move |answer| {
+                    control.dispatch_event(nsh_core::ROOT_ID, EventKind::Clipboard, answer);
+                });
+            }
             (Command::AccessibilityFocus, native) => {
                 crate::system::accessibility_focus(native.accessibility_view())
             }

@@ -13,6 +13,7 @@ use std::{
 };
 
 use block2::RcBlock;
+use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 use nsh_core::{
     AlertDialogRequest, DialogButtonStyle, EventKind, EventPayload, PayloadValue, StatusBarConfig,
     StatusBarStyle,
@@ -1407,31 +1408,48 @@ fn decode_text(bytes: &[u8], encoding: Option<&str>) -> String {
         .to_owned()
 }
 
-/// The files `board` holds as data ([`Item::file_type`]: a document copied
-/// in Files), copied into the app's temporary directory: the copies' `file:`
-/// URLs, in the items' order.
-fn copied_files(board: &objc2_ui_kit::UIPasteboard) -> Vec<String> {
-    let held: Vec<_> = items(board)
+/// A file a pasteboard held as data, read from it.
+struct HeldFile {
+    name: String,
+    data: Retained<NSData>,
+}
+
+// SAFETY: `data` is the immutable object the pasteboard made for this read;
+// nothing else here keeps it, and Foundation's immutable objects may be used
+// and released on any thread.
+unsafe impl Send for HeldFile {}
+
+/// The files `board` holds as data ([`Item::file_type`]: a document copied in
+/// Files; images are `readImage`'s), in the items' order.
+fn held_files(board: &objc2_ui_kit::UIPasteboard) -> Vec<HeldFile> {
+    items(board)
         .into_iter()
-        .filter_map(|item| item.file_type().map(|kind| (item, kind)))
-        .collect();
-    let Some(dir) = (!held.is_empty())
-        .then(crate::file_drop::drop_directory)
-        .flatten()
-    else {
+        .filter_map(|item| {
+            let kind = item.file_type()?;
+            let data = item.data(board, &kind)?;
+            let (_, extension) = crate::file_drop::mime_and_extension(&kind);
+            let name =
+                crate::file_drop::pasted_name(item.suggested.as_deref(), extension.as_deref());
+            Some(HeldFile { name, data })
+        })
+        .collect()
+}
+
+/// Writes `held` into the app's temporary directory: the copies' `file:` URLs,
+/// in their order, without those that could not be written. Not on the main
+/// thread: a video takes a while.
+fn write_files(held: &[HeldFile]) -> Vec<String> {
+    let Some(dir) = crate::file_drop::drop_directory() else {
         return Vec::new();
     };
     held.iter()
         .enumerate()
-        .filter_map(|(index, (item, kind))| {
-            let data = item.data(board, kind)?;
-            let (_, extension) = crate::file_drop::mime_and_extension(kind);
-            let name =
-                crate::file_drop::pasted_name(item.suggested.as_deref(), extension.as_deref());
+        .filter_map(|(index, file)| {
+            // Files of one name do not collide.
             let item_dir = dir.join(index.to_string());
             std::fs::create_dir_all(&item_dir).ok()?;
-            let path = NSString::from_str(&item_dir.join(name).to_string_lossy());
-            if !data.writeToFile_atomically(&path, false) {
+            let path = NSString::from_str(&item_dir.join(&file.name).to_string_lossy());
+            if !file.data.writeToFile_atomically(&path, false) {
                 log::warn!("a file on the pasteboard could not be copied");
                 return None;
             }
@@ -1441,10 +1459,12 @@ fn copied_files(board: &objc2_ui_kit::UIPasteboard) -> Vec<String> {
         .collect()
 }
 
-/// `Clipboard.readFiles`: the `file:` URLs on the general pasteboard (files
-/// copied in the Finder, on Mac Catalyst), else copies of the files it holds
-/// as data ([`copied_files`]).
-pub(crate) fn read_clipboard_files(id: u32) -> EventPayload {
+/// `Clipboard.readFiles`, request `id`: gives `answer` the `file:` URLs on the
+/// general pasteboard (files copied in the Finder, on Mac Catalyst), else
+/// those of copies of the files it holds as data. The pasteboard is read here,
+/// on the main thread; the copies are written, and `answer` called, on a
+/// background queue.
+pub(crate) fn read_clipboard_files(id: u32, answer: impl FnOnce(EventPayload) + Send + 'static) {
     let board = objc2_ui_kit::UIPasteboard::generalPasteboard();
     // SAFETY: plain getters.
     let urls = unsafe { board.hasURLs().then(|| board.URLs()).flatten() };
@@ -1457,12 +1477,19 @@ pub(crate) fn read_clipboard_files(id: u32) -> EventPayload {
                 .collect()
         })
         .unwrap_or_default();
-    let files = if files.is_empty() {
-        copied_files(&board)
+    let held = if files.is_empty() {
+        held_files(&board)
     } else {
-        files
+        Vec::new()
     };
-    clipboard::files_answer(id, &files)
+    if held.is_empty() {
+        answer(clipboard::files_answer(id, &files));
+        return;
+    }
+    DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
+        DispatchQueueGlobalPriority::Default,
+    ))
+    .exec_async(move || answer(clipboard::files_answer(id, &write_files(&held))));
 }
 
 /// `announce`: VoiceOver reads `text`.

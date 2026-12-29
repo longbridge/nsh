@@ -864,6 +864,46 @@ fn open_url_answer(id: u32, opened: bool) -> EventPayload {
     ])
 }
 
+/// `Clipboard.readImage`, request `id`: the image's bytes are copied out of
+/// the clipboard here, which is closed again at once, and the answer is made
+/// of them on a thread of its own. A bitmap is compressed there
+/// ([`ClipboardPicture::into_png`]), which takes a 4K screenshot (33 MB of
+/// pixels) many frames, and so does the `data:` URI of a large image.
+fn read_clipboard_image(surface: &Rc<Surface>, id: u32, has_only: bool) {
+    let has = clipboard_has_image();
+    let picture = (has && !has_only).then(clipboard_picture).flatten();
+    let Some(picture) = picture else {
+        surface.event(
+            ROOT_ID,
+            EventKind::Clipboard,
+            clipboard::image_answer(id, has, None),
+        );
+        return;
+    };
+    let mut control = None;
+    surface.control(|c| control = Some(c.clone()));
+    let Some(control) = control else { return };
+    let spawned = std::thread::Builder::new()
+        .name("nsh-clipboard".into())
+        .spawn(move || {
+            let file = picture.into_png();
+            let image = file.as_deref().and_then(clipboard::Image::sniff);
+            control.dispatch_event(
+                ROOT_ID,
+                EventKind::Clipboard,
+                clipboard::image_answer(id, true, image),
+            );
+        });
+    if let Err(e) = spawned {
+        log::warn!("cannot read the clipboard's image: {e}");
+        surface.event(
+            ROOT_ID,
+            EventKind::Clipboard,
+            clipboard::image_answer(id, has, None),
+        );
+    }
+}
+
 /// Reports a clipboard write's result (`clipboard_write_result`).
 fn clipboard_written(surface: &Rc<Surface>, written: bool) {
     surface.event(
@@ -908,14 +948,7 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
             set_clipboard_image(surface.hwnd(), uri);
         }
         Command::ReadClipboardImage { id, has_only } => {
-            let has = clipboard_has_image();
-            let bytes = (has && !*has_only).then(clipboard_image).flatten();
-            let image = bytes.as_deref().and_then(clipboard::Image::sniff);
-            surface.event(
-                ROOT_ID,
-                EventKind::Clipboard,
-                clipboard::image_answer(*id, has, image),
-            );
+            read_clipboard_image(surface, *id, *has_only);
         }
         Command::ReadClipboardFiles { id } => surface.event(
             ROOT_ID,
@@ -4604,20 +4637,14 @@ fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
 fn bmp_to_png(bmp: &[u8]) -> Option<Vec<u8>> {
     use windows::Win32::Graphics::Imaging::GUID_WICPixelFormat32bppBGRA;
     with_com_mta(|| {
-        // SAFETY: `bmp` outlives the source, which drops here; `pixels` holds
-        // `h` rows of `stride` bytes.
+        // SAFETY: `bmp` outlives the source, which drops here.
         unsafe {
             let source = decode_picture(bmp, &GUID_WICPixelFormat32bppBGRA)?;
             let (mut w, mut h) = (0, 0);
             source.GetSize(&mut w, &mut h).ok()?;
-            let (_, _, stride, size, _) = dib_buffer_layout(w, h)?;
-            let mut pixels = Vec::new();
-            pixels.try_reserve_exact(size as usize).ok()?;
-            pixels.resize(size as usize, 0);
-            source
-                .CopyPixels(std::ptr::null(), stride, &mut pixels)
-                .ok()?;
-            crate::canvas::encode_png(&pixels, w, h).ok()
+            // No larger than a DIB may be.
+            dib_buffer_layout(w, h)?;
+            crate::canvas::encode_png_source(&source).ok()
         }
     })
 }
@@ -5077,31 +5104,64 @@ pub(crate) fn clipboard_has_image() -> bool {
     }
 }
 
+/// An image as its bytes were copied out of the clipboard.
+enum ClipboardPicture {
+    /// A file of an encoded image format.
+    Encoded(Vec<u8>),
+    /// A packed bitmap (`CF_DIB`).
+    Bitmap(Vec<u8>),
+}
+
+impl ClipboardPicture {
+    /// The image's file; a bitmap's is a BMP one, its bytes after a header.
+    fn into_file(self) -> Option<Vec<u8>> {
+        match self {
+            ClipboardPicture::Encoded(file) => Some(file),
+            ClipboardPicture::Bitmap(dib) => bmp_file(&dib),
+        }
+    }
+
+    /// The image's file; a bitmap's is a PNG one (a BMP one if it cannot be
+    /// converted). Not on the UI thread: it compresses the bitmap.
+    fn into_png(self) -> Option<Vec<u8>> {
+        let bitmap = matches!(self, ClipboardPicture::Bitmap(_));
+        let file = self.into_file()?;
+        let png = bitmap.then(|| bmp_to_png(&file)).flatten();
+        Some(png.unwrap_or(file))
+    }
+}
+
 /// Picks the first registered image format whose bytes decode as a recognized
-/// image (`PNG`, `JPEG`, `GIF`, `BMP`, `WebP`), else falls back to `CF_DIB` as PNG
-/// (as BMP if it cannot be converted).
+/// image (`PNG`, `JPEG`, `GIF`, `BMP`, `WebP`), else falls back to `CF_DIB`.
 fn select_clipboard_image(
     formats: &[u32],
     read: impl Fn(u32) -> Option<Vec<u8>>,
     dib: impl FnOnce() -> Option<Vec<u8>>,
-) -> Option<Vec<u8>> {
+) -> Option<ClipboardPicture> {
     formats
         .iter()
         .copied()
         .filter(|&format| format != 0)
         .find_map(|format| read(format).filter(|bytes| clipboard::Image::sniff(bytes).is_some()))
-        .or_else(|| {
-            let bmp = bmp_file(&dib()?)?;
-            Some(bmp_to_png(&bmp).unwrap_or(bmp))
-        })
+        .map(ClipboardPicture::Encoded)
+        .or_else(|| dib().map(ClipboardPicture::Bitmap))
 }
 
-/// The clipboard's image: an encoded image format, else its bitmap as a PNG file.
-pub(crate) fn clipboard_image() -> Option<Vec<u8>> {
+/// The clipboard's image, only copied out of it: an encoded image format,
+/// else its bitmap.
+fn clipboard_picture() -> Option<ClipboardPicture> {
     use windows::Win32::System::Ole::CF_DIB;
     select_clipboard_image(&registered_image_formats(), clipboard_bytes, || {
         clipboard_bytes(u32::from(CF_DIB.0))
     })
+}
+
+/// The clipboard's image for `onPaste`: an encoded image format, else its
+/// bitmap as a BMP file. The event comes before the `onChange` of the text
+/// the paste inserts, so nothing here may take long: converting the bitmap is
+/// `Clipboard.readImage`'s ([`read_clipboard_image`]).
+fn clipboard_image() -> Option<Vec<u8>> {
+    clipboard_picture()?.into_file()
 }
 
 /// A BMP file of a packed device-independent bitmap (`CF_DIB` or `CF_DIBV5`):
@@ -5346,15 +5406,22 @@ mod tests {
         // Minimal valid 1x1 GIF89a header (recognized by Image::sniff).
         let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
 
-        // Corrupt image/jpeg alongside a valid CF_DIB must fall back to it, as PNG.
+        // Corrupt image/jpeg alongside a valid CF_DIB must fall back to it: as BMP
+        // for a paste, as PNG for `Clipboard.readImage`.
         let jpeg_fmt = formats[3];
         let gif_fmt = formats[4];
-        let picked = select_clipboard_image(
-            &formats,
-            |fmt| (fmt == jpeg_fmt).then(|| b"not a jpeg".to_vec()),
-            || Some(dib.clone()),
-        )
-        .expect("fallback to CF_DIB");
+        let bitmap = || {
+            select_clipboard_image(
+                &formats,
+                |fmt| (fmt == jpeg_fmt).then(|| b"not a jpeg".to_vec()),
+                || Some(dib.clone()),
+            )
+            .expect("fallback to CF_DIB")
+        };
+        let pasted = bitmap().into_file().expect("a BMP file");
+        assert_eq!(&pasted[..2], b"BM");
+        assert_eq!(clipboard::image_size(&pasted), Some((2, 1)));
+        let picked = bitmap().into_png().expect("a PNG file");
         let image = clipboard::Image::sniff(&picked).expect("recognized image");
         assert_eq!(image.mime, "image/png");
         assert_eq!((image.width, image.height), (2, 1));
@@ -5377,7 +5444,79 @@ mod tests {
             || Some(dib.clone()),
         )
         .expect("select valid encoded image");
-        assert_eq!(picked, gif);
+        // Its bytes as they are, for both.
+        assert_eq!(picked.into_png().as_deref(), Some(&gif[..]));
+    }
+
+    /// What `Clipboard.readImage` of a 4K screenshot costs, and how much of
+    /// it holds the UI thread: the copy out of the clipboard, against the
+    /// rest, which `read_clipboard_image` does on its own thread.
+    #[test]
+    #[ignore = "a benchmark: run in release with --ignored --nocapture"]
+    fn bench_reading_a_4k_screenshot() {
+        let (w, h) = (3840usize, 2160usize);
+        let mut dib = vec![0u8; 40];
+        dib[0] = 40;
+        dib[4..8].copy_from_slice(&(w as u32).to_le_bytes());
+        dib[8..12].copy_from_slice(&(h as u32).to_le_bytes());
+        dib[12] = 1;
+        dib[14] = 32;
+        // A window's flat areas, lines of text (short runs that differ) and a
+        // photo (a gradient with noise) over a fifth of it.
+        let mut noise = 0x9E37_79B9u32;
+        for y in 0..h {
+            for x in 0..w {
+                noise ^= noise << 13;
+                noise ^= noise >> 17;
+                noise ^= noise << 5;
+                let n = (noise & 7) as u8;
+                let pixel = if x > w * 3 / 5 && y > h / 2 {
+                    [(x / 16) as u8 ^ n, (y / 9) as u8 ^ n, 96 + n, 0]
+                } else if y % 24 < 12 && x % 1200 < 900 && noise & 3 == 0 {
+                    [40, 40, 40, 0]
+                } else {
+                    [250, 250, 250, 0]
+                };
+                dib.extend(pixel);
+            }
+        }
+        let median = |f: &mut dyn FnMut()| {
+            let mut times: Vec<_> = (0..7)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    f();
+                    started.elapsed()
+                })
+                .collect();
+            times.sort();
+            times[times.len() / 2]
+        };
+        let ui = median(&mut || drop(std::hint::black_box(dib.clone())));
+        let file = bmp_file(&dib).expect("a BMP file");
+        let main = median(&mut || {
+            let file = bmp_file(&dib.clone()).expect("a BMP file");
+            let image = clipboard::Image::sniff(&file);
+            drop(std::hint::black_box(clipboard::image_answer(
+                1, true, image,
+            )));
+        });
+        let mut size = 0;
+        let worker = median(&mut || {
+            let png = ClipboardPicture::Bitmap(dib.clone())
+                .into_png()
+                .expect("a PNG file");
+            size = png.len();
+            let image = clipboard::Image::sniff(&png);
+            drop(std::hint::black_box(clipboard::image_answer(
+                1, true, image,
+            )));
+        });
+        println!(
+            "4K screenshot, BMP {} KB, PNG {} KB: UI thread {ui:?} (all of it before: {main:?}), \
+             worker {worker:?}",
+            file.len() / 1024,
+            size / 1024,
+        );
     }
 
     #[test]

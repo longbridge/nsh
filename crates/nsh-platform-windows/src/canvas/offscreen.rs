@@ -60,7 +60,8 @@ use windows::{
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Imaging::{
                 CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
-                IWICImagingFactory, WICBitmapEncoderNoCache,
+                IWICBitmapFrameEncode, IWICBitmapSource, IWICImagingFactory,
+                WICBitmapEncoderNoCache,
             },
         },
         System::Com::{
@@ -257,9 +258,34 @@ fn unpremultiply(pixels: &mut [u8]) {
 
 /// Straight BGRA `pixels` encoded as PNG with WIC (COM initialized on the
 /// calling thread).
-pub(crate) fn encode_png(pixels: &[u8], width: u32, height: u32) -> windows::core::Result<Vec<u8>> {
-    // SAFETY: COM calls on objects made here; `pixels` holds `height`
-    // rows of `width * 4` bytes, and `out` is `size` bytes long.
+fn encode_png(pixels: &[u8], width: u32, height: u32) -> windows::core::Result<Vec<u8>> {
+    // SAFETY: `pixels` holds `height` rows of `width * 4` bytes.
+    encode_png_frame(width, height, |frame| unsafe {
+        frame.WritePixels(height, width * 4, pixels)
+    })
+}
+
+/// `source`, a picture in straight 32bpp BGRA, encoded as PNG with WIC (COM
+/// initialized on the calling thread). Its rows are read as they are
+/// compressed, with no copy of the whole picture in between.
+pub(crate) fn encode_png_source(source: &IWICBitmapSource) -> windows::core::Result<Vec<u8>> {
+    let (mut width, mut height) = (0, 0);
+    // SAFETY: a plain getter.
+    unsafe { source.GetSize(&mut width, &mut height)? };
+    // SAFETY: the null rectangle is the whole source, of the frame's size.
+    encode_png_frame(width, height, |frame| unsafe {
+        frame.WriteSource(source, std::ptr::null())
+    })
+}
+
+/// A PNG file of `width` × `height` pixels in straight 32bpp BGRA, which
+/// `write` gives its one frame.
+fn encode_png_frame(
+    width: u32,
+    height: u32,
+    write: impl FnOnce(&IWICBitmapFrameEncode) -> windows::core::Result<()>,
+) -> windows::core::Result<Vec<u8>> {
+    // SAFETY: COM calls on objects made here; `out` is `size` bytes long.
     unsafe {
         let wic: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -277,7 +303,7 @@ pub(crate) fn encode_png(pixels: &[u8], width: u32, height: u32) -> windows::cor
         if pixel_format != GUID_WICPixelFormat32bppBGRA {
             return Err(Error::from_hresult(E_FAIL));
         }
-        frame.WritePixels(height, width * 4, pixels)?;
+        write(&frame)?;
         frame.Commit()?;
         encoder.Commit()?;
         let mut size = 0u64;
