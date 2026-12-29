@@ -79,7 +79,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use nsh_core::{
@@ -272,19 +272,81 @@ impl NativeLine {
     }
 }
 
-/// The native side of an input view ([`crate::view::ViewState::input`]),
-/// and the RichEdit control it hosts.
+/// A UI Automation document snapshot. Only character navigation needs the
+/// cluster boundaries. Keep them with the text, shared across ranges, so a
+/// reader stepping through a document only segments each revision once.
+#[derive(Default)]
+pub(crate) struct AccessibleText {
+    units: Vec<u16>,
+    continuations: OnceLock<Vec<u64>>,
+}
+
+impl AccessibleText {
+    pub(crate) fn new(units: Vec<u16>) -> Self {
+        Self {
+            units,
+            ..Self::default()
+        }
+    }
+
+    /// Set a bit at each UTF-16 offset inside a cluster. ASCII fields
+    /// need neither a conversion nor a bitmap.
+    pub(crate) fn starts_character(&self, at: usize) -> bool {
+        let bits = self.continuations.get_or_init(|| {
+            let mut bits = Vec::new();
+            if self.units.iter().all(|&u| u < 128) {
+                return bits;
+            }
+            // A lone surrogate becomes one replacement character, so even
+            // malformed UTF-16 retains its original offsets.
+            let text = String::from_utf16_lossy(&self.units);
+            let (mut byte, mut offset) = (0, 0);
+            while byte < text.len() {
+                let next = nsh_core::text_edit::next_cluster(&text, byte);
+                let end = offset + nsh_core::text_edit::utf16_len(&text[byte..next]);
+                if end > offset + 1 {
+                    bits.resize(end.div_ceil(64), 0);
+                    for i in offset + 1..end {
+                        bits[i / 64] |= 1u64 << (i % 64);
+                    }
+                }
+                byte = next;
+                offset = end;
+            }
+            bits
+        });
+        bits.get(at / 64)
+            .is_none_or(|word| word & (1u64 << (at % 64)) == 0)
+    }
+}
+
+impl std::ops::Deref for AccessibleText {
+    type Target = [u16];
+
+    fn deref(&self) -> &[u16] {
+        &self.units
+    }
+}
+
 /// Cached UTF-16 text for UI Automation (`ITextProvider` / `ITextRangeProvider`).
 #[derive(Default)]
 enum AccessibleUtf16Cache {
     #[default]
     Empty,
     /// Cached from an editor keyboard sink's `Arc<str>` document.
-    Editor { utf8: Arc<str>, utf16: Arc<[u16]> },
+    Editor {
+        utf8: Arc<str>,
+        utf16: Arc<AccessibleText>,
+    },
     /// Cached from RichEdit's own text at `Editor::text_revision()`.
-    Plain { revision: u64, utf16: Arc<[u16]> },
+    Plain {
+        revision: u64,
+        utf16: Arc<AccessibleText>,
+    },
 }
 
+/// The native side of an input view ([`crate::view::ViewState::input`]),
+/// and the RichEdit control it hosts.
 pub(crate) struct InputState {
     /// The surface's key ([`Surface::by_key`]): `focus()` and `blur()`
     /// come with the view only.
@@ -2431,7 +2493,7 @@ pub(crate) fn scroll_accessible(
 /// Value patterns (`crate::access::uia`), avoiding a full document clone
 /// and UTF-8 → UTF-16 re-encode on every `ITextRangeProvider` call.
 /// Cached UTF-16 code units and clamped `(start, end)` selection for UIA.
-pub(crate) type AccessibleUtf16 = (Arc<[u16]>, (u32, u32));
+pub(crate) type AccessibleUtf16 = (Arc<AccessibleText>, (u32, u32));
 
 #[allow(dead_code)] // For `crate::access::uia`.
 pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
@@ -2445,7 +2507,7 @@ pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
                     Arc::clone(utf16)
                 }
                 _ => {
-                    let utf16: Arc<[u16]> = doc.encode_utf16().collect::<Vec<u16>>().into();
+                    let utf16 = Arc::new(AccessibleText::new(doc.encode_utf16().collect()));
                     *cache = AccessibleUtf16Cache::Editor {
                         utf8: doc,
                         utf16: Arc::clone(&utf16),
@@ -2458,7 +2520,7 @@ pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
         return Some((units, (a.min(len), b.min(len))));
     }
     if input.config.borrow().secure {
-        return Some((Arc::from([]), (0, 0)));
+        return Some((Arc::default(), (0, 0)));
     }
     let revision = input.with_editor(Editor::text_revision);
     let units = {
@@ -2472,7 +2534,7 @@ pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
                 Some(rev),
             ) if *cached == rev => Arc::clone(utf16),
             _ => {
-                let utf16: Arc<[u16]> = input.units().into();
+                let utf16 = Arc::new(AccessibleText::new(input.units()));
                 if let Some(rev) = revision {
                     *cache = AccessibleUtf16Cache::Plain {
                         revision: rev,
@@ -2486,7 +2548,12 @@ pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
         }
     };
     let len = units.len() as u32;
-    let (a, b) = input.selection();
+    // RichEdit needs the document length to omit its implicit final mark.
+    // Reuse the snapshot instead of fetching the full text for each step.
+    let (a, b) = input
+        .with_editor(|e| e.try_selection(units.len()))
+        .flatten()
+        .unwrap_or_default();
     Some((units, (a.min(len), b.min(len))))
 }
 
@@ -10090,6 +10157,23 @@ mod tests {
         blur(&view);
     }
     #[test]
+    fn accessible_characters_span_bitmap_words_and_keep_utf16_offsets() {
+        let mut units = vec![b'a' as u16; 63];
+        units.extend("👩🏽‍💻e\u{301}".encode_utf16());
+        units.extend([0xd800, b'z' as u16]);
+        let text = AccessibleText::new(units);
+        assert!(text.starts_character(63));
+        for at in 64..70 {
+            assert!(!text.starts_character(at));
+        }
+        assert!(text.starts_character(70));
+        assert!(!text.starts_character(71));
+        assert!(text.starts_character(72));
+        assert!(text.starts_character(73));
+        assert!(text.starts_character(74));
+    }
+
+    #[test]
     fn accessible_utf16_caches_and_invalidates() {
         let surface = Surface::new(Default::default());
         let view = NshView::new(7100, nsh_core::ViewKind::Input);
@@ -10104,7 +10188,14 @@ mod tests {
         value(&view, "hello\nworld", 0);
 
         let (u1, _) = accessible_utf16(&view).expect("plain utf16");
+        assert!(u1.continuations.get().is_none());
+        assert!(u1.starts_character(3));
+        let input = input_of(&view).unwrap();
+        input.with_editor(Editor::fail_next_get_text);
         let (u2, _) = accessible_utf16(&view).expect("cached plain utf16");
+        // Even reading the selection must leave the failure armed.
+        assert_eq!(input.with_editor(Editor::try_text_units), Some(None));
+        assert!(u2.continuations.get().unwrap().is_empty());
         assert!(Arc::ptr_eq(&u1, &u2));
         assert_eq!(String::from_utf16_lossy(&u1), "hello\nworld");
 
@@ -10112,6 +10203,7 @@ mod tests {
         value(&view, "updated", 0);
         let (u3, _) = accessible_utf16(&view).expect("updated plain utf16");
         assert!(!Arc::ptr_eq(&u1, &u3));
+        assert!(u3.continuations.get().is_none());
         assert_eq!(String::from_utf16_lossy(&u3), "updated");
 
         // Editor keyboard sink caches by Arc<str> pointer identity and ignores

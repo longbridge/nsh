@@ -788,7 +788,10 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   window never reaches these events.
 - **Accessibility** (UI Automation): an input's Text pattern uses RichEdit's
   displayed rows for point queries, visible ranges, bounding rectangles and
-  `TextUnit_Line`. Line movement and expansion query the current RichEdit
+  `TextUnit_Line`. Character movement and expansion follow the same clusters
+  as `nsh_core::text_edit`. The input caches their boundaries on first use
+  with its UTF-16 snapshot. Range offsets and `GetText` limits stay in UTF-16
+  units. Line movement and expansion query the current RichEdit
   layout by UTF-16 offset and row number, including rows outside the viewport.
   A caret or endpoint can reach the end of the text. A non-empty range stops
   on the last row with text. Paragraphs and fields without a matching native
