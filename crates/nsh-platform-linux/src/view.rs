@@ -148,6 +148,12 @@ pub(crate) struct ViewState {
     pub(crate) id: NodeId,
     /// What it is.
     pub(crate) kind: ViewKind,
+    /// Which way it is laid out, where it says so (`MountItem::Directions`;
+    /// the root view: `MountItem::LayoutDirection`):
+    /// Tab goes by it ([`crate::key_focus::directed`]).
+    pub(crate) right_to_left: Option<bool>,
+    /// Its children go from the left all the same (`MountItem::Directions`).
+    pub(crate) from_left: bool,
     /// Frame in the parent (points).
     pub(crate) frame: Bounds<Points>,
     /// Visual style.
@@ -202,6 +208,8 @@ impl ViewState {
         ViewState {
             id,
             kind,
+            right_to_left: None,
+            from_left: false,
             frame: Bounds::default(),
             style: Box::default(),
             anim: AnimValues::default(),
@@ -1041,13 +1049,14 @@ mod imp {
             }
             match crate::native::traverse(&view, direction) {
                 crate::native::Traversal::Default => {}
-                crate::native::Traversal::Within => return self.parent_focus(direction),
+                crate::native::Traversal::Within => {
+                    return crate::key_focus::directed(&view, direction, &|| {
+                        self.parent_focus(direction)
+                    });
+                }
                 crate::native::Traversal::Done(moved) => return moved,
             }
-            crate::key_focus::offer(&view);
-            let moved = self.parent_focus(direction);
-            crate::key_focus::offered(&view);
-            moved
+            crate::key_focus::traverse(&view, direction, || self.parent_focus(direction))
         }
 
         fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
@@ -1335,6 +1344,7 @@ impl NshView {
                 return entry.order.as_ref().map(f);
             }
         }
+        let from_right = self.state().props.right_to_left;
         let mut kids = Vec::new();
         let mut child = self.first_child();
         let mut all_views = true;
@@ -1344,7 +1354,16 @@ impl NshView {
                 all_views = false;
                 break;
             };
-            let origin = view.state().frame.origin;
+            let origin = {
+                let frame = &view.state().frame;
+                if from_right {
+                    // The sum is rounded: `reading_order`.
+                    let right = frame.right().0 + 196_608.0;
+                    point(Points(-right), frame.origin.y)
+                } else {
+                    frame.origin
+                }
+            };
             kids.push((origin, widget));
         }
         let order = if all_views {
@@ -1389,7 +1408,8 @@ impl NshView {
     /// that is not the tree's: a scroll view's, and a list's in its parent's
     /// viewport (`ViewProps::screen_order`), as they are on screen, along
     /// its axis, then across it ([`nsh_core::scroll::reading_order`]: a
-    /// list's recycled cells are not in their rows' order); `None` for any
+    /// list's recycled cells are not in their rows' order), from the right
+    /// where it is laid out so (`ViewProps::right_to_left`); `None` for any
     /// other view, or one holding a widget that is not a view.
     #[allow(dead_code)]
     pub(crate) fn reading_children(&self) -> Option<Vec<gtk::Widget>> {
@@ -1890,6 +1910,45 @@ mod tests {
                 };
                 assert_eq!(read(&list), expected, "{kind:?} {screen_order:?}");
             }
+        });
+    }
+
+    /// A horizontal scroll view laid out right to left
+    /// (`ViewProps::right_to_left`) is read from its right, by the right
+    /// edges of its children, and again from its left as its direction
+    /// changes.
+    #[test]
+    fn a_right_to_left_scroll_view_is_read_from_its_right() {
+        crate::gtk_test::run(|| {
+            let read = |view: &NshView| {
+                let mut ids = Vec::new();
+                let mut at = view.first_accessible_child();
+                while let Some(next) = at {
+                    let cell = next.downcast::<NshView>().expect("a view");
+                    ids.push(cell.id());
+                    at = cell.next_accessible_sibling();
+                }
+                ids
+            };
+            let row = NshView::new(2, ViewKind::Scroll);
+            row.state_mut().scroll.as_mut().unwrap().horizontal = true;
+            // The first two are one above the other: their right edges are
+            // the same but for rounding.
+            for (id, x, y, w) in [
+                (4, 220.33333, 0.0, 79.66668),
+                (6, 200.66667, 40.0, 99.333336),
+                (8, 100.0, 0.0, 60.0),
+                (10, 80.0, 40.0, 40.0),
+            ] {
+                let cell = NshView::new(id, ViewKind::View);
+                cell.state_mut().frame = bounds(point(px(x), px(y)), size(px(w), px(40.0)));
+                cell.insert_before(&row, None::<&gtk::Widget>);
+            }
+            assert_eq!(read(&row), [10, 8, 6, 4]);
+            row.state_mut().props.right_to_left = true;
+            assert_eq!(read(&row), [4, 6, 8, 10]);
+            row.state_mut().props.right_to_left = false;
+            assert_eq!(read(&row), [10, 8, 6, 4]);
         });
     }
 

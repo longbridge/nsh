@@ -194,6 +194,8 @@ pub(crate) fn add_config(
     let Some(mut runtime) = runtime_config(config, id)? else {
         return Ok(());
     };
+    // The release archives' names have it (`platform_archive_name`).
+    crate::package::check_file_version(version(config))?;
     runtime.manifest_id = manifest_id.filter(|m| *m != id).map(str::to_owned);
     fs::create_dir_all(out)?;
     let source = out.join(format!(".{CONFIG_ASSET}"));

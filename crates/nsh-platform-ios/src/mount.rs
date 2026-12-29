@@ -1388,6 +1388,7 @@ impl Mounter {
             | MountItem::AccessibilityLabel { .. }
             | MountItem::LayoutAnimation(_)
             | MountItem::Animation(_)
+            | MountItem::Directions(_)
             | MountItem::ScreenConfig { .. }
             | MountItem::ModalConfig { .. } => {}
         }
@@ -2839,7 +2840,9 @@ impl Mounter {
             MountItem::Command { id, command } => self.command(id, command),
             // Hardware keyboards' shortcuts are not matched yet.
             MountItem::Keymap(keymap) => self.target.keymap().set(keymap),
-            MountItem::TreeOrder(_) | MountItem::ProjectStates { .. } => {}
+            MountItem::TreeOrder(_)
+            | MountItem::ProjectStates { .. }
+            | MountItem::Directions(_) => {}
         }
         false
     }

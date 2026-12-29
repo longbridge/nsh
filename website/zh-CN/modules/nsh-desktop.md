@@ -34,7 +34,7 @@ use nsh_core::{
 };
 ```
 
-在 AppKit 和 Win32 后端中，NSH 创建的菜单及未指定标签的角色菜单项会跟随 `nsh/i18n` 选择的语言，运行时切换语言也会更新。内置菜单翻译支持英语、日语、简体中文、繁体中文、韩语、西班牙语、法语、德语、葡萄牙语、俄语和意大利语，其他语言回退为英语；菜单项显式指定的 `label` 始终优先。
+在桌面平台上，NSH 创建的菜单及未指定标签的角色菜单项会跟随 `nsh/i18n` 选择的语言，运行时切换语言也会更新。内置菜单翻译支持英语、日语、简体中文、繁体中文、韩语、西班牙语、法语、德语、葡萄牙语、俄语和意大利语，其他语言回退为英语；菜单项显式指定的 `label` 始终优先。
 
 ## isAvailable
 
@@ -485,6 +485,9 @@ macOS 的 Dock/访达重新打开，Windows/Linux 上的再次启动，或 Linux
 总会退出。最后一个 listener 停止后，「退出」项和快捷键恢复立即退出。默认情况下，系统结束应用（用户注销、关机）时会先执行清理，再退出。
 它适用于 macOS、Windows 和 Linux 的独立应用；拥有窗口的 GPUI 应用以 `CloseRequest::Quit` 收到这个请求。
 
+在 macOS 上，请求应用退出的脚本（`osascript -e 'quit app "Notes"'`）同样等待应用的答复：应用退出后，脚本成功返回；应用调用
+`Application.cancelQuitRequest()`，或 110 秒内没有答复时，脚本得到「用户已取消」的错误。
+
 macOS、Windows 和 Linux 独立应用可以把系统退出请求纳入同一个确认流程：
 
 ```tsx
@@ -604,7 +607,7 @@ Application.on("openFiles", ({ paths }) => {
 | macOS | `Info.plist` 中的 `CFBundleDocumentTypes`；Launch Services 打开应用，或把文件交给正在运行的应用 |
 | iOS、Mac Catalyst | `Info.plist` 中的 `CFBundleDocumentTypes`（按 `contentTypes`）；系统把文件的副本交给应用 |
 | Windows | 应用每次启动时写在 `HKEY_CURRENT_USER\\Software\\Classes` 下：每种类型一个 ProgID，列在各扩展名的 `OpenWithProgids` 中；[MSIX](../docs/packaging.md#msix) 包则由清单声明（`windows.fileTypeAssociation`）。带文件的第二次启动把文件交给正在运行的应用 |
-| Linux | 桌面条目的 `MimeType`，`Exec … %U`；应用只运行一份，第二次启动把文件交给正在运行的应用 |
+| Linux | 桌面条目的 `MimeType`，`Exec … %U`；已经在打开该类型的应用仍是默认应用。应用只运行一份，第二次启动把文件交给正在运行的应用 |
 | Android | 分享面板和“打开方式”（文件管理器、邮件附件、下载内容）：为 `mimeTypes` 声明 `SEND` 与 `SEND_MULTIPLE` intent filter，以及一个 `content:` URI 的 `VIEW` filter；只有 `extensions` 的类型不会列出。`AppActivity` 把每个分享或打开的流复制到应用缓存，再把副本的路径交给应用 |
 | Web | 不声明；它的包不包含 `fileTypes` |
 

@@ -7,6 +7,7 @@ mod check_json;
 mod nshm;
 #[cfg(unix)]
 mod open_files;
+mod platform;
 #[cfg(unix)]
 mod runtime;
 #[cfg(unix)]

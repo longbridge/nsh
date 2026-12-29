@@ -37,6 +37,13 @@ function App() {
       <Press label="Ask the fixed" onPress={() => ask("fixed")} />
       <Press label="Ask the failing" onPress={() => ask("failing")} />
       <Press label="Ask nobody" onPress={() => ask("nobody")} />
+      <Press
+        label="Ask later"
+        onPress={() => {
+          setTimeout(() => ask("profile"), 200);
+          setTimeout(() => message.set("asked"), 300);
+        }}
+      />
       <Press label="Post" onPress={() => host.post("analytics", { screen: "home" })} />
       <Press
         label="Open"
