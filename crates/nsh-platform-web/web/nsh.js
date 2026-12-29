@@ -5613,7 +5613,7 @@ class Player {
         next = el.firstChild;
         while (next && (next === el._border || next._kind === undefined)) next = next.nextSibling;
       }
-      if (el._border.nextSibling !== next || el._border.parentNode !== el) el.insertBefore(el._border, next);
+      this.placeChild(el, el._border, next);
     } else if (el._border) {
       el._border.remove();
       el._border = null;
@@ -6783,7 +6783,7 @@ class Player {
     const run = { border: false, anims: [] };
     el._contentRun = run;
     if (el._border && !el._borderOver) {
-      el.appendChild(el._border);
+      this.placeChild(el, el._border, null);
       run.border = true;
     }
     if (mode !== 1 || !(w > 0)) return;
@@ -6818,7 +6818,7 @@ class Player {
     if (run.border && el._border?.parentNode === el && !el._borderOver) {
       let next = el.firstChild;
       while (next && (next === el._border || next._kind === undefined)) next = next.nextSibling;
-      el.insertBefore(el._border, next);
+      this.placeChild(el, el._border, next);
     }
   }
 
