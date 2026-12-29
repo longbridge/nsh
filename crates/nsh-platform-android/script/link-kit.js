@@ -42,7 +42,15 @@ const lib = path.join(kit, 'lib');
 fs.mkdirSync(lib, { recursive: true });
 // On Windows the NDK's per-target compilers are batch files.
 const shell = compiler.endsWith('.cmd');
-const hash = spawnSync(compiler, ['-###', ...ccArgs], { encoding: 'utf8', maxBuffer: 1 << 28, shell });
+const clang = () => spawnSync(compiler, ['-###', ...ccArgs], { encoding: 'utf8', maxBuffer: 1 << 28, shell });
+let hash = clang();
+// rustc prints the arguments of its first try, and tries again without one
+// this clang does not know (`-mfix-cortex-a53-843419` before clang 19).
+for (let unknown; (unknown = /unknown argument:? '([^']+)'/.exec(hash.stderr || '')); hash = clang()) {
+  const at = ccArgs.indexOf(unknown[1]);
+  if (at < 0) break;
+  ccArgs.splice(at, 1);
+}
 const ldLine = (hash.stderr || '').split('\n').find(l => /ld(\.lld)?(\.exe)?"? /.test(l) && l.includes('-shared'));
 if (!ldLine) { console.error(hash.error || hash.stderr); process.exit(1); }
 const args = words(ldLine).slice(1);
