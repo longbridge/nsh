@@ -233,7 +233,12 @@ pub(crate) fn build(
     if !dex_only {
         for abi in abis {
             let triple = triple(abi)?;
-            let kit = link_kits.then(|| out.join("link").join(abi));
+            let kit = out.join("link").join(abi);
+            // `nsh package` would link an app from a kit of older sources.
+            if !link_kits && kit.exists() {
+                fs::remove_dir_all(&kit)?;
+            }
+            let kit = link_kits.then_some(kit);
             let so = match &kit {
                 Some(kit) => cargo_lib_with_kit(&sdk, triple, abi, kit)?,
                 None => cargo_lib(&sdk, triple, abi, release, dev, runtime)?,

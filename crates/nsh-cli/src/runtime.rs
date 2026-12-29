@@ -331,11 +331,7 @@ fn prebuilt_android(dev: bool, abis: &[String], dex_only: bool) -> anyhow::Resul
 pub(crate) fn android_link_kits(prebuilt: &Path) -> anyhow::Result<Option<PathBuf>> {
     let kits = prebuilt.join("link");
     let in_distribution = env::var_os("NSH_RUNTIME").is_none()
-        && crate::component::distribution().is_some_and(|root| {
-            prebuilt
-                .canonicalize()
-                .is_ok_and(|dir| dir.starts_with(root.join("runtime")))
-        });
+        && crate::component::distribution_of(prebuilt).is_some();
     if in_distribution && !(kits.is_dir() && distribution_current("android-link-kit")) {
         add_component("android-link-kit", &kits)?;
     }

@@ -403,9 +403,7 @@ fn shared_linker(os: Os, kit: &Path) -> Option<PathBuf> {
         Os::Android => HOST_LINKER?.1,
         Os::Windows | Os::Macos | Os::Linux => return None,
     };
-    let root = crate::component::distribution()?;
-    kit.starts_with(root.join("runtime"))
-        .then(|| root.join(path))
+    Some(crate::component::distribution_of(kit)?.join(path))
 }
 
 /// Adds the kit's linker, the component `windows-linker`, `macos-linker`
@@ -420,20 +418,14 @@ pub(crate) fn ensure_linker(os: Os, kit: &Path) -> anyhow::Result<()> {
     let Some(component) = os.component() else {
         return Ok(());
     };
-    if let Some(shared) = shared_linker(os, kit) {
-        if shared.is_file() {
-            return Ok(());
-        }
-        if let Some(root) = crate::component::distribution() {
-            return crate::component::ensure(&root, component, &shared);
-        }
+    let Some(root) = crate::component::distribution_of(kit) else {
+        return Ok(());
+    };
+    let linker = shared_linker(os, kit).unwrap_or(own);
+    if linker.is_file() {
+        return Ok(());
     }
-    match crate::component::distribution() {
-        Some(root) if kit.starts_with(root.join("runtime")) => {
-            crate::component::ensure(&root, component, &own)
-        }
-        _ => Ok(()),
-    }
+    crate::component::ensure(&root, component, &linker)
 }
 
 /// The linker: the kit's own, else a shared distribution linker (iOS reuses
@@ -610,6 +602,37 @@ mod tests {
         assert_eq!(Os::Android.component(), Some(name));
         let component = crate::component::Component::named(name).unwrap();
         assert!(component.holds(path), "{name} does not hold {path}");
+    }
+
+    /// Android's gates: each named for its part in `build.rs` and in
+    /// `src/gates.rs`, and the parts those of the Linux runner.
+    #[test]
+    fn android_has_the_gates_of_the_other_runners() {
+        let read = |path: &str| {
+            let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+            fs::read_to_string(crates.join(path)).unwrap()
+        };
+        // The entries of `const PARTS`, features and order included.
+        let parts = |path: &str| -> Vec<String> {
+            read(path)
+                .lines()
+                .skip_while(|line| !line.starts_with("const PARTS"))
+                .skip(1)
+                .take_while(|line| *line != "];")
+                .map(|line| line.trim().to_owned())
+                .collect()
+        };
+        let android = parts("nsh-platform-android/build.rs");
+        assert!(android.len() > 10, "{android:?}");
+        assert_eq!(android, parts("nsh-linux-app/build.rs"));
+        let gates = read("nsh-platform-android/src/gates.rs");
+        let declared = gates.matches(" => nsh_part_").count();
+        assert_eq!(declared, android.len());
+        for entry in &android {
+            let part = entry.split('"').nth(1).unwrap();
+            let gate = format!("{part} => nsh_part_{part} / nsh_have_{part},");
+            assert!(gates.contains(&gate), "no `{gate}` in gates.rs");
+        }
     }
 
     #[test]

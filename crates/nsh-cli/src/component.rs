@@ -224,6 +224,22 @@ pub(crate) fn distribution() -> Option<PathBuf> {
     root.join("runtime").is_dir().then(|| root.to_owned())
 }
 
+/// The root of this CLI's distribution when `path`, which exists, is in its
+/// `runtime/`.
+pub(crate) fn distribution_of(path: &Path) -> Option<PathBuf> {
+    distribution().filter(|root| in_runtime(root, path))
+}
+
+/// Whether `path` is in `root`'s `runtime/`. Compared resolved: runtimes are
+/// found from the CLI, as `<root>/bin/../runtime/…`, and on Windows only a
+/// resolved path has the `\\?\` prefix.
+fn in_runtime(root: &Path, path: &Path) -> bool {
+    let resolved = |path: &Path| dunce::canonicalize(path).ok();
+    resolved(&root.join("runtime"))
+        .zip(resolved(path))
+        .is_some_and(|(runtime, path)| path.starts_with(runtime))
+}
+
 /// Makes sure the component holding what `missing` names is installed in
 /// the distribution at `root`, adding it if not: called when a command
 /// needs a runtime the distribution does not have.
@@ -553,6 +569,23 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_runtime_found_from_the_cli_is_in_the_distribution() {
+        let root = temp("in-runtime");
+        for dir in ["bin", "runtime/android/release/link", "runtime-other"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        // As `runtime.rs` finds it.
+        let release = root.join("bin").join("../runtime/android/release");
+        assert!(in_runtime(&root, &release));
+        assert!(in_runtime(&root, &release.join("link")));
+        assert!(in_runtime(&root, &fs::canonicalize(&release).unwrap()));
+        assert!(!in_runtime(&root, &root.join("bin")));
+        assert!(!in_runtime(&root, &root.join("runtime-other")));
+        assert!(!in_runtime(&root, &root.join("runtime/missing")));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

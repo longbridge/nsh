@@ -3393,6 +3393,12 @@ fn link_android_libraries(
     let step = ui::Step::start("linking the library with the parts the app imports");
     let link = || -> anyhow::Result<(PathBuf, Vec<String>)> {
         let dir = nsh_dir.join("linked");
+        // No library of an earlier package, of other ABIs or parts.
+        for old in [&dir, &nsh_dir.join("symbols")] {
+            if old.exists() {
+                fs::remove_dir_all(old)?;
+            }
+        }
         fs::create_dir_all(&dir)?;
         fs::copy(prebuilt.join("classes.dex"), dir.join("classes.dex"))?;
         let left_out = std::thread::scope(|scope| {
