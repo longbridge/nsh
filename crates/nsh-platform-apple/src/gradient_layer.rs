@@ -33,7 +33,9 @@ type Stop = (Color, Percentage);
 /// lose what is narrower, such as the lines of a grid in a large box. So a
 /// linear gradient with one such edge has them all around it, and one with
 /// more is a picture of its line, of `scale` pixels per point, which a layer
-/// inside `g` stretches over the box.
+/// inside `g` stretches over the box. A line so short that each of its pixels
+/// has two colors keeps them: they draw it as well, and better once its box
+/// zooms in.
 pub fn set_colors(
     g: &CAGradientLayer,
     gradient: &Gradient,
@@ -48,9 +50,11 @@ pub fn set_colors(
     let angle = gradient.kind.linear_angle(box_size);
     let line = (angle.filter(|_| are_narrow(&stops))).map(|a| Line::new(a, size, scale));
     match (line, only_change(&stops)) {
-        (Some(line), None) => return draw_picture(g, &stops, &line, picture),
         (Some(line), Some(edge)) => draw_edge(g, edge, &line),
-        (None, _) => draw_colors(g, &stops),
+        (Some(line), None) if line.pixels > COLORS => {
+            return draw_picture(g, &stops, &line, picture);
+        }
+        _ => draw_colors(g, &stops),
     }
     if let Some(picture) = picture {
         picture.removeFromSuperlayer();
@@ -113,8 +117,9 @@ thread_local! {
 /// its ends in the colors it has there.
 fn draw_edge(g: &CAGradientLayer, [from, to]: [Stop; 2], line: &Line) {
     let (first, last) = (from.1.0 as CGFloat, to.1.0 as CGFloat);
-    // A hard edge changes over a pixel, which smooths a slanted one.
-    let width = (last - first).max(1.0 / line.pixels);
+    // A hard edge changes over a pixel, which smooths a slanted one, or over
+    // less where [`COLORS`] colors along the line would.
+    let width = (last - first).max(1.0 / line.pixels.max(COLORS));
     let middle = (first + last) / 2.0;
     let (start, end) = (g.startPoint(), g.endPoint());
     let at = |t: CGFloat| {
@@ -153,9 +158,9 @@ impl Line {
         let direction = CGPoint::new(x, -up);
         let length = placed(direction, size).0.size.width;
         let pixels = match (length * scale).round() {
-            // Up to a point: a box that shrinks to nothing still shows its line
-            // on the way there.
-            pixels if pixels <= scale => COLORS,
+            // Two for each of a short line, whose mean the layer draws, so that
+            // [`COLORS`] would look no better once its box zooms in or shrinks.
+            pixels if pixels <= COLORS => 2.0 * pixels,
             pixels => pixels.min(MAX_PIXELS),
         };
         Line {
@@ -484,21 +489,29 @@ mod tests {
         assert_ne!(shown(&second, 250.0, 60.0), image, "along the line");
     }
 
-    /// With all its colors, which a box that shrinks shows on the way there.
+    /// So a box that zooms in or shrinks looks no worse than with them.
     #[test]
-    fn a_picture_is_as_small_as_its_box() {
+    fn a_picture_has_more_pixels_than_a_layer_has_colors() {
         let bands = linear(90.0, &[(RED, 0.5), (BLUE, 0.5), (BLUE, 0.6), (RED, 0.6)]);
         let g = CAGradientLayer::new();
-        for (width, pixels) in [(0.0, 256), (0.5, 256), (1.0, 256), (1.5, 3), (20.0, 40)] {
+        for (width, pixels) in [
+            (128.5, Some(257)),
+            (128.0, Some(512)),
+            (64.5, Some(258)),
+            (64.0, None),
+            (0.0, None),
+        ] {
             let size = CGSize::new(width, 40.0);
             set_colors(&g, &bands, size, 1.0, 2.0);
-            let (layer, bounds, position) = picture(&g, size).unwrap();
-            assert_eq!((layer.bounds(), layer.position()), (bounds, position));
-            // SAFETY: a getter.
-            let image = unsafe { layer.contents() }.unwrap();
-            // SAFETY: a CGImage, as the picture's contents are.
-            let image = unsafe { &*Retained::as_ptr(&image).cast() };
-            assert_eq!(CGImage::width(Some(image)), pixels, "{width}");
+            assert_eq!(made_of(&g), (pixels.is_none(), pixels.iter().count()));
+            let drawn = picture(&g, size).map(|(layer, bounds, position)| {
+                assert_eq!((layer.bounds(), layer.position()), (bounds, position));
+                // SAFETY: a getter.
+                let image = unsafe { layer.contents() }.unwrap();
+                // SAFETY: a CGImage, as the picture's contents are.
+                CGImage::width(Some(unsafe { &*Retained::as_ptr(&image).cast() }))
+            });
+            assert_eq!(drawn, pixels, "{width}");
         }
     }
 

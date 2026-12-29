@@ -2162,7 +2162,7 @@ mod tests {
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let tree = TestTree::new();
         // One point is an edge over the last of these alone.
-        let sizes = [(80.0, 80.0), (100.0, 50.0), (400.0, 40.0)];
+        let sizes = [(8.0, 8.0), (100.0, 50.0), (400.0, 40.0)];
         let back = [sizes[2], sizes[1]];
         let (soft, edge) = ("red, blue", "red 50%, blue 50%");
         let point = "red 0px, blue 1px";
