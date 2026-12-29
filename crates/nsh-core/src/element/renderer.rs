@@ -483,6 +483,7 @@ fn holds_state(el: &ElNode) -> bool {
             prop,
             Prop::Focusable(Some(false))
                 | Prop::Accessibility(_)
+                | Prop::TestId(_)
                 | Prop::Image(_)
                 | Prop::SelectionColor(_)
                 | Prop::MinimumFontScale(_)
@@ -705,6 +706,7 @@ mod tests {
             view().child(dot()).child(text(|| "AAPL")).into_element()
         ));
         assert!(!holds(view().focusable(false).into_element()));
+        assert!(!holds(text("AAPL").test_id("name").into_element()));
         // What is the row's, static or bound, however deep.
         assert!(holds(view().child(input()).into_element()));
         assert!(holds(scroll().into_element()));

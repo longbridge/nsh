@@ -93,10 +93,10 @@ scrolling columns are *slots* (`Slots`, `view.rs`): views made once and reused f
 reach, so no slot is made or dropped while scrolling, however far, and the cost of a scroll is the cells that change.
 Away from the ends of the rows the window of rows is as long at every offset (`RowWindow::rows_fitting`), though one
 row more is in view between two rows. So a row leaves and the next one comes in one commit, and what `renderCell` drew
-for the one is replaced by what it draws for the other, in the same holder (another slot's in a table that once held
-more rows). The reach is a row shorter there: behind, when the scroll moved several rows at once, so that no row comes
-in nearer the viewport. The window is never a row longer: the slots are as many as it ever held, and one more of them
-gives every row in view another slot, so another view.
+for the one is replaced by what it draws for the other, in the same holder. The reach is a row shorter there: behind,
+when the scroll moved several rows at once, so that no row comes in nearer the viewport. The window is never a row
+longer: the slots are as many as it ever held, and one more of them gives every row in view another slot, so another
+view. In a table that was taller, which has slots to spare, a scroll of several rows at once has the row more.
 
 What a drawn cell holds is its row's (by its index in the data): signals, an input's draft, the focus. In JS the
 content is made for each row. A Rust closure's content is matched with the last row's (`Renderer::render_into`), so

@@ -48,6 +48,8 @@ struct Window {
     lead: usize,
     /// The most rows a [`RowWindow::rows_fitting`] window has held.
     longest: usize,
+    /// It moved several rows at once, and no row alone came or went since.
+    several: bool,
 }
 
 impl Default for RowWindow {
@@ -94,9 +96,10 @@ impl RowWindow {
     /// go some frames before the next one comes, and what its views hold
     /// would be dropped and made again. It reaches one row less instead.
     ///
-    /// In a viewport that was taller the window is that of [`rows`](Self::rows).
-    /// The slots of the longer window stay, so one is empty at any length, and
-    /// a window of one length would empty and fill one with every row.
+    /// In a viewport that was taller the slots of the longer window stay, so
+    /// one is empty at any length. A scroll of several rows at once changes
+    /// the fewest of them with the window of [`rows`](Self::rows), so it has
+    /// that one there.
     pub(crate) fn rows_fitting(
         &self,
         visible: Range<usize>,
@@ -105,9 +108,17 @@ impl RowWindow {
     ) -> Range<usize> {
         let last = visible.start;
         let all = self.rows(visible, count);
-        let len = all.len().min(fit + self.margin * 2);
         let w = self.window.get();
-        let len = if w.longest > len { all.len() } else { len };
+        let step = last.abs_diff(w.last);
+        // Until the last row in view changes alone, as it does in a slow
+        // scroll: one near a row and a half a commit moves one and two by
+        // turns, and does not go to and fro between the two windows.
+        let several = step > 1 || w.several && (step == 1 || (w.start..w.end) == all);
+        let even = fit + self.margin * 2;
+        let len = match several && w.longest > even {
+            true => all.len(),
+            false => all.len().min(even),
+        };
         // Several rows at once give up the row behind: with the one ahead,
         // the rows would come in nearer the viewport, where more of them are
         // painted in their commit (`nsh-platform-macos`'s `raster.rs`), each
@@ -126,6 +137,7 @@ impl RowWindow {
             end,
             last,
             longest: w.longest.max(len),
+            several,
             ..w
         });
         start..end
@@ -197,6 +209,7 @@ impl RowWindow {
             last: visible.start,
             lead,
             longest: w.longest,
+            several: false,
         });
         start..end
     }
@@ -274,10 +287,20 @@ mod tests {
         assert_eq!(rows(296..337), 292..340);
         // The last rows.
         assert_eq!(rows(960..1000), 956..1000);
-        // A smaller viewport: as `rows` has it, a row more with one more in view.
-        assert_eq!(w.rows_fitting(500..510, 10, 1000), 496..514);
-        assert_eq!(w.rows_fitting(500..511, 10, 1000), 496..515);
-        assert_eq!(w.rows_fitting(501..511, 10, 1000), 497..515);
+        // A smaller viewport: row by row the same.
+        let rows = |visible| w.rows_fitting(visible, 10, 1000);
+        assert_eq!(rows(960..971), 956..974);
+        assert_eq!(rows(961..971), 957..975);
+        assert_eq!(rows(961..972), 957..975);
+        // Several rows at once: a row more with one more in view, until a
+        // scroll row by row.
+        assert_eq!(rows(500..510), 496..514);
+        assert_eq!(rows(503..514), 499..518);
+        assert_eq!(rows(503..514), 499..518);
+        assert_eq!(rows(504..515), 500..519);
+        assert_eq!(rows(504..514), 500..518);
+        assert_eq!(rows(505..515), 501..519);
+        assert_eq!(rows(505..516), 501..519);
         // Never past the rows there are.
         assert_eq!(w.rows_fitting(2..12, 10, 12), 0..12);
         assert_eq!(w.rows_fitting(0..5, 10, 5), 0..5);

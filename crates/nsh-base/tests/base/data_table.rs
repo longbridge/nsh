@@ -1057,9 +1057,8 @@ fn drawn_cells_that_come_replace_those_that_left() {
             seen.lock().unwrap().push((made, dropped));
         }
     });
-    let mut check = |app: &mut Headless| {
-        // Within the reach, back, and past it.
-        for points in [9.0, -5.0, 150.0] {
+    let mut check = |app: &mut Headless, turns: &[f32]| {
+        for &points in turns {
             batches.lock().unwrap().clear();
             turn(app, points);
             let batches = batches.lock().unwrap();
@@ -1068,11 +1067,13 @@ fn drawn_cells_that_come_replace_those_that_left() {
             }
         }
     };
-    check(&mut app);
+    // Within the reach, back, and past it.
+    check(&mut app, &[9.0, -5.0, 150.0]);
+    // Shorter, where it has slots to spare, row by row.
     app.press_key("f6").unwrap();
     app.wait_for("Height 100").unwrap();
     app.idle(Duration::from_millis(50)).unwrap();
-    check(&mut app);
+    check(&mut app, &[9.0, -5.0]);
 }
 
 /// Cells that hold what is their row's: an input's draft.
