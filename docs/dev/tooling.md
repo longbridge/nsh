@@ -938,7 +938,9 @@ setup). So the steps see the views the app made, and a row far down a long list 
 in a development session sees reloads: `Model::engine_started` gives a restarted engine a fresh `Screen` that keeps
 the viewport and system bar (`Screen::restarted`). It keeps the latest 64 errors for the next step (`KEPT_ERRORS`),
 since no step may look for hours. The macOS (AppKit), Linux (GTK), Windows, GPUI, iOS and Android hosts take attached
-steps. The others say `attach: false` and are listed as taking none; the web page's hello has no `attach`. The cost is
+steps. A GPUI app that embeds an `AppView` takes them in the view, with the view's own coordinates, viewport and
+screenshot, and leaves the host's window as it is ([gpui.md](gpui.md#checking-a-change-nsh-test---target-gpui)).
+The others say `attach: false` and are listed as taking none; the web page's hello has no `attach`. The cost is
 the model's: each batch applied to a `Screen` once more on the main thread (on Android, on the engine thread), in
 development hosts only.
 
