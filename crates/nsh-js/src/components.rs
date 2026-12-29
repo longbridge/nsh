@@ -1815,7 +1815,7 @@ fn set_rust_prop(
     let decoded = if unsafe { qjs::JS_IsUndefined(value) } {
         None
     } else {
-        let host = crate::classes::host_outside_calls(cx);
+        let host = crate::classes::host_of_view(cx, id);
         // The app's conversion: a panic in it throws, as in a call.
         // A render function is this component's.
         let decoded = catch_unwind(AssertUnwindSafe(|| {

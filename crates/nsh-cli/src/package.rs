@@ -500,6 +500,29 @@ fn is_file_name(text: &str) -> bool {
         && !text.chars().any(char::is_control)
 }
 
+/// Fails when `value`, what a generated file holds of `key`, has a control
+/// character: the file is read line by line, where a line break would start
+/// a line of its own.
+pub(crate) fn check_one_line(key: &str, value: &str) -> anyhow::Result<()> {
+    if value.chars().any(char::is_control) {
+        bail!(
+            "{key} {value:?} has a line break or another control character: give it as one line of text"
+        );
+    }
+    Ok(())
+}
+
+/// Fails when `version`, which names a package's file, is not part of a
+/// file name.
+pub(crate) fn check_file_version(version: &str) -> anyhow::Result<()> {
+    if !is_file_name(version) {
+        bail!(
+            "the app's version {version:?} is part of the package's file name, so it is not empty and has no `/`, `\\` or control character"
+        );
+    }
+    Ok(())
+}
+
 /// The directory of the app's `nsh.json`.
 pub(crate) fn config_dir(entry: &Path) -> PathBuf {
     nsh_bundler::app_dir::config_dir_of(entry)
@@ -513,13 +536,14 @@ pub(crate) fn linux_desktop_entry(
     id: &str,
     executable: &str,
     icon: bool,
-) -> String {
+) -> anyhow::Result<String> {
+    check_one_line("the app's id", id)?;
     let localized: String = desktop_names(&config.localized_names)
         .iter()
         .map(|(locale, name)| format!("Name[{locale}]={}\n", desktop_entry_string(name)))
         .collect();
     let line = format!("\nName={}\n", desktop_entry_string(name));
-    desktop_entry(
+    let entry = desktop_entry(
         name,
         id,
         executable,
@@ -529,9 +553,10 @@ pub(crate) fn linux_desktop_entry(
     )
     .replace(
         "Categories=Utility;",
-        &crate::linux_store::desktop_categories(store),
+        &crate::linux_store::desktop_categories(store)?,
     )
-    .replacen(&line, &format!("{line}{localized}"), 1)
+    .replacen(&line, &format!("{line}{localized}"), 1);
+    Ok(entry)
 }
 
 /// `nsh.json` `"android"`.
@@ -2436,6 +2461,19 @@ pub(crate) fn release_name_and_id(
     Ok(name_and_id(entry, config))
 }
 
+/// Whether a pure-TSX package builds its own runner from source instead of
+/// using the prebuilt runtime (and its link kit when available).
+///
+/// Pure-TSX apps package from the prebuilt fat-LTO runtime (and its link kit,
+/// which dead-strips unused `nsh/base` parts in under a second), except for
+/// cross-architecture macOS packages (`--arch x86_64` / `--arch universal` on
+/// Apple silicon, or vice versa) where an installed distribution carries only
+/// this processor's slice.
+fn needs_source_trimmed_runner(options: &PackageOptions<'_>) -> bool {
+    options.target == PackageTarget::Macos
+        && options.arch.is_some_and(|arch| arch != Arch::native())
+}
+
 /// Whether the TSX app at `entry` builds its own release runner for
 /// `target` (`rust_app::runner_only`): this machine's desktop, with cargo
 /// here and no prebuilt runtime asked for (`NSH_RUNTIME`). It is then the
@@ -2744,6 +2782,11 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         options.target.asset_target(),
         &mut built,
     )?;
+    // If this TSX app's sole Rust crate is NSH's own `nsh-extra` and the
+    // installed prebuilt runner ships a Link Kit with the required
+    // `nsh_part_extra_*` gates, package via the sub-second Link Kit instead of
+    // compiling from source.
+    let _extra_link_kit = prebuilt_extra_link_kit(&options);
     // An app builds its own release runner: with only the native features
     // its bundle can reach, and those `nsh.json` keeps. A TSX app does too
     // where cargo is, else it ships the prebuilt runner, which has all.
@@ -2776,7 +2819,8 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     let mut own_runner = false;
     if options.target != PackageTarget::Web
         && !crate::rust_app::is_root(&entry)
-        && (has_crates || trimmed_runner(&entry, options.target))
+        && (has_crates
+            || (needs_source_trimmed_runner(&options) && trimmed_runner(&entry, options.target)))
     {
         own_runner = !has_crates;
         let choices = crate::native_features::choose(
@@ -2854,20 +2898,23 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         PackageTarget::Tui => unreachable!("packaged above"),
         PackageTarget::Gpui => unreachable!("refused above"),
     };
-    let runner = runtime::file(platform, true)?;
+    let mut runner = runtime::file(platform, true)?;
     if options.target == PackageTarget::Ios && !lipo_archs(&runner)?.iter().any(|a| a == "arm64") {
         bail!("iOS device runner must contain arm64: {}", runner.display());
     }
+    let linked = link_ios_runner(&options, config, &built, &mut runner);
 
     fs::create_dir_all(options.out)?;
     let app = options.out.join(format!("{name}.app"));
-    if app.exists() {
-        fs::remove_dir_all(&app)?;
-    }
+    crate::output_dir::remove(options.out, &app)?;
     let resources = app.join("nsh");
     fs::create_dir_all(&resources)?;
-    fs::copy(&runner, app.join(&executable))
-        .with_context(|| format!("copy {}", runner.display()))?;
+    let copy_result = fs::copy(&runner, app.join(&executable))
+        .with_context(|| format!("copy {}", runner.display()));
+    if let Some(linked) = linked {
+        let _ = fs::remove_file(linked);
+    }
+    copy_result?;
     // A Rust app has no bundle: the runner mounts its root.
     if !built.rust_root {
         fs::write(resources.join("bundle.nshc"), &built.bytecode)?;
@@ -3119,6 +3166,8 @@ fn package_android(
         }
         runtime => runtime?,
     };
+    let linked = link_android_libraries(options, config, built, &runtime, &abis);
+    let runtime = linked.unwrap_or(runtime);
     // A Rust app has no bundle: `AppActivity` runs its root (the
     // manifest's `com.longbridge.nsh.RUST`).
     let mut assets = Vec::new();
@@ -3328,6 +3377,112 @@ fn opens_webkit(runner: &[u8]) -> bool {
     runner.windows(LIBRARY.len()).any(|w| w == LIBRARY)
 }
 
+/// The Android runtime of a TSX app without Rust crates: the prebuilt one with
+/// each ABI's `libnsh.so` linked again from its link kit
+/// ([`crate::runner_link`]), only the parts the app uses. `None`, the prebuilt
+/// runtime as it is, with every part: for an app with a library of its own, a
+/// development session, a runtime without kits, or when linking fails.
+fn link_android_libraries(
+    options: &PackageOptions<'_>,
+    config: &AppConfig,
+    built: &crate::build::Built,
+    prebuilt: &Path,
+    abis: &[String],
+) -> Option<PathBuf> {
+    use crate::runner_link::{self, Os};
+    if options.development {
+        return None;
+    }
+    let nsh_dir = nsh_bundler::app_dir::config_dir_of(options.entry).join(".nsh/android");
+    // No library of an earlier package, of other ABIs or parts, nor symbols
+    // that are not this package's.
+    let clear = || -> anyhow::Result<()> {
+        for old in ["linked", "symbols"].map(|name| nsh_dir.join(name)) {
+            if old.exists() {
+                fs::remove_dir_all(&old).with_context(|| format!("remove {}", old.display()))?;
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = clear() {
+        ui::warn(format!(
+            "could not remove an earlier package's library: {e:#}"
+        ));
+    }
+    if crate::rust_app::current().is_some() {
+        return None;
+    }
+    let uses = built.native_use.as_ref()?;
+    let kits = match runtime::android_link_kits(prebuilt) {
+        Ok(kits) => kits?,
+        Err(e) => {
+            ui::warn(format!(
+                "could not add the link kits, so the app has the prebuilt library, with every part: {e:#}"
+            ));
+            return None;
+        }
+    };
+    let gates = crate::native_features::part_gates(
+        Some(uses),
+        &config.features,
+        Default::default(),
+        PackageTarget::Android,
+    );
+    if let Err(e) = runner_link::ensure_linker(Os::Android, &kits) {
+        ui::warn(format!("could not add the library's linker: {e:#}"));
+    }
+    let step = ui::Step::start("linking the library with the parts the app imports");
+    let link = || -> anyhow::Result<(PathBuf, Vec<String>)> {
+        let dir = nsh_dir.join("linked");
+        fs::create_dir_all(&dir)?;
+        fs::copy(prebuilt.join("classes.dex"), dir.join("classes.dex"))?;
+        let left_out = std::thread::scope(|scope| {
+            let links: Vec<_> = abis
+                .iter()
+                .map(|abi| {
+                    let (dir, kits, gates, nsh_dir) = (&dir, &kits, &gates, &nsh_dir);
+                    scope.spawn(move || {
+                        let library = dir.join("lib").join(abi).join("libnsh.so");
+                        let symbols = nsh_dir.join("symbols").join(abi).join("libnsh.so");
+                        for file in [&library, &symbols] {
+                            fs::create_dir_all(file.parent().context("library directory")?)?;
+                        }
+                        runner_link::link_android(&kits.join(abi), gates, &library, &symbols)
+                            .with_context(|| format!("link libnsh.so for {abi}"))
+                    })
+                })
+                .collect();
+            let mut left_out = Vec::new();
+            for link in links {
+                left_out = link
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("linking a library panicked"))??;
+            }
+            anyhow::Ok(left_out)
+        })?;
+        Ok((dir, left_out))
+    };
+    match link() {
+        Ok((dir, left_out)) => {
+            step.done(format!(
+                "linked the library without {} parts",
+                left_out.len()
+            ));
+            ui::debug(format!("left out: {}", left_out.join(", ")));
+            Some(dir)
+        }
+        Err(e) => {
+            step.done("kept the prebuilt library");
+            // One ABI may have linked.
+            let _ = clear();
+            ui::warn(format!(
+                "the app's own library did not link, so it has the prebuilt one, with every part: {e:#}"
+            ));
+            None
+        }
+    }
+}
+
 /// A directory `<out>/<stem>` ([`output_stem`]): the release runner as
 /// `<executable>`, the bundle and assets in `nsh/` (where the runner
 /// looks, next to itself), `nsh/app.json` (the window's title, the
@@ -3352,12 +3507,13 @@ fn package_linux(
         && let Some(uses) = built.native_use.as_ref()
         && let Some(kit) = crate::runner_link::kit_for(&runner)
     {
-        let gates = crate::native_features::part_gates(
+        let mut gates = crate::native_features::part_gates(
             Some(uses),
             &config.features,
             Default::default(),
             PackageTarget::Linux,
         );
+        gates.extend(crate::rust_app::extra_link_gates());
         if let Err(e) = crate::runner_link::ensure_linker(crate::runner_link::Os::Linux, &kit) {
             ui::warn(format!("could not add the runner's linker: {e:#}"));
         }
@@ -3383,9 +3539,7 @@ fn package_linux(
     }
     let (stem, dir, archive) = tar_output_paths(options.out, name);
     let step = ui::Step::start(format!("packaging {}", ui::path(&dir)));
-    if dir.exists() {
-        fs::remove_dir_all(&dir)?;
-    }
+    crate::output_dir::remove(options.out, &dir)?;
     let resources = dir.join("nsh");
     fs::create_dir_all(&resources)?;
     copy_linux_program(&runner, &dir.join(executable))?;
@@ -3411,7 +3565,7 @@ fn package_linux(
     }
     fs::write(
         dir.join(format!("{id}.desktop")),
-        linux_desktop_entry(config, &store, name, id, executable, icon.is_some()),
+        linux_desktop_entry(config, &store, name, id, executable, icon.is_some())?,
     )?;
     let store_app = crate::linux_store::LinuxApp {
         name,
@@ -3553,9 +3707,7 @@ fn package_tui(
     );
     let (stem, dir, archive) = tar_output_paths(options.out, name);
     let step = ui::Step::start(format!("packaging {}", ui::path(&dir)));
-    if dir.exists() {
-        fs::remove_dir_all(&dir)?;
-    }
+    crate::output_dir::remove(options.out, &dir)?;
     let resources = dir.join("nsh");
     fs::create_dir_all(&resources)?;
     copy_linux_program(&host, &dir.join(&executable))?;
@@ -3701,9 +3853,7 @@ fn package_macos(
     let linked = link_macos_runner(options, config, built, &mut runners);
     let app = options.out.join(format!("{name}.app"));
     let step = ui::Step::start(format!("packaging {}", ui::path(&app)));
-    if app.exists() {
-        fs::remove_dir_all(&app)?;
-    }
+    crate::output_dir::remove(options.out, &app)?;
     let contents = app.join("Contents");
     let macos = contents.join("MacOS");
     let resources = contents.join("Resources");
@@ -4173,6 +4323,37 @@ fn macos_runners(arch: Option<Arch>) -> anyhow::Result<Vec<MacRunner>> {
     Ok(runners)
 }
 
+/// If this TSX app's only Rust crate is NSH's own `nsh-extra` and the target's
+/// installed prebuilt runner ships a Link Kit exposing all requested
+/// `nsh_part_extra_*` gates, suspends `rust_app::current` so `nsh package`
+/// relinks via the sub-second Link Kit instead of compiling with Cargo.
+fn prebuilt_extra_link_kit(
+    options: &PackageOptions<'_>,
+) -> Option<crate::rust_app::CurrentSuspend> {
+    if needs_source_trimmed_runner(options) {
+        return None;
+    }
+    let platform = match options.target {
+        PackageTarget::Macos => Platform::MacOs,
+        PackageTarget::Ios => Platform::IphoneOs,
+        PackageTarget::IosSimulator => Platform::IphoneSimulator,
+        PackageTarget::Linux => Platform::Linux,
+        PackageTarget::Windows => Platform::Windows,
+        PackageTarget::Android | PackageTarget::Web | PackageTarget::Tui | PackageTarget::Gpui => {
+            return None;
+        }
+    };
+    let app = crate::rust_app::current()?;
+    let features = app.only_own_nsh_extra()?;
+    let extra_gates = crate::native_features::extra_gates(&features)?;
+    let runner = runtime::prebuilt_file(platform, true)?;
+    let kit = crate::runner_link::kit_for(&runner)?;
+    if !crate::runner_link::kit_has_gates(&kit, &extra_gates) {
+        return None;
+    }
+    Some(crate::rust_app::suspend_for_extra_link_kit(extra_gates))
+}
+
 /// Links the app's own runner when `runners` is one prebuilt runner with a
 /// link kit (macOS arm64, [`crate::runner_link`]): only the parts the app
 /// imports, in place of the prebuilt runner, which has them all. Returns
@@ -4191,12 +4372,13 @@ fn link_macos_runner(
     }
     let uses = built.native_use.as_ref()?;
     let kit = crate::runner_link::kit_for(&runner.path)?;
-    let gates = crate::native_features::part_gates(
+    let mut gates = crate::native_features::part_gates(
         Some(uses),
         &config.features,
         Default::default(),
         PackageTarget::Macos,
     );
+    gates.extend(crate::rust_app::extra_link_gates());
     if let Err(e) = crate::runner_link::ensure_linker(Os::Macos, &kit) {
         ui::warn(format!("could not add the runner's linker: {e:#}"));
     }
@@ -4214,6 +4396,60 @@ fn link_macos_runner(
             ));
             ui::debug(format!("left out: {}", left_out.join(", ")));
             runner.path = linked.clone();
+            Some(linked)
+        }
+        Err(e) => {
+            step.done("kept the prebuilt runner");
+            ui::warn(format!(
+                "the app's own runner did not link, so it has the prebuilt one, with every part: {e:#}"
+            ));
+            let _ = fs::remove_file(&linked);
+            None
+        }
+    }
+}
+
+/// Links the app's own iOS runner when a prebuilt runner ships with a link
+/// kit (`nsh-ios-app.link/`, [`crate::runner_link`]): only the parts the
+/// app imports, in place of the prebuilt runner. Returns the linked binary
+/// to remove once copied into the `.app`; a failure keeps the prebuilt
+/// runner with a warning.
+fn link_ios_runner(
+    options: &PackageOptions<'_>,
+    config: &AppConfig,
+    built: &crate::build::Built,
+    runner: &mut PathBuf,
+) -> Option<PathBuf> {
+    use crate::runner_link::Os;
+    if crate::rust_app::current().is_some() {
+        return None;
+    }
+    let uses = built.native_use.as_ref()?;
+    let kit = crate::runner_link::kit_for(runner)?;
+    let mut gates = crate::native_features::part_gates(
+        Some(uses),
+        &config.features,
+        Default::default(),
+        options.target,
+    );
+    gates.extend(crate::rust_app::extra_link_gates());
+    if let Err(e) = crate::runner_link::ensure_linker(Os::Ios, &kit) {
+        ui::warn(format!("could not add the runner's linker: {e:#}"));
+    }
+    if let Err(e) = fs::create_dir_all(options.out) {
+        ui::warn(format!("kept the prebuilt runner: {e}"));
+        return None;
+    }
+    let linked = options.out.join("nsh-ios-app.linked");
+    let step = ui::Step::start("linking the runner with the parts the app imports");
+    match crate::runner_link::link(Os::Ios, &kit, &gates, &linked) {
+        Ok(left_out) => {
+            step.done(format!(
+                "linked the runner without {} parts",
+                left_out.len()
+            ));
+            ui::debug(format!("left out: {}", left_out.join(", ")));
+            *runner = linked.clone();
             Some(linked)
         }
         Err(e) => {
@@ -4835,9 +5071,7 @@ fn stage_composer_icon(path: &Path, work: &Path, name: &Path) -> anyhow::Result<
         );
     }
     let staged = work.join(name);
-    if staged.exists() {
-        fs::remove_dir_all(&staged)?;
-    }
+    crate::output_dir::remove(work.parent().context("work directory")?, &staged)?;
     let status = Command::new("ditto")
         .arg(source)
         .arg(&staged)
@@ -4942,6 +5176,8 @@ fn compile_assets(
         None => Vec::new(),
     };
     let work = app.with_extension("xcassets-work");
+    let out = app.parent().context("app directory")?;
+    crate::output_dir::ensure_no_symlinks(out, Path::new(work.file_name().context("app name")?))?;
     let catalog = work.join("Assets.xcassets");
     fs::create_dir_all(&catalog)?;
     fs::write(
@@ -5035,7 +5271,7 @@ fn compile_assets(
     let keys = plist::Value::from_file(&partial)?
         .into_dictionary()
         .unwrap_or_default();
-    fs::remove_dir_all(&work)?;
+    crate::output_dir::remove(out, &work)?;
     if let Some(catalog) = app_catalog {
         // actool succeeds all the same: a set in a group with a namespace is
         // an error it prints, one without its images a warning.
@@ -5184,9 +5420,8 @@ pub(crate) fn codesign_verify(app: &Path) -> anyhow::Result<()> {
 fn make_ipa(app: &Path, ipa: &Path) -> anyhow::Result<()> {
     let staging = ipa.with_extension("payload");
     let payload = staging.join("Payload");
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
-    }
+    let out = ipa.parent().context("ipa directory")?;
+    crate::output_dir::remove(out, &staging)?;
     fs::create_dir_all(&payload)?;
     let status = Command::new("ditto")
         .arg(app)
@@ -5203,7 +5438,7 @@ fn make_ipa(app: &Path, ipa: &Path) -> anyhow::Result<()> {
         .arg(&payload)
         .arg(ipa)
         .status()?;
-    fs::remove_dir_all(&staging)?;
+    crate::output_dir::remove(out, &staging)?;
     if !status.success() {
         bail!("creating {} failed", ipa.display());
     }
@@ -7079,7 +7314,8 @@ pub(crate) mod tests {
             "com.a",
             "Example",
             false,
-        );
+        )
+        .unwrap();
         assert!(
             entry.contains(
                 "\nName=Example\nName[zh_CN]=示例\nName[zh_HK]=示例港\nName[zh_SG]=示例\nExec="
@@ -7145,7 +7381,8 @@ pub(crate) mod tests {
             "com.a",
             "A",
             false,
-        );
+        )
+        .unwrap();
         assert!(
             entry.contains("\nName=A\\\\B\nName[zh_HK]=\\s示例\\\\港\nExec="),
             "{entry}"
@@ -8634,5 +8871,60 @@ pub(crate) mod tests {
             error.contains("macos.infoPlist.LSMinimumSystemVersion: \"13.0\" is below"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn pure_tsx_packages_skip_source_runner_unless_cross_arch() {
+        let base = |target, arch| PackageOptions {
+            entry: Path::new("App.tsx"),
+            target,
+            out: Path::new(".nsh/out"),
+            config: AppConfig::default(),
+            id: None,
+            sign: None,
+            profiles: &[],
+            installer_sign: None,
+            keystore: None,
+            abis: &[],
+            format: crate::android::Format::Apk,
+            arch,
+            run: false,
+            device: None,
+            asset_url: None,
+            shared_runtime: false,
+            development: false,
+        };
+        // Default packaging uses the prebuilt runtime / link kit for every target.
+        for target in [
+            PackageTarget::Macos,
+            PackageTarget::Linux,
+            PackageTarget::Windows,
+            PackageTarget::Ios,
+            PackageTarget::IosSimulator,
+            PackageTarget::Android,
+        ] {
+            assert!(
+                !needs_source_trimmed_runner(&base(target, None)),
+                "{target:?} should use prebuilt runner / link kit by default"
+            );
+        }
+        // Native macOS arch stays on the prebuilt runner / link kit; cross-arch
+        // (`universal` or the other processor) builds from source.
+        assert!(!needs_source_trimmed_runner(&base(
+            PackageTarget::Macos,
+            Some(Arch::native()),
+        )));
+        assert!(needs_source_trimmed_runner(&base(
+            PackageTarget::Macos,
+            Some(Arch::Universal),
+        )));
+        let other = match Arch::native() {
+            Arch::Arm64 => Arch::X86_64,
+            Arch::X86_64 | Arch::Universal => Arch::Arm64,
+        };
+        assert!(needs_source_trimmed_runner(&base(
+            PackageTarget::Macos,
+            Some(other),
+        )));
     }
 }

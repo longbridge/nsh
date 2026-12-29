@@ -103,6 +103,7 @@ are part of the command's contract (`website/docs/cli.md`): add codes, never ren
 NSH-generated declarations, runner workspaces, tests and default build/package outputs live under `.nsh/`.
 Default bundles and packages are `.nsh/out/`; `--out` still overrides that location. Cargo keeps its normal
 `target/` cache and existing `CARGO_TARGET_DIR` behavior. NSH does not add Cargo configuration to relocate it.
+Packaging removes earlier output only through `nsh-cli`'s `output_dir.rs`, which stays inside the output directory.
 Existing directories are never deleted automatically. Follow the CoC project constraint in `AGENTS.md`.
 
 ## Output
@@ -132,6 +133,9 @@ step, the details only when something fails. Every command prints through it:
   `• Mac Catalyst connected, build 1`, and a host that cannot run the app as one `warn` line
   (`warn Android Emulator: its host has no gallery/native (it was built for another app): nsh run examples/gallery-rs
   --target android installs this app's host`; "Dev server" below).
+- Text from hosts (device names, log lines, why a step failed) is made fit for a terminal as the dev server receives it
+  (`crates/nsh-dev/src/terminal.rs`): lines, tabs and an app's colors stay, other control sequences go. Log lines and
+  the test results pass through it as well, since they quote what apps show. What a test's query gives stays exact.
 - Verbose (`-v` / `--verbose` on any command, or `NSH_VERBOSE=1`; an app's headless runner forwards its debug lines then): no spinner,
   and everything as it comes: every log line with its level and target, cargo's and the hosts' output.
 
@@ -390,7 +394,7 @@ hook in place, with its backtrace under `RUST_BACKTRACE`. A panic in the app's o
 catches it and the app keeps running.
 
 Text is laid out with `ApproxTextEngine` (every character `0.55 ×` the font size wide, wrapped at the box's width,
-an inline view or image on the line its character wraps to) unless the test starts the app
+an inline view or image on the line its character wraps to, which is as tall as it needs) unless the test starts the app
 with `Headless::start_with_text_engine`, which takes a function that makes a platform's engine on the engine's thread
 (`CoreTextEngine` on macOS, `DWriteTextEngine` on Windows) so text measures as it does on screen. `Screen::layout_nodes`
 returns the views that are on screen in tree order as layout placed them (`LayoutNode`: kind, `testID`, parent,
@@ -526,12 +530,17 @@ views that report it:
   display frame (or the longest `pause`) per tick and the app's time between steps (`Headless.touch_at`, a `wait`).
   Native agents reject it for now.
   On a real target `TestStep::DragAndHold` / `Drop` reach `Native::drag_and_hold` / `drop_at`
-  (Linux with default timing, and iOS). `DragOptions.hold` is total milliseconds before movement, 100 by default;
+  (Linux and Windows with default timing; macOS, iOS and Android with custom timing too). `DragOptions.hold` is total
+  milliseconds before movement, 100 by default;
   optional `TestStep::hold_ms` keeps old messages unchanged when omitted. Rust callers pass
   `nsh_testing::DragOptions` (`hold: Option<Duration>`) to `Headless::drag` / `drag_and_hold` and `Native::drag` /
-  `drag_and_hold`. Headless and iOS honour custom timing; other agents refuse custom timing
-  (`agent::refuse_custom_drag`) before putting a new pointer down. The headless hold advances display frames and dispatches the
-  press's long-press deadline from the original down. iOS keeps its synthesized finger down until `drop_at`,
+  `drag_and_hold`. Headless, macOS, iOS and Android honour custom timing; other agents refuse custom timing
+  (`agent::refuse_custom_drag`) before putting a new pointer down, and targets without `dragAndHold` reject with
+  `ERR_NSH_TEST_UNSUPPORTED` (`Native::drop_at`'s default uses the same code). The headless hold advances display
+  frames and dispatches the
+  press's long-press deadline from the original down; stationary zero-displacement holds stay on pointer down without
+  sending a synthetic move. Headless adds release rest only to a moved drag, never to a stationary hold.
+  iOS keeps its synthesized finger down until `drop_at`,
   which lifts it at rest, as a finger held still does: a gesture it moved ends with no speed left. On iOS a drag that
   starts at the screen's edge comes in over it, so screen edge pans and the system back swipe see it as a real one.
   The agent owns the held endpoint, and a following drag or close releases it.
@@ -660,8 +669,9 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
   A fake may stand in process-wide, so `Headless` takes a turn for its fakes: apps with other fakes never overlap in
   one process, while apps started with the same fakes (clones of one registry, as one test file's apps) run
   together; fake names are unique across an app's sets (`Registry::merged`);
-- the clipboard holds text (`SetClipboard`, `ReadClipboard` answered with `onClipboard`), modals get `onShow` when
-  inserted;
+- the clipboard holds the text or the image the app copied (`SetClipboard`, `SetClipboardImage`), and reads are
+  answered with `onClipboard`: an image as `platform::clipboard::kept_image` keeps it, as in a `MemoryClipboard`;
+- modals get `onShow` when inserted;
 - with `TestRun::page_host` (`nsh test`'s `--web-host`, else `nsh.json` `web.host`; `TestRequest::page_host` for an
   app's runner) the web page's host answers `nsh`'s `host` (`page_host.rs`, feature `js`): each app `open` starts
   headless gets a host of its own, started before the engine (`createHost(player)` in a QuickJS context of its own on
@@ -762,9 +772,10 @@ Only the engine of a test file serves it: an app's bundle cannot import it (the 
   own (`StubNetwork` from `options.network`, or `UreqNetwork` for `"live"`, behind a `RecordingNetwork` for
   `app.requests()`; `EngineConfig::refuse_connections` set to `failure::refuse_connections` unless `"live"`, so `net`
   sockets and both WebSocket APIs fail with `ERR_NSH_TEST_NETWORK` after their capability checks, as `System::
-  check_connection` says; `MemoryStorage` seeded with `options.storage`; the viewport, safe area, color scheme, locale,
-  reduced motion and OS), on a blocking thread; `App`'s async methods are the driver's steps, run there too, and its
-  synchronous ones (`texts`, `shows`, `value`) read the screen after `catch_up`. A route's JS function stays on the
+  check_connection` says; `MemoryStorage` seeded with `options.storage`; a `DataDir` (`data_dir.rs`) as
+  `EngineConfig::data_dir`, but on the web, which `Headless` keeps until its engine stopped; the viewport, safe area,
+  color scheme, locale, reduced motion and OS), on a blocking thread; `App`'s async methods are the driver's steps, run
+  there too, and its synchronous ones (`texts`, `shows`, `value`) read the screen after `catch_up`. A route's JS function stays on the
   VM: its `StubHandler` sends the request and its `StubReply` over a channel (`RouteServer`), and `serve` answers them
   while the step that is waiting on the blocking thread runs (`open`, each step, `waitUntil`), so a request made in a
   step is answered within it, when its function answers within 2 s (`ANSWER_WAIT`, the headless driver's own limit). The
@@ -935,9 +946,12 @@ development session the engine keeps its content culling (`Model::engine_started
 setup). So the steps see the views the app made, and a row far down a long list is found after a `scroll`. A model
 in a development session sees reloads: `Model::engine_started` gives a restarted engine a fresh `Screen` that keeps
 the viewport and system bar (`Screen::restarted`). It keeps the latest 64 errors for the next step (`KEPT_ERRORS`),
-since no step may look for hours. The macOS (AppKit), Linux (GTK), Windows, GPUI and iOS hosts take attached steps. The
-others say `attach: false` and are listed as taking none; the web page's hello has no `attach`. The cost is the model's: each
-batch applied to a `Screen` once more on the main thread, in development hosts only.
+since no step may look for hours. The macOS (AppKit), Linux (GTK), Windows, GPUI, iOS and Android hosts take attached
+steps. A GPUI app that embeds an `AppView` takes them in the view, with the view's own coordinates, viewport and
+screenshot, and leaves the host's window as it is ([gpui.md](gpui.md#checking-a-change-nsh-test---target-gpui)).
+The others say `attach: false` and are listed as taking none; the web page's hello has no `attach`. The cost is
+the model's: each batch applied to a `Screen` once more on the main thread (on Android, on the engine thread), in
+development hosts only.
 
 The host's side is `nsh_testing::agent` (feature `agent`: no QuickJS, no network; the dev hosts link it). Its
 `Model` keeps the headless driver's `Screen`, fed every batch the surface applied and every error the app reported,
@@ -1305,9 +1319,13 @@ program that describes them, builds the hosts and runners with them, and does ev
   hot reload hosts keep interpreter, layout and Objective-C bridge performance while application Rust code retains debug
   settings. Objective-C signature checks stay enabled: their encoding parser needs optimization too, since every native
   message checks its signature in debug builds.
-- Before a command on the app (`build`, `test`, `dev`, `run`, `package`, `publish`, `check`) `nsh` builds `describe`
-  ("building the Rust crate …": Cargo decides whether the app's Rust code changed) and runs it when the program is
-  new, keeping its output in `.nsh/rust/description.json` with the program's size and time (`RustApp::describe`). The
+- Before a command on the app (`build`, `test`, `dev`, `run`, `package`, `publish`, `check`) `nsh` describes the app's
+  sets ("building the Rust crate …": Cargo decides whether the app's Rust code changed) and runs the describer when the
+  program is new, keeping its output in `.nsh/rust/description.json` with the program's size and time
+  (`RustApp::describe` / `RustApp::describe_with`). On macOS and Windows `nsh run` / `nsh dev` (and Rust restarts via
+  `RustApp::prebuild`), the generated desktop development host (`macos-host` / `windows-host`) handles `--nsh-describe`
+  before UI initialization, so the session builds and links one binary instead of both `describe` and the host; other
+  commands and platforms build the lightweight `describe` binary. The
   description must be in this `nsh`'s format and of its version, with one set per crate, followed by the submodules it
   serves (`Registry::submodule`, each marked with its crate's set), and a specifier each that is neither one of nsh's
   modules (`nsh`, `nsh/...`, the runtime's registries, `nsh/base`) nor another set's; a
@@ -1346,13 +1364,20 @@ program that describes them, builds the hosts and runners with them, and does ev
   applies what waits first.
 - **Rust apps.** With `"root": "<path in the crate>"` in `nsh.json` (in the first crate `"rust"` lists), the app's
   directory resolves to its `nsh.json` (`entry::resolve`; a named `App.tsx` stays the TSX entry), and the app runs with
-  no JS: `rust_app::RootConfig` (with `"theme"`, `"appearance"`, `"statusBar"` and `"id"`) adds the members `rust-linux`,
-  `rust-macos`, `rust-windows`, `rust-ios` (each the platform's release runner library without its feature `js`, whose
-  `run_rust` mounts the generated `app_root()`), `rust-android` (`nsh::ui_sets!` and `nsh::main!`,
-  `nsh-platform-android` without `js`; the APK's manifest gets the `com.longbridge.nsh.RUST` meta-data `AppActivity`
-  reads) and `rust-web` (`docs/dev/web.md`), and the root to `test` (`app_root()`: `open(".")` of a test
+  no JS: `rust_app::RootConfig` (with `"theme"`, `"appearance"`, `"statusBar"` and `"id"`) adds the members
+  `rust-dev-dylib`, `rust-linux`, `rust-macos`, `rust-windows`, `rust-ios` (each the platform's release runner library
+  without its feature `js`, whose `run_rust` mounts the generated `app_root()`), `rust-android` (`nsh::ui_sets!` and
+  `nsh::main!`, `nsh-platform-android` without `js`; the APK's manifest gets the `com.longbridge.nsh.RUST` meta-data
+  `AppActivity` reads) and `rust-web` (`docs/dev/web.md`), and the root to `test` (`app_root()`: `open(".")` of a test
   starts it). None of them, nor `describe`, links nsh-js, QuickJS, rolldown or the bundler: a Rust app compiles none of
-  them to build, run or package it; `nsh test` runs the crates' `cargo test` and TypeScript tests, so its runner links QuickJS (not the bundler). `RustApp::runtime`, `android` and `web` build those
+  them to build, run or package it; `nsh test` runs the crates' `cargo test` and TypeScript tests, so its runner links
+  QuickJS (not the bundler). Both `nsh run` and `nsh package` trim unused optional platform features based on what the
+  app's Rust code uses and `nsh.json` `"features"` (`rust_runner_features`), and native `nsh run` / `nsh package` skip
+  building `describe` when the crates have no `assets/` directory (even if `tsconfig.json` exists for `App.test.tsx`).
+  On macOS and Linux, debug `nsh run` builds of `rust-macos` / `rust-linux` link dynamically against `rust-dev-dylib`
+  (`--features dev-dylib`, with `-Wl,-rpath` embedded by `build.rs`; `NSH_DEV_DYLIB=0` opts out) so incremental Rust
+  edits link a ~200 KB binary instead of a 100+ MB static executable, while `nsh package` and `--release` stay
+  statically linked. `RustApp::runtime`, `android` and `web` build those
   instead; `nsh package` ships no bundle (`build::rust_root`: the crates' assets only); `nsh run` runs the desktops'
   runner in debug in place (`NSH_APP_DIR`: its `nsh` directory, and the app's logs on stderr; a release build ignores
   it), Catalyst's in an app
@@ -1442,8 +1467,9 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
   `nsh.lock` and the app crate's `[dependencies]` (`cargo_toml.rs`), restoring them on error. `platform_program`
   builds a platform nshm's `nsh-platform-<name>` from a copy in the app's `.nsh/platforms/<name>` (so Cargo writes
   nothing into the shared installation), as a workspace of its own (`own_workspace`: a Rust app's `Cargo.toml` is a
-  workspace root above the copy, and a published crate's manifest has no `[workspace]`); `platforms::dispatch` tries
-  it before `PATH`.
+  workspace root above the copy, and a published crate's manifest has no `[workspace]`). The program's path is the
+  one Cargo's build messages report, wherever `CARGO_TARGET_DIR` or its configuration put it.
+  `platforms::dispatch` tries it before `PATH`.
 - `"targets"` (an app's entries only; `manifest.rs` refuses them in an nshm's, `check_targets` on a TSX nshm) lists
   the `platform.os` names a Rust nshm is linked for. Resolution and `nsh.lock` ignore it. `main.rs` passes the
   command's target (`run::Target::os`, `PackageTarget::asset_target`, this machine's for a headless `nsh test`,
@@ -1452,11 +1478,14 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
   (`left_out`). The bundler reads the lock's `module`s (`nsh_bundler::nshm::modules`): one the build's UI sets lack
   and no `resolve.alias` replaces is refused in a static import and kept external in an `import()`
   (`NshPlugin::left_out`); the plugin resolves before the alias, so where the nshm is linked its module wins.
-- `rust_app::cargo_nshm`: the Rust nshm the app's own crates (`"rust"`) reach through Cargo alone are linked as well,
+- `rust_app::cargo_nshm` (`cargo_nshm_cached`): the Rust nshm the app's own crates (`"rust"`) reach through Cargo alone are linked as well,
   after the listed crates, by package name: packages of the crates' graph (normal dependencies) that depend on
   `nsh-core` and have a `#[native_module]` at their root (`specifier_of`, the test `manifest.rs` applies). The
   generated crates depend on each where Cargo takes it for the app (its path, registry version or Git reference), with
-  no features of their own; one `"dependencies"` lists too is linked once, as listed (`with_found`).
+  no features of their own; one `"dependencies"` lists too is linked once, as listed (`with_found`). The resolved
+  modules and workspace root are cached on disk in `<app>/.nsh/cargo-nshm-cache.json`, keyed by the running CLI version
+  and the `(size, mtime)` stamps of local manifests, crate roots, and `Cargo.lock`, skipping the full `cargo metadata`
+  subprocess on warm runs.
 - The bundler aliases each locked TSX export to its installed file (`ResolveSetup::with_nshm`, after the app's own
   `resolve.alias`), so it compiles into the app's bundle; `init::write_types` writes `.nsh/types/<specifier>.d.ts`
   re-exporting the source for `nsh check`.
@@ -1479,8 +1508,13 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   `~/.nsh/builds/prebuild.log`): the describing program and this machine's development host, holding
   `.prebuild.lock` in the build; `nsh run` waits on that lock instead of building beside it. Design and the longer-term
   options (prebuilt SDK, native-module ABI): nsh-docs `dev/nshm-builds.md`.
-- Every generated workspace builds the crates the app does not write (`[profile.dev.package."*"]`) optimized; the
-  app's crates and nsh's crates from a checkout stay at `opt-level = 0` with full debug info.
+- Shared workspaces (`~/.nsh/builds/`) build optimized throughout (`opt-level = 3`), as they are built once for
+  installed nshm and shared across apps and `--release`. User workspaces (`.nsh/rust`) keep non-hot dependencies at
+  `opt-level = 0` with line tables only (`[profile.dev.package."*"]`), optimizing only the 4 per-frame/per-message
+  hot-path crates (`DEV_OPTIMIZED_CRATES`: `quickjs-jit-sys`, `taffy`, `objc2`, `objc2-encode`) at `opt-level = 3`,
+  while the app's own crates and checkout nsh crates stay at `opt-level = 0` with full debug info. Pure Rust apps
+  (`"root"`) without crate `assets/` directories skip building and running `describe` on native `nsh run` and
+  `nsh package`.
 - When a command builds no `dev` host, runner or headless runner for this machine to share a build with (packages for
   phones and the web, `nsh build`, `nsh check`, `nsh publish`, `nsh run` / `nsh dev` for another target, GPUI's and the
   terminal's included, and `nsh dev --server-only`), `describe` builds with the generated `describe` profile instead of
@@ -1488,10 +1522,24 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   so build scripts see `PROFILE=release`.
 - `BuiltOnce` skips Cargo for a build whose manifests name only generated or installed paths: it records a fingerprint
   (this nsh's binary, the manifests and lock, the package's generated files, the command line and Cargo's environment)
-  with the binary's size and time in `<workspace>/.built/`, and returns the binary while both hold. The record also
+  with the binary's size and time in `<workspace>/.built/`, and returns the binary while both hold. External path
+  dependencies' file digests are indexed by `(size, mtime)` in `<workspace>/.built/stat-cache.json` (with a 2-second
+  racy-modification window that always re-hashes recently edited files), avoiding re-reading hundreds of megabytes of
+  unchanged source files on every invocation. The record also
   keeps the variables the last build's units read (a build script's `rerun-if-env-changed`, a crate's `env!`), so a
   change to one runs Cargo as it would rebuild those units. Even a no-op Cargo takes a moment, and a Cargo that copies
   its binaries anew each time makes macOS check the signature again on launch.
+- For native host builds (`triple.is_none()`), `apply_fast_linker` automatically passes a faster linker when the user
+  has not configured `RUSTFLAGS` / `CARGO_TARGET_*_LINKER` or set `NSH_FAST_LINKER=0`: `wild` → `mold` → `ld.lld` →
+  NSH's bundled `ld.lld` on Linux, and `lld-link.exe` on Windows (macOS leaves Xcode's `ld` untouched).
+- For generated workspace Cargo builds, `apply_rustc_cache` (`crates/nsh-cli/src/rustc_cache.rs`) wires `nsh` itself as
+  Cargo's `RUSTC_WRAPPER` (with `NSH_RUSTC_CACHE_ACTIVE=~/.nsh/cache/rustc`) when the user has not set `RUSTC_WRAPPER`
+  or `NSH_RUSTC_CACHE=0`. It caches non-primary library and proc-macro `rustc` outputs (`.rlib`, `.rmeta`, `.d`,
+  proc-macro dylibs) keyed by `rustc -vV`, normalized flags (including normalized `-C incremental` and deterministic
+  `.rmeta` extern hashes), source/dep-info file SHA-256s (normalizing `OUT_DIR`-included generated files), and
+  `# env-dep:` variables, restoring blobs via `fs::copy` (APFS copy-on-write on macOS). New projects and sibling
+  workspaces (`.nsh/rust` vs `.nsh/rust-describe`) reuse `nsh-core`, `nsh-base`, `nsh-platform-*`, and all 250+
+  dependencies without recompiling them while preserving `<app>/target`.
 
 `nsh check` does not `cargo check` nshm (only `nsh.json`'s crates outside `~/.nsh/nshms`). Not yet: a registry of TSX nshm, prebuilt
 binaries, cleaning old versions, per-target support checks and an OTA check of the shell's linked modules.
@@ -1587,11 +1635,12 @@ and terminal development hosts of its machine. The components the same on every 
 `NSH_DIST_NO_WEB` and leaves them out (the NDK has no arm64 Linux toolchain either). Each run checks that the packaged CLI makes and bundles a new app, and archives `dist/nsh` as one
 directory `nsh/` in `nsh-<platform>.tar.gz` (`.zip` on Windows) with the CLI and that machine's runtime only. The
 embedding SDKs are archives of their own (`nsh-embed-ios.zip`, `nsh-embed-android.zip`), and `nsh component pack`
-moves every other runtime into its component's archive (`nsh-android.tar.gz`, `nsh-android-symbols.tar.gz` and
+moves every other runtime into its component's archive (`nsh-android.tar.gz`, `nsh-android-link-kit.tar.gz`, `nsh-android-symbols.tar.gz` and
 `nsh-web.tar.gz` from x86_64 Linux's build, `nsh-ios-macos-arm64.tar.gz`, `nsh-ios-macos-x86_64.tar.gz`, `nsh-gpui-<platform>.tar.gz`,
 `nsh-tui-<platform>.tar.gz`), each with a `.sha256`.
 The release builds them with thin LTO over 16 codegen units (`CARGO_PROFILE_RELEASE_*` in the workflow) rather than
-the profile's fat LTO over one, which linked each executable single-threaded for up to 25 minutes; `web` keeps fat LTO.
+the profile's fat LTO over one, which linked each executable single-threaded for up to 25 minutes; `web` and Android's release library, whose link kit needs the one object it leaves
+(`cargo_lib_with_kit`), keep fat LTO.
 `xtask dist` strips the executables it copies (`copy_executable`: about a sixth of each), after the build rather
 than with the profile's `strip`, so the release builds a checkout keeps for profiling stay as they are. Asset
 names carry no version, so `releases/latest/download/<asset>` always resolves; the installers and package managers

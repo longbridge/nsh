@@ -131,8 +131,9 @@ pub(crate) struct Host {
     fps: Mutex<Option<crate::fps::Fps>>,
     #[cfg(feature = "dev")]
     pub(crate) dev: Mutex<Option<crate::dev::DevSession>>,
-    /// A test session's model of the app (`nsh test --target android`):
-    /// every batch and error goes to it.
+    /// The model of the app that test steps see: a test session's
+    /// (`nsh test --target android`) or a development session's
+    /// (`nsh test --attach`). Every batch and error goes to it.
     #[cfg(feature = "dev")]
     pub(crate) test_model: Mutex<Option<Arc<nsh_testing::agent::Model>>>,
 }
@@ -141,6 +142,12 @@ impl Host {
     /// The display's density: pixels per point.
     pub(crate) fn density(&self) -> f32 {
         self.density.get()
+    }
+
+    /// The display density as it changes during the test session.
+    #[cfg(feature = "dev")]
+    pub(crate) fn shared_density(&self) -> Density {
+        self.density.clone()
     }
 
     /// The channel with the apps this surface runs.
@@ -312,7 +319,8 @@ impl Host {
         // A new core numbers its nodes afresh.
         *self.flattener.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         let sink = Sink(self.clone(), web_generation);
-        // A test session's app: the test's storage, network and trace.
+        // A test session's app: the test's storage, network and trace (a
+        // development session's app keeps its own).
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.test_model.lock().unwrap_or_else(|e| e.into_inner()) {
             model.set_up_engine(&mut config);
@@ -832,8 +840,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         .map(|dir| std::path::PathBuf::from(String::from(dir)));
     let mut ui = UiAnimation::default();
     ui.gpu.set_view(view.clone());
+    // A library linked without shaders opens no Vulkan device to guard.
     #[cfg(feature = "shader")]
-    {
+    if nsh_engine::shader::linked() {
         let vulkan_guard =
             crate::vulkan_guard::init(&mut env, view.as_obj(), support_dir.as_deref());
         ui.shaders.set_vulkan_guard(vulkan_guard.clone());
@@ -864,7 +873,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
             webview_requests: true,
             // wgpu on Vulkan or GLES, in builds with it, until it finds no
             // GPU.
-            shaders: nsh_engine::shader::LINKED,
+            shaders: nsh_engine::shader::linked(),
             ..Environment::default()
         }),
         animation_queue: Mutex::new(VecDeque::new()),
@@ -1941,8 +1950,8 @@ fn pointer_type(kind: jint) -> nsh_core::PointerType {
 }
 
 /// A mouse event of view `id` (see `Native.mouse`): `onMouseEnter`,
-/// `onMouseMove` or `onMouseLeave`, or the `onContextMenu` of its secondary
-/// button or of the keyboard.
+/// `onMouseMove` or `onMouseLeave`, the `onFileDragOver` of files dragged over
+/// it, or the `onContextMenu` of its secondary button or of the keyboard.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 extern "system" fn Java_com_longbridge_nsh_Native_mouse(
@@ -1967,6 +1976,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_mouse(
                 | EventKind::MouseMove
                 | EventKind::MouseLeave
                 | EventKind::ContextMenu
+                | EventKind::FileDragOver
         )
     }) else {
         return;
@@ -2156,7 +2166,7 @@ const TOUCH_STRIDE: usize = 10;
 
 /// Doubles per merged sample in `Native.touch`'s `samples`: the finger's
 /// index, pageX, pageY, pressure, tiltX, tiltY, time (uptime ms, the clock
-/// of the event's `time`).
+/// of the event's `time`), and with `placed` locationX and locationY.
 const SAMPLE_STRIDE: usize = 7;
 
 /// Touches for the JS responder system (see `Native.touch`).
@@ -2173,6 +2183,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
     paths: jni::objects::JIntArray<'_>,
     coords: JFloatArray<'_>,
     samples: jni::objects::JDoubleArray<'_>,
+    placed: jni::sys::jboolean,
     changed: jni::objects::JBooleanArray<'_>,
     time: jlong,
     activated: jint,
@@ -2196,10 +2207,11 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
     let n = ids.len();
     let mut c = vec![0.0; n * TOUCH_STRIDE];
     let mut flags = vec![0u8; n];
+    let stride = SAMPLE_STRIDE + if placed != 0 { 2 } else { 0 };
     let mut merged = vec![0.0; env.get_array_length(&samples).unwrap_or(0).max(0) as usize];
     if targets.len() != n
         || path_lengths.len() != n
-        || !merged.len().is_multiple_of(SAMPLE_STRIDE)
+        || !merged.len().is_multiple_of(stride)
         || env.get_float_array_region(&coords, 0, &mut c).is_err()
         || env
             .get_double_array_region(&samples, 0, &mut merged)
@@ -2242,7 +2254,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
             }
         })
         .collect();
-    for s in merged.as_chunks::<SAMPLE_STRIDE>().0 {
+    for s in merged.chunks_exact(stride) {
         if let Some(p) = points.get_mut(s[0] as usize) {
             p.push_coalesced(
                 point(px(s[1] as f32), px(s[2] as f32)),
@@ -2251,6 +2263,12 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
                 s[5] as f32,
                 s[6],
             );
+            // Not as far from the page's as this point's: in a scaled view the two differ.
+            if let (Some(sample), [.., x, y]) = (p.coalesced.last_mut(), s)
+                && placed != 0
+            {
+                sample.location = point(px(*x as f32), px(*y as f32));
+            }
         }
     }
     if phase == 0 {

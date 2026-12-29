@@ -190,7 +190,7 @@ The report includes local `.tsx`, `.ts`, `.jsx` and `.js` modules loaded by the 
 nsh check [ENTRY] [--tsc <TSC>] [--format <FORMAT>] [-- <TSC ARGS>...]
 ```
 
-Type checks the app. An app with Rust crates of its own (`nsh.json` `"rust"`) has each crate checked first with `cargo check --all-targets` in the crate's directory, its tests included; Cargo's errors make it exit with a non-zero code. A Rust app (`"root"`) is then checked as far as it has TypeScript: with a `tsconfig.json` (the one `nsh init --template rust` writes for `App.test.tsx`) its test files are type checked too. The TypeScript check refreshes `.nsh/types` and `.nsh/tsconfig.json`, then runs `tsc -p <app directory> --noEmit` with the app's `tsconfig.json`. It uses TypeScript 7, the native compiler, which needs no Node: the first run downloads it from the npm registry (about 9 MB), checks it against the checksum NSH records, and keeps it in NSH's cache (`~/Library/Caches/nsh` on macOS, `~/.cache/nsh` on Linux, `%LOCALAPPDATA%\nsh` on Windows, or `NSH_CACHE`). Type errors make it exit with a non-zero code. It warns when `tsconfig.json` does not extend `./.nsh/tsconfig.json`, where NSH keeps its TypeScript settings ([Project structure](./project-structure.md#tsconfigjson-and-nshtypes)). It also warns when `nsh.json` accepts a version of a Rust nshm that lacks what the app uses of it, by the [API record](./nshm.md#recording-its-api) the locked version ships.
+Type checks the app. An app with Rust crates of its own (`nsh.json` `"rust"`) has each crate checked first with `cargo check --all-targets` in the crate's directory, its tests included; Cargo's errors make it exit with a non-zero code. A Rust app (`"root"`) is then checked as far as it has TypeScript: with a `tsconfig.json` (the one `nsh init --template rust` writes for `App.test.tsx`) its test files are type checked too. The TypeScript check refreshes `.nsh/types` and `.nsh/tsconfig.json`, then runs `tsc -p <app directory> --noEmit` with the app's `tsconfig.json`. It uses TypeScript 7, the native compiler, which needs no Node: the first run downloads it from the npm registry (about 11 MB), checks it against the checksum NSH records, and keeps it in NSH's cache (`~/Library/Caches/nsh` on macOS, `~/.cache/nsh` on Linux, `%LOCALAPPDATA%\nsh` on Windows, or `NSH_CACHE`). Type errors make it exit with a non-zero code. It warns when `tsconfig.json` does not extend `./.nsh/tsconfig.json`, where NSH keeps its TypeScript settings ([Project structure](./project-structure.md#tsconfigjson-and-nshtypes)). It also warns when `nsh.json` accepts a version of a Rust nshm that lacks what the app uses of it, by the [API record](./nshm.md#recording-its-api) the locked version ships.
 
 | Flag | Description |
 |---|---|
@@ -281,7 +281,7 @@ Builds an installable app in release mode. A Rust app (`nsh.json` `"root"`) is p
 | Flag | Description |
 |---|---|
 | `--target <TARGET>` | Required. `ios`: iOS devices, a signed `.ipa` (or an unsigned `.app` without `--sign`). `ios-simulator`: an ad hoc signed `.app`. `android`: a signed `.apk`. `macos`: a signed `.app` and its update archive (an unsigned `.app` without `--sign`; `--sign -` signs it ad hoc) ([macOS](./macos.md#packaging)). `linux`: a directory `<Name>/` (the executable, `nsh/`, a `.desktop` file) and `<Name>.tar.gz` ([Linux](./linux.md#packaging)). `windows`: a directory `<Name>\` (`<Name>.exe`, `nsh\`), `<Name>.zip`, an Inno Setup script `<Name>.iss` and, with Inno Setup installed, the installer `<Name>-setup.exe` ([Windows](./windows.md#packaging)). `web`: a directory `<Name>/`, a static site (`index.html` and files named by their content) ([Web](./web.md#publish-an-app)). `tui`: a directory `<Name>/` (the terminal executable, `nsh/`) and `<Name>.tar.gz`, for this machine ([TUI](./tui.md#packaging)). Any other name packages for the platform of that name built outside NSH ([External targets](#external-targets)). |
-| `-o, --out <OUT>` | Output directory (default `.nsh/out`). |
+| `-o, --out <OUT>` | Output directory (default `.nsh/out`, a real directory inside the project: to package through a symbolic link, name it here). |
 | `--name <NAME>` | Display name. |
 | `--id <ID>` | Bundle identifier, e.g. `com.example.app`. |
 | `--app-version <VERSION>` | Version, e.g. `1.2.0`. |
@@ -388,7 +388,7 @@ Run it with a network once, and again after changing the app's crates, its nshm 
 
 ## nsh component
 
-Adds, removes or lists the runtimes installed next to an installed `nsh`: those of the platforms other than the one it runs on (`android`, `android-symbols`, `ios`, `web`, `gpui`, `tui`), and on Windows, Apple silicon Macs and Linux the linker `nsh package` uses (`windows-linker`, `macos-linker`, `linux-linker`). A command that needs one adds it itself the first time ([Installation](./installation.md#components)).
+Adds, removes or lists the runtimes installed next to an installed `nsh`: those of the platforms other than the one it runs on (`android`, `android-link-kit`, `android-symbols`, `ios`, `web`, `gpui`, `tui`), and on Windows, Apple silicon Macs and Linux the linker `nsh package` uses (`windows-linker`, `macos-linker`, `linux-linker`). A command that needs one adds it itself the first time ([Installation](./installation.md#components)).
 
 ```sh
 nsh component list

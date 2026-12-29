@@ -166,7 +166,8 @@ public final class PlainLineTest extends android.app.Instrumentation {
         }
         float[] r1 = TextLayouts.rangeRects(a, 0, length, d), r2 = TextLayouts.rangeRects(b, 0, length, d);
         if (!near(r1, r2)) return t + ": range " + Arrays.toString(r1) + ", not " + Arrays.toString(r2);
-        float[] k1 = TextBox.ink(a, TextLayouts.drawLayout(a), 1), k2 = TextBox.ink(b, TextLayouts.drawLayout(b), 1);
+        float[] k1 = TextBox.ink(a, TextLayouts.drawLayout(a), 1, box * d);
+        float[] k2 = TextBox.ink(b, TextLayouts.drawLayout(b), 1, box * d);
         if (!Arrays.equals(k1, k2)) return t + ": ink " + Arrays.toString(k1) + ", not " + Arrays.toString(k2);
         if (TextLayouts.shownLines(a) != TextLayouts.shownLines(b)) return t + ": shows " + TextLayouts.shownLines(a) + " lines";
         if (!pixels) return null;

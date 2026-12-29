@@ -7,6 +7,10 @@ import { Animated, createAnimatedValue } from "nsh";
 import { Clipboard } from "nsh";
 import { AlertDialog, createNavStack, Dialog, NavPage, NavStack } from "nsh/base";
 
+// A transparent pixel.
+const DOT =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
 type Route = { name: "home" } | { name: "detail" } | { name: "draft" };
 const nav = createNavStack<Route>([{ name: "home" }]);
 
@@ -68,6 +72,14 @@ function Home() {
         />
         <Press label="Copy" onPress={() => Clipboard.writeText("copied text")} />
         <Press label="Paste" onPress={async () => pasted.set(await Clipboard.readText())} />
+        <Press label="Copy image" onPress={() => Clipboard.writeImage(DOT)} />
+        <Press
+          label="Paste image"
+          onPress={async () => {
+            const image = (await Clipboard.hasImage()) ? await Clipboard.readImage() : null;
+            pasted.set(image ? `${image.size.width}x${image.size.height}` : "no image");
+          }}
+        />
         <Press label="Move" onPress={() => Animated.timing(x, { toValue: 100, duration: 300 }).start(() => moved.set("done"))} />
         <Press
           label="Measure"

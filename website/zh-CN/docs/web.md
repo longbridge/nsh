@@ -201,7 +201,7 @@ polyfill，现代浏览器因此不必多下载任何内容。
 
 ### 运行时大小
 
-打包时为每个应用链接一个专属的 `nsh.<digest>.wasm`：其中包含引擎，以及应用首屏导入的 `nsh/base` 组件、标准模块和着色器。应用其他页面导入的部分在首屏显示后于后台下载。应用的 crate [在 Rust 中调用浏览器 API](#在-rust-中使用浏览器-api) 时，它的 `nsh.<digest>.wasm` 包含整个运行时以及它自己的 crate。以下数据由 `nsh package --target web` 实测（MB 按 10^6 字节计）：
+打包时为每个应用链接一个专属的 `nsh.<digest>.wasm`：其中包含引擎，以及应用首屏导入的 `nsh/base` 组件、标准模块和着色器。应用其他页面导入的部分在首屏显示后于后台下载。应用的 crate [在 Rust 中调用浏览器 API](#在-rust-中使用浏览器-api) 时，它的运行时以同样的方式裁剪和拆分，并包含这些 crate。以下数据由 `nsh package --target web` 实测（MB 按 10^6 字节计）：
 
 | 应用 | 用到的功能 | `nsh.<digest>.wasm` | gzip | Brotli |
 |---|---|---|---|---|
@@ -482,6 +482,37 @@ export async function createHost(player) {
 - **重定向**由浏览器跟随。不应跟随重定向的请求遇到重定向时会失败：`redirect: "manual"` 和 `"error"`，以及能力声明限制了 `network` 的应用发出的请求（NSH 要逐跳检查，而浏览器在跟随之前不会透露重定向的目标）。
 - 作为 `ReadableStream` 的**请求体**会先收齐再一次发出；响应体则随到随读，以流的形式交给应用。
 
+## Web Worker
+
+TSX 代码可以启动浏览器自带的 `Worker`，例如用来运行以 OPFS 存储的 SQLite。`nsh` 不构建 worker：用
+`new URL("./worker.ts", import.meta.url)` 指向的 worker 不会出现在发布的站点里，构建时会给出警告。先用任意打包工具把
+worker 打包成一个 JavaScript 文件：
+
+```sh
+bun build worker.ts --target browser --outfile gen/worker.js
+```
+
+再用 [`?url`](./images-and-assets.md#其他资源) 导入这个文件，它就会随应用发布。浏览器不能从 `asset:/` URL 启动 worker，所以要先读出文件内容，再用 `blob:` URL 启动：
+
+```tsx
+import workerUrl from "./gen/worker.js?url";
+
+declare const Worker: any; // 浏览器的全局对象，NSH 的类型声明里没有
+
+async function startWorker() {
+  const code = await (await fetch(workerUrl)).text();
+  const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+  return new Worker(url, { type: "module" });
+}
+```
+
+- 只有浏览器有 `Worker`。应用还要在其他平台运行时，先判断 `platform.os === "web"`。
+- 页面使用[严格的内容安全策略](#在严格的内容安全策略下运行)时，需要加上 `worker-src 'self' blob:`。
+- worker 读不了应用的 `asset:/` URL；从 `blob:` URL 启动的 worker 里，相对 URL 也不可用。它需要应用里的文件（例如 `.wasm`）时，先在应用里 `fetch`，再把内容用 `postMessage` 传给它。
+- worker 的源码放在应用目录里时，`nsh check` 也会检查它。它用到的全局对象同样需要声明（`declare const self: any;`）。
+
+如果 worker 文件由你自己的服务器提供，直接写它在服务器上的路径：`new Worker("/worker.js")`。
+
 ## 拆分 bundle
 
 Web 应用不必在第一个界面出现之前下载全部代码。Rust 应用按组件拆分（[Rust 应用](#rust-应用)）。`nsh package --target web` 以拆分方式发布 TSX 应用：每个 chunk 写成 `<name>.<digest>.js`，由页面把 chunk 映射到这些文件。要自己拆分 bundle，可以用 `nsh build --split`，它把 `import()` 加载的模块放进各自的 chunk，放在 `bundle.js` 旁边：
@@ -590,7 +621,7 @@ fn show_title(title: &str) {
 
 下列内容由浏览器决定，Web 后端遵循它：
 
-- **其他网站的 Web 视图**：`WebView` 是一个 `<iframe>`。内联 HTML（`html`）功能完整：`onMessage`、`postMessage`、`injectJavaScript`、注入脚本和加载事件都可用（它在独立的源中运行，与所在页面隔离）。其他网站的页面只有 `postMessage` 和加载事件，事件中的 URL 是传入的那个：浏览器不向外层页面透露它的导航、标题、历史和错误，`userAgent` 也无法设置。
+- **其他网站的 Web 视图**：`WebView` 是一个 `<iframe>`。内联 HTML（`html`）功能完整：`onMessage`、`postMessage`、`injectJavaScript`、注入脚本和加载事件都可用（它在独立的源中运行，与所在页面隔离）。应用发出的消息会保留到 HTML 加载完（最多最近 1,000 条），并且只送到这份 HTML，不会送到它跳转去的其他网站。其他网站的页面只有 `postMessage` 和加载事件，事件中的 URL 是传入的那个：浏览器不向外层页面透露它的导航、标题、历史和错误，`userAgent` 也无法设置。
 - **自动播放的有声视频**：`Video` 是一个 `<video>`，支持全部属性和事件，但浏览器只在用户操作之后才允许有声视频开始播放（静音视频可以自动播放）。
 - **原生组件**：页面用 `player.registerComponent` 按名称注册（见[在网页上注册](./native-components.md#在网页上注册javascript)）；没有注册的名称视图保持为空，并在控制台给出警告。
 - **平台服务**：读取剪贴板（`Clipboard.readText`，`hasText` 也一样）需要安全上下文（HTTPS），并可能询问用户。图片不报告 `onProgress`。

@@ -650,6 +650,26 @@ pub fn set_compile(compile: Compile) {
     COMPILE.with(|c| c.set(Some(compile)));
 }
 
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "shader",
+    feature = "shader-gate"
+))]
+static NATIVE_COMPILE: std::sync::OnceLock<Compile> = std::sync::OnceLock::new();
+
+/// Installs the native shader compiler for Link Kit builds (`shader-gate`),
+/// keeping `naga` behind the `nsh_feature_shader` gate so apps without shaders
+/// dead-strip the compiler at link time.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "shader",
+    feature = "shader-gate"
+))]
+#[doc(hidden)]
+pub fn install_compile(compile: Compile) {
+    let _ = NATIVE_COMPILE.set(compile);
+}
+
 /// Compiles `source` with this module's compiler, if it has one.
 pub(crate) fn compile_source(source: &str) -> Result<Shader, ShaderError> {
     #[cfg(target_arch = "wasm32")]
@@ -663,7 +683,23 @@ pub(crate) fn compile_source(source: &str) -> Result<Shader, ShaderError> {
             )),
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        feature = "shader",
+        feature = "shader-gate"
+    ))]
+    {
+        match NATIVE_COMPILE.get() {
+            Some(compile) => compile(source),
+            None => Err(ShaderError::new(
+                "this build has no shader compiler (the NSH platform crate's feature `shader` is off)",
+            )),
+        }
+    }
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(all(feature = "shader", feature = "shader-gate"))
+    ))]
     Shader::compile(source)
 }
 

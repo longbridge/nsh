@@ -148,6 +148,12 @@ pub(crate) struct ViewState {
     pub(crate) id: NodeId,
     /// What it is.
     pub(crate) kind: ViewKind,
+    /// Which way it is laid out, where it says so (`MountItem::Directions`;
+    /// the root view: `MountItem::LayoutDirection`):
+    /// Tab goes by it ([`crate::key_focus::directed`]).
+    pub(crate) right_to_left: Option<bool>,
+    /// Its children go from the left all the same (`MountItem::Directions`).
+    pub(crate) from_left: bool,
     /// Frame in the parent (points).
     pub(crate) frame: Bounds<Points>,
     /// Visual style.
@@ -202,6 +208,8 @@ impl ViewState {
         ViewState {
             id,
             kind,
+            right_to_left: None,
+            from_left: false,
             frame: Bounds::default(),
             style: Box::default(),
             anim: AnimValues::default(),
@@ -279,14 +287,13 @@ impl ViewState {
     /// node: GTK damages the bounds of the nodes that differ between frames
     /// and of the subtrees that moved, and this node is in both whenever
     /// the text is (`phase` flips in the first snapshot after a
-    /// [`NshView::changed`]). Glyphs in a tight line and underlines reach
-    /// past the frame by `above` and `below`, a text's shadow by `shadow`
-    /// ([`crate::text::shadow_overflow`]).
+    /// [`NshView::changed`]). The glyphs stay in `content`, their shadow
+    /// reaches past it by `shadow` ([`crate::text::shadow_overflow`]).
     fn draw_overhang(
         &self,
         snapshot: &gtk::Snapshot,
         phase: bool,
-        (above, below): (f32, f32),
+        content: crate::text::Edges,
         shadow: Option<[f32; 4]>,
     ) {
         if self.text.is_none() && self.input.is_none() {
@@ -294,15 +301,15 @@ impl ViewState {
         }
         // Any change of its bounds damages the old and the new ones.
         let m = TEXT_OVERHANG + if phase { 1.0 / 64.0 } else { 0.0 };
-        let [top, right, bottom, left] = shadow.unwrap_or_default();
+        let [mut left, mut top, mut right, mut bottom] = content;
+        if let Some([above, after, below, before]) = shadow {
+            (left, top) = (left - before, top - above);
+            (right, bottom) = (right + after, bottom + below);
+        }
+        let (width, height) = (right - left + 2.0 * m, bottom - top + 2.0 * m);
         snapshot.append_color(
             &gtk::gdk::RGBA::TRANSPARENT,
-            &graphene::Rect::new(
-                -m - left,
-                -m - above - top,
-                self.frame.size.width.0 + 2.0 * m + left + right,
-                self.frame.size.height.0 + 2.0 * m + above + below + top + bottom,
-            ),
+            &graphene::Rect::new(left - m, top - m, width, height),
         );
     }
 
@@ -394,8 +401,7 @@ impl ViewState {
     /// Extra points this view's own text and its shadow, outset shadows,
     /// outline or filters may paint outside its frame.
     fn outer_paint_margin(&self) -> f32 {
-        let (above, below) = crate::text::vertical_overflow(self);
-        let mut m = TEXT_OVERHANG.max(above).max(below);
+        let mut m = TEXT_OVERHANG.max(crate::text::most_overflow(self));
         if self.style.outline.is_visible() {
             m = m.max(
                 (self.style.outline.offset + self.style.outline.width)
@@ -874,14 +880,17 @@ mod imp {
             if !crate::shader::tracing() {
                 self.damage.set((phase, false));
             }
-            let (above, below) = crate::text::vertical_overflow(&state);
+            // Glyphs in a tight line, underlines and icons may reach past it.
+            let (above, below, beside) = crate::text::overflow(&state);
+            let (width, height) = (state.frame.size.width.0, state.frame.size.height.0);
+            let content = [-beside, -above, width + beside, height + below];
             let clip = state.clips();
             let shadow = if clip {
                 None
             } else {
                 crate::text::shadow_overflow(&state)
             };
-            state.draw_overhang(snapshot, phase, (above, below), shadow);
+            state.draw_overhang(snapshot, phase, content, shadow);
             let soft = crate::decor::soft_shadows(obj.upcast_ref(), &state);
             crate::decor::draw_background(snapshot, &state, soft, obj.upcast_ref());
             // A continuous-cornered clip is drawn in pieces from a node of
@@ -901,18 +910,14 @@ mod imp {
             // The view's own content stays inside it, as a UIKit view's
             // drawing stays in its backing store: a cell the core has not
             // placed yet (no frame) draws nothing.
-            let cut = (!clip).then(|| {
-                // Glyphs in a tight line and underlines may reach past it.
-                let size = state.frame.size;
-                [0.0, -above, size.width.0, size.height.0 + below]
-            });
-            if let Some([left, top, right, bottom]) = cut {
+            if !clip {
+                let [left, top, right, bottom] = content;
                 snapshot.push_clip(&graphene::Rect::new(left, top, right - left, bottom - top));
             }
             crate::shader::draw(snapshot, &state);
             crate::gpu::draw(snapshot, &state);
             crate::decor::draw_text_background(snapshot, &state);
-            crate::text::draw(snapshot, &state, cut.filter(|_| shadow.is_some()));
+            crate::text::draw(snapshot, &state, shadow.map(|_| content));
             // The surface's own scale, fractional ones included.
             let scale = inherited_scale(&obj, self.resized.borrow().is_some()) as f64;
             crate::image::draw(snapshot, &state, scale as f32);
@@ -932,14 +937,7 @@ mod imp {
                 && draw_extra.is_none()
                 && !state.has_spatial_filter()
             {
-                let own_clip = state.clips().then(|| {
-                    ClipRect::new(
-                        0.0,
-                        0.0,
-                        state.frame.size.width.0,
-                        state.frame.size.height.0,
-                    )
-                });
+                let own_clip = clip.then(|| ClipRect::new(0.0, 0.0, width, height));
                 let (prev, pushed_ancestor) = CLIP.with(|c| {
                     let mut stack = c.borrow_mut();
                     let prev = stack.current;
@@ -1051,13 +1049,14 @@ mod imp {
             }
             match crate::native::traverse(&view, direction) {
                 crate::native::Traversal::Default => {}
-                crate::native::Traversal::Within => return self.parent_focus(direction),
+                crate::native::Traversal::Within => {
+                    return crate::key_focus::directed(&view, direction, &|| {
+                        self.parent_focus(direction)
+                    });
+                }
                 crate::native::Traversal::Done(moved) => return moved,
             }
-            crate::key_focus::offer(&view);
-            let moved = self.parent_focus(direction);
-            crate::key_focus::offered(&view);
-            moved
+            crate::key_focus::traverse(&view, direction, || self.parent_focus(direction))
         }
 
         fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
@@ -1113,12 +1112,20 @@ mod imp {
                     // its last vertical measure, and an input's was taken
                     // before GTK applied its style sheet's font.
                     widget.measure(gtk::Orientation::Vertical, -1);
-                    widget.allocate(
-                        rect.size.width.0.ceil().max(0.0) as i32,
-                        rect.size.height.0.ceil().max(0.0) as i32,
-                        -1,
-                        Some(t),
-                    );
+                    let height = rect.size.height.0.ceil().max(0.0) as i32;
+                    let width = rect.size.width.0.ceil().max(0.0) as i32;
+                    let allocate = || widget.allocate(width, height, -1, Some(t));
+                    // An input's scrolled text; its hidden placeholder has no
+                    // height to compare.
+                    if widget.height() == height || !widget.is::<gtk::ScrolledWindow>() {
+                        allocate();
+                        continue;
+                    }
+                    let input = self.state.borrow().input.clone();
+                    match input {
+                        Some(input) => crate::text_input::allocate(&input, &widget, allocate),
+                        None => allocate(),
+                    }
                     continue;
                 }
                 // Popovers (context menus) size and place themselves, on
@@ -1337,6 +1344,7 @@ impl NshView {
                 return entry.order.as_ref().map(f);
             }
         }
+        let from_right = self.state().props.right_to_left;
         let mut kids = Vec::new();
         let mut child = self.first_child();
         let mut all_views = true;
@@ -1346,7 +1354,16 @@ impl NshView {
                 all_views = false;
                 break;
             };
-            let origin = view.state().frame.origin;
+            let origin = {
+                let frame = &view.state().frame;
+                if from_right {
+                    // The sum is rounded: `reading_order`.
+                    let right = frame.right().0 + 196_608.0;
+                    point(Points(-right), frame.origin.y)
+                } else {
+                    frame.origin
+                }
+            };
             kids.push((origin, widget));
         }
         let order = if all_views {
@@ -1391,7 +1408,8 @@ impl NshView {
     /// that is not the tree's: a scroll view's, and a list's in its parent's
     /// viewport (`ViewProps::screen_order`), as they are on screen, along
     /// its axis, then across it ([`nsh_core::scroll::reading_order`]: a
-    /// list's recycled cells are not in their rows' order); `None` for any
+    /// list's recycled cells are not in their rows' order), from the right
+    /// where it is laid out so (`ViewProps::right_to_left`); `None` for any
     /// other view, or one holding a widget that is not a view.
     #[allow(dead_code)]
     pub(crate) fn reading_children(&self) -> Option<Vec<gtk::Widget>> {
@@ -1892,6 +1910,45 @@ mod tests {
                 };
                 assert_eq!(read(&list), expected, "{kind:?} {screen_order:?}");
             }
+        });
+    }
+
+    /// A horizontal scroll view laid out right to left
+    /// (`ViewProps::right_to_left`) is read from its right, by the right
+    /// edges of its children, and again from its left as its direction
+    /// changes.
+    #[test]
+    fn a_right_to_left_scroll_view_is_read_from_its_right() {
+        crate::gtk_test::run(|| {
+            let read = |view: &NshView| {
+                let mut ids = Vec::new();
+                let mut at = view.first_accessible_child();
+                while let Some(next) = at {
+                    let cell = next.downcast::<NshView>().expect("a view");
+                    ids.push(cell.id());
+                    at = cell.next_accessible_sibling();
+                }
+                ids
+            };
+            let row = NshView::new(2, ViewKind::Scroll);
+            row.state_mut().scroll.as_mut().unwrap().horizontal = true;
+            // The first two are one above the other: their right edges are
+            // the same but for rounding.
+            for (id, x, y, w) in [
+                (4, 220.33333, 0.0, 79.66668),
+                (6, 200.66667, 40.0, 99.333336),
+                (8, 100.0, 0.0, 60.0),
+                (10, 80.0, 40.0, 40.0),
+            ] {
+                let cell = NshView::new(id, ViewKind::View);
+                cell.state_mut().frame = bounds(point(px(x), px(y)), size(px(w), px(40.0)));
+                cell.insert_before(&row, None::<&gtk::Widget>);
+            }
+            assert_eq!(read(&row), [10, 8, 6, 4]);
+            row.state_mut().props.right_to_left = true;
+            assert_eq!(read(&row), [4, 6, 8, 10]);
+            row.state_mut().props.right_to_left = false;
+            assert_eq!(read(&row), [10, 8, 6, 4]);
         });
     }
 

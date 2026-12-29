@@ -325,6 +325,27 @@ fn prebuilt_android(dev: bool, abis: &[String], dex_only: bool) -> anyhow::Resul
     android_existing(built, dev)
 }
 
+/// The link kits of the prebuilt Android runtime `prebuilt`, one directory
+/// per ABI ([`crate::runner_link`]), added when the distribution has none
+/// yet; `None` for a runtime made without them.
+pub(crate) fn android_link_kits(prebuilt: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let kits = prebuilt.join("link");
+    let distribution = match env::var_os("NSH_RUNTIME") {
+        Some(_) => None,
+        None => crate::component::distribution_of(prebuilt),
+    };
+    if let Some(root) = distribution
+        && !(kits.is_dir() && distribution_current("android-link-kit"))
+    {
+        // No download of what this machine could not link.
+        if !crate::runner_link::links_android() {
+            bail!("this machine has no linker for Android: install the NDK or Rust");
+        }
+        crate::component::ensure_optional(&root, "android-link-kit", &kits)?;
+    }
+    Ok(kits.is_dir().then_some(kits))
+}
+
 fn android_existing(dir: PathBuf, dev: bool) -> anyhow::Result<PathBuf> {
     if dir.join("classes.dex").exists() {
         return Ok(dir);
@@ -621,6 +642,20 @@ pub(crate) fn test_host(platform: Platform) -> anyhow::Result<PathBuf> {
 
 pub(crate) fn file(platform: Platform, runner: bool) -> anyhow::Result<PathBuf> {
     file_for(platform, runner, platform.triple())
+}
+
+/// An installed prebuilt runner binary for `platform` (from `NSH_RUNTIME` or
+/// this distribution's `runtime/`), without triggering a Cargo build.
+pub(crate) fn prebuilt_file(platform: Platform, runner: bool) -> Option<PathBuf> {
+    let file_name = platform.file_name(runner, platform.triple());
+    if let Some(root) = env::var_os("NSH_RUNTIME") {
+        let path = PathBuf::from(root).join(platform.dir()).join(&file_name);
+        return path.exists().then_some(path);
+    }
+    let exe = cli_exe().ok()?;
+    let bin = exe.parent()?;
+    let dist = bin.join("../runtime").join(platform.dir()).join(&file_name);
+    (dist.exists() && platform.component().is_none_or(distribution_current)).then_some(dist)
 }
 
 /// [`file`] built for `triple` (`None`: this machine) instead of the

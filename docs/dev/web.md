@@ -116,6 +116,11 @@ runs within a case reuse its Player. Request gates and explicit fixture events c
 than fixed delays. Assertions cover public promise outcomes, cleanup and a usable replacement, independently
 of garbage-collection timing or whether a detached realm resumes its JavaScript continuation.
 
+The suite also imports every module whole and looks for each name of `crates/nsh-platform-web/tests/native-exports.txt`,
+what the modules export on the native hosts: a name the browser runtime does not serve is `undefined` in a published
+app, which stops at its first use. A test of `nsh-js` keeps that list, so an export added there fails it until the
+name is listed, and fails here until the browser runtime serves it.
+
 Chromium's `--suite interaction` checks every state style (`hoverStyle` / `activeStyle` under real mouse input,
 `focusStyle` / `focusWithinStyle` under Tab), a list's `contentClass`, a scroll view's `contentStyle` /
 `contentClass` (children inserted before and after its content container is made), platform props and tooltips.
@@ -1029,9 +1034,14 @@ browsers' touches into what phones report:
   `.nsh-bar` at the view's top left (it stays put as the content scrolls, in step with the compositor) shows while
   the view scrolls or the mouse reaches its draggable thumb and fades 700 ms after.   The thumb runs along the part of the view the scroll views and clips around it leave in sight, so a horizontal
   scroll view taller than the vertical one it is in (an `Editor`'s lines) keeps its bar at the bottom of the
-  viewport; unnested views skip ancestor layout reads (`_clips` tracked on style/create), and nested updates walk
-  only live scroll views (`scrolls`) with reads batched before writes. A built-in bar is translated to that same
-  visible part.
+  viewport. `barVisible` finds that part without reading layout: it adds up the core's frames, the offsets scrolled to
+  and the transforms the app gives. Each counts at the value it goes to; what a transition, a page push or a dialog's
+  zoom shows on the way does not, so a bar placed meanwhile is on its edge once the motion ends. A built-in bar is
+  translated to that same part: at each step of a scroll around it, at the end of a batch that changed the frame, the
+  transform or the clipping of its scroll view or of a view around it (`placeBuiltInBars`), and for a bound transform,
+  which is written each frame, once it has stopped (`settleBars`). A view around bars knows which ones (`_overBar`, up
+  to `BARS_NAMED`), so a row that moves places its own; only around more are the scroll views with a bar walked
+  (`barred`).
   Hovering content leaves its visibility and fade timer unchanged. Views along one axis with `scrollbar`, and
   horizontal ones always, have one. A mouse press within 12 px of the edge on the thumb, faded or not, drags it
   (`grabBar`: `onScrollDragStart` / `EndDrag`, snapping off while it is held, a snapping view then settles on the
@@ -1144,7 +1154,10 @@ browsers' touches into what phones report:
   transferred MessagePort. Install this host before loading the player. The last layer's removal, stop,
   navigation or frame removal releases the host's size, focus, inert state and scroll lock. The host gives the
   iframe the focus only when it does not have it: in Chrome, `focus()` on an iframe of another origin that has it
-  already takes it from the view inside, such as the alert's button (`click-browser.test.mjs`). A host that
+  already takes it from the view inside, such as the alert's button (`click-browser.test.mjs`). Lifting the iframe
+  and putting it back also stops Chrome drawing its page for a moment, and a page of another origin that lays out just
+  then loses its focus: the player gives it back, unheard by the app, once the page is
+  drawn (`keepUndrawnFocus`). A host that
   itself crosses another origin needs that outer embedder's cooperation; it cannot bypass that boundary.
   `Sheet` uses a web modal root around its existing overlays, with its own animation and close lifecycle.
   The documentation player enables viewport dialogs, so the website's iframe demos use this path.
@@ -1198,7 +1211,14 @@ browsers' touches into what phones report:
   is under it. Escape stays with it until it is gone.
   Entries carry the page load's id (`nshSession`): a reload keeps the earlier load's entries,
   which going back passes over (`history.back()` again) as if the app had been left from its first page. A reload, or a
-  return to the site from another document, keeps the browser's forward history. In an
+  return to the site from another document, keeps the browser's forward history: the first pages the app shows take the
+  earlier entries over (`takeEarlierEntries`). When they are fewer than the entry had (a dialog that does not open
+  again), or the app sets its root's address before it pushes its pages, the player goes back to the entry as deep as
+  what is shown, with the address shown, instead of leaving the earlier ones under new ones (`syncHistory`); pages that
+  come before it lands wait for it (`leavingEarlier`). A root alone at the entry's own address (a wide layout) keeps
+  the entry. Pages that come over it later take the earlier entries when they set an address, or when the root's entry
+  among them has the address shown (`earlierRootHere`, by the Navigation API; without it they get new entries). A press
+  or key before the pages show makes them a navigation of the user's, with new entries. In an
   iframe (the website's demos) the app pushes nothing: each entry would be one of the embedding page's history.
   Only shown stacks count, for the entries and for what going back acts on (`stackShown`: in the tree, visible, and
   laid out with a size, since `display: none`, a tab not selected, is laid out by the core at zero size, which
@@ -1356,8 +1376,8 @@ list isolates that z-index (`nsh-sticky`): as natively, a sticky cell never cove
 bar the content scrolls under. The next sticky cell's track starts where it pushes the cell out, the last one's ends
 with the content, and a cell no longer sticky goes back to its frame (a cell with the focus in it keeps it both ways:
 `placeFocused`, which also puts the offsets back where Chromium's `moveBefore` scrolled to the focus). A `bottom` / `right` sticky cell's track instead
-runs from its containing block's start to its place, led by a spacer to that place, and the cell sticks with
-`bottom` / `right`; its range travels backwards (`placeTrack`). Entering a track cancels any frame
+runs from its containing block's start to its place, the cell rests at its end (`nsh-track-bottom`, `nsh-track-right`)
+and sticks with `bottom` / `right`; its range travels backwards (`placeTrack`). Entering a track cancels any frame
 animation already running on the cell, so its content coordinates cannot override the sticky insets. The cells of a
 list in the scroll view's viewport (`viewport="parent"`) are in that list: their tracks go there, the list isolates
 their z-index, and their insets add where the list is in the scroll view's content (`trackOrigin`, the frames
@@ -1445,8 +1465,10 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
 - **Web views** are `<iframe>`s. HTML loads as `srcdoc` in a sandbox without `allow-same-origin` (an origin of its
   own: it cannot reach the player's page), after a bridge script (`webBridge`): the first message from the player
   carrying a random token hands it a `MessageChannel` port, over which `window.nsh.postMessage` reaches
-  `onMessage` and `injectJavaScript` and `goBack` / `goForward` run; the page's own `message` listeners never see that
-  message. The injected scripts are `<script>`s at the start and end (after a doctype). A source that comes before
+  `onMessage` and the ref's `postMessage` the page (the bridge dispatches it as a `message` event, whose `isTrusted` is `false` as on the native backends), and
+  `injectJavaScript` and `goBack` / `goForward` run; the page's own `message` listeners never see that
+  message. The frame may show another site's page by the time the app posts: only the HTML's bridge sends the token
+  back, and until it does what the app sends is kept (the last 1000), also from before the HTML has loaded. The injected scripts are `<script>`s at the start and end (after a doctype). A source that comes before
   a first page has loaded gets a new `<iframe>` over the last one, which goes as the new page comes in (`op_web`):
   Chrome drops a navigation that starts as the first page commits in a process of its own, and that page stays.
   A URL loads as it is, keeping

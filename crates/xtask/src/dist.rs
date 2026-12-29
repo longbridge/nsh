@@ -18,6 +18,7 @@
 //! dist/nsh/runtime/tui/nsh-tui-host[.exe]                     development host (the terminal, `nsh run --target tui`)
 //! dist/nsh/runtime/android/{release,dev}/                      classes.dex, lib/<abi>/libnsh.so (stripped),
 //!                                                              symbols/<abi>/libnsh.so (with symbols)
+//! dist/nsh/runtime/android/release/link/<abi>/                 the release library's link kit
 //! dist/nsh/runtime/web/{nsh-browser.wasm,nsh-dev.wasm,nsh.js,browser/}  the web runtimes (published apps' to link from, the dev host's)
 //! dist/nsh/runtime/web/nsh-syntaxes.bin                       the syntaxes they fetch to highlight code
 //! dist/nsh/embed/ios/{NativeShell,NativeShellDev}.xcframework  embedding in iOS apps
@@ -100,7 +101,7 @@ pub(crate) fn dist() -> anyhow::Result<()> {
     )?;
 
     if WITH_IOS {
-        ios_runtimes(&release, &out)?;
+        ios_runtimes(&root, &release, &out)?;
     }
     if cfg!(target_os = "macos") {
         let package = "nsh-macos-host";
@@ -260,7 +261,7 @@ pub(crate) fn dist() -> anyhow::Result<()> {
         .into_iter()
         .filter(|_| android)
     {
-        let built = android::build(true, dev, &abis, false, None)?;
+        let built = android::build(true, dev, &abis, false, !dev, None)?;
         let dest = out.join("runtime/android").join(name);
         copy(&built.join("classes.dex"), &dest.join("classes.dex"))?;
         for abi in &abis {
@@ -270,6 +271,10 @@ pub(crate) fn dist() -> anyhow::Result<()> {
                     &dest.join(dir).join(abi).join("libnsh.so"),
                 )?;
             }
+        }
+        if !dev {
+            // What `nsh package` links an app's own library from.
+            copy_dir(&built.join("link"), &dest.join("link"))?;
         }
         let aar = out
             .join("embed/android")
@@ -447,29 +452,67 @@ fn web_runtimes(root: &Path, out: &Path, release: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The iOS runtimes: release runners, development hosts.
-fn ios_runtimes(release: &Path, out: &Path) -> anyhow::Result<()> {
+/// The iOS runtimes: release runners (with link kits on Apple silicon,
+/// reusing `macos-linker`), and development hosts.
+fn ios_runtimes(root: &Path, release: &Path, out: &Path) -> anyhow::Result<()> {
     let release_runners: &[(&str, &str)] = if WITH_IOS_DEVICES {
         &[(IOS, "iphoneos"), (IOS_SIM, "iphonesimulator")]
     } else {
         &[(IOS_SIM, "iphonesimulator")]
     };
     for &(triple, dir) in release_runners {
+        let package = "nsh-ios-app";
+        let what = format!("the release runner for {triple}");
+        let built = release.join(triple).join("release");
+        let runner = built.join(package);
+        let runtime = out.join("runtime/ios").join(dir);
+        if !cfg!(target_arch = "aarch64") {
+            cargo(
+                &["build", "--release", "-p", package, "--target", triple],
+                &what,
+            )?;
+            copy_executable(&runner, &runtime.join(package))?;
+            continue;
+        }
+        let link_args = built.join("nsh-ios-app.link-args.txt");
+        remove(&runner)?;
+        remove(&link_args)?;
+        let print = format!("link-args={}", link_args.display());
         cargo(
             &[
-                "build",
+                "rustc",
                 "--release",
                 "-p",
-                "nsh-ios-app",
+                package,
+                "--bin",
+                package,
                 "--target",
                 triple,
+                "--features",
+                "link-gates",
+                "--config",
+                "profile.release.lto=\"fat\"",
+                "--config",
+                "profile.release.codegen-units=1",
+                "--",
+                "-C",
+                "save-temps",
+                "--print",
+                &print,
             ],
-            &format!("the release runner for {triple}"),
+            &what,
         )?;
-        copy_executable(
-            &release.join(triple).join("release/nsh-ios-app"),
-            &out.join("runtime/ios").join(dir).join("nsh-ios-app"),
+        copy_executable(&runner, &runtime.join(package))?;
+        let kit = runtime.join("nsh-ios-app.link");
+        let step = term::Step::start(format!("making the {dir} runner's link kit"));
+        term::run(
+            Command::new("node")
+                .arg(root.join("crates/nsh-macos-app/script/link-kit.js"))
+                .arg(&link_args)
+                .arg(&runner)
+                .arg(&kit),
         )?;
+        step.done(format!("made the {dir} runner's link kit"));
     }
     let hosts: &[(&str, &str)] = if WITH_IOS_DEVICES {
         // The device's: `nsh run`/`nsh test --target ios --device <paired>`.
@@ -565,6 +608,8 @@ fn windows_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result
             package,
             "--target",
             WINDOWS_GNULLVM,
+            "--features",
+            "link-gates",
             "--config",
             "profile.release.lto=\"fat\"",
             "--config",
@@ -627,6 +672,8 @@ fn macos_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result<(
             package,
             "--bin",
             package,
+            "--features",
+            "link-gates",
             "--config",
             "profile.release.lto=\"fat\"",
             "--config",
@@ -708,6 +755,8 @@ fn linux_runner(root: &Path, release: &Path, runtime: &Path, webkit: bool) -> an
     let mut args = vec!["rustc", "--release", "-p", package, "--bin", package];
     args.extend(&features);
     args.extend([
+        "--features",
+        "link-gates",
         "--config",
         "profile.release.lto=\"fat\"",
         "--config",
@@ -961,6 +1010,20 @@ pub(crate) fn copy(from: &Path, to: &Path) -> anyhow::Result<()> {
         fs::create_dir_all(dir)?;
     }
     fs::copy(from, to).with_context(|| format!("copy {} -> {}", from.display(), to.display()))?;
+    Ok(())
+}
+
+/// Copies the files under `from` to `to`.
+fn copy_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
+    for entry in fs::read_dir(from).with_context(|| format!("read {}", from.display()))? {
+        let entry = entry?;
+        let dest = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &dest)?;
+        } else {
+            copy(&entry.path(), &dest)?;
+        }
+    }
     Ok(())
 }
 
