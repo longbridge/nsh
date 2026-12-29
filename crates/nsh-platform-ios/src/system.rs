@@ -459,7 +459,7 @@ struct Asker {
 
 impl Asked {
     /// What an app of the view asked for that still applies to it.
-    fn left(&self) -> Left {
+    pub(crate) fn left(&self) -> Left {
         let asker = Rc::as_ptr(&self.0);
         Left {
             status_bar: has_asked(&STATUS_BAR, asker),
