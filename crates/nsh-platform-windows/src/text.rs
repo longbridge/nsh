@@ -1155,6 +1155,44 @@ pub(crate) struct ResolvedFamily {
 }
 
 impl ResolvedFamily {
+    /// Whether the family RichEdit draws with has Chinese, Japanese or Korean
+    /// glyphs in its regular face, or cannot be found. Looked up once per
+    /// family and set of registered fonts.
+    pub(crate) fn has_cjk(&self) -> bool {
+        thread_local! {
+            static KNOWN: RefCell<(u64, Vec<(String, bool)>)> = const { RefCell::new((0, Vec::new())) };
+        }
+        let generation = font_generation();
+        KNOWN.with_borrow_mut(|(seen, known)| {
+            if *seen != generation {
+                known.clear();
+                *seen = generation;
+            }
+            if let Some((_, cjk)) = known.iter().find(|(name, _)| *name == self.gdi_name) {
+                return *cjk;
+            }
+            let font = if self.gdi_custom {
+                let name = self.name.to_string_lossy();
+                self.collection
+                    .as_ref()
+                    .and_then(|c| find_matching_font(c, &name, 400, false))
+            } else {
+                let mut system = None;
+                // SAFETY: a COM call with a local out value.
+                let _ = unsafe { crate::gfx::dwrite().GetSystemFontCollection(&mut system, false) };
+                system.and_then(|c| find_matching_font(&c, &self.gdi_name, 400, false))
+            };
+            // A Han character, a kana and a Hangul syllable.
+            let cjk = font.is_none_or(|font| {
+                [0x4E2D, 0x3042, 0xAC00]
+                    .into_iter()
+                    .any(|c| font_has_char(&font, c))
+            });
+            known.push((self.gdi_name.clone(), cjk));
+            cjk
+        })
+    }
+
     pub(crate) fn apply_canvas_presentation(
         &self,
         layout: &IDWriteTextLayout,

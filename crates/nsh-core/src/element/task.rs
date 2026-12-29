@@ -642,6 +642,8 @@ pub(crate) struct Executor {
     /// What waits for the views of the commit being made
     /// ([`super::after_render`]).
     rendered: RefCell<Vec<AfterAnswer>>,
+    /// How many rounds rendered ([`super::render_round`]).
+    pub(crate) rounds: std::cell::Cell<u64>,
     /// The engine's sounds ([`super::audio`]).
     pub(crate) sounds: RefCell<super::audio::Sounds>,
 }

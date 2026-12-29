@@ -57,8 +57,8 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityUnignoredChildren, NSApplication, NSDragOperation,
     NSDraggingDestination, NSDraggingInfo, NSEvent, NSEventType, NSResponder, NSTextInputClient,
-    NSTextInputContext, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSViewLayerContentsRedrawPolicy, NSWindowOrderingMode,
+    NSTextInputContext, NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceLayoutDirection,
+    NSView, NSViewLayerContentsRedrawPolicy, NSWindowOrderingMode,
 };
 use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGContext;
@@ -181,6 +181,11 @@ pub(crate) struct ViewState {
     pub(crate) events: EventMask,
     /// Touch, accessibility and test properties (`None` while default).
     pub(crate) props: Option<Box<ViewProps>>,
+    /// Which way it is laid out, where it says so (`MountItem::Directions`):
+    /// Tab goes by it (`text_input::sorting_direction`).
+    pub(crate) right_to_left: Option<bool>,
+    /// Its children go from the left all the same (`MountItem::Directions`).
+    pub(crate) from_left: bool,
     /// States to report (`TrackStates`), and the current ones.
     pub(crate) tracked: u16,
     /// Current interaction states (pressed, hovered, focused).
@@ -245,6 +250,8 @@ impl ViewState {
             anim: None,
             events: EventMask::default(),
             props: None,
+            right_to_left: None,
+            from_left: false,
             tracked: 0,
             states: 0,
             shift: (0.0, 0.0),
@@ -1183,6 +1190,14 @@ define_class!(
             true
         }
 
+        #[unsafe(method(userInterfaceLayoutDirection))]
+        fn user_interface_layout_direction(&self) -> NSUserInterfaceLayoutDirection {
+            crate::text_input::sorting_direction(self).unwrap_or_else(|| {
+                // SAFETY: NSView's own getter, on the main thread.
+                unsafe { msg_send![super(self), userInterfaceLayoutDirection] }
+            })
+        }
+
         #[unsafe(method(wantsUpdateLayer))]
         fn wants_update_layer(&self) -> bool {
             // Text and canvas content is drawn in a layer of its own
@@ -1341,10 +1356,17 @@ define_class!(
             // where `input::enter` or `window::blocked`'s beep must not run, while
             // views in a window under a modal dialog still refuse first responder.
             let view = NshView(self.retain());
-            (self.is_window_root() || crate::input::is_key_stop(&view))
+            let root = self.is_window_root();
+            (root || crate::input::is_key_stop(&view))
                 && self
                     .root_surface(Self::unblocked_content_surface)
-                    .is_some_and(|s| !(crate::text_input::editing(&s) && clicking(self.mtm())))
+                    .is_some_and(|s| {
+                        !(crate::text_input::editing(&s) && clicking(self.mtm()))
+                            && !(root
+                                && arriving_press(self.mtm()).is_some_and(|event| {
+                                    crate::input::press_keeps_focus(&s, &view, &event)
+                                }))
+                    })
         }
 
         #[unsafe(method(becomeFirstResponder))]
@@ -2198,6 +2220,7 @@ define_class!(
         #[unsafe(method_id(accessibilityVerticalScrollBar))]
         fn accessibility_vertical_scroll_bar(&self) -> Option<Retained<AnyObject>> {
             crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
                 crate::access::scroll_bar::bar(&NshView(self.retain()), true)
                     .map(|bar| bar.into_super().into_super().into_super())
             })
@@ -2206,6 +2229,7 @@ define_class!(
         #[unsafe(method_id(accessibilityHorizontalScrollBar))]
         fn accessibility_horizontal_scroll_bar(&self) -> Option<Retained<AnyObject>> {
             crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
                 crate::access::scroll_bar::bar(&NshView(self.retain()), false)
                     .map(|bar| bar.into_super().into_super().into_super())
             })
@@ -2704,6 +2728,9 @@ impl ViewObj {
     }
 
     fn pointer(&self, event: &NSEvent) {
+        if is_mouse_down(event) {
+            ARRIVED.set(event.timestamp());
+        }
         #[cfg(feature = "dev")]
         {
             let surface = self.surface().or_else(|| self.ivars().upgrade_window());
@@ -2791,6 +2818,14 @@ define_class!(
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
+        }
+
+        #[unsafe(method(userInterfaceLayoutDirection))]
+        fn user_interface_layout_direction(&self) -> NSUserInterfaceLayoutDirection {
+            crate::text_input::sorting_direction(self).unwrap_or_else(|| {
+                // SAFETY: NSView's own getter, on the main thread.
+                unsafe { msg_send![super(self), userInterfaceLayoutDirection] }
+            })
         }
 
         #[unsafe(method(wantsUpdateLayer))]
@@ -3182,6 +3217,28 @@ fn clicking(mtm: MainThreadMarker) -> bool {
                     | NSEventType::OtherMouseDown
             )
         })
+}
+
+fn is_mouse_down(event: &NSEvent) -> bool {
+    matches!(
+        event.r#type(),
+        NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
+    )
+}
+
+thread_local! {
+    /// When the last press a view of ours was handed happened.
+    static ARRIVED: Cell<f64> = const { Cell::new(-1.0) };
+}
+
+/// The mouse press AppKit handles and has not handed to a view yet. It stays
+/// the application's current event afterwards, while windows are drawn and
+/// the app moves the focus.
+fn arriving_press(mtm: MainThreadMarker) -> Option<Retained<NSEvent>> {
+    SCRIPTED
+        .with_borrow(|e| e.clone())
+        .or_else(|| objc2_app_kit::NSApplication::sharedApplication(mtm).currentEvent())
+        .filter(|e| is_mouse_down(e) && e.timestamp() != ARRIVED.get())
 }
 
 /// Whether the event AppKit handles (or the test agent hands the window)
@@ -3940,7 +3997,7 @@ impl NshView {
     /// Desired frame of its `content` layer in the view's space, or `None`
     /// when nothing visible is painted (avoiding empty backing stores).
     fn desired_content_bounds(&self) -> Option<CGRect> {
-        let size = self.ns().frame().size;
+        let size = self.view_frame().size;
         if size.width <= 0.0 || size.height <= 0.0 {
             return None;
         }
@@ -4043,7 +4100,7 @@ impl NshView {
     /// Draws its content (text, canvas) again, if it draws any.
     pub(crate) fn redraw(&self) {
         // A canvas shown as tiles has no content layer.
-        if crate::canvas::tiles::update(self, true) {
+        if self.kind() == ViewKind::Canvas && crate::canvas::tiles::update(self, true) {
             self.clear_content_layers();
             return;
         }
@@ -4209,7 +4266,9 @@ impl NshView {
                     layer.setContentsScale(self.content_scale(bounds.size));
                 }
             }
-            self.clip_content(&layer);
+            if self.kind() != ViewKind::Text {
+                self.clip_content(&layer);
+            }
             return Some((layer, frame_changed));
         }
         let host = self.with_body(NSView::layer)?;
@@ -4323,7 +4382,7 @@ impl NshView {
             if !leaf.is_bare_leaf() {
                 continue;
             }
-            let size = leaf.ns().frame().size;
+            let size = leaf.view_frame().size;
             let layer = leaf.new_content_layer(CGRect::new(CGPoint::new(0.0, 0.0), size));
             layer.setZPosition(0.0);
             // One out of sight is drawn once it shows.
@@ -4427,7 +4486,7 @@ impl NshView {
         if let Some((layer, _)) = self.ivars().content.borrow().as_deref() {
             return layer.clone();
         }
-        let size = self.ns().frame().size;
+        let size = self.view_frame().size;
         let layer = self.new_content_layer(CGRect::new(CGPoint::new(0.0, 0.0), size));
         // One out of sight is drawn once it shows.
         if !self.is_stale() {
@@ -4654,31 +4713,69 @@ impl NshView {
 
     /// Draws its content layers and its descendants' again at the density
     /// the scale of their transforms and scroll zooms needs. The scale is
-    /// compared unquantized: a descendant can cross a density step while
-    /// this view's own density holds, so a changed scale always walks.
-    /// Translations never get here ([`scale_changed`]).
+    /// compared unquantized unless no descendant carries its own scale or
+    /// scroll zoom, in which case an unchanged `raster_zoom` skips the
+    /// subtree walk and backing-scale lookup entirely.
     pub(crate) fn sharpen(&self) {
         let inherited = self.inherited_scale();
         let own = inherited * self.layer_scale();
-        let scale = own * f64::from(crate::scroll::zoom(self));
-        if self.ivars().sharpened.get() == scale {
+        let zoom = f64::from(crate::scroll::zoom(self));
+        let scale = own * zoom;
+        let prev = self.ivars().sharpened.get();
+        if prev == scale {
+            return;
+        }
+        if prev > 0.0
+            && zoom == 1.0
+            && raster_zoom(prev) == raster_zoom(own)
+            && self.ivars().scrolls.get() == 0
+            && self.all_children_unscaled_leaves()
+        {
+            self.ivars().sharpened.set(scale);
             return;
         }
         self.ivars().sharpened.set(scale);
-        self.sharpen_subtree(inherited);
+        let backing = self.backing_scale();
+        self.sharpen_subtree(inherited, backing);
+    }
+
+    /// True when `self` has no subview children and every direct leaf child
+    /// has no nested leaves and no transform of its own (zero allocation).
+    fn all_children_unscaled_leaves(&self) -> bool {
+        let kids = self.ivars().leaf_kids.borrow();
+        match kids.as_deref() {
+            Some(kids) => {
+                if !kids.kids_order.is_empty() {
+                    return false;
+                }
+                let self_addr = std::ptr::from_ref::<ViewObj>(&self.0) as usize;
+                kids.leaves.iter().all(|leaf| {
+                    if leaf.ivars().leaf_of.get() != self_addr {
+                        return true;
+                    }
+                    leaf.ivars().leaf_kids.borrow().is_none()
+                        && leaf
+                            .ivars()
+                            .state
+                            .try_borrow()
+                            .is_ok_and(|s| s.transform().is_none())
+                })
+            }
+            None => self.container().subviews().is_empty(),
+        }
     }
 
     /// `parent` is the scale above it; its own transform and scroll zoom
     /// apply below it.
-    fn sharpen_subtree(&self, parent: f64) {
+    fn sharpen_subtree(&self, parent: f64, backing: CGFloat) {
         let own = parent * self.layer_scale();
         let below = own * f64::from(crate::scroll::zoom(self));
         // The mark covers the subtree: a later sharpening that only moves
         // this view, or a re-attachment, must not walk it again.
         self.ivars().sharpened.set(below);
-        self.draw_zoomed(self.backing_scale(), raster_zoom(own));
+        self.draw_zoomed(backing, raster_zoom(own));
         for child in self.child_views() {
-            child.sharpen_subtree(below);
+            child.sharpen_subtree(below, backing);
         }
     }
 
@@ -4873,9 +4970,84 @@ impl NshView {
         // Where it was shows anew to a backdrop over it.
         crate::shader::ui_changing(self);
         self.place();
-        crate::decor::apply(self);
-        self.scale_content();
+        if !self.is_leaf_layer() {
+            crate::decor::apply(self);
+            self.scale_content();
+        }
         crate::shader::ui_changed(self);
+    }
+
+    /// Fast path for `MountItem::ViewStyle` when only `transform` and/or
+    /// `opacity` changed (no frame, decoration, visibility, or transition
+    /// change): updates the layer's transform and opacity directly without
+    /// rebuilding decoration shapes or reading `NSView::frame`.
+    pub(crate) fn apply_transform_opacity(&self) {
+        crate::shader::ui_changing(self);
+        let Some(layer) = self.made_layer() else {
+            if self.ivars().waiting.get() != 0 {
+                crate::sight::moved();
+            }
+            crate::shader::ui_changed(self);
+            return;
+        };
+        let (transform, opacity) = {
+            let Ok(s) = self.0.ivars().state.try_borrow() else {
+                return;
+            };
+            (s.transform(), s.opacity())
+        };
+        let before = layer.transform();
+        let t = transform.as_ref().map_or(IDENTITY, ca_transform);
+        if self.ivars().waiting.get() != 0 && before != t {
+            crate::sight::moved();
+        }
+        let rescaled = scale_changed(&before, &t);
+        if before != t {
+            layer.setTransform(t);
+        }
+        let opacity = opacity.clamp(0.0, 1.0);
+        if layer.opacity() != opacity {
+            layer.setOpacity(opacity);
+        }
+        if self.is_leaf_layer()
+            && self
+                .try_state()
+                .is_some_and(|s| s.text.as_ref().is_some_and(|t| t.has_selection_layer()))
+        {
+            crate::surface::quiet(|| crate::text::sync_selection_geometry(self));
+        }
+        if rescaled {
+            self.sharpen();
+        }
+        crate::shader::ui_changed(self);
+    }
+
+    /// Fast path for `MountItem::ViewStyle` when only `background_color`
+    /// changed on an already-boxed leaf layer (`cell_box`).
+    pub(crate) fn apply_leaf_bg(&self) -> bool {
+        if !self.is_leaf_layer() {
+            return false;
+        }
+        let cell_box = self.ivars().cell_box.borrow();
+        let Some(b) = cell_box.as_deref() else {
+            return false;
+        };
+        let Ok(s) = self.0.ivars().state.try_borrow() else {
+            return false;
+        };
+        if s.kind != ViewKind::View || !crate::decor::boxable(&s) {
+            return false;
+        }
+        let size = b.bounds().size;
+        let paint = crate::decor::box_paint(&s, size.width as f32, size.height as f32);
+        drop(s);
+        let old = self.ivars().box_paint.replace(paint);
+        if paint != old {
+            crate::shader::ui_changing(self);
+            paint.write(old, b);
+            crate::shader::ui_changed(self);
+        }
+        true
     }
 
     /// Shows its children scaled while a shared element's move scales
@@ -4936,16 +5108,29 @@ impl NshView {
         ns_rect(x, y, f.size.width.0, f.size.height.0)
     }
 
+    /// The view's current frame: cached in `ns_frame` for leaf layers (which
+    /// live as `CALayer`s without touching `-[NSView setFrame:]`), and read
+    /// from AppKit for real `NSView`s.
+    #[inline]
+    pub(crate) fn view_frame(&self) -> NSRect {
+        if self.is_leaf_layer() {
+            self.ivars().ns_frame.get()
+        } else {
+            self.ns().frame()
+        }
+    }
+
     /// Places the view at its frame (with its parent's mirroring and its
     /// shift) and sets its layer's transform, opacity and visibility.
     pub(crate) fn place(&self) {
         let rect = self.placed_rect();
         self.ivars().layer_shifted.set(false);
-        let root = {
+        let leaf = self.is_leaf_layer();
+        let root = !leaf && {
             let s = self.state();
             s.id == ROOT_ID && self.ivars().has_surface()
         };
-        let window_root = self.ivars().has_window();
+        let window_root = !leaf && self.ivars().has_window();
         let current = if root || window_root {
             self.ns().frame()
         } else {
@@ -4953,27 +5138,33 @@ impl NshView {
         };
         let old_size = current.size;
         if !root && current != rect {
-            self.ns().setFrame(rect);
+            if !leaf {
+                self.ns().setFrame(rect);
+            }
             self.ivars().ns_frame.set(rect);
             crate::sight::moved();
-            self.size_container();
-            crate::native::resized(self);
-            self.place_natives();
-            if self.kind() == ViewKind::Input {
-                crate::text_input::resized(self);
+            if !leaf {
+                self.size_container();
+                crate::native::resized(self);
+                self.place_natives();
+                if self.kind() == ViewKind::Input {
+                    crate::text_input::resized(self);
+                }
             }
             if old_size != rect.size {
                 self.resize_content_layers();
-                // A scroll view's indicator is sized and placed from its
-                // frame: follow every frame a layout animation writes,
-                // not only scroll ticks and content changes (#3188).
-                if self.state().scroll.is_some() {
-                    crate::scroll::update_overlays(self);
-                }
-                // Nested bars sit on the visible part of a taller view: a
-                // clipping ancestor that changed size moves that part.
-                if self.state().clips() {
-                    crate::scroll::update_nested_bars(self);
+                if !leaf {
+                    // A scroll view's indicator is sized and placed from its
+                    // frame: follow every frame a layout animation writes,
+                    // not only scroll ticks and content changes (#3188).
+                    if self.state().scroll.is_some() {
+                        crate::scroll::update_overlays(self);
+                    }
+                    // Nested bars sit on the visible part of a taller view: a
+                    // clipping ancestor that changed size moves that part.
+                    if self.state().clips() {
+                        crate::scroll::update_nested_bars(self);
+                    }
                 }
             }
         }
@@ -5003,7 +5194,7 @@ impl NshView {
         if self.ivars().layer_shifted.get() {
             self.placed_rect().origin
         } else {
-            self.ns().frame().origin
+            self.view_frame().origin
         }
     }
 
@@ -5067,7 +5258,7 @@ impl NshView {
     /// view or attaches it: this runs again after each.
     fn set_layer_geometry(&self) {
         if let Some(b) = &*self.ivars().cell_box.borrow() {
-            let size = self.ns().frame().size;
+            let size = self.view_frame().size;
             if b.bounds().size != size {
                 b.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), size));
             }
@@ -5401,6 +5592,12 @@ impl NshView {
 
     fn insert_view(&self, parent: &NshView, before: Option<&NshView>) {
         self.ensure_backed();
+        // A view previously placed as a leaf layer skipped `-[NSView setFrame:]`;
+        // sync its cached frame now before attaching it into the AppKit view tree.
+        let cached = self.ivars().ns_frame.get();
+        if self.ns().frame() != cached {
+            self.ns().setFrame(cached);
+        }
         // Native components can size their subviews by autoresizing masks.
         // Once a window uses Auto Layout (e.g. for glass), AppKit needs the
         // holder's frame as constraints or it can resolve those sizes to zero.
@@ -5765,7 +5962,7 @@ impl NshView {
         }
         let b = CALayer::new();
         b.setAnchorPoint(CGPoint::new(0.0, 0.0));
-        b.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), self.ns().frame().size));
+        b.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), self.view_frame().size));
         b.setMasksToBounds(self.state().clips());
         self.ivars().box_paint.set(Default::default());
         self.clear_box_sides();
@@ -6750,12 +6947,24 @@ fn history_role(action: Sel) -> Option<MenuRole> {
 pub(crate) fn leaf_events(mut events: nsh_core::EventMask) -> bool {
     events.set(nsh_core::EventKind::MouseEnter, false);
     events.set(nsh_core::EventKind::MouseLeave, false);
+    events.set_first_move(false);
     events.is_empty()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_that_can_be_cut_can_be_a_leaf() {
+        let mut events = nsh_core::EventMask::default();
+        events.set(nsh_core::EventKind::MouseEnter, true);
+        events.set(nsh_core::EventKind::MouseLeave, true);
+        events.set_first_move(true);
+        assert!(leaf_events(events));
+        events.set(nsh_core::EventKind::Press, true);
+        assert!(!leaf_events(events));
+    }
 
     #[test]
     fn scroll_offsets_snap_to_backing_pixels_consistently_across_commit() {

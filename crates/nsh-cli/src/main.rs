@@ -31,6 +31,7 @@ mod native_features;
 mod nsh_lock;
 mod nshm;
 mod nshm_api;
+mod output_dir;
 mod package;
 mod platforms;
 mod play;
@@ -913,9 +914,9 @@ struct PackageArgs {
     /// What to build for.
     #[arg(long, value_enum)]
     target: package::PackageTarget,
-    /// Output directory.
-    #[arg(short, long, default_value = ".nsh/out")]
-    out: PathBuf,
+    /// Output directory (default: `.nsh/out`).
+    #[arg(short, long)]
+    out: Option<PathBuf>,
     /// Display name.
     #[arg(long)]
     name: Option<String>,
@@ -1868,6 +1869,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 shared_runtime,
             } = *args;
             check::advise(&entry);
+            let out = output_dir::of(out, Path::new(""))?;
             let mut config = package::read_config(&entry)?;
             config.name = name.or(config.name);
             config.version = version.or(config.version);
@@ -2422,9 +2424,7 @@ mod command_tests {
             matches!(cli.command, Command::Build { out, .. } if out == std::path::Path::new(".nsh/out"))
         );
         let cli = Cli::try_parse_from(["nsh", "package", "--target", "web"]).unwrap();
-        assert!(
-            matches!(cli.command, Command::Package(args) if args.out == std::path::Path::new(".nsh/out"))
-        );
+        assert!(matches!(cli.command, Command::Package(args) if args.out.is_none()));
         let cli = Cli::try_parse_from(["nsh", "build", "--out", "custom"]).unwrap();
         assert!(
             matches!(cli.command, Command::Build { out, .. } if out == std::path::Path::new("custom"))

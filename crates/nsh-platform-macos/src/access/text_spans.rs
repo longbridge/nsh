@@ -372,8 +372,8 @@ pub(crate) fn children(
     for element in native.iter().flat_map(|array| array.iter()) {
         let at = element
             .downcast_ref::<NSView>()
-            .and_then(|child| super::child_origin(view, child))
-            .map(|origin| crate::text::caret_at(&view.state(), origin.x.0, origin.y.0))
+            .and_then(|child| super::child_frame(view, child))
+            .map(|frame| crate::text::caret_at(&view.state(), frame.origin.x.0, frame.origin.y.0))
             .unwrap_or(u32::MAX);
         ordered.push((at, element));
     }
