@@ -28,6 +28,7 @@ use crate::{
         ServerMessage, StepOutcome, TestNetwork, TestStep, WS_PATH,
     },
     range::no_delay,
+    terminal,
 };
 
 /// What a dev host did, for the server's owner to show ([`DevServer::start`]).
@@ -933,6 +934,38 @@ fn host_name(host: &str) -> Option<&str> {
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Decodes a host's message. What it holds for people to read is made fit
+/// for a terminal here, before anything of the server's owner sees it
+/// ([`terminal`]); what a query gives and the app's requests are data and
+/// stay exact.
+fn received(text: &str) -> serde_json::Result<ClientMessage> {
+    let clean = |text: &mut String| {
+        if let std::borrow::Cow::Owned(cleaned) = terminal::message(text) {
+            *text = cleaned;
+        }
+    };
+    let mut received = serde_json::from_str(text)?;
+    match &mut received {
+        ClientMessage::Hello { device, .. } => *device = terminal::label(device),
+        ClientMessage::Log {
+            target, message, ..
+        } => {
+            *target = terminal::label(target);
+            clean(message);
+        }
+        ClientMessage::StepDone {
+            outcome: StepOutcome::Failed { message },
+            ..
+        } => clean(message),
+        ClientMessage::Trace { items } => items.iter_mut().for_each(clean),
+        ClientMessage::StepDone { .. }
+        | ClientMessage::Fetch { .. }
+        | ClientMessage::FetchCancel { .. }
+        | ClientMessage::Reload => {}
+    }
+    Ok(received)
+}
+
 async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), BoxError> {
     let hello = tokio::time::timeout(Duration::from_secs(5), socket.recv())
         .await
@@ -951,7 +984,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
         attach,
         running,
         reload_prompt,
-    } = serde_json::from_str(&text)?
+    } = received(&text)?
     else {
         return Err("expected hello".into());
     };
@@ -1010,7 +1043,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
     let (step_tx, mut steps) = tokio::sync::mpsc::unbounded_channel();
     let testing = tests && test;
     let takes_steps = testing || (attach && attachable);
-    let _connection = Connection::new(
+    let connection = Connection::new(
         &shared,
         &device,
         host.platform,
@@ -1074,12 +1107,16 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
             },
             Some(step) = steps.recv(), if pending_step.is_none() => pending_step = Some(step),
             msg = socket.recv() => match msg {
-                Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
+                Some(Ok(Message::Text(text))) => match received(&text) {
                     Ok(ClientMessage::Log { level, target, message }) => {
                         (shared.on_event)(ClientEvent::Log(ClientLog { device: device.clone(), level, target, message }));
                     }
                     Ok(ClientMessage::StepDone { id, outcome }) => {
-                        if let Some((_, waiting)) = shared.steps.lock().expect("steps lock").remove(&id) {
+                        // Only the host a step went to ends it.
+                        let mut steps = shared.steps.lock().expect("steps lock");
+                        if steps.get(&id).is_some_and(|(host, _)| *host == connection.id)
+                            && let Some((_, waiting)) = steps.remove(&id)
+                        {
                             let _ = waiting.send(outcome);
                         }
                     }
