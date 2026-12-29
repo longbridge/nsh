@@ -38,7 +38,20 @@ pub(super) fn paragraph<M: TextEngine + 'static>(
     view: &str,
     label: &str,
 ) -> (Core<M>, MountBatch) {
-    let mut c = Core::new(engine, size_pt(320.0, 480.0));
+    paragraph_in(320.0, engine, around, text, before, view, label)
+}
+
+/// [`paragraph`] in a window `window` wide.
+pub(super) fn paragraph_in<M: TextEngine + 'static>(
+    window: f32,
+    engine: M,
+    around: &str,
+    text: &str,
+    before: &str,
+    view: &str,
+    label: &str,
+) -> (Core<M>, MountBatch) {
+    let mut c = Core::new(engine, size_pt(window, 480.0));
     c.set_tokens(crate::element::tokens::sample());
     let mut ops = Vec::new();
     ops.extend(create(1000, Tag::View, around));

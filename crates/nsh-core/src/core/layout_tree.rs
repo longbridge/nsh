@@ -1256,6 +1256,11 @@ impl<C> LayoutTree<C> {
         })
     }
 
+    /// The tag of `node` ([`Self::set_tag`]), if it is still there.
+    pub(crate) fn tag(&self, node: NodeId) -> Option<u32> {
+        self.nodes.get(key(node))?.tag
+    }
+
     /// Whether `node` has no cached layout: it changed, or something in it
     /// did, since it was last laid out.
     pub(crate) fn dirty(&self, node: NodeId) -> bool {
@@ -1730,6 +1735,28 @@ impl<C> LayoutTree<C> {
             }
             n = parent;
         }
+    }
+
+    /// Whether the box of `node`, or one it takes its width from, is as wide as
+    /// its content whatever is around it, up to its maximum: unlike for
+    /// [`Self::width_from_content`], not where it is stretched by default, nor
+    /// where it is as wide as its root.
+    pub(crate) fn hugs_content(&self, node: NodeId) -> bool {
+        let mut n = &self.nodes[key(node)];
+        while !is_length(n.style.size.width.into_raw())
+            && let Some(parent) = n.parent.get()
+        {
+            let parent = &self.nodes[key(parent)];
+            let align = n.style.align_self.unwrap_or(parent.style.align_items);
+            let stretched = !is_row(parent.style.flex_direction)
+                && !n.style.position.is_out_of_flow()
+                && is_stretch(align);
+            if !stretched && hugs(&n.style, &parent.style) {
+                return true;
+            }
+            n = parent;
+        }
+        false
     }
 
     /// Whether the maximum width of the box of `node` is a percentage that

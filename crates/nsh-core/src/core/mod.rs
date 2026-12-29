@@ -1796,6 +1796,11 @@ struct TextContext<P> {
     /// be with more room: one that is not later may be cut by a width that came
     /// from them ([`Core::update_attachments`]).
     attachments_fit: bool,
+    /// The width its style leaves its content box at most ([`own_limit`]) in
+    /// its last layout, while that cuts its attachments: once there is more,
+    /// they are laid out again ([`TextContext::widens`]). Infinite where
+    /// nothing or something else cuts them, `NAN` until they were.
+    cut_by: f32,
     /// New test metadata must be mounted even when the glyphs are unchanged.
     metadata_changed: bool,
     /// `text-pretty`: a short last line takes words from the lines above
@@ -1961,6 +1966,7 @@ impl<P> TextContext<P> {
             attachment_width: f32::NAN,
             attached_width: f32::NAN,
             attachments_fit: false,
+            cut_by: f32::INFINITY,
             metadata_changed: false,
             pretty: None,
         }
@@ -1993,9 +1999,28 @@ impl<P> TextContext<P> {
             attachment_width: self.attachment_width,
             attached_width: self.attached_width,
             attachments_fit: self.attachments_fit,
+            cut_by: self.cut_by,
             metadata_changed: false,
             pretty: self.pretty.as_ref().map(|_| Box::new(Pretty::new())),
         }
+    }
+
+    /// Whether its attachments, cut by `limit` of its style's before
+    /// ([`Self::cut_by`]), have more room now that it is laid out within
+    /// another: they are to be laid out in that then.
+    #[inline(never)]
+    fn widens(&mut self, limit: f32) -> bool {
+        // Not where it is no more than what they were laid out in, as after
+        // it got less and the text, narrower than that, stayed as it was.
+        let waits = self.cut_by.is_nan();
+        let more = limit > self.cut_by && limit > self.attachment_width;
+        self.cut_by = limit;
+        if more || waits {
+            self.cut_by = f32::NAN;
+            // As wide as they are where nothing cuts them now.
+            self.attachment_width = if limit.is_finite() { limit } else { f32::NAN };
+        }
+        more
     }
 
     /// Records that this text used a deferred estimate in `commit_seq`,

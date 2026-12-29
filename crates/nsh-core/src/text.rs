@@ -2904,6 +2904,9 @@ pub(crate) struct MeasureCache<P> {
     /// commit and should be released once `flush_text` finishes laying out
     /// (unless a live resize is under way).
     pub(crate) prepared_layouts: Vec<taffy::NodeId>,
+    /// Layout nodes of texts whose own maximum width cut the views in them and
+    /// leaves them more room now (`Core::fit_attachments`).
+    pub(crate) widened: Vec<taffy::NodeId>,
     /// Layout nodes of texts that keep `TextContext::prepared` past their
     /// commit, laid out at another width in a burst of width changes, until
     /// it ends (`Core::release_kept_text`).
@@ -3076,6 +3079,7 @@ impl<P> Default for MeasureCache<P> {
             timing: false,
             typeset: std::time::Duration::ZERO,
             prepared_layouts: Vec::new(),
+            widened: Vec::new(),
             kept: Vec::new(),
             kept_by_commit: false,
             shared: SharedPrepared::default(),

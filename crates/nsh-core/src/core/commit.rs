@@ -431,6 +431,9 @@ impl<M: TextEngine> Core<M> {
         }
         self.lap(Phase::Layout);
         self.flush_input_content_sizes();
+        if !self.measure_cache.widened.is_empty() {
+            self.queue_widened();
+        }
         self.flush_text();
         self.lap(Phase::Text);
         // What this turn's status bar settings add up to, once.

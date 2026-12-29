@@ -1,7 +1,9 @@
 //! Views in a line of text that take another width later: the text is as wide,
 //! and they wrap, as if they had been so from the start.
 
-use super::inline_margins::{LABEL, TEXT, VIEW, create, frame, insert, paragraph, raw, settled};
+use super::inline_margins::{
+    LABEL, TEXT, VIEW, create, frame, insert, paragraph, paragraph_in, raw, settled,
+};
 use super::*;
 
 const LABEL_TEXT: NodeId = 12;
@@ -237,6 +239,87 @@ fn a_view_restyled_by_its_container_is_cut_by_what_is_left() {
             frames(&sent),
             frames(&shown(narrow, label).1),
             "{view:?} {label:?}"
+        );
+    }
+}
+
+/// A text cut by a maximum of its own takes the room that a wider box around
+/// it, a wider window or a larger maximum leaves it, and gives it back.
+#[test]
+fn a_text_cut_by_a_maximum_widens_with_its_room() {
+    for engine in [false, true] {
+        for around in ["items-start", "flex-row", "items-center px-2"] {
+            for before in ["", "ab ", "words before it "] {
+                for view in ["", "px-2", "mx-2", "max-w-full", "max-w-[120px]"] {
+                    for text in ["max-w-full", "max-w-full px-2", "max-w-3/4"] {
+                        let boxes = [90, 130, 120, 125, 60, 300, 90, 91, 200]
+                            .map(|w| (format!("{around} w-[{w}px]"), text.to_string(), 320.0));
+                        widths(engine, before, view, &boxes);
+                        let windows = [90.0, 130.0, 120.0, 125.0, 60.0, 300.0, 90.0, 91.0, 200.0]
+                            .map(|w| (around.to_string(), text.to_string(), w));
+                        widths(engine, before, view, &windows);
+                    }
+                    let maxima = [
+                        "max-w-[90px]",
+                        "max-w-[130px]",
+                        "max-w-[100px]",
+                        "max-w-[101px]",
+                        "max-w-[60px]",
+                        "",
+                        "max-w-[60px]",
+                        "max-w-1/2",
+                        "max-w-full",
+                    ]
+                    .map(|text| (around.to_string(), text.to_string(), 320.0));
+                    widths(engine, before, view, &maxima);
+                }
+            }
+        }
+    }
+}
+
+/// Applies each of `steps`, the style of the box around a text, its own and the
+/// width of the window, to a text mounted with the first of them, and expects
+/// what a text mounted with that step shows. `longest` measures its lines with
+/// [`LongestLine`].
+#[track_caller]
+fn widths(longest: bool, before: &str, view: &str, steps: &[(String, String, f32)]) {
+    if longest {
+        widths_with(|| LongestLine, before, view, steps);
+    } else {
+        widths_with(|| crate::ApproxTextEngine, before, view, steps);
+    }
+}
+
+#[track_caller]
+fn widths_with<M: TextEngine + 'static>(
+    engine: impl Fn() -> M,
+    before: &str,
+    view: &str,
+    steps: &[(String, String, f32)],
+) {
+    let label = "a label on several lines";
+    let shown = |(around, text, window): &(String, String, f32)| {
+        paragraph_in(*window, engine(), around, text, before, view, label)
+    };
+    let (mut c, mut sent) = shown(&steps[0]);
+    for step in &steps[1..] {
+        let (around, text, window) = step;
+        c.set_viewport(size_pt(*window, 480.0));
+        apply(
+            &mut c,
+            vec![
+                class_op(1000, around),
+                class_op(TEXT, &format!("text-[10px] {text}")),
+            ],
+        );
+        while let Some(next) = c.commit() {
+            sent.items.extend(next.items);
+        }
+        assert_eq!(
+            frames(&sent),
+            frames(&shown(step).1),
+            "{before:?} {view:?} {step:?}"
         );
     }
 }
