@@ -1995,6 +1995,21 @@ mod tests {
     }
 
     #[test]
+    fn an_occurrence_can_contain_another_caret() {
+        for command in [
+            Command::SelectNextOccurrence,
+            Command::SelectPreviousOccurrence,
+        ] {
+            let mut t = Test::plain("foˇo b foˇo");
+            t.run(command);
+            t.assert("foˇo b «foo»");
+            t.run(command);
+            t.assert("«foo» b «foo»");
+            assert_eq!(t.selections.primary().start(), 0);
+        }
+    }
+
+    #[test]
     fn selecting_an_occurrence_never_widens_a_selection() {
         let mut t = Test::plain("ban«ana»");
         assert_eq!(t.run(Command::SelectNextOccurrence), Outcome::Nothing);

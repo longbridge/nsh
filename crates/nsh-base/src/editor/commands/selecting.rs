@@ -24,9 +24,14 @@ impl Editing<'_> {
         // out of match_indices would miss a match starting inside a skipped one.
         let mut gaps = (index + 1..=all.len())
             .chain(0..=index)
+            // A match can contain a caret, so only nonempty selections bound a gap.
+            .filter(|&i| i == 0 || !all[i - 1].is_empty())
             .map(|i| {
                 let start = if i == 0 { 0 } else { all[i - 1].end() };
-                let end = all.get(i).map_or(text.len(), Selection::start);
+                let end = all[i..]
+                    .iter()
+                    .find(|s| !s.is_empty())
+                    .map_or(text.len(), Selection::start);
                 (start, &text[start..end])
             })
             .filter(|(_, gap)| gap.len() >= needle.len());
