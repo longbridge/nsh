@@ -1065,6 +1065,12 @@ fn attachment_points(
     points
 }
 
+/// What a font's line gap adds between two lines: CoreText puts it there
+/// in whole points, and below a line of a fixed height too.
+fn line_gap(leading: CGFloat) -> CGFloat {
+    leading.max(0.0).round()
+}
+
 /// The text's fixed `lineHeight`: its root paragraph strut's (0: none).
 fn line_height(text: &AttributedText) -> CGFloat {
     text.paragraph_strut_or_first().line_height.0 as CGFloat
@@ -1172,8 +1178,8 @@ impl Prepared {
     /// and its size, read from that frame's lines: its widest line without trailing
     /// white space (a paragraph's first line with its indent), and down to
     /// the last line's descent, rounded up to a whole point unless the
-    /// lines have a fixed height. `None` when the box does not hold all of
-    /// the text.
+    /// lines have a fixed height and no font's line gap between them.
+    /// `None` when the box does not hold all of the text.
     fn frame_size(&self, width: CGFloat) -> Option<(CFRetained<CTFrame>, CGSize)> {
         // CoreText suggests sizes in a box at most 1e7 wide: a line ending
         // in U+2028 measures as wide as that box.
@@ -1197,13 +1203,18 @@ impl Prepared {
             let last = count - 1;
             let mut widest: CGFloat = 0.0;
             let mut starts_paragraph = true;
+            let mut gaps = 0.0;
             for i in 0..count {
                 let line = &*lines.value_at_index(i).cast::<CTLine>();
+                let mut leading = 0.0;
                 let width = line.typographic_bounds(
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
-                    std::ptr::null_mut(),
+                    &mut leading,
                 ) - line.trailing_whitespace_width();
+                if i < last {
+                    gaps += line_gap(leading);
+                }
                 let indent = if starts_paragraph { self.indent } else { 0.0 };
                 widest = widest.max(width + indent);
                 starts_paragraph = line_ends_paragraph(&self.string, line.string_range());
@@ -1220,13 +1231,35 @@ impl Prepared {
                 NonNull::from(&mut origin),
             );
             // CoreText can give the last line the font's own descent.
-            let height = if self.fixed_height() {
+            let height = if self.fixed_height() && gaps == 0.0 {
                 count as CGFloat * self.line_height
             } else {
                 (MEASURE_HEIGHT - origin.y + descent).ceil()
             };
             let widest = self.breaking_width(&lines, widest, width.min(MEASURE_WIDTH));
             Some((frame, CGSize::new(widest, height)))
+        }
+    }
+
+    /// The line gaps between the first [`Self::max_lines`] lines of `range`.
+    fn gaps_within_limit(&self, range: CFRange, width: CGFloat) -> CGFloat {
+        let rect = CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(width.min(MEASURE_WIDTH), MEASURE_HEIGHT),
+        );
+        // SAFETY: a valid rectangle path, a range within the string, and the
+        // frame's own line array (of CTLines).
+        unsafe {
+            let path = CGPath::with_rect(rect, std::ptr::null());
+            let frame = self.framesetter.frame(range, &path, None);
+            let lines = frame.lines();
+            let between = lines.count().min(self.max_lines as CFIndex) - 1;
+            (0..between)
+                .map(|i| {
+                    let line = &*lines.value_at_index(i).cast::<CTLine>();
+                    line_gap(line_metrics(line).2)
+                })
+                .sum()
         }
     }
 
@@ -1911,7 +1944,20 @@ impl TextEngine for CoreTextEngine {
                     )
                 };
                 if cut.is_some() && prepared.fixed_height() {
-                    size.height = prepared.max_lines as CGFloat * prepared.line_height;
+                    let lines = prepared.max_lines as CGFloat * prepared.line_height;
+                    // Less than a point more than the lines take is rounding.
+                    // More is a line gap, or a first-line indent wrapping
+                    // the prefix again.
+                    let gaps = if size.height >= lines + 1.0 {
+                        prepared.gaps_within_limit(range, width)
+                    } else {
+                        0.0
+                    };
+                    size.height = if gaps > 0.0 {
+                        (lines + gaps).ceil()
+                    } else {
+                        lines
+                    };
                 }
                 if prepared.may_undermeasure_last_line && size.height > 0.0 {
                     // SAFETY: `range` lies within `prepared.string`.
@@ -9465,6 +9511,52 @@ mod frame_measure {
         let size = engine.measure(&p, Some(Points(37.0)));
         assert_eq!(size.height, Points(40.0));
         assert_eq!(engine.lines(&engine.layout(&p, size)).len(), 2);
+    }
+
+    /// CoreText puts a font's line gap between lines of a fixed height, so
+    /// the box must hold it, or the last line is lost.
+    #[test]
+    fn a_fixed_line_height_leaves_room_for_the_fonts_line_gap() {
+        for scale in [1.0, 2.0] {
+            let engine = CoreTextEngine::on_screen(DeviceScale::new(scale));
+            for (line_height, two, three) in [(20.0, 47.0, 74.0), (18.5, 44.0, 70.0)] {
+                for (max_lines, indent, shown, height) in [
+                    (0, None, 3, three),
+                    (3, None, 3, three),
+                    (2, None, 2, two),
+                    (2, Some(Points(28.0)), 2, two),
+                    (1, None, 1, line_height),
+                ] {
+                    let mut text = AttributedText {
+                        max_lines,
+                        ..Default::default()
+                    };
+                    let style = ResolvedTextStyle {
+                        font_family: Some(nsh_core::FontFamily::new("Hiragino Sans")),
+                        font_size: Points(14.0),
+                        line_height: Points(line_height),
+                        ..Default::default()
+                    };
+                    text.push(
+                        "日本語の文章を折り返して表示するための長い文章です。",
+                        style,
+                    );
+                    // SAFETY: a valid font.
+                    let gap = unsafe { engine.fonts.get(&style).leading() };
+                    assert_eq!(gap.round(), 7.0, "the font has a line gap");
+                    let p = prepare_options(&engine, &text, &Default::default(), indent);
+                    let at = format!("{scale}x {line_height} limit {max_lines} {indent:?}");
+                    let size = engine.measure(&p, Some(Points(130.0)));
+                    assert_eq!(size.height.0, height, "{at}");
+                    // In the measured frame, and typeset again.
+                    for _ in 0..2 {
+                        let laid = lay_out(&p, Size::new(Points(130.0), size.height));
+                        assert_eq!(laid.lines.len(), shown, "{at}");
+                        *p.typesetting.lock().unwrap() = Typesetting::default();
+                    }
+                }
+            }
+        }
     }
 
     #[test]
