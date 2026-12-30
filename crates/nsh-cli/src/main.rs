@@ -1621,9 +1621,11 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         None => None,
     };
     // `.nsh/types` declare the app's modules as every target has them: a
-    // command that leaves some out keeps the ones written before.
+    // command that leaves some out keeps the ones written before, and
+    // writes its own when there are none (a fresh checkout), so the type
+    // check has what `tsconfig.json` extends.
     if types && let Some(entry) = command.entry_mut() {
-        types = nshm::left_out(entry, target)?.is_empty();
+        types = nshm::left_out(entry, target)?.is_empty() || !init::has_types(entry);
     }
     let Some(app) = app else {
         if let Some(entry) = command.entry_mut() {
