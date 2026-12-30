@@ -58,6 +58,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
 /// [`key`] for a key down a native view took (a web view's page), which
 /// the window never hears, in window `window`: where the user types, a
 /// focused text input to the bindings' `when`.
+#[cfg(feature = "webview")]
 pub(crate) fn component_key(surface: &Rc<Surface>, window: NodeId, vk: u16, repeat: bool) -> bool {
     let _root = crate::app_window::enter_any(surface, window);
     let event = KeyEvent {
