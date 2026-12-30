@@ -23,7 +23,10 @@ use super::{
     state::{Composing, Font, State},
     types::{Selection, Selections},
 };
-use crate::sink_text::{COMPOSITION_END_WAIT, HeldPress, sink_edit, utf16_to_byte};
+use crate::{
+    sink_place::Scrolling,
+    sink_text::{COMPOSITION_END_WAIT, HeldPress, sink_edit, utf16_to_byte},
+};
 
 /// The sink is emptied once it holds this many bytes (and no composition
 /// is in progress).
@@ -143,6 +146,8 @@ pub(crate) struct Ed {
     pub(crate) scroll_y: Signal<Points>,
     /// The horizontal scroll view's offset.
     pub(crate) scroll_x: Signal<Points>,
+    /// Whether either scrolls: the sink waits for it to end.
+    pub(crate) scrolling: Scrolling,
     /// The vertical scroll view's size.
     pub(crate) viewport: Signal<Size<Points>>,
     /// The width the text area shows (wrapping and horizontal scrolling).
@@ -264,6 +269,7 @@ impl Ed {
             composing: signal(None),
             scroll_y: signal(px(0.0)),
             scroll_x: signal(px(0.0)),
+            scrolling: Scrolling::new(Owner::current()),
             applied_value: Rc::default(),
             viewport: signal(Size::default()),
             text_width: signal(px(0.0)),
@@ -1988,7 +1994,19 @@ impl Ed {
         {
             self.drop_owed();
         }
+        // Not one the editor made, which it follows at once.
+        if self.scroll_y.get_untracked() != y {
+            self.scrolling.moved();
+        }
         self.scroll_y.set(y);
+    }
+
+    /// The horizontal scroll view is at `x`.
+    pub(crate) fn on_scroll_x(&self, x: Points) {
+        if self.scroll_x.get_untracked() != x {
+            self.scrolling.moved();
+        }
+        self.scroll_x.set(x);
     }
 
     fn drop_top_line(&self) {
