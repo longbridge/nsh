@@ -451,7 +451,7 @@ pub(super) struct StyleRecord<L, V, X> {
     /// A sticky box's insets, taken out of its layout.
     pub(super) sticky: Option<taffy::Rect<taffy::LengthPercentageAuto>>,
     pub(super) perspective: Option<Points>,
-    pub(super) object_fit: Option<ResizeMode>,
+    pub(super) image_fit: crate::style::ImageFit,
     pub(super) wants_fixed: bool,
     pub(super) env: crate::style::EnvEdges,
     pub(super) z_index: i32,

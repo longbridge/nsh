@@ -217,6 +217,9 @@ go elsewhere under these rules rather than into them.
 - **State styles**: `active`, `hover`, `focus`, `disabled`, `selected` as `<state>:` classes and `<state>Style`
   objects (GPUI `InteractiveElement::active` / `hover`, `ButtonStyles::selected` / `disabled`). Later states win, and
   `disabled` wins over all (`state_style.rs` `resolve_style`). No per-feedback props (`activeOpacity`).
+- **Overflow**: the style keeps CSS's and React Native's `overflow` and its `visible` / `hidden`
+  words; Rust's `.overflow_visible()` builder sits beside `.overflow_hidden()`. Only an explicit
+  `visible` differs from unset, and only Android's native component clip reads it.
 - **Roles, not looks**: a choice that means something says what (`role: "cancel" | "destructive"`, as SwiftUI's
   `ButtonRole`); a look is the app's (`gpui-component`'s `ok_variant` has no `nsh-base` counterpart). An element's
   accessibility role is `role` (GPUI `.role(Role::…)`, `Button::role`), its name `accessibilityLabel`
