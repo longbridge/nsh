@@ -2240,6 +2240,7 @@ fn text(
                 None if ground.swatch => (palette::swatch_text(ground), Modifier::empty()),
                 None => (Color::Reset, Modifier::empty()),
             };
+            let own = fg;
             modifier |= glyph.modifiers();
             let mut bg = None;
             if own_fill
@@ -2292,12 +2293,9 @@ fn text(
                 bg = match palette::surface(background, ground) {
                     Surface::None => None,
                     Surface::Accent(rgb) => {
-                        let accent = |color| match palette::tone(color, ground) {
-                            Tone::Accent(accent) => Some(accent),
-                            _ => None,
-                        };
-                        let own = view.animated.color.or(glyph.color()).and_then(accent);
-                        if let Some(accent) = own.or_else(|| accent(background)) {
+                        if palette::is_accent(own) {
+                            fg = own;
+                        } else if let Tone::Accent(accent) = palette::tone(background, ground) {
                             fg = accent;
                         }
                         Some(ramp.tint(rgb, ground.level))
