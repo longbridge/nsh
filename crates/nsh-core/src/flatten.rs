@@ -48,7 +48,8 @@
 //! A page a batch deletes leaves its stack before the batch's own items: what
 //! is in it is deleted ahead of it, and the platform would not know yet to
 //! keep that for the page's way out. A stack that goes with its pages plays
-//! none.
+//! none. The logical tree has the page until its own items come: an insert
+//! that names it goes before what follows it there.
 //!
 //! The batch the core produced is the logical tree; only the platform sees
 //! the rewritten one. Design and measurements: longbridge/nsh-docs
@@ -85,6 +86,8 @@ struct Node {
     carried: u32,
     /// The batch being rewritten deletes it.
     deleting: bool,
+    /// A page the platform took out already ([`Flattener::take_out`]).
+    out: bool,
 }
 
 /// See [`Node::carried`].
@@ -327,6 +330,7 @@ impl Flattener {
                         last: None,
                         carried: NOT_CARRIED,
                         deleting: passing.contains(&id),
+                        out: false,
                     },
                 );
                 if !is_flat {
@@ -341,14 +345,11 @@ impl Flattener {
             MountItem::Remove { id } => {
                 let mut out_already = false;
                 if let Some(node) = self.nodes.get_mut(&id) {
-                    match node.parent.take() {
-                        Some(parent) => {
-                            if let Some(p) = self.nodes.get_mut(&parent) {
-                                p.forget_child(id);
-                            }
-                        }
-                        // A page the batch deletes is out already.
-                        None => out_already = node.kind == ViewKind::Screen,
+                    out_already = std::mem::take(&mut node.out);
+                    if let Some(parent) = node.parent.take()
+                        && let Some(p) = self.nodes.get_mut(&parent)
+                    {
+                        p.forget_child(id);
                     }
                 }
                 if !out_already {
@@ -433,6 +434,7 @@ impl Flattener {
         self.detach(child);
         if let Some(c) = self.nodes.get_mut(&child) {
             c.parent = Some(parent);
+            c.out = false;
         }
         let Some(p) = self.nodes.get_mut(&parent) else {
             // A parent this flattener never saw created (the root, a
@@ -458,7 +460,8 @@ impl Flattener {
             return;
         }
         // Between real views the core's sibling is already the right one.
-        let below = if host == parent && before.is_none_or(|b| !self.is_flat(b)) {
+        let stands = |id| self.nodes.get(&id).is_none_or(|n| !n.flat && !n.out);
+        let below = if host == parent && before.is_none_or(stands) {
             before
         } else {
             self.next_real_after(child, host)
@@ -484,14 +487,11 @@ impl Flattener {
         let Some(at) = self.nodes.get(&id).and_then(|page| page.parent) else {
             return;
         };
-        if let Some(stack) = self.nodes.get_mut(&at) {
-            if stack.deleting {
-                return;
-            }
-            stack.forget_child(id);
+        if self.nodes.get(&at).is_some_and(|stack| stack.deleting) {
+            return;
         }
         if let Some(page) = self.nodes.get_mut(&id) {
-            page.parent = None;
+            page.out = true;
         }
         out.push(MountItem::Remove { id });
     }
@@ -668,6 +668,7 @@ impl Flattener {
     fn first_real(&self, id: NodeId) -> Option<NodeId> {
         match self.nodes.get(&id) {
             Some(node) if node.flat => node.children.iter().find_map(|c| self.first_real(*c)),
+            Some(node) if node.out => None,
             _ => Some(id),
         }
     }

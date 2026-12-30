@@ -819,6 +819,30 @@ fn a_page_leaves_its_stack_before_what_is_in_it_is_deleted() {
 }
 
 #[test]
+fn a_page_put_below_one_that_goes_is_below_the_page_over_that() {
+    let mut f = Flattener::new();
+    mount_pages(&mut f);
+    run(
+        &mut f,
+        vec![create(7, ViewKind::Screen), insert(2, 7, None)],
+    );
+    let mut items = vec![create(8, ViewKind::Screen), insert(2, 8, Some(4))];
+    items.extend([6, 5, 4].map(|id| MountItem::Delete { id }));
+    assert_eq!(
+        show(&run(&mut f, items)),
+        [
+            "remove 4",
+            "create 8",
+            "insert 8 in 2 below 7",
+            "delete 6",
+            "delete 5",
+            "delete 4"
+        ]
+    );
+    assert_eq!(f.nodes[&2].children, [3, 8, 7]);
+}
+
+#[test]
 fn a_stack_deleted_with_its_pages_takes_none_out_first() {
     let mut f = Flattener::new();
     mount_pages(&mut f);
