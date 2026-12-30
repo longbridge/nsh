@@ -586,7 +586,11 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState, 
         // What it showed until now stays: a canvas misjudged out of sight
         // for a frame shows its last pixels, not nothing, until revealed.
         if let Some(raster) = &*raster {
-            append_tiles(snapshot, raster);
+            append_tiles(
+                snapshot,
+                raster,
+                tile_origin_offset(view, raster.scale as f32),
+            );
         }
         return;
     }
@@ -618,19 +622,57 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState, 
         }
     }
     if let Some(raster) = &*raster {
-        append_tiles(snapshot, raster);
+        append_tiles(
+            snapshot,
+            raster,
+            tile_origin_offset(view, raster.scale as f32),
+        );
     }
 }
 
-/// Appends `raster`'s tiles at the size it was drawn at.
-fn append_tiles(snapshot: &gtk::Snapshot, raster: &Raster) {
+/// Sub-pixel offset (in points) that aligns `view`'s origin to the nearest
+/// device pixel in its native surface so adjacent 256 px canvas tiles abut on
+/// whole device pixels and do not leave Porter-Duff antialiasing seams at
+/// fractional scales or fractional widget origins (such as `exact_damage`).
+fn tile_origin_offset(view: &NshView, scale: f32) -> (f32, f32) {
+    let Some(native) = view.native() else {
+        return (0.0, 0.0);
+    };
+    let Some(m) = view.compute_transform(&native) else {
+        return (0.0, 0.0);
+    };
+    let pure_translate = m.is_2d()
+        && m.value(0, 0) == 1.0
+        && m.value(1, 1) == 1.0
+        && m.value(0, 1) == 0.0
+        && m.value(1, 0) == 0.0;
+    if !pure_translate {
+        return (0.0, 0.0);
+    }
+    snap_offset((m.value(3, 0), m.value(3, 1)), scale)
+}
+
+fn snap_offset((ox, oy): (f32, f32), scale: f32) -> (f32, f32) {
+    let s = scale.max(1.0);
+    ((ox * s).round() / s - ox, (oy * s).round() / s - oy)
+}
+
+/// Appends `raster`'s tiles at the size it was drawn at, aligned to whole
+/// device pixels via `offset`.
+fn append_tiles(snapshot: &gtk::Snapshot, raster: &Raster, (dx, dy): (f32, f32)) {
     let s = raster.scale as f32;
     let size = (raster.surface.width(), raster.surface.height());
+    snapshot.save();
+    if dx != 0.0 || dy != 0.0 {
+        snapshot.translate(&graphene::Point::new(dx, dy));
+    }
+    snapshot.scale(1.0 / s, 1.0 / s);
     for (texture, area) in raster.tiles.iter().zip(tiles(size)) {
         let Some(texture) = texture else { continue };
-        let [x, y, w, h] = area.map(|v| v as f32 / s);
+        let [x, y, w, h] = area.map(|v| v as f32);
         snapshot.append_texture(texture, &graphene::Rect::new(x, y, w, h));
     }
+    snapshot.restore();
 }
 
 /// Puts canvas `view`, out of sight with something to draw, in [`HIDDEN`]
@@ -1033,16 +1075,23 @@ fn draw_panned(
             .collect();
     }
     let s = scale as f32;
-    let (ox, oy) = ((shift.0 - m) as f32 / s, (shift.1 - m) as f32 / s);
+    let (dx, dy) = tile_origin_offset(widget, s);
+    let (ox, oy) = ((shift.0 - m) as f32, (shift.1 - m) as f32);
     snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, w, h));
+    snapshot.save();
+    if dx != 0.0 || dy != 0.0 {
+        snapshot.translate(&graphene::Point::new(dx, dy));
+    }
+    snapshot.scale(1.0 / s, 1.0 / s);
     for (texture, area) in p.tiles.iter().zip(tiles((sw, sh))) {
-        let [x, y, tw, th] = area.map(|v| v as f32 / s);
+        let [x, y, tw, th] = area.map(|v| v as f32);
         let (x, y) = (x + ox, y + oy);
-        if x >= w || y >= h || x + tw <= 0.0 || y + th <= 0.0 {
+        if x / s >= w || y / s >= h || (x + tw) / s <= 0.0 || (y + th) / s <= 0.0 {
             continue;
         }
         snapshot.append_texture(texture, &graphene::Rect::new(x, y, tw, th));
     }
+    snapshot.restore();
     snapshot.pop();
     Ok(())
 }
@@ -3212,6 +3261,127 @@ mod tests {
             let mut cache = TextCache::default();
             let layout = cache.layout(&Arc::from("a\0b"), &CanvasFont::default());
             assert_eq!(layout.text().as_str(), "a\u{fffd}b");
+        });
+    }
+
+    #[test]
+    fn append_tiles_have_no_seam_at_fractional_scales() {
+        use gtk4::gsk;
+        crate::gtk_test::run(|| {
+            let window = gtk::Window::new();
+            window.set_default_size(400, 400);
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| window.surface().is_some()));
+            let surface = window.surface().unwrap();
+
+            let mut renderers: Vec<gsk::Renderer> = Vec::new();
+            let cairo = gsk::CairoRenderer::new().upcast::<gsk::Renderer>();
+            cairo.realize(Some(&surface)).expect("cairo renderer");
+            renderers.push(cairo);
+            let ngl = gsk::NglRenderer::new().upcast::<gsk::Renderer>();
+            if ngl.realize(Some(&surface)).is_ok() {
+                renderers.push(ngl);
+            }
+            if let Some(default_r) = gsk::Renderer::for_surface(&surface) {
+                renderers.push(default_r);
+            }
+
+            // Transparent canvas with an opaque light-gray bar crossing x=256px and y=256px.
+            let c = Num::Const;
+            let drawing = Arc::new(Drawing {
+                ops: vec![
+                    CanvasOp::FillStyle(Paint::Color(Color(0xe6e4e0ff))),
+                    CanvasOp::FillRect([c(20.0), c(20.0), c(360.0), c(360.0)]),
+                ],
+                ..Drawing::default()
+            });
+
+            let mut failures = Vec::new();
+            for scale in [
+                1.0_f64, 1.1, 1.15, 1.2, 1.25, 1.3333334, 1.5, 1.6, 1.75, 2.0,
+            ] {
+                let (pw, ph) = ((400.0 * scale).ceil() as i32, (400.0 * scale).ceil() as i32);
+                let canvas = CanvasState::default();
+                let raster = rasterize(
+                    &canvas,
+                    &drawing,
+                    None,
+                    Damage::All,
+                    &DirtyTiles::default(),
+                    (pw, ph),
+                    scale,
+                )
+                .unwrap();
+
+                for renderer in &renderers {
+                    for (label, ox_pt, oy_pt) in [
+                        ("snapped(0,0)", 0.0_f32, 0.0_f32),
+                        (
+                            "snapped(0,45)",
+                            crate::view::snap(0.0, scale as f32),
+                            crate::view::snap(45.0, scale as f32),
+                        ),
+                        ("unsnapped(0,45)", 0.0_f32, 45.0_f32),
+                        ("unsnapped(13.3,7.7)", 13.3_f32, 7.7_f32),
+                    ] {
+                        let s = scale as f32;
+                        let snapshot = gtk::Snapshot::new();
+                        let bw = ((ox_pt + 400.0) * s).ceil();
+                        let bh = ((oy_pt + 400.0) * s).ceil();
+                        snapshot.append_color(
+                            &gdk::RGBA::new(0.08, 0.08, 0.08, 1.0),
+                            &graphene::Rect::new(0.0, 0.0, bw, bh),
+                        );
+                        snapshot.scale(s, s);
+                        snapshot.translate(&graphene::Point::new(ox_pt, oy_pt));
+                        append_tiles(&snapshot, &raster, snap_offset((ox_pt, oy_pt), s));
+                        let tex = renderer.render_texture(
+                            snapshot.to_node().unwrap(),
+                            Some(&graphene::Rect::new(0.0, 0.0, bw, bh)),
+                        );
+                        let mut dl = gdk::TextureDownloader::new(&tex);
+                        dl.set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
+                        let (bytes, stride) = dl.download_bytes();
+
+                        let ox = ((ox_pt + 24.0) * s).ceil() as usize;
+                        let oy = ((oy_pt + 24.0) * s).ceil() as usize;
+                        let ex = ((ox_pt + 376.0) * s).floor() as usize;
+                        let ey = ((oy_pt + 376.0) * s).floor() as usize;
+                        let mut worst = 0_u8;
+                        let mut worst_pos = (0, 0);
+                        let mut worst_px = [0_u8; 4];
+                        for y in oy..ey {
+                            for x in ox..ex {
+                                let i = y * stride + x * 4;
+                                let px = [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]];
+                                let diff = px[0]
+                                    .abs_diff(0xe6)
+                                    .max(px[1].abs_diff(0xe4))
+                                    .max(px[2].abs_diff(0xe0));
+                                if diff > worst {
+                                    worst = diff;
+                                    worst_pos = (x, y);
+                                    worst_px = px;
+                                }
+                            }
+                        }
+                        if worst > 2 {
+                            failures.push(format!(
+                                "{} scale={scale} {label}: diff={worst} at {worst_pos:?} px={worst_px:?}",
+                                renderer.type_().name()
+                            ));
+                        }
+                    }
+                }
+            }
+            for r in renderers {
+                r.unrealize();
+            }
+            window.destroy();
+            for f in &failures {
+                eprintln!("SEAM: {f}");
+            }
+            assert!(failures.is_empty(), "{} seam failure(s)", failures.len());
         });
     }
 }
