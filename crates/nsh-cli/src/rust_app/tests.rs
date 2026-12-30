@@ -466,6 +466,10 @@ fn android_runtimes_link_as_nsh_s_own() {
             .lines()
             .filter(|line| line.contains("cargo:rustc-link-arg-cdylib="))
             .filter(|line| !line.contains("--defsym="))
+            // Only the libraries `nsh package` builds with Cargo have it:
+            // the link kit's arguments are the platform crate's, and folding
+            // would make each package of a TSX app slower.
+            .filter(|line| !line.contains("--icf=") && !line.contains("-Wl,-O2"))
             .map(|line| line.trim().to_owned())
             .collect()
     };
@@ -480,6 +484,7 @@ fn android_runtimes_link_as_nsh_s_own() {
             .any(|arg| arg.contains("-Wl,--pack-dyn-relocs=android\")")),
         "{generated:?}"
     );
+    assert!(super::ANDROID_BUILD_RS.contains("-Wl,--icf=all"));
 }
 
 /// A release runner registers `nsh/base`'s core and the parts chosen,
