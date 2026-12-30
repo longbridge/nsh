@@ -195,6 +195,7 @@ pub(crate) fn band(
         .group()
         .role(AccessibilityRole::Splitter)
         .accessibility_orientation(Some(bar_orientation))
+        .disabled(disabled)
         .map(|v| match axis {
             Axis::Horizontal => v.flex_row().w(extent).cursor(Cursor::ColResize),
             Axis::Vertical => v.flex_col().h(extent).cursor(Cursor::RowResize),

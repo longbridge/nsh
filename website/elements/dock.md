@@ -458,7 +458,7 @@ rest of the area.
   it. Its label is the text `renderTab` draws.
 - Each group's content is a tab panel, which its tabs name as what they control: screen readers say they enter the
   panel of the selected tab.
-- Every handle, between a split's groups and at each dock's edge, is an adjustable element labeled
+- Every handle, between a split's groups and at each dock's edge, is a `"splitter"` labeled
   `handleAccessibilityLabel`. The handles between a split's groups are [Resizable](./resizable.md)'s: a screen reader
   moves them 10 points at a time, reported with `onLayoutChange`.
 - In the compact presentation, Escape and back dismiss the drawer or sheet shown.

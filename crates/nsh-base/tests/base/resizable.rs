@@ -259,8 +259,8 @@ fn a_double_click_restores_the_declared_width_after_a_drag() {
     app.wait_for("Count 1/1").unwrap();
 
     app.press("id:lock").unwrap();
-    app.press(handle).unwrap();
-    app.press(handle).unwrap();
+    // A locked group's handles are disabled: they take no press.
+    assert!(app.press(handle).is_err());
     assert!(app.shows("Widths 180 219 0"));
     assert!(app.shows("Count 1/1"));
     app.press("id:lock").unwrap();
