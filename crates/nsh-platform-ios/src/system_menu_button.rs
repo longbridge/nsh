@@ -153,14 +153,17 @@ const ICON: f64 = 20.0;
 /// How many drawn icons are kept ([`drawn`]).
 const DRAWN: usize = 64;
 
+/// Drawn icons by document and scale (its bits); `None` for one that does
+/// not draw.
+type Icons = HashMap<(String, u64), Option<Retained<UIImage>>>;
+
 /// The image of an SVG document, in the color of the item's text; `None` for
 /// an empty one or one that does not draw.
 fn drawn(svg: &str, mtm: MainThreadMarker) -> Option<Retained<UIImage>> {
     thread_local! {
-        /// The icons drawn, by document and scale: a menu is made again
-        /// whenever its items change (a check, a subtitle).
-        static ICONS: RefCell<HashMap<(String, u64), Option<Retained<UIImage>>>> =
-            RefCell::default();
+        /// The icons drawn: a menu is made again whenever its items
+        /// change (a check, a subtitle).
+        static ICONS: RefCell<Icons> = RefCell::default();
     }
     if svg.is_empty() {
         return None;
