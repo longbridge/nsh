@@ -530,6 +530,18 @@ impl Native for WindowsNative {
         true
     }
 
+    // What `scroll` sends is a precision touchpad's: Windows does not say
+    // when it ends, so it ends once it paused, and a snapping view settles
+    // on the nearest snap point.
+    fn wheel_goes_back(&self) -> bool {
+        true
+    }
+
+    fn scroll_ending(&self) -> bool {
+        self.on_main(|s| crate::input::touchpad_scrolls(s))
+            .unwrap_or(false)
+    }
+
     fn right_click(&self, at: Point<Points>) -> Result<(), String> {
         // The secondary button.
         self.click(at, CLICK, 1);

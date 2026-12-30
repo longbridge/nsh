@@ -5082,6 +5082,12 @@ fn settle_wheel(surface: &Rc<Surface>, wheel: &Wheel) {
     }
 }
 
+/// Whether a precise scroll goes on: it has not paused long enough to end.
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn touchpad_scrolls(surface: &Surface) -> bool {
+    surface.input.wheel.borrow().is_some()
+}
+
 /// Watches the precise scroll for the pause that ends it.
 fn watch_touchpad(surface: &Rc<Surface>) {
     if surface.input.wheel_watch.replace(true) {
@@ -6888,7 +6894,9 @@ mod tests {
             assert!(pan(&surface, 8.0, 10.0, 1000.0 + f64::from(i)));
         }
         assert_eq!(at(&rows, &columns), (80.0, 100.0));
+        assert!(touchpad_scrolls(&surface));
         assert!(end(&surface, 1020.0));
+        assert!(!touchpad_scrolls(&surface));
 
         // As events of their own, as Windows sends the two axes.
         let (surface, rows, columns) = two_axes();
