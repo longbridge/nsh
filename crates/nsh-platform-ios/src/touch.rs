@@ -41,6 +41,29 @@ use objc2_ui_kit::{
 
 use crate::target::EventTarget;
 
+/// The window `view` is in, as the view a point is read in or converted
+/// from.
+///
+/// UIKit takes no view (nil) for the window too, but gives a recognizer's
+/// pointer (a hover, a secondary click) in the coordinates of a screen that
+/// is not turned: a quarter turn off on an iPad held sideways.
+pub(crate) fn window_of(view: &UIView) -> Option<Retained<UIView>> {
+    view.window().map(Retained::into_super)
+}
+
+/// Where `touch` is in its window.
+pub(crate) fn in_window(touch: &UITouch) -> CGPoint {
+    let window = touch.window().map(Retained::into_super);
+    touch.locationInView(window.as_deref())
+}
+
+/// Where `recognizer`'s touches or pointer are in its view's window
+/// ([`window_of`]).
+pub(crate) fn recognizer_in_window(recognizer: &UIGestureRecognizer) -> CGPoint {
+    let window = recognizer.view().and_then(|view| window_of(&view));
+    recognizer.locationInView(window.as_deref())
+}
+
 /// A finger being tracked.
 pub(crate) struct Tracked {
     touch: Retained<UITouch>,
@@ -189,6 +212,17 @@ impl TouchTracker {
         let changed: Vec<u32> = self.ivars().tracked.borrow().iter().map(|t| t.id).collect();
         self.report(TouchPhase::Cancel, &changed, None);
         self.ivars().tracked.borrow_mut().clear();
+    }
+
+    /// The gesture recognizers that get the tracked touches.
+    pub(crate) fn recognizers(&self) -> Vec<Retained<UIGestureRecognizer>> {
+        self.ivars()
+            .tracked
+            .borrow()
+            .iter()
+            .filter_map(|t| t.touch.gestureRecognizers())
+            .flat_map(|all| all.to_vec())
+            .collect()
     }
 
     fn ids_of(&self, touches: &NSSet<UITouch>) -> Vec<u32> {
@@ -357,11 +391,25 @@ define_class!(
             // Judged along the line from the last move: one move of a
             // diagonal can pass both offsets.
             let to = point(Points((at.x - start.x) as f32), Points((at.y - start.y) as f32));
-            let from = self.ivars().judged.replace(to);
+            let from = self.ivars().judged.get();
             let activation = self.ivars().activation.get();
-            match decide_horizontal_pan_move(activation, from, to, |dx| {
+            let decided = decide_horizontal_pan_move(activation, from, to, |dx| {
                 yields_to_horizontal_scroll(self, &touch, dx)
-            }) {
+            });
+            // The activation goes to the engine at once, which a failure
+            // requirement between recognizers does not hold back: judged
+            // again from the same place at the next move.
+            if decided == Some(true)
+                && self
+                    .view()
+                    .is_some_and(|view| {
+                        crate::navigation::edge_swipe_goes_first(&view, activation)
+                    })
+            {
+                return;
+            }
+            self.ivars().judged.set(to);
+            match decided {
                 Some(true) => {
                     self.set_state(UIGestureRecognizerState::Began);
                     self.report_activation(touch.timestamp());

@@ -2441,7 +2441,7 @@ fn font_smoothing_defaults_to_platform_rendering_and_a_span_can_use_auto() {
 #[test]
 fn text_indent_reaches_the_engine() {
     let engine = IndentEngine::default();
-    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    let mut c = Core::any(engine.clone(), size_pt(320.0, 480.0));
     c.set_tokens(crate::element::tokens::sample());
     apply(
         &mut c,
@@ -2480,7 +2480,7 @@ fn text_indent_reaches_the_engine() {
     // A content box inherits the indent of the views around it, and a
     // change of it reaches the engine again.
     let engine = IndentEngine::default();
-    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    let mut c = Core::any(engine.clone(), size_pt(320.0, 480.0));
     c.set_tokens(crate::element::tokens::sample());
     apply(
         &mut c,
@@ -2527,7 +2527,7 @@ fn text_indent_reaches_the_engine() {
 
     // `em` of a font size that is itself relative: 10 × 1.5 × 2.
     let engine = IndentEngine::default();
-    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    let mut c = Core::any(engine.clone(), size_pt(320.0, 480.0));
     c.set_tokens(crate::element::tokens::sample());
     apply(
         &mut c,
@@ -3030,7 +3030,7 @@ const SPACED: [SpacedEngine; 3] = [
 
 /// [`fitted_scale`] with another engine.
 fn fitted_scale_in(engine: SpacedEngine, words: &str, class: &str, min: f32) -> (f32, u64) {
-    let mut c = Core::new(engine, size_pt(320.0, 480.0));
+    let mut c = Core::any(engine, size_pt(320.0, 480.0));
     apply(
         &mut c,
         vec![
@@ -3552,7 +3552,7 @@ fn a_text_built_apart_takes_what_it_inherits_where_it_joins() {
 /// fit would widen the text again).
 #[test]
 fn an_attachment_sized_by_a_text_sized_by_it_settles() {
-    let mut c = Core::new(AttachmentWidthEngine, size_pt(320.0, 480.0));
+    let mut c = Core::any(AttachmentWidthEngine, size_pt(320.0, 480.0));
     apply(
         &mut c,
         vec![
@@ -4317,7 +4317,7 @@ fn grids_place_items_by_line_name() {
 
 #[test]
 fn prose_is_65ch_of_the_font() {
-    let mut c = Core::new(SizedEngine, size_pt(2000.0, 480.0));
+    let mut c = Core::any(SizedEngine, size_pt(2000.0, 480.0));
     // Built from the inside out, as JSX does: the font is in place when
     // the commit comes.
     apply(
@@ -4443,7 +4443,7 @@ fn text_a_hair_over_a_pixel_wide_keeps_its_line() {
     // its content. Rounded to 78 points, the text was measured again in 78
     // and wrapped onto a second line.
     for ratio in [1.0, 2.0, 2.625] {
-        let mut c = Core::new(HairEngine(78.000_49), size_pt(320.0, 480.0));
+        let mut c = Core::any(HairEngine(78.000_49), size_pt(320.0, 480.0));
         at_ratio(&mut c, ratio);
         apply(
             &mut c,
@@ -4495,7 +4495,7 @@ fn padded_text_as_wide_as_its_content_keeps_its_line_at_fractional_ratios() {
     for ratio in [1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.625, 0.9] {
         for tenth in 0..10 {
             let left = 160.0 + tenth as f32 / 10.0;
-            let mut c = Core::new(HairEngine(24.0), size_pt(320.0, 480.0));
+            let mut c = Core::any(HairEngine(24.0), size_pt(320.0, 480.0));
             at_ratio(&mut c, ratio);
             apply(
                 &mut c,
@@ -4561,7 +4561,7 @@ fn bordered_view_sized_by_its_label_keeps_one_line_at_fractional_ratios() {
         for direction in ["column", "row"] {
             for padding in [4.0, 8.0, 12.0, 16.0, 20.0] {
                 for width in [24.0, 32.0, 48.0, 64.0, 96.0, 128.0] {
-                    let mut c = Core::new(BorderlineEngine(width), size_pt(320.0, 480.0));
+                    let mut c = Core::any(BorderlineEngine(width), size_pt(320.0, 480.0));
                     at_ratio(&mut c, ratio);
                     apply(
                         &mut c,
@@ -4639,7 +4639,7 @@ fn pretty_text_is_typeset_at_its_narrowed_width() {
     for ratio in [2.0, 3.0, 2.75, 1.0] {
         for inset in [21.0, 10.5, 14.3] {
             let measured = 320.0 - inset;
-            let mut c = Core::new(LoneWordEngine(measured - 0.3), size_pt(320.0, 480.0));
+            let mut c = Core::any(LoneWordEngine(measured - 0.3), size_pt(320.0, 480.0));
             at_ratio(&mut c, ratio);
             apply(
                 &mut c,
@@ -4712,7 +4712,7 @@ fn stretched_text_is_typeset_in_the_width_it_was_measured_in() {
     for ratio in [2.75, 3.5, 2.625, 1.1, 1.0] {
         for inset in [21.0, 10.5, 14.3] {
             let measured = 320.0 - inset;
-            let mut c = Core::new(BorderlineEngine(measured - 0.005), size_pt(320.0, 480.0));
+            let mut c = Core::any(BorderlineEngine(measured - 0.005), size_pt(320.0, 480.0));
             at_ratio(&mut c, ratio);
             apply(
                 &mut c,

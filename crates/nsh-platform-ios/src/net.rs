@@ -12,15 +12,17 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{Sender, channel},
     },
+    time::Duration,
 };
 
 use nsh_engine::{
     FetchEvent, FetchEvents, FetchTask, HttpBody, HttpCache, HttpHead, HttpRequest, Network,
 };
 use nsh_platform_apple::{
+    head_deadline::{self, HeadDeadline, TIMED_OUT},
     http_store::{self, Answer, EmbeddedApp, Keep, MemoryOnly},
     shared_data::shared_data,
 };
@@ -67,15 +69,20 @@ pub(crate) fn embedded_network(app: EmbeddedApp) -> (Arc<dyn Network>, ImageSess
 /// Bytes the bound stream pair buffers between the writer and the task.
 const BODY_BUFFER: usize = 64 << 10;
 
+/// How long a request may go without moving before its response's head. (The
+/// body has no deadline: an event stream may be quiet for long.)
+const HEAD_LIMIT: Duration = Duration::from_secs(60);
+
 /// A task: its session's number ([`Session`]) and, as those repeat from one
 /// session to the next, its identifier.
 type TaskKey = (u32, usize);
 
-/// A task under way: what the delegate reports to, and how much of its
-/// response is stored.
+/// A task under way: what the delegate reports to, how much of its response
+/// is stored, and its deadline until the response's head.
 struct Reporting {
     events: FetchEvents,
     keep: Keep,
+    head: Option<HeadDeadline>,
 }
 
 type Tasks = Mutex<FxHashMap<TaskKey, Reporting>>;
@@ -105,11 +112,48 @@ fn report(session: u32, task: &NSURLSessionTask, event: FetchEvent) {
     let mut tasks = tasks().lock().expect("tasks");
     let done = matches!(event, FetchEvent::End | FetchEvent::Failed(_));
     if let Some(task) = tasks.get_mut(&key) {
+        if matches!(event, FetchEvent::Head(_)) {
+            task.head = None;
+        }
         (task.events)(event);
     }
     if done {
         tasks.remove(&key);
     }
+}
+
+/// Task `key` moved, which puts its deadline off.
+fn moved(key: TaskKey) {
+    let mut tasks = tasks().lock().expect("tasks");
+    if let Some(head) = tasks.get_mut(&key).and_then(|task| task.head.as_mut()) {
+        head.moved();
+    }
+}
+
+/// Whether a timer runs [`end_late`]: one for all tasks, however many start.
+static WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// Fails the tasks whose deadline passed; how long until the next one's.
+fn end_late() -> Option<Duration> {
+    let mut tasks = tasks().lock().expect("tasks");
+    let mut next: Option<Duration> = None;
+    tasks.retain(|_, task| {
+        let Some(head) = &task.head else {
+            return true;
+        };
+        let Some(left) = head.left() else {
+            (task.events)(FetchEvent::Failed(TIMED_OUT.to_owned()));
+            head.task().cancel();
+            return false;
+        };
+        next = Some(next.map_or(left, |next| next.min(left)));
+        true
+    });
+    if next.is_none() {
+        // Under the lock: a task registered later starts the timer again.
+        WATCHED.store(false, Ordering::Relaxed);
+    }
+    next
 }
 
 struct UrlSessionNetwork {
@@ -254,6 +298,7 @@ impl UrlSessionNetwork {
             return Box::new(Failed);
         };
         let ns = NSMutableURLRequest::requestWithURL(&url);
+        head_deadline::no_timeout(&ns);
         // `GET` is what a request is made with.
         if request.method != "GET" {
             ns.setHTTPMethod(&NSString::from_str(&request.method));
@@ -317,8 +362,12 @@ impl UrlSessionNetwork {
             events = Box::new(move |e| (reported.lock().expect("events"))(e));
             (output, shared)
         });
+        let head = Some(HeadDeadline::new(
+            Retained::into_super(task.clone()),
+            HEAD_LIMIT,
+        ));
         // Registered before the task starts: the delegate may report at once.
-        (tasks().lock().expect("tasks")).insert(key, Reporting { events, keep });
+        (tasks().lock().expect("tasks")).insert(key, Reporting { events, keep, head });
         let body = writer.map(|(output, events)| {
             let (tx, rx) = channel::<Option<Vec<u8>>>();
             let output = Output(output);
@@ -329,6 +378,9 @@ impl UrlSessionNetwork {
             tx
         });
         task.resume();
+        if !WATCHED.swap(true, Ordering::Relaxed) {
+            head_deadline::watch(HEAD_LIMIT, end_late);
+        }
         Box::new(Task { task, key, body })
     }
 }
@@ -440,11 +492,12 @@ define_class!(
         fn will_redirect(
             &self,
             _session: &NSURLSession,
-            _task: &NSURLSessionTask,
+            task: &NSURLSessionTask,
             response: &NSHTTPURLResponse,
             request: &NSURLRequest,
             completion: &block2::DynBlock<dyn Fn(*mut NSURLRequest)>,
         ) {
+            moved((self.ivars().session, task.taskIdentifier()));
             let next = if self.ivars().follow {
                 self.ivars().memory_only.redirected(response);
                 request as *const NSURLRequest as *mut NSURLRequest
@@ -452,6 +505,18 @@ define_class!(
                 std::ptr::null_mut()
             };
             completion.call((next,));
+        }
+
+        #[unsafe(method(URLSession:task:didSendBodyData:totalBytesSent:totalBytesExpectedToSend:))]
+        fn did_send_body_data(
+            &self,
+            _session: &NSURLSession,
+            task: &NSURLSessionTask,
+            _sent: i64,
+            _total: i64,
+            _expected: i64,
+        ) {
+            moved((self.ivars().session, task.taskIdentifier()));
         }
 
         #[unsafe(method(URLSession:task:needNewBodyStream:))]

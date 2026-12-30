@@ -678,6 +678,8 @@ enum Ax {
     AlertDialog,
     /// The content of a tab (ARIA's `tabpanel`).
     TabPanel,
+    /// A movable divider between resizable panes (AppKit's `AXSplitter`).
+    Splitter,
     /// A view standing for the window's close button (`windowControl`).
     CloseButton,
     /// ... its minimize button.
@@ -1927,6 +1929,7 @@ fn ax_role(role: Ax) -> (Option<Retained<NSString>>, Option<Retained<NSString>>)
             ),
             // As AccessKit (and WebKit) map ARIA's `tabpanel`.
             Ax::TabPanel => (constant(NSAccessibilityGroupRole), named("AXTabPanel")),
+            Ax::Splitter => (constant(NSAccessibilitySplitterRole), None),
             // As an option: AppKit's outline rows need the outline's rows
             // and columns; an item of a tree is static text that reports
             // its expanded state and its disclosure level.
@@ -2106,6 +2109,7 @@ fn base_role(a: &Accessibility, kind: ViewKind, pressable: bool) -> Ax {
         Role::Dialog => Ax::Dialog,
         Role::AlertDialog => Ax::AlertDialog,
         Role::TabPanel => Ax::TabPanel,
+        Role::Splitter => Ax::Splitter,
     }
 }
 
@@ -2113,7 +2117,7 @@ fn base_role(a: &Accessibility, kind: ViewKind, pressable: bool) -> Ax {
 fn is_range(role: Ax) -> bool {
     matches!(
         role,
-        Ax::Slider | Ax::Progress | Ax::SpinButton | Ax::ScrollBar
+        Ax::Slider | Ax::Progress | Ax::SpinButton | Ax::ScrollBar | Ax::Splitter
     )
 }
 
@@ -2459,9 +2463,11 @@ mod tests {
             (Role::Dialog, Ax::Dialog),
             (Role::AlertDialog, Ax::AlertDialog),
             (Role::TabPanel, Ax::TabPanel),
+            (Role::Splitter, Ax::Splitter),
         ] {
             assert_eq!(role_for(&with_role(role), ViewKind::View, false), ax);
         }
+        assert!(is_range(Ax::Splitter));
         let toggle = |pressed| Accessibility {
             role: Role::Button,
             state: AccessibilityState {
