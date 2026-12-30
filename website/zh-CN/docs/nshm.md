@@ -302,6 +302,7 @@ nsh add nsh-extra --features camera
 `nsh.lock` 在每个 target 上都一样。`nsh run`、`nsh dev` 和 `nsh package` 为它们构建的 target 链接 nshm，`nsh test`
 为它运行的 target 链接（无头运行时是本机的系统）。`nsh check`、`nsh build`、`nsh publish` 和 `nsh dev --server-only`
 面向所有 target，链接所有 nshm，因此应用的 TSX 会按 nshm 的声明检查，为其他 target 运行命令时 `.nsh/types` 也保留这些声明。
+在还没有写过声明的新检出代码里，这个命令会写入它所链接内容的声明。
 
 在不带这个 nshm 的 target 上，它的模块不存在。静态 `import` 它会让构建失败，除非像上面那样用 `"resolve"` 的 `"alias"`
 给这个标识一个替身：只有不带这个 nshm 的 target 用替身，其他 target 导入模块本身。`import()` 它在每个 target 上都能构建，
