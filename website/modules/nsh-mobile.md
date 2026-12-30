@@ -1,6 +1,6 @@
 ---
 title: nsh/mobile
-description: "What iOS and Android have: TabBar, the system's tab bar, Haptics, AppSettings, the app's page in the system's settings, InputAccessoryView on iOS, BackHandler on Android, and isAvailable."
+description: "What iOS and Android have: TabBar, the system's tab bar, Haptics, AppSettings, the app's page in the system's settings, setSupportedOrientations, InputAccessoryView on iOS, BackHandler on Android, and isAvailable."
 order: 12.2
 ---
 
@@ -13,6 +13,7 @@ order: 12.2
 | `TabBar` | The system's tab bar | iOS, Android |
 | [`Haptics`](#haptics) | The device's haptic feedback | iOS, Android, macOS |
 | [`AppSettings`](#appsettings) | The app's page in the system's settings | iOS, Android |
+| [`setSupportedOrientations`](#setsupportedorientations) | The orientations the screen may take | iOS, Android |
 | [`InputAccessoryView`](#inputaccessoryview) | A bar over the keyboard | iOS |
 | [`BackHandler`](#backhandler) | The back button | Android |
 
@@ -25,6 +26,7 @@ import {
   Haptics,
   InputAccessoryView,
   isAvailable,
+  setSupportedOrientations,
   TabBar,
 } from "nsh/mobile";
 import type { TabBarItem, TabBarProps } from "nsh/mobile";
@@ -444,6 +446,49 @@ fn open_settings_button() -> impl IntoElement {
     })
 }
 ```
+
+## setSupportedOrientations
+
+On iOS and Android; elsewhere it does nothing.
+
+```ts
+function setSupportedOrientations(
+  orientations: ("portrait" | "portrait-upside-down" | "landscape" | "landscape-left" | "landscape-right")[],
+): void;
+```
+
+Sets the orientations the screen may take while no page shown sets its own: a game or a player in landscape, an app with no navigation stack. An empty list gives back the ones the app declares (iOS: `UISupportedInterfaceOrientations`; Android: [`android.screenOrientation`](../docs/packaging.md#screen-orientation)). Rust: `set_supported_orientations([Orientation::Landscape])`, `set_supported_orientations([])`.
+
+```tsx tabs
+import { cleanup } from "nsh";
+import { setSupportedOrientations } from "nsh/mobile";
+
+function Player() {
+  // Landscape while the player is there.
+  setSupportedOrientations(["landscape"]);
+  cleanup(() => setSupportedOrientations([]));
+  // …
+}
+```
+
+```rust tabs
+use nsh_core::prelude::*;
+
+fn player() -> impl IntoElement {
+    // Landscape while the player is there.
+    set_supported_orientations([Orientation::Landscape]);
+    cleanup(|| set_supported_orientations([]));
+    // …
+}
+```
+
+- A page's [`supportedOrientations`](../elements/nav-stack.md#navpage-props) decides while the page is shown. A call made meanwhile applies when the page goes.
+- It is one setting for the app: the last call decides, and it stays until the next one. The component that called it does not take it back when it goes, so give it back in a cleanup, as above.
+- iOS only turns the screen to orientations the app declares: a list with none of them changes nothing. An iPhone app made by `nsh package` declares all but `portrait-upside-down`, unless its [`Info.plist`](../docs/packaging.md#infoplist-keys-and-entitlements) keys say otherwise.
+- With `[]`, the system decides when the screen turns back. An Android phone lying flat keeps the screen as it is until it is held up; `["portrait"]` turns it at once.
+- The system can ignore it where the app does not have the whole screen to itself, and on screens at least 600 dp wide from Android 16 ([Screen orientation](../docs/packaging.md#screen-orientation)): lay the app out for both.
+- In a native app that embeds NSH on iOS, the hosting view controller forwards it ([`NshAppView.supportedInterfaceOrientations`](../docs/ios.md#nshappview)).
+- `landscape-left` is the device turned clockwise, its home side on the left, on both platforms. A name it does not know throws a `TypeError`.
 
 ## Haptics
 

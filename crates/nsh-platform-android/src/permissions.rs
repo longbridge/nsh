@@ -151,7 +151,7 @@ pub fn states(permissions: &[&str]) -> Result<Vec<Permission>, PermissionError> 
 /// before it; resolves with the state of each, in their order, once the
 /// user answers. Permissions already granted or not declared are answered
 /// without a prompt. Any thread.
-pub fn request(permissions: &[&str]) -> impl Future<Output = Answer> + Send + 'static {
+pub fn request(permissions: &[&str]) -> impl Future<Output = Answer> + Send + 'static + use<> {
     let (sender, receiver) = oneshot::channel();
     match checked(permissions) {
         Err(error) => drop(sender.send(Err(error))),
@@ -280,6 +280,20 @@ mod tests {
             assert_eq!(Permission::from_name(state.as_str()), Some(state));
         }
         assert_eq!(Permission::from_name("prompt"), None);
+    }
+
+    #[test]
+    fn a_request_keeps_nothing_of_the_names() {
+        let asked = {
+            let name = String::from("a\0b");
+            request(&[&name])
+        };
+        let mut asked = std::pin::pin!(asked);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert_eq!(
+            asked.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Err(PermissionError::InvalidName("a\0b".into())))
+        );
     }
 
     #[test]
