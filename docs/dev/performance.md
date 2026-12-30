@@ -4,6 +4,12 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+DataTable row hashes for custom cells (`nsh-base` `data_table/data.rs`, 2026-12-29, Apple M5, against
+`eb705aec5`). Loading 20,000 objects with a shared `name` and a different field per row into a 580-point
+table with one `renderCell` column took 29.864 ms before and 5.734 ms after indexing the columns once.
+Medians of the load commit in seven alternating pairs of headless debug `nsh test --trace` runs. Both
+emitted 155 ops, 380 mount items and 111 nodes.
+
 Grid lines hashed by their number (`nsh-core` `style.rs`, 2026-12-29, Apple M3, release without LTO, against
 `eae78e111`): Rust styles that differ only in a grid line, as the cells of a `TextView` table do, all hashed alike, so
 each lookup of a cell's lowered style compared it with those of the rows before. "Rust styles hashed by their values"
