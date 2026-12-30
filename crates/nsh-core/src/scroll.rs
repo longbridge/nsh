@@ -893,6 +893,17 @@ impl ScrollState {
         point(self.x - inset.left, self.y - inset.top)
     }
 
+    /// Whether a scroll has not come to rest: a wheel or a touchpad may
+    /// still go on, a glide or an eased move (to a snap point) runs. For the
+    /// test agents, which wait for it.
+    #[doc(hidden)]
+    pub fn in_motion(&self) -> bool {
+        matches!(
+            self.live.phase,
+            Phase::Wheel { .. } | Phase::Glide { .. } | Phase::Animate { .. }
+        )
+    }
+
     /// Whether the content zooms: its props ask for it
     /// ([`ScrollBehavior::zooms`]) and the backend draws it
     /// ([`ScrollState::can_zoom`]).
@@ -4702,6 +4713,38 @@ mod tests {
         let host = paged();
         wheel_end(&host, 0.0, 0.0);
         assert_eq!(settle(&host), 0.0);
+    }
+
+    #[test]
+    fn a_wheel_is_in_motion_until_its_page_has_turned() {
+        // Pages of 500 pt; the view rests on the second.
+        for touchpad in [false, true] {
+            let mut s = scroll_state((300.0, 5000.0), false);
+            s.behavior.paging = true;
+            s.y = Points(500.0);
+            let host = TestHost::new(s);
+            let moving = || host.state.borrow().in_motion();
+            assert!(!moving());
+            if touchpad {
+                wheel_begin(&host);
+            }
+            wheel(&host, pt(0.0, 60.0));
+            // At rest between two pages: it may go on.
+            assert!(moving());
+            if touchpad {
+                wheel_settle(&host);
+                assert!(moving());
+            }
+            let mut now = 0.0;
+            while let Some(next) = deadline(&host, now) {
+                assert!(moving());
+                now = next + 1.0;
+                frame(&host, now);
+            }
+            assert!(!moving());
+            let page = if touchpad { 500.0 } else { 1000.0 };
+            assert_eq!(host.state.borrow().y.0, page);
+        }
     }
 
     /// A finger's, the thumb's or a touchpad's drag that something else ends
