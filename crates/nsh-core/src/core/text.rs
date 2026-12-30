@@ -1111,6 +1111,9 @@ impl<M: TextEngine> Core<M> {
                 }
             } else if anew && cx.cut == Cut::Widened {
                 (cx.cut, cx.attachments_need) = (Cut::Around, f32::INFINITY);
+            } else if cx.cut == Cut::Own && !stay && need.is_finite() {
+                // Nothing cuts them any longer.
+                (cx.cut, cx.attachments_need) = (Cut::Around, need);
             } else if cx.cut == Cut::Around {
                 cx.attachments_need = if stay { need.max(had_need) } else { need };
             }

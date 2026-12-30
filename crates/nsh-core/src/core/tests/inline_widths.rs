@@ -695,3 +695,44 @@ fn a_label_that_starts_to_wrap_is_laid_out_once() {
         }
     }
 }
+
+/// Margins that take what is left of a column leave a text as wide as what is
+/// in it.
+#[test]
+fn a_label_between_auto_margins_sizes_the_text() {
+    for around in ["", "w-[300px]", "items-start"] {
+        for text in ["mx-auto", "ml-auto", "mr-auto max-w-[200px]"] {
+            for view in ["", "px-2", "max-w-full"] {
+                let steps: Vec<_> = LABELS.iter().map(|label| (view, *label)).collect();
+                steps_with(|| LongestLine, around, text, "", &steps);
+            }
+        }
+    }
+}
+
+/// A label that grows while the box around its text does is cut by what a view
+/// beside the text leaves it, not by all of that box.
+#[test]
+fn a_label_that_grows_with_its_box_leaves_room_beside_it() {
+    const BESIDE: NodeId = 40;
+    let shown = |around: &str, label: &str| {
+        let text = "max-w-full min-w-0 shrink";
+        let (mut c, mut sent) = paragraph(LongestLine, around, text, "", "", label);
+        let mut ops = vec![insert(1000, BESIDE)];
+        ops.splice(..0, create(BESIDE, Tag::View, "w-[60px] shrink-0"));
+        apply(&mut c, ops);
+        sent.items.extend(settled(&mut c).items);
+        (c, sent)
+    };
+    let (mut c, mut sent) = shown("flex-row w-[200px]", "hello");
+    let wider = "flex-row w-[220px]";
+    let text = LABELS[4].into();
+    let op = Op::SetText {
+        id: LABEL_TEXT,
+        text,
+    };
+    apply(&mut c, vec![class_op(1000, wider), op]);
+    sent.items.extend(settled(&mut c).items);
+    assert_eq!(frames(&sent), frames(&shown(wider, LABELS[4]).1));
+    assert!(frame(&sent, VIEW).2 <= 160.0);
+}

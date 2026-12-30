@@ -1821,8 +1821,11 @@ impl<C> LayoutTree<C> {
             if grid && parent.style.display == Display::Grid {
                 return true;
             }
-            // Stretched also where nothing is said of it.
+            // Stretched also where nothing is said of it, but not between
+            // margins that take what is left.
             let stretched = !is_row(parent.style.flex_direction)
+                && !n.style.margin.left.is_auto()
+                && !n.style.margin.right.is_auto()
                 && !n.style.position.is_out_of_flow()
                 && is_stretch(n.style.align_self.unwrap_or(parent.style.align_items));
             if !stretched && hugs(&n.style, &parent.style) {
