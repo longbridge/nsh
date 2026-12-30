@@ -410,8 +410,9 @@ fn own_options(parser: &Parser, frontmatter: bool, mdx: bool) -> ParseOptions {
 /// Formulas that are prose: `markdown-rs` pairs any two `$`, so "costs $5
 /// and $10" holds a formula `5 and `. As Pandoc decides, a single `$`
 /// opens a formula only before a non-space and closes one only after a
-/// non-space not followed by a digit: the offsets of the opening `$` of
-/// the other pairs go into `opens`, in order.
+/// non-space not followed by a digit; nor does one that starts a shell
+/// variable ([`starts_variable`]). The offsets of the opening `$` of the
+/// other pairs go into `opens`, in order.
 fn prose_math(node: &Node, source: &str, opens: &mut Vec<usize>) {
     prose_math_at(node, source, opens, 0);
 }
@@ -447,6 +448,49 @@ fn is_prose(source: &str, start: usize, end: usize) -> bool {
     raw.starts_with(char::is_whitespace)
         || raw.ends_with(char::is_whitespace)
         || source[end..].starts_with(|c: char| c.is_ascii_digit())
+        || starts_variable(raw, &source[end..])
+}
+
+/// Whether the `$` between `raw` and `rest` starts a shell variable or a
+/// substitution (`"$FOO" with "$BAR"`, `$HOME/$USER`, `$(pwd)/$(date)`)
+/// rather than ending the formula `raw`. A word or a parenthesis right after
+/// is no proof, as formulas are followed by both (`$n$th`, `$f$(x)`): `raw`
+/// also has to end as no formula does, or be a variable or a substitution
+/// itself, as what follows is.
+fn starts_variable(raw: &str, rest: &str) -> bool {
+    let Some(next) = rest.chars().next() else {
+        return false;
+    };
+    if next == '{' {
+        return true;
+    }
+    if !(next.is_ascii_alphabetic() || matches!(next, '_' | '(')) {
+        return false;
+    }
+    let mut before = raw.chars().rev();
+    // A sign on its own is a formula (`$=$`).
+    let (Some(last), Some(previous)) = (before.next(), before.next()) else {
+        return false;
+    };
+    let open = match last {
+        '"' | '`' | '/' | ':' | ';' | ',' | '.' | '?' | '@' | '=' | '<' | '>' | '&' | '#' | '~'
+        | '(' | '[' | '{' | '_' => true,
+        // Not a superscript's (`C^*`, `H^+`).
+        '+' | '-' | '*' => !matches!(previous, '^' | '_'),
+        // Not a prime (`f'`).
+        '\'' => !(previous.is_alphanumeric() || matches!(previous, '\'' | ')' | '}')),
+        _ => false,
+    };
+    // An environment variable's name, longer than one letter.
+    let named = |s: &str| {
+        let name = s
+            .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+            .next()
+            .unwrap_or_default();
+        (name.len() > 1).then_some(name.len())
+    };
+    open || (next == '(' && raw.starts_with('('))
+        || (named(raw) == Some(raw.len()) && named(rest).is_some())
 }
 
 fn with_escaped_dollars(base: &str, escaped_dollars: &[usize]) -> String {

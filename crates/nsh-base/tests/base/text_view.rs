@@ -5266,3 +5266,37 @@ fn static_markdown_cache_preserves_rendering_across_remounts() {
     app.wait_for("text:Session Alpha").unwrap();
     app.wait_for("text:Item A2").unwrap();
 }
+
+/// Items with nothing in them, among others and before a block of code.
+#[component]
+fn EmptyItems() -> impl IntoElement {
+    text_view().markdown(
+        "1. one\n2.\n3. three\n\nafter\n\n1.\n\n```\ncode\n```\n\n- a\n-\n  - nested\n\nend",
+    )
+}
+
+#[test]
+fn an_empty_list_item_is_a_line_high() {
+    let mut app =
+        Headless::start(EngineConfig::new(nsh_testing::windowed_root::<EmptyItems>())).unwrap();
+    app.wait_for("end").unwrap();
+    let screen = app.screen();
+    let frame = |selector: &str| {
+        let id = screen.id(selector).unwrap();
+        let node = screen.layout_nodes().into_iter().find(|n| n.id == id);
+        node.unwrap().bounds
+    };
+    let marker = |n: usize, text: &str| frame(&format!("text:{text} >> nth={n}"));
+    let (one, two, three) = (marker(0, "1."), marker(0, "2."), marker(0, "3."));
+    assert_eq!(two.size.height, one.size.height);
+    // Each a line under the one before, the empty one as the others (lines
+    // are whole pixels).
+    let steps = [two.origin.y - one.origin.y, three.origin.y - two.origin.y];
+    assert!((steps[0] - steps[1]).abs() <= px(1.0), "{steps:?}");
+    let lone = marker(1, "1.");
+    assert!(
+        frame("text:code").origin.y >= lone.bottom(),
+        "the code is under the lone marker: {:?} {lone:?}",
+        frame("text:code"),
+    );
+}

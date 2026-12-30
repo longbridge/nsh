@@ -1608,11 +1608,17 @@ impl Cx {
                 // across the indent or past an item's end never capture
                 // the marker.
                 let marker_box = MARKER_BOX.max(list_indent(ordered, start, i + 1));
+                // With no other content, the marker is the item's line.
+                let empty = item.children.is_empty();
                 let marker = self
                     .chrome(text(marker))
-                    .absolute()
-                    .top(px(0.0))
-                    .end(relative(1.0))
+                    .map(|marker| {
+                        if empty {
+                            marker.ms(px(-marker_box))
+                        } else {
+                            marker.absolute().top(px(0.0)).end(relative(1.0))
+                        }
+                    })
                     .w(px(marker_box))
                     .pe(px(MARKER_GAP))
                     .text_end()

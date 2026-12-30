@@ -23,7 +23,8 @@ mod vt;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    ops::{Deref, DerefMut},
     rc::Rc,
     time::Duration,
 };
@@ -63,7 +64,9 @@ pub struct TerminalProps {
     pub line_height: Prop<Points>,
     /// What screen readers say the terminal is.
     pub accessibility_label: Prop<Option<SharedString>>,
-    /// Blink the focused cursor unless the user prefers reduced motion.
+    /// Blink the focused cursor unless the user prefers reduced motion. A
+    /// program that asks for a blinking or a steady cursor (`CSI Ps SP q`)
+    /// goes before it, until it asks for the terminal's own.
     #[prop(default = true)]
     pub cursor_blink: Prop<bool>,
     /// Tailwind classes over the one-cell cursor (a foreground block
@@ -158,9 +161,46 @@ impl TerminalApi {
     }
 }
 
+/// The emulator of a terminal: NSH's own, or the app's.
+enum Emulator {
+    Own(Box<VtEmulator>),
+    App(Box<dyn TerminalEmulator>),
+}
+
+impl Emulator {
+    /// Whether the program asked for a cursor that blinks, `None` when it
+    /// did not say or the emulator is the app's, which has no way to tell.
+    fn cursor_blink(&self) -> Option<bool> {
+        match self {
+            Emulator::Own(emu) => emu.cursor_blink(),
+            Emulator::App(_) => None,
+        }
+    }
+}
+
+impl Deref for Emulator {
+    type Target = dyn TerminalEmulator;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Emulator::Own(emu) => &**emu,
+            Emulator::App(emu) => &**emu,
+        }
+    }
+}
+
+impl DerefMut for Emulator {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Emulator::Own(emu) => &mut **emu,
+            Emulator::App(emu) => &mut **emu,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Term {
-    emu: Rc<RefCell<Box<dyn TerminalEmulator>>>,
+    emu: Rc<RefCell<Emulator>>,
     /// The size in cells the emulator has, `None` before the first layout.
     size: Rc<Cell<Option<TerminalSize>>>,
     /// The size the latest layout gave while it waits to be applied, and
@@ -190,6 +230,9 @@ struct Term {
     sink_text: Rc<RefCell<SinkText>>,
     /// Which mouse events the program asked for, as of the last output.
     mouse_tracking: Signal<Option<TerminalMouseTracking>>,
+    /// Whether the program asked for a cursor that blinks, as of the last
+    /// output, over the `cursorBlink` prop.
+    program_blink: Signal<Option<bool>>,
     /// The user scrolled back while the program tracks the mouse: the
     /// screen it means is not (all) shown.
     scrolled_back: Signal<bool>,
@@ -232,16 +275,66 @@ struct SinkText {
     /// was sent before it is never erased (an input method rewriting more
     /// than its composition, a suggestion for the whole input).
     composed_from: usize,
-    /// The input is being emptied after a line was sent
-    /// ([`Term::clear_input`]): its next change is that reset, not an
-    /// edit for the program.
-    clearing: bool,
+    /// The emptyings of the input under way ([`Term::clear_input`]), each
+    /// the bytes it takes off the start of the text: the change that drops
+    /// them is that reset, not an edit for the program. Several when lines
+    /// are typed faster than the platform empties the input.
+    clearing: VecDeque<usize>,
 }
 
 /// What erases a character before the cursor (the Backspace key's byte).
 const BACKSPACE: char = '\u{7f}';
 
 impl SinkText {
+    /// Empties the input of the text so far: how much to delete from its
+    /// start, in UTF-16 units. `None` when the emptyings under way take all
+    /// of it already (Return pressed twice): one more would change nothing,
+    /// and its change never come.
+    fn clear(&mut self) -> Option<u32> {
+        if self.sent.len() <= self.clearing.iter().sum() {
+            return None;
+        }
+        self.clearing.push_back(self.sent.len());
+        Some(self.sent.encode_utf16().count() as u32)
+    }
+
+    /// Takes off `sent` what the emptyings that landed with the change to
+    /// `text` dropped. The program has it all: the line, and what was typed
+    /// after it when the input was emptied once more.
+    fn land(&mut self, text: &str) {
+        // Typing before it lands goes on as usual.
+        if self.clearing.is_empty() || text.starts_with(self.sent.as_str()) {
+            return;
+        }
+        let dropped = if self.sent.ends_with(text) {
+            self.sent.len() - text.len()
+        } else if self.sent.starts_with(text) {
+            // So does a software keyboard's Delete.
+            return;
+        } else {
+            // Typed on since, in the same change (what a composition
+            // committed after the line was dropped).
+            let mut taken = 0;
+            let Some(dropped) = self.clearing.iter().find_map(|clearing| {
+                taken = (taken + clearing).min(self.sent.len());
+                let kept = self.sent.get(taken..)?;
+                text.starts_with(kept).then_some(taken)
+            }) else {
+                return;
+            };
+            dropped
+        };
+        let characters = self.sent[..dropped].chars().count();
+        self.composed_from = self.composed_from.saturating_sub(characters);
+        self.sent.drain(..dropped);
+        let mut left = dropped;
+        while left > 0
+            && let Some(clearing) = self.clearing.pop_front()
+        {
+            left = left.saturating_sub(clearing);
+        }
+    }
+
     /// The input reported its text `text`: what to send of it.
     fn changed(&mut self, text: &str) -> String {
         if self.composing && self.live {
@@ -258,6 +351,7 @@ impl SinkText {
     /// it exactly, a backspace for each character sent that it no longer
     /// has, then what it adds.
     fn rewrite(&mut self, text: &str) -> String {
+        self.land(text);
         let shared = self
             .sent
             .chars()
@@ -299,14 +393,7 @@ impl SinkText {
     /// with what was sent (the platform's own reset) sends what follows
     /// the part they share.
     fn commit(&mut self, text: &str) -> String {
-        // The emptying lands as a change that drops the line (what was
-        // typed after it was sent already); typing before it lands goes on
-        // as usual.
-        if self.clearing && !text.starts_with(self.sent.as_str()) {
-            self.clearing = false;
-            text.clone_into(&mut self.sent);
-            return String::new();
-        }
+        self.land(text);
         // A software keyboard's Delete edits the text natively: one
         // backspace for each character it took off the end.
         if text.len() < self.sent.len() && self.sent.starts_with(text) {
@@ -380,11 +467,14 @@ impl Term {
     }
 
     fn write(&self, bytes: &[u8]) {
-        let events = {
+        let (events, blink) = {
             let mut emu = self.emu.borrow_mut();
             emu.feed(bytes);
-            emu.take_events()
+            (emu.take_events(), emu.cursor_blink())
         };
+        if self.program_blink.get_untracked() != blink {
+            self.program_blink.set(blink);
+        }
         self.rev.update(|r| *r += 1);
         for event in events {
             match event {
@@ -493,9 +583,8 @@ impl Term {
     /// correct). An edit like the user's, reported as a change that only
     /// deletes, so nothing goes to the program.
     fn clear_input(&self) {
-        let typed = self.sink_text.borrow().sent.encode_utf16().count() as u32;
-        if typed > 0 {
-            self.sink_text.borrow_mut().clearing = true;
+        let typed = self.sink_text.borrow_mut().clear();
+        if let Some(typed) = typed {
             self.sink.set_selection(0, typed);
             self.sink.insert_text("");
         }
@@ -632,8 +721,8 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
     let size = TerminalSize::default();
     let scrollback = props.scrollback.get_untracked() as usize;
     let emu = match use_context::<TerminalEmulatorFactory>() {
-        Some(factory) => factory.make(size, scrollback),
-        None => Box::new(VtEmulator::new(size, scrollback)),
+        Some(factory) => Emulator::App(factory.make(size, scrollback)),
+        None => Emulator::Own(Box::new(VtEmulator::new(size, scrollback))),
     };
     let tracking = emu.modes().mouse_tracking;
     let term = Term {
@@ -654,6 +743,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         rows_frame: signal(Bounds::default()),
         sink_text: Rc::default(),
         mouse_tracking: signal(tracking),
+        program_blink: signal(None),
         scrolled_back: signal(false),
     };
     cx.methods(TerminalApi { term: term.clone() });
@@ -784,7 +874,7 @@ fn row(
             let emu = term.emu.borrow();
             let first_screen = emu
                 .line_count()
-                .checked_sub(term.screen_size(emu.as_ref()).rows as usize)?;
+                .checked_sub(term.screen_size(&**emu).rows as usize)?;
             let at_cursor = emu.cursor_position();
             (at.index() == first_screen + at_cursor.row as usize).then_some(at_cursor.col)
         })
@@ -795,8 +885,7 @@ fn row(
         caret.get()?;
         composition.get().filter(|text| !text.is_empty())
     });
-    let focused = term.focused;
-    let input_rev = term.input_rev;
+    let (focused, input_rev, program_blink) = (term.focused, term.input_rev, term.program_blink);
     let cursor = computed(move || {
         // Hidden while an input method composes: a composition carries no
         // caret of its own, so no column would be where its caret is.
@@ -805,7 +894,7 @@ fn row(
         }
         term.rev.get();
         let emu = term.emu.borrow();
-        let rows = term.screen_size(emu.as_ref()).rows;
+        let rows = term.screen_size(&**emu).rows;
         let first_screen = emu.line_count().checked_sub(rows as usize)?;
         let cursor = emu.cursor()?;
         (at.index() == first_screen + cursor.row as usize).then_some(cursor)
@@ -878,7 +967,7 @@ fn row(
         ))
         .child(when(
             move || cursor.get().is_some(),
-            move || cursor_view(props, cursor, cell_width, focused, input_rev),
+            move || cursor_view(props, cursor, cell_width, focused, input_rev, program_blink),
         ))
 }
 
@@ -891,12 +980,19 @@ fn cursor_view(
     cell_width: Memo<Points>,
     focused: Signal<bool>,
     input_rev: Signal<u64>,
+    program_blink: Signal<Option<bool>>,
 ) -> impl IntoElement {
     let blink_on = signal(true);
     effect(move || {
         untracked(|| blink_on.set(true));
-        if !focused.get() || !props.cursor_blink.get() || reduce_motion() || cursor.get().is_none()
-        {
+        // The program's word goes before the app's default, not before the
+        // user's reduced motion.
+        let blinks = || {
+            program_blink
+                .get()
+                .unwrap_or_else(|| props.cursor_blink.get())
+        };
+        if !focused.get() || !blinks() || reduce_motion() || cursor.get().is_none() {
             return;
         }
         input_rev.get();
@@ -1217,7 +1313,7 @@ fn sink(
             let at = emu.cursor_position();
             let frame = term.rows_frame.get();
             let lh = lh.get();
-            let rows = term.screen_size(emu.as_ref()).rows as f32;
+            let rows = term.screen_size(&**emu).rows as f32;
             let above = (frame.size.height - lh * rows).max(Points(0.0));
             point(
                 frame.origin.x + cell_width.get() * at.col as f32,
@@ -1435,15 +1531,117 @@ mod tests {
     fn the_inputs_emptying_after_a_line_sends_nothing() {
         let mut sink = SinkText::default();
         assert_eq!(sink.changed("ls"), "ls");
-        sink.clearing = true;
+        assert_eq!(sink.clear(), Some(2));
         // Typed before the emptying landed.
         assert_eq!(sink.changed("lsa"), "a");
         // The emptying: the line dropped, what follows was sent.
         assert_eq!(sink.changed("a"), "");
         // Deleting afterwards reaches the program again.
         assert_eq!(sink.changed(""), "\u{7f}");
-        sink.clearing = true;
+        assert_eq!(sink.clear(), None);
         assert_eq!(sink.changed(""), "");
+    }
+
+    /// A field as the platforms keep it: what it holds, and the emptyings
+    /// it was told of and has not done.
+    #[derive(Default)]
+    struct Field {
+        sink: SinkText,
+        text: String,
+        told: std::collections::VecDeque<u32>,
+        got: String,
+    }
+
+    impl Field {
+        fn report(&mut self) {
+            let sent = self.sink.changed(&self.text);
+            self.got.push_str(&sent);
+        }
+        /// Characters typed, `\n` Return and `<` a software Delete.
+        fn type_in(&mut self, keys: &str) {
+            for key in keys.chars() {
+                match key {
+                    '\n' => {
+                        self.got.push('\n');
+                        self.told.extend(self.sink.clear());
+                        continue;
+                    }
+                    '<' => drop(self.text.pop()),
+                    key => self.text.push(key),
+                }
+                self.report();
+            }
+        }
+        /// The next emptying lands: a change, if there is any text.
+        fn land(&mut self) {
+            let units = self.told.pop_front().expect("an emptying") as usize;
+            let text: Vec<u16> = self.text.encode_utf16().skip(units).collect();
+            let text = String::from_utf16(&text).unwrap();
+            if text != self.text {
+                self.text = text;
+                self.report();
+            }
+        }
+    }
+
+    #[test]
+    fn emptyings_that_land_late_send_nothing_whatever_was_typed_since() {
+        // The keys, how many emptyings the field is told of, and what the
+        // program gets.
+        for (keys, told, got) in [
+            ("a\nb\nc", 2, "a\nb\nc"),
+            ("a\na\na", 2, "a\na\na"),
+            ("ls\ncd 目录\npwd\nx", 3, "ls\ncd 目录\npwd\nx"),
+            // Return again with nothing new typed.
+            ("ls\n\n\n", 1, "ls\n\n\n"),
+            // The second line deleted again before the first is gone.
+            ("ls\nab<", 1, "ls\nab\u{7f}"),
+        ] {
+            // Each emptying after any number of the keys that follow it.
+            for after in 0..=keys.chars().count() {
+                let mut field = Field::default();
+                for key in keys.chars() {
+                    field.type_in(key.encode_utf8(&mut [0; 4]));
+                    while field.told.len() > after {
+                        field.land();
+                    }
+                }
+                assert!(field.told.len() <= told, "{keys:?}");
+                while !field.told.is_empty() {
+                    field.land();
+                }
+                assert_eq!(field.got, got, "{keys:?}, {after} late");
+                assert!(field.sink.clearing.is_empty(), "{keys:?}");
+                // What is deleted now is the program's again.
+                field.got.clear();
+                field.type_in("xx<");
+                assert_eq!(field.got, "xx\u{7f}", "{keys:?}, {after} late");
+            }
+        }
+    }
+
+    #[test]
+    fn an_emptying_that_lands_while_composing_keeps_what_is_composed() {
+        // Held back until its end: the line is gone from the text by then.
+        let mut sink = SinkText::default();
+        assert_eq!(sink.changed("ls"), "ls");
+        sink.clear();
+        assert_eq!(sink.composed(true), "");
+        assert_eq!(sink.changed("lsni"), "");
+        assert_eq!(sink.changed("ni"), "");
+        assert_eq!(sink.changed("你"), "");
+        assert_eq!(sink.composed(false), "你");
+        // Sent as it changes: only the composition's own changes are.
+        let mut sink = SinkText {
+            live: true,
+            ..SinkText::default()
+        };
+        assert_eq!(sink.changed("ls"), "ls");
+        sink.clear();
+        assert_eq!(sink.composed(true), "");
+        assert_eq!(sink.changed("lsteh"), "teh");
+        assert_eq!(sink.changed("teh"), "");
+        assert_eq!(sink.changed("the"), "\u{7f}\u{7f}he");
     }
 
     #[test]
