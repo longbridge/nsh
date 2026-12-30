@@ -178,7 +178,7 @@ impl<M: TextEngine> Core<M> {
             let node = &mut self.nodes[key as usize];
             node.emitted = Some((origin, ratio));
             if node.prop_bits & prop_bit::CUT_BY_SHARE != 0 {
-                self.queue_widened(key, layout);
+                self.queue_if_wider(key, layout);
             }
             return;
         }

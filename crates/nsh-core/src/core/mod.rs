@@ -1739,6 +1739,9 @@ enum Cut {
     /// As `Own`, and there is more now: they are laid out again in that
     /// ([`Core::widen_attachments`]).
     Widens,
+    /// They were, and the text is not laid out with them yet: they stay as they
+    /// are if it has room for the widest of them ([`Core::fit_attachments`]).
+    Widened,
 }
 
 /// Taffy context of a text block.
@@ -1813,11 +1816,14 @@ struct TextContext<P> {
     /// be with more room: one that is not later may be cut by a width that came
     /// from them ([`Core::update_attachments`]).
     attachments_fit: bool,
+    /// The width from which on its attachments are as they are laid out now
+    /// ([`LaidOut::needs`]): they need not be fitted to one that is no less.
+    /// Where something of its own cuts them ([`Self::cut`]) the width its style
+    /// left its content box at most in its last layout, and for
+    /// [`Cut::Widened`] that of the widest of them.
+    attachments_need: f32,
     /// What cuts its attachments, where they do not fit in it.
     cut: Cut,
-    /// The width its style left its content box at most in its last layout,
-    /// for [`Cut::Own`].
-    cut_limit: f32,
     /// New test metadata must be mounted even when the glyphs are unchanged.
     metadata_changed: bool,
     /// `text-pretty`: a short last line takes words from the lines above
@@ -1983,8 +1989,8 @@ impl<P> TextContext<P> {
             attachment_width: f32::NAN,
             attached_width: f32::NAN,
             attachments_fit: false,
+            attachments_need: f32::INFINITY,
             cut: Cut::Around,
-            cut_limit: 0.0,
             metadata_changed: false,
             pretty: None,
         }
@@ -2017,8 +2023,12 @@ impl<P> TextContext<P> {
             attachment_width: self.attachment_width,
             attached_width: self.attached_width,
             attachments_fit: self.attachments_fit,
+            attachments_need: if self.cut == Cut::Around {
+                self.attachments_need
+            } else {
+                f32::INFINITY
+            },
             cut: Cut::Around,
-            cut_limit: 0.0,
             metadata_changed: false,
             pretty: self.pretty.as_ref().map(|_| Box::new(Pretty::new())),
         }

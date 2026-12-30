@@ -654,6 +654,10 @@ pub(super) struct LaidOut {
     /// The width its content gives its box where there is room for it, without
     /// its margins; 0 where its content gives it none.
     pub(super) natural_width: f32,
+    /// The width of its text from which on it is as it was laid out now, its
+    /// margins included: that of its content. Infinite where it is cut, or
+    /// takes a share of that width.
+    pub(super) needs: f32,
 }
 
 /// How an attachment stands in its line ([`Core::attachments_in_line`]).

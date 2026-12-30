@@ -1593,6 +1593,12 @@ impl<C> LayoutTree<C> {
         self.restore_style(restyled);
     }
 
+    /// Whether the view that the boxes of `node` show has percentages of the
+    /// width around them ([`Self::fix_percentages`]).
+    pub(crate) fn has_shares(&self, node: NodeId) -> bool {
+        has_shares(&self.nodes[key(self.laid_out(node))].style)
+    }
+
     /// Lays the box of `node` out with its percentages of a width being of
     /// what the boxes it is in leave of `width`, the one around them all,
     /// until [`Self::restore_style`]. These boxes take their width from
@@ -1637,6 +1643,7 @@ impl<C> LayoutTree<C> {
             style: &n.style,
             has_margin: margined.style.margin != Rect::zero(),
             reads_width: n.reads_parent.width,
+            takes_share: n.reads_parent.width && takes_share(&n.style),
         }
     }
 
@@ -1677,6 +1684,13 @@ impl<C> LayoutTree<C> {
         }
         // Both sides together are rounded once: two half pixels take one.
         let sides = |before: f32, after: f32, ratio: f32| {
+            let whole = |side: f32| {
+                let side = side * ratio;
+                side == side as i32 as f32
+            };
+            if whole(before) && whole(after) {
+                return (before, after);
+            }
             let first = super::text_measure::round(before, ratio);
             (
                 first,
@@ -1702,12 +1716,16 @@ impl<C> LayoutTree<C> {
     /// is then as large as the view it shows, without that one's margins.
     #[inline(never)]
     pub(crate) fn set_inline_margin(&mut self, node: NodeId, margin: InlineMargin) {
-        let mut layout = *self.unrounded_layout(node);
-        layout.margin = margin.kept;
-        if margin.inside {
-            layout.size = self.unrounded_layout(self.laid_out(node)).size;
+        let size = if margin.inside {
+            self.unrounded_layout(self.laid_out(node)).size
+        } else {
+            self.unrounded_layout(node).size
+        };
+        let layout = &mut self.nodes[key(node)].unrounded;
+        if layout.margin != margin.kept || layout.size != size {
+            (layout.margin, layout.size) = (margin.kept, size);
+            self.mark_stale(node);
         }
-        self.set_unrounded(node, layout);
     }
 
     /// Whether the width of the box of `node` can come from what is in it: it,
@@ -1857,6 +1875,9 @@ pub(crate) struct InlineBox<'a> {
     pub(crate) has_margin: bool,
     /// It has percentages of the width around it.
     pub(crate) reads_width: bool,
+    /// They make it another size also where its content fits in that width:
+    /// not a maximum of all of it.
+    pub(crate) takes_share: bool,
 }
 
 /// A node that is laid out with another style than its own, which is kept
@@ -2231,22 +2252,38 @@ impl Images {
 /// reads its parent's size: what it holds is laid out in its own, and where
 /// it goes, its own inset included, its parent works out.
 fn reads_parent(style: &Style) -> Size<bool> {
-    use taffy::CompactLength;
-    let reads =
-        |v: CompactLength| !matches!(v.tag(), CompactLength::LENGTH_TAG | CompactLength::AUTO_TAG);
-    let sides =
-        |r: taffy::Rect<CompactLength>| [r.left, r.right, r.top, r.bottom].into_iter().any(reads);
+    let reads = reads_around;
     Size {
-        width: reads(style.size.width.into_raw())
-            || reads(style.min_size.width.into_raw())
-            || reads(style.max_size.width.into_raw())
-            || sides(style.padding.map(|v| v.into_raw()))
-            || sides(style.border.map(|v| v.into_raw()))
-            || sides(style.margin.map(|v| v.into_raw())),
+        width: reads_width_apart_from_maximum(style) || reads(style.max_size.width.into_raw()),
         height: reads(style.size.height.into_raw())
             || reads(style.min_size.height.into_raw())
             || reads(style.max_size.height.into_raw()),
     }
+}
+
+/// Whether `v` is of what is around the box.
+fn reads_around(v: CompactLength) -> bool {
+    !matches!(v.tag(), CompactLength::LENGTH_TAG | CompactLength::AUTO_TAG)
+}
+
+/// Whether `style` has lengths of the width around its box, but for its
+/// maximum width.
+fn reads_width_apart_from_maximum(style: &Style) -> bool {
+    let reads = reads_around;
+    let sides = |r: Rect<CompactLength>| [r.left, r.right, r.top, r.bottom].into_iter().any(reads);
+    reads(style.size.width.into_raw())
+        || reads(style.min_size.width.into_raw())
+        || sides(style.padding.map(|v| v.into_raw()))
+        || sides(style.border.map(|v| v.into_raw()))
+        || sides(style.margin.map(|v| v.into_raw()))
+}
+
+/// Whether the width around the box of `style` changes it also where its
+/// content fits in that: a maximum of all of it does not.
+fn takes_share(style: &Style) -> bool {
+    let max = style.max_size.width.into_raw();
+    reads_width_apart_from_maximum(style)
+        || reads_around(max) && !(is_percent(max) && max.value() == 1.0)
 }
 
 /// Whether a leaf that answered `was` to `input` and now answers `now`
