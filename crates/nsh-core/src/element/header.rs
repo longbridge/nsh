@@ -259,27 +259,10 @@ fn decode_item(
 /// badges can change either way ([`kept_button`]).
 #[doc(hidden)]
 pub fn same_buttons(a: &[crate::HeaderItem], b: &[crate::HeaderItem]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| keeps_button(x, y))
-}
-
-/// For each of the `new` items, the one of `old` whose button it keeps where
-/// the lists are not the [same](same_buttons): its index, each used once. An
-/// item added, removed or moved leaves the other buttons as they are, with
-/// the menu open in one of them.
-#[doc(hidden)]
-pub fn kept_buttons(old: &[crate::HeaderItem], new: &[crate::HeaderItem]) -> Vec<Option<usize>> {
-    let mut used = vec![false; old.len()];
-    new.iter()
-        .map(|item| {
-            let at = (0..old.len()).find(|&i| !used[i] && keeps_button(&old[i], item))?;
-            used[at] = true;
-            Some(at)
-        })
-        .collect()
-}
-
-fn keeps_button(a: &crate::HeaderItem, b: &crate::HeaderItem) -> bool {
-    keepable(a, b) && a.menu.is_some() == b.menu.is_some()
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| keepable(x, y) && x.menu.is_some() == y.menu.is_some())
 }
 
 /// What a kept button ([`same_buttons`]) shows once updated to an
@@ -369,51 +352,6 @@ mod tests {
 
     use super::*;
     use crate::{HeaderItem as PlatformHeaderItem, HeaderSystemItem};
-
-    /// A list that grows, shrinks or changes order keeps the buttons of the
-    /// items still in it.
-    #[test]
-    fn an_item_keeps_its_button_wherever_it_moves() {
-        let symbol = |key: &str| keyed(key, HeaderItemContent::Symbol(Arc::from(key)));
-        let with_menu = |key: &str| PlatformHeaderItem {
-            menu: Some(Vec::new()),
-            ..symbol(key)
-        };
-        let unkeyed = |name: &str| PlatformHeaderItem {
-            key: None,
-            ..symbol(name)
-        };
-        let (more, mail) = (with_menu("more"), symbol("mail"));
-        let pair = [more.clone(), mail.clone()];
-        assert_eq!(
-            kept_buttons(std::slice::from_ref(&more), &pair),
-            [Some(0), None]
-        );
-        assert_eq!(kept_buttons(&pair, std::slice::from_ref(&mail)), [Some(1)]);
-        assert_eq!(
-            kept_buttons(&pair, &[mail.clone(), more.clone()]),
-            [Some(1), Some(0)]
-        );
-        // A button that gets a menu, or shows another system item, is new.
-        assert_eq!(
-            kept_buttons(&pair, &[symbol("more"), mail]),
-            [None, Some(1)]
-        );
-        let system = |item| keyed("s", HeaderItemContent::SystemItem(item));
-        let (add, done) = (
-            system(HeaderSystemItem::Add),
-            system(HeaderSystemItem::Done),
-        );
-        assert_eq!(kept_buttons(&[add], &[done, more]), [None, None]);
-        // Without keys, by what they show, each button once.
-        assert_eq!(
-            kept_buttons(
-                &[unkeyed("a"), unkeyed("b")],
-                &[unkeyed("b"), unkeyed("b"), unkeyed("a")]
-            ),
-            [Some(1), None, Some(0)]
-        );
-    }
 
     fn keyed(key: &str, content: HeaderItemContent) -> PlatformHeaderItem {
         PlatformHeaderItem {

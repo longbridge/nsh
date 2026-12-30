@@ -25,7 +25,7 @@ use nsh_core::{
     ModalAnimation, ModalConfig, ModalPresentation, NavShader, NodeId, PayloadValue, Points,
     ScreenAnimation, ScreenConfig, SheetDetent, Size,
     desktop::{MenuAction, MenuItem},
-    element::header::{KeptContent, MenuLifetime, kept_buttons, same_buttons},
+    element::header::{KeptContent, MenuLifetime, same_buttons},
 };
 use nsh_engine::EngineControl;
 use objc2::{
@@ -2753,6 +2753,22 @@ fn make_header_item(
     button
 }
 
+/// For each of the `new` items, the one of `old` whose button it keeps where
+/// the lists are not the [same](same_buttons): its index, each used once. An
+/// item added, removed or moved leaves the other buttons as they are, with
+/// the menu open in one of them.
+fn kept_buttons(old: &[HeaderItem], new: &[HeaderItem]) -> Vec<Option<usize>> {
+    let mut used = vec![false; old.len()];
+    new.iter()
+        .map(|item| {
+            let at = (0..old.len())
+                .find(|&i| !used[i] && same_buttons(&old[i..=i], std::slice::from_ref(item)))?;
+            used[at] = true;
+            Some(at)
+        })
+        .collect()
+}
+
 /// The buttons of `items`: those of `old` whose items stay, updated, and new
 /// ones for the others.
 fn made_buttons(
@@ -4593,6 +4609,61 @@ mod tests {
         DefinedClass, SharedMounter, StackDelegate, UINavigationController,
         activation_competes_with_content_pop, badge_symbol,
     };
+
+    /// A list that grows, shrinks or changes order keeps the buttons of the
+    /// items still in it.
+    #[test]
+    fn an_item_keeps_its_button_wherever_it_moves() {
+        use std::sync::Arc;
+
+        use nsh_core::{HeaderItem, HeaderItemContent, HeaderSystemItem};
+
+        use super::kept_buttons;
+
+        let item = |key: Option<&str>, content, menu: bool| {
+            HeaderItem::from_parts(
+                key.map(Arc::from),
+                content,
+                None,
+                false,
+                1,
+                menu.then(Vec::new),
+            )
+        };
+        let named = |name: &str| HeaderItemContent::Symbol(Arc::from(name));
+        let symbol = |key: &str| item(Some(key), named(key), false);
+        let unkeyed = |name: &str| item(None, named(name), false);
+        let (more, mail) = (item(Some("more"), named("more"), true), symbol("mail"));
+        let pair = [more.clone(), mail.clone()];
+        assert_eq!(
+            kept_buttons(std::slice::from_ref(&more), &pair),
+            [Some(0), None]
+        );
+        assert_eq!(kept_buttons(&pair, std::slice::from_ref(&mail)), [Some(1)]);
+        assert_eq!(
+            kept_buttons(&pair, &[mail.clone(), more.clone()]),
+            [Some(1), Some(0)]
+        );
+        // A button that gets a menu, or shows another system item, is new.
+        assert_eq!(
+            kept_buttons(&pair, &[symbol("more"), mail]),
+            [None, Some(1)]
+        );
+        let system = |kind| item(Some("s"), HeaderItemContent::SystemItem(kind), false);
+        let (add, done) = (
+            system(HeaderSystemItem::Add),
+            system(HeaderSystemItem::Done),
+        );
+        assert_eq!(kept_buttons(&[add], &[done, more]), [None, None]);
+        // Without keys, by what they show, each button once.
+        assert_eq!(
+            kept_buttons(
+                &[unkeyed("a"), unkeyed("b")],
+                &[unkeyed("b"), unkeyed("b"), unkeyed("a")]
+            ),
+            [Some(1), None, Some(0)]
+        );
+    }
 
     /// A button that comes beside another leaves it the same object, so the
     /// menu open in it stays.
