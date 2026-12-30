@@ -59,6 +59,27 @@ pub(crate) fn disabled_in_tree(tree: &Mounter, id: NodeId) -> bool {
     false
 }
 
+/// Whether `id` belongs to `scope` and neither it nor any ancestor inside
+/// `scope` is disabled (one walk when `tree.geometry_stale` is true).
+fn enabled_in_scope(tree: &Mounter, id: NodeId, scope: NodeId) -> bool {
+    let mut cur = host(tree, id);
+    let mut found = ROOT_ID;
+    while let Some(view) = tree.get(cur) {
+        if view.props.accessibility.state.disabled || (view.states & DISABLED != 0) {
+            return false;
+        }
+        if view.kind == ViewKind::Modal {
+            found = cur;
+            break;
+        }
+        let Some(parent) = view.parent else {
+            break;
+        };
+        cur = parent;
+    }
+    found == scope
+}
+
 /// Where stop `id` comes in the focus order: its view's place in the tree,
 /// a link right after its text, in text order.
 fn order(tree: &Mounter, id: NodeId) -> (usize, usize) {
@@ -278,18 +299,19 @@ impl Keyboard {
         geometry: &'a [Geometry],
         scope: NodeId,
     ) -> Vec<&'a Geometry> {
+        let fresh = !tree.geometry_stale;
         let mut candidates: Vec<_> = geometry
             .iter()
             .filter(|g| {
-                // A text's link: while its text is a part of the scope.
-                if let Some(span) = tree.spans.get(&g.id) {
-                    return input_scope(tree, span.view) == scope
-                        && !disabled_in_tree(tree, span.view)
-                        && g.bounds.right > g.bounds.left
-                        && g.bounds.bottom > g.bounds.top;
-                }
-                input_scope(tree, g.id) == scope
-                    && tree.get(g.id).is_some_and(|view| {
+                if fresh {
+                    if g.disabled || g.scope != scope {
+                        return false;
+                    }
+                    // A text's link: while its text is a part of the scope.
+                    if tree.spans.contains_key(&g.id) {
+                        return g.bounds.right > g.bounds.left && g.bounds.bottom > g.bounds.top;
+                    }
+                    return tree.get(g.id).is_some_and(|view| {
                         let editable = view.input.as_ref().is_some_and(|config| config.editable);
                         let subcell_input = editable
                             || (view.input.is_some() && view.props.focusable == Some(true));
@@ -299,12 +321,27 @@ impl Keyboard {
                         // as on the other platforms (including when
                         // read-only and explicitly focusable); a control
                         // without Cells is not there.
-                        !disabled_in_tree(tree, g.id)
-                            && view.props.focus_stop(has_press(view.events) || editable)
+                        view.props.focus_stop(has_press(view.events) || editable)
                             && (subcell_input
                                 || (g.bounds.right > g.bounds.left
                                     && g.bounds.bottom > g.bounds.top))
-                    })
+                    });
+                }
+                // A text's link: while its text is a part of the scope.
+                if let Some(span) = tree.spans.get(&g.id) {
+                    return g.bounds.right > g.bounds.left
+                        && g.bounds.bottom > g.bounds.top
+                        && enabled_in_scope(tree, span.view, scope);
+                }
+                tree.get(g.id).is_some_and(|view| {
+                    let editable = view.input.as_ref().is_some_and(|config| config.editable);
+                    let subcell_input =
+                        editable || (view.input.is_some() && view.props.focusable == Some(true));
+                    view.props.focus_stop(has_press(view.events) || editable)
+                        && (subcell_input
+                            || (g.bounds.right > g.bounds.left && g.bounds.bottom > g.bounds.top))
+                        && enabled_in_scope(tree, g.id, scope)
+                })
             })
             .collect();
         candidates.sort_by_key(|g| order(tree, g.id));
@@ -821,7 +858,7 @@ impl Keyboard {
         // and the terminal's scroll step only apply to native scrolling.
         if let Some(((id, view), takes)) = nsh_core::input::wheel_listener(
             path.clone(),
-            |&(id, v)| v.events.contains(EventKind::Wheel) && !disabled_in_tree(tree, id),
+            |(_, v)| v.events.contains(EventKind::Wheel) && !v.props.accessibility.state.disabled,
             |(_, v)| v.scroll.is_some(),
         ) && let Some(g) = cx.geometry.get(view.geometry_index)
             && g.id == id

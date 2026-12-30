@@ -1595,9 +1595,7 @@ impl AppView {
             && let Some((mut press, origin, cells)) = self.field_press.take()
         {
             let page = crate::input::page_point(mouse, self.area, self.options.cells);
-            let fire = self.tree.get(press.node).is_some()
-                && !crate::keyboard::disabled_in_tree(&self.tree, press.node)
-                && cells.contains(position);
+            let fire = self.tree.get(press.node).is_some() && cells.contains(position);
             for event in press.press_out(fire) {
                 crate::input::dispatch(&control, &press, event, page, origin);
             }

@@ -208,7 +208,6 @@ struct Drag {
     path: Vec<NodeId>,
     candidates: Vec<(NodeId, nsh_core::input::Candidate)>,
     gate: Option<nsh_core::input::Gate>,
-    gate_id: Option<NodeId>,
     active: Option<(NodeId, nsh_core::input::Candidate)>,
     velocity: nsh_core::input::VelocityTracker,
     activated: Option<NodeId>,
@@ -298,9 +297,7 @@ impl Pointer {
             let Some(view) = cx.tree.get(id) else {
                 break;
             };
-            if view.events.contains(EventKind::Touch)
-                && !crate::keyboard::disabled_in_tree(cx.tree, id)
-            {
+            if view.events.contains(EventKind::Touch) && !view.props.accessibility.state.disabled {
                 path.push(id);
             }
             node = if id == scope { None } else { view.parent };
@@ -315,7 +312,6 @@ impl Pointer {
             path,
             candidates: Vec::new(),
             gate: None,
-            gate_id: None,
             active: None,
             velocity: Default::default(),
             activated: None,
@@ -343,7 +339,7 @@ impl Pointer {
                 break;
             };
             if view.events.contains(EventKind::ContextMenu)
-                && !crate::keyboard::disabled_in_tree(cx.tree, id)
+                && !view.props.accessibility.state.disabled
             {
                 let origin = cx
                     .geometry
@@ -449,7 +445,7 @@ impl Pointer {
     fn chain_hears_aux(&self, start: NodeId, scope: NodeId, tree: &Mounter) -> bool {
         self.chain_of(start, scope, tree).into_iter().any(|id| {
             tree.get(id).is_some_and(|view| {
-                !crate::keyboard::disabled_in_tree(tree, id)
+                !view.props.accessibility.state.disabled
                     && view.events.contains(EventKind::AuxClick)
             })
         })
@@ -500,7 +496,7 @@ impl Pointer {
             |&id| visible_target(cx.tree, id) && crate::keyboard::contains(cx.tree, scope, id),
             |&id| {
                 cx.tree.get(id).is_some_and(|view| {
-                    !crate::keyboard::disabled_in_tree(cx.tree, id)
+                    !view.props.accessibility.state.disabled
                         && view.events.contains(EventKind::AuxClick)
                 })
             },
@@ -614,16 +610,11 @@ impl Pointer {
         self.aux_clicks.cancel_removed(|&id| {
             !visible_target(cx.tree, id) || !crate::keyboard::contains(cx.tree, scope, id)
         });
-        if let Some(drag) = self.drag.as_mut() {
-            prune_disabled_candidates(cx.tree, drag);
-        }
-        if self.drag.as_ref().is_some_and(|drag| {
-            !visible_target(cx.tree, drag.target)
-                || drag_disabled(cx.tree, drag, self.pressed.as_ref())
-        }) || self.pressed.as_ref().is_some_and(|(press, _)| {
-            !visible_target(cx.tree, press.view)
-                || crate::keyboard::disabled_in_tree(cx.tree, press.view)
-        }) {
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|drag| !visible_target(cx.tree, drag.target))
+        {
             self.cancel_primary(cx.tree, Some(cx.control));
         }
         let Some(mouse) = self.last else {
@@ -752,11 +743,11 @@ impl Pointer {
         } else {
             Handled::Ignored
         };
-        if self.pressed.as_ref().is_some_and(|(press, _)| {
-            !visible_target(tree, press.view)
-                || crate::keyboard::disabled_in_tree(tree, press.view)
-                || !crate::keyboard::contains(tree, scope, press.view)
-        }) {
+        if self
+            .pressed
+            .as_ref()
+            .is_some_and(|(press, _)| !crate::keyboard::contains(tree, scope, press.view))
+        {
             self.cancel_primary(tree, Some(control));
         }
         let position = Position::new(mouse.column, mouse.row);
@@ -766,14 +757,11 @@ impl Pointer {
         } else if matches!(mouse.kind, MouseKind::Down(MouseButton::Middle)) {
             self.aux_clicks.cancel_any_button(AuxClickButton::Middle);
         }
-        if let Some(drag) = self.drag.as_mut() {
-            prune_disabled_candidates(tree, drag);
-        }
-        if self.drag.as_ref().is_some_and(|drag| {
-            !visible_target(tree, drag.target)
-                || drag_disabled(tree, drag, self.pressed.as_ref())
-                || !crate::keyboard::contains(tree, scope, drag.target)
-        }) {
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|drag| !crate::keyboard::contains(tree, scope, drag.target))
+        {
             self.cancel_primary(tree, Some(control));
         }
         if matches!(
@@ -800,12 +788,7 @@ impl Pointer {
                 drag.active = None;
             }
             drag.activated =
-                nsh_core::input::Gate::step(&mut drag.gate, &mut drag.candidates, moved.x, moved.y)
-                    .filter(|&id| !crate::keyboard::disabled_in_tree(tree, id));
-            if drag.gate.is_none() {
-                drag.gate_id = None;
-                prune_disabled_candidates(tree, &mut drag);
-            }
+                nsh_core::input::Gate::step(&mut drag.gate, &mut drag.candidates, moved.x, moved.y);
             if drag.active.is_none()
                 && tree.responder.is_none()
                 && moved.x.abs().max(moved.y.abs()) > nsh_core::input::PAN_SLOP
@@ -816,8 +799,7 @@ impl Pointer {
                     moved.x,
                     moved.y,
                 )
-                .copied()
-                .filter(|(id, _)| !crate::keyboard::disabled_in_tree(tree, *id));
+                .copied();
                 if let Some((id, nsh_core::input::Candidate::Scroll { horizontal })) = drag.active {
                     if let Some(scroll) = tree.get(id).and_then(|view| view.scroll.as_ref()) {
                         drag.scroll_start = if horizontal { scroll.x } else { scroll.y };
@@ -899,14 +881,6 @@ impl Pointer {
         match mouse.kind {
             MouseKind::Down(MouseButton::Left) => {
                 self.cancel_primary(tree, Some(control));
-                // A pressable span (a nested `<Text onPress>`, a link) under
-                // the pointer takes the press before the views around it.
-                // The span is no view of its own: its text view (`view`)
-                // stands for it in the tree.
-                let link = hit.and_then(|hit| {
-                    link_at(tree, geometry, hit.node, page).map(|link| (link, hit))
-                });
-                let target = tap_target(tree, geometry, hit, link, scope);
                 if let Some(hit) = hit {
                     let mut grab = nsh_core::input::Grab::default();
                     // An edge pan's edges are the terminal area's.
@@ -916,14 +890,12 @@ impl Pointer {
                     );
                     let options = nsh_core::input::GrabOptions::new(true, false, false, true)
                         .start(page, surface);
-                    let mut gate_id = None;
                     let mut node = Some(hit.node);
                     while let Some(id) = node {
                         let Some(view) = tree.get(id) else {
                             break;
                         };
-                        if !crate::keyboard::disabled_in_tree(tree, id) {
-                            let had_gate = grab.gate.is_some();
+                        if !view.props.accessibility.state.disabled {
                             grab.add(
                                 &id,
                                 &nsh_core::input::Link::new(
@@ -936,9 +908,6 @@ impl Pointer {
                                 ),
                                 options,
                             );
-                            if !had_gate && grab.gate.is_some() {
-                                gate_id = Some(id);
-                            }
                         }
                         node = if id == scope { None } else { view.parent };
                     }
@@ -951,7 +920,7 @@ impl Pointer {
                     }
                     if !grab.path.is_empty()
                         || !grab.candidates.is_empty()
-                        || target.is_some()
+                        || hit.target.is_some()
                         || !self.active_states.is_empty()
                     {
                         let mut drag = Drag {
@@ -964,7 +933,6 @@ impl Pointer {
                             path: grab.path,
                             candidates: grab.candidates,
                             gate: grab.gate,
-                            gate_id,
                             active: None,
                             velocity: Default::default(),
                             activated: None,
@@ -976,6 +944,20 @@ impl Pointer {
                         self.drag = Some(drag);
                     }
                 }
+                // A pressable span (a nested `<Text onPress>`, a link) under
+                // the pointer takes the press before the views around it.
+                // The span is no view of its own: its text view (`view`)
+                // stands for it in the tree.
+                let link = hit.and_then(|hit| {
+                    link_at(tree, geometry, hit.node, page).map(|link| (link, hit))
+                });
+                let target = link
+                    .map(|(link, hit)| (hit.node, link.node, link.events, hit.node_origin))
+                    .or_else(|| {
+                        let (id, origin) =
+                            hit.and_then(|hit| hit.target.map(|id| (id, hit.origin)))?;
+                        Some((id, id, tree.get(id)?.events, origin))
+                    });
                 let Some((view, id, events, origin)) = target else {
                     return if self.drag.is_some() {
                         Handled::Yes
@@ -997,16 +979,13 @@ impl Pointer {
                 let Some((mut press, origin)) = self.pressed.take() else {
                     return unused;
                 };
-                let link = hit.and_then(|hit| {
-                    link_at(tree, geometry, hit.node, page).map(|link| (link, hit))
-                });
+                let link = hit.and_then(|hit| link_at(tree, geometry, hit.node, page));
                 if tree.get(press.view).is_none() {
                     return unused;
                 }
                 let fire = match link {
-                    Some((link, _)) => link.node == press.node,
-                    None => tap_target(tree, geometry, hit, None, scope)
-                        .is_some_and(|(_, id, _, _)| id == press.node),
+                    Some(link) => link.node == press.node,
+                    None => hit.is_some_and(|hit| hit.target == Some(press.node)),
                 };
                 for event in press.press_out(fire) {
                     dispatch(control, &press, event, page, origin);
@@ -1046,9 +1025,6 @@ fn link_at(
     page: Point<Points>,
 ) -> Option<nsh_core::TextLink> {
     let view = tree.get(id)?;
-    if crate::keyboard::disabled_in_tree(tree, id) {
-        return None;
-    }
     let text = view.text_content.as_ref()?;
     if text.links.is_empty() {
         return None;
@@ -1078,7 +1054,7 @@ fn context_link_at(
     page: Point<Points>,
 ) -> Option<nsh_core::TextLink> {
     let view = tree.get(id)?;
-    if crate::keyboard::disabled_in_tree(tree, id) {
+    if view.props.accessibility.state.disabled {
         return None;
     }
     let text = view.text_content.as_ref()?;
@@ -1141,99 +1117,6 @@ fn pan_event(tree: &Mounter, control: &EngineControl, id: NodeId, kind: EventKin
             value_y: value_y.map(Points),
         },
     );
-}
-
-fn tap_target(
-    tree: &Mounter,
-    geometry: &[Geometry],
-    hit: Option<&Hit>,
-    link: Option<(nsh_core::TextLink, &Hit)>,
-    scope: NodeId,
-) -> Option<(NodeId, NodeId, nsh_core::EventMask, Point<Points>)> {
-    if let Some((link, hit)) = link {
-        return Some((hit.node, link.node, link.events, hit.node_origin));
-    }
-    let hit = hit?;
-    let start = hit.target?;
-    let mut node = Some(start);
-    while let Some(id) = node {
-        let view = tree.get(id)?;
-        if !crate::keyboard::disabled_in_tree(tree, id)
-            && view.props.pointer_events != nsh_core::PointerEvents::BoxNone
-            && nsh_core::input::has_tap(view.events)
-        {
-            let origin = if id == start {
-                hit.origin
-            } else {
-                geometry
-                    .iter()
-                    .find(|g| g.id == id)
-                    .map_or(hit.node_origin, |g| g.frame.origin)
-            };
-            return Some((id, id, view.events, origin));
-        }
-        node = if id == scope { None } else { view.parent };
-    }
-    None
-}
-
-fn prune_disabled_candidates(tree: &Mounter, drag: &mut Drag) {
-    if drag
-        .gate_id
-        .is_some_and(|id| crate::keyboard::disabled_in_tree(tree, id))
-    {
-        drag.gate = None;
-        drag.gate_id = None;
-    }
-    if let Some(gate) = drag.gate.as_ref() {
-        let outer = gate.outer().min(drag.candidates.len());
-        for (id, candidate) in &mut drag.candidates[..outer] {
-            if crate::keyboard::disabled_in_tree(tree, *id) {
-                *candidate = nsh_core::input::Candidate::Pan {
-                    x: false,
-                    y: false,
-                    activation: None,
-                };
-            }
-        }
-        let mut i = outer;
-        while i < drag.candidates.len() {
-            if crate::keyboard::disabled_in_tree(tree, drag.candidates[i].0) {
-                drag.candidates.remove(i);
-            } else {
-                i += 1;
-            }
-        }
-    } else {
-        drag.candidates
-            .retain(|(id, _)| !crate::keyboard::disabled_in_tree(tree, *id));
-    }
-}
-
-fn drag_disabled(
-    tree: &Mounter,
-    drag: &Drag,
-    pressed: Option<&(Press<NodeId>, Point<Points>)>,
-) -> bool {
-    drag.active
-        .is_some_and(|(id, _)| crate::keyboard::disabled_in_tree(tree, id))
-        || drag
-            .path
-            .iter()
-            .any(|&id| crate::keyboard::disabled_in_tree(tree, id))
-        || pressed.is_some_and(|(press, _)| crate::keyboard::disabled_in_tree(tree, press.view))
-        || (!drag.candidates.iter().any(|(id, candidate)| {
-            !matches!(
-                candidate,
-                nsh_core::input::Candidate::Pan {
-                    x: false,
-                    y: false,
-                    activation: None,
-                }
-            ) && !crate::keyboard::disabled_in_tree(tree, *id)
-        }) && drag.path.is_empty()
-            && pressed.is_none()
-            && crate::keyboard::disabled_in_tree(tree, drag.target))
 }
 
 fn visible_target(tree: &Mounter, mut id: NodeId) -> bool {

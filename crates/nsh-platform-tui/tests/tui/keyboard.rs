@@ -2275,6 +2275,22 @@ fn StaleRawKeyOnDisable() -> impl IntoElement {
                     .child(text("stale-child")),
             ),
         )
+        .child(
+            view().disabled(disabled).child(
+                view()
+                    .h(px(16.0))
+                    .focusable(true)
+                    .on_focus(move |_: &()| focused.set("sibling"))
+                    .child(text("stale-sibling")),
+            ),
+        )
+        .child(
+            view()
+                .h(px(16.0))
+                .focusable(true)
+                .on_focus(move |_: &()| focused.set("after"))
+                .child(text("after")),
+        )
         .child(text(move || {
             format!(
                 "dis:{} foc:{} heard:{} pr:{}",
@@ -2287,7 +2303,7 @@ fn StaleRawKeyOnDisable() -> impl IntoElement {
 }
 
 #[test]
-fn stale_raw_key_is_blocked_when_on_focus_disables_ancestor() {
+fn stale_raw_key_and_tab_skip_disabled_ancestor_before_redraw() {
     let (mut view, rx) = surface();
     let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
     view.load(App::Rust(Root::new::<StaleRawKeyOnDisable>(|| ())))
@@ -2301,13 +2317,15 @@ fn stale_raw_key_is_blocked_when_on_focus_disables_ancestor() {
 
     assert_eq!(view.handle(key("Tab", Default::default())), Handled::Yes);
     // Before render() runs reconcile(), catch_up_with_focus applies the batch
-    // that disabled the ancestor; raw_target must not dispatch KeyDown to it.
+    // that disabled both ancestors; raw_target must not dispatch KeyDown to it,
+    // and Tab must fall back to a live tree check and skip stale-sibling.
     assert_eq!(view.handle(key("a", Default::default())), Handled::Ignored);
+    assert_eq!(view.handle(key("Tab", Default::default())), Handled::Yes);
     view.handle(ctrl("k"));
     draw_until(&mut view, &mut terminal, &rx, "pr:1");
     let dump = super::dock::dump(&terminal);
     assert!(
-        dump.contains("dis:true foc:child heard:none pr:1"),
-        "stale raw key dispatched to disabled descendant:\n{dump}"
+        dump.contains("dis:true foc:after heard:none pr:1"),
+        "stale raw key or Tab reached disabled descendant:\n{dump}"
     );
 }

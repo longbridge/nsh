@@ -101,11 +101,13 @@ pub(crate) struct Hit {
 #[derive(Clone, Copy)]
 pub(crate) struct Geometry {
     pub(crate) id: NodeId,
+    pub(crate) scope: NodeId,
     pub(crate) bounds: CellBounds,
     pub(crate) visible: Rect,
     pub(crate) frame: Bounds<Points>,
     pub(crate) text_frame: Option<Bounds<Points>>,
     pub(crate) scroll_origin: Point<Points>,
+    pub(crate) disabled: bool,
 }
 
 /// How a frame is drawn: the size of a Cell, the app's appearance at the
@@ -166,7 +168,10 @@ pub(crate) fn draw(
         sticky: Vec::new(),
     };
     painter.pane = focus_pane(painter.tree);
-    let root = Layer::default();
+    let root = Layer {
+        scope: ROOT_ID,
+        ..Default::default()
+    };
     painter.view(ROOT_ID, Point::default(), clip, 1.0, page, root, true, None);
     join_lines(painter.buffer, &painter.dividers);
     let mut index = 0;
@@ -182,20 +187,8 @@ pub(crate) fn draw(
                 overlay: true,
                 modal: true,
                 in_modal: true,
-                boxed: false,
-                title: None,
-                viewport: None,
-                disabled: false,
-                pane: false,
-                right_line: None,
-                field_group: false,
-                lined_group: false,
-                handle: false,
-                rule: false,
-                track: false,
-                frame: None,
-                parent: None,
-                in_text: false,
+                scope: modal,
+                ..Default::default()
             };
             let joined = painter.dividers.len();
             painter.view(modal, Point::default(), clip, 1.0, page, layer, true, None);
@@ -207,6 +200,7 @@ pub(crate) fn draw(
     painter.tree.text_cells = std::mem::take(&mut painter.text_cells);
     painter.tree.links = std::mem::take(&mut painter.links);
     painter.tree.spans = std::mem::take(&mut painter.spans);
+    painter.tree.geometry_stale = false;
     if painter.tree.menus.is_open() {
         painter.hits.clear();
         painter
@@ -242,6 +236,8 @@ struct Layer {
     /// Inside a disabled view: drawn faint (dim) whatever the view's own
     /// frame, as its content may stand outside it.
     disabled: bool,
+    /// Focus scope (`ROOT_ID` or the enclosing modal's `NodeId`).
+    scope: NodeId,
     /// Inside the innermost box with a line around the focused view (a
     /// pane): its selected rows are where the keys go, an accent band.
     pane: bool,
@@ -359,25 +355,14 @@ impl Painter<'_> {
         pointer: bool,
         press: Option<(NodeId, Point<Points>)>,
     ) {
-        let disabled = layer.disabled
-            || self.tree.get(id).is_some_and(|view| {
-                view.props.accessibility.state.disabled || view.states & state::DISABLED != 0
-            });
-        let open = (!disabled)
-            .then(|| {
-                self.tree
-                    .get(id)
-                    .and_then(|view| view.props.href.as_deref())
-                    .and_then(|href| crate::link::open(id, href))
-            })
-            .flatten();
-        let outer = if disabled {
-            self.link.take()
-        } else {
-            match open {
-                Some(open) => self.link.replace(open),
-                None => self.link.clone(),
-            }
+        let open = self
+            .tree
+            .get(id)
+            .and_then(|view| view.props.href.as_deref())
+            .and_then(|href| crate::link::open(id, href));
+        let outer = match open {
+            Some(open) => self.link.replace(open),
+            None => self.link.clone(),
         };
         self.view_content(id, origin, clip, opacity, ground, layer, pointer, press);
         self.link = outer;
@@ -521,12 +506,12 @@ impl Painter<'_> {
         let cell_origin = bounds.origin(cells, area);
 
         let pointer = pointer && view.props.pointer_events != PointerEvents::None;
-        let disabled = layer.disabled
+        let disabled_in_tree = layer.disabled
             || view.props.accessibility.state.disabled
             || view.states & state::DISABLED != 0;
         let press = if pointer
             && view.props.pointer_events != PointerEvents::BoxNone
-            && !disabled
+            && !view.props.accessibility.state.disabled
             // The terminal's mouse holds no long press: a view that
             // listens only to `onLongPress` leaves the clicks to the one
             // around it.
@@ -734,19 +719,19 @@ impl Painter<'_> {
         view.geometry_index = self.geometry.len();
         self.geometry.push(Geometry {
             id,
+            scope: layer.scope,
             bounds,
             visible,
             frame: Bounds::new(cell_origin, frame.size),
             text_frame: text_bounds.map(|text| text.points(cells, area)),
             scroll_origin,
+            disabled: disabled_in_tree,
         });
         // A text's links that are stops of Tab stand after it, each where
         // its characters are drawn.
         if let (Some(content), Some((layout, _)), Some(text_bounds)) =
             (&view.text_content, &view.text, text_bounds)
-            && !layer.disabled
-            && !view.props.accessibility.state.disabled
-            && view.states & state::DISABLED == 0
+            && !disabled_in_tree
             && let Some(layout) = layout.downcast::<CellLayout>()
             && content.links.iter().any(|link| link.focus_stop)
         {
@@ -768,11 +753,13 @@ impl Painter<'_> {
                 let link_bounds = CellBounds::new(frame, cells, area).fitted(text_bounds);
                 self.geometry.push(Geometry {
                     id: link.node,
+                    scope: layer.scope,
                     bounds: link_bounds,
                     visible: link_bounds.clipped(visible),
                     frame,
                     text_frame: None,
                     scroll_origin: Point::default(),
+                    disabled: false,
                 });
                 self.spans.insert(
                     link.node,
@@ -1137,15 +1124,12 @@ impl Painter<'_> {
                 };
                 let rule = rule_axis(layout, view, ground, layer.handle || layer.rule)
                     .filter(|_| !layer.track);
-                let disabled = layer.disabled
-                    || view.props.accessibility.state.disabled
-                    || view.states & state::DISABLED != 0;
                 let cells = TextCells {
                     text: &mut self.text_cells,
                     links: &mut self.links,
-                    link: (!disabled).then_some(self.link.as_ref()).flatten(),
+                    link: self.link.as_ref(),
                 };
-                text(self.buffer, cells, place, view, ground, disabled);
+                text(self.buffer, cells, place, view, ground);
                 if let Some(down) = rule {
                     let drawn = text_bounds.clipped(visible);
                     let glyph = if down { "│" } else { "─" };
@@ -2170,7 +2154,6 @@ fn text(
     place: TextPlace<'_>,
     view: &NshView,
     ground: Ground,
-    disabled: bool,
 ) {
     let TextCells {
         text: text_cells,
@@ -2187,8 +2170,7 @@ fn text(
     } = place;
     let visible = bounds.clipped(visible);
     let mut inline_links = None;
-    if !disabled
-        && let Some(text) = &view.text_content
+    if let Some(text) = &view.text_content
         && !text.link_hrefs.is_empty()
     {
         let mut pending = Vec::with_capacity(text.link_hrefs.len());
