@@ -4572,6 +4572,12 @@ pub enum Prop {
     /// layout, rather than laid out through (a holder of the app's JSX is).
     #[prop(js = "ownBox", internal)]
     OwnBox(bool),
+    /// Set by Rust components whose flex rows share their room equally (a
+    /// calendar's weeks): where its content gives the view's main size, it
+    /// is what its items need to flex by the same fraction, so equal shares
+    /// are each as wide as the widest item. Not a JS prop.
+    #[doc(hidden)]
+    IntrinsicFlexFraction(bool),
     /// An accessibility property.
     #[prop(nested)]
     Accessibility(AccessibilityProp),

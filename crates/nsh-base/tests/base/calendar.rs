@@ -2202,3 +2202,117 @@ fn a_calendar_given_a_width_shares_it_whatever_width_its_items_have() {
         assert!((width.0 - 50.0).abs() < 0.5, "{day} is {width:?} wide");
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Props)]
+struct PartedProps {
+    row: Option<String>,
+    body: Option<String>,
+    item: Option<String>,
+    month: Option<String>,
+    months: u32,
+    /// The calendar's width, else its content's.
+    width: Option<f32>,
+}
+
+/// A calendar whose parts take the app's classes.
+#[component]
+fn Parted(props: PartedProps) -> impl IntoElement {
+    let mut el = calendar()
+        .default_value(Date::Single(Some(d(2026, 10, 9))))
+        .number_of_months(props.months);
+    if let Some(c) = props.row {
+        el = el.row_class(SharedString::from(c));
+    }
+    if let Some(c) = props.body {
+        el = el.body_class(SharedString::from(c));
+    }
+    if let Some(c) = props.item {
+        el = el.item_class(SharedString::from(c));
+    }
+    if let Some(c) = props.month {
+        el = el.month_class(SharedString::from(c));
+    }
+    if let Some(w) = props.width {
+        el = el.w(px(w));
+    }
+    view().items_start().child(el)
+}
+
+/// Where the days `days` are, `x y w h` each (`-` for one not on screen).
+fn frames_of(props: PartedProps, days: &[&str]) -> String {
+    let app = launch(nsh_testing::windowed_root_with::<Parted>(move || {
+        props.clone()
+    }));
+    days.iter()
+        .map(
+            |day| match app.screen().layout(&format!("label:{day}")).unwrap() {
+                Some(l) => {
+                    let b = l.bounds;
+                    format!(
+                        "{} {} {} {}",
+                        b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0
+                    )
+                }
+                None => "-".to_owned(),
+            },
+        )
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What `main` laid out before the rows became grid tracks: the app's
+/// classes that take over the rows' layout (`flex` on a row or the body,
+/// `flex-none` on an item or a month, a width of the items' own, gaps)
+/// lay the parts out as they did, in a calendar 350 wide and in one that
+/// takes its content's width.
+#[test]
+fn the_apps_classes_lay_the_parts_out_as_before() {
+    let base = PartedProps {
+        row: None,
+        body: None,
+        item: None,
+        month: None,
+        months: 1,
+        width: None,
+    };
+    let days = ["2026-10-01", "2026-10-07", "2026-10-31"];
+    let two = ["2026-10-01", "2026-10-31", "2026-11-01", "2026-11-30"];
+    let class = |s: &str| Some(s.to_owned());
+    #[rustfmt::skip]
+    let cases: Vec<(PartedProps, &[&str], [&str; 2])> = vec![
+        (PartedProps { row: class("flex w-full mt-2"), ..base.clone() }, &days,
+            ["64 50 16 16, 48 74 16 17, 96 149 16 17", "200 50 50 16, 150 74 50 17, 300 149 50 17"]),
+        (PartedProps { row: class("flex-row justify-between"), ..base.clone() }, &days,
+            ["64 34 16 16, 48 50 16 17, 96 101 16 17", "200 34 50 16, 150 50 50 17, 300 101 50 17"]),
+        (PartedProps { row: class("gap-1"), ..base.clone() }, &days,
+            ["80 34 16 16, 60 50 16 17, 120 101 16 17", "202 34 47 16, 152 50 46 17, 303 101 47 17"]),
+        (PartedProps { body: class("gap-4"), months: 2, ..base.clone() }, &two,
+            ["64 34 16 16, 96 101 16 17, 128 34 16 16, 144 101 16 17", "95 34 24 16, 143 101 24 17, 183 34 24 16, 207 101 24 17"]),
+        (PartedProps { body: class("flex"), months: 2, ..base.clone() }, &two,
+            ["64 34 16 16, 96 101 16 17, 112 34 16 16, 128 101 16 17", "100 34 25 16, 150 101 25 17, 175 34 25 16, 200 101 25 17"]),
+        (PartedProps { item: class("w-8 flex-none"), ..base.clone() }, &days,
+            ["128 34 32 16, 96 50 32 17, 192 101 32 17", "128 34 32 16, 96 50 32 17, 192 101 32 17"]),
+        (PartedProps { item: class("w-8"), ..base.clone() }, &days,
+            ["128 34 32 16, 96 50 32 17, 192 101 32 17", "200 34 50 16, 150 50 50 17, 300 101 50 17"]),
+        (PartedProps { item: class("h-8 min-w-8"), ..base.clone() }, &days,
+            ["128 64 32 32, 96 96 32 32, 192 192 32 32", "200 64 50 32, 150 96 50 32, 300 192 50 32"]),
+        (PartedProps { month: class("flex-none"), months: 2, ..base.clone() }, &two,
+            ["64 34 16 16, 96 101 16 17, 112 34 16 16, 128 101 16 17", "64 34 16 16, 96 101 16 17, 112 34 16 16, 128 101 16 17"]),
+        (base.clone(), &days,
+            ["64 34 16 16, 48 50 16 17, 96 101 16 17", "200 34 50 16, 150 50 50 17, 300 101 50 17"]),
+    ];
+    let mut differ = Vec::new();
+    for (props, days, [fitted, wide]) in cases {
+        for (width, expected) in [(None, fitted), (Some(350.0), wide)] {
+            let p = PartedProps {
+                width,
+                ..props.clone()
+            };
+            let laid = frames_of(p.clone(), days);
+            if laid != expected {
+                differ.push(format!("{p:?}\n  laid out {laid}\n  before   {expected}"));
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}

@@ -16,9 +16,8 @@ The calendar owns the behavior: the value (the app's, or its own), the shown mon
 be picked, the keyboard and what screen readers hear. The look is the app's: it styles the header, the body, each
 month, each row and each item, and draws the items' content (the months' and weekdays' names, today's mark, the
 range's band). The grid fills the width it is given, as a table's columns do: the months share it and the items of a
-row share the row in columns of one width, so a calendar in a phone's sheet spans the screen, and in a popup sized to
-its content each column is as wide as its widest item (a two-digit day, a month's name). An item or a month fills its
-column whatever width it has; `max-w-*` in `itemClass` or `monthClass` keeps it narrower, at the start of its column.
+row share the row equally, so a calendar in a phone's sheet spans the screen and one in a popup sized to its content
+keeps its items' widths (`flex-none` in `itemClass` or `monthClass` keeps an item or a month at its own width).
 
 ```tsx tabs
 import { mount, signal, Text } from "nsh";

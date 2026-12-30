@@ -2196,6 +2196,13 @@ impl<M: TextEngine> Core<M> {
                     self.needs_layout = true;
                 }
             }
+            Prop::IntrinsicFlexFraction(value) => {
+                if let Some(layout) = node.layout
+                    && self.layout.set_flex_fraction(layout, value)
+                {
+                    self.needs_layout = true;
+                }
+            }
             Prop::BackdropMaterial(value) => {
                 if node.rare().backdrop_material != value {
                     node.set_rare(value, |r| &mut r.backdrop_material);
