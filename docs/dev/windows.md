@@ -222,7 +222,15 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   thread-locals are released at a plain thread exit. Released by the main thread's thread-local destructors instead,
   they would run inside `ExitProcess`, after the graphics DLLs are gone, and the process would end with a stray exit
   code. A cache that keeps a COM object on the UI thread is emptied in `gfx::release_thread_resources`, which the
-  last surface runs before `OleUninitialize`. The UI thread sets per-monitor DPI awareness and `OleInitialize`s (clipboard, drag and drop, WIC). The executables carry a manifest (`windows.manifest`) with the same awareness and the Common-Controls 6.0 dependency, so system dialogs are themed and the awareness holds before any code runs: the development host links it as a `.res` (`build.rs`, MSVC; `/MANIFESTINPUT` would make a libxml2-less `lld-link`, the one `cargo xwin` uses, run `mt.exe`), `nsh package` embeds it in the runner with the resource update API unless the executable has a manifest of its own.
+  last surface runs before `OleUninitialize`. The UI thread sets per-monitor DPI awareness and calls
+  `OleInitialize` (clipboard, drag and drop, WIC). The executables carry a manifest (`windows.manifest`) with
+  that awareness and a Common-Controls 6.0 dependency, so system dialogs are themed and Windows can resolve
+  imports such as `GetWindowSubclass` by name before any code runs.
+  The standalone and generated development hosts each link it as a `.res` (`build.rs`, MSVC).
+  Cargo limits `rustc-link-arg-bins` to the declaring package, so the CLI writes the build script and manifest
+  into `.nsh/rust/windows-host` too. This avoids `/MANIFESTINPUT`, which would make a libxml2-less `lld-link`
+  (the one `cargo xwin` uses) run `mt.exe`. `nsh package` embeds the manifest in the runner with the resource
+  update API unless the executable has a manifest of its own.
   The app host is made and never shown: the windows the app declares with `<Window>` are what shows, and a launch
   shows no window until the app opens one. nsh.json `window.defaultVisible` is ignored with a build warning. A
   development host opens the app root as the runner does; an error still reports through the app, and a reload

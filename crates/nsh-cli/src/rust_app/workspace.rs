@@ -190,6 +190,11 @@ incremental = false
             // fat-LTO runner each time (#5362).
             self.write_host(ws, dir, lib, what, !dir.ends_with("-app"))?;
         }
+        write(&ws.join("windows-host/build.rs"), WINDOWS_HOST_BUILD_RS)?;
+        write(
+            &ws.join("windows-host/windows.manifest"),
+            crate::windows::MANIFEST,
+        )?;
         self.write_web(ws)?;
         if let Some(root) = &self.root {
             self.write_rust_runners(ws, root)?;

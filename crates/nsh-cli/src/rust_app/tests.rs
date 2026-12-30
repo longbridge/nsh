@@ -455,6 +455,53 @@ use std::{
 
 use super::{AppCrate, BuiltOnce, HACK_KEY, Link, Nsh, RootConfig, RustApp, binary_stamp, write};
 
+/// Cargo only passes the host crate's link arguments to its own binaries.
+/// The generated binary must link the same manifest itself (#9283).
+#[test]
+fn the_generated_windows_host_links_the_manifest_like_nsh_s_own() {
+    let dir = std::env::temp_dir().join(format!("nsh-windows-manifest-{}", std::process::id()));
+    let app = app(&dir, &[("app-native", dir.join("native"))], None);
+    app.write_workspace().unwrap();
+    let host = app.workspace.join("windows-host");
+    let script = fs::read_to_string(host.join("build.rs")).unwrap();
+    assert_eq!(script, include_str!("../../../nsh-windows-host/build.rs"));
+    let manifest = fs::read_to_string(host.join("windows.manifest")).unwrap();
+    assert!(manifest.contains("Microsoft.Windows.Common-Controls"));
+    assert!(manifest.contains("version=\"6.0.0.0\""));
+    assert!(manifest.contains("PerMonitorV2"));
+    // Packaging embeds the runner's manifest separately.
+    assert!(!app.workspace.join("windows-app/build.rs").exists());
+
+    // Link a minimal binary with the generated build script, without
+    // rebuilding the platform and the app's dependency graph.
+    #[cfg(all(windows, target_env = "msvc"))]
+    {
+        fs::write(
+            host.join("Cargo.toml"),
+            "[workspace]\n[package]\nname = \"probe\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+             [[bin]]\nname = \"probe\"\npath = \"main.rs\"\n",
+        )
+        .unwrap();
+        fs::write(host.join("main.rs"), "fn main() {}\n").unwrap();
+        let built = Command::new(env!("CARGO"))
+            .current_dir(&host)
+            .args(["build", "--offline", "--target-dir", "target"])
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let exe = fs::read(host.join("target/debug/probe.exe")).unwrap();
+        assert!(
+            exe.windows(manifest.len())
+                .any(|w| w == manifest.as_bytes())
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// An app's own `libnsh.so` links as nsh's prebuilt one does: the
 /// generated Android build script passes the same cdylib link arguments
 /// as `nsh-platform-android`'s, packed relocations among them. The gates of

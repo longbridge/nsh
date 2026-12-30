@@ -744,6 +744,10 @@ pub(super) struct Build<'a> {
 /// alignment and packed relocations.
 pub(super) const ANDROID_BUILD_RS: &str = include_str!("templates/android_build.rs");
 
+/// Cargo keeps `rustc-link-arg-bins` on the declaring package's binaries.
+/// The generated host must link the manifest just as `nsh-windows-host` does.
+pub(super) const WINDOWS_HOST_BUILD_RS: &str = include_str!("templates/windows_host_build.rs");
+
 /// The `build.rs` of the web runtimes: the 8 MiB stack nsh's own has.
 pub(super) const WEB_BUILD_RS: &str = include_str!("templates/web_build.rs");
 
