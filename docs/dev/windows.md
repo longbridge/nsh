@@ -807,7 +807,14 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   The field keeps its position when inactive. Secure inputs and editor
   keyboard sinks do not advertise TextPattern2.
   `ScrollIntoView` scrolls ranges into view (top- or bottom-aligned) without
-  changing focus or selection. Rectangles respect the input and its clipping
+  changing focus or selection. A drawn alert's single-line field uses its
+  own RichEdit layout for point hits, visible ranges, range rectangles and
+  horizontal scrolling. Its content box is in the owning window's coordinates,
+  with the same card transform as the opening animation. For bidirectional
+  single-line text, the snapshot caches directional runs. RichEdit supplies
+  the character edges of each run so a logical range can have separate
+  rectangles and a horizontal clip can expose separate logical ranges.
+  Rectangles respect the input and its clipping
   ancestors, without testing other windows for
   occlusion. A secure field exposes no text. An editor's keyboard sink exposes
   the editor document and selection, without geometry for the document.
