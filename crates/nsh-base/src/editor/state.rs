@@ -1121,11 +1121,15 @@ impl State {
     }
 
     pub(crate) fn editor_selections(&self) -> Vec<EditorSelection> {
-        self.selections
+        let mut selections: Vec<_> = self
+            .selections
             .all()
             .iter()
             .map(|s| EditorSelection::new(self.position(s.anchor), self.position(s.head)))
-            .collect()
+            .collect();
+        // The model keeps document order. The ref and event put the primary last.
+        selections[self.selections.primary_index()..].rotate_left(1);
+        selections
     }
 
     pub(crate) fn set_editor_selections(&mut self, selections: &[EditorSelection]) {
@@ -2568,6 +2572,20 @@ mod tests {
             font,
             measure,
         )
+    }
+
+    #[test]
+    fn reading_and_restoring_selections_keeps_the_primary_and_its_direction() {
+        let mut st = state("abc def ghi");
+        let at = |column| EditorPosition::new(0, column);
+        let first = EditorSelection::new(at(3), at(0));
+        let second = EditorSelection::new(at(4), at(7));
+        let third = EditorSelection::caret(at(11));
+        st.set_editor_selections(&[second, third, first]);
+        let reported = st.editor_selections();
+        assert_eq!(reported, [second, third, first]);
+        st.set_editor_selections(&reported);
+        assert_eq!(st.selections.primary(), Selection::new(3, 0));
     }
 
     #[test]
