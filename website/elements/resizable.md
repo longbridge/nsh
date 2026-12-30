@@ -137,7 +137,8 @@ the whole drag, wherever the pointer goes.
 </ResizablePanelGroup>
 ```
 
-`disabled` keeps every handle where it is (a locked layout).
+`disabled` keeps every handle where it is (a locked layout). Tab passes over a control `renderHandle` draws in it, as
+in any disabled view.
 
 ## Props
 

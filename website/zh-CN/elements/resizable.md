@@ -109,7 +109,7 @@ fn workspace() -> impl IntoElement {
 </ResizablePanelGroup>
 ```
 
-`disabled` 让所有手柄保持不动（锁定的布局）。
+`disabled` 让所有手柄保持不动（锁定的布局）。与其他禁用的视图一样，Tab 会跳过 `renderHandle` 在手柄里绘制的控件。
 
 <a id="props"></a>
 

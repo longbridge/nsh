@@ -10,7 +10,7 @@ use nsh_base::{
     resize_handle, v_resizable,
 };
 use nsh_core::{
-    Bounds, Command, EventKind, EventPayload, Size,
+    Bounds, Command, Cursor, EventKind, EventPayload, Size,
     geometry::{Along, Axis, point},
     keymap::When,
     prelude::*,
@@ -1041,6 +1041,27 @@ fn DisabledStandaloneHandleHarness() -> impl IntoElement {
         .child(text(move || format!("Width {}", width.get().round())))
         .child(text(move || format!("Ends {:?}", ends.get())))
         .child(text(move || format!("States {:?}", states.get())))
+}
+
+#[test]
+fn a_handle_has_the_resize_cursor_only_while_it_is_enabled() {
+    let cursor = |app: &Headless, handle| app.screen().view_style(handle).unwrap().unwrap().cursor;
+    let mut group = start::<DisabledGroupHarness>();
+    let mut alone = start::<DisabledStandaloneHandleHarness>();
+    for (app, handle) in [
+        (&mut group, "label:Group divider"),
+        (&mut alone, "label:Sidebar edge"),
+    ] {
+        for (shown, expected) in [
+            ("Disabled false", Cursor::ColResize),
+            ("Disabled true", Cursor::Default),
+            ("Disabled false", Cursor::ColResize),
+        ] {
+            app.wait_for(shown).unwrap();
+            assert_eq!(cursor(app, handle), expected, "{handle}: {shown}");
+            app.press_key("f8").unwrap();
+        }
+    }
 }
 
 #[test]
