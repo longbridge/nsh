@@ -12,7 +12,7 @@
 /// Runs the release runner (until its window closes).
 #[cfg(all(target_os = "linux", feature = "js"))]
 pub fn main() -> std::process::ExitCode {
-    use nsh_platform_linux::{AppSource, AssetBase, Bundle};
+    use nsh_platform_linux::{AppSource, AssetBase, Bundle, run_app};
 
     let Some((dir, mut options)) = setup(None) else {
         return std::process::ExitCode::FAILURE;
@@ -38,7 +38,7 @@ pub fn main() -> std::process::ExitCode {
         1 => AssetBase::Directory(dirs.remove(0)),
         _ => AssetBase::Directories(dirs),
     });
-    run(AppSource::Bundle(launch.bundle), options)
+    run_app(AppSource::Bundle(launch.bundle), options).into()
 }
 
 /// Runs the Rust app whose root is `root` (until its window closes), with
@@ -48,7 +48,7 @@ pub fn run_rust(root: nsh_platform_linux::Root) -> std::process::ExitCode {
     let Some((_, options)) = setup(development_dir()) else {
         return std::process::ExitCode::FAILURE;
     };
-    run(nsh_platform_linux::AppSource::Rust(root), options)
+    nsh_platform_linux::run_app(nsh_platform_linux::AppSource::Rust(root), options).into()
 }
 
 /// The `nsh` directory `nsh run` of a Rust app names (`NSH_APP_DIR`), as it
@@ -170,20 +170,6 @@ fn install_logger(
         eprintln!("{} {}: {}", r.level(), r.target(), r.args());
     }));
     nsh_engine::logging::install(logging);
-}
-
-#[cfg(target_os = "linux")]
-fn run(
-    source: nsh_platform_linux::AppSource,
-    options: nsh_platform_linux::AppOptions,
-) -> std::process::ExitCode {
-    if nsh_platform_linux::run_app(source, options)
-        == nsh_platform_linux::gtk4::glib::ExitCode::SUCCESS
-    {
-        std::process::ExitCode::SUCCESS
-    } else {
-        std::process::ExitCode::FAILURE
-    }
 }
 
 /// Built without the feature `js`: runs Rust apps only ([`run_rust`]).

@@ -641,6 +641,21 @@ fn quit_application(app: &gtk::Application) {
 }
 
 /// Runs `source` in a window until it is closed.
+///
+/// Returns GTK's `glib::ExitCode`. To return [`std::process::ExitCode`]
+/// uniformly across Linux, macOS, and Windows (where `run_app` returns
+/// [`std::process::ExitCode`]) without `#[cfg]` branches or redundant
+/// `.into()` conversions, call [`std::process::Termination::report`]:
+///
+/// ```no_run
+/// use nsh_platform_linux as platform;
+///
+/// fn main() -> std::process::ExitCode {
+///     let source = platform::AppSource::Bundle(platform::Bundle::source(String::new()));
+///     let options = platform::AppOptions::default();
+///     std::process::Termination::report(platform::run_app(source, options))
+/// }
+/// ```
 pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
     let dev_host = source.is_dev_server();
     options.notifications = true;
