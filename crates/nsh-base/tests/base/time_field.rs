@@ -840,3 +840,108 @@ fn a_caret_reported_before_its_edit_is_not_moved_back() {
         Some("09:00:00 AM")
     );
 }
+
+#[derive(Clone, PartialEq, Props)]
+struct BoundedStartProps {
+    start: TimeOfDay,
+    min: Option<TimeOfDay>,
+    max: Option<TimeOfDay>,
+    seconds: bool,
+}
+
+#[component]
+fn BoundedStart(props: BoundedStartProps) -> impl IntoElement {
+    let log = signal(Vec::<String>::new());
+    view()
+        .child(
+            time_field()
+                .accessibility_label("Bounded")
+                .default_value(props.start)
+                .min(props.min)
+                .max(props.max)
+                .precision(if props.seconds {
+                    TimePrecision::Second
+                } else {
+                    TimePrecision::Minute
+                })
+                .on_change(move |t: &TimeOfDay| {
+                    log.update(|l| l.push(t.0.format("%H:%M:%S").to_string()));
+                })
+                .w(px(200.0))
+                .h(px(30.0)),
+        )
+        .child(text(move || format!("Log: {}", log.get().join(" "))))
+}
+
+#[test]
+fn bounded_steps_across_midnight_and_edge_minutes_land_on_the_bound() {
+    let hms = |h: u32, m: u32, s: u32| TimeOfDay(NaiveTime::from_hms_opt(h, m, s).unwrap());
+    let run = |props: BoundedStartProps| {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<BoundedStart>(move || {
+                props.clone()
+            }))
+        };
+        config.environment.os = Os::MacOs;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.first_render().unwrap();
+        app
+    };
+
+    // 23:30 + 1h with min=09:00, max=23:45 lands on 23:45, not 09:00.
+    let mut up = run(BoundedStartProps {
+        start: hms(23, 30, 0),
+        min: Some(hms(9, 0, 0)),
+        max: Some(hms(23, 45, 0)),
+        seconds: false,
+    });
+    up.wait_for("text:23").unwrap();
+    up.press("text:23").unwrap();
+    up.press_key("up").unwrap();
+    up.wait_for("text:45").unwrap();
+    up.press_key("up").unwrap();
+    up.idle(Duration::from_millis(50)).unwrap();
+    assert_eq!(log(&up), "23:45:00");
+
+    // 00:30 - 1h with min=00:15, max=17:00 lands on 00:15, not 17:00.
+    let mut down = run(BoundedStartProps {
+        start: hms(0, 30, 0),
+        min: Some(hms(0, 15, 0)),
+        max: Some(hms(17, 0, 0)),
+        seconds: false,
+    });
+    down.wait_for("text:00").unwrap();
+    down.press("text:00").unwrap();
+    down.press_key("down").unwrap();
+    down.wait_for("text:15").unwrap();
+    down.press_key("down").unwrap();
+    down.idle(Duration::from_millis(50)).unwrap();
+    assert_eq!(log(&down), "00:15:00");
+
+    // 09:00:30 Minute down with min=09:00:00 lands on 09:00:00, not 09:59:30.
+    let mut min_edge = run(BoundedStartProps {
+        start: hms(9, 0, 30),
+        min: Some(hms(9, 0, 0)),
+        max: Some(hms(17, 45, 0)),
+        seconds: true,
+    });
+    min_edge.wait_for("text:30").unwrap();
+    min_edge.press("text:00").unwrap();
+    min_edge.press_key("down").unwrap();
+    min_edge.wait_for("text:Log: 09:00:00").unwrap();
+    assert_eq!(log(&min_edge), "09:00:00");
+
+    // 17:59:10 Minute up with max=17:59:30 lands on 17:59:30, not 17:00:10.
+    let mut max_edge = run(BoundedStartProps {
+        start: hms(17, 59, 10),
+        min: Some(hms(9, 0, 0)),
+        max: Some(hms(17, 59, 30)),
+        seconds: true,
+    });
+    max_edge.wait_for("text:59").unwrap();
+    max_edge.press("text:59").unwrap();
+    max_edge.press_key("up").unwrap();
+    max_edge.wait_for("text:30").unwrap();
+    assert_eq!(log(&max_edge), "17:59:30");
+}
