@@ -2797,12 +2797,19 @@ pub(crate) struct DrawnText {
     /// glyph backing store so dragging a selection never invalidates the
     /// off-thread IOSurface raster or forces main-thread CoreText redraws.
     selection_layer: RefCell<Option<Retained<CAShapeLayer>>>,
+    /// The link of it that has the keyboard focus, while the view is the
+    /// first responder for that link ([`crate::links`]).
+    pub(crate) focused_link: std::cell::Cell<Option<nsh_core::NodeId>>,
+    /// The ring around that link ([`crate::links::sync_ring`]).
+    pub(crate) link_ring: RefCell<Option<Retained<CAShapeLayer>>>,
 }
 
 impl Drop for DrawnText {
     fn drop(&mut self) {
-        if let Some(layer) = self.selection_layer.get_mut().take() {
-            crate::surface::quiet(|| layer.removeFromSuperlayer());
+        for layer in [&mut self.selection_layer, &mut self.link_ring] {
+            if let Some(layer) = layer.get_mut().take() {
+                crate::surface::quiet(|| layer.removeFromSuperlayer());
+            }
         }
     }
 }
@@ -2823,6 +2830,8 @@ impl DrawnText {
             area_range: std::cell::Cell::new(None),
             raster: std::cell::Cell::new(None),
             selection_layer: RefCell::new(None),
+            focused_link: std::cell::Cell::new(None),
+            link_ring: RefCell::new(None),
         }
     }
 
@@ -2865,6 +2874,9 @@ pub(crate) fn set(
     content: nsh_core::Bounds<nsh_core::Points>,
     raster: Option<raster::Raster>,
 ) {
+    if !text.links.is_empty() {
+        crate::links::seen();
+    }
     {
         let mut state = view.state_mut();
         if let Some(drawn) = state.text.as_deref_mut()
@@ -2873,6 +2885,8 @@ pub(crate) fn set(
             && drawn.selection.is_none()
             && !drawn.has_selection_layer()
             && drawn.area_range.get().is_none()
+            // The ring of a focused link moves with it, below.
+            && drawn.focused_link.get().is_none()
         {
             // Fast path: updating an already-drawn non-selectable text in place
             // avoids freeing/reallocating `Box<DrawnText>` and running a no-op
@@ -2887,6 +2901,9 @@ pub(crate) fn set(
     let mut old = view.state_mut().text.take();
     let was = old.as_ref().is_some_and(|o| o.text.is_selectable());
     let cut = old.as_ref().is_some_and(|o| o.cut.get());
+    // Its link keeps the focus while it is there (`input::release_hidden_focus`).
+    let focused_link = old.as_ref().and_then(|o| o.focused_link.get());
+    let link_ring = old.as_ref().and_then(|o| o.link_ring.borrow_mut().take());
     // The area's selection is set again at the end of the batch; the same
     // content keeps its part until then.
     let area_range = old
@@ -2924,6 +2941,8 @@ pub(crate) fn set(
         area_range: std::cell::Cell::new(area_range),
         raster: std::cell::Cell::new(raster),
         selection_layer: RefCell::new(old_layer),
+        focused_link: std::cell::Cell::new(focused_link),
+        link_ring: RefCell::new(link_ring),
     }));
     if was != text.is_selectable() {
         // The I-beam.
@@ -2933,6 +2952,10 @@ pub(crate) fn set(
     view.restyle();
     if had_layer || has_selection {
         crate::surface::quiet(|| sync_selection(view));
+    }
+    if focused_link.is_some() {
+        // The link can stand elsewhere in it.
+        crate::links::sync_ring(view);
     }
 }
 
@@ -3724,6 +3747,22 @@ impl<'a> LineBox<'a> {
         self.bottom - self.top + self.leading
     }
 
+    /// `from..to` (x) without the whitespace the line ends with, such as the
+    /// space it wraps at. The line's last caret is on the far side of it: the
+    /// right, or the left in a right-to-left paragraph.
+    fn trimmed(&self, (from, to): (CGFloat, CGFloat)) -> (CGFloat, CGFloat) {
+        // SAFETY: a valid line.
+        let hanging = unsafe { self.line.trailing_whitespace_width() };
+        let end = self.x_of(self.end);
+        if hanging <= 0.0 {
+            (from, to)
+        } else if end - self.x < self.width / 2.0 {
+            (from.max(end + hanging), to)
+        } else {
+            (from, to.min(end - hanging))
+        }
+    }
+
     /// The x of the caret before character `index`.
     fn x_of(&self, index: CFIndex) -> CGFloat {
         // SAFETY: a valid line; no secondary offset wanted.
@@ -3769,6 +3808,43 @@ impl<'a> LineBox<'a> {
         } else {
             0.0
         }
+    }
+
+    /// How far above and below the baseline the runs of the characters
+    /// `a..b` reach by their own fonts, whatever line height they stand in.
+    fn reach(&self, a: CFIndex, b: CFIndex) -> (CGFloat, CGFloat) {
+        let (mut up, mut down): (CGFloat, CGFloat) = (0.0, 0.0);
+        // SAFETY: the line's own run array (of CTRuns).
+        let runs = unsafe { self.line.glyph_runs() };
+        for i in 0..runs.count() {
+            // SAFETY: an index within the array.
+            let run = unsafe { &*runs.value_at_index(i).cast::<CTRun>() };
+            let (mut first, mut ascent, mut descent) = (CGPoint::ZERO, 0.0, 0.0);
+            // SAFETY: a valid run with a glyph, one position into a
+            // one-point buffer and valid out pointers.
+            unsafe {
+                let range = run.string_range();
+                if run.glyph_count() == 0
+                    || range.location >= b
+                    || range.location + range.length <= a
+                {
+                    continue;
+                }
+                run.positions(
+                    CFRange {
+                        location: 0,
+                        length: 1,
+                    },
+                    NonNull::from(&mut first),
+                );
+                run.typographic_bounds(WHOLE, &mut ascent, &mut descent, std::ptr::null_mut());
+            }
+            // A shifted run (`verticalAlign`) stands off the baseline by
+            // its position.
+            up = up.max(ascent + first.y);
+            down = down.max(descent - first.y);
+        }
+        (up, down)
     }
 
     /// Fills `spans` with the stretches of x the characters `a..b` cover,
@@ -4081,6 +4157,47 @@ pub(crate) fn range_rects(state: &crate::view::ViewState, start: u32, end: u32) 
         return Vec::new();
     };
     selection_rects(layout, drawn.content, (start, end))
+}
+
+/// The boxes (view coordinates) around those of the characters `start..end`
+/// that show, on each line they are on: as high as their fonts, not the line
+/// height, and without the space a line wraps at, as a browser outlines a
+/// link. None where `numberOfLines` cut them away.
+pub(crate) fn drawn_boxes(state: &crate::view::ViewState, start: u32, end: u32) -> Vec<CGRect> {
+    let Some(drawn) = state.text.as_ref() else {
+        return Vec::new();
+    };
+    let Some(layout) = drawn.layout.downcast::<CoreTextLayout>() else {
+        return Vec::new();
+    };
+    let origin = drawn.content.origin;
+    let (x, y) = (origin.x.0 as CGFloat, origin.y.0 as CGFloat);
+    let mut boxes = Vec::new();
+    let mut spans = Vec::new();
+    for shown in drawn.text.visible_ranges(start..end) {
+        let (a, b) = (shown.start as CFIndex, shown.end as CFIndex);
+        for (line, laid) in line_boxes(layout).zip(&layout.lines) {
+            if b <= line.start || line.end <= a {
+                continue;
+            }
+            line.spans(a, b, &mut spans);
+            let (Some(&(from, _)), Some(&(_, to))) = (spans.first(), spans.last()) else {
+                continue;
+            };
+            let (left, right) = line.trimmed((from, to));
+            // Nothing there but the space the line wraps at.
+            if from < to && right - left < 0.01 {
+                continue;
+            }
+            let (up, down) = line.reach(a, b);
+            let baseline = y + layout.height - laid.origin.y;
+            boxes.push(CGRect::new(
+                CGPoint::new(x + left, baseline - up),
+                CGSize::new(right - left, up + down),
+            ));
+        }
+    }
+    boxes
 }
 
 /// The rectangles (view coordinates) the selected `range` covers: the
@@ -7235,6 +7352,8 @@ mod tests {
             area_range: Cell::new(None),
             raster: Cell::new(None),
             selection_layer: std::cell::RefCell::new(None),
+            focused_link: std::cell::Cell::new(None),
+            link_ring: std::cell::RefCell::new(None),
         }));
 
         // Draws in a layer of `w` by `h`; `dirty` is the height a partial
@@ -10974,7 +11093,7 @@ mod selection_layer_tests {
     };
     use objc2_quartz_core::CALayer;
 
-    use super::{CoreTextEngine, UNIT_RECT, is_below_in_host, raster, set_area_range};
+    use super::{CoreTextEngine, UNIT_RECT, drawn_boxes, is_below_in_host, raster, set_area_range};
     use crate::test_appkit::lock as lock_detached;
 
     fn mounted_surface(width: f32, height: f32) -> Rc<crate::surface::Surface> {
@@ -11289,6 +11408,79 @@ mod selection_layer_tests {
             blue,
             "selection tint must paint over inline span background"
         );
+    }
+
+    /// The ring around a link goes around its words: not the space a line
+    /// wraps at, on the right or, in a right-to-left paragraph, on the left.
+    #[test]
+    fn drawn_boxes_leave_out_the_space_a_line_wraps_at() {
+        let _lock = lock_detached();
+        let engine = CoreTextEngine::default();
+        let laid = |words: &str, width: Option<Points>| {
+            let mut text = AttributedText::default();
+            text.push(
+                words,
+                ResolvedTextStyle {
+                    font_size: Points(40.0),
+                    ..ResolvedTextStyle::default()
+                },
+            );
+            let prepared = engine.prepare(&text);
+            let size = engine.measure(&prepared, width);
+            (Arc::new(text), engine.layout(&prepared, size), size)
+        };
+        for (first, second) in [("open the", "list"), ("שלום עולם", "שלום")] {
+            let (_, _, alone) = laid(first, None);
+            let (text, layout, size) = laid(
+                &format!("{first} {second}"),
+                Some(alone.width + Points(1.0)),
+            );
+            let surface = mounted_surface(400.0, 200.0);
+            let batch = MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 21,
+                        kind: ViewKind::Text,
+                    },
+                    frame_item(21, 0.0, 0.0, size.width.0, size.height.0),
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 21,
+                        before: None,
+                    },
+                    MountItem::Text {
+                        id: 21,
+                        text,
+                        layout,
+                        content: Bounds::new(Point::default(), size),
+                    },
+                ],
+            };
+            submit(&surface, &batch, &mut raster::State::default());
+            let view = surface.mounter.borrow().views.get(&21).unwrap().clone();
+            let state = view.state();
+            let units = |s: &str| s.encode_utf16().count() as u32;
+            let space = units(first);
+
+            let boxes = drawn_boxes(&state, 0, space + 1 + units(second));
+            assert_eq!(boxes.len(), 2, "{first:?} wraps: {boxes:?}");
+            // A space is about 10 points wide at this size.
+            let (left, width) = (boxes[0].origin.x, boxes[0].size.width);
+            let alone = f64::from(alone.width.0);
+            assert!(
+                (width - alone).abs() < 2.0,
+                "{first:?}, {alone} wide, has a box {width} wide"
+            );
+            assert!(
+                left > -2.0 && left + width < f64::from(size.width.0) + 2.0,
+                "{first:?} is in the text's box: {boxes:?}"
+            );
+            assert!(drawn_boxes(&state, space, space + 1).is_empty());
+            // Within the line a space is part of the link.
+            let word = units(first.split(' ').next().unwrap());
+            let width = |end| drawn_boxes(&state, 0, end)[0].size.width;
+            assert!(width(word + 1) > width(word) + 5.0);
+        }
     }
 
     /// Selecting a wrapped line's hanging trailing space (#6110) must extend

@@ -101,18 +101,86 @@ pub(crate) fn adjust<T>(marks: &mut [Mark<T>], reach: usize, changes: &[Change])
 /// collapsed some.
 pub(crate) fn adjust_from<T>(marks: &mut [Mark<T>], from: usize, changes: &[Change]) {
     let rest = &mut marks[from..];
-    for mark in rest.iter_mut() {
-        let start = map_offset(changes, mark.range.start, Bias::Right);
-        let end = map_offset(changes, mark.range.end, Bias::Left);
+    // Building an index costs more than replaying a few changes or
+    // updating a few remaining marks, in particular on each keystroke.
+    if changes.len() >= 12
+        && rest.len() >= 16
+        && let Some(index) = change_index(changes)
+    {
+        move_marks(rest, |offset, bias| {
+            let i = index.partition_point(|entry| entry.before <= offset);
+            let Some(i) = i.checked_sub(1) else {
+                return offset;
+            };
+            // The last change starting at or before this offset is the
+            // only one that can contain it. Earlier shifts are in its start.
+            let entry = &index[i];
+            let shifted = entry.change.range.start + (offset - entry.before);
+            map_offset(std::slice::from_ref(&entry.change), shifted, bias)
+        });
+    } else {
+        move_marks(rest, |offset, bias| map_offset(changes, offset, bias));
+    }
+    if !rest.is_sorted_by_key(|mark| (mark.range.start, mark.range.end)) {
+        sort(rest);
+    }
+}
+
+/// A replacement in left-to-right application order and where it began
+/// in the original text.
+struct IndexedChange {
+    before: usize,
+    change: Change,
+}
+
+/// The gaps between disjoint replacements are unchanged. An edit or
+/// redo names each gap from the end of the last insertion. Undo runs
+/// right to left, so its ranges are still in the original coordinates.
+/// Touching edits can map the same boundary twice: replay those in order.
+fn change_index(changes: &[Change]) -> Option<Vec<IndexedChange>> {
+    let reverse = changes.last()?.range.start < changes.first()?.range.start;
+    // Check before allocating: replacing adjacent matches in a long
+    // run of one character can produce a change per character.
+    let separated = changes.windows(2).all(|pair| {
+        if reverse {
+            pair[1].range.end < pair[0].range.start
+        } else {
+            pair[0].range.start + pair[0].new_len < pair[1].range.start
+        }
+    });
+    if !separated {
+        return None;
+    }
+    let mut index = Vec::with_capacity(changes.len());
+    let (mut old_end, mut new_end) = (0, 0);
+    for i in 0..changes.len() {
+        let change = &changes[if reverse { changes.len() - 1 - i } else { i }];
+        let gap = change.range.start - if reverse { old_end } else { new_end };
+        let before = old_end + gap;
+        let start = new_end + gap;
+        old_end = before + change.range.len();
+        new_end = start + change.new_len;
+        index.push(IndexedChange {
+            before,
+            change: Change {
+                range: start..start + change.range.len(),
+                new_len: change.new_len,
+            },
+        });
+    }
+    Some(index)
+}
+
+fn move_marks<T>(marks: &mut [Mark<T>], map: impl Fn(usize, Bias) -> usize) {
+    for mark in marks {
+        let start = map(mark.range.start, Bias::Right);
+        let end = map(mark.range.end, Bias::Left);
         mark.range = if end < start {
-            let at = map_offset(changes, mark.range.start, Bias::Left);
+            let at = map(mark.range.start, Bias::Left);
             at..at
         } else {
             start..end
         };
-    }
-    if !rest.is_sorted_by_key(|mark| (mark.range.start, mark.range.end)) {
-        sort(rest);
     }
 }
 
@@ -285,6 +353,65 @@ mod tests {
                 .range
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn batch_marks_match_replay_through_edit_undo_and_redo() {
+        let word = "a😀bc ";
+        let mut buffer = Buffer::new(&word.repeat(12));
+        let edits = (0..12)
+            .map(|i| {
+                let at = i * word.len() + 1;
+                match i % 4 {
+                    0 => (at..at, "字"),
+                    1 => (at..at + 4, ""),
+                    2 => (at..at + 5, "xy"),
+                    _ => (at..at + 4, "longer"),
+                }
+            })
+            .collect();
+        let before = buffer.text();
+        let forward = edit(&mut buffer, edits);
+        let after = buffer.text();
+        let (undo, _) = buffer.undo().unwrap();
+        let (redo, _) = buffer.redo().unwrap();
+
+        for (changes, text) in [(&forward, &before), (&undo, &after), (&redo, &before)] {
+            assert!(change_index(changes).is_some());
+            // Empty, duplicate and nested ranges, both sides of every edit.
+            let mut marks = Vec::new();
+            for (start, ch) in text.char_indices() {
+                for end in [
+                    start,
+                    start + ch.len_utf8(),
+                    start + ch.len_utf8(),
+                    text.len(),
+                ] {
+                    marks.push(Mark {
+                        range: start..end,
+                        item: marks.len(),
+                    });
+                }
+            }
+            let mut expected = marks.clone();
+            move_marks(&mut expected, |at, bias| map_offset(changes, at, bias));
+            sort(&mut expected);
+            adjust_from(&mut marks, 0, changes);
+            assert_eq!(marks, expected);
+        }
+    }
+
+    #[test]
+    fn shared_edit_boundaries_stay_in_application_order() {
+        let change = |range, new_len| Change { range, new_len };
+        for changes in [
+            [change(1..3, 1), change(2..4, 0)],
+            [change(4..5, 0), change(2..4, 1)],
+            [change(1..1, 2), change(1..1, 3)],
+            [change(3..7, 2), change(4..6, 1)],
+        ] {
+            assert!(change_index(&changes).is_none());
+        }
     }
 
     #[test]

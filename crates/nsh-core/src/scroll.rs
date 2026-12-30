@@ -2988,9 +2988,10 @@ fn reveal_focus_within(start: f32, end: f32, clear: f32, viewport: f32) -> f32 {
 /// Scrolls the view (animated) so that the span of `len` points at
 /// `start` along its main axis (viewport coordinates, as measured now)
 /// shows between the content insets, as iOS and Android do for the focused
-/// field; how far it moves (0 when it shows already). Backends call it on
-/// each scroll view around the field, innermost first, less what the inner
-/// ones moved.
+/// field; how far it moves the content up or left (0 when it shows already),
+/// which in a mirrored view is against the offset. Backends call it on each
+/// scroll view around the field, innermost first, less what the inner ones
+/// moved.
 ///
 /// A view the user is holding (a content drag or a grabbed indicator)
 /// stays where they put it: a reveal then would end their gesture, and
@@ -3007,6 +3008,13 @@ pub fn reveal(host: &impl ScrollHost, start: Points, len: Points) -> Points {
     }) else {
         return Points(0.0);
     };
+    // A mirrored view counts from its right.
+    let mirrored = host.scroll(|s, _| s.horizontal && s.mirrored) == Some(true);
+    let start = if mirrored {
+        viewport - start - len
+    } else {
+        start
+    };
     // Pending animations count from where they are headed.
     let start = start - (base - pos) - lead;
     let delta = reveal_focus_within(start, start + len, clear, viewport);
@@ -3016,7 +3024,7 @@ pub fn reveal(host: &impl ScrollHost, start: Points, len: Points) -> Points {
     }
     interrupt(host);
     animate_along(host, to, ANIMATION, false, true);
-    Points(to - base)
+    Points(if mirrored { base - to } else { to - base })
 }
 
 /// How far inside a viewport's edges a drag and drop starts scrolling it
@@ -4498,6 +4506,56 @@ mod tests {
             assert_eq!(by(horizontal, -630.0, 700.0), 0.0);
             assert_eq!(by(horizontal, 530.0, 700.0), 450.0);
         }
+    }
+
+    /// A right-to-left list counts from its right: its content follows the
+    /// offset to the right, so a view past the left edge takes a move onward
+    /// and one past the right edge a move back. The insets count from there
+    /// too. What it returns is what the backends take off the place in the
+    /// scroll views around it: how far the view went to the left.
+    #[test]
+    fn a_reveal_in_a_mirrored_list_moves_the_other_way() {
+        let run = |mirrored: bool, x: f32, start: f32, len: f32, inset: (f32, f32)| {
+            let mut s = scroll_state((1200.0, 40.0), true);
+            s.x = Points(x);
+            s.mirrored = mirrored;
+            s.behavior.content_inset = EdgeInsets {
+                left: Points(inset.0),
+                right: Points(inset.1),
+                ..EdgeInsets::default()
+            };
+            let host = TestHost::new(s);
+            let by = reveal(&host, Points(start), Points(len)).0;
+            let to = host.state.borrow().headed().x;
+            (by, to)
+        };
+        // Twelve views of 100 in 300: the fourth is past the left edge.
+        assert_eq!(run(true, 0.0, -100.0, 100.0, (0.0, 0.0)), (-116.0, 116.0));
+        // At 150 the second shows its left half at the right edge.
+        assert_eq!(run(true, 150.0, 250.0, 100.0, (0.0, 0.0)), (66.0, 84.0));
+        assert_eq!(run(true, 150.0, 100.0, 100.0, (0.0, 0.0)), (0.0, 150.0));
+        // The mirror image of a list laid out left to right, always.
+        for inset in [(0.0, 0.0), (40.0, 20.0)] {
+            for x in [0.0, 150.0, 500.0, 900.0] {
+                for len in [30.0, 100.0, 270.0, 300.0, 700.0] {
+                    for at in -20..20 {
+                        let start = at as f32 * 25.0;
+                        let (by, to) = run(false, x, start, len, inset);
+                        let (back, there) = run(true, x, 300.0 - start - len, len, inset);
+                        assert_eq!((back, there), (-by, to), "{x} {start} {len} {inset:?}");
+                    }
+                }
+            }
+        }
+        // One asked for while the last still runs counts from where that ends:
+        // the fifth view after the fourth moves one view on, back to back.
+        let mut s = scroll_state((1200.0, 40.0), true);
+        s.mirrored = true;
+        let host = TestHost::new(s);
+        reveal(&host, Points(-100.0), Points(100.0));
+        assert_eq!(host.state.borrow().pos().x, 0.0);
+        reveal(&host, Points(-200.0), Points(100.0));
+        assert_eq!(host.state.borrow().headed().x, 216.0);
     }
 
     #[test]
