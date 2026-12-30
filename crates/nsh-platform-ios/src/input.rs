@@ -224,11 +224,12 @@ define_class!(
 
         #[unsafe(method(caretRectForPosition:))]
         fn caret_rect(&self, position: Option<&objc2::runtime::AnyObject>) -> CGRect {
-            if self.ivars().caret_hidden.get() {
-                return composing_sink_rect(self.as_ref(), self.ivars()).unwrap_or(CGRect::ZERO);
-            }
             // SAFETY: calling the superclass implementation.
-            unsafe { msg_send![super(self), caretRectForPosition: position] }
+            let caret = || unsafe { msg_send![super(self), caretRectForPosition: position] };
+            if self.ivars().caret_hidden.get() {
+                return hidden_caret_rect(self.as_ref(), self.ivars(), caret);
+            }
+            caret()
         }
 
         /// Where the caret is, drawn or not (`caret()`).
@@ -914,11 +915,12 @@ define_class!(
 
         #[unsafe(method(caretRectForPosition:))]
         fn caret_rect(&self, position: Option<&objc2::runtime::AnyObject>) -> CGRect {
-            if self.ivars().caret_hidden.get() {
-                return composing_sink_rect(self.as_ref(), self.ivars()).unwrap_or(CGRect::ZERO);
-            }
             // SAFETY: calling the superclass implementation.
-            unsafe { msg_send![super(self), caretRectForPosition: position] }
+            let caret = || unsafe { msg_send![super(self), caretRectForPosition: position] };
+            if self.ivars().caret_hidden.get() {
+                return hidden_caret_rect(self.as_ref(), self.ivars(), caret);
+            }
+            caret()
         }
 
         /// Where the caret is, drawn or not (`caret()`).
@@ -3956,6 +3958,22 @@ fn composing_sink_rect(view: &UIView, ivars: &InputIvars) -> Option<CGRect> {
     (ivars.sink.get() && marked_text(view).is_some()).then(|| view.bounds())
 }
 
+/// The caret of an input that hides it: without a size, so nothing draws, at
+/// the place `caret` gives it. UIKit puts things by it (the badge of the
+/// input language on an iPad), and the rect is in the scrolled content: at
+/// zero it would lie above the input by as much as the text has scrolled. A
+/// sink's is the sink itself ([`composing_sink_rect`]).
+fn hidden_caret_rect(view: &UIView, ivars: &InputIvars, caret: impl FnOnce() -> CGRect) -> CGRect {
+    composing_sink_rect(view, ivars).unwrap_or_else(|| {
+        let at = if ivars.sink.get() {
+            view.bounds().origin
+        } else {
+            caret().origin
+        };
+        CGRect::new(at, CGSize::ZERO)
+    })
+}
+
 /// Whether an input gives no rect for its text: a sink, unless an input
 /// method composes in it ([`sink_text_rect`]).
 fn hides_text_rect(sink: bool, composing: bool) -> bool {
@@ -4026,6 +4044,33 @@ mod tests {
         assert!(hides_text_rect(true, false));
         assert!(!hides_text_rect(true, true));
         assert!(!hides_text_rect(false, false));
+    }
+
+    /// UIKit puts the badge of the input language by the caret: a hidden one
+    /// has no size, and lies in the part of the text that shows, not at the
+    /// start of what scrolled (#9188).
+    #[test]
+    fn a_hidden_caret_lies_within_a_scrolled_input() {
+        // SAFETY: the view is made, used and dropped on this thread alone,
+        // outside any window, as in the tests above.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let area = Area::new(mtm);
+        area.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(120.0, 44.0)));
+        area.setText(Some(&NSString::from_str(&"line\n".repeat(20))));
+        area.setContentOffset(CGPoint::new(0.0, 100.0));
+        // SAFETY: UITextView adopts UITextInput: its last position, and the
+        // rect of the caret there as UIKit asks for it and as it is drawn.
+        let end: Retained<AnyObject> = unsafe { msg_send![&area, endOfDocument] };
+        let asked = || -> CGRect { unsafe { msg_send![&area, caretRectForPosition: &*end] } };
+        let drawn: CGRect = unsafe { msg_send![&area, nshCaretRectForPosition: &*end] };
+        assert_eq!(asked(), drawn);
+        assert!(drawn.origin.y > 100.0);
+
+        area.ivars().caret_hidden.set(true);
+        assert_eq!(asked(), CGRect::new(drawn.origin, CGSize::ZERO));
+        area.ivars().sink.set(true);
+        assert_eq!(asked(), CGRect::new(area.bounds().origin, CGSize::ZERO));
+        assert_eq!(asked().origin.y, 100.0);
     }
 
     /// Only an input without a caret and with transparent text is a sink:
