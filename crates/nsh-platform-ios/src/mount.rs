@@ -7610,8 +7610,7 @@ impl Mounter {
         self.shaders.trim();
     }
 
-    /// The system is short of memory: the web view kept ready goes, with
-    /// its process.
+    /// The web view kept ready goes, with its processes.
     pub(crate) fn clear_spare_web(&mut self) {
         self.spare_web.clear();
     }

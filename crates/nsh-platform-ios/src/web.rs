@@ -13,6 +13,7 @@ use std::{
 use block2::RcBlock;
 use nsh_core::{
     EventKind, EventMask, EventPayload, JsonValue, NodeId, PayloadValue, WebProps, WebSource,
+    platform::Lifecycle,
     web_resource::{AppPage, WebUrlScheme},
     webview::{WebViewOperation, WebViewRequest},
 };
@@ -550,11 +551,13 @@ fn web_view(
 /// page shows, and they end with the last web view.
 ///
 /// It is made when a web view goes, to take its place: an app that never
-/// closes a page, or never shows one, has none.
+/// closes a page, or never shows one, has none. Its processes take some 130
+/// MB, so it goes too when no web view takes it for a while
+/// ([`Self::WAIT`]), in the background and under memory pressure.
 #[derive(Default)]
 pub(crate) struct SpareWeb {
     web: RefCell<Option<(Kind, Retained<AnyObject>)>>,
-    /// Makes the next one ([`Self::make_later`]).
+    /// Makes the next one, then ends it ([`Self::make_later`]).
     timer: RefCell<Option<Retained<NSTimer>>>,
 }
 
@@ -562,6 +565,9 @@ impl SpareWeb {
     /// How long after a web view went the spare is made, in seconds: past
     /// the transition it went with.
     const DELAY: f64 = 0.5;
+
+    /// How long the spare waits for a web view to take it, in seconds.
+    const WAIT: f64 = 30.0;
 
     /// The spare, if it is of `kind`, for the web view that takes it alone.
     fn take(&self, kind: Kind) -> Option<Retained<AnyObject>> {
@@ -572,32 +578,42 @@ impl SpareWeb {
     }
 
     /// Makes a spare of `kind` a moment from now, in place of one of another
-    /// kind, unless the surface is gone by then.
+    /// kind, unless the app is in the background by then.
     fn make_later(self: &Rc<Self>, kind: Kind) {
-        let spare = Rc::downgrade(self);
-        let make = RcBlock::new(move |_: NonNull<NSTimer>| {
-            let (Some(spare), Some(mtm)) = (spare.upgrade(), MainThreadMarker::new()) else {
+        self.after(Self::DELAY, move |spare, mtm| {
+            if crate::surface::lifecycle(mtm) == Lifecycle::Background {
                 return;
-            };
+            }
             let ready = spare.web.borrow().as_ref().is_some_and(|(k, _)| *k == kind);
             if !ready {
                 let web = web_view(mtm, kind, &[]);
                 spare.web.replace(web.map(|(web, _)| (kind, web)));
             }
+            spare.after(Self::WAIT, |spare, _| spare.clear());
+        });
+    }
+
+    /// Runs `then` in `seconds`, in place of what was to run, unless the
+    /// surface is gone by then.
+    fn after(self: &Rc<Self>, seconds: f64, then: impl Fn(&Rc<Self>, MainThreadMarker) + 'static) {
+        let spare = Rc::downgrade(self);
+        let run = RcBlock::new(move |_: NonNull<NSTimer>| {
+            if let (Some(spare), Some(mtm)) = (spare.upgrade(), MainThreadMarker::new()) {
+                then(&spare, mtm);
+            }
         });
         // Scheduled in the run loop's default mode: making a web view takes
         // the main thread some milliseconds, which wait while a finger scrolls.
         // SAFETY: the block runs on this run loop's thread, the main one.
-        let timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_repeats_block(Self::DELAY, false, &make)
-        };
+        let timer =
+            unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(seconds, false, &run) };
         if let Some(earlier) = self.timer.replace(Some(timer)) {
             earlier.invalidate();
         }
     }
 
-    /// Lets go of the spare and its process, or does not make the one on its
-    /// way, under memory pressure.
+    /// Lets go of the spare and its processes, or does not make the one on
+    /// its way.
     pub(crate) fn clear(&self) {
         if let Some(timer) = self.timer.take() {
             timer.invalidate();

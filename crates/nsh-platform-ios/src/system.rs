@@ -60,8 +60,8 @@ thread_local! {
     /// thread's), as [`observe_memory`] registered them.
     static SURFACE_IMAGES: RefCell<Vec<Weak<RefCell<Option<ImageCaches>>>>> = const { RefCell::new(Vec::new()) };
     /// The mounters of the apps running on this thread, whose shaders the
-    /// background trims and whose spare web views memory pressure ends
-    /// ([`observe_mounter`]).
+    /// background trims and whose spare web views it and memory pressure
+    /// end ([`observe_mounter`]).
     static SURFACE_MOUNTERS: RefCell<Vec<std::sync::Weak<crate::mount::MounterCell>>> = const { RefCell::new(Vec::new()) };
     /// The status bar the app asked for (one per process, like the bar).
     static STATUS_BAR: Cell<StatusBarConfig> = Cell::new(StatusBarConfig::default());
@@ -132,16 +132,17 @@ pub(crate) fn observe_memory(images: &SurfaceImages) {
     });
 }
 
-/// Lets go of what is kept only to draw faster once the app is in the
-/// background: each surface's decoded images and shader picture canvases,
-/// cached canvas shadows, then the decoded images and drawings no view
-/// holds (L4). Clearing the budget
+/// Lets go of what is kept only to be faster once the app is in the
+/// background: each surface's decoded images, shader picture canvases and
+/// spare web view, cached canvas shadows, then the decoded images and
+/// drawings no view holds (L4). Clearing the budget
 /// last hands the freed memory back to the system (`Budget::clear`) with
 /// the surfaces' included.
 fn trim_background_caches() {
     trim_surface_images(Trim::Background);
     if let Some(mtm) = MainThreadMarker::new() {
         trim_shaders(mtm);
+        each_mounter(mtm, Mounter::clear_spare_web);
     }
     nsh_platform_apple::canvas_shadow::trim();
     nsh_core::image::budget().clear();
@@ -166,8 +167,8 @@ fn trim_on_memory_pressure() {
 
 /// Registers the mounter of an app that starts, whose shaders let go of
 /// their picture canvases when the app goes to the background
-/// ([`trim_background_caches`]), and whose spare web view goes under memory
-/// pressure ([`trim_on_memory_pressure`]).
+/// ([`trim_background_caches`]), and whose spare web view goes then and
+/// under memory pressure ([`trim_on_memory_pressure`]).
 pub(crate) fn observe_mounter(mounter: &crate::mount::SharedMounter) {
     SURFACE_MOUNTERS.with(|mounters| {
         let mut mounters = mounters.borrow_mut();

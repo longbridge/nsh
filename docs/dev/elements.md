@@ -1112,9 +1112,10 @@ the next half a second later (`SpareWeb`, one per surface), with nothing loaded 
 the props a configuration fixes (`incognito`, `zoomable`) as the last one had them. The
 next web view of that kind takes it; one with URL schemes of its own is always made anew.
 An `incognito` spare has a data store of its own, like any other web view. An app that
-never closes a page has no spare, and a memory warning ends it. macOS starts these
-processes with the first load instead, so its spare
-([First native views](macos.md#first-native-views)) saves only the making.
+never closes a page has no spare. The spare keeps two processes running, about 130 MB, so
+it ends when no web view takes it within 30 seconds, when the app goes to the background
+and at a memory warning. macOS starts these processes with the first load instead, so its
+spare ([First native views](macos.md#first-native-views)) saves only the making.
 
 `injectedJavaScriptBeforeContentLoaded` runs as each document starts: WebKit's user scripts and WebView2's
 document-created scripts do this themselves. Android's framework has no such script, but the WebView package offers

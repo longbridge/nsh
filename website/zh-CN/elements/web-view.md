@@ -215,7 +215,7 @@ fn bridge() -> impl IntoElement {
 
 ## 平台说明
 
-- iOS 在第一次创建 web view 时才加载 WebKit，应用在显示 web view 时才为此付出开销。web view 关闭后，下一个会提前创建好，因此先后打开的页面能更快显示。
+- iOS 在第一次创建 web view 时才加载 WebKit，应用在显示 web view 时才为此付出开销。web view 关闭后，下一个会提前创建好，因此先后打开的页面能更快显示。它在 WebKit 自己的进程里约占 130 MB，30 秒内没有打开新页面、应用进入后台或内存不足时就会释放。
 - 在 macOS 上，`onDownload` 通过 WebKit 的 `WKDownload` 保存下载内容。
 - 在 Android 上，页面的 `postMessage` 调用会到达后台线程，再按顺序转发给应用。
 - 在 Android 上，页面的 `prefers-color-scheme` 与应用显示的外观一致：跟随系统，或 `setColorScheme` 设置的外观。

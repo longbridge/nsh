@@ -2077,7 +2077,7 @@ fn time_zone() -> nsh_engine::TimeZone {
 
 /// The app's state as UIApplication reports it now, before its
 /// notifications say more.
-fn lifecycle(mtm: MainThreadMarker) -> Lifecycle {
+pub(crate) fn lifecycle(mtm: MainThreadMarker) -> Lifecycle {
     match UIApplication::sharedApplication(mtm).applicationState() {
         UIApplicationState::Active => Lifecycle::Active,
         UIApplicationState::Background => Lifecycle::Background,
