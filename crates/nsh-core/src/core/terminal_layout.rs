@@ -1591,6 +1591,18 @@ fn margins(
     }
 }
 
+/// The margins of a box with `style` in a line of text `width` wide, in
+/// points: whole Cells ([`margins`]).
+pub(super) fn inline_margin(grid: Grid, style: &Style, width: Option<f32>) -> Rect<f32> {
+    let cells = margins(grid, style, width, false, false);
+    Rect {
+        left: cells.l as f32 * grid.width,
+        right: cells.r as f32 * grid.width,
+        top: cells.t as f32 * grid.height,
+        bottom: cells.b as f32 * grid.height,
+    }
+}
+
 /// Whether `node` is a box of layers: it holds content, all of it
 /// absolutely placed (a chart's marks, axes and labels).
 fn layers(tree: &impl Tree, node: NodeId) -> bool {

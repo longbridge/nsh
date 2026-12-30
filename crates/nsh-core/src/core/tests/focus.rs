@@ -2503,3 +2503,48 @@ fn a_disabled_input_keeps_the_focus_only_for_an_input_that_takes_it() {
         assert_eq!(c.mount.iter().filter(blurred).count(), blurs, "{window}");
     }
 }
+
+/// A popup's choice that makes an `autoFocus` field leaves the focus in it,
+/// in a scroll view as well, where the field waits for its frame: it is made
+/// after the round's flush, and the popup gives the focus back as it closes.
+#[test]
+fn a_field_made_late_with_auto_focus_keeps_it_from_a_popups_trigger() {
+    let given_back = |auto: bool| {
+        let mut c = core();
+        apply(&mut c, add_root_node(2, Tag::View));
+        c.commit().unwrap();
+        let mut ops = add_root_node(3, Tag::Scroll);
+        ops.extend([
+            style_op(3, &[("height", StyleValue::Number(200.0))]),
+            Op::Create {
+                id: 4,
+                tag: Tag::Input,
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::AutoFocus(auto),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+        ]);
+        apply(&mut c, ops);
+        c.focus_back = Some((2, None, None));
+        let batch = c.commit().unwrap();
+        let made = |i: &MountItem| matches!(i, MountItem::Input { id: 4, .. });
+        assert!(batch.items.iter().any(made), "made in this commit");
+        batch.items.iter().any(|i| {
+            matches!(
+                i,
+                MountItem::Command {
+                    id: 2,
+                    command: Command::Focus,
+                }
+            )
+        })
+    };
+    assert!(given_back(false));
+    assert!(!given_back(true));
+}
