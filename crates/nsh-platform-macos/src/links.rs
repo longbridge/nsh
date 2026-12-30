@@ -6,11 +6,16 @@
 //! knows which link that is ([`NshView::focused_link`]), so each window
 //! keeps its own. Most texts are only a layer in their parent's
 //! ([`NshView::is_leaf_layer`]), which AppKit's key view loop does not have
-//! and which cannot be a first responder: one with such links becomes a
-//! view as Tab comes to it ([`settle`]), not before, so that a page full of
-//! links costs nothing until then and never all of them at once.
+//! and which cannot be a first responder. Tab looks for the links of those
+//! itself as it comes to the view they are drawn in ([`among_leaves`]), and
+//! only the one text whose link has the focus has its view, which draws
+//! nothing, in that view's hierarchy ([`host`]). The text stays a layer
+//! among its siblings: neither they nor the next batch cost more for it.
 
-use std::rc::Rc;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use block2::StackBlock;
 use nsh_core::{
@@ -19,9 +24,9 @@ use nsh_core::{
 };
 use objc2::rc::Retained;
 use objc2_app_kit::{NSAppearanceCustomization, NSColor, NSView, NSWindow};
-use objc2_core_foundation::{CFRetained, CGFloat};
+use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGMutablePath, CGPath};
-use objc2_quartz_core::CAShapeLayer;
+use objc2_quartz_core::{CAShapeLayer, CATransaction};
 
 use crate::{
     surface::Surface,
@@ -42,7 +47,7 @@ pub(crate) enum Stop {
 fn reachable(view: &NshView) -> bool {
     !view.state().props().accessibility.state.disabled
         && view.can_target()
-        && !view.ns().isHiddenOrHasHiddenAncestor()
+        && !crate::access::hosting(view.ns()).isHiddenOrHasHiddenAncestor()
         && view.seen_by_keys()
 }
 
@@ -137,15 +142,179 @@ pub(crate) fn focused_events(view: &NshView) -> Option<EventMask> {
         .map(|link| link.events)
 }
 
-/// As Tab comes to `view` from `from`: makes views of the leaves of `view`
-/// with links to stop at. Whether it made any: AppKit's key view loop has
-/// them once it is made again.
+thread_local! {
+    /// Whether a text with a link was ever drawn: without one Tab has
+    /// nothing to look for among the leaves.
+    static SEEN: Cell<bool> = const { Cell::new(false) };
+    /// The texts that took the focus for a link, until [`host`] finds that
+    /// they no longer have it.
+    static FOCUSED_TEXTS: RefCell<Vec<NshView>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A text with links is drawn.
+pub(crate) fn seen() {
+    SEEN.set(true);
+}
+
+/// Whether a text may have the focus for a link of its own.
+pub(crate) fn any_focused() -> bool {
+    FOCUSED_TEXTS.with_borrow(|texts| !texts.is_empty())
+}
+
+/// Whether a text in `view`, or `view` itself, has the focus for a link.
+pub(crate) fn focus_in(view: &NshView) -> bool {
+    FOCUSED_TEXTS.with_borrow(|texts| {
+        texts
+            .iter()
+            .any(|text| text.focused_link().is_some() && text.is_within(view.ns()))
+    })
+}
+
+/// Keeps the view of each text that is only a layer, but has the focus for a
+/// link, in the hierarchy of the view it is drawn in, at its place there: a
+/// first responder is in its window. Takes it out once it lost the focus:
+/// as Tab goes on from it, else with the next batch. Also once a batch moved
+/// or removed views.
+pub(crate) fn host() {
+    if !any_focused() {
+        return;
+    }
+    // Not borrowed while AppKit tells the views.
+    let mut texts = FOCUSED_TEXTS.take();
+    texts.retain(|text| {
+        let focused = text.focused_link().is_some();
+        if text.is_leaf_layer() && focused {
+            put_in_hierarchy(text);
+        } else if text.is_leaf_layer() || text.parent_view().is_none() {
+            text.ns().removeFromSuperview();
+        }
+        focused && text.parent_view().is_some()
+    });
+    FOCUSED_TEXTS.with_borrow_mut(|now| {
+        texts.retain(|text| !now.contains(text));
+        now.append(&mut texts);
+    });
+}
+
+fn put_in_hierarchy(text: &NshView) {
+    let mut frame = text.view_frame();
+    let mut around = text.parent_view();
+    while let Some(leaf) = around.take_if(|view| view.is_leaf_layer()) {
+        let at = leaf.view_frame().origin;
+        frame.origin.x += at.x;
+        frame.origin.y += at.y;
+        around = leaf.parent_view();
+    }
+    let Some(around) = around else { return };
+    text.ensure_backed();
+    crate::surface::quiet(|| {
+        if text.ns().frame() != frame {
+            text.ns().setFrame(frame);
+        }
+        let container = around.container();
+        if crate::view::superview(text.ns()).as_deref() != Some(&*container) {
+            container.addSubview(text.ns());
+        }
+    });
+}
+
+/// The view that `text`, which is only a layer, is drawn in.
+pub(crate) fn drawn_in(text: &NshView) -> Option<NshView> {
+    NshView::from_ns(&crate::access::hosting(text.ns()))
+}
+
+/// The first link Tab comes to in the texts that are only layers in `host`:
+/// after `from`, one of them, or of all. Shift+Tab (`backward`) comes to
+/// them from behind.
+pub(crate) fn among_leaves(
+    surface: &Surface,
+    host: &NshView,
+    from: Option<&NshView>,
+    backward: bool,
+) -> Option<(NshView, Stop)> {
+    if !SEEN.get() || !host.has_leaves() || host.ns().isHiddenOrHasHiddenAncestor() {
+        return None;
+    }
+    let mut texts = Vec::new();
+    linked_texts(surface, host, &mut texts);
+    if backward {
+        texts.reverse();
+    }
+    let first = match from {
+        Some(from) => texts.iter().position(|text| text == from)? + 1,
+        None => 0,
+    };
+    texts
+        .into_iter()
+        .skip(first)
+        .find_map(|text| reached(&text, backward).map(|stop| (text, stop)))
+}
+
+/// Appends the texts with links among the leaves of `host` to `texts`, in
+/// the order AppKit's key view loop has for views at their places.
+fn linked_texts(surface: &Surface, host: &NshView, texts: &mut Vec<NshView>) {
+    let mut leaves: Vec<(CGRect, NshView)> = host
+        .linked_leaves()
+        .into_iter()
+        .map(|leaf| (leaf.view_frame(), leaf))
+        .collect();
+    if leaves.len() > 1 {
+        let rtl = crate::text_input::children_from_right(surface, host);
+        sort_as_views(&mut leaves, rtl);
+    }
+    for (_, leaf) in leaves {
+        if leaf.has_leaves() {
+            linked_texts(surface, &leaf, texts);
+        } else {
+            texts.push(leaf);
+        }
+    }
+}
+
+/// Sorts `leaves` as AppKit sorts the views of a key view loop: from the top
+/// down, and those beside each other along their row (`rtl`: from the
+/// right). Rows of a list are in that order already.
+fn sort_as_views<T>(leaves: &mut [(CGRect, T)], rtl: bool) {
+    let top = |r: &CGRect| r.origin.y;
+    let bottom = |r: &CGRect| r.origin.y + r.size.height;
+    let along = |r: &CGRect| {
+        if rtl {
+            -(r.origin.x + r.size.width)
+        } else {
+            r.origin.x
+        }
+    };
+    let beside = |a: &CGRect, b: &CGRect| top(b) < bottom(a) && top(a) < bottom(b);
+    let sorted = leaves.windows(2).all(|pair| {
+        let (a, b) = (&pair[0].0, &pair[1].0);
+        if beside(a, b) {
+            along(a) < along(b) && top(a) == top(b)
+        } else {
+            top(a) <= top(b)
+        }
+    });
+    if sorted {
+        return;
+    }
+    leaves.sort_by(|(a, _), (b, _)| top(a).total_cmp(&top(b)));
+    let mut rest = leaves;
+    while let Some((first, _)) = rest.first() {
+        let first = *first;
+        let row = rest.iter().take_while(|(r, _)| beside(&first, r)).count();
+        let (row, after) = rest.split_at_mut(row.max(1));
+        row.sort_by(|(a, _), (b, _)| along(a).total_cmp(&along(b)));
+        rest = after;
+    }
+}
+
+/// As Tab comes to `view` from `from`: makes views of the table cells with
+/// links that are only layers beside child views (a row with a button),
+/// whose order with those is AppKit's. Whether it made any: the key view loop
+/// has them once it is made again.
 ///
 /// Also among the leaves of the views around `view`, up to one that `from`
-/// is in too, where it was done before: a table's row can have leaves beside
-/// its views ([`NshView::mixed_children`]). With no `from`, where Tab
-/// starts, of all the views around it. Only where the focus can go (`within`)
-/// and where Tab stops then: each view made here has the loop read again.
+/// is in too, where it was done before. With no `from`, where Tab starts, of
+/// all the views around it. Only where the focus can go (`within`).
 pub(crate) fn settle(
     surface: &Surface,
     view: &NSView,
@@ -153,7 +322,7 @@ pub(crate) fn settle(
     within: impl Fn(&NSView) -> bool,
 ) -> bool {
     // A batch being applied puts the leaves in their places itself.
-    if surface.mounter.try_borrow().is_err() {
+    if !SEEN.get() || surface.mounter.try_borrow().is_err() {
         return false;
     }
     let mut made = false;
@@ -161,39 +330,39 @@ pub(crate) fn settle(
     while let Some(host) = at.filter(|host| from.is_none_or(|from| !from.isDescendantOf(host))) {
         // A leaf is in no hidden view, though its parent can be (a screen
         // under another).
-        if let Some(leaves) = NshView::from_ns(&host).filter(NshView::has_leaves)
+        if let Some(leaves) = NshView::from_ns(&host).filter(NshView::has_leaves_among_views)
             && within(&host)
             && !host.isHiddenOrHasHiddenAncestor()
         {
-            made |= settle_leaves(&leaves);
+            for cell in leaves.linked_leaves() {
+                // Its sibling leaves can have become views with one before.
+                if cell.is_leaf_layer() {
+                    crate::surface::quiet(|| cell.materialize_cell());
+                    made = true;
+                }
+            }
         }
         at = crate::view::superview(&host);
     }
-    made
-}
-
-/// [`settle`] among the leaves of `host`. Of a box (a row, a table's cell) it
-/// makes a view of the box alone: Tab comes to it next, and then to its own
-/// leaves. A list of rows, all of which become views with the first, has the
-/// text of one row made and not of all.
-fn settle_leaves(host: &NshView) -> bool {
-    let mut made = false;
-    for leaf in host.leaf_children() {
-        // Its sibling leaves can have become views with one before.
-        if leaf.is_leaf_layer() && has_links(&leaf) {
-            crate::surface::quiet(|| leaf.materialize_cell());
-            made = true;
-        }
+    if made {
+        self::host();
     }
     made
 }
 
-/// Whether Tab stops at a link of `leaf`, or of a leaf in its box.
-fn has_links(leaf: &NshView) -> bool {
-    if leaf.has_leaves() {
-        leaf.leaf_children().iter().any(has_links)
-    } else {
-        !links(leaf).is_empty()
+/// A Core Animation transaction around the ones within, until it drops.
+struct Changes;
+
+impl Changes {
+    fn begin() -> Self {
+        CATransaction::begin();
+        Self
+    }
+}
+
+impl Drop for Changes {
+    fn drop(&mut self) {
+        CATransaction::commit();
     }
 }
 
@@ -201,20 +370,34 @@ fn has_links(leaf: &NshView) -> bool {
 pub(crate) fn move_to(window: &NSWindow, view: &NSView, stop: Stop) -> bool {
     let text = NshView::from_ns(view);
     let Some(text) = text.filter(|text| stop != Stop::View || text.focused_link().is_some()) else {
-        return crate::popup::make_first_responder(window, Some(view));
+        let taken = crate::popup::make_first_responder(window, Some(view));
+        host();
+        return taken;
     };
     let link = match stop {
         Stop::View => None,
         Stop::Link(link) => Some(link),
     };
+    if link.is_some() {
+        FOCUSED_TEXTS.with_borrow_mut(|texts| {
+            if !texts.contains(&text) {
+                texts.push(text.clone());
+            }
+        });
+    }
+    // One commit for all of it: outside a batch each `quiet` sends its own.
+    let _changes = Changes::begin();
     if !crate::input::has_key_focus(&text) {
         // First: it takes the focus for a link alone, and says for which as
         // it becomes the first responder.
         text.focus_link(link);
+        host();
         let taken = crate::popup::make_first_responder(window, Some(view));
         if !taken {
             text.focus_link(None);
         }
+        // The text that had it before.
+        host();
         return taken;
     }
     // Within the text AppKit's first responder stays as it is.
@@ -258,8 +441,7 @@ pub(crate) fn focused(surface: &Rc<Surface>, view: &NshView, stop: Stop) {
     }
     if stop == Stop::View {
         crate::scroll::reveal(surface, view);
-    } else if let Some(ring) = ring(view) {
-        let around = crate::decor::inset(CGPath::bounding_box(Some(&ring)), -RING / 2.0);
+    } else if let Some(around) = ring_boxes(view).into_iter().reduce(union) {
         crate::scroll::reveal_rect(surface, view, around);
     }
 }
@@ -272,29 +454,56 @@ pub(crate) fn blurred(surface: &Surface, view: &NshView, link: NodeId) {
 /// How wide the ring around a link with the focus is, about AppKit's own.
 const RING: CGFloat = 3.0;
 
+/// What the ring around `view`'s link with the keyboard focus goes around on
+/// each line, out to its outer edge (`view`'s coordinates). It stays in a
+/// text that clips, which would cut it.
+fn ring_boxes(view: &NshView) -> Vec<CGRect> {
+    let Some((focused, state)) = view.focused_link().zip(view.try_state()) else {
+        return Vec::new();
+    };
+    let links = state.text.iter().flat_map(|drawn| &drawn.text.links);
+    let Some(link) = links.into_iter().find(|link| link.node == focused) else {
+        return Vec::new();
+    };
+    let boxes = crate::text::drawn_boxes(&state, link.start, link.end).into_iter();
+    let outer = boxes.map(|characters| crate::decor::inset(characters, -RING));
+    if state.clips() {
+        let bounds = view.ns().bounds();
+        outer
+            .filter_map(|outer| crate::native::intersect(outer, bounds))
+            .collect()
+    } else {
+        outer.collect()
+    }
+}
+
+/// The box around `a` and `b`.
+fn union(a: CGRect, b: CGRect) -> CGRect {
+    let (x, y) = (a.origin.x.min(b.origin.x), a.origin.y.min(b.origin.y));
+    let right = (a.origin.x + a.size.width).max(b.origin.x + b.size.width);
+    let bottom = (a.origin.y + a.size.height).max(b.origin.y + b.size.height);
+    CGRect::new(CGPoint::new(x, y), CGSize::new(right - x, bottom - y))
+}
+
 /// The middle line (`view`'s coordinates) of the ring around its link with
 /// the keyboard focus: around the link's characters on each line, as one
-/// shape where two lines' meet. It stays in a text that clips, which would
-/// cut it.
+/// shape where two lines' meet.
 fn ring(view: &NshView) -> Option<CFRetained<CGPath>> {
-    let (focused, state) = view.focused_link().zip(view.try_state())?;
-    let links = &state.text.as_ref()?.text.links;
-    let link = links.iter().find(|link| link.node == focused)?;
+    let boxes = ring_boxes(view);
+    if boxes.is_empty() {
+        return None;
+    }
     let path = CGMutablePath::new();
-    for characters in crate::text::drawn_boxes(&state, link.start, link.end) {
-        let mut outer = crate::decor::inset(characters, -RING);
-        if state.clips() {
-            let Some(shown) = crate::native::intersect(outer, view.ns().bounds()) else {
-                continue;
-            };
-            outer = shown;
-        }
-        let middle = crate::decor::inset(outer, RING / 2.0);
+    for outer in &boxes {
+        let middle = crate::decor::inset(*outer, RING / 2.0);
         let radius = RING
             .min(middle.size.width / 2.0)
             .min(middle.size.height / 2.0);
         let corners = CornerRadii::all(Points(radius as f32));
         crate::decor::add_rounded(&path, middle, corners, false);
+    }
+    if boxes.len() == 1 {
+        return CGPath::new_copy(Some(&path));
     }
     CGPath::new_copy_by_normalizing(Some(&path), false)
 }
@@ -315,8 +524,14 @@ pub(crate) fn sync_ring(view: &NshView) {
     if path.is_none() && ring.is_none() {
         return;
     }
+    // Of a text that is only a layer: its view's own shows nothing.
+    let host = if view.is_leaf_layer() {
+        path.as_ref().and_then(|_| view.shown_layer())
+    } else {
+        view.with_body(NSView::layer)
+    };
     crate::surface::quiet(|| {
-        let Some((path, host)) = path.zip(view.with_body(NSView::layer)) else {
+        let Some((path, host)) = path.zip(host) else {
             if let Some(ring) = ring.take() {
                 ring.removeFromSuperlayer();
             }

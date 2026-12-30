@@ -1379,6 +1379,18 @@ pub(crate) fn sorting_direction(view: &NSView) -> Option<NSUserInterfaceLayoutDi
     })
 }
 
+/// Whether the children of `view` go along a row from the right, as
+/// [`sorting_direction`] has it.
+pub(crate) fn children_from_right(surface: &Surface, view: &NshView) -> bool {
+    let from_left = |view: &NshView| view.try_state().map(|s| s.directions.children_from_left());
+    if from_left(view).unwrap_or(true) {
+        return false;
+    }
+    std::iter::successors(Some(view.clone()), NshView::parent_view)
+        .find_map(|view| view.try_state()?.directions.right_to_left())
+        .unwrap_or_else(|| surface.mounter.try_borrow().is_ok_and(|m| m.rtl))
+}
+
 impl Sorting {
     /// The direction `view` is laid out in: that of the nearest view around
     /// it that says so (`MountItem::Directions`), itself first, else the
@@ -1445,6 +1457,11 @@ impl KeyLoop {
             }
         }
         order
+    }
+
+    /// Whether an overlay's panel comes right after `view`.
+    fn joined(&self, view: &NSView) -> bool {
+        self.links.iter().any(|(prev, _)| &**prev == view)
     }
 
     fn next(&self, at: &NSView, backward: bool) -> Option<Retained<NSView>> {
@@ -1527,24 +1544,76 @@ fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bo
         crate::view::is_descendant(view, &scope) && !(leave && view.isDescendantOf(from))
     };
     crate::links::settle(surface, &start, None, within);
+    let go = |view: &NSView, stop: Stop| {
+        let direction = if backward {
+            nsh_core::FocusDirection::Backward
+        } else {
+            nsh_core::FocusDirection::Forward
+        };
+        crate::native::moving_focus(direction, || crate::links::move_to(&window, view, stop))
+    };
+    // The next link in the texts of `host` that are only layers, after `from`.
+    let in_leaves = |host: &NshView, from: Option<&NshView>| {
+        within(host.ns())
+            .then(|| crate::links::among_leaves(surface, host, from, backward))
+            .flatten()
+    };
+    // Around all of the window to the text it started in.
+    let around = |text: &NshView| {
+        crate::links::around(text, backward).is_some_and(|stop| go(text.ns(), stop))
+    };
+    let leaf = text.as_ref().filter(|text| text.is_leaf_layer());
+    let home = leaf.and_then(crate::links::drawn_in);
+    let first = match (&home, &text) {
+        (Some(host), _) => in_leaves(host, leaf),
+        (None, Some(view)) if !backward => in_leaves(view, None),
+        _ => None,
+    };
+    if let Some((text, stop)) = first {
+        return go(text.ns(), stop);
+    }
     let mut order = KeyLoop::new(surface, &window);
-    let mut at = start.clone();
+    // From there on past the view its text is drawn in, which has nothing
+    // but leaves: what an overlay comes after ([`KeyLoop`]) is that view.
+    let origin = home.as_ref().map_or(&*start, NshView::ns);
+    let mut at = match &home {
+        Some(home) if backward || order.joined(home.ns()) => Retained::from(home.ns()),
+        _ => start.clone(),
+    };
     // Bounded: a loop always comes back, but a broken one must not hang.
     for _ in 0..1 << 16 {
         let Some(next) = order.next(&at, backward) else {
             return false;
         };
-        // Texts there that were only layers are in the loop now, and one of
+        let ours = NshView::from_ns(&next);
+        // The view of a text that is only a layer has its place among the
+        // leaves of the view around it, not in this loop.
+        if ours.as_ref().is_some_and(NshView::is_leaf_layer) {
+            at = next;
+            continue;
+        }
+        // Cells there that were only layers are in the loop now, and one of
         // them can come before `next`.
         if crate::links::settle(surface, &next, Some(&at), within) {
             order = KeyLoop::new(surface, &window);
             continue;
         }
+        // Tab comes to a view and then to its leaves, Shift+Tab the other
+        // way round. Back where it started, the view was passed already.
+        let back = &*next == origin;
+        if (backward || back && home.is_some())
+            && let Some((text, stop)) = ours.as_ref().and_then(|host| in_leaves(host, None))
+        {
+            return if leaf == Some(&text) {
+                around(&text)
+            } else {
+                go(text.ns(), stop)
+            };
+        }
         // A raised field can come between its input and the end of the
         // panel. Pass over it until we return to the input's own place.
-        if next == start {
-            let stop = text.and_then(|t| crate::links::around(&t, backward));
-            return stop.is_some_and(|stop| crate::links::move_to(&window, &start, stop));
+        if back {
+            return home.is_none() && text.as_ref().is_some_and(around);
         }
         if raised_input(&next).is_some() {
             at = next;
@@ -1577,14 +1646,12 @@ fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bo
         if let Some(stop) = stop.filter(takes)
             && within(&next)
         {
-            let direction = if backward {
-                nsh_core::FocusDirection::Backward
-            } else {
-                nsh_core::FocusDirection::Forward
-            };
-            return crate::native::moving_focus(direction, || {
-                crate::links::move_to(&window, &target, stop)
-            });
+            return go(&target, stop);
+        }
+        if !backward
+            && let Some((text, stop)) = ours.and_then(|host| in_leaves(&host, None))
+        {
+            return go(text.ns(), stop);
         }
         at = next;
     }

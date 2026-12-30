@@ -3,9 +3,10 @@
 //! two lines, none for one that is not `focusable`, disabled or cut away.
 //! Return and Space press the link with the focus, a text drawn again or
 //! moved to another parent keeps it, a dialog and an alert give it back, and
-//! a link that goes leaves it to the window's root. The texts are layers of
-//! their parents' until Tab comes to them, one after the other. Read from the
-//! page's own events in a real `AppView`, keys sent as AppKit sends them.
+//! a link that goes leaves it to the window's root. The texts stay layers of
+//! their parents': only the one with the focus has a view in the window. Read
+//! from the page's own events in a real `AppView`, keys sent as AppKit sends
+//! them.
 //!
 //! `NSH_LINK_TAB_STOPS_CHECK_ONLY=1` runs this check alone.
 use std::{
@@ -17,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_base::{alert_dialog, nav_page, nav_stack};
+use nsh_base::{alert_dialog, nav_page, nav_stack, popover};
 use nsh_core::{ModalAnimation, element::modal, prelude::*};
 #[cfg(feature = "js")]
 use nsh_platform_macos::objc2_foundation::NSContainsRect;
@@ -30,10 +31,12 @@ use nsh_platform_macos::{
         NSAccessibility, NSAlertFirstButtonReturn, NSApplication, NSBackingStoreType, NSEvent,
         NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowStyleMask,
     },
-    objc2_foundation::{NSDate, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString},
+    objc2_foundation::{
+        NSArray, NSDate, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString,
+    },
 };
 use objc2_core_graphics::CGPath;
-use objc2_quartz_core::CAShapeLayer;
+use objc2_quartz_core::{CALayer, CAShapeLayer};
 
 /// What the page does next: one of the constants below.
 static ACTION: AtomicU8 = AtomicU8::new(0);
@@ -55,6 +58,9 @@ const FOCUS_BEFORE: u8 = 12;
 const FOCUS_WHOLE: u8 = 13;
 const BLUR_WHOLE: u8 = 14;
 const FOCUS_BUTTON: u8 = 15;
+/// Turns the lines around, and puts a stop before them.
+const REVERSE: u8 = 16;
+const PUT_STOP: u8 = 17;
 
 /// What the page's stops heard since the last [`heard`]: `+id` as `id` takes
 /// the focus, `-id` as it loses it, `id` as it is pressed.
@@ -222,6 +228,69 @@ fn List() -> impl IntoElement {
         .gap(px(6.0))
         .child(stop("button"))
         .child(view().gap(px(6.0)).children(rows.map(row)))
+}
+
+/// Texts straight in one view: lines, and a row laid out from the right.
+#[component]
+fn Lines() -> impl IntoElement {
+    let lines = signal(vec!["first", "", "second", "third"]);
+    let stop_there = signal(false);
+    set_interval(Duration::from_millis(5), move || {
+        match ACTION.swap(0, Ordering::SeqCst) {
+            REVERSE => lines.update(|lines| lines.reverse()),
+            PUT_STOP => stop_there.set(true),
+            _ => {}
+        }
+    });
+    let line = |id: &'static str| match id {
+        "" => text("No link here"),
+        id => text("See ").child(link(id, id)),
+    };
+    view()
+        .size_full()
+        .p(px(12.0))
+        .gap(px(6.0))
+        .child(stop("button"))
+        .child(
+            view()
+                .test_id("lines")
+                .gap(px(6.0))
+                .child(when(move || stop_there.get(), || stop("new")))
+                .child(each(
+                    move || lines.get(),
+                    |id| *id,
+                    move |id, _| line(id.get()),
+                )),
+        )
+        .child(
+            view()
+                .flex_row_reverse()
+                .children(["right", "left"].map(|id| line(id).w(px(100.0)))),
+        )
+}
+
+/// An open popover after a text with links, in a panel of its own.
+#[component]
+fn Overlay() -> impl IntoElement {
+    view()
+        .size_full()
+        .p(px(12.0))
+        .gap(px(6.0))
+        .items_start()
+        .child(stop("button"))
+        .child(
+            popover()
+                .default_open(true)
+                .trigger(
+                    view()
+                        .child(row("one"))
+                        .child(view().gap(px(6.0)).children(["two", "three"].map(|id| {
+                            text("See ").child(link(id, id))
+                        }))),
+                )
+                .child(stop("inside").w(px(60.0))),
+        )
+        .child(row("four"))
 }
 
 /// A link on a screen, and one on the screen under it.
@@ -520,7 +589,7 @@ fn every_kind(mtm: MainThreadMarker) {
     shown.close();
 }
 
-/// Tab makes views only of the texts it comes to, wherever it comes from.
+/// Only the text with the focus has a view, wherever Tab comes from.
 fn one_after_the_other(mtm: MainThreadMarker) {
     let show = |page| {
         let shown = Shown::new(mtm, Default::default(), platform::App::Rust(page), "button");
@@ -533,7 +602,7 @@ fn one_after_the_other(mtm: MainThreadMarker) {
     assert_eq!(shown.tab(2), "+card -card +inside");
     assert_eq!(views(&shown.root), at_first + 1, "one text");
     assert_eq!(shown.tab(1), "-inside +one");
-    assert_eq!(views(&shown.root), at_first + 2, "one text more");
+    assert_eq!(views(&shown.root), at_first + 1, "the other text");
     assert_eq!(
         shown.tab(5),
         "-one +left -left +button -button +right -right +two -two +card"
@@ -549,13 +618,13 @@ fn one_after_the_other(mtm: MainThreadMarker) {
     );
     shown.close();
 
-    // Rows that become views together, but not their texts.
+    // Rows that are only layers too, and stay that.
     let list = || show(platform::Root::of::<List>());
     let (shown, at_first) = list();
     assert_eq!(shown.tab(2), "+button -button +first");
-    assert_eq!(views(&shown.root), at_first + 5, "four rows and a text");
+    assert_eq!(views(&shown.root), at_first + 1, "one text of a row");
     assert_eq!(shown.tab(1), "-first +second");
-    assert_eq!(views(&shown.root), at_first + 6, "one text more");
+    assert_eq!(views(&shown.root), at_first + 1, "the next row's text");
     assert_eq!(
         shown.tab(3),
         "-second +third -third +fourth -fourth +button"
@@ -563,7 +632,7 @@ fn one_after_the_other(mtm: MainThreadMarker) {
     shown.close();
     let (shown, at_first) = list();
     assert_eq!(shown.back(1), "+fourth");
-    assert_eq!(views(&shown.root), at_first + 5, "a text, from the end");
+    assert_eq!(views(&shown.root), at_first + 1, "a text, from the end");
     assert_eq!(shown.back(2), "-fourth +third -third +second");
     shown.close();
 
@@ -579,6 +648,70 @@ fn one_after_the_other(mtm: MainThreadMarker) {
         assert_eq!(heard, reached);
         shown.close();
     }
+
+    let lines = || show(platform::Root::of::<Lines>());
+    let (shown, at_first) = lines();
+    assert_eq!(shown.tab(2), "+button -button +first");
+    assert_eq!(views(&shown.root), at_first + 1, "one line");
+    let there = find(&shown.root, "lines").expect("the lines");
+    assert_eq!(elements(&there), 7, "a text with a link has two elements");
+    // As they stand on the screen.
+    assert_eq!(
+        shown.tab(5),
+        "-first +second -second +third -third +left -left +right -right +button"
+    );
+    assert_eq!(
+        shown.back(5),
+        "-button +right -right +left -left +third -third +second -second +first"
+    );
+    // The line keeps the focus, and the ring, as it moves among the others and
+    // as all of them become views for a stop beside them.
+    let before = ring(&shown.window).expect("the ring");
+    assert_eq!(act(REVERSE), "");
+    let after = ring(&shown.window).expect("the ring");
+    assert!(
+        before.origin.y > after.origin.y + 40.0,
+        "{before:?} {after:?}"
+    );
+    assert_eq!(shown.press(36, "\r"), "first");
+    assert_eq!(shown.back(1), "-first +second");
+    assert_eq!(act(PUT_STOP), "");
+    let ring = ring(&shown.window).expect("the ring");
+    let there = there.convertRect_toView(there.bounds(), None);
+    assert!(
+        ring.origin.x > there.origin.x && ring.origin.y > there.origin.y,
+        "the ring {ring:?} is in the lines: {there:?}"
+    );
+    assert_eq!(shown.press(36, "\r"), "second");
+    assert_eq!(shown.back(2), "-second +third -third +new");
+    assert_eq!(elements(&find(&shown.root, "lines").unwrap()), 8);
+    shown.close();
+
+    // The stops of a popover come after the last text before it.
+    let (shown, _) = show(platform::Root::of::<Overlay>());
+    let panels = shown.window.childWindows().expect("the popover's panel");
+    let panel = panels.firstObject().expect("the popover's panel");
+    let from_panel = |chars, flags| {
+        key(&panel, 48, chars, flags);
+        pump(30);
+        heard()
+    };
+    // The trigger, which tells nothing, is a stop too.
+    assert_eq!(
+        shown.tab(6),
+        "+button -button +one -one +two -two +three -three +inside"
+    );
+    assert_eq!(
+        from_panel("\t", NSEventModifierFlags::empty()),
+        "-inside +four"
+    );
+    assert_eq!(shown.back(1), "-four +inside");
+    assert_eq!(
+        from_panel("\u{19}", NSEventModifierFlags::Shift),
+        "-inside +three"
+    );
+    assert_eq!(shown.back(3), "-three +two -two +one -one +button");
+    shown.close();
 
     // None under a dialog, nor on a screen under another.
     let (shown, _) = rows();
@@ -632,15 +765,35 @@ fn moved(mtm: MainThreadMarker) {
     shown.close();
 }
 
-/// The box of the ring a text draws around the link it has the focus for, in
-/// `window`.
+/// How many accessibility elements are in `view`, one without its own
+/// leaves.
+fn elements(view: &NSView) -> usize {
+    fn count(element: &AnyObject) -> usize {
+        // SAFETY: an accessibility getter of an element, an array of them.
+        let children: Option<Retained<NSArray>> =
+            unsafe { msg_send![element, accessibilityChildren] };
+        let children = children.iter().flat_map(|c| c.iter());
+        children.map(|c| 1 + count(&c)).sum()
+    }
+    count(view.as_ref())
+}
+
+/// The box of the ring around the link with the focus, in `window`: the one
+/// shape as wide as a ring, wherever its text is drawn.
 fn ring(window: &NSWindow) -> Option<NSRect> {
-    let text = window.firstResponder()?.downcast::<NSView>().ok()?;
-    // SAFETY: a main-thread read of the layer's sublayers.
-    let layers = unsafe { text.layer()?.sublayers() }?;
-    let ring = layers
-        .iter()
-        .find_map(|layer| layer.downcast::<CAShapeLayer>().ok())?;
-    let around = CGPath::bounding_box(Some(&*ring.path()?));
-    Some(text.convertRect_toView(around, None))
+    fn find(layer: &CALayer, root: &CALayer) -> Option<NSRect> {
+        if let Some(shape) = layer.downcast_ref::<CAShapeLayer>()
+            && shape.lineWidth() == 3.0
+            && let Some(path) = shape.path()
+        {
+            return Some(layer.convertRect_toLayer(CGPath::bounding_box(Some(&*path)), Some(root)));
+        }
+        // SAFETY: a main-thread read of the layer's sublayers.
+        let layers = unsafe { layer.sublayers() }?;
+        layers.iter().find_map(|layer| find(&layer, root))
+    }
+    let root = window.contentView()?;
+    let layer = root.layer()?;
+    let ring = find(&layer, &layer)?;
+    Some(root.convertRect_toView(root.convertRectFromLayer(ring), None))
 }

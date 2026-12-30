@@ -572,7 +572,7 @@ fn restore_focus(surface: &Rc<Surface>, scope: &NSView, before: Option<FocusBefo
     let at_root = crate::popup::focus_window(&window)
         .firstResponder()
         .is_none_or(|r| r.downcast_ref::<NSView>().is_none_or(|v| v == root.ns()));
-    if !at_root || view.ns().window().is_none() || !view.is_within(scope) {
+    if !at_root || crate::access::hosting(view.ns()).window().is_none() || !view.is_within(scope) {
         return;
     }
     if view.kind() == ViewKind::Input {

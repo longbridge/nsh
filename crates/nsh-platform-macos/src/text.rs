@@ -2874,6 +2874,9 @@ pub(crate) fn set(
     content: nsh_core::Bounds<nsh_core::Points>,
     raster: Option<raster::Raster>,
 ) {
+    if !text.links.is_empty() {
+        crate::links::seen();
+    }
     {
         let mut state = view.state_mut();
         if let Some(drawn) = state.text.as_deref_mut()

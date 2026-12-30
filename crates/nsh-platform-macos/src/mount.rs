@@ -390,6 +390,7 @@ impl Mounter {
                 view.unparent();
             }
         }
+        crate::links::host();
         self.views.insert(ROOT_ID, root);
         self.layout_animation = None;
         self.frame_content = None;
@@ -782,6 +783,7 @@ impl Mounter {
         self.stale_values.clear();
         crate::navigation::end_batch(surface);
         crate::input::release_hidden_focus(surface);
+        crate::links::host();
         crate::system::end_batch(surface);
         crate::input::content_moved(surface, None);
         // The views the batch took out live on, until `release_later` frees
@@ -927,6 +929,7 @@ impl Mounter {
                     child.unparent();
                 }
                 child.insert_before(parent, before);
+                crate::links::host();
                 bars_moved(surface, child);
                 crate::transition::inserted(surface, child, self.layout_animation.as_ref());
                 if parent.kind() == ViewKind::Stack {
@@ -1748,6 +1751,7 @@ pub(crate) fn detach(surface: &Rc<Surface>, view: &NshView) {
     let parent = view.parent_view();
     if view.has_parent() {
         view.unparent();
+        crate::links::host();
     }
     if let Some(parent) = parent
         && parent.kind() == ViewKind::Stack

@@ -3287,6 +3287,12 @@ fn holds_focus(container: &NSView, view: &NSView) -> bool {
     superview(view).as_deref() == Some(container) && focus_within(view)
 }
 
+/// Whether `view` is a child view of ours, not the view of a text that is
+/// only a layer, there for the focus ([`crate::links::host`]).
+fn is_child_view(view: &NSView) -> bool {
+    NshView::from_ns(view).is_some_and(|view| !view.is_leaf_layer())
+}
+
 /// Whether the first responder of `view`'s window is `view` or in it.
 fn focus_within(view: &NSView) -> bool {
     let Some(responder) = view
@@ -6072,9 +6078,8 @@ impl NshView {
 
     /// Makes this box leaf a child view of its parent, in its place among its
     /// siblings (#2066); for a view nested inside a box leaf, materializes the
-    /// enclosing box first. When the parent holds non-Cell box leaves, or this
-    /// is a text ([`crate::links`]), all of its leaves materialize together so
-    /// z-order with the new view stays exact.
+    /// enclosing box first. When the parent holds non-Cell box leaves, all of
+    /// its leaves materialize together so z-order with the new view stays exact.
     pub(crate) fn materialize_cell(&self) {
         // The box itself, when this is a view in one: a view in its box
         // cannot be a child view of a view in no hierarchy.
@@ -6259,7 +6264,7 @@ impl NshView {
                     .container()
                     .subviews()
                     .iter()
-                    .any(|v| NshView::from_ns(&v).is_some()))
+                    .any(|v| is_child_view(&v)))
     }
 
     /// Whether a backdrop view (glass, a material or a blur) is among its
@@ -6414,15 +6419,13 @@ impl NshView {
     /// hosted views or children: nothing needs it to be an `NSView` in the
     /// hierarchy, so only its layer is (#2066). Its own view still answers
     /// for it: picking, accessibility and selection reach it through its
-    /// parent's leaves. One whose link has the keyboard focus is the first
-    /// responder, which has to be in the window's hierarchy.
+    /// parent's leaves.
     fn leaf_eligible(&self) -> bool {
         if self.kind() == ViewKind::View {
             return self.cell_leaf_eligible();
         }
         if self.kind() != ViewKind::Text
             || VIEW_IDS.with_borrow(|ids| ids.contains(&self.id()))
-            || self.focused_link().is_some()
             || self.has_leaves()
             || self.container().subviews().count() != 0
         {
@@ -6486,6 +6489,37 @@ impl NshView {
     /// Whether its layer is in its parent's with no view in the hierarchy.
     pub(crate) fn is_leaf_layer(&self) -> bool {
         self.ivars().leaf_of.get() != 0
+    }
+
+    /// Its leaves that are texts with a link Tab can stop at
+    /// ([`crate::links`]), or boxes holding one, bottom to top.
+    pub(crate) fn linked_leaves(&self) -> Vec<NshView> {
+        fn linked(leaf: &ViewObj) -> bool {
+            let kids = leaf.ivars().leaf_kids.borrow();
+            if let Some(kids) = kids.as_deref().filter(|kids| kids.leaves.len() > kids.gone) {
+                let this = std::ptr::from_ref(leaf) as usize;
+                return (kids.leaves.iter())
+                    .any(|leaf| leaf.ivars().leaf_of.get() == this && linked(leaf));
+            }
+            leaf.ivars().state.try_borrow().is_ok_and(|state| {
+                let links = state.text.iter().flat_map(|drawn| &drawn.text.links);
+                links.into_iter().any(|link| link.focus_stop)
+            })
+        }
+        self.compact_leaves();
+        self.order_leaves();
+        let kids = self.ivars().leaf_kids.borrow();
+        let leaves = kids.iter().flat_map(|kids| &kids.leaves);
+        leaves
+            .filter(|leaf| linked(leaf))
+            .map(|leaf| NshView(leaf.clone()))
+            .collect()
+    }
+
+    /// Whether it has leaves beside child views: the cells of a table row
+    /// ([`NshView::mixed_children`]).
+    pub(crate) fn has_leaves_among_views(&self) -> bool {
+        self.has_leaves() && (self.container().subviews().iter()).any(|v| is_child_view(&v))
     }
 
     /// Whether it has leaves: its list holds more than those that left it
@@ -6619,7 +6653,7 @@ impl NshView {
                         .container()
                         .subviews()
                         .iter()
-                        .any(|v| NshView::from_ns(&v).is_some());
+                        .any(|v| is_child_view(&v));
                 self.box_ok(mixed)
             }
             _ => false,
@@ -6644,8 +6678,14 @@ impl NshView {
     /// active IME compositions stay intact. Returns `true` when detached in
     /// place.
     pub(crate) fn detach_for_same_window_insert(&self, parent: &NshView) -> bool {
-        if self.is_leaf_layer()
-            || self.parent_view().as_ref() == Some(parent)
+        // The view of the text whose link has the focus stays where it is
+        // until the leaf is in its new place ([`crate::links::host`]).
+        let leaf = self.is_leaf_layer();
+        if leaf {
+            if !crate::links::any_focused() || !crate::links::focus_in(self) {
+                return false;
+            }
+        } else if self.parent_view().as_ref() == Some(parent)
             || self.state().input_count == 0
                 // One that could go in the new parent as a leaf leaves the
                 // view hierarchy.
@@ -6653,7 +6693,7 @@ impl NshView {
         {
             return false;
         }
-        let Some(from_window) = self.ns().window() else {
+        let Some(from_window) = crate::access::hosting(self.ns()).window() else {
             return false;
         };
         let Some(target) = std::iter::successors(Some(parent.clone()), NshView::parent_view)
@@ -6670,6 +6710,10 @@ impl NshView {
             || parent.state().style().hidden
         {
             return false;
+        }
+        if leaf {
+            self.unparent();
+            return true;
         }
         if let Some(old_parent) = self.parent_view() {
             old_parent.forget_order(self);

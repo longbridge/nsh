@@ -447,6 +447,7 @@ pub(crate) fn end_focus(surface: &Surface, view: &NshView) -> Option<(NshView, N
     if !responder
         .downcast_ref::<NSView>()
         .is_some_and(|r| crate::view::is_descendant(r, view.ns()))
+        && !(view.is_leaf_layer() && crate::links::any_focused() && crate::links::focus_in(view))
     {
         return None;
     }

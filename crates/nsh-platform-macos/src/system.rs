@@ -1636,6 +1636,8 @@ fn restore_focus(surface: &Surface, before: &FocusBefore) {
         .as_ref()
         .and_then(|(view, stop)| Some((view.load()?, *stop)))
         .filter(|(v, _)| {
+            // A text can be only a layer again, in no window of its own.
+            let v = crate::access::hosting(v);
             v.window().is_some_and(|w| std::ptr::eq(&*w, &*window))
                 && !v.isHiddenOrHasHiddenAncestor()
         })
