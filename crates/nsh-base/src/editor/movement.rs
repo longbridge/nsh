@@ -443,8 +443,10 @@ fn subword_break(buffer: &Buffer, at: usize, left: char, right: char) -> bool {
 /// a line's end) the move is [`next_word_end`]'s.
 pub(crate) fn next_subword_end(buffer: &Buffer, offset: usize, word_chars: &str) -> usize {
     let offset = buffer.clip(offset);
-    let start = run_end(buffer, offset, Class::Space, word_chars);
-    let mut at = start;
+    let mut at = run_end(buffer, offset, Class::Space, word_chars);
+    if class_at(buffer, at, word_chars) != Some(Class::Word) {
+        return next_word_end(buffer, offset, word_chars);
+    }
     let mut left = None;
     // The first char of a grapheme decides whether it belongs to the
     // word. Case changes compare adjacent chars, including any marks.
@@ -465,19 +467,17 @@ pub(crate) fn next_subword_end(buffer: &Buffer, offset: usize, word_chars: &str)
         }
         at += c.len_utf8();
     }
-    if at == start {
-        next_word_end(buffer, offset, word_chars)
-    } else {
-        at
-    }
+    at
 }
 
 /// To the start of the previous part of a word: the mirror of
 /// [`next_subword_end`].
 pub(crate) fn prev_subword_start(buffer: &Buffer, offset: usize, word_chars: &str) -> usize {
     let offset = buffer.clip(offset);
-    let end = run_start(buffer, offset, Class::Space, word_chars);
-    let mut at = end;
+    let mut at = run_start(buffer, offset, Class::Space, word_chars);
+    if !matches!(class_before(buffer, at, word_chars), Some((Class::Word, _))) {
+        return prev_word_start(buffer, offset, word_chars);
+    }
     let mut right = None;
     let mut start = at;
     for c in buffer.chars_before(at) {
@@ -495,11 +495,7 @@ pub(crate) fn prev_subword_start(buffer: &Buffer, offset: usize, word_chars: &st
         }
         at -= c.len_utf8();
     }
-    if at == end {
-        prev_word_start(buffer, offset, word_chars)
-    } else {
-        at
-    }
+    at
 }
 
 /// Whether `line` holds only whitespace.
