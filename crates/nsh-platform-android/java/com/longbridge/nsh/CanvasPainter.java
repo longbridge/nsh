@@ -902,15 +902,17 @@ final class CanvasPainter {
         double tau = Math.PI * 2;
         // From `start` to `end`, positive in the drawing direction.
         float delta = ccw ? start - end : end - start;
-        double turn = delta >= tau ? tau : mod(delta, tau);
-        // Whole turns back, give or take rounding, are the whole circle.
-        if (delta < 0 && turn <= 4 * Math.ulp(1f) * tau) turn = tau;
+        double turn;
+        if (delta >= tau) {
+            turn = tau;
+        } else if (delta >= 0) {
+            turn = delta;
+        } else {
+            turn = (delta >= -tau ? delta : delta % tau) + tau;
+            // Whole turns back, give or take rounding, are the whole circle.
+            if (turn <= 4 * Math.ulp(1f) * tau) turn = tau;
+        }
         return (float) (ccw ? -turn : turn);
-    }
-
-    private static double mod(double a, double b) {
-        double r = a % b;
-        return r < 0 ? r + b : r;
     }
 
     /** `nsh_core::canvas::fit_radii`. */

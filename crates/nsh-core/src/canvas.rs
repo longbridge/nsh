@@ -1326,10 +1326,18 @@ pub(crate) fn sweep(start: f32, end: f32, ccw: bool) -> f32 {
         if delta >= TAU {
             return TAU;
         }
-        let rest = delta.rem_euclid(TAU);
+        if delta >= 0.0 {
+            return delta;
+        }
+        // Most angles are less than a turn apart and need no division.
+        let rest = if delta >= -TAU {
+            delta + TAU
+        } else {
+            delta % TAU + TAU
+        };
         // Nothing left over after turning back: whole turns, give or take
         // the rounding of angles such as `-π/2` and `3π/2`.
-        if delta < 0.0 && rest <= 4.0 * f32::EPSILON * TAU {
+        if rest <= 4.0 * f32::EPSILON * TAU {
             TAU
         } else {
             rest
