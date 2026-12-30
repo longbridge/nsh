@@ -4710,7 +4710,7 @@ fn big_rows_bench() {
 
 #[test]
 fn a_row_aligned_by_baseline_lines_its_texts_up_by_their_first_baselines() {
-    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let mut c = Core::any(BaselineEngine, size_pt(320.0, 480.0));
     let insert = |parent, child| Op::Insert {
         parent,
         child,
@@ -4774,7 +4774,7 @@ fn a_row_aligned_by_baseline_lines_its_texts_up_by_their_first_baselines() {
 
 #[test]
 fn a_row_aligned_by_baseline_propagates_a_nested_texts_first_baseline() {
-    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let mut c = Core::any(BaselineEngine, size_pt(320.0, 480.0));
     let insert = |parent, child| Op::Insert {
         parent,
         child,
