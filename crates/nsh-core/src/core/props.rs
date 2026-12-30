@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// Sets `field` to `value`; whether that changed it.
+fn set_field<T: PartialEq>(field: &mut T, value: T) -> bool {
+    let changed = *field != value;
+    if changed {
+        *field = value;
+    }
+    changed
+}
+
 impl<M: TextEngine> Core<M> {
     /// Media source `uri` as the app may load it ([`crate::access::Access::media_url`]
     /// against [`Core::set_base_url`]'s URL): `Some(None)` as written,
@@ -2402,12 +2411,14 @@ impl<M: TextEngine> Core<M> {
                     node.props.is_some() && matches!(prop, AccessibilityProp::Label(_));
                 let props = node.props.get_or_insert_default();
                 let a = &mut props.accessibility;
-                let before = a.clone();
-                match prop {
-                    AccessibilityProp::Accessible(v) => a.accessible = v,
-                    AccessibilityProp::Label(v) => a.label = v,
-                    AccessibilityProp::Hint(v) => a.hint = v,
-                    AccessibilityProp::Description(v) => a.description = v,
+                let states_before = classes::accessibility_states(&a.state);
+                // Only what `prop` sets is compared: a copy of all of it
+                // takes its actions and texts along.
+                let changed = match prop {
+                    AccessibilityProp::Accessible(v) => set_field(&mut a.accessible, v),
+                    AccessibilityProp::Label(v) => set_field(&mut a.label, v),
+                    AccessibilityProp::Hint(v) => set_field(&mut a.hint, v),
+                    AccessibilityProp::Description(v) => set_field(&mut a.description, v),
                     AccessibilityProp::Role(v) => {
                         let summary = crate::AccessibilityRole::Summary;
                         if (a.role == summary) != (v == summary)
@@ -2417,27 +2428,26 @@ impl<M: TextEngine> Core<M> {
                             self.layout.mark_dirty(layout);
                             self.needs_layout = true;
                         }
-                        a.role = v;
+                        set_field(&mut a.role, v)
                     }
-                    AccessibilityProp::State(v) => a.state = v,
-                    AccessibilityProp::Value(v) => a.value = v,
-                    AccessibilityProp::Hidden(v) => a.hidden = v,
+                    AccessibilityProp::State(v) => set_field(&mut a.state, v),
+                    AccessibilityProp::Value(v) => set_field(&mut a.value, v),
+                    AccessibilityProp::Hidden(v) => set_field(&mut a.hidden, v),
                     AccessibilityProp::Important(accessible, hidden) => {
-                        a.accessible = accessible;
-                        a.hidden = hidden;
+                        set_field(&mut a.accessible, accessible) | set_field(&mut a.hidden, hidden)
                     }
-                    AccessibilityProp::LiveRegion(v) => a.live_region = v,
-                    AccessibilityProp::Actions(v) => a.actions = v,
-                    AccessibilityProp::Level(v) => a.level = v,
-                    AccessibilityProp::Orientation(v) => a.orientation = v,
+                    AccessibilityProp::LiveRegion(v) => set_field(&mut a.live_region, v),
+                    AccessibilityProp::Actions(v) => set_field(&mut a.actions, v),
+                    AccessibilityProp::Level(v) => set_field(&mut a.level, v),
+                    AccessibilityProp::Orientation(v) => set_field(&mut a.orientation, v),
                     // Set as relations, above.
                     AccessibilityProp::ActiveDescendant(_)
                     | AccessibilityProp::Controls(_)
-                    | AccessibilityProp::DescribedBy(_) => {}
-                }
+                    | AccessibilityProp::DescribedBy(_) => false,
+                };
                 let states = classes::accessibility_states(&a.state);
-                let states_changed = states != classes::accessibility_states(&before.state);
-                if *a != before {
+                let states_changed = states != states_before;
+                if changed {
                     flags |= if label_only {
                         dirty::LABEL
                     } else {
