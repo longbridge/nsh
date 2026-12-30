@@ -915,6 +915,7 @@ mod tests {
             |_| {},
         )
         .unwrap();
+        let hosts = Hosts::default();
         drop(TestHost {
             server,
             child: Arc::new(Mutex::new(child)),
@@ -922,7 +923,9 @@ mod tests {
             #[cfg(windows)]
             job: None,
             data,
+            place: hosts.take().unwrap(),
         });
         assert!(!path.exists());
+        assert_eq!(hosts.0.load(Ordering::Relaxed), 0);
     }
 }
