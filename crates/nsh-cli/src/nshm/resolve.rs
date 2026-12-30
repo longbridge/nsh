@@ -24,7 +24,7 @@ use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    NshOf,
+    NshOf, cargo_toml,
     dep::{Dep, Origin, Ref},
     fetch::{self, Candidate, Fetch},
     manifest::{Manifest, needs_later},
@@ -162,6 +162,21 @@ pub(crate) struct Resolved {
     pub manifest: Manifest,
     /// One of nsh's own nshm, taken from the nsh the app builds with.
     pub own: bool,
+}
+
+impl Resolved {
+    /// The Cargo features of its crate. Cargo cannot load nsh's own nshm
+    /// installed from nsh's repository, which is without the crates it
+    /// depends on there: its features are the names in its `[features]`.
+    pub(crate) fn features(&self) -> anyhow::Result<Vec<String>> {
+        let from_nsh = fetch::own_crate(&self.locked.name, &self.origin)
+            .is_some_and(|dir| self.dir.ends_with(dir));
+        if !from_nsh {
+            return cargo_toml::crate_features(&self.dir);
+        }
+        let manifest = fs::read_to_string(self.dir.join("Cargo.toml"))?;
+        Ok(cargo_toml::feature_table(&manifest))
+    }
 }
 
 /// Who requires a package, and how.
@@ -1156,17 +1171,27 @@ mod tests {
     }
 
     /// Writes nsh's own `nsh-extra` crate in `dir` at `version`, or taking
-    /// its version from the workspace above when `version` is `None`, as
-    /// in nsh's repository.
+    /// its version and `nsh-core` from the workspace above when `version` is
+    /// `None`, as in nsh's repository.
     fn extra_crate(dir: &Path, version: Option<&str>) {
         fs::create_dir_all(dir.join("src")).unwrap();
-        let version = match version {
-            Some(v) => format!("version = {v:?}"),
-            None => "version.workspace = true".to_owned(),
+        let (version, dependency) = match version {
+            Some(v) => (
+                format!("version = {v:?}"),
+                "url = { version = \"2\", optional = true }",
+            ),
+            None => (
+                "version.workspace = true".to_owned(),
+                "nsh-core.workspace = true",
+            ),
         };
         fs::write(
             dir.join("Cargo.toml"),
-            format!("[package]\nname = \"nsh-extra\"\n{version}\n"),
+            format!(
+                "[package]\nname = \"nsh-extra\"\n{version}\n\n\
+                 [features]\nspeech = [\n  \"dep:tokio\", # its channel\n]\ncamera = [\"dep:tokio\"]\n\n\
+                 [dependencies]\n{dependency}\ntokio = {{ version = \"1\", optional = true }}\n"
+            ),
         )
         .unwrap();
         fs::write(
@@ -1181,7 +1206,10 @@ mod tests {
         fs::create_dir_all(dir).unwrap();
         fs::write(
             dir.join("Cargo.toml"),
-            format!("[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = {version:?}\n"),
+            format!(
+                "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = {version:?}\n\n\
+                 [workspace.dependencies]\nnsh-core = {{ path = \"crates/nsh-core\" }}\n"
+            ),
         )
         .unwrap();
         extra_crate(&dir.join("crates/nsh-extra"), None);
@@ -1304,6 +1332,8 @@ mod tests {
             )
         );
         assert!(r[0].own && r[0].dir.ends_with("crates/nsh-extra"));
+        // Installed without the `nsh-core` that Cargo needs to load it.
+        assert_eq!(r[0].features().unwrap(), ["camera", "speech"]);
         // Its lock, written and read back, is taken again with nothing
         // listed or installed; a release resolves it anew.
         let lock = Lock::of(&r);
@@ -1345,6 +1375,15 @@ mod tests {
         let r = resolve(&app, &[fork], &Lock::default(), &|_| false, &source, &mut f).unwrap();
         assert_eq!(r[0].locked.path.as_deref(), Some("../extra-fork"));
         assert!(!r[0].own);
+        // Cargo names a feature after an optional dependency, too.
+        let mut fork = r[0].clone();
+        assert_eq!(fork.features().unwrap(), ["camera", "speech", "url"]);
+        // From a repository of its own, it is installed whole.
+        fork.origin = Origin::Git {
+            url: "https://example.com/extra-fork".into(),
+            reference: Ref::Rev(rev.into()),
+        };
+        assert_eq!(fork.features().unwrap(), ["camera", "speech", "url"]);
         fs::remove_dir_all(&f.root).unwrap();
     }
 

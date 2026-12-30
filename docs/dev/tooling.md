@@ -1476,8 +1476,11 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
   clone per repository (`.git/<host>/<path>`), versions from semver tags, installed with `git archive`. Each version
   goes to its own directory (`<crate>/<version>`, `<host>/<path>/<commit>`), written to a sibling and renamed, never
   changed once there. The directory of a Git nshm is its whole commit, so the one a build reads is the one `nsh.lock`
-  pins without a second record to compare. `repo_dir` gives two repositories two directories: `<host>/<path>` for an
-  `https` address whose host and path are plain names, `<name>+<hash of the address>` for any other. A clone whose `origin` is another repository (`is_clone_of`) is made again.
+  pins without a second record to compare; that of nsh's own nshm is only its crate and the workspace's `Cargo.toml`,
+  which Cargo cannot load without nsh's other crates, so its manifest is read as text. `repo_dir` gives two
+  repositories two directories: `<host>/<path>` for an `https` address whose host and path are plain names,
+  `<name>+<hash of the address>` for any other. A clone whose `origin` is another repository (`is_clone_of`) is made
+  again.
 - `resolve.rs`: a depth-first search over the app's dependencies and each chosen nshm's, one version per package,
   trying the locked version first (unless the command upgrades that package), then the others newest first, and
   backtracking out of dead ends. A locked Git nshm installs by its commit, whatever named it then; the lock's `dir` counts
