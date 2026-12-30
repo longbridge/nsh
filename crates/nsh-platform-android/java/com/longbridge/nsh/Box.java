@@ -903,20 +903,20 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     // --- Children clipped to their bounds ------------------------------------------------
     //
-    // Boxes draw their children unclipped (`setClipChildren(false)`), as CSS's `overflow: visible` does, and HWUI
-    // then counts any change of a child as damage without bounds (`RenderNode::damageSelf`: a node that does not
+    // Ordinary boxes draw their children unclipped (`setClipChildren(false)`), as CSS's `overflow: visible` does, and
+    // HWUI then counts any change of a child as damage without bounds (`RenderNode::damageSelf`: a node that does not
     // clip to its bounds dirties everything up to the nearest one that does), so one small animation (a progress
     // bar, a spinner) redraws the whole scroll view or window on every frame. A box whose children all draw only
     // inside their bounds, which lie inside the box, clips them: that clips nothing, and their damage stays theirs.
     // `ViewGroup.setClipChildren` sets every child's `clipToBounds`, so it is all children or none.
     //
-    // A box with children stays inside when they all do, or when it clips them (`overflow: hidden`). A change deep
-    // down does not always reach the boxes above: `View.invalidate` reports nothing from a view that is not
-    // attached, or that is empty (a 0 × 0 box holding cells placed outside it, as a DataTable's are), and a box
-    // clipping such a child would hide them all. So a box tells its parent itself whenever it comes to draw past
-    // its bounds or stops ({@link #reportInside}), and counts its children again whenever it records (which a
-    // layout, a new child or a style change brings); between recordings it counts from what they report: their
-    // moves, transforms and styles ({@link #onDescendantInvalidated}).
+    // A component box overrides this ({@link ComponentBox#shouldClipChildren}). A box with children stays inside when
+    // they all do, or when it clips them (`overflow: hidden`). A change deep down does not always reach the boxes
+    // above: `View.invalidate` reports nothing from a view that is not attached, or that is empty (a 0 × 0 box holding
+    // cells placed outside it, as a DataTable's are), and a box clipping such a child would hide them all. So a box
+    // tells its parent itself whenever it comes to draw past its bounds or stops ({@link #reportInside}), and counts its
+    // children again whenever it records (which a layout, a new child or a style change brings); between recordings it
+    // counts from what they report: their moves, transforms and styles ({@link #onDescendantInvalidated}).
 
     /** Tag of a child of a box whose drawing may reach past its bounds or the box's ({@link #spilling}). */
     private static final int R_SPILLS = 0x7f0e7f03;
@@ -1008,9 +1008,14 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         clipChildren();
     }
 
-    private void clipChildren() {
-        setClipChildren(spilling == 0);
+    void clipChildren() {
+        setClipChildren(shouldClipChildren());
         reportInside();
+    }
+
+    /** Whether its children are clipped to its bounds. */
+    boolean shouldClipChildren() {
+        return spilling == 0;
     }
 
     /** Whether this box counted as drawing inside its bounds ({@link #drawsInside}) when its parent last heard. */
@@ -1054,16 +1059,17 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * Whether {@code v} draws only inside its bounds: a box (its children clipped or all inside it), a canvas, an
      * image or a text whose glyphs were measured inside it ({@link TextBox#drawsInside}: glyphs may reach past their
      * line boxes, as in CSS), without an outer shadow or outline, a filter or layer of its own, a shader (which may
-     * reach past the box) or Material elevation. Views NSH does not draw itself (components, widgets, web views) are
-     * not known to.
+     * reach past the box) or Material elevation. A component box draws inside when it clips its view
+     * ({@link ComponentBox#shouldClipChildren}); views NSH does not draw itself (widgets, web views) are not known to.
      */
     static boolean drawsInside(View v) {
         if (Effects.layered(v) || v.getElevation() != 0) return false;
         if (v instanceof ImageBox) return ((ImageBox) v).decor.drawsInside();
         if (v instanceof TextBox) return ((TextBox) v).drawsInside();
-        if (!(v instanceof Box) || v instanceof ComponentBox || v instanceof WidgetBox) return false;
+        if (!(v instanceof Box) || v instanceof WidgetBox) return false;
         Box b = (Box) v;
         if (!b.decor.drawsInside() || b.hasShader() || b.screen()) return false;
+        if (b instanceof ComponentBox) return ((ComponentBox) b).shouldClipChildren();
         // Its children clipped to its shape, or all of them inside it ({@link #spilling}, which it reports).
         return b.getChildCount() == 0 || b.clip && b.content == null || b.spilling == 0;
     }
