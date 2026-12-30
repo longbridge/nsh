@@ -1732,17 +1732,23 @@ impl Mounter {
     /// What the content insets of scroll view `id` keep clear at its start
     /// and its end along its axis, as UIKit adjusts them: the room kept for
     /// the keyboard and for a refresh, the app's own insets, and a large
-    /// title's bar (`None`: it is no scroll view).
+    /// title's bar (`None`: it is no scroll view). Nothing at the sides of
+    /// one that pages or snaps: its insets are room for its stops (the
+    /// actions of a row that swipes open), which nothing lies over.
     #[cfg(feature = "dev")]
     pub(crate) fn scroll_insets(&self, id: NodeId, horizontal: bool) -> Option<(CGFloat, CGFloat)> {
-        let Native::Scroll(scroll) = &self.slot(id)?.native else {
+        let slot = self.slot(id)?;
+        let Native::Scroll(scroll) = &slot.native else {
             return None;
         };
         let inset = scroll.adjustedContentInset();
-        Some(if horizontal {
-            (inset.left, inset.right)
-        } else {
+        let snaps = |b: &nsh_core::ScrollBehavior| b.paging || b.snaps();
+        Some(if !horizontal {
             (inset.top, inset.bottom)
+        } else if slot.behavior.as_deref().is_some_and(snaps) {
+            (0.0, 0.0)
+        } else {
+            (inset.left, inset.right)
         })
     }
 
