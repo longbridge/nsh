@@ -886,6 +886,13 @@ backdrop filter `nsh-backdrop` (`op_s`, from its class's rule), and `.nsh-curve-
 circular corners of the radius (`--nsh-round`): Chromium shows no backdrop filter inside a clip with `corner-shape`
 corners (`pitfalls.md`, "Web, browsers").
 
+Under `prefers-reduced-transparency: reduce`, a view with a backdrop filter over a plain color of at least 40% opacity
+gets that color without its transparency as `--nsh-solid` and the `nsh-solid` class (`placeSolid`, updated from
+`op_s` and the media query's `change` listener; skipped while the setting is off), showing the solid color and no
+filter. A fainter color, a gradient, a mask or a filter without a color keeps its blur: made solid, it would hide the
+page or the text on it. A page-wide backdrop of at least 40%, such as `bg-black/50 backdrop-blur-sm` behind a dialog,
+does turn solid.
+
 A view whose styles keep changing (a style animated from JS: a new text each frame) would grow the sheet by a rule a
 frame. After 16 classes defined for one view (`OWN_RULES_AFTER`) its new styles go to rules of its own (`i<id>`,
 `i<id>b`, `i<id>t<style>`, …, `nsh-p<player>-` in front), in `<style id="nsh-own">`, which `op_css` replaces in
