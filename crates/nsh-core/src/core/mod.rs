@@ -95,7 +95,7 @@ pub use self::apply::{PropRuns, TakenOps};
 #[doc(hidden)]
 pub use self::components::set_part_requester;
 use self::{
-    layout_tree::LayoutTree,
+    layout_tree::{InlineMargin, LayoutTree},
     list::{ExtraKind, Follow, ListState, PendingScroll, PinTarget},
     phases::{Phase, PhaseClock},
 };
@@ -1205,9 +1205,9 @@ struct Rare {
     sticky: Option<Box<taffy::Rect<taffy::LengthPercentageAuto>>>,
     /// The element its frame follows (`View::follow`, `follow.rs`).
     follow: Option<Box<follow::Following>>,
-    /// `objectFit` (and the `object-*` classes): how its image or video
-    /// fits its box.
-    object_fit: Option<ResizeMode>,
+    /// `objectFit` (and the `object-*` classes) and `imageRendering`: how
+    /// its image or video is drawn in its box.
+    image_fit: crate::style::ImageFit,
     /// Keyboard ancestry for a portaled view: its logical parent, when the
     /// native parent it is inserted into differs (`sync_key_parents`).
     key_parent: Option<NodeId>,
@@ -1300,7 +1300,7 @@ impl Default for Rare {
             beside: NO_KEY,
             sticky: None,
             follow: None,
-            object_fit: None,
+            image_fit: crate::style::ImageFit::default(),
             key_parent: None,
             copy_text: None,
             clears_keyboard: false,
@@ -2662,6 +2662,9 @@ pub struct Core<M: TextEngine> {
     /// The pages with a `supportedOrientations` (their
     /// [`crate::ModalConfig::PORTRAIT`] bits), in the order they got it.
     orientation_pages: Vec<(Key, u8)>,
+    /// The app's own setting ([`crate::mobile::set_supported_orientations`]),
+    /// under every page's (0: none).
+    app_orientations: u8,
     /// What [`Command::Orientations`] last said (0: the app's own).
     orientations_shown: u8,
     /// Nodes whose classes say `pointer-events-none`: without any, moving

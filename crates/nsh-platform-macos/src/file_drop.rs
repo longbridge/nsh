@@ -1426,6 +1426,7 @@ mod tests {
         use objc2_app_kit::{NSPasteboardItem, NSPasteboardWriting};
         use objc2_foundation::NSData;
 
+        let _appkit = crate::test_appkit::lock();
         let folder = std::env::temp_dir().join(format!("nsh-drop-data-{}", std::process::id()));
         std::fs::create_dir_all(folder.join("dir")).unwrap();
         std::fs::write(folder.join("a.txt"), b"hello").unwrap();
@@ -1446,8 +1447,7 @@ mod tests {
         let jpeg = [0xff, 0xd8, 0xff, 0xe0];
         let file_url = NSString::from_str("public.file-url");
 
-        let board = Board(NSPasteboard::pasteboardWithUniqueName());
-        board.0.clearContents();
+        let board = Board(crate::test_appkit::pasteboard());
         let item = |uri: Option<&Path>, data: &[(&str, &[u8])]| {
             let item = NSPasteboardItem::new();
             if let Some(path) = uri {
@@ -1576,8 +1576,7 @@ mod tests {
     fn board_with_items(items: impl IntoIterator<Item = Retained<NSPasteboardItem>>) -> Board {
         use objc2_app_kit::NSPasteboardWriting;
 
-        let board = Board(NSPasteboard::pasteboardWithUniqueName());
-        board.0.clearContents();
+        let board = Board(crate::test_appkit::pasteboard());
         let items = items
             .into_iter()
             .map(ProtocolObject::<dyn NSPasteboardWriting>::from_retained)
@@ -1588,6 +1587,7 @@ mod tests {
 
     #[test]
     fn a_picture_with_no_data_of_its_first_type_drops_its_next() {
+        let _appkit = crate::test_appkit::lock();
         let tiff = tiff();
         let board = board_of(&[
             &[("public.png", b""), ("public.tiff", &tiff)],
@@ -1618,6 +1618,7 @@ mod tests {
 
     #[test]
     fn no_more_pictures_than_drop_are_copied() {
+        let _appkit = crate::test_appkit::lock();
         let png: &[u8] = b"\x89PNG";
         let picture: &[(&str, &[u8])] = &[("public.png", png)];
         let board = board_of(&[picture; 3]);
@@ -1816,12 +1817,14 @@ mod tests {
 
     #[test]
     fn link_only_pasteboard_uses_file_contents() {
+        let _appkit = crate::test_appkit::lock();
         let board = board_of(&LINK_ITEMS);
         check_url_payloads(&board.0, &[]);
     }
 
     #[test]
     fn files_and_links_keep_their_order_in_both_drag_orders() {
+        let _appkit = crate::test_appkit::lock();
         let [link_a, link_b] = LINK_ITEMS;
         let file_a: &[(&str, &[u8])] = &[
             ("public.file-url", FILE_A.as_bytes()),
@@ -1842,6 +1845,7 @@ mod tests {
 
     #[test]
     fn file_only_pasteboard_keeps_legacy_payloads() {
+        let _appkit = crate::test_appkit::lock();
         let board = board_of(&[
             &[("public.file-url", FILE_A.as_bytes())],
             &[("public.file-url", FILE_B.as_bytes())],
@@ -1869,6 +1873,7 @@ mod tests {
 
     #[test]
     fn promised_files_win_over_their_web_links() {
+        let _appkit = crate::test_appkit::lock();
         let board = board_of(&[
             &[
                 (PROMISED_TYPE, b"public.png"),
@@ -1914,6 +1919,7 @@ mod tests {
 
     #[test]
     fn inline_pictures_win_over_their_web_links() {
+        let _appkit = crate::test_appkit::lock();
         let jpeg = b"\xff\xd8\xff\xe0";
         let board = board_of(&[
             &[
@@ -1941,6 +1947,7 @@ mod tests {
 
     #[test]
     fn unacceptable_urls_and_plain_text_offer_no_drop() {
+        let _appkit = crate::test_appkit::lock();
         for (kind, a, b) in [
             ("public.utf8-plain-text", LINK_A, LINK_B),
             ("public.url", "javascript:alert(1)", "javascript:void(0)"),
@@ -1962,6 +1969,7 @@ mod tests {
 
     #[test]
     fn enter_and_drop_agree_on_mixed_item_representations() {
+        let _appkit = crate::test_appkit::lock();
         let [link_a, link_b] = LINK_ITEMS;
         let board = board_of(&[
             link_a,
@@ -2053,6 +2061,7 @@ mod tests {
 
     #[test]
     fn empty_promise_receivers_leave_their_pictures_beside_links() {
+        let _appkit = crate::test_appkit::lock();
         let [link_a, link_b] = LINK_ITEMS;
         let jpeg = b"\xff\xd8\xff\xe0";
         let empty_promise = |kind, data| {
@@ -2081,6 +2090,7 @@ mod tests {
 
     #[test]
     fn unreadable_file_urls_fall_back_to_pictures_beside_links() {
+        let _appkit = crate::test_appkit::lock();
         let [link_a, link_b] = LINK_ITEMS;
         let folder = promise_folder().unwrap();
         let uri = |name| {
@@ -2128,6 +2138,7 @@ mod tests {
 
     #[test]
     fn unpaired_receivers_use_drag_wide_promises_beside_independent_links() {
+        let _appkit = crate::test_appkit::lock();
         let [link_a, link_b] = LINK_ITEMS;
         let board = board_of(&[
             link_a,

@@ -3757,7 +3757,7 @@ pub(crate) fn refresh_cursor(surface: &Rc<Surface>) {
 
 /// Sets the cursor shown over the window.
 pub(crate) fn set_cursor(hwnd: HWND, cursor: crate::input::Cursor) {
-    use crate::input::Cursor;
+    use crate::{cursor::Made, input::Cursor};
     let id = match cursor {
         Cursor::Hidden => {
             // SAFETY: plain call; no cursor is shown over the window.
@@ -3770,9 +3770,11 @@ pub(crate) fn set_cursor(hwnd: HWND, cursor: crate::input::Cursor) {
             unsafe { SetCursor(Some(HCURSOR(handle as *mut _))) };
             return;
         }
-        Cursor::Arrow => IDC_ARROW,
+        Cursor::ZoomIn if crate::cursor::set(Made::ZoomIn, dpi(hwnd)) => return,
+        Cursor::ZoomOut if crate::cursor::set(Made::ZoomOut, dpi(hwnd)) => return,
+        Cursor::Arrow | Cursor::ZoomIn | Cursor::ZoomOut => IDC_ARROW,
         Cursor::Hand => IDC_HAND,
-        Cursor::VerticalText if crate::cursor::set_vertical_text(dpi(hwnd)) => return,
+        Cursor::VerticalText if crate::cursor::set(Made::VerticalText, dpi(hwnd)) => return,
         Cursor::Text | Cursor::VerticalText => IDC_IBEAM,
         Cursor::Crosshair => IDC_CROSS,
         Cursor::Move => IDC_SIZEALL,

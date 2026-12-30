@@ -640,9 +640,8 @@ mod tests {
     fn both_drivers_record_the_last_pass_with_work() {
         use nsh_core::{Points, Size};
 
-        // SAFETY: a detached surface opens no window or application and
-        // its views stay on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let surface = Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
         frame(&surface);
         assert_eq!(surface.gpu.borrow().last_frame, None);
@@ -683,9 +682,8 @@ mod tests {
 
     #[test]
     fn clearing_the_views_stops_either_driver() {
-        // SAFETY: a detached surface opens no window or application and
-        // its views stay on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let surface = Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
         for from in [Drive::Soon, Drive::Link] {
             surface.gpu.borrow_mut().drive(from);
