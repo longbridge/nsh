@@ -844,11 +844,17 @@ pub(crate) fn make_aar(built: &Path, abis: &[String], dev: bool, aar: &Path) -> 
     <!-- The default network's callback (`network()`). -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Text actions (Translate and the like) the selection menu offers,
-        as TextView's: Android 11+ hides other apps' activities otherwise. -->
+        as TextView's, and the apps a file of no known type opens in
+        (`SystemUi.openPath`): Android 11+ hides other apps' activities
+        otherwise. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="content" android:mimeType="application/octet-stream" />
         </intent>
     </queries>{}
 </manifest>
@@ -1022,13 +1028,16 @@ mod tests {
         fs::remove_dir_all(platforms.parent().unwrap()).unwrap();
     }
 
-    /// A runtime crate's library is linked as the official one.
+    /// A runtime crate's library is linked as the official one. The gates of
+    /// the link kit are not among its arguments: only nsh's own release library
+    /// has a kit (`build`), and without `link-gates` nothing refers to a gate.
     #[test]
     fn runtime_crates_link_as_the_platform_crate() {
         let build_rs =
             fs::read_to_string(super::root().join("crates/nsh-platform-android/build.rs")).unwrap();
         let official: Vec<&str> = build_rs
             .lines()
+            .filter(|line| !line.contains("--defsym="))
             .filter_map(|line| {
                 line.trim()
                     .strip_prefix("println!(\"cargo:rustc-link-arg-cdylib=")

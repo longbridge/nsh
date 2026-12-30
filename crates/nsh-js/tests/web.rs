@@ -550,6 +550,57 @@ fn abort_signals_abort_once_and_propagate() {
     );
 }
 
+/// The DOM Standard keeps a signal of `AbortSignal.any` alive while it has
+/// something to run on abort, whether or not the app still holds it.
+#[test]
+fn abort_signal_any_keeps_its_listeners_alive() {
+    let host = Host::new().unwrap();
+    // In a function, so nothing but the sources can hold the signals.
+    host.eval_source(
+        r#"
+        (() => {
+            const out = globalThis.out = [];
+            const c = globalThis.c = new AbortController();
+            const other = new AbortController();
+            const target = globalThis.target = new EventTarget();
+            const any = () => AbortSignal.any([c.signal, other.signal]);
+            any().addEventListener("abort", () => out.push("listener"));
+            any().onabort = () => out.push("onabort");
+            target.addEventListener("x", () => out.push("x"), { signal: any() });
+
+            // Nothing left to run: the signal may be collected.
+            const removed = any();
+            const listener = () => {};
+            removed.addEventListener("abort", listener);
+            removed.removeEventListener("abort", listener);
+            globalThis.removed = new WeakRef(removed);
+            const cleared = any();
+            cleared.onabort = listener;
+            cleared.onabort = null;
+            globalThis.cleared = new WeakRef(cleared);
+            const piped = any();
+            new ReadableStream({ start: (k) => k.close() })
+                .pipeTo(new WritableStream(), { signal: piped });
+            globalThis.piped = new WeakRef(piped);
+        })();
+        "#,
+    )
+    .unwrap();
+    // Let the pipe finish.
+    host.run_jobs();
+    host.collect_garbage();
+    let out = run(
+        &host,
+        r#"
+        // Before the abort, which would free them anyway.
+        out.push([removed, cleared, piped].every((w) => w.deref() === undefined));
+        c.abort();
+        target.dispatchEvent(new Event("x"));
+        "#,
+    );
+    assert_eq!(out, r#"[true,"listener","onabort"]"#);
+}
+
 #[test]
 fn event_redispatch_preserves_is_trusted() {
     let host = Host::new().unwrap();
