@@ -3,10 +3,13 @@
 //! composed items come in front of translucent content, which then goes into
 //! a layer, and go again: 0 → 1, 1 → 2, 2 → 1 and 1 → 0 layers, round after
 //! round. For each change it prints how long its frame took on the window's
-//! thread, and how long the frames it caused took in all (the frame and the
-//! ones it asked for while DWM composed it); then the frames of a window
-//! whose layers stay as they are; then the peak memory of the process and of
-//! the graphics adapter.
+//! thread, how long the frames it caused took in all (the frame and the
+//! ones it asked for while DWM composed it), and how many frames it asked
+//! for that way (`WM_NSH_PAINT`: the second step of a change, none on a
+//! window that waits for the composition instead); then the frames of a
+//! window whose layers stay as they are; then the peak memory of the process
+//! and of the graphics adapter. The window shows, without taking the focus:
+//! a hidden one does not paint what it asks for.
 //!
 //! Ignored by default: run it in release on a Windows desktop, on the code
 //! to compare.
@@ -36,7 +39,8 @@ use windows::{
             Threading::GetCurrentProcess,
         },
         UI::WindowsAndMessaging::{
-            DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+            DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_SHOWNOACTIVATE,
+            ShowWindow, TranslateMessage,
         },
     },
     core::Interface,
@@ -78,6 +82,12 @@ fn layer_changes() {
         },
     )
     .unwrap();
+    // SAFETY: the benchmark's own window, shown without the focus.
+    let _ = unsafe { ShowWindow(app.hwnd(), SW_SHOWNOACTIVATE) };
+    assert!(
+        crate::window::is_paintable(app.hwnd()),
+        "the window paints what it asks for"
+    );
     let surface = app.surface().clone();
     // Kept for the whole run: the window keeps its composition with no
     // composed item in it too.
@@ -145,17 +155,17 @@ fn layer_changes() {
     settle();
     memory.sample();
     let at_start = memory.clone();
-    let mut changes: Vec<Vec<(Duration, Duration)>> = vec![Vec::new(); steps.len()];
+    let mut changes: Vec<Vec<(Duration, Duration, usize)>> = vec![Vec::new(); steps.len()];
     for round in 0..=ROUNDS {
         for (index, (_, change)) in steps.iter().enumerate() {
             change();
             let started = Instant::now();
             surface.paint();
             let frame = started.elapsed();
-            let caused = frame + settle();
+            let (waited, asked) = settle_counting();
             memory.sample();
             if round > 0 {
-                changes[index].push((frame, caused));
+                changes[index].push((frame, frame + waited, asked));
             }
         }
     }
@@ -177,10 +187,12 @@ fn layer_changes() {
     for ((name, _), measured) in steps.iter().zip(&changes) {
         let frames: Vec<Duration> = measured.iter().map(|m| m.0).collect();
         let caused: Vec<Duration> = measured.iter().map(|m| m.1).collect();
+        let asked: usize = measured.iter().map(|m| m.2).sum();
         println!(
-            "  {name} layers: its frame {}; the frames it caused {}",
+            "  {name} layers: its frame {}; the frames it caused {}; frames it asked for {asked} in {} changes",
             spread(&frames),
-            spread(&caused)
+            spread(&caused),
+            measured.len()
         );
     }
     println!("  1 layer, no change: a frame {}", spread(&steady));
@@ -202,26 +214,36 @@ fn layer_changes() {
 /// Lets DWM compose three times, running the frames the window asks for
 /// meanwhile; the time those frames took.
 fn settle() -> Duration {
-    let mut frames = Duration::ZERO;
+    settle_counting().0
+}
+
+/// [`settle`], and how many frames the window asked for
+/// (`WM_NSH_PAINT`).
+fn settle_counting() -> (Duration, usize) {
+    let (mut frames, mut asked) = (Duration::ZERO, 0);
     for _ in 0..3 {
         // SAFETY: a plain call; it returns after DWM's next composition.
         let _ = unsafe { DwmFlush() };
         let started = Instant::now();
-        pump();
+        asked += pump();
         frames += started.elapsed();
     }
-    frames
+    (frames, asked)
 }
 
-fn pump() {
+/// Runs the messages queued; how many asked for a frame.
+fn pump() -> usize {
     let mut msg = MSG::default();
+    let mut asked = 0;
     // SAFETY: dispatching messages taken from this thread's queue.
     unsafe {
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            asked += usize::from(msg.message == crate::window::WM_NSH_PAINT);
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
+    asked
 }
 
 /// The peak memory seen (bytes).

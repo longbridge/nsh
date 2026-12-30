@@ -82,8 +82,12 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   layer in the tree takes the frame in its spare swap chain and visual, which the same `Commit` swaps in (made the
   first time, let go after `SPARE_FRAMES` frames without a change); the visuals the layers had stay at the bottom, and
   with the first layers the window's swap chain holds back its picture, until a thread's `DwmFlush` returns and the
-  window paints again. What changes shows twice for that frame at most, never not at all (`compose_bench.rs`
-  measures these frames). Windows without web views or composed components pay nothing for it;
+  window paints again. Each frame compares its count with the layers the tree shows as such (`Composition::active`,
+  set by `arrange`, not counting what is kept), its second step and those while it waits included: a change that
+  comes then starts from the tree as it is, keeps what the one before keeps, and a layer whose old visual is still kept
+  comes back on another swap chain. A spare keeps the bitmap the layer drew into, so switching back makes no new
+  target. What changes shows twice for that frame at most, never not at all (`compose_bench.rs` measures these frames
+  and counts the second steps). Windows without web views or composed components pay nothing for it;
   the composition lives as long as a web view or a composed component holds it (`Surface::compose`). A registered
   native component may bring a visual of its own the same way (`NativeComponent::composed` / `visual`, `native.rs`):
   content another device draws, such as a swap chain of the app's own. The first frame that draws its view in a
