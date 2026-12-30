@@ -255,7 +255,7 @@ blob（`blob:null/…`），都不允许。各原生平台的检查方式相同�
 
 ### `statusBar`
 
-`"statusBar": true` 允许应用修改状态栏（[`nsh/base`](../modules/nsh-base.md#status-bar) 中页面和对话框的 `statusBar`，以及 `nsh.json` 中 `"statusBar"` 的默认值）。
+`"statusBar": true` 允许应用修改状态栏（[`nsh/base`](../modules/nsh-base.md#status-bar) 中页面和对话框的 `statusBar`，以及 `nsh.json` 中 `"statusBar"` 的默认值），并在全屏显示内容时隐藏系统栏：状态栏、Android 的导航栏和 iOS 的 Home Indicator（[`SystemBars`](../modules/nsh-mobile.md#systembars)）。
 
 ### `clipboard`
 

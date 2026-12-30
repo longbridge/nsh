@@ -101,18 +101,16 @@ final class Mounter {
      */
     private int barStyle = -1;
     private boolean barHidden;
-    /** The navigation bar, hidden too while the app fills the screen ({@code SystemBars.hide}). */
+    /**
+     * The navigation bar, hidden too while the app fills the screen ({@code SystemBars.hide}): over the activity's
+     * window as all its apps and the host want it ({@link HostStatusBar#navigationBar}), and over the app's dialogs.
+     */
     private final NavigationBar navigationBar = new NavigationBar(new NavigationBar.Windows() {
         @Override
-        public boolean hidden() {
-            return SystemUi.navigationBarHidden(host);
-        }
-
-        @Override
-        public void set(boolean hidden) {
-            android.app.Activity activity = SystemUi.activity(context);
-            if (activity != null) SystemUi.navigationBar(activity.getWindow(), hidden);
-            for (ModalHost m : shownModals) m.navigationBar(hidden);
+        public void hide(boolean hidden) {
+            HostStatusBar.navigationBar(Mounter.this, hidden);
+            boolean dialogs = HostStatusBar.navigationBarHidden(Mounter.this);
+            for (ModalHost m : shownModals) m.navigationBar(dialogs);
         }
     });
     /**
@@ -3563,7 +3561,8 @@ final class Mounter {
                 shownModals.remove(modal);
                 shownModals.add(modal);
                 modal.statusBar(dialogBarStyle(), dialogBarHidden(), night());
-                if (navigationBar.hidden()) modal.navigationBar(true);
+                // Not as the window tells it: shown or hidden in this batch, it tells so a moment later.
+                modal.navigationBar(HostStatusBar.navigationBarHidden(this));
             } else {
                 modal.dismiss();
                 shownModals.remove(modal);

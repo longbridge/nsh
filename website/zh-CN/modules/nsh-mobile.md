@@ -1,6 +1,6 @@
 ---
 title: nsh/mobile
-description: iOS 和 Android 的 API：系统标签栏 TabBar、触感反馈 Haptics、屏幕方向 系统栏 SystemBars、系统设置中本应用的页面 AppSettings、iOS 的 InputAccessoryView、Android 的 BackHandler，以及 isAvailable。
+description: iOS 和 Android 的 API：系统标签栏 TabBar、触感反馈 Haptics、系统栏 SystemBars、系统设置中本应用的页面 AppSettings、iOS 的 InputAccessoryView、Android 的 BackHandler，以及 isAvailable。
 order: 12.2
 ---
 

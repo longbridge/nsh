@@ -18,7 +18,8 @@ import java.util.function.BooleanSupplier;
 /**
  * Native instrumentation: the system bars a host hid stay hidden while a dialog or an alert of NSH's is over it, also
  * once the appearance changes, and the ones it shows stay shown. The bars follow the window with the focus. A dialog
- * that sets its own `statusBar` has it.
+ * that sets its own `statusBar` has it. A dialog the app opens as it shows the bars again has the navigation bar as the
+ * host has it, though the app's window tells it hidden in that moment.
  */
 public final class DialogBarsRegression extends Instrumentation {
     private static final int STATUS = WindowInsets.Type.statusBars();
@@ -44,7 +45,8 @@ public final class DialogBarsRegression extends Instrumentation {
             check("navigation bar hidden", NAVIGATION, failures);
             check("both hidden", STATUS | NAVIGATION, failures);
             if (failures.length() > 0) throw new AssertionError("\n" + failures);
-            result.putString("stream", "DialogBarsRegression: PASS (dialog, new appearance, alert, own status bar)\n");
+            result.putString("stream", "DialogBarsRegression: PASS (dialog, new appearance, alert, own status bar, "
+                    + "bars shown with a dialog)\n");
         } catch (Throwable error) {
             result.putString("stream", "DialogBarsRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -87,6 +89,17 @@ public final class DialogBarsRegression extends Instrumentation {
 
             app.send("open", "shown");
             expect(hidden & ~STATUS, shown(app, host + ": no second dialog"), host + ", own status bar", failures);
+            app.send("open", "");
+            closed(app, host + ": the second dialog stayed");
+
+            app.send("fill", null);
+            await(() -> (hidden(app) & NAVIGATION) != 0, host + ": the app did not hide the navigation bar");
+            app.send("end", null);
+            View end = shown(app, host + ": no dialog as the bars came back");
+            expectNavigation(hidden & NAVIGATION, end, host + ", dialog opened as the app shows the bars", failures);
+            app.send("open", "");
+            closed(app, host + ": the last dialog stayed");
+            expectNavigation(hidden & NAVIGATION, app, host + ", after that dialog", failures);
         } finally {
             runOnMainSync(activity::finish);
             waitForIdleSync();
@@ -99,6 +112,15 @@ public final class DialogBarsRegression extends Instrumentation {
         int is = hidden(window);
         if (is != hidden) failures.append(what).append(": ").append(name(is)).append(" hidden, not ")
                 .append(name(hidden)).append('\n');
+    }
+
+    /** As {@link #expect}, of the navigation bar alone: the app said how the status bar is. */
+    private static void expectNavigation(int hidden, View window, String what, StringBuilder failures)
+            throws Exception {
+        Thread.sleep(800);
+        int is = hidden(window) & NAVIGATION;
+        if (is != hidden) failures.append(what).append(": the navigation bar ").append(is != 0 ? "hidden" : "shown")
+                .append('\n');
     }
 
     private static int hidden(View window) {

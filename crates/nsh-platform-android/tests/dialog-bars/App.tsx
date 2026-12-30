@@ -1,9 +1,16 @@
 import { host, mount, setColorScheme, signal, Text, View } from "nsh";
 import { Dialog } from "nsh/base";
+import { SystemBars } from "nsh/mobile";
 
 const open = signal("");
 host.on("open", (which) => open.set(String(which)));
 host.on("dark", () => setColorScheme("dark"));
+host.on("fill", () => SystemBars.hide());
+// As a player does at the end of a video: the bars back and a dialog, in one handler.
+host.on("end", () => {
+  SystemBars.show();
+  open.set("plain");
+});
 
 const Content = () => (
   <View style={{ width: 240, height: 240, backgroundColor: "#ff0000" }}>

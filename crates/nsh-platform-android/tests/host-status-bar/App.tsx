@@ -1,5 +1,6 @@
 import { host, mount, setColorScheme, type StatusBar, Text, View } from "nsh";
 import { createNavStack, Dialog, NavPage, NavStack } from "nsh/base";
+import { SystemBars } from "nsh/mobile";
 
 /** The apps of `HostStatusBarRegression`: each asks for a status bar of its own, or for none. */
 const page = (host.params as { page?: string } | undefined)?.page ?? "none";
@@ -11,6 +12,8 @@ const bars: Record<string, StatusBar> = {
   night: { foreground: "auto" },
 };
 if (page === "night") setColorScheme("dark");
+// The app fills the screen, or gives the bars back.
+host.on("bars", (bars) => (bars === "hide" ? SystemBars.hide() : SystemBars.show()));
 
 const Content = () => <Text testID={page}>{page}</Text>;
 
