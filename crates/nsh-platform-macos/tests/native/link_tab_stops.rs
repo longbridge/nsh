@@ -61,6 +61,9 @@ const FOCUS_BUTTON: u8 = 15;
 /// Turns the lines around, and puts a stop before them.
 const REVERSE: u8 = 16;
 const PUT_STOP: u8 = 17;
+/// Fades a row, which makes views of it and the rows beside it outside a batch.
+const FADE: u8 = 18;
+const DROP_ROW: u8 = 19;
 
 /// What the page's stops heard since the last [`heard`]: `+id` as `id` takes
 /// the focus, `-id` as it loses it, `id` as it is pressed.
@@ -266,6 +269,32 @@ fn Lines() -> impl IntoElement {
             view()
                 .flex_row_reverse()
                 .children(["right", "left"].map(|id| line(id).w(px(100.0)))),
+        )
+}
+
+/// Rows that are only layers until one of them fades.
+#[component]
+fn Fading() -> impl IntoElement {
+    let fade = animated_value(1.0);
+    let there = signal(true);
+    set_interval(Duration::from_millis(5), move || {
+        match ACTION.swap(0, Ordering::SeqCst) {
+            FADE => fade.set(0.5),
+            DROP_ROW => there.set(false),
+            _ => {}
+        }
+    });
+    view()
+        .size_full()
+        .p(px(12.0))
+        .gap(px(6.0))
+        .child(stop("button"))
+        .child(
+            view()
+                .gap(px(6.0))
+                .child(view().bind_opacity(&fade).child(text("Fades")))
+                .child(when(move || there.get(), || row("goes")))
+                .child(row("stays")),
         )
 }
 
@@ -685,6 +714,23 @@ fn one_after_the_other(mtm: MainThreadMarker) {
     assert_eq!(shown.press(36, "\r"), "second");
     assert_eq!(shown.back(2), "-second +third -third +new");
     assert_eq!(elements(&find(&shown.root, "lines").unwrap()), 8);
+    shown.close();
+
+    // The focus of a link leaves with a row that became a view since.
+    let (shown, at_first) = show(platform::Root::of::<Fading>());
+    assert_eq!(shown.tab(2), "+button -button +goes");
+    assert_eq!(views(&shown.root), at_first + 1, "one text");
+    assert_eq!(act(FADE), "");
+    assert!(views(&shown.root) > at_first + 1, "the rows are views");
+    assert_eq!(act(DROP_ROW), "");
+    let responder = shown.window.firstResponder();
+    let responder = responder.and_then(|r| r.downcast::<NSView>().ok());
+    assert!(
+        responder.is_some_and(|view| view == shown.root || view.isDescendantOf(&shown.root)),
+        "the focus is in the app's views"
+    );
+    assert!(self::ring(&shown.window).is_none(), "no ring is left");
+    assert_eq!(shown.tab(2), "+button -button +stays");
     shown.close();
 
     // The stops of a popover come after the last text before it.

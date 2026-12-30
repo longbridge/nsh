@@ -447,7 +447,9 @@ pub(crate) fn end_focus(surface: &Surface, view: &NshView) -> Option<(NshView, N
     if !responder
         .downcast_ref::<NSView>()
         .is_some_and(|r| crate::view::is_descendant(r, view.ns()))
-        && !(view.is_leaf_layer() && crate::links::any_focused() && crate::links::focus_in(view))
+        // The view of a text that is only a layer can still be in a view
+        // around `view` ([`crate::links::host`]).
+        && !(crate::links::any_focused() && crate::links::focus_in(view))
     {
         return None;
     }
@@ -2792,7 +2794,7 @@ fn down(
             crate::popup::make_first_responder(&window, None);
         }
         if let Some(target) = target {
-            crate::popup::make_first_responder(&window, Some(target.ns()));
+            crate::links::move_to(&window, target.ns(), crate::links::Stop::View);
         } else if leaves_field {
             crate::popup::make_first_responder(&window, Some(root_in(surface, &window).ns()));
         }
@@ -5307,7 +5309,9 @@ pub(crate) fn press_keeps_focus(surface: &Surface, root: &NshView, event: &NSEve
             r.downcast_ref::<ViewObj>()
                 .and_then(|v| NshView::from_ns(v))
         })
-        .filter(|view| view.ns() != root.ns() && is_key_stop(view))
+        .filter(|view| {
+            view.ns() != root.ns() && crate::links::takes(view, crate::links::focused_stop(view))
+        })
     else {
         return false;
     };
