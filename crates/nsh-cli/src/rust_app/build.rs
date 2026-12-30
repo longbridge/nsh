@@ -229,7 +229,7 @@ impl RustApp {
         } else {
             apply_fast_linker(&mut cmd);
         }
-        apply_rustc_cache(&mut cmd);
+        let cache_dir = apply_rustc_cache(&mut cmd);
         if let Some(profile) = profile {
             cmd.args(["--profile", profile]);
         } else if release {
@@ -294,7 +294,11 @@ impl RustApp {
         } else {
             Vec::new()
         };
-        if let Err(error) = ui::cargo(&mut cmd, what) {
+        let built = ui::cargo(&mut cmd, what);
+        if let Some(dir) = cache_dir {
+            crate::rustc_cache::trim(&dir, crate::rustc_cache::LIMIT);
+        }
+        if let Err(error) = built {
             put_back(&aside);
             // An nshm built for another nsh fails on mismatched types deep
             // in its build: say which one instead.
@@ -2340,23 +2344,23 @@ fn cargo_has_shared_deps_cache(program: &std::ffi::OsStr) -> bool {
 /// (`RUSTC_WRAPPER=<current_exe>`) when the user has not configured their own
 /// `RUSTC_WRAPPER`, disabled caching via `NSH_RUSTC_CACHE=0`, or uses
 /// `huacnlee/cargo` (which already provides native global `shared-deps`
-/// caching; set `NSH_RUSTC_CACHE=1` to force-enable).
-pub(super) fn apply_rustc_cache(cmd: &mut Command) {
+/// caching; set `NSH_RUSTC_CACHE=1` to force-enable). Returns the cache's
+/// directory where it did.
+pub(super) fn apply_rustc_cache(cmd: &mut Command) -> Option<PathBuf> {
     if env::var_os("RUSTC_WRAPPER").is_some()
         || env::var_os("NSH_RUSTC_CACHE").is_some_and(|v| v == "0")
     {
-        return;
+        return None;
     }
     let forced = env::var_os("NSH_RUSTC_CACHE").is_some_and(|v| v == "1");
     if !forced && cargo_has_shared_deps_cache(cmd.get_program()) {
-        return;
+        return None;
     }
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = crate::rustc_cache::cache_dir()
-    {
-        cmd.env("RUSTC_WRAPPER", exe)
-            .env(crate::rustc_cache::ACTIVE_ENV, dir);
-    }
+    let exe = env::current_exe().ok()?;
+    let dir = crate::rustc_cache::cache_dir()?;
+    cmd.env("RUSTC_WRAPPER", exe)
+        .env(crate::rustc_cache::ACTIVE_ENV, &dir);
+    Some(dir)
 }
 
 /// Configures a faster native linker (`wild`, `mold`, `ld.lld` on Linux;
