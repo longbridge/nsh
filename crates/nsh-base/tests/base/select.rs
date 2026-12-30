@@ -1694,6 +1694,44 @@ fn the_first_and_last_rows_come_into_view_with_the_lists_padding() {
     .unwrap();
 }
 
+/// Scrolled far from the chosen item, whose row the list then takes for
+/// another one, the popup laid over the trigger stays where it opened.
+#[test]
+fn the_popup_stays_over_the_trigger_when_the_chosen_row_scrolls_away() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root_with::<Covering>(|| {
+        CoveringProps {}
+    }));
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app.press("role:combobox").unwrap();
+    app.wait_for("role:option[Item 3]").unwrap();
+    app.settle();
+    let frame = |app: &Headless| app.screen().layout("role:listbox").unwrap().unwrap().bounds;
+    let opened = frame(&app);
+    app.press_key("end").unwrap();
+    app.wait_for("role:option[Item 199]").unwrap();
+    app.settle();
+    assert_eq!(app.screen().count("role:option[Item 3]").unwrap(), 0);
+    assert_eq!(frame(&app), opened);
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct CoveringProps {}
+
+/// A select of 200 items, the fourth chosen, with a popup of 300 pt.
+#[component]
+fn Covering(_props: CoveringProps) -> impl IntoElement {
+    view().p(px(200.0)).child(
+        select()
+            .items(many(200))
+            .default_value("item3")
+            .accessibility_label("Covering")
+            .trigger(view().w(px(160.0)).h(px(30.0)).child(text("Pick")))
+            .popup_class("h-[300px]"),
+    )
+}
+
 /// Closed before the list says where End took it, the list opens again at
 /// the chosen item, not at the end.
 #[test]
