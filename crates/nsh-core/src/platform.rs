@@ -1072,8 +1072,11 @@ impl ReservedRegionKind {
 pub struct ReservedRegion {
     /// What it asks of the content in it.
     pub kind: ReservedRegionKind,
-    /// Where it is, in the surface's points (as layout places views),
-    /// with the margin interactive content keeps from it.
+    /// Where it is, in the surface's points (as layout places views). On
+    /// iOS it takes in the margin interactive content keeps from it; on
+    /// Android it is the fold as the host gives it
+    /// (`NshView.setWindowFold`), without a margin: a line, one pixel wide,
+    /// on a display that folds without a gap.
     pub bounds: Bounds<Points>,
 }
 
