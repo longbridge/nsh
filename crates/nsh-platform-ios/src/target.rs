@@ -1307,45 +1307,55 @@ impl EventTarget {
     /// after it stays after it: a key typed before the next main-queue turn
     /// does not overtake a change the batch made.
     pub(crate) fn with_mounter(&self, f: impl FnOnce(&mut crate::mount::Mounter) + Send + 'static) {
-        if !self.run_deferred() {
-            return self.defer(Deferred::Call(Box::new(f)));
+        self.with_mounter_on(self.mtm(), f);
+    }
+
+    /// [`EventTarget::with_mounter`], given the main thread's marker: a unit
+    /// test has none that [`MainThreadOnly::mtm`] accepts.
+    fn with_mounter_on(
+        &self,
+        mtm: MainThreadMarker,
+        f: impl FnOnce(&mut crate::mount::Mounter) + Send + 'static,
+    ) {
+        if !self.run_deferred(mtm) {
+            return self.defer(mtm, Deferred::Call(Box::new(f)));
         }
-        if let Ok(mut guard) = self.ivars().mounter.get(self.mtm()).try_borrow_mut() {
+        if let Ok(mut guard) = self.ivars().mounter.get(mtm).try_borrow_mut() {
             if let Some(m) = guard.as_mut() {
                 f(m);
             }
             return;
         }
-        self.defer(Deferred::Call(Box::new(f)));
+        self.defer(mtm, Deferred::Call(Box::new(f)));
     }
 
     /// Adds `item` to what waits for the mounter, run at the latest on the
     /// next turn of the main queue.
-    fn defer(&self, item: Deferred) {
+    fn defer(&self, mtm: MainThreadMarker, item: Deferred) {
         let mut deferred = self.ivars().deferred.borrow_mut();
         deferred.push_back(item);
         if deferred.len() == 1 {
-            self.schedule_deferred();
+            self.schedule_deferred(mtm);
         }
     }
 
-    fn schedule_deferred(&self) {
-        let target = MainThreadBound::new(self.retain(), self.mtm());
+    fn schedule_deferred(&self, mtm: MainThreadMarker) {
+        let target = MainThreadBound::new(self.retain(), mtm);
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("main queue");
             let target = target.into_inner(mtm);
-            if !target.run_deferred() {
-                target.schedule_deferred();
+            if !target.run_deferred(mtm) {
+                target.schedule_deferred(mtm);
             }
         });
     }
 
     /// Runs what waits for the mounter, in order; false while the mounter
     /// is busy. What these calls make UIKit report joins the end.
-    fn run_deferred(&self) -> bool {
+    fn run_deferred(&self, mtm: MainThreadMarker) -> bool {
         let ivars = self.ivars();
         while !ivars.deferred.borrow().is_empty() {
-            let Ok(mut guard) = ivars.mounter.get(self.mtm()).try_borrow_mut() else {
+            let Ok(mut guard) = ivars.mounter.get(mtm).try_borrow_mut() else {
                 return false;
             };
             let Some(item) = ivars.deferred.borrow_mut().pop_front() else {
@@ -1428,7 +1438,7 @@ mod tests {
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
         let report = |name: &'static str| {
             let order = order.clone();
-            target.with_mounter(move |_| order.lock().unwrap().push(name));
+            target.with_mounter_on(mtm, move |_| order.lock().unwrap().push(name));
         };
         let waiting = || target.ivars().deferred.borrow().len();
         let event = || target.dispatch(1, EventKind::Focus, EventPayload::None);
