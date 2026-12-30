@@ -55,10 +55,13 @@ pub(crate) fn cache_dir() -> Option<PathBuf> {
 ///
 /// Another `nsh` may build at the same time: it compiles what it misses.
 pub(crate) fn trim(cache_root: &Path, limit: u64) {
-    // First, so that what another `nsh` stores from here on counts next time.
-    if fs::File::create_new(cache_root.join(TRIMMED)).is_err() {
+    let trimmed = cache_root.join(TRIMMED);
+    if trimmed.exists() {
         return;
     }
+    // First, so that what another `nsh` stores from here on counts next time.
+    // It may fail on a full disk, which needs the rest the most.
+    let _ = fs::write(trimmed, "");
     let list = |dir: PathBuf| fs::read_dir(dir).into_iter().flatten().flatten();
     let mut unnamed: HashMap<String, (PathBuf, u64)> = list(cache_root.join("blobs"))
         .flat_map(|dir| list(dir.path()))
@@ -1006,6 +1009,18 @@ mod tests {
         fs::remove_file(dir.join(TRIMMED)).unwrap();
         trim(&dir, 300);
         assert_eq!(left(), ["bb", "cc", "middle", "newest"]);
+
+        // Nor does it take the file: a full disk may have no room for one.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let allow = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            fs::remove_file(dir.join(TRIMMED)).unwrap();
+            allow(0o555);
+            trim(&dir, 0);
+            allow(0o755);
+            assert!(left().is_empty());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
