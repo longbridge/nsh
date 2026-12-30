@@ -988,7 +988,7 @@ final class Decor extends Drawable {
             if (boxShadows[n * 5 + 4] == 0 || Color.alpha(boxShadowColors[n]) == 0) continue;
             if (cachedShadows(canvas) && drawCachedShadow(canvas, b, n)) continue;
             canvas.save();
-            canvas.clipPath(shape(padding(b), 0, path()));
+            canvas.clipPath(paddingShape(b, 0, path()));
             castShadow(canvas, b, n);
             canvas.restore();
         }
@@ -998,6 +998,21 @@ final class Decor extends Drawable {
     private Rect padding(Rect b) {
         float t = borderWidths[0], r = borderWidths[1], bo = borderWidths[2], l = borderWidths[3];
         return new Rect(Math.round(b.left + l), Math.round(b.top + t), Math.round(b.right - r), Math.round(b.bottom - bo));
+    }
+
+    /**
+     * The rounded outline of the padding box of `b`, inset by `inset`: its corners are the box's less the borders beside
+     * them (CSS), as {@link #ring} draws the borders' inner edge. A square one stays square, however far it grows.
+     */
+    private Path paddingShape(Rect b, float inset, Path out) {
+        Rect pad = padding(b);
+        RectF r = rect();
+        r.set(pad.left + inset, pad.top + inset, pad.right - inset, pad.bottom - inset);
+        float[] inner = innerRadii(b), c = corners();
+        for (int i = 0; i < 8; i++) c[i] = inner[i] > 0 ? Math.max(0, inner[i] - inset) : 0;
+        out.reset();
+        roundedRect(out, r, c, continuous);
+        return out;
     }
 
     /**
@@ -1024,9 +1039,7 @@ final class Decor extends Drawable {
             float reach = Math.abs(dx) + Math.abs(dy) + Math.abs(spread) + blur * 2 + 4;
             sp.setFillType(Path.FillType.EVEN_ODD);
             sp.addRect(pad.left - reach, pad.top - reach, pad.right + reach, pad.bottom + reach, Path.Direction.CW);
-            Path hole = shadowHole();
-            hole.reset();
-            grown(pad, -spread, hole);
+            Path hole = paddingShape(b, spread, shadowHole());
             hole.offset(dx, dy);
             sp.addPath(hole);
             p.setShadowLayer(shadowRadius(blur), AWAY, 0, boxShadowColors[n]);
@@ -1089,9 +1102,20 @@ final class Decor extends Drawable {
         // The edge the clip follows, and how far its corners' curves reach along each side: within
         // that side's slice, so a corner's square shows that corner alone.
         Rect e = inset ? padding(b) : b, es = inset ? padding(small) : small;
-        float[] er = fit(e);
-        int cl = curve(Math.max(er[0], er[3]), k), cr = curve(Math.max(er[1], er[2]), k);
-        int ct = curve(Math.max(er[0], er[1]), k), cb = curve(Math.max(er[3], er[2]), k);
+        int cl, cr, ct, cb;
+        if (inset) {
+            float[] er = innerRadii(b);
+            cl = curve(Math.max(er[0], er[6]), k);
+            cr = curve(Math.max(er[2], er[4]), k);
+            ct = curve(Math.max(er[1], er[3]), k);
+            cb = curve(Math.max(er[7], er[5]), k);
+        } else {
+            float[] er = fit(e);
+            cl = curve(Math.max(er[0], er[3]), k);
+            cr = curve(Math.max(er[1], er[2]), k);
+            ct = curve(Math.max(er[0], er[1]), k);
+            cb = curve(Math.max(er[3], er[2]), k);
+        }
         boolean squares = !clipped && cl + cr > 0 && ct + cb > 0;
         int bw = units(sw + 2 * m, u) / u, bh = units(sh + 2 * m, u) / u;
         // A shadow far larger than its box (a spread of the screen's size) is drawn as before.
@@ -1111,7 +1135,7 @@ final class Decor extends Drawable {
             Canvas software = new Canvas(slices);
             software.scale(1f / u, 1f / u);
             software.translate(m, m);
-            if (clipped && inset) software.clipPath(shape(es, 0, path()));
+            if (clipped && inset) software.clipPath(paddingShape(small, 0, path()));
             else if (clipped) software.clipOutPath(shape(es, 0, path()));
             castShadow(software, small, n);
             SHADOWS.put(id, slices);
@@ -1126,7 +1150,7 @@ final class Decor extends Drawable {
                 software.save();
                 software.clipRect(x, y, q % 2 == 0 ? cl : cl + cr, q / 2 == 0 ? ct : ct + cb);
                 software.translate(x - (q % 2 == 0 ? es.left : es.right - cr), y - (q / 2 == 0 ? es.top : es.bottom - cb));
-                if (inset) software.clipPath(shape(es, 0, path()));
+                if (inset) software.clipPath(paddingShape(small, 0, path()));
                 else software.clipOutPath(shape(es, 0, path()));
                 castShadow(software, small, n);
                 software.restore();
@@ -1723,6 +1747,20 @@ final class Decor extends Drawable {
 
     private float[] innerRadii;
 
+    /**
+     * The radii of the borders' inner edge in `b` (horizontal and vertical per corner, clockwise from the top left):
+     * the box's less the widths of the sides beside each.
+     */
+    private float[] innerRadii(Rect b) {
+        float[] radii = fit(b);
+        if (innerRadii == null) innerRadii = new float[8];
+        for (int i = 0; i < 4; i++) {
+            innerRadii[i * 2] = Math.max(0, radii[i] - borderWidths[i == 0 || i == 3 ? 3 : 1]);
+            innerRadii[i * 2 + 1] = Math.max(0, radii[i] - borderWidths[i < 2 ? 0 : 2]);
+        }
+        return innerRadii;
+    }
+
     /** The area between the outer edge and the inner edge of the borders,
      * into `path` (even-odd). Inner corners are elliptical where adjacent
      * sides differ. */
@@ -1730,20 +1768,13 @@ final class Decor extends Drawable {
         Path out = path();
         shape(b, 0, out);
         float t = borderWidths[0], r = borderWidths[1], bo = borderWidths[2], l = borderWidths[3];
-        float[] radii = fit(b);
-        if (innerRadii == null) innerRadii = new float[8];
-        float[][] corner = {{l, t}, {r, t}, {r, bo}, {l, bo}};
-        for (int i = 0; i < 4; i++) {
-            innerRadii[i * 2] = Math.max(0, radii[i] - corner[i][0]);
-            innerRadii[i * 2 + 1] = Math.max(0, radii[i] - corner[i][1]);
-        }
         RectF innerBox = rect();
         innerBox.set(b.left + l, b.top + t, b.right - r, b.bottom - bo);
         out.setFillType(Path.FillType.EVEN_ODD);
         if (innerBox.width() > 0 && innerBox.height() > 0) {
             Path in = inner();
             in.reset();
-            roundedRect(in, innerBox, innerRadii, continuous);
+            roundedRect(in, innerBox, innerRadii(b), continuous);
             out.addPath(in);
         }
     }
