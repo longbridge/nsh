@@ -19,6 +19,8 @@ use std::{
 
 use nsh_base::{alert_dialog, nav_page, nav_stack};
 use nsh_core::{ModalAnimation, element::modal, prelude::*};
+#[cfg(feature = "js")]
+use nsh_platform_macos::objc2_foundation::NSContainsRect;
 use nsh_platform_macos::{
     self as platform,
     objc2::{
@@ -30,11 +32,8 @@ use nsh_platform_macos::{
     },
     objc2_foundation::{NSDate, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString},
 };
-#[cfg(feature = "js")]
-use {
-    nsh_platform_macos::objc2_foundation::NSContainsRect, objc2_core_graphics::CGPath,
-    objc2_quartz_core::CAShapeLayer,
-};
+use objc2_core_graphics::CGPath;
+use objc2_quartz_core::CAShapeLayer;
 
 /// What the page does next: one of the constants below.
 static ACTION: AtomicU8 = AtomicU8::new(0);
@@ -466,8 +465,15 @@ fn every_kind(mtm: MainThreadMarker) {
     assert_eq!(press(49, " "), "guide");
     assert_eq!(focused_role(window).as_deref(), Some("AXLink"));
 
-    // The text laid out anew keeps the focus where it is.
+    // The text laid out anew keeps the focus where it is, and the ring goes
+    // to where the link stands now.
+    let before = ring(window).expect("the ring");
     assert_eq!(act(REWRITE), "");
+    let after = ring(window).expect("the ring");
+    assert!(
+        before.origin != after.origin,
+        "the ring stayed at {after:?}"
+    );
     assert_eq!(press(36, "\r"), "guide");
     assert_eq!(tab(1), "-guide +list");
 
@@ -628,7 +634,6 @@ fn moved(mtm: MainThreadMarker) {
 
 /// The box of the ring a text draws around the link it has the focus for, in
 /// `window`.
-#[cfg(feature = "js")]
 fn ring(window: &NSWindow) -> Option<NSRect> {
     let text = window.firstResponder()?.downcast::<NSView>().ok()?;
     // SAFETY: a main-thread read of the layer's sublayers.

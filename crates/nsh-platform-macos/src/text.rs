@@ -2830,6 +2830,8 @@ impl DrawnText {
             area_range: std::cell::Cell::new(None),
             raster: std::cell::Cell::new(None),
             selection_layer: RefCell::new(None),
+            focused_link: std::cell::Cell::new(None),
+            link_ring: RefCell::new(None),
         }
     }
 
@@ -2880,6 +2882,8 @@ pub(crate) fn set(
             && drawn.selection.is_none()
             && !drawn.has_selection_layer()
             && drawn.area_range.get().is_none()
+            // The ring of a focused link moves with it, below.
+            && drawn.focused_link.get().is_none()
         {
             // Fast path: updating an already-drawn non-selectable text in place
             // avoids freeing/reallocating `Box<DrawnText>` and running a no-op
