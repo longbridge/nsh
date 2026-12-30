@@ -122,6 +122,8 @@ mod visual;
 mod web;
 mod zoom;
 
+#[doc(hidden)]
+pub use nsh_engine::RUNS_JS;
 pub use nsh_engine::{
     AppError, AppErrorKind, Bundle, ByteSize, CacheLocation, CacheOptions, CachePolicy, Root,
 };

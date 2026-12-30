@@ -71,25 +71,17 @@ macro_rules! case {
 }
 
 /// Checks that `registry()` registers what the function does, and that
-/// the parts, if any, make the same set, which a Rust app's runners make
-/// without the components that are parts.
+/// the parts, if any, make the same set. Without parts a Rust app's runners
+/// make it whole too.
 fn registers_as_written((specifier, registry, split, whole, rust): Case) {
     let mut written = Registry::ui_set(specifier);
     whole(&mut written);
     let written = registered(written);
     assert_eq!(registered(registry()), written, "{specifier}");
-    let Some(made) = made(split) else {
-        assert_eq!(registered(rust()), written, "{specifier}");
-        return;
-    };
-    assert_eq!(registered(made), written, "{specifier}");
-    let mut rest = Registry::ui_set(specifier);
-    for (name, register) in split().into_iter().flat_map(|(_, parts)| parts) {
-        if *name == "__set" {
-            register(&mut rest);
-        }
+    match made(split) {
+        Some(made) => assert_eq!(registered(made), written, "{specifier}"),
+        None => assert_eq!(registered(rust()), written, "{specifier}"),
     }
-    assert_eq!(registered(rust()), registered(rest), "{specifier}");
 }
 
 #[test]
@@ -495,6 +487,7 @@ fn a_body_that_only_reads_the_set_is_split() {
     ];
     for case in sets {
         assert_eq!(parts(case.2), ["__set", "Badge"], "{}", case.0);
+        assert_eq!(registered(case.4()), registered(case.1()), "{}", case.0);
         registers_as_written(case);
     }
 }
@@ -612,7 +605,8 @@ mod own_info {
 /// to register, replaces it, returns early through a macro, or asserts
 /// what it has) is split, but the set its parts make differs from the
 /// function's, or making it panics: nsh's describe program finds it, and
-/// links the set whole.
+/// links the set whole. A Rust app's runners make it whole too wherever the
+/// rest of the function reads the set.
 #[test]
 fn a_split_that_registers_otherwise_is_found_when_described() {
     let sets: [Case; 6] = [
@@ -623,7 +617,7 @@ fn a_split_that_registers_otherwise_is_found_when_described() {
         case!(own_info, "macros-test/own-info"),
         case!(assert_capture, "macros-test/assert-capture"),
     ];
-    for (specifier, registry, split, whole, _) in sets {
+    for (specifier, registry, split, whole, rust) in sets {
         let mut written = Registry::ui_set(specifier);
         whole(&mut written);
         assert_eq!(registered(registry()), registered(written), "{specifier}");
@@ -632,6 +626,10 @@ fn a_split_that_registers_otherwise_is_found_when_described() {
             made.is_err() || made.unwrap() != Some(registered(registry())),
             "{specifier}"
         );
+        // `own_info` leaves early: its rest never names the registry.
+        if specifier != "macros-test/own-info" {
+            assert_eq!(registered(rust()), registered(registry()), "{specifier}");
+        }
     }
 }
 

@@ -27,11 +27,12 @@ const PUBLIC: &str = "registry";
 /// `rust_app.rs`.
 const SPLIT: &str = "__nsh_native_module_split";
 
-/// The hidden entry a Rust app's runners call instead of [`ENTRY`]: the
-/// crate's set without the components it registers directly. Such a runner
-/// has no JS to look one up by name, and Rust code makes each by type, so
-/// registering them would only link the ones the app never uses; keep in
-/// sync with `rust_app.rs`.
+/// The hidden entry a Rust app's runners without JS call instead of
+/// [`ENTRY`]: the crate's set without the components it registers directly.
+/// Nothing looks one up by name there, and Rust code makes each by type, so
+/// registering them would only link the ones the app never uses. It is the
+/// whole set when the rest of the function uses the registry other than to
+/// register on it ([`Split::reads`]); keep in sync with `rust_app.rs`.
 const RUST: &str = "__nsh_native_module_rust";
 
 /// The prefix of the hidden function of each part of a set
@@ -205,6 +206,7 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
         uses,
         rest,
         components,
+        reads,
     } = split;
     // The function's own lints hold for its statements wherever they go.
     let lints = lint_attrs(&item.attrs);
@@ -260,6 +262,17 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
         parts.push((name, part_fn));
     }
     let (names, part_fns): (Vec<String>, Vec<syn::Ident>) = parts.into_iter().unzip();
+    // The rest alone could do something else than after the components.
+    let rust_set = if reads {
+        quote!(#public())
+    } else {
+        quote! {{
+            let mut registry = #ui::Registry::ui_set(#specifier);
+            registry.defined_by(#set_crate);
+            #rest_call
+            registry
+        }}
+    };
     quote! {
         #(#fns)*
 
@@ -271,15 +284,12 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
             ::core::option::Option::Some((#specifier, PARTS))
         }
 
-        /// The crate's UI set for a Rust app's runners: `registry()`
-        /// without the components registered directly, which Rust code
-        /// makes by type.
+        /// The crate's UI set for a Rust app's runners without JS:
+        /// `registry()` without the components registered directly, which
+        /// Rust code makes by type.
         #[doc(hidden)]
         pub fn #rust_entry() -> #ui::Registry {
-            let mut registry = #ui::Registry::ui_set(#specifier);
-            registry.defined_by(#set_crate);
-            #rest_call
-            registry
+            #rust_set
         }
     }
 }
@@ -344,6 +354,10 @@ struct Split {
     uses: Vec<syn::Stmt>,
     rest: Vec<syn::Stmt>,
     components: Vec<(syn::Type, Span)>,
+    /// Whether `rest` names the parameter other than in a chain of the
+    /// registry's own methods on it, so it may read what the components
+    /// registered (`registry.specs()`, a helper given the registry).
+    reads: bool,
 }
 
 /// The methods of the registry that register into it and return it
@@ -404,6 +418,8 @@ fn split_body(item: &ItemFn) -> Option<Split> {
     let mut rest = Vec::new();
     let mut components = Vec::new();
     let mut macros = false;
+    let mut reads = false;
+    let registers = |stmt: &syn::Stmt| !mentions(quote!(#stmt), &param) || on_param(stmt, &param);
     for stmt in &item.block.stmts {
         match stmt {
             syn::Stmt::Item(Item::Use(_)) => {
@@ -425,11 +441,17 @@ fn split_body(item: &ItemFn) -> Option<Split> {
                 for link in links {
                     match link {
                         Link::Component(ty, at) => components.push((ty, at)),
-                        Link::Call(stmt) => rest.push(stmt),
+                        Link::Call(stmt) => {
+                            reads |= !registers(&stmt);
+                            rest.push(stmt);
+                        }
                     }
                 }
             }
-            None => rest.push(stmt.clone()),
+            None => {
+                reads |= !registers(stmt);
+                rest.push(stmt.clone());
+            }
         }
     }
     if components.is_empty() {
@@ -440,6 +462,7 @@ fn split_body(item: &ItemFn) -> Option<Split> {
         uses,
         rest,
         components,
+        reads,
     })
 }
 
@@ -551,6 +574,8 @@ fn mentions(tokens: TokenStream2, ident: &syn::Ident) -> bool {
     tokens.into_iter().any(|t| match t {
         proc_macro2::TokenTree::Ident(i) => i == *ident,
         proc_macro2::TokenTree::Group(g) => mentions(g.stream(), ident),
+        // A format string captures it: `"{registry:?}"`.
+        proc_macro2::TokenTree::Literal(l) => l.to_string().contains(&format!("{{{ident}")),
         _ => false,
     })
 }

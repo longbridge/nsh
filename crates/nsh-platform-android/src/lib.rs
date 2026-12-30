@@ -67,6 +67,8 @@ pub use nsh_core::FocusDirection;
 pub use nsh_core::element::Registry;
 /// What [`SurfaceOptions`] and [`AppView`] take.
 pub use nsh_core::image::AssetBase;
+#[doc(hidden)]
+pub use nsh_engine::RUNS_JS;
 /// What [`root!`] gives.
 pub use nsh_engine::Root;
 pub use nsh_engine::{

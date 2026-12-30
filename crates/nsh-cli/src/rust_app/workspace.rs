@@ -519,7 +519,7 @@ incremental = false
                  // Off Android it is empty, as nsh-platform-android is.\n\
                  #[cfg(not(target_os = \"android\"))]\nuse nsh_core as _;\n\
                  #[cfg(not(target_os = \"android\"))]\nuse nsh_base as _;\n{}{}{}",
-                self.rust_app_sets(android),
+                self.rust_app_sets(android, "nsh"),
                 self.app_components(android, "nsh", "android"),
                 self.root_fn(android, root),
             ),
@@ -640,7 +640,7 @@ incremental = false
                  // Off WebAssembly it is empty, as nsh-platform-web is.\n\
                  #[cfg(not(target_arch = \"wasm32\"))]\nuse nsh_core as _;\n\
                  #[cfg(not(target_arch = \"wasm32\"))]\nuse nsh_base as _;\n{}{}",
-                set_fns(wasm, &whole, ENTRY),
+                set_fns(wasm, &whole, None),
                 self.root_fn(wasm, root),
             ),
         )?;
@@ -835,7 +835,7 @@ incremental = false
                  {platform}::set_ui_sets({sets});{set_components}\n        \
                  {lib}::run_rust(app_root()){tail}\n    }}\n    \
                  #[cfg(not({os}))]\n    {lib}::main(){tail}\n}}\n{}{components_fn}{}",
-                self.rust_app_sets(&cfg),
+                self.rust_app_sets(&cfg, &platform),
                 self.root_fn(&cfg, root),
             ),
         )?;
@@ -971,7 +971,7 @@ incremental = false
                     .collect();
                 (
                     self.set_gates(wasm, described),
-                    set_fns(wasm, &whole, ENTRY),
+                    set_fns(wasm, &whole, None),
                     self.app_parts_gate(wasm, described),
                 )
             }
@@ -1766,15 +1766,16 @@ opt-level = \"s\"
     /// crate without the entry fails to build with a message saying what to
     /// add rather than "cannot find function", on the line of that crate.
     pub(super) fn app_sets(&self, cfg: &str) -> String {
-        set_fns(cfg, &self.crates.iter().collect::<Vec<_>>(), ENTRY)
+        set_fns(cfg, &self.crates.iter().collect::<Vec<_>>(), None)
     }
 
-    /// [`Self::app_sets`] for a Rust app's native runners: each crate's
-    /// [`RUST_ENTRY`]. No JS runs there to look a component up by name, and
-    /// the app's code makes each by type, so a component library adds only
-    /// the components the app uses.
-    pub(super) fn rust_app_sets(&self, cfg: &str) -> String {
-        set_fns(cfg, &self.crates.iter().collect::<Vec<_>>(), RUST_ENTRY)
+    /// [`Self::app_sets`] for a Rust app's native runner on `platform` (its
+    /// crate): each crate's [`RUST_ENTRY`]. The app's code makes each
+    /// component by type, so a component library adds only the components
+    /// the app uses. An app that turns the platform's feature `js` on to
+    /// show TSX screens looks them up by name, so it gets the whole sets.
+    pub(super) fn rust_app_sets(&self, cfg: &str, platform: &str) -> String {
+        set_fns(cfg, &self.crates.iter().collect::<Vec<_>>(), Some(platform))
     }
 
     /// `app_components()`, for the generated code of the platform `key`
@@ -1830,19 +1831,26 @@ pub(super) fn components_platform(dir: &str) -> Option<&'static str> {
         })
 }
 
-/// [`RustApp::app_sets`] for `crates`: a function per crate, which calls
-/// its `entry`, and nsh's stand-in, or nothing for no crate.
-pub(super) fn set_fns(cfg: &str, crates: &[&AppCrate], entry: &str) -> String {
+/// [`RustApp::app_sets`] for `crates`: a function per crate, and nsh's
+/// stand-in, or nothing for no crate; `rust_on`: for a Rust app's runner on
+/// that platform crate ([`RustApp::rust_app_sets`]).
+pub(super) fn set_fns(cfg: &str, crates: &[&AppCrate], rust_on: Option<&str>) -> String {
     if crates.is_empty() {
         return String::new();
     }
+    let call = match rust_on {
+        Some(platform) => {
+            format!("if {platform}::RUNS_JS {{ {ENTRY}() }} else {{ {RUST_ENTRY}() }}")
+        }
+        None => format!("{ENTRY}()"),
+    };
     let mut code = String::new();
     for krate in crates {
         code.push_str(&format!(
             "\n/// The UI set of the crate {}: the entry `#[native_module(\"…\")]` makes in it.\n\
              {cfg}fn {}() -> nsh_core::element::Registry {{\n    \
              #[allow(unused_imports)]\n    use {}::*;\n    \
-             {entry}() // the crate {} ({})\n}}\n",
+             {call} // the crate {} ({})\n}}\n",
             krate.package,
             set_fn(krate),
             krate.name(),
@@ -1852,8 +1860,13 @@ pub(super) fn set_fns(cfg: &str, crates: &[&AppCrate], entry: &str) -> String {
     }
     code.push_str(&format!(
         "\n// Without the entry: nsh's stand-in, which fails the build saying what to add.\n\
-         {cfg}#[allow(unused_imports)]\nuse nsh_core::element::__private::no_native_module as {entry};\n"
+         {cfg}#[allow(unused_imports)]\nuse nsh_core::element::__private::no_native_module as {ENTRY};\n"
     ));
+    if rust_on.is_some() {
+        code.push_str(&format!(
+            "{cfg}#[allow(unused_imports)]\nuse nsh_core::element::__private::no_native_module as {RUST_ENTRY};\n"
+        ));
+    }
     code
 }
 

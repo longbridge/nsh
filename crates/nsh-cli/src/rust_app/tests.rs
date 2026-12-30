@@ -5543,21 +5543,29 @@ fn the_generated_code_calls_the_entry_of_each_crate() {
         };
         assert!(code.contains(sets), "{dir}: no {sets:?} in\n{code}");
         // Each crate's entry in its own function; one stand-in. A Rust
-        // app's native runners take the entry without the components.
-        let entry = match dir {
-            "rust-android" | "rust-linux" | "rust-macos" | "rust-windows" | "rust-ios" => {
-                "__nsh_native_module_rust"
-            }
-            _ => "__nsh_native_module",
+        // app's native runners take the entry without the components, unless
+        // they run JS too.
+        let rust_on = match dir {
+            "rust-android" => Some("nsh"),
+            "rust-linux" => Some("nsh_platform_linux"),
+            "rust-macos" => Some("nsh_platform_macos"),
+            "rust-windows" => Some("nsh_platform_windows"),
+            "rust-ios" => Some("nsh_platform_ios"),
+            _ => None,
         };
+        let entry = rust_on.map_or("__nsh_native_module()".to_owned(), |platform| {
+            format!(
+                "if {platform}::RUNS_JS {{ __nsh_native_module() }} else {{ __nsh_native_module_rust() }}"
+            )
+        });
         for (name, package) in [("app_charts", "charts"), ("app_app_storage", "app-storage")] {
             let set = format!(
-                "fn set_{name}() -> nsh_core::element::Registry {{\n    #[allow(unused_imports)]\n    use {name}::*;\n    {entry}() // the crate {package} (nsh.json \"rust\")\n}}"
+                "fn set_{name}() -> nsh_core::element::Registry {{\n    #[allow(unused_imports)]\n    use {name}::*;\n    {entry} // the crate {package} (nsh.json \"rust\")\n}}"
             );
             assert!(code.contains(&set), "{dir}: no {set:?} in\n{code}");
         }
         assert_eq!(
-            code.matches(&format!("no_native_module as {entry};"))
+            code.matches("no_native_module as __nsh_native_module;")
                 .count(),
             1,
             "{dir}"
