@@ -72,23 +72,78 @@ export function createI18n(reactive, invoke, env, wake = () => {}, apart) {
   /** Adds the `[locale, texts]` of `entries` to the translations. */
   const add = entries => {
     translations = merged(translations, entries);
+    forget();
     version.update(value => value + 1);
     write(409, [JSON.stringify(merged({}, entries))]);
   };
-  /** The first of the user's preferred languages the app has, else the locale. */
-  const shown = () => env.api.localeSettings().languages.find(has) ?? env.api.locale();
+  // `t` runs for every text on screen, again with each change: what it found for a language is kept until the
+  // translations, the files here or the user's languages change.
+  /** The languages the first one the app has was found in, and that one. */
+  let shownFrom = null, shownTag;
+  /** The first of the user's preferred languages the app has, else the locale. Each call reads the languages,
+   * for a view to follow them. */
+  const shown = () => {
+    const languages = env.api.localeSettings().languages;
+    if (languages !== shownFrom) { shownTag = languages.find(has); shownFrom = languages; }
+    return shownTag ?? env.api.locale();
+  };
+  /** By locale, the tables to look a key up in, in their order (`own`, then English's); `null` while its file or
+   * English's is not here, which only `t`'s whole way handles. The last one asked for is kept apart. */
+  const plans = new Map();
+  let planned, plan;
+  const forget = () => { plans.clear(); planned = undefined; shownFrom = null; };
+  const tablesOf = locale => {
+    if (files.length) {
+      const file = match(locale, hasFile) ?? match("en", hasFile);
+      if (file !== undefined && !here.has(file)) return null;
+    }
+    const tables = [];
+    let en = false;
+    for (let tag = locale; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") {
+      if (Object.hasOwn(translations, tag)) tables.push(translations[tag]);
+      if (tag === "en") en = true;
+    }
+    if (!en && Object.hasOwn(translations, "en")) tables.push(translations.en);
+    return tables;
+  };
+  const tablesFor = locale => {
+    if (locale === planned) return plan;
+    let tables = plans.get(locale);
+    if (tables === undefined) {
+      // Only so many: `{ locale }` can name any.
+      if (plans.size >= 64) plans.clear();
+      tables = tablesOf(locale);
+      plans.set(locale, tables);
+    }
+    planned = locale;
+    plan = tables;
+    return tables;
+  };
+  /** `t` while the texts of `locale` may be on their way. */
+  const wait = (locale, asked, key) => {
+    let text = own(locale, key);
+    // A language without a file needs English's only for a text it does not have.
+    const waits = files.length > 0 && (text === undefined || match(locale, hasFile) !== undefined) && waiting(locale);
+    if (text === undefined) text = lookup(waits ? last : "en", key);
+    if (!waits && asked === undefined) last = locale;
+    return text;
+  };
   const api = {
     t(key, options) {
       key = String(key);
       version();
-      const { locale: asked, ...args } = options && typeof options === "object" ? options : {};
-      const locale = String(asked === undefined ? shown() : asked);
-      let text = own(locale, key);
-      // A language without a file needs English's only for a text it does not have.
-      const waits = files.length > 0 && (text === undefined || match(locale, hasFile) !== undefined) && waiting(locale);
-      if (text === undefined) text = lookup(waits ? last : "en", key);
-      if (!waits && asked === undefined) last = locale;
+      let asked, args;
+      if (options && typeof options === "object") ({ locale: asked, ...args } = options);
+      const locale = asked === undefined ? shown() : String(asked);
+      const tables = tablesFor(locale);
+      let text;
+      if (tables === null) text = wait(locale, asked, key);
+      else {
+        if (asked === undefined) last = locale;
+        for (let i = 0; i < tables.length && text === undefined; i++) text = tables[i][key];
+      }
       if (text === undefined) return `${locale}.${key}`;
+      if (args === undefined || !text.includes("%{")) return text;
       return text.replace(/%\{([^{}]+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
     },
     setLocale(locale) {
@@ -136,10 +191,12 @@ export function createI18n(reactive, invoke, env, wake = () => {}, apart) {
           here.add(file);
           translations = merged(translations, fromFile(tables));
         }
+        forget();
         last = shown();
       } else {
         const tables = Object.entries(parsed.translations ?? {}).filter(([, table]) => table && typeof table === "object");
         translations = merged({}, tables.map(([locale, table]) => [locale, texts(table)]));
+        forget();
       }
       version.update(value => value + 1);
       // The engine knows every language the app has, those whose file is not here too.

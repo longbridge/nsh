@@ -6473,23 +6473,82 @@
 		/** Adds the `[locale, texts]` of `entries` to the translations. */
 		const add = (entries) => {
 			translations = merged(translations, entries);
+			forget();
 			version.update((value) => value + 1);
 			write(409, [JSON.stringify(merged({}, entries))]);
 		};
-		/** The first of the user's preferred languages the app has, else the locale. */
-		const shown = () => env.api.localeSettings().languages.find(has) ?? env.api.locale();
+		/** The languages the first one the app has was found in, and that one. */
+		let shownFrom = null, shownTag;
+		/** The first of the user's preferred languages the app has, else the locale. Each call reads the languages,
+		* for a view to follow them. */
+		const shown = () => {
+			const languages = env.api.localeSettings().languages;
+			if (languages !== shownFrom) {
+				shownTag = languages.find(has);
+				shownFrom = languages;
+			}
+			return shownTag ?? env.api.locale();
+		};
+		/** By locale, the tables to look a key up in, in their order (`own`, then English's); `null` while its file or
+		* English's is not here, which only `t`'s whole way handles. The last one asked for is kept apart. */
+		const plans = /* @__PURE__ */ new Map();
+		let planned, plan;
+		const forget = () => {
+			plans.clear();
+			planned = void 0;
+			shownFrom = null;
+		};
+		const tablesOf = (locale) => {
+			if (files.length) {
+				const file = match(locale, hasFile) ?? match("en", hasFile);
+				if (file !== void 0 && !here.has(file)) return null;
+			}
+			const tables = [];
+			let en = false;
+			for (let tag = locale; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") {
+				if (Object.hasOwn(translations, tag)) tables.push(translations[tag]);
+				if (tag === "en") en = true;
+			}
+			if (!en && Object.hasOwn(translations, "en")) tables.push(translations.en);
+			return tables;
+		};
+		const tablesFor = (locale) => {
+			if (locale === planned) return plan;
+			let tables = plans.get(locale);
+			if (tables === void 0) {
+				if (plans.size >= 64) plans.clear();
+				tables = tablesOf(locale);
+				plans.set(locale, tables);
+			}
+			planned = locale;
+			plan = tables;
+			return tables;
+		};
+		/** `t` while the texts of `locale` may be on their way. */
+		const wait = (locale, asked, key) => {
+			let text = own(locale, key);
+			const waits = files.length > 0 && (text === void 0 || match(locale, hasFile) !== void 0) && waiting(locale);
+			if (text === void 0) text = lookup(waits ? last : "en", key);
+			if (!waits && asked === void 0) last = locale;
+			return text;
+		};
 		return {
 			api: {
 				t(key, options) {
 					key = String(key);
 					version();
-					const { locale: asked, ...args } = options && typeof options === "object" ? options : {};
-					const locale = String(asked === void 0 ? shown() : asked);
-					let text = own(locale, key);
-					const waits = files.length > 0 && (text === void 0 || match(locale, hasFile) !== void 0) && waiting(locale);
-					if (text === void 0) text = lookup(waits ? last : "en", key);
-					if (!waits && asked === void 0) last = locale;
+					let asked, args;
+					if (options && typeof options === "object") ({locale: asked, ...args} = options);
+					const locale = asked === void 0 ? shown() : String(asked);
+					const tables = tablesFor(locale);
+					let text;
+					if (tables === null) text = wait(locale, asked, key);
+					else {
+						if (asked === void 0) last = locale;
+						for (let i = 0; i < tables.length && text === void 0; i++) text = tables[i][key];
+					}
 					if (text === void 0) return `${locale}.${key}`;
+					if (args === void 0 || !text.includes("%{")) return text;
 					return text.replace(/%\{([^{}]+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
 				},
 				setLocale(locale) {
@@ -6547,10 +6606,12 @@
 						here.add(file);
 						translations = merged(translations, fromFile(tables));
 					}
+					forget();
 					last = shown();
 				} else {
 					const tables = Object.entries(parsed.translations ?? {}).filter(([, table]) => table && typeof table === "object");
 					translations = merged({}, tables.map(([locale, table]) => [locale, texts(table)]));
+					forget();
 				}
 				version.update((value) => value + 1);
 				write(407, [files.length ? JSON.stringify({ translations: merged(translations, files.map((locale) => [locale, {}])) }) : json]);
