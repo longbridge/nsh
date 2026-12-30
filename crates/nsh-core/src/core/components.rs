@@ -1774,6 +1774,9 @@ pub(super) struct Components {
     /// Pointers to pass on inside elements as the next commit starts
     /// ([`crate::element::ElementRef::hover_at`]); `None`: it left.
     pub(super) hovers: Vec<(NodeId, Option<crate::MouseEvent>, AnswerSlot<crate::Cursor>)>,
+    /// Pointers down to pass on inside elements as the next commit starts
+    /// ([`crate::element::ElementRef::press_down_at`]); `None`: up.
+    pub(super) presses_down: Vec<(NodeId, Option<crate::Point<crate::Points>>)>,
     /// The web views' downloads ([`crate::webview::downloads`]): the
     /// sessions, their files and the platform's replies.
     pub(super) downloads: crate::webview::downloads::Downloads,
@@ -1977,6 +1980,7 @@ impl Default for Components {
             text_contents: Vec::new(),
             presses: Vec::new(),
             hovers: Vec::new(),
+            presses_down: Vec::new(),
             downloads: crate::webview::downloads::Downloads::default(),
             #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
             next_webview_request: 1,
@@ -5257,10 +5261,9 @@ impl<M: TextEngine> Core<M> {
         // An element's ref names its node by its own id.
         let node = self.native_id(id);
         let has_rare = new.rare.is_some() || old.rare.is_some();
+        let empty = std::cell::OnceCell::new();
         if has_rare {
-            let empty = crate::element::builder::RareAttrs::default();
-            let nr = new.rare.as_deref().unwrap_or(&empty);
-            let or = old.rare.as_deref().unwrap_or(&empty);
+            let (nr, or) = new.rare_pair(old, &empty);
             for (old, new) in [
                 (&or.element_ref, &nr.element_ref),
                 (&or.component_ref, &nr.component_ref),
@@ -5293,9 +5296,7 @@ impl<M: TextEngine> Core<M> {
             let _ = self.apply_op(inline_style(id, new.inline.as_deref(), new.animated(), app));
         }
         if has_rare {
-            let empty = crate::element::builder::RareAttrs::default();
-            let nr = new.rare.as_deref().unwrap_or(&empty);
-            let or = old.rare.as_deref().unwrap_or(&empty);
+            let (nr, or) = new.rare_pair(old, &empty);
             // The painter's drawing goes to the canvas as it is (no copy); a
             // new recording of the same drawing is compared once, there.
             if let Some(drawing) = &nr.drawing
@@ -9971,6 +9972,7 @@ impl<M: TextEngine> Core<M> {
             Action::TextContent(id, answer) => self.components.text_contents.push((id, answer)),
             Action::PressAt(id, press, answer) => self.components.presses.push((id, press, answer)),
             Action::HoverAt(id, mouse, answer) => self.components.hovers.push((id, mouse, answer)),
+            Action::PressDownAt(id, page) => self.components.presses_down.push((id, page)),
             Action::ImageInfo(uri, answer) => {
                 let id = self.components.next_image_info;
                 self.components.next_image_info += 1;

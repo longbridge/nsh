@@ -584,7 +584,7 @@ updates the app in place, logs appear in the `nsh dev` terminal, and errors show
 - **Threads.** `NshAppView` is main-actor isolated. `NshTrust`, `NshPackage` and `NshComponentContext` are thread-safe.
   The JS engine runs on its own thread; the main thread never waits for it.
 - **Status bar.** The embedded app's pages and dialogs (`statusBar`) change what `NshAppView.preferredStatusBarStyle` and friends return;
-  the hosting view controller must forward them, as in the example above.
+  the hosting view controller must forward them, as in the example above. They go with the app when it stops.
 - **Orientations.** A page's `supportedOrientations` and the app's `setSupportedOrientations` change what `NshAppView.supportedInterfaceOrientations` returns;
   the hosting view controller forwards it, as in the example above, and the screen turns as its controllers allow.
   When the app stops, what it and its pages asked for goes with it, and the controller's own orientations apply again.

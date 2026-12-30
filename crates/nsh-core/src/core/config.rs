@@ -218,6 +218,7 @@ impl<M: TextEngine> Core<M> {
             projected_focus: Vec::new(),
             pressed_impulses: Vec::new(),
             passed_hovers: Default::default(),
+            passed_presses: Default::default(),
             fixed_changed: Vec::new(),
             zero_advances: Default::default(),
             waiting_fonts: Vec::new(),
