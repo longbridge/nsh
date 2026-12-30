@@ -81,6 +81,7 @@ pub(crate) fn parts<E: Element>(el: E, props: EditorProps, list: &'static [Edito
 pub(crate) fn render(ed: Ed) -> impl IntoElement {
     let props = ed.props;
     let vscroll_ed = ed.clone();
+    let end_ed = ed.clone();
     let layout_ed = ed.clone();
     let place_ed = ed.clone();
     let grow_ed = ed.clone();
@@ -127,6 +128,7 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
                     // Lines scrolled into view far past the parse are guessed.
                     vscroll_ed.schedule_highlight();
                 })
+                .on_scroll_end(move |_: &Point<Points>| end_ed.scrolling.ended())
                 .on_layout(move |b: &Bounds<Points>| {
                     layout_ed.viewport.set(b.size);
                     layout_ed.reveal_pending();
@@ -802,6 +804,7 @@ fn text_area(ed: Ed) -> impl IntoElement {
     .otherwise(move || {
         let ed = b.clone();
         let scroll_ed = ed.clone();
+        let end_ed = ed.clone();
         let layout_ed = ed.clone();
         let content_ed = ed.clone();
         // Where the text area starts in the editor (past the gutter): the
@@ -818,7 +821,8 @@ fn text_area(ed: Ed) -> impl IntoElement {
             .element_ref(&ed.hscroll)
             .keyboard_taps(KeyboardTaps::Always)
             .scrollbar_inset(move || inset.get())
-            .on_scroll(move |e: &ScrollEvent| scroll_ed.scroll_x.set(e.offset.x))
+            .on_scroll(move |e: &ScrollEvent| scroll_ed.on_scroll_x(e.offset.x))
+            .on_scroll_end(move |_: &Point<Points>| end_ed.scrolling.ended())
             .on_layout(move |bounds: &Bounds<Points>| {
                 left.set(bounds.origin.x);
                 layout_ed.text_width.set(bounds.size.width);
@@ -1689,11 +1693,26 @@ fn carets(ed: Ed) -> impl IntoElement {
 /// It lies over the scroll views, not in them, and inside the editor's box:
 /// the platforms scroll a focused field into view, which the editor does
 /// itself for its caret, and would scroll the text from under it.
+/// While the text scrolls it stays where it is ([`Scrolling`]).
+///
+/// [`Scrolling`]: crate::sink_place::Scrolling
 fn sink(ed: Ed) -> impl IntoElement {
     // The sink in the viewport, its height and its origin in the rows' box.
     let at = {
+        let held_ed = ed.clone();
+        let held = move || {
+            held_ed.composition_rev.get();
+            let key = (
+                held_ed.text_rev.get(),
+                held_ed.sel_rev.get(),
+                held_ed.viewport.get(),
+                held_ed.hooks.placed.get(),
+            );
+            held_ed.st.borrow().composition.is_none().then_some(key)
+        };
+        let scrolling = ed.scrolling.clone();
         let ed = ed.clone();
-        computed(move || {
+        scrolling.hold(held, move || {
             ed.text_rev.get();
             ed.sel_rev.get();
             let (caret, height) = {

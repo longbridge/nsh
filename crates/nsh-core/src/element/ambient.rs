@@ -876,7 +876,8 @@ pub(crate) fn updater_host() -> Option<std::sync::Arc<dyn crate::runtime::Update
 
 /// The file the app's log lines are written to (TS: `process.logFile`): a
 /// packaged desktop app's rolling log, `logs/app.log` in the app's data
-/// directory, for a diagnostics report or an "Open logs folder" command
+/// directory (on Linux in its state directory, `~/.local/state/<app id>`),
+/// for a diagnostics report or an "Open logs folder" command
 /// (older files beside it are `app.1.log`, `app.2.log`, ...). `None` where
 /// the lines go to the platform's log only: development hosts, embedding
 /// apps, mobile, the web.
@@ -2141,6 +2142,67 @@ pub fn on_key(keystroke: &str, handler: impl Fn(&str) + 'static) {
 #[track_caller]
 pub fn on_key_with(keystroke: &str, options: KeyOptions, handler: impl Fn(&str) + 'static) {
     let _ = on_key_with_handle(keystroke, options, handler);
+}
+
+/// [`on_key_with`] for a component's whole table of keys, as a terminal
+/// binds each time it takes the focus: one `handler`, told the keystroke as
+/// written, and one cleanup, so that a key costs little more than its place
+/// in the table.
+///
+/// # Panics
+///
+/// As [`on_key`].
+#[doc(hidden)]
+#[track_caller]
+pub fn on_keys<'a>(
+    keystrokes: impl IntoIterator<Item = &'a str>,
+    options: KeyOptions,
+    handler: impl Fn(&str) + 'static,
+) {
+    let (os, apple) = (os(), apple_keys());
+    let owner = Owner::current();
+    let handler: super::keys::KeyHandler = Rc::new(move |k: &str| owner.run(|| handler(k)));
+    let (window, app) = match options.scope {
+        KeyScope::App => (None, true),
+        KeyScope::Window => (
+            super::use_context::<super::desktop::WindowRef>().and_then(|w| w.dialog_root()),
+            false,
+        ),
+    };
+    let keys = executor().keys.clone();
+    let mut ids = None;
+    for keystroke in keystrokes {
+        let parsed = crate::keymap::Keystroke::parse_with(keystroke, apple)
+            .unwrap_or_else(|e| panic!("on_key: {e}"));
+        if let Some(why) = parsed.reserved(os) {
+            panic!("on_key: {keystroke:?} cannot be bound: {why}");
+        }
+        let id = keys.borrow_mut().add(
+            |id| {
+                crate::keymap::KeyBinding::new(id, parsed, options.when, options.repeat)
+                    .passing_through(options.pass_through)
+                    .focus_keys(options.for_focus)
+                    .over_focused(options.over_focused)
+            },
+            keystroke.into(),
+            handler.clone(),
+            window,
+            app,
+            owner,
+            false,
+        );
+        ids.get_or_insert((id, id)).1 = id;
+    }
+    let Some((first, last)) = ids else {
+        return;
+    };
+    let weak = Rc::downgrade(&keys);
+    cleanup(move || {
+        if let Some(keys) = weak.upgrade() {
+            let removed = keys.borrow_mut().remove_range(first, last + 1);
+            drop(removed);
+        }
+    });
 }
 
 /// Handle to an active [`on_key_with_handle`] binding for updating

@@ -4479,7 +4479,7 @@ fn a_patched_crates_io_dependency_uses_the_patched_checkout() {
         ],
         vec!["tag", "nightly"],
     ] {
-        let output = std::process::Command::new("git")
+        let output = crate::git::command()
             .args(args)
             .current_dir(&repo)
             .output()
@@ -4552,7 +4552,7 @@ fn unresolved_git_dependencies_do_not_count_as_crates_io() {
             "fixture",
         ],
     ] {
-        let output = std::process::Command::new("git")
+        let output = crate::git::command()
             .args(args)
             .current_dir(&repo)
             .output()
@@ -4612,7 +4612,7 @@ fn git_dependencies_use_the_locked_checkout_and_patch_both_sources() {
             "fixture",
         ],
     ] {
-        let output = std::process::Command::new("git")
+        let output = crate::git::command()
             .args(args)
             .current_dir(&repo)
             .output()

@@ -7053,6 +7053,7 @@ fn apply_environment<M: TextEngine>(
     }
     if scaled {
         reapply_insets(script, state, env.ui_scale);
+        reapply_title_bars(script, state, env.ui_scale);
     }
 }
 
@@ -7067,6 +7068,9 @@ struct ScreenLengths {
     roots: Vec<(NodeId, Size<Points>, EdgeInsets)>,
     /// The insets screens and modals last reported (`EventKind::Insets`).
     insets: Vec<(NodeId, EdgeInsets)>,
+    /// The title bar areas of the windows of the app's own
+    /// (`WindowEvent::TitleBar`); the main window's is the environment's.
+    title_bars: Vec<(NodeId, nsh_core::Edges<Points>)>,
     /// The area overlays are placed in ([`EngineControl::set_overlay_area`]).
     overlay_area: Option<Option<nsh_core::Bounds<Points>>>,
     /// The other roots' overlay areas and rooms.
@@ -7113,6 +7117,28 @@ fn reapply_insets<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, 
             && state.core.listens(id, EventKind::Insets)
         {
             script.dispatch_event(id, EventKind::Insets, &payload);
+        }
+    }
+}
+
+/// Re-delivers the title bar area each window of the app's own last
+/// reported, converted to the new UI scale `scale`.
+fn reapply_title_bars<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, scale: f32) {
+    // The windows closed since go here, not with each commit's deletions: a
+    // scale change is rare.
+    let core = &state.core;
+    state
+        .screen
+        .title_bars
+        .retain(|&(id, _)| core.window_open(id));
+    for &(id, raw) in &state.screen.title_bars {
+        let area = raw.map(|e| *e / scale);
+        let event = nsh_core::desktop::WindowEvent::TitleBar(area);
+        let payload = EventPayload::Window(Box::new(event));
+        if !state.core.component_event(id, EventKind::Window, &payload)
+            && let Some(script) = script
+        {
+            script.dispatch_event(id, EventKind::Window, &payload);
         }
     }
 }
@@ -7166,6 +7192,14 @@ fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
                 }
             }
         }
+        Message::Event(id, EventKind::Window, EventPayload::Window(event), _) => {
+            if let nsh_core::desktop::WindowEvent::TitleBar(area) = &**event {
+                match screen.title_bars.iter_mut().find(|r| r.0 == *id) {
+                    Some(entry) => entry.1 = *area,
+                    None => screen.title_bars.push((*id, *area)),
+                }
+            }
+        }
         Message::OverlayArea(area) => screen.overlay_area = Some(*area),
         Message::RootOverlayArea(id, area) => {
             match screen.root_overlays.iter_mut().find(|r| r.0 == *id) {
@@ -7214,8 +7248,8 @@ fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
         | Message::PressOnNative(_, page) => point(page),
         Message::ScreenHeader(_, height) => *height = height.map(|h| h / s),
         // The environment is converted as a whole ([`apply_environment`]);
-        // displays and windows are in the screen's points; animation
-        // values are the app's.
+        // displays are in the screen's points; animation values are the
+        // app's.
         _ => {}
     }
 }

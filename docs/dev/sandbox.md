@@ -118,6 +118,12 @@ trusted: every limit and check is enforced in Rust, never in JS.
   Android offers the URL the WebView's `DownloadListener` reports (after the WebView's redirects), and the request NSH
   makes for it (`WebDownloads.java`) follows a redirect only to a URL `Native.allowsWebview` grants; another fails
   `ERR_ACCESS_DENIED` before it is requested.
+- Videos and sounds are loaded by the platforms' players, which follow redirects themselves. For an app that restricts
+  its hosts, Android keeps the player on the source's host and follows redirects that leave it itself, each checked by
+  `Access::media_redirect` (`MediaSources.java`; `crates/nsh-platform-android/tests/media-redirects/run.py` checks the
+  packaged app on a device). A playlist's segments are not checked, neither the hosts it names nor their redirects.
+  AVPlayer, Media Foundation and GStreamer (GTK's and GPUI's) are given the checked URL and their redirects are not
+  checked.
 - What a refusal does: every call JS makes fails with `JsError::access_denied` (`ERR_ACCESS_DENIED`, `permission` the
   capability's key, `resource` what was asked for, `""` when the capability has none), which its promise rejects with.
   The modules check in the call, on the `System` the call gets, so the error is typed and nothing is queued:
