@@ -409,6 +409,7 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
   "UIButtonConfiguration",
   "UIContextMenuConfiguration",
   "UIContextMenuInteraction",
+  "UIDeferredMenuElement",
   "UIMenu",
   "UIMenuElement",
   "UIPreviewParameters",

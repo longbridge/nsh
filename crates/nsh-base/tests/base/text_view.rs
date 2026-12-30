@@ -5369,17 +5369,35 @@ impl PhoneApp {
         self.app.settle();
     }
 
-    /// The events the link span over `label` listens to.
-    fn span_events(&self, label: &str) -> nsh_core::EventMask {
+    /// The link span over `label`.
+    fn span(&self, label: &str) -> nsh_core::TextLink {
         let seen = self.seen.lock().unwrap();
         seen.texts
             .values()
             .find_map(|text| {
                 let at = text.text.find(label)? as u32;
                 let link = text.links.iter().find(|l| l.start <= at && at < l.end)?;
-                Some(link.events)
+                Some(*link)
             })
             .unwrap_or_else(|| panic!("no link over {label}"))
+    }
+
+    /// The events the link span over `label` listens to.
+    fn span_events(&self, label: &str) -> nsh_core::EventMask {
+        self.span(label).events
+    }
+
+    /// iOS: the system opens the menu of the link `node`, held at `x`, 20.
+    fn hold(&mut self, node: nsh_core::NodeId, x: f64) {
+        self.app.engine().control().dispatch_event(
+            node,
+            EventKind::Menu,
+            EventPayload::Map(vec![
+                ("x", nsh_core::PayloadValue::Number(x)),
+                ("y", nsh_core::PayloadValue::Number(20.0)),
+            ]),
+        );
+        self.app.settle();
     }
 }
 
@@ -5512,33 +5530,49 @@ fn link_menus_on_android_open_the_context_menu_where_the_link_is_held() {
 }
 
 #[test]
-fn link_menus_on_ios_are_one_context_menu_for_all_links_of_the_view() {
+fn link_menus_on_ios_come_with_the_link_the_system_holds() {
     let mut app = phone::<LinksToHold>(Os::Ios);
     app.app.wait_for("the docs").unwrap();
-    let menu = app.link_menu().expect("made with the first link");
-    assert_eq!(app.prop(menu, "items"), Some(default_link_items()));
-    assert!(!app.span_events("the docs").contains(EventKind::LongPress));
+    assert!(app.menus().is_empty(), "no menu until a link is held");
+    let docs = app.span("the docs");
+    assert!(docs.events.contains(EventKind::Menu));
+    assert!(!docs.events.contains(EventKind::LongPress));
+    assert!(!app.span_events("blank").contains(EventKind::Menu));
 
-    // The platform tells which link the menu was opened on.
-    app.tell(
-        menu,
-        "select",
-        serde_json::json!({ "id": "copyLink", "url": HELD_URL }),
+    app.hold(docs.node, 40.0);
+    let menu = app.link_menu().expect("made for the held link");
+    assert_eq!(app.prop(menu, "items"), Some(default_link_items()));
+    assert_eq!(
+        app.prop(menu, "at"),
+        Some(serde_json::json!({ "x": 40.0, "y": 20.0 })),
+        "the platform knows its hold by this"
     );
-    assert_eq!(app.app.screen().clipboard(), Some(HELD_URL));
-    // A document that has no links any more keeps a menu open.
+    // A hold that ended before its menu showed is not told: holding the same
+    // link again makes the menu again.
+    app.hold(docs.node, 40.0);
+    let again = app.link_menu().unwrap();
+    assert_ne!(again, menu);
+
+    // A document that has no links any more keeps the menu open.
     app.app.press("no links").unwrap();
     app.app.wait_for("Nothing to hold.").unwrap();
-    assert_eq!(app.link_menu(), Some(menu));
-    app.tell(
-        menu,
-        "select",
-        serde_json::json!({ "id": "openLink", "url": HELD_URL }),
-    );
-    assert_eq!(app.app.screen().opened_urls(), [HELD_URL]);
+    assert_eq!(app.link_menu(), Some(again));
+    app.tell(again, "select", serde_json::json!("copyLink"));
+    assert_eq!(app.app.screen().clipboard(), Some(HELD_URL));
+    app.tell(again, "close", nsh_core::JsonValue::Null);
+    assert!(app.menus().is_empty(), "gone once it closed");
+
+    app.app.press("other doc").unwrap();
+    app.app.wait_for("another").unwrap();
+    let another = app.span("another").node;
+    app.hold(another, 8.0);
+    let menu = app.link_menu().unwrap();
+    app.tell(menu, "select", serde_json::json!("openLink"));
+    let url = "https://other.test/new";
+    assert_eq!(app.app.screen().opened_urls(), [url]);
     app.app
         .wait_for(&format!(
-            "Heard: select:copyLink:{HELD_URL} | press:{HELD_URL} | select:openLink:{HELD_URL}"
+            "Heard: select:copyLink:{HELD_URL} | press:{url} | select:openLink:{url}"
         ))
         .unwrap();
     app.app.press("unmount").unwrap();
@@ -5557,16 +5591,13 @@ fn link_menus_take_the_apps_items_and_none_on_every_platform() {
         app.app.wait_for("the docs").unwrap();
         app.app.press("own items").unwrap();
         app.app.settle();
-        if os == Os::Android {
-            app.app.long_press("the docs").unwrap();
+        match os {
+            Os::Ios => app.hold(app.span("the docs").node, 40.0),
+            _ => app.app.long_press("the docs").unwrap(),
         }
         let menu = app.link_menu().unwrap();
         assert_eq!(app.prop(menu, "items"), Some(own.clone()), "{os:?}");
-        let chosen = match os {
-            Os::Ios => serde_json::json!({ "id": "chat", "url": HELD_URL }),
-            _ => serde_json::json!("chat"),
-        };
-        app.tell(menu, "select", chosen);
+        app.tell(menu, "select", serde_json::json!("chat"));
         app.app
             .wait_for(&format!("Heard: select:chat:{HELD_URL}"))
             .unwrap();
@@ -5575,7 +5606,8 @@ fn link_menus_take_the_apps_items_and_none_on_every_platform() {
         app.app.press("no items").unwrap();
         app.app.settle();
         assert!(app.menus().is_empty(), "{os:?}");
-        assert!(!app.span_events("the docs").contains(EventKind::LongPress));
+        let events = app.span_events("the docs");
+        assert!(!events.contains(EventKind::LongPress) && !events.contains(EventKind::Menu));
     }
 
     let mut app = desktop::<LinksToHold>();
@@ -5647,15 +5679,22 @@ fn link_menus_open_on_linked_images() {
 
     let mut app = phone::<LinkedImagesToHold>(Os::Ios);
     app.app.wait_for("inline logo").unwrap();
-    assert!(app.link_menu().is_some());
-    let seen = app.seen.lock().unwrap();
-    let mut hrefs: Vec<_> = seen.hrefs.values().map(|href| &**href).collect();
-    hrefs.sort_unstable();
+    let hrefs = app.seen.lock().unwrap().hrefs.clone();
+    let mut hrefs: Vec<_> = hrefs.into_iter().collect();
+    hrefs.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+    let urls: Vec<_> = hrefs.iter().map(|(_, url)| &**url).collect();
     assert_eq!(
-        hrefs,
+        urls,
         ["https://example.com/block", "https://example.com/inline"],
         "the platform finds where a held image goes"
     );
+    for (image, url) in hrefs {
+        app.hold(image, 12.0);
+        let menu = app.link_menu().expect("a linked image has the menu");
+        app.tell(menu, "select", serde_json::json!("copyLink"));
+        app.tell(menu, "close", nsh_core::JsonValue::Null);
+        assert_eq!(app.app.screen().clipboard(), Some(&*url));
+    }
 }
 
 #[component]
@@ -5706,10 +5745,14 @@ fn a_held_link_opens_its_own_menu_inside_a_context_menu() {
             !app.app.screen().texts().contains(&"Drawn reply"),
             "{os:?}: the link takes the hold"
         );
-        // iOS: one ready in each view. Android: the held link's alone, the
-        // one opened before is gone.
-        let made = if os == Os::Ios { 2 } else { 1 };
-        assert_eq!(links(&app), made, "{os:?}");
+        // The held link's alone: the one opened before is gone. iOS's system
+        // tells of its holds itself.
+        if os == Os::Ios {
+            for link in ["system link", "drawn link"] {
+                app.hold(app.span(link).node, 40.0);
+            }
+        }
+        assert_eq!(links(&app), 1, "{os:?}");
         app.app.long_press("Drawn bubble").unwrap();
         app.app.wait_for("Drawn reply").unwrap();
     }
@@ -5731,8 +5774,10 @@ fn a_menu_of_links_takes_no_place_among_the_blocks() {
     for os in [Os::Linux, Os::Ios, Os::Android] {
         let mut app = phone::<PlacedLinks>(os);
         app.app.wait_for("Alpha").unwrap();
-        if os == Os::Android {
-            app.app.long_press("Charlie").unwrap();
+        match os {
+            Os::Android => app.app.long_press("Charlie").unwrap(),
+            Os::Ios => app.hold(app.span("Charlie").node, 40.0),
+            _ => {}
         }
         assert_eq!(app.link_menu().is_some(), os != Os::Linux, "{os:?}");
         let color = |selector: &str| app.app.screen().span_style(selector).unwrap().color;

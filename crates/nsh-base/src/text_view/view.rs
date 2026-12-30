@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use nsh_core::{
-    ResizeMode, TouchEvent,
+    PayloadValue, ResizeMode, TouchEvent,
     color::Hsla,
     desktop::MenuRole,
     element::{
@@ -16,7 +16,7 @@ use nsh_core::{
     prelude::*,
 };
 
-use super::link_menus::{LinkedView, held_menu, hold, no_items, system_menu};
+use super::link_menus::{LinkedView, held_menu, hold};
 use super::{
     Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, ImageLength,
     Inline, ListItem, MarkdownExtension, MarkdownOptions, MarkdownPlugins, Parser, Table,
@@ -406,6 +406,7 @@ pub(super) type Rows = Rc<RowsShown>;
 /// See [`Rows`]. What every block's render needs of its view is here: each
 /// block keeps this one pointer.
 pub(super) struct RowsShown {
+    props: TextViewProps,
     os: Os,
     /// The texts holding each search match the view draws, by the match's
     /// place: what `revealRange` brings into view.
@@ -621,6 +622,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     });
     let os = os();
     let blocks: Rows = Rc::new(RowsShown {
+        props,
         os,
         found: Default::default(),
         roots: Default::default(),
@@ -714,28 +716,22 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         .with_untracked(|items| context_menu(items, None, cx, TextViewLinks::Report));
     let menu_blocks = blocks.clone();
     let (link_menus, link_presses) = (props.link_menus, props.links);
-    // The menu of its links on iOS and Android, once it has any; `alone` in
-    // its region.
+    // The menu of its links on iOS and Android, while one is held; `alone`
+    // in its region.
     let link_menu = move |alone: bool| -> Option<AnyElement> {
-        if os == Os::Ios && link_menus.with(no_items) {
-            return None;
-        }
         let view = LinkedView {
             cx,
             links: link_presses,
             rows: menu_blocks.clone(),
         };
-        if os != Os::Ios {
-            // Beside footnotes a region of its own, so that opening the menu
-            // does not make them again.
-            let menu = move || held_menu(&view, link_menus);
-            return if alone {
-                menu()
-            } else {
-                Some(dynamic(menu).into_element())
-            };
+        // Beside footnotes a region of its own, so that opening the menu does
+        // not make them again.
+        let menu = move || held_menu(&view, link_menus);
+        if alone {
+            menu()
+        } else {
+            Some(dynamic(menu).into_element())
         }
-        Some(system_menu(view, link_menus))
     };
     view()
         .when_some(text_menu, |v, menu| v.on_context_menu(menu))
@@ -853,7 +849,8 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     .__pass_position(true)
                     .element_ref(&root)
                     .child(dynamic(move || {
-                        let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, blocks.clone());
+                        let props = &blocks.props;
+                        let cx = Cx::read(props, cx, plugins.clone(), math_loaded, blocks.clone());
                         if !is_terminal()
                             && props.options.get().streaming
                             && let Some((width, align)) = table_shape.and_then(|shape| shape.get())
@@ -1136,11 +1133,22 @@ impl Cx {
         } else {
             el
         };
-        if os == Os::Ios {
-            // The system finds the link under the finger by its `href`.
-            return el;
-        }
         let (rows, url) = (self.rows.clone(), url.clone());
+        if os == Os::Ios {
+            // The platform opens a menu on the links that listen to this, and
+            // tells the one held where the finger is.
+            return el.on(EventKind::Menu, move |e: &EventPayload| {
+                let EventPayload::Map(at) = e else { return };
+                let side = |name| {
+                    let side = at.iter().find(|(key, _)| *key == name);
+                    match side {
+                        Some((_, PayloadValue::Number(side))) => px(*side as f32),
+                        _ => px(0.0),
+                    }
+                };
+                hold(&rows, &url, point(side("x"), side("y")));
+            });
+        }
         el.on_long_press(move |e: &PressEvent| hold(&rows, &url, e.page_position))
     }
 

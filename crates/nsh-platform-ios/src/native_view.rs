@@ -1604,9 +1604,12 @@ impl NshView {
         self.ivars().props.borrow().context_menu.clone()
     }
 
-    /// Where the view goes as a link (`ViewProps::href`).
-    pub(crate) fn href(&self) -> Option<Arc<str>> {
-        self.ivars().props.borrow().href.clone()
+    /// Where the view goes as a link with a menu (`ViewProps::href`,
+    /// `EventKind::Menu`: `TextView`'s linked images).
+    pub(crate) fn menu_href(&self) -> Option<Arc<str>> {
+        let ivars = self.ivars();
+        let menu = ivars.events.get().contains(EventKind::Menu);
+        menu.then(|| ivars.props.borrow().href.clone())?
     }
 
     /// The view is a text that continues the one before it

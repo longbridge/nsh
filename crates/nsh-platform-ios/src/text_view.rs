@@ -932,10 +932,10 @@ impl TextView {
         text.link_at(u32::try_from(index).ok()?).copied()
     }
 
-    /// The innermost link under `point` (view coordinates) that goes
-    /// somewhere (`AttributedText::link_hrefs`), where it goes, and the text
-    /// it is of.
-    pub(crate) fn href_at(
+    /// The link with a menu (`EventKind::Menu`) under `point` (view
+    /// coordinates), where it goes (`AttributedText::link_hrefs`), and the
+    /// text it is of.
+    pub(crate) fn menu_link_at(
         &self,
         point: CGPoint,
     ) -> Option<(TextLink, Arc<str>, Arc<AttributedText>)> {
@@ -956,7 +956,8 @@ impl TextView {
             .iter()
             .filter_map(|h| Some((*text.links.get(h.link as usize)?, h.href.clone())))
             .filter(|(l, _)| index >= l.start && index < l.end)
-            .min_by_key(|(l, _)| l.end - l.start)?;
+            .min_by_key(|(l, _)| l.end - l.start)
+            .filter(|(l, _)| l.events.contains(nsh_core::EventKind::Menu))?;
         Some((link, href, text))
     }
 

@@ -3515,20 +3515,24 @@ fn system_menu(
         .into_element()
 }
 
-/// The menu of a `TextView`'s links (`linkMenus`) on iOS and Android: the
-/// system menu of a [`ContextMenu`] with `items`, in the view the links are
-/// in. iOS opens it on the link under a held finger; Android shows it at
-/// once, for the link to the URL held at a point (`held`). `choose` hears a
-/// choice's id and the link's URL, `closed` that the menu went.
+/// The menu of a `TextView`'s link held on iOS or Android (`linkMenus`): the
+/// system menu of a [`ContextMenu`] with `items`, for the link to `url`.
+/// Android shows it at once, at `at`; on iOS it is what the menu the window
+/// opened on the link shows. `choose` hears a choice's id and the link's URL,
+/// `closed` that the menu went.
 pub(crate) fn link_menu(
     items: Prop<Option<Vec<MenuButtonItem>>>,
-    held: Option<(SharedString, Point<Points>)>,
+    url: SharedString,
+    at: Point<Points>,
     choose: impl Fn(SharedString, SharedString) + 'static,
     closed: impl Fn() + 'static,
-) -> impl IntoElement {
-    let url = held.as_ref().map(|(url, _)| url.clone());
+) -> impl Element {
+    let origin = link_origin(&url).map_or(JsonValue::Null, JsonValue::from);
     native(CONTEXT_MENU_COMPONENT)
         .absolute()
+        // Over the view, not at a corner: a scroll view makes only what is
+        // near the part it shows.
+        .inset_0()
         .pointer_events(PointerEvents::None)
         .prop("links", JsonValue::Bool(true))
         .prop("items", move || {
@@ -3540,42 +3544,22 @@ pub(crate) fn link_menu(
                 ]),
             })
         })
-        .map(|v| match held {
-            // Over the view, not at a corner: a scroll view makes only what
-            // is near the part it shows.
-            None => v.inset_0(),
-            Some((url, at)) => v
-                .inset_0()
-                .prop("title", move || {
-                    link_origin(&url).map_or(JsonValue::Null, JsonValue::from)
-                })
-                .prop(
-                    "at",
-                    move || serde_json::json!({ "x": at.x.0, "y": at.y.0 }),
-                )
-                .prop("open", JsonValue::Bool(true)),
-        })
+        .prop("title", origin)
+        .prop("at", serde_json::json!({ "x": at.x.0, "y": at.y.0 }))
+        .prop("open", JsonValue::Bool(true))
         .on_native_event(move |event: &NativeEvent| match &*event.name {
             "select" | "selectOpen" => {
-                // iOS tells the link with the choice, as it found it.
-                let (id, url) = match &url {
-                    Some(url) => (event.data.as_str(), Some(url.clone())),
-                    None => (
-                        event.data["id"].as_str(),
-                        event.data["url"].as_str().map(|u| u.to_owned().into()),
-                    ),
-                };
-                if let (Some(id), Some(url)) = (id, url) {
-                    choose(id.to_owned().into(), url);
+                if let Some(id) = event.data.as_str() {
+                    choose(id.to_owned().into(), url.clone());
                 }
             }
-            "close" if url.is_some() => closed(),
+            "close" => closed(),
             _ => {}
         })
 }
 
 /// Where a link's menu says it goes: `url`'s scheme, host and port, without
-/// `user:password@` (iOS's menu does the same). None for a URL without a
+/// `user:password@`. None for a URL without a
 /// host.
 fn link_origin(url: &str) -> Option<String> {
     let (head, _) = nsh_core::open_url::hint_url(url, 128)?;
