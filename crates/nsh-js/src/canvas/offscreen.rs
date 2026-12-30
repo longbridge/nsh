@@ -278,7 +278,7 @@ unsafe fn convert(cx: *mut JsContext, this: JsValue, argc: c_int, argv: *mut JsV
     let out = recording(cx, o.context)
         .map(|r| Rc::new(r.out.clone()))
         .unwrap_or_default();
-    let max = dom::shared(cx).limits.max_canvas_ops;
+    let max = dom::max_canvas_ops(cx);
     if out.len() > max {
         let message = CString::new(format!(
             "an offscreen canvas recorded {} values (limit {max})",

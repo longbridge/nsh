@@ -28,18 +28,23 @@
 //! [`ViewState::live`]: crate::view::ViewState::live
 //! [`ViewState::anim`]: crate::view::ViewState::anim
 
-use std::rc::Rc;
+use std::{
+    cell::{Cell, RefCell},
+    ops::ControlFlow,
+    rc::Rc,
+};
 
 pub(crate) use nsh_core::transition::Live;
 use nsh_core::{
     AttributedText, Bounds, LayoutAnimation, Points, SharedResize, Size, ViewKind, ViewStyle,
     transition::{self, CarriedFrame, Extra},
 };
+use rustc_hash::FxHashMap;
 
 use crate::{
     geom::Mat4,
     surface::{Next, Surface},
-    view::NshView,
+    view::{NshView, ViewState},
 };
 
 /// `m` followed by `extra` (in the view's local space: like `m`'s own
@@ -95,17 +100,29 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
     }
 }
 
+/// `view`, which animated, is in the tree again.
+///
+/// Out of line, as [`moving_meanwhile`]: most insertions run neither.
+#[inline(never)]
+fn back(surface: &Rc<Surface>, view: &NshView) {
+    let animated_out = dying(view);
+    // Ticks stop while a view is out of the tree; going on resumes them.
+    animate(surface, view, |_| {});
+    if view.state().live.as_ref().is_some_and(|l| l.dying()) {
+        // Back (or moved) before its removal finished animating (which also
+        // makes it take the pointer again).
+        animate(surface, view, Live::revive);
+        if animated_out {
+            surface.removals.take_out_later(surface.removals.stop(view));
+        }
+        view.moved();
+    }
+}
+
 /// `view` was inserted into its parent.
 pub(crate) fn inserted(surface: &Rc<Surface>, view: &NshView, animation: Option<&LayoutAnimation>) {
     if view.state().live.is_some() {
-        // Ticks stop while a view is out of the tree; going on resumes them.
-        animate(surface, view, |_| {});
-    }
-    if view.state().live.as_ref().is_some_and(|l| l.dying()) {
-        // Back (or moved) before its removal finished animating (which
-        // also makes it take the pointer again).
-        animate(surface, view, Live::revive);
-        view.moved();
+        back(surface, view);
     }
     let Some(t) = animation.and_then(|a| a.create) else {
         return;
@@ -129,30 +146,36 @@ pub(crate) fn removing(
     view: &NshView,
     animation: Option<&LayoutAnimation>,
 ) -> bool {
-    let Some(t) = animation.and_then(|a| a.delete) else {
-        return false;
-    };
-    if view.parent_view().is_none() || reduce_motion(surface) || navigated(view) {
+    let delete = animation.and_then(|a| a.delete);
+    if delete.is_none() && !surface.removals.any() {
         return false;
     }
-    if view.state().live.as_ref().is_some_and(|l| l.dying()) {
-        // Deleted while its removal animates.
+    if dying(view) && view.has_parent() {
+        // Deleted while its removal animates, by the same batch or a later
+        // one, which configures no animation: the removal runs to its end.
         return true;
     }
+    let Some(t) = delete else {
+        return false;
+    };
+    if !view.has_parent() || reduce_motion(surface) || navigated(view) {
+        return false;
+    }
     animate(surface, view, |live| live.disappear(t));
+    surface.removals.started();
     true
 }
 
 /// `view` is deleted and does not animate out: its animations end with it.
 /// A keyframe `animation` repeats for good, and its frame callback would
 /// keep the deleted view and the display frames going.
-pub(crate) fn deleted(view: &NshView) {
-    view.state_mut().live = None;
-}
-
-/// The frame a running layout animation of `view` is heading to, if any.
-pub(crate) fn frame_target(view: &NshView) -> Option<Bounds<Points>> {
-    view.state().live.as_ref()?.frame_target()
+pub(crate) fn deleted(surface: &Rc<Surface>, view: &NshView) {
+    let Some(live) = view.state_mut().live.take() else {
+        return;
+    };
+    if live.dying() && live.ticking() {
+        surface.removals.take_out_later(surface.removals.stop(view));
+    }
 }
 
 /// `view`'s frame changed from `old` (the new one is in its state).
@@ -212,13 +235,16 @@ const SUPPORTED_PROPS: nsh_core::TransitionProps =
 /// `view`'s style changed from `old` (the new one is in its state).
 pub(crate) fn style_changed(surface: &Rc<Surface>, view: &NshView, old: &ViewStyle) {
     let reduce = reduce_motion(surface);
-    let restyle =
-        transition::restyle_supported(old, &mut view.state_mut().style, reduce, SUPPORTED_PROPS);
-    let Some(restyle) = restyle else {
-        if let Some(live) = view.state_mut().live.as_deref_mut() {
-            live.stop_style();
-        }
-        return;
+    let restyle = {
+        let mut s = view.state_mut();
+        let restyle = transition::restyle_supported(old, &mut s.style, reduce, SUPPORTED_PROPS);
+        let Some(restyle) = restyle else {
+            if let Some(live) = s.live.as_deref_mut() {
+                live.stop_style();
+            }
+            return;
+        };
+        restyle
     };
     animate(surface, view, |live| live.restyle(restyle));
 }
@@ -240,17 +266,513 @@ pub(crate) fn text_changed(
     }
 }
 
-/// True if an ancestor of `view` is animating out (and takes `view` with
-/// it).
-fn ancestor_dying(view: &NshView) -> bool {
-    let mut parent = view.parent_view();
-    while let Some(p) = parent {
-        if p.state().live.as_ref().is_some_and(|l| l.dying()) {
-            return true;
+/// Whether deleted `view` stays in the tree until an animation ends: that of
+/// its own removal, or of a view around it, which it leaves with. A modal or
+/// a header item shows elsewhere.
+///
+/// `mounted`: whether the app still has a view. The one `view` is in may be
+/// put back, without `view` ([`Removals::left`]).
+pub(crate) fn leaves_later(
+    surface: &Surface,
+    view: &NshView,
+    mounted: impl Fn(&NshView) -> bool,
+) -> bool {
+    if !surface.removals.any() {
+        return false;
+    }
+    let (kind, number, dying) = {
+        let s = view.state();
+        if s.live.is_none() && surface.removals.clear_around(view) {
+            return false;
         }
-        parent = p.parent_view();
+        (s.kind, s.leaves_with.get(), animates_out(&s))
+    };
+    if dying {
+        return view.has_parent();
+    }
+    if number == GONE || matches!(kind, ViewKind::Modal | ViewKind::HeaderItem) {
+        return false;
+    }
+    let Some(root) = surface.removals.around(view) else {
+        return false;
+    };
+    if view.parent_view().is_some_and(|p| mounted(&p)) {
+        surface.removals.leave(&root, view);
+    }
+    true
+}
+
+/// Whether `view`'s own removal animates.
+fn dying(view: &NshView) -> bool {
+    animates_out(&view.state())
+}
+
+/// [`dying`], of the view with `state`.
+#[inline]
+fn animates_out(state: &ViewState) -> bool {
+    (state.live.as_ref()).is_some_and(|l| l.dying() && l.ticking())
+}
+
+/// The removals that animate, and what is in the tree only until one ends.
+#[derive(Default)]
+pub(crate) struct Removals {
+    /// How many views' removals animate, and one more while a batch has
+    /// [`Self::gone`]. The frame callback of each holds its view until it
+    /// ends.
+    running: Cell<usize>,
+    /// What the app took out of a view that animates out, or deleted in it,
+    /// and that still shows there, by that view ([`key`]). The app may put
+    /// the view back, or one around it: these are not in it then.
+    ///
+    /// With them, a number that each has in [`ViewState::leaves_with`]. A view
+    /// with another one there counts no more: the app put it in the tree
+    /// again.
+    ///
+    /// [`ViewState::leaves_with`]: crate::view::ViewState::leaves_with
+    left: RefCell<Left>,
+    /// The last of these numbers.
+    last: Cell<u32>,
+    /// Of these, the ones the batch being applied brings back or moves with
+    /// the view around them. They are taken out at its end: the batch often
+    /// puts them back too. Each has [`GONE`].
+    gone: RefCell<Vec<NshView>>,
+    /// Whether [`Self::running`] counts [`Self::gone`].
+    batch: Cell<bool>,
+    /// The number of a view that does not animate out, nor does one around it:
+    /// what is deleted in it need not look further up. The views around it
+    /// have it too, or one of those above. It is another one, with [`CLEAR`],
+    /// as soon as that may have changed for any of them.
+    clear: Cell<u32>,
+    /// A view with that number, the one what was deleted last is in: most
+    /// views are deleted next to each other.
+    clear_parent: RefCell<Option<NshView>>,
+    /// How many views were looked at for one that animates out.
+    #[cfg(test)]
+    pub(crate) looked: Cell<usize>,
+}
+
+/// [`Removals::left`]. The one used last is not in the map: most views leave
+/// with the same one as the view before.
+#[derive(Default)]
+struct Left {
+    last: Option<(usize, (u32, Vec<NshView>))>,
+    others: FxHashMap<usize, (u32, Vec<NshView>)>,
+}
+
+impl Left {
+    fn is_empty(&self) -> bool {
+        self.last.is_none() && self.others.is_empty()
+    }
+
+    fn number(&self, key: usize) -> Option<u32> {
+        match &self.last {
+            Some((k, (number, _))) if *k == key => Some(*number),
+            _ => self.others.get(&key).map(|(number, _)| *number),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, key: usize) -> Option<(u32, Vec<NshView>)> {
+        if self.last.as_ref().is_some_and(|(k, _)| *k == key) {
+            return self.last.take().map(|(_, list)| list);
+        }
+        if self.others.is_empty() {
+            return None;
+        }
+        self.others.remove(&key)
+    }
+
+    #[inline]
+    fn list(&mut self, key: usize, number: impl FnOnce() -> u32) -> &mut (u32, Vec<NshView>) {
+        if self.last.as_ref().is_none_or(|(k, _)| *k != key) {
+            self.switch(key, number);
+        }
+        &mut self.last.as_mut().expect("just set").1
+    }
+
+    #[inline(never)]
+    fn switch(&mut self, key: usize, number: impl FnOnce() -> u32) {
+        let list = self.others.remove(&key);
+        let list = list.unwrap_or_else(|| (number(), Vec::new()));
+        if let Some((k, list)) = self.last.replace((key, list)) {
+            self.others.insert(k, list);
+        }
+    }
+}
+
+/// The number of the views in [`Removals::gone`].
+const GONE: u32 = 1;
+
+/// In each number of [`Removals::clear`], and in no other.
+const CLEAR: u32 = 1 << 31;
+
+impl Removals {
+    /// Whether the removal of a view animates.
+    #[inline]
+    pub(crate) fn any(&self) -> bool {
+        self.running.get() != 0
+    }
+
+    /// The surface's views and frame callbacks are gone.
+    pub(crate) fn clear(&self) {
+        self.running.set(0);
+        self.left.take();
+        self.gone.take();
+        self.batch.set(false);
+        drop(self.clear_parent.take());
+    }
+
+    fn started(&self) {
+        self.running.set(self.running.get() + 1);
+        self.look_again();
+    }
+
+    /// A view may be in one that animates out from now on.
+    fn look_again(&self) {
+        self.clear.set(self.clear.get().wrapping_add(1) | CLEAR);
+        drop(self.clear_parent.take());
+    }
+
+    /// `view` is about to go elsewhere, with what is in it.
+    fn look_again_in(&self, view: &NshView) {
+        let number = view.state().leaves_with.get();
+        if number == self.clear.get() {
+            self.look_again();
+        }
+    }
+
+    /// The app has `view` where it is, or takes it out.
+    fn stays(&self, view: &NshView) {
+        let number = &view.state().leaves_with;
+        if leaves(number.get()) {
+            // What is in it may be clear: it has no number to tell so.
+            self.look_again();
+            number.set(0);
+        }
+    }
+
+    /// Whether `view` is in [`Self::clear_parent`].
+    #[inline]
+    fn clear_around(&self, view: &NshView) -> bool {
+        let clear = (self.clear_parent.borrow().as_ref()).is_some_and(|p| view.is_in(p));
+        #[cfg(test)]
+        assert!(
+            !clear || walked_to_dying(view).is_none(),
+            "it remembers what is no more"
+        );
+        clear
+    }
+
+    /// [`dying_ancestor`], which it remembers when there is none.
+    fn around(&self, view: &NshView) -> Option<NshView> {
+        if view.state().leaves_with.get() == GONE {
+            return None;
+        }
+        let clear = self.clear.get();
+        let mut steps = 0;
+        let found = view.find_around(|s| {
+            steps += 1;
+            let number = &s.leaves_with;
+            if number.get() == clear {
+                return ControlFlow::Break(false);
+            }
+            let next = stops(s);
+            if next.is_continue() && !leaves(number.get()) {
+                number.set(clear);
+            }
+            next
+        });
+        #[cfg(test)]
+        {
+            self.looked.set(self.looked.get() + steps);
+            assert!(
+                found == walked_to_dying(view),
+                "it remembers what is no more"
+            );
+        }
+        if found.is_some() {
+            // Those on the way are not clear.
+            view.find_around(|s| {
+                if s.leaves_with.get() == clear {
+                    s.leaves_with.set(0);
+                }
+                stops(s)
+            });
+        } else {
+            if steps == 1 || self.clear_parent.borrow().is_none() {
+                let parent = (view.parent_view()).filter(|p| p.state().leaves_with.get() == clear);
+                drop(self.clear_parent.replace(parent));
+            }
+        }
+        found
+    }
+
+    /// `view` stays in `root`, which animates out, until that ends.
+    fn leave(&self, root: &NshView, view: &NshView) {
+        let mut left = self.left.borrow_mut();
+        let (number, views) = left.list(key(root), || {
+            let number = (self.last.get() + 1) & !CLEAR;
+            self.last.set(number.max(GONE + 1));
+            self.last.get()
+        });
+        view.state().leaves_with.set(*number);
+        views.push(view.clone());
+    }
+
+    /// The removal of `view` animates no more: what stayed in it.
+    fn stop(&self, view: &NshView) -> Vec<NshView> {
+        self.running.set(self.running.get().saturating_sub(1));
+        let Some((number, mut views)) = self.left.borrow_mut().remove(key(view)) else {
+            return Vec::new();
+        };
+        views.retain(|v| v.state().leaves_with.get() == number);
+        views
+    }
+
+    /// `view` leaves with `root` instead of by its own animation, and so does
+    /// what stayed in it.
+    fn hand_over(&self, view: &NshView, root: &NshView) {
+        for inner in self.stop(view) {
+            self.leave(root, &inner);
+        }
+        self.leave(root, view);
+    }
+
+    /// `views` are taken out at the end of the batch.
+    fn take_out_later(&self, mut views: Vec<NshView>) {
+        if views.is_empty() {
+            return;
+        }
+        for view in &views {
+            view.state().leaves_with.set(GONE);
+        }
+        self.gone.borrow_mut().append(&mut views);
+        if !self.batch.replace(true) {
+            self.running.set(self.running.get() + 1);
+        }
+    }
+}
+
+/// Whether the way up ends at the view with `state`: true if it animates out.
+fn stops(state: &ViewState) -> ControlFlow<bool> {
+    if animates_out(state) {
+        ControlFlow::Break(true)
+    } else if state.leaves_with.get() == GONE {
+        ControlFlow::Break(false)
+    } else {
+        ControlFlow::Continue(())
+    }
+}
+
+/// Whether a view with `number` is, or was, to leave with another.
+fn leaves(number: u32) -> bool {
+    number != 0 && number & CLEAR == 0
+}
+
+/// What tells `view` from the others while it lives.
+fn key(view: &NshView) -> usize {
+    view.ptr_id()
+}
+
+/// The removal of `view` ended: what the app took out of it since goes too,
+/// as the app may still have it.
+fn ended(surface: &Rc<Surface>, view: &NshView) {
+    let views = surface.removals.stop(view);
+    if !views.is_empty() {
+        take_out(surface, views, |view| {
+            // Borrowed only while a batch is applied, which never ticks.
+            (surface.mounter.try_borrow())
+                .map_or(true, |m| m.views.get(view.id()).as_ref() == Some(view))
+        });
+    }
+}
+
+/// `view` is about to go into `parent`, or out of the tree at once. Out of a
+/// view that animates out, it goes without what stayed in it there.
+#[inline]
+pub(crate) fn moving(surface: &Surface, view: &NshView, parent: Option<&NshView>) {
+    let removals = &surface.removals;
+    if removals.any()
+        && (parent.is_none()
+            || view.state().leaves_with.get() != 0
+            || !removals.left.borrow().is_empty())
+    {
+        moving_meanwhile(removals, view, parent);
+    }
+}
+
+/// [`moving`] while a removal animates. Most views are in none that does.
+#[inline(never)]
+fn moving_meanwhile(removals: &Removals, view: &NshView, parent: Option<&NshView>) {
+    if view.state().leaves_with.get() != 0 {
+        if parent.is_some_and(|p| !view.is_in(p)) {
+            removals.look_again_in(view);
+        }
+        removals.stays(view);
+    }
+    if let Some(parent) = parent
+        && (removals.left.borrow().is_empty() || view.is_in(parent))
+    {
+        return;
+    }
+    if let Some(root) = removals.around(view) {
+        move_out(removals, view, parent, root);
+    }
+}
+
+/// `view` is removed by a batch without an animation: [`removing`], and if it
+/// does not animate out, [`moving`]. They look at the same things.
+#[inline]
+pub(crate) fn taken_out(surface: &Surface, view: &NshView) -> bool {
+    let removals = &surface.removals;
+    removals.any()
+        && !(view.state().live.is_none() && removals.clear_around(view))
+        && taken_out_meanwhile(removals, view)
+}
+
+#[inline(never)]
+fn taken_out_meanwhile(removals: &Removals, view: &NshView) -> bool {
+    if !view.has_parent() {
+        return false;
+    }
+    if dying(view) {
+        return true;
+    }
+    // A number it has is cleared when the app puts it back.
+    if let Some(root) = removals.around(view) {
+        move_out(removals, view, None, root);
     }
     false
+}
+
+/// `view` moves out of `root`, which animates out, unless `parent` is in it.
+#[inline(never)]
+fn move_out(removals: &Removals, view: &NshView, parent: Option<&NshView>, root: NshView) {
+    // Every view it moves out of: one that began to animate in this batch may
+    // still be in another that does.
+    let mut numbers = Vec::new();
+    let mut next = Some(root);
+    while let Some(root) = next.filter(|root| !parent.is_some_and(|p| within(p, root))) {
+        numbers.extend(removals.left.borrow().number(key(&root)));
+        next = dying_ancestor(&root);
+    }
+    let mut gone = Vec::new();
+    if !numbers.is_empty() {
+        leaving_with(&numbers, view, &mut gone);
+    }
+    if parent.is_none() {
+        // A run of removals takes its views out together, at its end: until
+        // then, what is deleted in this one finds the way up through it.
+        gone.push(view.clone());
+    }
+    removals.take_out_later(gone);
+}
+
+/// Adds to `views` those in `view` that have one of `numbers`. It looks at
+/// what is in `view`, not at all that leaves: many views may move one after
+/// another.
+fn leaving_with(numbers: &[u32], view: &NshView, views: &mut Vec<NshView>) {
+    view.with_children(|children| {
+        for child in children {
+            if numbers.contains(&child.state().leaves_with.get()) {
+                views.push(child.clone());
+            }
+            leaving_with(numbers, child, views);
+        }
+    });
+}
+
+/// The batch is applied: what is not in the views it brought back or moved
+/// is taken out of them. `mounted`: whether the app still has a view.
+#[inline]
+pub(crate) fn end_batch(surface: &Rc<Surface>, mounted: impl Fn(&NshView) -> bool) {
+    if surface.removals.any() {
+        surface.removals.look_again();
+    } else {
+        // The last removal ended in this batch: nothing else lets go of it.
+        drop(surface.removals.clear_parent.take());
+    }
+    if surface.removals.batch.replace(false) {
+        let removals = &surface.removals;
+        removals
+            .running
+            .set(removals.running.get().saturating_sub(1));
+        let mut views = removals.gone.take();
+        views.retain(|v| v.state().leaves_with.get() == GONE);
+        take_out(surface, views, mounted);
+    }
+}
+
+/// Takes `views` out of the views they stayed in. Those in a view the app
+/// deleted too go with that one.
+fn take_out(surface: &Rc<Surface>, mut views: Vec<NshView>, mounted: impl Fn(&NshView) -> bool) {
+    for view in &views {
+        view.state().leaves_with.set(0);
+    }
+    // Siblings in one pass, as a batch takes them out.
+    views.sort_by_cached_key(|v| v.parent_view().map(|p| key(&p)));
+    for views in views.chunk_by(|a, b| a.parent_view() == b.parent_view()) {
+        let Some(parent) = views[0].parent_view().filter(|p| mounted(p)) else {
+            continue;
+        };
+        // A departing screen or modal keeps its views (navigation.rs).
+        let views: Vec<_> = (views.iter())
+            .filter(|v| !crate::navigation::defer_detach(surface, v))
+            .cloned()
+            .collect();
+        parent.unparent_children(&views);
+        if parent.kind() == ViewKind::Stack {
+            crate::navigation::stack_changed(surface, &parent, None);
+        }
+    }
+}
+
+/// Whether a view around `view` animates out: it leaves with that one then.
+#[inline(never)]
+fn leaves_with_outer(surface: &Surface, view: &NshView) -> bool {
+    let Some(outer) = dying_ancestor(view) else {
+        return false;
+    };
+    surface.removals.hand_over(view, &outer);
+    true
+}
+
+/// Whether `view` is `outer` or in it.
+fn within(view: &NshView, outer: &NshView) -> bool {
+    let mut next = Some(view.clone());
+    while let Some(v) = next {
+        if v == *outer {
+            return true;
+        }
+        next = v.parent_view();
+    }
+    false
+}
+
+/// The nearest view around `view` whose removal animates, unless one on the
+/// way leaves at the end of the batch ([`GONE`]).
+fn dying_ancestor(view: &NshView) -> Option<NshView> {
+    if view.state().leaves_with.get() == GONE {
+        return None;
+    }
+    let found = view.find_around(stops);
+    #[cfg(test)]
+    assert!(found == walked_to_dying(view), "the way up is another");
+    found
+}
+
+/// What [`dying_ancestor`] must find, each step with a reference of its own:
+/// what the look-ups are compared with takes no part of their way.
+#[cfg(test)]
+fn walked_to_dying(view: &NshView) -> Option<NshView> {
+    let mut next = view.clone();
+    while next.state().leaves_with.get() != GONE {
+        next = next.parent_view()?;
+        if dying(&next) {
+            return Some(next);
+        }
+    }
+    None
 }
 
 /// One frame of `view`'s animations at `now` (ms): what it has left, its
@@ -269,8 +791,23 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
             .ok()
             .is_none_or(|m| m.views.get(id).as_ref() == Some(view));
         if !registered || view.parent_view().is_none() {
-            if let Some(live) = view.state_mut().live.as_deref_mut() {
+            let dying = view.state_mut().live.as_deref_mut().is_some_and(|live| {
                 live.set_ticking(false);
+                let dying = live.dying();
+                if dying && registered {
+                    // It is over: what changes the view out there does not
+                    // start it again.
+                    live.revive();
+                }
+                dying
+            });
+            if dying {
+                ended(surface, view);
+            }
+            if !registered && dying {
+                // Nothing steps its removal any more: it must not be there
+                // should the view it is in come back.
+                view.unparent();
             }
             return Next::Done;
         }
@@ -279,16 +816,21 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
     // instead of fading on its own (deletions arrive in any order, so this
     // is decided once the batch is applied).
     let starting_out = view.state().live.as_ref().is_some_and(|l| l.leaving());
-    let inherited = starting_out && ancestor_dying(view);
+    let inherited = starting_out && leaves_with_outer(surface, view);
 
     let (step, deadline) = {
-        let mut s = view.state_mut();
-        let s = &mut *s;
+        let mut guard = view.state_mut();
+        let s = &mut *guard;
         let Some(mut live) = s.live.take() else {
             return Next::Done;
         };
         if inherited {
             live.leave_with_ancestor();
+            if live.idle() {
+                drop(guard);
+                view.moved();
+                return Next::Done;
+            }
         }
         // Finishing clears `ticking`: returning done drops the frame
         // client.
@@ -301,6 +843,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
     };
 
     if step.removed {
+        ended(surface, view);
         // Taken out as an immediate removal would be (the mounter is
         // borrowed only while a batch is applied, which never ticks).
         match surface.mounter.try_borrow() {
@@ -320,7 +863,10 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::geometry::{Percentage, deg};
+    use nsh_core::{
+        MountItem, NodeId,
+        geometry::{Percentage, deg},
+    };
 
     use super::*;
 
@@ -343,5 +889,1115 @@ mod tests {
         let (x, y) = apply_extra(spin, Mat4::new(), 10.0).map(1.0, 0.0).unwrap();
         assert!(close(x, 0.0) && close(y, 1.0), "{x} {y}");
         assert_eq!(apply_extra(Extra::NONE, Mat4::new(), 10.0), Mat4::new());
+    }
+    fn surface() -> Rc<Surface> {
+        Surface::new(nsh_engine::Environment::default())
+    }
+
+    fn batch(surface: &Rc<Surface>, items: &[MountItem]) {
+        let mut mounter = surface.mounter.borrow_mut();
+        for item in items {
+            mounter.apply(surface, item);
+        }
+        mounter.end_batch(surface);
+    }
+
+    fn step(surface: &Rc<Surface>, view: &NshView, now: f64) {
+        let _ = tick(surface, view, now);
+    }
+
+    /// A panel (10) with a card (11) holding a dot (12), under the root.
+    fn panel_to_remove(surface: &Rc<Surface>) -> [NshView; 3] {
+        let mut items = Vec::new();
+        for (id, parent) in [(10, nsh_core::ROOT_ID), (11, 10), (12, 11)] {
+            items.extend([
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id,
+                    frame: crate::geom::rect(0.0, 0.0, 20.0, 20.0),
+                },
+            ]);
+        }
+        batch(surface, &items);
+        [10, 11, 12].map(|id| surface.view(id).expect("the view"))
+    }
+
+    fn fade_out(surface: &Rc<Surface>, id: NodeId) {
+        let delete = Some(nsh_core::LayoutTransition::new(
+            nsh_core::LayoutCurve::Linear,
+            100.0,
+        ));
+        let fade = LayoutAnimation {
+            delete,
+            ..Default::default()
+        };
+        batch(
+            surface,
+            &[MountItem::LayoutAnimation(fade), MountItem::Remove { id }],
+        );
+    }
+
+    fn delete(surface: &Rc<Surface>, ids: &[NodeId]) {
+        let items: Vec<_> = ids.iter().map(|&id| MountItem::Delete { id }).collect();
+        batch(surface, &items);
+    }
+
+    fn opacity(view: &NshView) -> f32 {
+        view.state().live.as_ref().map_or(1.0, |l| l.opacity())
+    }
+
+    fn has_parent(view: &NshView) -> bool {
+        view.parent_view().is_some()
+    }
+
+    /// JS lets go of a removed subtree when it is collected, in a batch after
+    /// the one that configured the removal's animation: what is in the subtree
+    /// stays in it until the animation ends, in whatever order the views are
+    /// deleted, and then goes with it.
+    #[test]
+    fn a_subtree_deleted_while_its_removal_animates_fades_to_the_end() {
+        let orders: [&[&[NodeId]]; 5] = [
+            &[&[10, 11, 12]],
+            &[&[12, 11, 10]],
+            &[&[11, 10, 12]],
+            &[&[10], &[11], &[12]],
+            &[&[12], &[11], &[10]],
+        ];
+        for order in orders {
+            let surface = surface();
+            let [panel, card, dot] = panel_to_remove(&surface);
+            fade_out(&surface, 10);
+            step(&surface, &panel, 0.0);
+            step(&surface, &panel, 40.0);
+            let faded = opacity(&panel);
+            assert!(faded > 0.3 && faded < 1.0, "{order:?}: {faded}");
+            for ids in order {
+                delete(&surface, ids);
+                assert!(has_parent(&panel), "{order:?}: the panel left early");
+                assert!(has_parent(&card), "{order:?}: the card left the panel");
+                assert!(has_parent(&dot), "{order:?}: the dot left the card");
+                assert_eq!(opacity(&panel), faded, "{order:?}");
+            }
+            step(&surface, &panel, 80.0);
+            assert!(opacity(&panel) < faded, "{order:?}: the fade stopped");
+            step(&surface, &panel, 200.0);
+            assert!(!has_parent(&panel), "{order:?}: the panel never left");
+            assert!(!surface.removals.any(), "{order:?}");
+        }
+    }
+
+    /// Motion reduced meanwhile does not cut the removal short; a view put
+    /// back before it ends is deleted at once.
+    #[test]
+    fn a_late_deletion_follows_what_became_of_the_removal() {
+        let surface = surface();
+        let [panel, ..] = panel_to_remove(&surface);
+        fade_out(&surface, 10);
+        step(&surface, &panel, 0.0);
+        let mut reduced = surface.environment.get();
+        reduced.reduce_motion = true;
+        surface.environment.set(reduced);
+        delete(&surface, &[10, 11, 12]);
+        assert!(has_parent(&panel));
+        step(&surface, &panel, 200.0);
+        assert!(!has_parent(&panel));
+
+        let surface = self::surface();
+        let [panel, ..] = panel_to_remove(&surface);
+        fade_out(&surface, 10);
+        step(&surface, &panel, 0.0);
+        batch(
+            &surface,
+            &[MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 10,
+                before: None,
+            }],
+        );
+        delete(&surface, &[10, 11, 12]);
+        assert!(!has_parent(&panel));
+    }
+
+    /// A deleted card fades in a panel that leaves at once: it is not there
+    /// when the panel comes back.
+    #[test]
+    fn a_dying_view_does_not_come_back_with_the_view_around_it() {
+        let surface = surface();
+        let [panel, card, _] = panel_to_remove(&surface);
+        fade_out(&surface, 11);
+        step(&surface, &card, 0.0);
+        delete(&surface, &[11, 12]);
+        assert!(has_parent(&card));
+        batch(&surface, &[MountItem::Remove { id: 10 }]);
+        assert!(!has_parent(&panel));
+        step(&surface, &card, 50.0);
+        step(&surface, &card, 200.0);
+        batch(
+            &surface,
+            &[MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 10,
+                before: None,
+            }],
+        );
+        assert!(has_parent(&panel));
+        assert!(!has_parent(&card));
+    }
+
+    /// What is deleted in a view that animates out is not in it when the app
+    /// puts that view back: after the animation, halfway, when both were
+    /// animating out, and when the same batch deleted it.
+    #[test]
+    fn a_view_put_back_does_not_show_what_was_deleted_in_it() {
+        for (both, same_batch, halfway) in [
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+            (true, true, true),
+            (false, false, false),
+            (false, false, true),
+        ] {
+            let case = format!("both {both}, same batch {same_batch}, halfway {halfway}");
+            let surface = self::surface();
+            #[allow(unused_variables)]
+            let [panel, card, dot] = panel_to_remove(&surface);
+            let mut items = vec![MountItem::LayoutAnimation(LayoutAnimation {
+                delete: Some(nsh_core::LayoutTransition::new(
+                    nsh_core::LayoutCurve::Linear,
+                    100.0,
+                )),
+                ..Default::default()
+            })];
+            if both {
+                items.push(MountItem::Remove { id: 11 });
+            }
+            items.push(MountItem::Remove { id: 10 });
+            if same_batch {
+                items.extend([11, 12].map(|id| MountItem::Delete { id }));
+            }
+            batch(&surface, &items);
+            for view in [&panel, &card, &dot] {
+                step(&surface, view, 0.0);
+            }
+            if !same_batch {
+                batch(&surface, &[11, 12].map(|id| MountItem::Delete { id }));
+                assert!(has_parent(&card), "{case}: the card left early");
+            }
+            if !halfway {
+                for view in [&panel, &card, &dot] {
+                    step(&surface, view, 200.0);
+                }
+                assert!(!has_parent(&panel), "{case}");
+            }
+            batch(
+                &surface,
+                &[MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: 10,
+                    before: None,
+                }],
+            );
+            assert!(has_parent(&panel), "{case}");
+            assert!(!has_parent(&card), "{case}: the deleted card is back");
+        }
+    }
+
+    /// So is a view the app took out with the one around it and still has:
+    /// it is in there again only once the app puts it back, and then stays.
+    #[test]
+    fn a_view_taken_out_with_the_one_around_it_comes_back_by_itself() {
+        let insert = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        for back_first in [false, true] {
+            let surface = self::surface();
+            let [panel, card, _] = panel_to_remove(&surface);
+            let fade = LayoutAnimation {
+                delete: Some(nsh_core::LayoutTransition::new(
+                    nsh_core::LayoutCurve::Linear,
+                    100.0,
+                )),
+                ..Default::default()
+            };
+            let removes = [11, 10].map(|id| MountItem::Remove { id });
+            batch(
+                &surface,
+                &[&[MountItem::LayoutAnimation(fade)][..], &removes].concat(),
+            );
+            for view in [&panel, &card] {
+                step(&surface, view, 0.0);
+            }
+            if back_first {
+                batch(&surface, &[insert(10, 11)]);
+                batch(&surface, &[insert(nsh_core::ROOT_ID, 10)]);
+            } else {
+                batch(&surface, &[insert(nsh_core::ROOT_ID, 10)]);
+                assert!(!has_parent(&card), "the card is back");
+                batch(&surface, &[insert(10, 11)]);
+            }
+            for view in [&panel, &card] {
+                step(&surface, view, 200.0);
+            }
+            assert!(
+                has_parent(&panel) && has_parent(&card),
+                "back first: {back_first}"
+            );
+        }
+    }
+
+    /// A view taken out of one that animates out, put back, and taken out of
+    /// another that does, goes with the other, not when the first ends.
+    #[test]
+    fn a_view_taken_out_twice_goes_with_the_second() {
+        let surface = self::surface();
+        let [panel, card, _] = panel_to_remove(&surface);
+        let insert = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let create = vec![
+            MountItem::Create {
+                id: 20,
+                kind: ViewKind::View,
+            },
+            insert(nsh_core::ROOT_ID, 20),
+        ];
+        let fade = |ids: Vec<NodeId>, ms| {
+            let delete = Some(nsh_core::LayoutTransition::new(
+                nsh_core::LayoutCurve::Linear,
+                ms,
+            ));
+            let fade = LayoutAnimation {
+                delete,
+                ..Default::default()
+            };
+            let removes = ids.into_iter().map(|id| MountItem::Remove { id });
+            [MountItem::LayoutAnimation(fade)]
+                .into_iter()
+                .chain(removes)
+                .collect::<Vec<_>>()
+        };
+        batch(&surface, &create);
+        let other = surface.view(20).expect("the other");
+        batch(&surface, &fade(vec![11, 10], 100.0));
+        step(&surface, &card, 0.0);
+        step(&surface, &panel, 0.0);
+        batch(&surface, &[insert(20, 11)]);
+        batch(&surface, &fade(vec![11, 20], 1000.0));
+        for view in [&panel, &card, &other] {
+            step(&surface, view, 10.0);
+        }
+        assert!(has_parent(&panel) && has_parent(&card));
+        for view in [&panel, &card, &other] {
+            step(&surface, view, 200.0);
+        }
+        assert!(!has_parent(&panel));
+        assert!(has_parent(&card), "it went with the first");
+        batch(&surface, &[insert(nsh_core::ROOT_ID, 20)]);
+        assert!(!has_parent(&card), "it stayed in the second");
+    }
+
+    /// So it is when the view between the two moves out of the one that
+    /// animates, and nothing is remembered once the outer view is deleted.
+    #[test]
+    fn what_was_deleted_in_a_view_does_not_move_on_with_it() {
+        let surface = self::surface();
+        #[allow(unused_variables)]
+        let [panel, card, dot] = panel_to_remove(&surface);
+        batch(
+            &surface,
+            &[
+                MountItem::LayoutAnimation(LayoutAnimation {
+                    delete: Some(nsh_core::LayoutTransition::new(
+                        nsh_core::LayoutCurve::Linear,
+                        100.0,
+                    )),
+                    ..Default::default()
+                }),
+                MountItem::Remove { id: 10 },
+            ],
+        );
+        for view in [&panel, &card, &dot] {
+            step(&surface, view, 0.0);
+        }
+        batch(&surface, &[MountItem::Delete { id: 12 }]);
+        assert!(has_parent(&dot));
+        batch(
+            &surface,
+            &[
+                MountItem::Remove { id: 11 },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: 11,
+                    before: None,
+                },
+            ],
+        );
+        assert!(has_parent(&card) && !has_parent(&dot));
+
+        let surface = self::surface();
+        #[allow(unused_variables)]
+        let [panel, card, dot] = panel_to_remove(&surface);
+        batch(
+            &surface,
+            &[
+                MountItem::LayoutAnimation(LayoutAnimation {
+                    delete: Some(nsh_core::LayoutTransition::new(
+                        nsh_core::LayoutCurve::Linear,
+                        100.0,
+                    )),
+                    ..Default::default()
+                }),
+                MountItem::Remove { id: 10 },
+            ],
+        );
+        for view in [&panel, &card, &dot] {
+            step(&surface, view, 0.0);
+        }
+        batch(&surface, &[MountItem::Delete { id: 12 }]);
+        batch(&surface, &[11, 10].map(|id| MountItem::Delete { id }));
+        assert!(has_parent(&card) && has_parent(&dot) && has_parent(&panel));
+    }
+
+    /// Nor when the batch that moves the view starts the animation of that
+    /// view, or of the one around it, which has not run a frame yet.
+    #[test]
+    fn what_was_deleted_in_a_view_does_not_move_on_as_it_is_removed_again() {
+        for removed in [11, 12] {
+            let surface = self::surface();
+            let [panel, _, dot] = panel_to_remove(&surface);
+            let insert = |parent, child| MountItem::Insert {
+                parent,
+                child,
+                before: None,
+            };
+            let fade = || {
+                let delete = Some(nsh_core::LayoutTransition::new(
+                    nsh_core::LayoutCurve::Linear,
+                    100.0,
+                ));
+                MountItem::LayoutAnimation(LayoutAnimation {
+                    delete,
+                    ..Default::default()
+                })
+            };
+            batch(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 13,
+                        kind: ViewKind::View,
+                    },
+                    insert(12, 13),
+                ],
+            );
+            let speck = surface.view(13).expect("the speck");
+            batch(&surface, &[fade(), MountItem::Remove { id: 10 }]);
+            step(&surface, &panel, 0.0);
+            batch(&surface, &[MountItem::Delete { id: 13 }]);
+            assert!(has_parent(&speck));
+            batch(
+                &surface,
+                &[
+                    fade(),
+                    MountItem::Remove { id: removed },
+                    insert(nsh_core::ROOT_ID, 12),
+                ],
+            );
+            assert!(has_parent(&dot) && !has_parent(&speck), "{removed}");
+        }
+    }
+
+    /// Nor does what is deleted in a view that is out of the tree already, and
+    /// back in it by the end of the batch.
+    #[test]
+    fn what_is_deleted_in_a_view_being_moved_does_not_stay_in_it() {
+        let surface = self::surface();
+        let [panel, card, dot] = panel_to_remove(&surface);
+        let delete = Some(nsh_core::LayoutTransition::new(
+            nsh_core::LayoutCurve::Linear,
+            100.0,
+        ));
+        let fade = LayoutAnimation {
+            delete,
+            ..Default::default()
+        };
+        batch(
+            &surface,
+            &[
+                MountItem::LayoutAnimation(fade),
+                MountItem::Remove { id: 10 },
+            ],
+        );
+        step(&surface, &panel, 0.0);
+        batch(
+            &surface,
+            &[
+                MountItem::Remove { id: 11 },
+                MountItem::Delete { id: 12 },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: 11,
+                    before: None,
+                },
+            ],
+        );
+        assert!(has_parent(&card) && !has_parent(&dot));
+    }
+
+    /// While a view animates out, one deleted elsewhere is not looked up
+    /// through every view around it: its siblings, and what is in them, share
+    /// what the first found.
+    #[test]
+    fn deletions_elsewhere_do_not_each_look_up_the_tree() {
+        const ROWS: NodeId = 200;
+        const DEPTH: NodeId = 30;
+        for order in ["cells first", "rows first", "put again"] {
+            let surface = self::surface();
+            let [panel, ..] = panel_to_remove(&surface);
+            let put = |id, parent| {
+                let create = MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                };
+                let insert = MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                };
+                [create, insert]
+            };
+            let list = 100 + DEPTH - 1;
+            let mut items: Vec<_> = put(100, nsh_core::ROOT_ID).into();
+            items.extend((101..=list).flat_map(|id| put(id, id - 1)));
+            for row in 0..ROWS {
+                items.extend(put(1000 + row, list));
+                items.extend(put(2000 + row, 1000 + row));
+            }
+            batch(&surface, &items);
+            fade_out(&surface, 10);
+            let before = surface.removals.looked.get();
+            // New rows come in between, as when a list is replaced, or the rows
+            // are put again where they are, as when it is sorted.
+            let items = (0..ROWS).flat_map(|row| {
+                let [row, cell] = [1000 + row, 2000 + row];
+                let delete = |id| MountItem::Delete { id };
+                if order == "put again" {
+                    let [_, insert] = put(row, list);
+                    return vec![delete(cell), insert];
+                }
+                let [create, insert] = put(row + 2000, list);
+                let mut ids = [cell, row];
+                if order == "rows first" {
+                    ids.reverse();
+                }
+                let [first, second] = ids.map(delete);
+                vec![create, insert, first, second]
+            });
+            batch(&surface, &items.collect::<Vec<_>>());
+            let looked = surface.removals.looked.get() - before;
+            assert!(
+                looked > 0 && looked <= (2 * ROWS + DEPTH + 2) as usize,
+                "{order}: {looked}"
+            );
+            assert!(has_parent(&panel));
+        }
+    }
+
+    /// Two views that animate out side by side each keep what was deleted in
+    /// them, in whatever turn and over several batches.
+    #[test]
+    fn views_that_animate_out_side_by_side_keep_their_own() {
+        let surface = self::surface();
+        let put = |id, parent| {
+            let create = MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            };
+            let insert = MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            };
+            [create, insert]
+        };
+        // Panels 10 and 20, each with a card holding four dots.
+        let mut items = Vec::new();
+        for panel in [10, 20] {
+            items.extend(put(panel, nsh_core::ROOT_ID));
+            items.extend(put(panel + 1, panel));
+            for dot in 2..6 {
+                items.extend(put(panel + dot, panel + 1));
+            }
+        }
+        batch(&surface, &items);
+        let dots = [10, 20]
+            .map(|panel| [2, 3, 4, 5].map(|dot| surface.view(panel + dot).expect("the view")));
+        let other = surface.view(20).expect("the view");
+        fade_out(&surface, 10);
+        fade_out(&surface, 20);
+        delete(&surface, &[12, 22, 13, 23]);
+        delete(&surface, &[14]);
+        delete(&surface, &[24, 25, 15]);
+        assert!(dots.iter().flatten().all(has_parent));
+        // The first is put back: what was deleted in it goes, and no other.
+        let [_, insert] = put(10, nsh_core::ROOT_ID);
+        batch(&surface, &[insert]);
+        assert!(!dots[0].iter().any(has_parent));
+        assert!(dots[1].iter().all(has_parent));
+        for now in [0.0, 200.0] {
+            step(&surface, &other, now);
+        }
+        assert!(!has_parent(&other) && !dots[1].iter().any(has_parent));
+        assert!(surface.removals.left.borrow().is_empty() && !surface.removals.any());
+    }
+
+    /// Nothing of a removal that ended is left for a view made later, which may
+    /// have its id and its place in memory.
+    #[test]
+    fn a_removal_leaves_nothing_to_a_view_made_after_it() {
+        let surface = self::surface();
+        for round in 0..20 {
+            let [panel, card, dot] = panel_to_remove(&surface);
+            fade_out(&surface, 10);
+            if round % 2 == 0 {
+                delete(&surface, &[12]);
+            }
+            // Put back, only what was deleted in this one is not in it.
+            let back = MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 10,
+                before: None,
+            };
+            batch(&surface, &[back]);
+            assert_eq!(has_parent(&dot), round % 2 != 0, "{round}");
+            fade_out(&surface, 10);
+            delete(&surface, &[10, 11]);
+            if round % 2 != 0 {
+                delete(&surface, &[12]);
+            }
+            assert!(has_parent(&card), "{round}");
+            for now in [0.0, 200.0] {
+                step(&surface, &panel, now);
+            }
+            assert!(!has_parent(&panel), "{round}");
+            assert!(surface.removals.left.borrow().is_empty(), "{round}");
+            assert!(surface.removals.clear_parent.borrow().is_none());
+        }
+    }
+
+    /// The view that was deleted from last may be in one that animates out when
+    /// the next is deleted from it: it moved, also to another tree, as that of
+    /// another window is, or a removal began.
+    #[test]
+    fn the_view_deleted_from_last_is_looked_at_again() {
+        for case in 0..4 {
+            let surface = self::surface();
+            panel_to_remove(&surface);
+            let put = |id, parent| {
+                let create = MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                };
+                let insert = MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                };
+                [create, insert]
+            };
+            // The root of 20 is another one in the last case.
+            let mut items = vec![MountItem::Create {
+                id: 30,
+                kind: ViewKind::View,
+            }];
+            let outer = if case == 3 { 30 } else { nsh_core::ROOT_ID };
+            for (id, parent) in [(20, outer), (21, 11), (22, 11), (23, 11)] {
+                items.extend(put(id, parent));
+            }
+            batch(&surface, &items);
+            fade_out(&surface, 20);
+            let speck = surface.view(23).expect("the view");
+            let mut items = vec![MountItem::Delete { id: 21 }, MountItem::Delete { id: 22 }];
+            if case < 2 {
+                let delete = Some(nsh_core::LayoutTransition::new(
+                    nsh_core::LayoutCurve::Linear,
+                    100.0,
+                ));
+                items.push(MountItem::LayoutAnimation(LayoutAnimation {
+                    delete,
+                    ..Default::default()
+                }));
+                items.push(MountItem::Remove { id: 11 - case });
+            } else {
+                items.push(MountItem::Insert {
+                    parent: 20,
+                    child: 11,
+                    before: None,
+                });
+            }
+            items.push(MountItem::Delete { id: 23 });
+            batch(&surface, &items);
+            assert!(has_parent(&speck), "{case}");
+        }
+    }
+
+    /// A batch in which the last removal ends lets go of the view that was
+    /// deleted from last.
+    #[test]
+    fn the_view_deleted_from_last_is_let_go() {
+        let surface = self::surface();
+        panel_to_remove(&surface);
+        let put = |id, parent| {
+            let create = MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            };
+            let insert = MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            };
+            [create, insert]
+        };
+        batch(&surface, &put(20, nsh_core::ROOT_ID));
+        fade_out(&surface, 20);
+        let [_, insert] = put(20, nsh_core::ROOT_ID);
+        batch(&surface, &[MountItem::Delete { id: 12 }, insert]);
+        assert!(!surface.removals.any());
+        assert!(surface.removals.clear_parent.borrow().is_none());
+    }
+
+    /// A view removed with the one around it leaves with that one from its first
+    /// frame on: nothing of its own removal shows in it, then or once both are
+    /// back, and an animation it had goes on.
+    #[test]
+    fn a_view_that_leaves_with_another_is_whole_from_the_first_frame() {
+        use nsh_core::{LayoutCurve, LayoutProperty, LayoutTransition};
+        for (property, own) in [
+            (LayoutProperty::Opacity, false),
+            (LayoutProperty::Scale, false),
+            (LayoutProperty::Opacity, true),
+            (LayoutProperty::Scale, true),
+        ] {
+            let surface = self::surface();
+            let [panel, card, _] = panel_to_remove(&surface);
+            let end = crate::geom::rect(40.0, 0.0, 20.0, 20.0);
+            if own {
+                let slide = LayoutAnimation {
+                    update: Some(LayoutTransition::new(LayoutCurve::Linear, 1000.0)),
+                    ..Default::default()
+                };
+                let frame = MountItem::Frame { id: 11, frame: end };
+                batch(&surface, &[MountItem::LayoutAnimation(slide), frame]);
+                step(&surface, &card, 0.0);
+                step(&surface, &card, 50.0);
+                assert!(card.state().live.is_some());
+            }
+            let mut delete = LayoutTransition::new(LayoutCurve::Linear, 1000.0);
+            delete.property = property;
+            let leave = LayoutAnimation {
+                delete: Some(delete),
+                ..Default::default()
+            };
+            batch(
+                &surface,
+                &[
+                    MountItem::LayoutAnimation(leave),
+                    MountItem::Remove { id: 11 },
+                    MountItem::Remove { id: 10 },
+                ],
+            );
+            let whole = |when: &str| {
+                let s = card.state();
+                let extra = s.live.as_ref().and_then(|l| l.extra());
+                assert!(extra.is_none(), "{property:?} {own} {when}: {extra:?}");
+                drop(s);
+                assert!(
+                    !dying(&card) && opacity(&card) == 1.0,
+                    "{property:?} {own} {when}"
+                );
+            };
+            for now in [100.0, 150.0, 400.0] {
+                step(&surface, &card, now);
+                step(&surface, &panel, now);
+                whole("leaving");
+                assert_eq!(card.state().live.is_some(), own, "{property:?}");
+            }
+            let back =
+                [(11, 10), (10, nsh_core::ROOT_ID)].map(|(child, parent)| MountItem::Insert {
+                    parent,
+                    child,
+                    before: None,
+                });
+            batch(&surface, &back);
+            whole("back");
+            step(&surface, &card, 2000.0);
+            whole("after its own");
+            assert!(card.state().live.is_none() && has_parent(&card));
+            if own {
+                assert_eq!(card.state().frame, end);
+            }
+        }
+    }
+
+    /// What was found to be in no view that animates out may be in one later
+    /// in the same batch: it is looked up again.
+    #[test]
+    fn a_view_found_clear_is_looked_up_again_once_it_may_not_be() {
+        // The card begins to animate out, the panel around it does, or the card
+        // is put in another that does.
+        for case in 0..3 {
+            let surface = self::surface();
+            panel_to_remove(&surface);
+            let put = |id, parent| {
+                let create = MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                };
+                let insert = MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                };
+                [create, insert]
+            };
+            let mut items = Vec::new();
+            for (id, parent) in [(20, nsh_core::ROOT_ID), (21, 11), (22, 12)] {
+                items.extend(put(id, parent));
+            }
+            batch(&surface, &items);
+            fade_out(&surface, 20);
+            let speck = surface.view(22).expect("the view");
+            // Both are around what is deleted last.
+            let mut items = vec![MountItem::Delete { id: 21 }];
+            if case == 2 {
+                items.push(MountItem::Insert {
+                    parent: 20,
+                    child: 11,
+                    before: None,
+                });
+            } else {
+                let delete = Some(nsh_core::LayoutTransition::new(
+                    nsh_core::LayoutCurve::Linear,
+                    100.0,
+                ));
+                items.push(MountItem::LayoutAnimation(LayoutAnimation {
+                    delete,
+                    ..Default::default()
+                }));
+                items.push(MountItem::Remove { id: 11 - case });
+            }
+            items.push(MountItem::Delete { id: 22 });
+            batch(&surface, &items);
+            assert!(has_parent(&speck), "{case}");
+        }
+    }
+
+    /// A removal that stopped as its view left the tree is over: the view
+    /// changing its style out there does not end it a second time, which would
+    /// cut short another's.
+    #[test]
+    fn a_removal_that_stopped_out_of_the_tree_is_over() {
+        let surface = self::surface();
+        let [panel, card, dot] = panel_to_remove(&surface);
+        fade_out(&surface, 11);
+        step(&surface, &card, 0.0);
+        // The app keeps the card and lets the panel around it go.
+        batch(
+            &surface,
+            &[MountItem::Remove { id: 10 }, MountItem::Delete { id: 10 }],
+        );
+        drop(panel);
+        step(&surface, &card, 10.0);
+        assert!(!has_parent(&card) && !surface.removals.any());
+
+        let [create, insert] = [
+            MountItem::Create {
+                id: 20,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 20,
+                before: None,
+            },
+        ];
+        batch(&surface, &[create, insert]);
+        fade_out(&surface, 20);
+        let mut slow = nsh_core::Transition::default();
+        slow.duration = 200.0;
+        let style = Box::new(nsh_core::ViewStyle {
+            opacity: 0.5,
+            transition: Some(slow),
+            ..Default::default()
+        });
+        batch(&surface, &[MountItem::ViewStyle { id: 11, style }]);
+        step(&surface, &card, 20.0);
+        assert!(surface.removals.any(), "the other still animates");
+        batch(
+            &surface,
+            &[MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 11,
+                before: None,
+            }],
+        );
+        assert!(has_parent(&card) && has_parent(&dot));
+        assert!(!dying(&card) && opacity(&card) == 1.0);
+    }
+
+    /// A deleted view may be carried out of the one it leaves with before that
+    /// one ends: it goes then all the same, whatever is deleted in it
+    /// meanwhile.
+    #[test]
+    fn a_deleted_view_carried_out_of_the_one_it_leaves_with_still_goes() {
+        let surface = self::surface();
+        let [panel, card, dot] = panel_to_remove(&surface);
+        let create = MountItem::Create {
+            id: 13,
+            kind: ViewKind::View,
+        };
+        let insert = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let fade = || {
+            let delete = Some(nsh_core::LayoutTransition::new(
+                nsh_core::LayoutCurve::Linear,
+                100.0,
+            ));
+            MountItem::LayoutAnimation(LayoutAnimation {
+                delete,
+                ..Default::default()
+            })
+        };
+        let remove = |id| MountItem::Remove { id };
+        batch(&surface, &[create, insert(12, 13)]);
+        batch(&surface, &[fade(), remove(11), remove(10)]);
+        step(&surface, &card, 0.0);
+        step(&surface, &panel, 0.0);
+        // The panel is back without the card, and goes again.
+        batch(
+            &surface,
+            &[
+                insert(nsh_core::ROOT_ID, 10),
+                fade(),
+                remove(10),
+                MountItem::Delete { id: 12 },
+            ],
+        );
+        assert!(!has_parent(&card));
+        batch(&surface, &[MountItem::Delete { id: 13 }]);
+        for now in [10.0, 500.0] {
+            step(&surface, &panel, now);
+            step(&surface, &dot, now);
+        }
+        assert!(!has_parent(&panel));
+        batch(&surface, &[insert(nsh_core::ROOT_ID, 11)]);
+        assert!(has_parent(&card) && !has_parent(&dot));
+    }
+
+    /// So does one carried out between two batches, whatever is deleted in it
+    /// then.
+    #[test]
+    fn a_deleted_view_carried_out_between_batches_still_goes() {
+        let surface = self::surface();
+        let [panel, card, dot] = panel_to_remove(&surface);
+        let items = [(20, nsh_core::ROOT_ID), (13, 12)].map(|(id, parent)| {
+            let create = MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            };
+            let insert = MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            };
+            [create, insert]
+        });
+        batch(&surface, &items.concat());
+        let other = surface.view(20).expect("the view");
+        fade_out(&surface, 10);
+        batch(&surface, &[MountItem::Delete { id: 12 }]);
+        assert!(has_parent(&dot));
+        card.unparent();
+        card.insert_before(&other, None);
+        batch(&surface, &[MountItem::Delete { id: 13 }]);
+        for now in [0.0, 200.0] {
+            step(&surface, &panel, now);
+        }
+        assert!(!has_parent(&panel));
+        assert!(has_parent(&card) && !has_parent(&dot));
+    }
+
+    /// What is in a view that is taken out, and then put in one that animates
+    /// out, is in that one: before it was found to be in none.
+    #[test]
+    fn a_view_taken_out_and_put_in_a_fading_one_takes_what_is_in_it() {
+        let surface = self::surface();
+        let [panel, _, dot] = panel_to_remove(&surface);
+        let insert = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let put = |id, parent| {
+            let create = MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            };
+            [create, insert(parent, id)]
+        };
+        let places = [(20, nsh_core::ROOT_ID), (13, 12), (14, 13), (15, 13)];
+        let items = places.map(|(id, parent)| put(id, parent));
+        batch(&surface, &items.concat());
+        let last = surface.view(15).expect("the view");
+        let delete = Some(nsh_core::LayoutTransition::new(
+            nsh_core::LayoutCurve::Linear,
+            100.0,
+        ));
+        let fade = LayoutAnimation {
+            delete,
+            ..Default::default()
+        };
+        // The dot leaves with the panel.
+        batch(
+            &surface,
+            &[
+                MountItem::LayoutAnimation(fade),
+                MountItem::Remove { id: 12 },
+                MountItem::Remove { id: 10 },
+                MountItem::Remove { id: 20 },
+            ],
+        );
+        for view in [&dot, &panel] {
+            step(&surface, view, 0.0);
+        }
+        batch(
+            &surface,
+            &[
+                // The card moves out without the dot, still in it until the end.
+                insert(nsh_core::ROOT_ID, 11),
+                MountItem::Delete { id: 14 },
+                MountItem::Remove { id: 12 },
+                insert(20, 12),
+                MountItem::Delete { id: 15 },
+            ],
+        );
+        assert!(has_parent(&dot) && has_parent(&last));
+    }
+
+    /// So is what is in one that goes there between two batches, as when a
+    /// navigation shows it elsewhere.
+    #[test]
+    fn a_view_put_in_a_fading_one_between_batches_takes_what_is_in_it() {
+        let surface = self::surface();
+        let [_, card, _] = panel_to_remove(&surface);
+        let insert = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let items = [(20, nsh_core::ROOT_ID), (13, 12), (14, 12)].map(|(id, parent)| {
+            let create = MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            };
+            [create, insert(parent, id)]
+        });
+        batch(&surface, &items.concat());
+        let [other, last] = [20, 14].map(|id| surface.view(id).expect("the view"));
+        fade_out(&surface, 20);
+        batch(&surface, &[MountItem::Delete { id: 13 }]);
+        card.unparent();
+        card.insert_before(&other, None);
+        batch(&surface, &[MountItem::Delete { id: 14 }]);
+        assert!(has_parent(&last));
+    }
+
+    /// What leaves with a card goes with the panel that the card is handed to:
+    /// it is not in the card when the app puts that back, halfway, after the
+    /// end, or without the panel.
+    #[test]
+    fn what_leaves_with_a_view_is_handed_over_with_it() {
+        for back in ["halfway", "after the end", "elsewhere"] {
+            let surface = self::surface();
+            let [panel, card, dot] = panel_to_remove(&surface);
+            let insert = |parent, child| MountItem::Insert {
+                parent,
+                child,
+                before: None,
+            };
+            let fade = LayoutAnimation {
+                delete: Some(nsh_core::LayoutTransition::new(
+                    nsh_core::LayoutCurve::Linear,
+                    100.0,
+                )),
+                ..Default::default()
+            };
+            batch(
+                &surface,
+                &[
+                    MountItem::LayoutAnimation(fade),
+                    MountItem::Remove { id: 11 },
+                    MountItem::Remove { id: 10 },
+                    MountItem::Delete { id: 12 },
+                ],
+            );
+            for view in [&card, &panel] {
+                step(&surface, view, 0.0);
+            }
+            assert!(has_parent(&dot), "{back}: the dot left early");
+            if back == "after the end" {
+                for view in [&card, &panel] {
+                    step(&surface, view, 200.0);
+                }
+                assert!(!has_parent(&panel));
+            }
+            let items = if back == "elsewhere" {
+                vec![insert(nsh_core::ROOT_ID, 11)]
+            } else {
+                vec![insert(nsh_core::ROOT_ID, 10), insert(10, 11)]
+            };
+            batch(&surface, &items);
+            assert!(
+                has_parent(&card) && !has_parent(&dot),
+                "{back}: the dot is back"
+            );
+        }
+    }
+
+    /// A header item taken out and put back by one batch is there still, though
+    /// the panel its screen is in animates out.
+    #[test]
+    fn a_header_item_put_back_in_a_fading_view_stays() {
+        let surface = self::surface();
+        panel_to_remove(&surface);
+        let insert = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let kinds = [(13, 11, ViewKind::Screen), (14, 13, ViewKind::HeaderItem)];
+        let items =
+            kinds.map(|(id, parent, kind)| [MountItem::Create { id, kind }, insert(parent, id)]);
+        batch(&surface, &items.concat());
+        let item = surface.view(14).expect("the view");
+        fade_out(&surface, 10);
+        batch(&surface, &[MountItem::Remove { id: 14 }, insert(13, 14)]);
+        assert!(has_parent(&item));
     }
 }

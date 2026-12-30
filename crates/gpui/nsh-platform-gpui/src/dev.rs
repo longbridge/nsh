@@ -36,7 +36,7 @@ use gpui::{
 };
 use nsh_dev::{
     DevClient, DevEvent, HostInfo,
-    protocol::{BundleFormat, HostPlatform},
+    protocol::{BundleFormat, HostPlatform, shown_url},
 };
 use nsh_engine::{
     App, AppError, AppErrorKind, BYTECODE_VERSION, Bundle, HotUpdate, Limits, Policy,
@@ -224,7 +224,7 @@ enum Status<'a> {
 impl Status<'_> {
     fn text(self) -> String {
         match self {
-            Status::Connecting(url) => format!("Connecting to {url}…"),
+            Status::Connecting(url) => format!("Connecting to {}…", shown_url(url)),
             Status::Reconnecting => "Dev server disconnected — reconnecting…".to_owned(),
             Status::Building => "Building…".to_owned(),
             Status::Reloaded => "Reloaded".to_owned(),
@@ -341,10 +341,10 @@ pub(crate) fn start(this: &AppView, url: String, held: bool, cx: &mut Context<Ap
     // the session's messages, ahead of the bundle. Keeping it changes
     // nothing of how the app runs, so both attach it alike.
     let models = tx.clone();
-    let key = surface.key();
+    let view = cx.weak_entity();
     let keep_model = move |model| {
         let _ = models.unbounded_send(Msg::TestModel(model));
-        Box::new(crate::agent::GpuiNative::new(key)) as Box<dyn nsh_testing::agent::Native>
+        Box::new(crate::agent::GpuiNative::new(view.clone())) as Box<dyn nsh_testing::agent::Native>
     };
     let tester = nsh_testing::agent::Tester::with_attach(keep_model.clone(), keep_model);
     let tests = tester.clone();
@@ -986,7 +986,7 @@ mod tests {
     #[test]
     fn status_texts() {
         assert_eq!(
-            Status::Connecting("ws://h:1/ws").text(),
+            Status::Connecting("ws://h:1/ws?token=ab").text(),
             "Connecting to ws://h:1/ws…"
         );
         assert_eq!(Status::Building.text(), "Building…");

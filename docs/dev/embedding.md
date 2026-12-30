@@ -6,7 +6,10 @@
   `ios` / `macos` `infoPlist` keys and `entitlements` (`crates/nsh-cli/src/apple.rs`: JSON as property list values,
   the keys NSH sets refused with what to set instead; `MinimumOSVersion` / `LSMinimumSystemVersion` are the runtime's
   minimum, `IOS_MINIMUM` / `MACOS_MINIMUM`, which an app may raise but not lower (checked when `nsh.json` is read;
-  `actool` compiles Icon Composer `.icon` directories (iOS and macOS), iOS PNG icons, the
+  `actool` compiles Icon Composer `.icon` directories (iOS and macOS), iOS PNG icons (`prepare_package_icon` rejects
+  transparent pixels for ITMS-90717 and strips unused alpha channels—preserving PNG color-space chunks—on fully opaque
+  PNGs/SVGs for `PackageTarget::Ios` device builds, leaving `PackageTarget::IosSimulator`, TSX/Rust `nsh run --target
+  ios` and `test_ios`'s `.icon`-only shared test host untouched), the
   `ios.launchScreen` color and image named in `UILaunchScreen` and the app's own `ios/Assets.xcassets`, whose icon sets
   are alternate icons (`--include-all-app-icons`), for the version
   declared, and the app's Rust builds for iOS and macOS compile for it unless the environment sets the deployment
@@ -73,6 +76,8 @@
   core drops the links of other schemes and keeps the rest until the app listens (`UrlScheme.on("open")`,
   `next_url_scheme_open()`; a native module waiting for a link of one scheme, `next_url_scheme_open_for(scheme)`,
   takes those alone while it waits). Links are untrusted input: the app checks what they ask for, and nothing navigates on its own.
+  `mailto` is the one scheme of other apps it may name (`url_scheme::is_shared_scheme`): the user chooses who opens it, so a
+  backend adds the app to the choice and never takes the scheme (Windows: a ProgID and `RegisteredApplications`, `linking.rs`).
   A signed package embedded in another app claims no schemes: the embedding app owns them.
 - Handoff: `nsh.json` `"handoff": true` makes `nsh package` declare `<id>.url` in `NSUserActivityTypes` on macOS and
   iOS; the release runners turn it on when their bundle declares it (`nsh_platform_apple::handoff::declared`), and an
@@ -307,7 +312,9 @@
     hands the URL to the platform (`Message::UrlHandled` → `Core::open_url_on_platform`: `Command::OpenUrl` on the
     root, answered by `EventKind::OpenUrl` `{ id, opened }`). Without a handler the platform opens it at once. The
     SDKs' handlers are synchronous on the main thread (Swift `(URL) -> Bool`, Java `boolean openUrl(String)`), reached
-    as the call handlers are.
+    as the call handlers are. On the web the page plays this part: `Command::OpenUrl` goes to the `openUrl(url)` of
+    `createPlayer`'s `host` first, which takes the URL (`true`, or a promise of it) or leaves it to `window.open`
+    (`nsh.js` `hostOpenUrl`, `web.md` "Platform services").
 - **The host's data in every app.** Host and apps stay in step through the host: it keeps the shared state (a
   `tokio::sync::watch` or `broadcast` channel in a static the module's functions reach), functions the apps call
   change it, and an `on(event, listener: Callback<State>, cx: CallCx) -> Result<Stop, String>` keeps every app
@@ -593,7 +600,12 @@ NSH draws (`src/layers.rs`).
   uses the host's. The app's images download in its session, too (`Network::image_transport` on macOS,
   `ImageLoader::download_with` on iOS). `MemoryOnly` keeps what `fetch` gets with credentials, or with
   a cookie, out of the cache's files in both: its body is in a mapped file without a name (`unnamed_files.rs`), which
-  goes with the process; NSH's own image cache follows the server's caching headers alone. Hosts that want one
+  goes with the process. A session stores a permanent redirect (301, 308) before it asks its delegate, so the cache
+  itself, an `NSURLCache` subclass (`GuardedCache`), has those in memory only. `run_app` makes the system's shared cache
+  one, over the same files (`guard_shared_cache`), on another thread; the first session waits for it, so take the shared
+  one from `http_store::shared_session`. In a host's process that cache is
+  the host's and stays as it is, so a redirect an embedded Rust root gets with credentials may be in its files. NSH's
+  own image cache follows the server's caching headers alone. Hosts that want one
   login pass a token over `nsh/host`.
 - **Caches.** An app's caches (the images it downloads, `nsh_core::image::DiskCache`, and the above) live in
   `<root>/<app id>/<kind>`, which the engine opens from `EngineConfig::cache` (`nsh_engine::CacheOptions`: a
