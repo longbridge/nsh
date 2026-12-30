@@ -893,7 +893,7 @@ impl AppView {
                 self.handle_key(&key, modifiers, Some(Phase::Down { repeat: true }))
             }
             Input::Paste(text) => {
-                let Some(id) = self.editing_field() else {
+                let Some(id) = self.focused_field() else {
                     return Handled::Ignored;
                 };
                 let Some(engine) = &self.surface.engine else {
@@ -1212,8 +1212,8 @@ impl AppView {
         // shortcuts (such as terminal interrupt), and Escape / Ctrl+G cancels
         // a page selection while an unselected input holds focus. Other Copy
         // aliases check explicit app shortcuts first, then copy if unhandled.
-        let editing_field = self.editing_field();
-        let field_selected = editing_field
+        let focused_field = self.focused_field();
+        let field_selected = focused_field
             .and_then(|id| self.tree.get(id)?.field.as_ref())
             .is_some_and(|f| f.model.has_selection());
         if let Some(stroke) = stroke
@@ -1222,7 +1222,7 @@ impl AppView {
                     && self.selection.pre_shortcut_key(
                         key,
                         modifiers,
-                        editing_field.is_some(),
+                        focused_field.is_some(),
                         &self.tree,
                         &self.geometry,
                         self.clipboard.as_ref(),
@@ -1326,7 +1326,7 @@ impl AppView {
         &self,
         stroke: Option<&nsh_core::keymap::Keystroke>,
     ) -> Option<(nsh_core::NodeId, bool)> {
-        if self.minibuffer.is_open() || self.editing_field().is_some() {
+        if self.minibuffer.is_open() || self.focused_field().is_some() {
             return None;
         }
         let id = key_event::target(&self.tree, self.keyboard.focused)?;
@@ -1435,15 +1435,29 @@ impl AppView {
         Some(result)
     }
 
-    fn editing_field(&self) -> Option<nsh_core::NodeId> {
+    fn focused_field(&self) -> Option<nsh_core::NodeId> {
         if !self.focused {
             return None;
         }
         let id = self.keyboard.focused?;
         let view = self.tree.get(id)?;
-        (view.input.as_ref().is_some_and(|config| config.editable)
+        (view.kind == nsh_core::ViewKind::Input
+            && view.field.is_some()
+            && view
+                .input
+                .as_ref()
+                .is_some_and(|config| config.editable || view.props.focusable == Some(true))
             && !view.props.accessibility.state.disabled)
             .then_some(id)
+    }
+
+    fn editing_field(&self) -> Option<nsh_core::NodeId> {
+        self.focused_field().filter(|&id| {
+            self.tree
+                .get(id)
+                .and_then(|view| view.input.as_ref())
+                .is_some_and(|config| config.editable)
+        })
     }
 
     fn handle_field_copy(
@@ -1462,7 +1476,7 @@ impl AppView {
         if !ctrl_c {
             return false;
         }
-        let Some(id) = self.editing_field() else {
+        let Some(id) = self.focused_field() else {
             return false;
         };
         let view = self.tree.get_mut(id).unwrap();
@@ -1491,7 +1505,7 @@ impl AppView {
         stroke: nsh_core::keymap::Keystroke,
         control: &nsh_engine::EngineControl,
     ) -> bool {
-        let Some(id) = self.editing_field() else {
+        let Some(id) = self.focused_field() else {
             return false;
         };
         let view = self.tree.get_mut(id).unwrap();
@@ -1513,6 +1527,9 @@ impl AppView {
             crate::key_scheme::editing(stroke, config.multiline)
         };
         if let Some(action) = action {
+            if !config.editable && crate::text_input::mutates_field(action) {
+                return true;
+            }
             let extend = match action {
                 crate::key_scheme::EditAction::Document(_) if stroke.modifiers.alt => false,
                 _ => stroke.modifiers.shift,
@@ -1536,7 +1553,9 @@ impl AppView {
             && !stroke.modifiers.cmd
             && matches!(stroke.key, nsh_core::keymap::Key::Char(_))
         {
-            field.insert(config, key, true, id, control);
+            if config.editable {
+                field.insert(config, key, true, id, control);
+            }
             true
         } else {
             false
@@ -1665,7 +1684,12 @@ impl AppView {
         });
         let id = hit.map(|hit| hit.node).filter(|&id| {
             self.tree.get(id).is_some_and(|view| {
-                view.input.as_ref().is_some_and(|config| config.editable)
+                view.kind == nsh_core::ViewKind::Input
+                    && view.field.is_some()
+                    && view
+                        .input
+                        .as_ref()
+                        .is_some_and(|config| config.editable || view.props.focusable == Some(true))
                     && !view.props.accessibility.state.disabled
             })
         });
@@ -1743,7 +1767,7 @@ impl AppView {
                         .pressed_stop(hit.node, &self.tree, &self.geometry)
                 });
             self.press_focus = stop;
-            if stop.is_none() && self.editing_field().is_some() {
+            if stop.is_none() && self.focused_field().is_some() {
                 self.keyboard.focus(None, &mut self.tree, &control);
                 self.surface.wake.notify();
             }

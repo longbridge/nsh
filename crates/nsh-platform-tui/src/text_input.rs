@@ -192,6 +192,9 @@ impl Field {
             id,
             control,
         } = cx;
+        if !config.editable && mutates_field(action) {
+            return false;
+        }
         let mut changed = false;
         let mut leave = false;
         if !matches!(action, Vertical(_)) {
@@ -653,6 +656,30 @@ impl Field {
         Paragraph::new(lines)
             .scroll(scroll)
             .render(self.visible, buffer);
+    }
+}
+
+pub(crate) fn mutates_field(action: EditAction) -> bool {
+    match action {
+        EditAction::Move(_, _)
+        | EditAction::ReadlineWord(_)
+        | EditAction::Boundary(_)
+        | EditAction::Document(_)
+        | EditAction::Vertical(_)
+        | EditAction::SelectAll
+        | EditAction::Copy
+        | EditAction::Leave => false,
+        EditAction::Delete(_, _)
+        | EditAction::KillLine(_)
+        | EditAction::KillWord(_)
+        | EditAction::KillWhitespaceWord
+        | EditAction::Yank
+        | EditAction::Transpose
+        | EditAction::Cut
+        | EditAction::Paste
+        | EditAction::Undo
+        | EditAction::Redo
+        | EditAction::Enter(_) => true,
     }
 }
 
