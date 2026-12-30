@@ -851,7 +851,10 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   with `Menu.popup`), nor on dialogs, panels, popups and overlays; an embedded surface (a child window) only shows context menus, its host owns the window. The
   dark menu bar relies on uxtheme's undocumented messages and ordinals (as Windows' own apps and Notepad++ do).
 - **Precision touchpads**: Windows sends its own inertia as more wheel deltas, so a glide cannot be stopped by
-  touching the pad.
+  touching the pad. Opening a drawn alert or action sheet ends the window's
+  touchpad gesture and Ctrl + wheel pinch and releases its wheel targets.
+  While the dialog shows, wheel messages to that window stay off the views
+  behind it. The next step after dismissal picks a target under the pointer.
 - **Packaged apps** are a directory with `<name>.exe` and a `.zip` (`embedding.md`); nothing is installed.
 
 ### Programmatic window frame and level

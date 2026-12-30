@@ -1236,6 +1236,7 @@ fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
     // Suspend any focused background text field so RichEdit/TSF has one active
     // editor in `window` while the modal dialog shows.
     crate::text_input::suspend_for_dialog(surface, window);
+    crate::input::interrupt_wheel(surface, window);
     // Its keys (Return, Escape) are the window's, not a page's.
     crate::native::take_keyboard(surface, window);
     d.activate_field(surface);
