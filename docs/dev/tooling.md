@@ -1718,10 +1718,10 @@ How users get it (`website/docs/installation.md`):
   user's `PATH`. The CLI resolves its own symlink (`runtime::cli_exe`) to find `bin/../runtime`: macOS reports
   `current_exe` as it was run.
 - `install.sh --nightly` installs the `nightly` release the same way (`NSH_VERSION=nightly` does too).
-- `nsh upgrade [stable|nightly]` (`crates/nsh-cli/src/self_update.rs`) replaces the installed
+- `nsh upgrade [--stable|--nightly]` (`crates/nsh-cli/src/self_update.rs`) replaces the installed
   distribution in place: the directory holding `bin/nsh` with a `runtime/` beside it, never a checkout's build or
   what Homebrew, Scoop or mise installed (it names their command). It stays on the channel stamped at build time
-  unless one is named (as `rustup update nightly`); the stable channel reads the latest tag from the redirect of `releases/latest`, the
+  unless one is named (`nsh upgrade nightly` is the same as `--nightly`); the stable channel reads the latest tag from the redirect of `releases/latest`, the
   nightly one compares `nsh-release.json`'s commit with its own (neither is an API call, so no rate limit). The
   archive is checked against its `.sha256` and swapped by `nsh_updater::install::Installation::directory`, the
   machinery packaged apps update with (on Windows, entry by entry, descending into `bin` past the running exe).
@@ -1729,6 +1729,11 @@ How users get it (`website/docs/installation.md`):
   (`self_update::download_config`). DNS and connection setup each have 30 s. Response headers
   and individual reads each have 60 s. The total limit is 30 minutes per GET, with a separate
   budget for each manual redirect in the release client.
+  The channel not in use waits whole, components included, in `channels/<channel>` of the distribution's directory.
+  A switch installs into that directory only when its build is older than the channel's, then exchanges the two by
+  renames (`self_update::exchange`), entry by entry with `bin` last, undone if one fails. The first installation of a
+  channel gets the components in use; after that each channel keeps its own. Upgrades and the install scripts keep `channels`; an nsh
+  from before it (0.12.0 and earlier) removes it when it upgrades itself.
 - `install.sh --source` clones the latest `main` into `~/.nsh/source`, builds the release CLI with
   Cargo's existing configuration and links to that executable. Re-running fetches `main`; dirty checkouts
   are preserved and rejected. The checkout stays available for on-demand native runtime builds.
