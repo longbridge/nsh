@@ -150,6 +150,7 @@ impl Mounter {
     /// The batch is applied. Whether it moved views that hold scroll views.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) -> bool {
         self.flush_unparents();
+        crate::transition::end_batch(surface, |p| self.views.get(p.id()).as_ref() == Some(p));
         if !self.dirty_sticky.is_empty() {
             for id in self.dirty_sticky.drain() {
                 if let Some(view) = self.views.get(id) {
@@ -221,6 +222,7 @@ impl Mounter {
                 match child.kind() {
                     ViewKind::Modal => return crate::navigation::present(surface, child),
                     ViewKind::HeaderItem => {
+                        crate::transition::moving(surface, child, Some(parent));
                         return crate::navigation::header_item(surface, parent, child);
                     }
                     ViewKind::InputAccessory => {
@@ -231,6 +233,7 @@ impl Mounter {
                 let before = before
                     .and_then(|b| self.views.get(b))
                     .filter(|b| b.parent_view().as_ref() == Some(parent));
+                crate::transition::moving(surface, child, Some(parent));
                 child.insert_before(parent, before.as_ref());
                 if child.scroll_count() > 0 {
                     self.bars_moved(surface, child_id);
@@ -254,8 +257,16 @@ impl Mounter {
                     crate::file_drop::invalidate(surface, *id);
                     crate::navigation::removing(surface, &view);
                     // A removal animation detaches the view when it ends.
-                    if !crate::transition::removing(surface, &view, self.layout_animation.as_ref())
-                    {
+                    let stays = if let Some(animation) = &self.layout_animation {
+                        let stays = crate::transition::removing(surface, &view, Some(animation));
+                        if !stays {
+                            crate::transition::moving(surface, &view, None);
+                        }
+                        stays
+                    } else {
+                        crate::transition::taken_out(surface, &view)
+                    };
+                    if !stays {
                         self.detach_batched(surface, &view);
                     }
                 }
@@ -272,9 +283,19 @@ impl Mounter {
                     crate::navigation::removing(surface, &view);
                     crate::native::deleted(surface, &view);
                     // A removal animation detaches the view when it ends.
-                    if !crate::transition::removing(surface, &view, self.layout_animation.as_ref())
+                    // One in a view that animates out leaves with it.
+                    let animates = self.layout_animation.is_some() || surface.removals.any();
+                    if !(animates
+                        && (crate::transition::leaves_later(surface, &view, |p| {
+                            self.views.get(p.id()).as_ref() == Some(p)
+                        }) || self.layout_animation.is_some()
+                            && crate::transition::removing(
+                                surface,
+                                &view,
+                                self.layout_animation.as_ref(),
+                            )))
                     {
-                        crate::transition::deleted(&view);
+                        crate::transition::deleted(surface, &view);
                         self.detach_batched(surface, &view);
                     }
                 }

@@ -19,6 +19,7 @@
 
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
+    ops::ControlFlow,
     rc::{Rc, Weak},
 };
 
@@ -29,7 +30,6 @@ use nsh_core::{
     animation::AnimValues,
     geometry::{Size, point},
 };
-use rustc_hash::FxHashSet;
 
 use crate::{geom::Mat4, render::DrawCx};
 
@@ -136,6 +136,9 @@ pub(crate) struct ViewState {
     pub(crate) overflow: Option<nsh_core::Bounds<Points>>,
     /// Running layout / style transitions and keyframes.
     pub(crate) live: Option<Box<crate::transition::Live>>,
+    /// The number of what it leaves the tree with, or of when it was found
+    /// not to leave ([`crate::transition::Removals`]).
+    pub(crate) leaves_with: std::cell::Cell<u32>,
 }
 
 impl ViewState {
@@ -166,6 +169,7 @@ impl ViewState {
             natives: Vec::new(),
             overflow: None,
             live: None,
+            leaves_with: Default::default(),
         }
     }
 
@@ -467,13 +471,31 @@ struct Node {
 }
 
 impl Node {
-    /// This root's surface draws again, if it is one's.
+    /// The node it is in, without a reference of its own to it: a look up the
+    /// tree takes none at each step.
+    ///
+    /// # Safety
+    ///
+    /// No view may be put in the tree, taken out of it or let go while the
+    /// result is used.
     #[inline]
-    fn invalidate(&self) {
-        let invalidate = self.invalidate.borrow().clone();
-        if let Some(f) = invalidate {
-            f();
+    unsafe fn parent(&self) -> Option<&Node> {
+        let parent = self.parent.borrow();
+        // SAFETY: the count says that something owns the parent, and by the
+        // contract above it still does while the result is used.
+        (parent.strong_count() != 0).then(|| unsafe { &*parent.as_ptr() })
+    }
+
+    /// Reads what redraws the surface it is in: its outermost node has it.
+    /// `read` must not change the tree.
+    fn with_invalidate<R>(&self, read: impl FnOnce(&Option<Invalidate>) -> R) -> R {
+        let mut node = self;
+        // SAFETY: only links are read on the way, and `read`, which gets no
+        // view, does not change the tree.
+        while let Some(parent) = unsafe { node.parent() } {
+            node = parent;
         }
+        read(&node.invalidate.borrow())
     }
 }
 
@@ -640,12 +662,10 @@ impl NshView {
     /// one).
     pub(crate) fn changed(&self) {
         bump_a11y_epoch();
-        let above = |node: &Node| node.parent.borrow().upgrade();
-        let mut root = above(&self.0);
-        while let Some(parent) = root.as_deref().and_then(above) {
-            root = Some(parent);
+        let invalidate = self.0.with_invalidate(Clone::clone);
+        if let Some(f) = invalidate {
+            f();
         }
-        root.as_ref().unwrap_or(&self.0).invalidate();
     }
 
     /// Its frame, transform or shift changed.
@@ -735,20 +755,43 @@ impl NshView {
 
     /// True when it is in a tree with a surface (its root draws).
     pub(crate) fn attached(&self) -> bool {
-        let mut node = self.0.clone();
-        loop {
-            let parent = node.parent.borrow().upgrade();
-            match parent {
-                Some(p) => node = p,
-                None => break,
-            }
-        }
-        node.invalidate.borrow().is_some()
+        self.0.with_invalidate(Option::is_some)
     }
 
     /// The view's parent view, if it is attached to one.
     pub(crate) fn parent_view(&self) -> Option<NshView> {
         self.0.parent.borrow().upgrade().map(NshView)
+    }
+
+    /// Whether it is in another view.
+    #[inline]
+    pub(crate) fn has_parent(&self) -> bool {
+        self.0.parent.borrow().strong_count() != 0
+    }
+
+    /// Whether `parent` is the view it is in.
+    #[inline]
+    pub(crate) fn is_in(&self, parent: &NshView) -> bool {
+        std::ptr::eq(self.0.parent.borrow().as_ptr(), Rc::as_ptr(&parent.0))
+    }
+
+    /// The nearest view around it at whose state `f` breaks with true; none
+    /// if it breaks with false first. `f` must not change the tree: it only
+    /// gets the state of each, and those in [`crate::transition`] read it.
+    pub(crate) fn find_around(
+        &self,
+        mut f: impl FnMut(&ViewState) -> ControlFlow<bool>,
+    ) -> Option<NshView> {
+        let mut node = &*self.0;
+        // SAFETY: nothing here changes the tree, nor does `f` (above).
+        while let Some(parent) = unsafe { node.parent() } {
+            match f(&parent.state.borrow()) {
+                ControlFlow::Continue(()) => node = parent,
+                ControlFlow::Break(true) => return node.parent.borrow().upgrade().map(NshView),
+                ControlFlow::Break(false) => return None,
+            }
+        }
+        None
     }
 
     /// Its child views, bottom to top.
@@ -867,7 +910,11 @@ impl NshView {
         bump_a11y_epoch();
         let parent = self.0.parent.replace(Weak::new()).upgrade();
         if let Some(parent) = parent {
-            parent.children.borrow_mut().retain(|c| c != self);
+            let mut children = parent.children.borrow_mut();
+            if let Some(at) = children.iter().position(|c| c == self) {
+                children.remove(at);
+            }
+            drop(children);
             let parent = NshView(parent);
             parent.scrolls_changed(self.0.scrolls.get(), false);
         }
@@ -880,26 +927,24 @@ impl NshView {
             return;
         }
         if children.len() == 1 {
-            if children[0].parent_view().as_ref() == Some(self) {
+            if children[0].is_in(self) {
                 children[0].unparent();
             }
             return;
         }
-        let mut removed = FxHashSet::with_capacity_and_hasher(children.len(), Default::default());
+        let mut removed = false;
         let mut removed_scrolls = 0u64;
         for child in children {
-            if child.parent_view().as_ref() == Some(self) && removed.insert(child.ptr_id()) {
+            if child.is_in(self) {
+                removed = true;
                 removed_scrolls += child.0.scrolls.get();
                 child.0.parent.replace(Weak::new());
             }
         }
-        if removed.is_empty() {
+        if !removed {
             return;
         }
-        self.0
-            .children
-            .borrow_mut()
-            .retain(|c| !removed.contains(&c.ptr_id()));
+        self.0.children.borrow_mut().retain(|c| c.is_in(self));
         self.scrolls_changed(removed_scrolls, false);
     }
 
@@ -930,7 +975,7 @@ impl NshView {
             return self.changed();
         }
         bump_a11y_epoch();
-        let mut node = self.0.clone();
+        let mut node = &*self.0;
         loop {
             let current = node.scrolls.get();
             debug_assert!(attached || current >= count);
@@ -939,13 +984,16 @@ impl NshView {
             } else {
                 current.saturating_sub(count)
             });
-            let parent = node.parent.borrow().upgrade();
-            match parent {
+            // SAFETY: only counts are written on the way, not the tree.
+            match unsafe { node.parent() } {
                 Some(parent) => node = parent,
                 None => break,
             }
         }
-        node.invalidate();
+        let invalidate = node.invalidate.borrow().clone();
+        if let Some(f) = invalidate {
+            f();
+        }
     }
 
     /// Scroll views in this subtree, including this view.

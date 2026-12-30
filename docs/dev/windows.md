@@ -333,6 +333,11 @@ RichEdit can report a selection change outside a window message, leaving it queu
 Before a right click, Shift+F10, the Menu key or UI Automation opens a field's context menu,
 NSH flushes the focused field's pending notifications in that window so `onContextMenu` sees the latest selection.
 
+Copy and Cut in an input or drawn alert field read the selected UTF-16 range through RichEdit's Text Object
+Model. NSH uses the story length to leave out the implicit final paragraph mark. If the range read fails
+or returns too little text, NSH takes the same slice from the full text. Cut deletes the selection only after
+the clipboard write succeeds.
+
 **App shortcuts** (`nsh`'s `keymap`, `keymap.rs`): `input::key` matches every key down against the mounted table
 (`Keymap::find`) right after the window's shortcuts (`Surface::shortcuts`: full screen, the dev host's reload) and
 the dialogs (`system::key`), and before the application menu's shortcuts (`chrome::shortcut`), the focused field,
@@ -783,7 +788,15 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   window never reaches these events.
 - **Accessibility** (UI Automation): an input's Text pattern uses RichEdit's
   displayed rows for point queries, visible ranges, bounding rectangles and
-  `TextUnit_Line`. Line movement and expansion query the current RichEdit
+  `TextUnit_Line`. Character movement and expansion follow the same clusters
+  as `nsh_core::text_edit`. The input caches their boundaries on first use
+  with its UTF-16 snapshot. Range offsets and `GetText` limits stay in UTF-16
+  units. Case-insensitive `FindText` searches the requested range by Unicode
+  scalar using the system ICU's simple case folding. It keeps a prefix table
+  for the query and returns the original UTF-16 span, including the last
+  overlapping match for a backward search. Without ICU it falls back to
+  single-scalar lowercase mappings and treats both Greek sigmas alike.
+  Line movement and expansion query the current RichEdit
   layout by UTF-16 offset and row number, including rows outside the viewport.
   A caret or endpoint can reach the end of the text. A non-empty range stops
   on the last row with text. Paragraphs and fields without a matching native
@@ -843,7 +856,10 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   with `Menu.popup`), nor on dialogs, panels, popups and overlays; an embedded surface (a child window) only shows context menus, its host owns the window. The
   dark menu bar relies on uxtheme's undocumented messages and ordinals (as Windows' own apps and Notepad++ do).
 - **Precision touchpads**: Windows sends its own inertia as more wheel deltas, so a glide cannot be stopped by
-  touching the pad.
+  touching the pad. Opening a drawn alert or action sheet ends the window's
+  touchpad gesture and Ctrl + wheel pinch and releases its wheel targets.
+  While the dialog shows, wheel messages to that window stay off the views
+  behind it. The next step after dismissal picks a target under the pointer.
 - **Packaged apps** are a directory with `<name>.exe` and a `.zip` (`embedding.md`); nothing is installed.
 
 ### Programmatic window frame and level
@@ -944,6 +960,12 @@ Views listening to `onFileDrop` register an OLE `IDropTarget` for their surface
 window. The embedding UI thread must initialize OLE, as for other embedded COM
 features (`OleInitialize`); the standalone runner already does so. Registration
 ends when the last destination disappears or the surface stops.
+
+The OLE destination uses its own window's root even during a nested input
+dispatch. A drawn alert or action sheet ends the hover in that window and
+blocks drops there until dismissal. The offer stays live so the next
+`DragOver` can enter again. If the source opens a dialog or the destination
+goes away during `GetData`, the drop is rejected.
 
 `DragEnter` reads and retains the `CF_HDROP` filename list (not file contents)
 for `onFileDragEnter`, keeping `QueryGetData` eligibility when `CF_HDROP` fails

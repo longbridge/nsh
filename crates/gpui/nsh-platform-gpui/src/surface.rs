@@ -244,6 +244,8 @@ pub(crate) struct Surface {
     /// frame until they are done, each with its deadline ([`Next::At`]; a
     /// new one's is when it was added, [`Surface::on_frame`]).
     frame_clients: RefCell<Vec<(FrameClient, Option<f64>)>>,
+    /// The removals that animate.
+    pub(crate) removals: crate::transition::Removals,
     /// When the last tick ran ([`Surface::clock`]).
     last_tick: Cell<f64>,
     /// A tick runs: what it adds is scheduled when it ends.
@@ -366,6 +368,7 @@ impl Surface {
             appearance_set: Cell::new(false),
             js_frame: Cell::new(false),
             frame_clients: RefCell::default(),
+            removals: Default::default(),
             last_tick: Cell::new(f64::NEG_INFINITY),
             ticking: Cell::new(false),
             restep: Cell::new(false),
@@ -545,6 +548,7 @@ impl Surface {
         crate::text_input::surface_stopped(self.key);
         self.js_frame.set(false);
         self.frame_clients.borrow_mut().clear();
+        self.removals.clear();
         self.restep.set(false);
         // The timer waiting finds it no longer kept.
         self.keeper.set(None);

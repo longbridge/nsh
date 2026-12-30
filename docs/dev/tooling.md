@@ -981,14 +981,19 @@ driven by `Animated`. With `--target` the platform runs the animations and the m
 it uses layout for those entries and still applies the other transforms. The `Agent` takes each step on a thread of its own: it resolves the
 selector on the model, scrolls the view into view when it is not (the innermost scroll view around it, inside the modal it is in, that
 hides it and can still move it, a gesture at a time: one already at the end a gesture would move it towards,
-`Native::scroll_room`, is not dragged past it, where a pull to refresh starts or a page sheet closes; a view under
+`Native::scroll_room`, is not dragged past it, where a pull to refresh starts or a page sheet closes; on a page or
+a view with snap points (`Scene::scroll_snaps`), a point already in sight can be pressed right up to the edge,
+since scrolling to center it can turn the page; a view under
 what draws over a scroll view's edges, `Native::scroll_insets` (on iOS a system bar over it, a transparent header or a
-tab bar, and what its content inset keeps clear, the keyboard's room), is hidden as one outside it is, the gestures land clear of those edges, and
+tab bar, and what its content inset keeps clear, the keyboard's room, except at the sides of one that pages or snaps, where the inset is room for its
+stops), is hidden as one outside it is, the gestures land clear of those edges, and
 one left under them fails the step as covered rather than being pressed there; on a touch screen the finger lands clear of the views inside that take a drag themselves,
 `Scene::drag_takers`: responders and pans, whose app would answer, a moment later, whether the scroll view keeps
 the gesture; it lands at the scroll view's middle, and after a gesture that moved nothing (what is there scrolls by
 itself, a text area, or the gesture was undone) a quarter of the way from the edge the finger moves away from, where
-it has the most room, then a quarter of the way from the other; between gestures it waits only for the view to stop
+it has the most room, then a quarter of the way from the other; on a page or a view with snap points that next drag
+by a finger also goes past half a page, short of which the page goes back, and a view it does not show fails the step;
+between gestures it waits only for the view to stop
 moving, `Agent::stopped`, and once it is in view for the app to settle, so a page that is never quiet, a ticking
 timer, costs one settling per step rather than one per gesture), asks the platform where it is (`Native::bounds`, where
 the view is drawn: its transforms included, a thumb centered with `translate(-50%)` pressed on its middle, as the
@@ -1471,8 +1476,11 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
   clone per repository (`.git/<host>/<path>`), versions from semver tags, installed with `git archive`. Each version
   goes to its own directory (`<crate>/<version>`, `<host>/<path>/<commit>`), written to a sibling and renamed, never
   changed once there. The directory of a Git nshm is its whole commit, so the one a build reads is the one `nsh.lock`
-  pins without a second record to compare. `repo_dir` gives two repositories two directories: `<host>/<path>` for an
-  `https` address whose host and path are plain names, `<name>+<hash of the address>` for any other. A clone whose `origin` is another repository (`is_clone_of`) is made again.
+  pins without a second record to compare; that of nsh's own nshm is only its crate and the workspace's `Cargo.toml`,
+  which Cargo cannot load without nsh's other crates, so its manifest is read as text. `repo_dir` gives two
+  repositories two directories: `<host>/<path>` for an `https` address whose host and path are plain names,
+  `<name>+<hash of the address>` for any other. A clone whose `origin` is another repository (`is_clone_of`) is made
+  again.
 - `resolve.rs`: a depth-first search over the app's dependencies and each chosen nshm's, one version per package,
   trying the locked version first (unless the command upgrades that package), then the others newest first, and
   backtracking out of dead ends. A locked Git nshm installs by its commit, whatever named it then; the lock's `dir` counts

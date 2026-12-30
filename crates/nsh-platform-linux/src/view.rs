@@ -178,7 +178,7 @@ pub(crate) struct ViewState {
     pub(crate) text: Option<crate::text::DrawnText>,
     /// The part of its selectable view's selection its text draws (UTF-16,
     /// `start < end`; [`crate::selectable_view`]).
-    pub(crate) area_selection: Option<(u32, u32)>,
+    pub(crate) area_selection: Option<(u32, std::num::NonZeroU32)>,
     /// Image content (image views).
     pub(crate) image: Option<Box<crate::image::ImageState>>,
     /// Canvas content.
@@ -196,6 +196,9 @@ pub(crate) struct ViewState {
     pub(crate) overflow: Option<Bounds<Points>>,
     /// Running layout / style transitions and keyframes.
     pub(crate) live: Option<Box<crate::transition::Live>>,
+    /// The number of what it leaves the tree with, or of when it was found
+    /// not to leave ([`crate::transition::Removals`]).
+    pub(crate) leaves_with: std::cell::Cell<u32>,
     /// What accessibility last gave GTK.
     pub(crate) access: crate::access::Applied,
 }
@@ -248,6 +251,7 @@ impl ViewState {
             natives: Vec::new(),
             overflow: None,
             live: None,
+            leaves_with: Default::default(),
             access: Default::default(),
         }
     }
@@ -1245,6 +1249,11 @@ mod imp {
             if pspec.name() == "parent" {
                 bump_reading_order_epoch();
                 self.obj().sync_parent_scrolls();
+                if (self.state.try_borrow()).map_or(true, |s| s.leaves_with.get() != 0)
+                    && self.obj().parent().is_some()
+                {
+                    crate::transition::moved_elsewhere();
+                }
             }
             self.parent_notify(pspec);
         }
@@ -1475,7 +1484,52 @@ impl NshView {
     /// Whether `live.extra()` is currently applied during `draw()` instead of
     /// `parent::size_allocate()`.
     pub(crate) fn uses_draw_extra(&self) -> bool {
-        self.state().uses_draw_extra(self.first_child().is_some())
+        self.state().uses_draw_extra(self.has_children())
+    }
+
+    /// Whether it has child widgets.
+    #[inline]
+    fn has_children(&self) -> bool {
+        // SAFETY: a widget; only whether there is a child is read.
+        unsafe { !gtk::ffi::gtk_widget_get_first_child(self.as_ptr().cast()).is_null() }
+    }
+
+    /// The widget it is in, without a reference to it.
+    #[inline]
+    fn parent_ptr(&self) -> *mut gtk::ffi::GtkWidget {
+        // SAFETY: a widget.
+        unsafe { gtk::ffi::gtk_widget_get_parent(self.as_ptr().cast()) }
+    }
+
+    /// Whether `parent` is the view it is in.
+    pub(crate) fn is_in(&self, parent: &NshView) -> bool {
+        self.parent_ptr() == parent.as_ptr().cast()
+    }
+
+    /// The nearest view around it at whose state `f` breaks with true; none
+    /// if it breaks with false first, or a widget of another kind is in
+    /// between, as with [`Self::parent_view`]. `f` must not change the tree: it
+    /// only gets the state of each, and those in [`crate::transition`] read it.
+    #[inline]
+    pub(crate) fn find_around(
+        &self,
+        mut f: impl FnMut(&ViewState) -> std::ops::ControlFlow<bool>,
+    ) -> Option<NshView> {
+        use std::ops::ControlFlow;
+        let mut parent = self.parent_ptr();
+        while !parent.is_null() {
+            // SAFETY: a widget takes its children out before it is freed, so
+            // one that still is a parent is alive, and stays so while the tree
+            // does not change: nothing here changes it, nor does `f` (above).
+            let widget: glib::translate::Borrowed<gtk::Widget> =
+                unsafe { glib::translate::from_glib_borrow(parent) };
+            let view = widget.downcast_ref::<NshView>()?;
+            match f(&view.state()) {
+                ControlFlow::Continue(()) => parent = view.parent_ptr(),
+                ControlFlow::Break(found) => return found.then(|| view.clone()),
+            }
+        }
+        None
     }
 
     /// What it keeps of being composited offscreen.
@@ -2825,8 +2879,8 @@ mod tests {
 
             let before = allocations();
             let now = gtk::glib::monotonic_time() as f64 / 1000.0;
-            crate::transition::step_for_test(&spinner, now + 250.0);
-            crate::transition::step_for_test(&pulser, now + 250.0);
+            crate::transition::step_for_test(&surface, &spinner, now + 250.0);
+            crate::transition::step_for_test(&surface, &pulser, now + 250.0);
             assert!(spinner.uses_draw_extra());
             let until = std::time::Instant::now() + std::time::Duration::from_millis(50);
             wait_until(|| std::time::Instant::now() >= until);
