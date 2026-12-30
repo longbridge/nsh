@@ -5,8 +5,12 @@
 //!
 //! The channel a build is on is stamped at build time (`NSH_CHANNEL`, set by
 //! the release workflow's nightly run), so `nsh upgrade` stays on it;
-//! naming a channel switches (`nsh upgrade nightly`, as `rustup update
-//! nightly`). The latest release is read from the redirect of
+//! naming a channel switches (`nsh upgrade --nightly`). Each channel keeps an
+//! installation of its own: the one in use is the distribution's directory,
+//! the other waits whole, components included, in its [`CHANNELS`]
+//! (`~/.nsh/channels/stable`). A switch brings the waiting one up to date
+//! there, downloading only when its channel has a newer build, then exchanges
+//! the two by renames, so that `bin/nsh` stays where `PATH` finds it. The latest release is read from the redirect of
 //! `releases/latest` and the nightly's revision from its `nsh-release.json`,
 //! neither of them an API call, so no rate limit applies. The directory is
 //! swapped by `nsh_updater`'s installation, which also handles Windows'
@@ -17,6 +21,7 @@
 //! the directory is replaced, then put back.
 
 use std::{
+    ffi::OsString,
     fs,
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
@@ -61,6 +66,15 @@ impl Channel {
         }
     }
 
+    /// The channel `--stable` or `--nightly` names.
+    pub(crate) fn from_flags(stable: bool, nightly: bool) -> Option<Channel> {
+        match (stable, nightly) {
+            (true, _) => Some(Channel::Stable),
+            (_, true) => Some(Channel::Nightly),
+            _ => None,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Channel::Stable => "stable",
@@ -71,10 +85,24 @@ impl Channel {
 
 /// What NSH keeps in its home (`nsh_bundler::nshm::home`, by default the
 /// distribution's own directory, `~/.nsh`) and no release ships: the
-/// installed nshm, the builds they share, and the checkout `install.sh
-/// --source` builds from. Replacing the distribution keeps them, as the
-/// install scripts do.
-const HOME_ENTRIES: [&str; 3] = ["nshms", "builds", "source"];
+/// installed nshm, the builds they share, the checkout `install.sh
+/// --source` builds from, and the other channel's installation. Replacing
+/// the distribution keeps them, as the install scripts do.
+const HOME_ENTRIES: [&str; 4] = ["nshms", "builds", "source", CHANNELS];
+
+/// Where the channel not in use waits, in the distribution's directory: one
+/// distribution per channel, by its name.
+const CHANNELS: &str = "channels";
+
+/// What a distribution holds. The directory it is installed in may hold more
+/// that a switch leaves there: [`HOME_ENTRIES`], and on Windows NSH's cache.
+const DISTRIBUTION: [&str; 5] = [
+    "bin",
+    "runtime",
+    "components",
+    "LICENSE-APACHE",
+    "README.md",
+];
 
 /// `nsh-release.json`.
 #[derive(Debug, Deserialize)]
@@ -94,13 +122,76 @@ struct Offer {
     tag: String,
     /// How it is shown: `0.5.0`, `0.4.0 (abcdef0 nightly 2026-11-10)`.
     label: String,
-    /// Whether it differs from this build in the way that matters: a newer
-    /// version on the stable channel, another revision on the nightly one,
-    /// anything after a switch.
-    newer: bool,
+    /// The build it is; its revision in full, empty on the stable channel.
+    build: Build,
 }
 
-/// `nsh upgrade [stable|nightly]`.
+impl Offer {
+    /// Whether `installed` is this build, or on the stable channel a later one.
+    fn is_met_by(&self, installed: &Build) -> bool {
+        installed.channel == self.build.channel
+            && match self.build.channel {
+                Channel::Stable => installed.version >= self.build.version,
+                Channel::Nightly => self.build.revision.starts_with(&installed.revision),
+            }
+    }
+}
+
+/// One build of nsh, as its `--version` tells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Build {
+    channel: Channel,
+    version: semver::Version,
+    /// The short revision.
+    revision: String,
+}
+
+impl Build {
+    /// This nsh.
+    fn this() -> Build {
+        Build::parse(env!("NSH_VERSION_TEXT")).expect("the version the build script stamped")
+    }
+
+    /// The nsh installed whole at `root`, if one runs there.
+    fn at(root: &Path) -> Option<Build> {
+        if !root.join("runtime").is_dir() {
+            return None;
+        }
+        Build::parse(&version_text(&executable(root))?)
+    }
+
+    /// Reads `[nsh ]0.5.0 (abcdef0[ nightly 2026-11-10])`.
+    fn parse(text: &str) -> Option<Build> {
+        let text = text.trim();
+        let text = text.strip_prefix("nsh ").unwrap_or(text);
+        let (version, build) = text.strip_suffix(')')?.split_once(" (")?;
+        let mut words = build.split(' ');
+        let revision = words.next().filter(|r| !r.is_empty())?.to_owned();
+        Some(Build {
+            channel: match words.next() {
+                Some("nightly") => Channel::Nightly,
+                _ => Channel::Stable,
+            },
+            version: semver::Version::parse(version).ok()?,
+            revision,
+        })
+    }
+}
+
+/// The nsh of the distribution at `root`.
+fn executable(root: &Path) -> PathBuf {
+    root.join("bin")
+        .join(if cfg!(windows) { "nsh.exe" } else { "nsh" })
+}
+
+/// What `exe --version` prints.
+fn version_text(exe: &Path) -> Option<String> {
+    let output = std::process::Command::new(exe).arg("--version").output();
+    let output = output.ok().filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// `nsh upgrade [--stable|--nightly]`.
 pub(crate) fn update(channel: Option<Channel>) -> anyhow::Result<()> {
     let current = Channel::current();
     let channel = channel.unwrap_or(current);
@@ -126,11 +217,14 @@ pub(crate) fn update(channel: Option<Channel>) -> anyhow::Result<()> {
 
     let step = ui::Step::start(format!("checking the {} channel", channel.name()));
     let offer = match channel {
-        Channel::Stable => stable(&agent, current)?,
-        Channel::Nightly => nightly(&agent, current)?,
+        Channel::Stable => stable(&agent)?,
+        Channel::Nightly => nightly(&agent)?,
     };
     step.finish();
-    if !offer.newer {
+    if channel != current {
+        return switch(&agent, &root, current, &offer, &asset, components);
+    }
+    if offer.is_met_by(&Build::this()) {
         ui::done(format!(
             "nsh {} is the latest on the {} channel",
             env!("NSH_VERSION_TEXT"),
@@ -146,40 +240,90 @@ pub(crate) fn update(channel: Option<Channel>) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let url = asset_url(&offer.tag, &asset);
-    let dir = crate::check::cache()?.join("updates");
-    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let archive = dir.join(format!("{}-{asset}", std::process::id()));
-    let result = (|| {
-        let step = ui::Step::start(format!("downloading nsh {}", offer.label));
-        download(&agent, &url, &archive, &step)?;
-        step.finish();
+    with_archive(&agent, &offer, &asset, |archive| {
         let step = ui::Step::start(format!("installing into {}", ui::path(&root)));
         set_aside(&root, &kept)?;
         let installed = installation
-            .install(&archive)
+            .install(archive)
             .with_context(|| format!("replace {}", root.display()));
         // Into the new distribution, or the old one if it stayed.
         put_back(&kept, &root)?;
         installed?;
         step.finish();
-        anyhow::Ok(())
+        Ok(())
+    })?;
+    finish(&exe, &offer, "updated to", &components)
+}
+
+/// Puts the other channel's installation in use at `root`, brought up to
+/// `offer` first; the one in use, of the channel `current`, takes its place
+/// in [`CHANNELS`].
+fn switch(
+    agent: &ureq::Agent,
+    root: &Path,
+    current: Channel,
+    offer: &Offer,
+    asset: &str,
+    mut components: Vec<&'static str>,
+) -> anyhow::Result<()> {
+    let channels = root.join(CHANNELS);
+    let next = channels.join(offer.build.channel.name());
+    let exe = executable(&next);
+    let installation = Installation::directory(&next, &exe)
+        .context("the nsh executable is not inside its distribution")?;
+    installation.remove_leftovers();
+    let waiting = Build::at(&next);
+    if waiting.is_some() {
+        // It keeps its own; the first of a channel gets those in use.
+        components = crate::component::installed(&next);
+    }
+    if !waiting.is_some_and(|build| offer.is_met_by(&build)) {
+        with_archive(agent, offer, asset, |archive| {
+            let step = ui::Step::start(format!("installing into {}", ui::path(&next)));
+            fs::create_dir_all(&next).with_context(|| format!("create {}", next.display()))?;
+            installation
+                .install(archive)
+                .with_context(|| format!("install into {}", next.display()))?;
+            step.finish();
+            Ok(())
+        })?;
+    }
+    exchange(root, &next, &channels.join(current.name()))?;
+    let there = crate::component::installed(root);
+    components.retain(|name| !there.contains(name));
+    finish(&executable(root), offer, "switched to", &components)
+}
+
+/// Downloads `offer`'s archive for `install`, and removes it after.
+fn with_archive(
+    agent: &ureq::Agent,
+    offer: &Offer,
+    asset: &str,
+    install: impl FnOnce(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let url = asset_url(&offer.tag, asset);
+    let dir = crate::check::cache()?.join("updates");
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let archive = dir.join(format!("{}-{asset}", std::process::id()));
+    let result = (|| {
+        let step = ui::Step::start(format!("downloading nsh {}", offer.label));
+        download(agent, &url, &archive, &step)?;
+        step.finish();
+        install(&archive)
     })();
     let _ = fs::remove_file(&archive);
-    result?;
+    result
+}
 
-    let installed = std::process::Command::new(&exe)
-        .arg("--version")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .unwrap_or_else(|| format!("nsh {}", offer.label));
-    ui::done(format!("updated to {installed}"));
+/// Reports the nsh now at `exe` (`done`: "updated to"), and has it add
+/// `components` and prebuild the app here.
+fn finish(exe: &Path, offer: &Offer, done: &str, components: &[&str]) -> anyhow::Result<()> {
+    let installed = version_text(exe).unwrap_or_else(|| format!("nsh {}", offer.label));
+    ui::done(format!("{done} {installed}"));
     if !components.is_empty() {
-        let status = std::process::Command::new(&exe)
+        let status = std::process::Command::new(exe)
             .args(["component", "add"])
-            .args(&components)
+            .args(components)
             .status()
             .context("add the components again")?;
         if !status.success() {
@@ -194,9 +338,114 @@ pub(crate) fn update(channel: Option<Channel>) -> anyhow::Result<()> {
     if let Ok(dir) = std::env::current_dir().and_then(|cwd| {
         crate::nshm::app_dir(&cwd).map_err(|e| std::io::Error::other(e.to_string()))
     }) {
-        crate::rust_app::spawn_prebuild(&exe, &dir);
+        crate::rust_app::spawn_prebuild(exe, &dir);
     }
     Ok(())
+}
+
+/// Moves the distribution at `root` to `parked` and the one at `next` to
+/// `root`, by renames, undone if one fails. What else `root` holds stays.
+fn exchange(root: &Path, next: &Path, parked: &Path) -> anyhow::Result<()> {
+    // An install script put this channel in use without taking it from here.
+    if fs::symlink_metadata(parked).is_ok() {
+        fs::remove_dir_all(parked).with_context(|| {
+            format!(
+                "remove the earlier installation in {} (is an nsh from there running?)",
+                parked.display()
+            )
+        })?;
+    }
+    let incoming = entry_names(next)?;
+    let mut names: Vec<OsString> = DISTRIBUTION.iter().map(OsString::from).collect();
+    names.extend(
+        incoming
+            .iter()
+            .filter(|n| !DISTRIBUTION.iter().any(|d| *n == d))
+            .cloned(),
+    );
+    // One at a time and `bin` last: a switch cut short leaves an nsh that can
+    // switch again.
+    names.sort_by_key(|name| name == "bin");
+
+    let mut moves = Vec::new();
+    let result = (|| {
+        fs::create_dir_all(parked).with_context(|| format!("create {}", parked.display()))?;
+        for name in &names {
+            let here = root.join(name);
+            if fs::symlink_metadata(&here).is_ok() {
+                relocate(&here, &parked.join(name), &mut moves)?;
+            }
+            if incoming.contains(name) {
+                relocate(&next.join(name), &here, &mut moves)?;
+            }
+        }
+        anyhow::Ok(())
+    })();
+    if let Err(error) = result {
+        undo(&moves).with_context(|| format!("undo the switch after: {error:#}"))?;
+        // Holds only directories by now.
+        let _ = fs::remove_dir_all(parked);
+        return Err(error.context("switch the channel"));
+    }
+    let _ = fs::remove_dir_all(next);
+    Ok(())
+}
+
+fn entry_names(dir: &Path) -> anyhow::Result<Vec<OsString>> {
+    fs::read_dir(dir)
+        .and_then(|entries| entries.map(|e| Ok(e?.file_name())).collect())
+        .with_context(|| format!("read {}", dir.display()))
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+/// Renames `from` to `to`, adding each rename done to `moves`. Windows
+/// refuses to rename a directory with a running executable or an open file
+/// in it, but renames the files: there it goes entry by entry.
+fn relocate(from: &Path, to: &Path, moves: &mut Vec<(PathBuf, PathBuf)>) -> anyhow::Result<()> {
+    let context = || format!("move {} to {}", from.display(), to.display());
+    let exists = fs::symlink_metadata(to).is_ok();
+    if !exists {
+        match fs::rename(from, to) {
+            Ok(()) => {
+                moves.push((from.to_owned(), to.to_owned()));
+                return Ok(());
+            }
+            Err(e)
+                if cfg!(windows)
+                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                    && is_real_dir(from) => {}
+            Err(e) => return Err(e).with_context(context),
+        }
+    } else if !(is_real_dir(from) && is_real_dir(to)) {
+        // A rename would replace it.
+        return Err(anyhow::anyhow!("it already exists")).with_context(context);
+    }
+    fs::create_dir_all(to).with_context(context)?;
+    for name in entry_names(from)? {
+        relocate(&from.join(&name), &to.join(&name), moves)?;
+    }
+    // One still open is left empty, and taken over by the next to go there.
+    let _ = fs::remove_dir(from);
+    Ok(())
+}
+
+/// Takes back the renames of [`relocate`], all it can.
+fn undo(moves: &[(PathBuf, PathBuf)]) -> anyhow::Result<()> {
+    let mut result = Ok(());
+    for (from, to) in moves.iter().rev() {
+        let undone = from
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::rename(to, from))
+            .with_context(|| format!("move {} back to {}", to.display(), from.display()));
+        if undone.is_err() {
+            result = undone;
+        }
+    }
+    result
 }
 
 /// The distribution's directory holding `exe` (`<root>/bin/nsh`), or why
@@ -248,7 +497,7 @@ fn kept_dir(root: &Path) -> anyhow::Result<PathBuf> {
 /// Moves the [`HOME_ENTRIES`] of `root` into `kept`; on failure, moves back
 /// what it moved.
 fn set_aside(root: &Path, kept: &Path) -> anyhow::Result<()> {
-    let mut moved = Vec::new();
+    let mut moves = Vec::new();
     let result = (|| {
         for name in HOME_ENTRIES {
             let from = root.join(name);
@@ -256,17 +505,14 @@ fn set_aside(root: &Path, kept: &Path) -> anyhow::Result<()> {
                 continue;
             }
             fs::create_dir_all(kept).with_context(|| format!("create {}", kept.display()))?;
-            fs::rename(&from, kept.join(name))
+            relocate(&from, &kept.join(name), &mut moves)
                 .with_context(|| format!("set {} aside", from.display()))?;
-            moved.push(name);
         }
         anyhow::Ok(())
     })();
-    if result.is_err() {
-        for name in moved {
-            let _ = fs::rename(kept.join(name), root.join(name));
-        }
-        let _ = fs::remove_dir(kept);
+    if result.is_err() && undo(&moves).is_ok() {
+        // Holds only directories by now.
+        let _ = fs::remove_dir_all(kept);
     }
     result
 }
@@ -286,7 +532,7 @@ fn put_back(kept: &Path, root: &Path) -> anyhow::Result<()> {
             left.push(entry.path());
             continue;
         }
-        fs::rename(entry.path(), &to).with_context(|| {
+        relocate(&entry.path(), &to, &mut Vec::new()).with_context(|| {
             format!(
                 "put {} back: move it to {} yourself",
                 entry.path().display(),
@@ -399,7 +645,7 @@ fn location(response: &ureq::http::Response<ureq::Body>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn stable(agent: &ureq::Agent, current: Channel) -> anyhow::Result<Offer> {
+fn stable(agent: &ureq::Agent) -> anyhow::Result<Offer> {
     let url = format!("https://github.com/{REPOSITORY}/releases/latest");
     let response = agent
         .get(&url)
@@ -411,11 +657,14 @@ fn stable(agent: &ureq::Agent, current: Channel) -> anyhow::Result<Offer> {
         .with_context(|| format!("GET {url}: {} names no release", response.status()))?;
     let version = semver::Version::parse(tag.trim_start_matches('v'))
         .with_context(|| format!("the latest release, {tag}, has no version"))?;
-    let this = semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("the package version");
     Ok(Offer {
         label: version.to_string(),
-        newer: current != Channel::Stable || version > this,
         tag,
+        build: Build {
+            channel: Channel::Stable,
+            version,
+            revision: String::new(),
+        },
     })
 }
 
@@ -426,7 +675,7 @@ fn tag_of(location: &str) -> Option<String> {
     (!tag.is_empty() && !tag.contains('/')).then(|| tag.to_owned())
 }
 
-fn nightly(agent: &ureq::Agent, current: Channel) -> anyhow::Result<Offer> {
+fn nightly(agent: &ureq::Agent) -> anyhow::Result<Offer> {
     let url = format!("https://github.com/{REPOSITORY}/releases/download/{NIGHTLY}/{RELEASE_INFO}");
     let mut body = get(agent, &url)?.into_body();
     let info: ReleaseInfo = serde_json::from_slice(
@@ -444,7 +693,12 @@ fn nightly(agent: &ureq::Agent, current: Channel) -> anyhow::Result<Offer> {
             Some(date) => format!("{} ({short} nightly {date})", info.version),
             None => format!("{} ({short} nightly)", info.version),
         },
-        newer: current != Channel::Nightly || !info.commit.starts_with(env!("NSH_GIT_SHA")),
+        build: Build {
+            channel: Channel::Nightly,
+            version: semver::Version::parse(&info.version)
+                .with_context(|| format!("{url} has no version"))?,
+            revision: info.commit,
+        },
     })
 }
 
@@ -655,6 +909,7 @@ mod tests {
         fs::write(root.join("nshms/icon@1.0.0/nshm.json"), "{}").unwrap();
         fs::create_dir_all(root.join("builds/abc")).unwrap();
         fs::create_dir_all(root.join("source/.git")).unwrap();
+        distribution_at(&root.join("channels/nightly"), "nightly");
         // The release, as `nsh-<host>.tar.gz` holds it: `nsh/...`.
         let release = dir.join("release/nsh");
         distribution_at(&release, "new");
@@ -683,6 +938,7 @@ mod tests {
         assert!(root.join("nshms/icon@1.0.0/nshm.json").is_file());
         assert!(root.join("builds/abc").is_dir());
         assert!(root.join("source/.git").is_dir());
+        assert!(root.join("channels/nightly/bin/nsh").is_file());
         assert!(!kept.exists());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -709,6 +965,141 @@ mod tests {
         assert!(!kept.exists());
         // Nothing set aside: nothing to do.
         put_back(&kept, &root).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn build(text: &str) -> Build {
+        Build::parse(text).unwrap()
+    }
+
+    #[test]
+    fn a_build_is_read_from_its_version() {
+        let nightly = build("nsh 0.12.0 (abcdef0 nightly 2026-12-30)\n");
+        assert_eq!(nightly.channel, Channel::Nightly);
+        assert_eq!(nightly.version, semver::Version::new(0, 12, 0));
+        assert_eq!(nightly.revision, "abcdef0");
+        assert_eq!(build("0.12.0 (abcdef0)").channel, Channel::Stable);
+        assert_eq!(Build::parse("nsh 0.12.0"), None);
+        assert_eq!(Build::parse(""), None);
+        assert_eq!(Build::this().channel, Channel::current());
+    }
+
+    #[test]
+    fn only_a_newer_build_of_the_channel_is_downloaded() {
+        let offer = |build: Build| Offer {
+            tag: String::new(),
+            label: String::new(),
+            build,
+        };
+        let stable = offer(build("0.12.0 (0000000)"));
+        assert!(stable.is_met_by(&build("0.12.0 (abcdef0)")));
+        assert!(stable.is_met_by(&build("0.12.1 (abcdef0)")));
+        assert!(!stable.is_met_by(&build("0.11.0 (abcdef0)")));
+        assert!(!stable.is_met_by(&build("0.12.0 (abcdef0 nightly 2026-12-30)")));
+        let mut nightly = build("0.12.0 (abcdef0 nightly 2026-12-30)");
+        nightly.revision = "abcdef0123456789".into();
+        let nightly = offer(nightly);
+        assert!(nightly.is_met_by(&build("0.12.0 (abcdef0 nightly 2026-12-30)")));
+        assert!(!nightly.is_met_by(&build("0.12.0 (1234567 nightly 2026-12-30)")));
+        assert!(!nightly.is_met_by(&build("0.12.0 (unknown nightly 2026-12-30)")));
+        assert!(!nightly.is_met_by(&build("0.12.0 (abcdef0)")));
+    }
+
+    fn runtime_of(root: &Path) -> String {
+        fs::read_to_string(root.join("runtime/version")).unwrap_or_default()
+    }
+
+    #[test]
+    fn switching_channels_keeps_both_installations() {
+        let dir = std::env::temp_dir().join(format!("nsh-switch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("nsh");
+        let (stable, nightly) = (root.join("channels/stable"), root.join("channels/nightly"));
+        distribution_at(&root, "stable");
+        fs::create_dir_all(root.join("components")).unwrap();
+        fs::write(root.join("components/web.json"), "{}").unwrap();
+        fs::create_dir_all(root.join("builds/abc")).unwrap();
+        // NSH's cache, on Windows.
+        fs::create_dir_all(root.join("dev-sessions")).unwrap();
+        distribution_at(&nightly, "nightly");
+        fs::write(nightly.join("NEW"), "").unwrap();
+
+        exchange(&root, &nightly, &stable).unwrap();
+        assert_eq!(runtime_of(&root), "nightly");
+        assert!(root.join("NEW").is_file());
+        assert!(!root.join("components").exists());
+        assert_eq!(runtime_of(&stable), "stable");
+        assert!(stable.join("components/web.json").is_file());
+        assert!(!nightly.exists());
+        assert!(root.join("builds/abc").is_dir());
+        assert!(root.join("dev-sessions").is_dir());
+
+        exchange(&root, &stable, &nightly).unwrap();
+        assert_eq!(runtime_of(&root), "stable");
+        assert!(root.join("components/web.json").is_file());
+        assert_eq!(runtime_of(&nightly), "nightly");
+        assert!(!stable.exists());
+
+        // An install script put the nightly in use: the one waiting is old.
+        distribution_at(&stable, "new stable");
+        fs::write(root.join("runtime/version"), "newer nightly").unwrap();
+        exchange(&root, &stable, &nightly).unwrap();
+        assert_eq!(runtime_of(&root), "new stable");
+        assert_eq!(runtime_of(&nightly), "newer nightly");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_switch_that_fails_is_undone() {
+        let dir = std::env::temp_dir().join(format!("nsh-switch-undo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("from/a")).unwrap();
+        fs::write(dir.join("from/a/file"), "a").unwrap();
+        fs::write(dir.join("from/b"), "b").unwrap();
+        fs::create_dir_all(dir.join("to")).unwrap();
+        fs::write(dir.join("to/b"), "in the way").unwrap();
+        let mut moves = Vec::new();
+        relocate(&dir.join("from/a"), &dir.join("to/a"), &mut moves).unwrap();
+        relocate(&dir.join("from/b"), &dir.join("to/b"), &mut moves).unwrap_err();
+        undo(&moves).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("from/a/file")).unwrap(), "a");
+        assert_eq!(fs::read_to_string(dir.join("from/b")).unwrap(), "b");
+        assert_eq!(fs::read_to_string(dir.join("to/b")).unwrap(), "in the way");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The nsh that switches runs from the `bin` it moves, and a host may run
+    /// from `runtime`.
+    #[cfg(windows)]
+    #[test]
+    fn what_runs_moves_with_its_channel() {
+        let dir = std::env::temp_dir().join(format!("nsh-switch-running-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("nsh");
+        let (stable, nightly) = (root.join("channels/stable"), root.join("channels/nightly"));
+        distribution_at(&root, "stable");
+        distribution_at(&nightly, "nightly");
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let exe = root.join("bin/nsh.exe");
+        fs::copy(system.join("ping.exe"), &exe).unwrap();
+        fs::write(nightly.join("bin/nsh.exe"), "nightly").unwrap();
+        let mut running = std::process::Command::new(&exe)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let switched = exchange(&root, &nightly, &stable);
+        let kept = kept_dir(&root).unwrap();
+        // It still runs while the channel now in use is upgraded.
+        let aside = set_aside(&root, &kept).and_then(|()| put_back(&kept, &root));
+        running.kill().unwrap();
+        running.wait().unwrap();
+        switched.unwrap();
+        aside.unwrap();
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "nightly");
+        assert!(stable.join("bin/nsh.exe").is_file());
+        assert_eq!(runtime_of(&stable), "stable");
+        assert_eq!(runtime_of(&root), "nightly");
         let _ = fs::remove_dir_all(&dir);
     }
 }
