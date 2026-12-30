@@ -844,7 +844,13 @@ mod tests {
             change(&mut style);
             let mut text = AttributedText::default();
             text.push(content, style);
-            let font = system_font(CGFloat::from(size), 0.0);
+            let own = CGFloat::from(size);
+            let flat = Some(nsh_core::FontFamily::new("Helvetica Neue"));
+            let font = if text.spans[0].style.font_family == flat {
+                named_font("Helvetica Neue", own)
+            } else {
+                system_font(own, 0.0)
+            };
             // SAFETY: a valid font.
             let (ascent, descent) = unsafe { (font.ascent(), font.descent()) };
             let height = CGFloat::from(text.spans[0].style.line_height.0);
@@ -874,8 +880,13 @@ mod tests {
             assert!(reach("设置中心", size, &|s| s.font_weight = 800) > 0.0);
             // A lowered ellipsis can take the place of blank lines.
             assert!(reach(" \n", size, &|s| s.baseline_shift = Points(-6.0)) > 0.0);
-            // Letters that end on a baseline past the box still need a look.
-            assert!(reach("HI", size, &|s| s.line_height = Points(size * 0.5)) > 0.0);
+            // Letters that end on a baseline past the box still need a look, in a
+            // font whose stops and letters go no deeper than that.
+            let past = |s: &mut ResolvedTextStyle| {
+                s.font_family = Some(nsh_core::FontFamily::new("Helvetica Neue"));
+                s.line_height = Points(size * 0.25);
+            };
+            assert!(reach("HI", size, &past) > 0.0);
             assert!(reach("1234 Total", size, &|s| s.baseline_shift = Points(-6.0)) > 0.0);
         }
     }

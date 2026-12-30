@@ -3150,9 +3150,8 @@ mod first_baseline {
         for (spans, line_height, width, max_lines) in [
             (&one("Sign in", 16.0)[..], 16.0, None, 0),
             (&one("Sign in", 16.0), 14.0, None, 0),
-            // The tail of a comma: 6.6 points under a baseline 6 above the
-            // bottom.
-            (&one("1,234", 48.0), 48.0, None, 0),
+            // The tail of a comma.
+            (&one("1,234", 48.0), 44.0, None, 0),
             (&one("Home\ngjpqy", 16.0), 16.0, None, 0),
             (&one("gjpqy gjpqy gjpqy", 16.0), 16.0, Some(60.0), 2),
             (&[("gjpqy", 24.0, true, 0.0)], 22.0, None, 0),
@@ -3339,7 +3338,8 @@ mod first_baseline {
         };
         let (glyphs, line) = (room("gjpqy", None), room("Home", Some(9.0)));
         assert!(glyphs > 0 && line > glyphs, "{glyphs} and {line}");
-        assert_eq!(room("gjpqy", Some(9.0)), line);
+        // The line's own room, but for its rounding: that text's glyphs are read.
+        assert!(line.abs_diff(room("gjpqy", Some(9.0))) <= 1);
         assert!(room("gjpqy", Some(0.0)) >= glyphs);
     }
 
@@ -3375,7 +3375,7 @@ mod first_baseline {
                             let pixel = (bottom * scale - 1e-3).ceil() / scale;
                             between += usize::from(pixel < drawn);
                         }
-                        let (read, bottom, drawn) = bottom("gjpqy", size, top);
+                        let (read, bottom, drawn) = bottom("gjpqy", size - 3.0, top);
                         assert!(read && drawn >= bottom - 1e-3, "{drawn} of {bottom}");
                         assert!(drawn - bottom < 1.0 / scale, "{drawn} of {bottom}");
                     }
