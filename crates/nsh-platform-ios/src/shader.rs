@@ -88,6 +88,11 @@ const LOOK_HZ: f32 = 4.0;
 /// pop takes, at 120 Hz.
 const ARRIVING_TICKS: u8 = 72;
 
+/// The ticks at the screen's rate after something moved: enough that a scroll
+/// or an animation, slower than the screen or not, keeps the link at one rate
+/// throughout.
+const MOVED_TICKS: u8 = 12;
+
 /// Whether the link only looks for shaders out of sight, `ticks` of
 /// [`ARRIVING_TICKS`] being left.
 fn only_looks(in_sight: bool, ticks: u8) -> bool {
@@ -142,7 +147,7 @@ struct ShaderState {
     backdrop_stale: bool,
     /// The children are masked: the frames show instead ([`hides`]).
     masked: bool,
-    /// It was due and out of sight when last looked at ([`Shaders::moved`]).
+    /// It was due and out of sight on the link's last tick.
     hidden: bool,
     /// Where the children's pictures are drawn, kept for the next.
     canvas: Option<Canvas>,
@@ -685,20 +690,13 @@ impl Shaders {
         self.wake();
     }
 
-    /// Views moved (a batch, a scroll, an animation): a shader that comes
-    /// into sight renders on the next refresh. Where the link runs at the
-    /// screen's rate, its tick finds that out.
+    /// Views moved (a batch, a scroll, an animation): the link has the
+    /// screen's rate again, for its next ticks to find a shader that came into
+    /// sight. It looks at no view itself, as a frame can call it several times.
     pub(crate) fn moved(&mut self) {
-        if !self.looking {
-            return;
-        }
-        let mut shows = false;
-        for state in self.views.values_mut().filter(|s| s.hidden) {
-            state.hidden = !crate::sight::shown(&state.host);
-            shows |= !state.hidden;
-        }
-        if shows {
-            self.wake();
+        self.arriving = self.arriving.max(MOVED_TICKS);
+        if self.looking {
+            self.run(true, false);
         }
     }
 
@@ -1580,8 +1578,8 @@ mod tests {
     }
 
     /// Out of sight, the link slows down once a page had the time to come in;
-    /// a shader that comes, a page about to show or one back in sight has it
-    /// at the screen's rate again.
+    /// a shader that comes, a page about to show, one back in sight or a view
+    /// that moved has it at the screen's rate again.
     #[test]
     fn the_link_slows_down_only_for_shaders_that_stay_out_of_sight() {
         assert!(only_looks(false, 0));

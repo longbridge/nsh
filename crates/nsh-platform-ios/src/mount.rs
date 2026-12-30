@@ -6028,6 +6028,8 @@ impl Mounter {
             if !(m.waiting_modals.is_empty() && m.closing_taken.is_empty()) {
                 let waiting = std::mem::take(&mut m.waiting_modals);
                 m.dirty_modals.extend(waiting);
+                // The wait took ticks of those a page has to come in.
+                m.shaders.revisit();
                 m.finish_navigation();
             }
         });
@@ -6144,6 +6146,8 @@ impl Mounter {
             {
                 m.deferred_stacks.swap_remove(i);
                 m.dirty_stacks.push(id);
+                // As in `present_waiting`.
+                m.shaders.revisit();
                 m.finish_navigation();
             }
         });
@@ -6543,6 +6547,7 @@ impl Mounter {
             .as_ref()
             .is_some_and(|c| c.isCollapsed() != split.collapsed);
         if moved {
+            self.shaders.revisit();
             self.finish_navigation();
         } else {
             self.report_split_sizes(id);
@@ -6559,6 +6564,8 @@ impl Mounter {
         mode: objc2_ui_kit::UISplitViewControllerDisplayMode,
         system: bool,
     ) {
+        // UIKit moves the columns itself: a shader in one goes on at once.
+        self.shaders.revisit();
         let Some(split) = self.splits.get_mut(&id) else {
             return;
         };
