@@ -2212,14 +2212,28 @@ struct PartedProps {
     months: u32,
     /// The calendar's width, else its content's.
     width: Option<f32>,
+    /// The width of the box around the calendar, which does not stretch
+    /// it, else the screen's.
+    space: Option<f32>,
+    /// The value, `YYYY-MM-DD` (default 2026-10-09).
+    value: Option<String>,
+    /// Today drawn wider than the other days (`[28]`).
+    mark: bool,
 }
 
 /// A calendar whose parts take the app's classes.
 #[component]
 fn Parted(props: PartedProps) -> impl IntoElement {
+    let value = props
+        .value
+        .as_deref()
+        .map_or(d(2026, 10, 9), |v| v.parse().unwrap());
     let mut el = calendar()
-        .default_value(Date::Single(Some(d(2026, 10, 9))))
+        .default_value(Date::Single(Some(value)))
         .number_of_months(props.months);
+    if props.mark {
+        el = el.render_item(|e: &CalendarEntry| text(marked(e)));
+    }
     if let Some(c) = props.row {
         el = el.row_class(SharedString::from(c));
     }
@@ -2235,7 +2249,11 @@ fn Parted(props: PartedProps) -> impl IntoElement {
     if let Some(w) = props.width {
         el = el.w(px(w));
     }
-    view().items_start().child(el)
+    let mut around = view().items_start();
+    if let Some(w) = props.space {
+        around = around.w(px(w));
+    }
+    around.child(el)
 }
 
 /// Where the days `days` are, `x y w h` each (`-` for one not on screen).
@@ -2274,6 +2292,9 @@ fn the_apps_classes_lay_the_parts_out_as_before() {
         month: None,
         months: 1,
         width: None,
+        space: None,
+        value: None,
+        mark: false,
     };
     let days = ["2026-10-01", "2026-10-07", "2026-10-31"];
     let two = ["2026-10-01", "2026-10-31", "2026-11-01", "2026-11-30"];
@@ -2313,6 +2334,88 @@ fn the_apps_classes_lay_the_parts_out_as_before() {
                 differ.push(format!("{p:?}\n  laid out {laid}\n  before   {expected}"));
             }
         }
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
+/// In a room narrower than its content, a calendar shrinks as `main` laid
+/// it out: no further than its items' own widths and the months' padding
+/// let it, its columns sharing the room (and its days wrapping where the
+/// room is less than they need), whatever classes the app gives its parts.
+#[test]
+fn a_calendar_in_a_narrower_room_shrinks_as_before() {
+    let base = PartedProps {
+        row: None,
+        body: None,
+        item: None,
+        month: None,
+        months: 1,
+        width: None,
+        space: None,
+        value: None,
+        mark: false,
+    };
+    let days = ["2026-10-01", "2026-10-07", "2026-10-31"];
+    let two = [
+        "2026-10-01",
+        "2026-10-31",
+        "2026-11-01",
+        "2026-11-28",
+        "2026-11-30",
+    ];
+    let c = |s: &str| Some(s.to_owned());
+    // In rooms 100 and 220 wide.
+    #[rustfmt::skip]
+    let cases: Vec<(PartedProps, &[&str], [&str; 2])> = vec![
+        (PartedProps { row: c("flex w-full mt-2"), ..base.clone() }, &days,
+            ["57 50 14 33, 43 91 14 34, 86 216 14 34", "64 50 16 16, 48 74 16 17, 96 149 16 17"]),
+        (PartedProps { row: c("flex-row justify-between"), ..base.clone() }, &days,
+            ["57 34 14 33, 43 67 14 34, 86 168 14 34", "64 34 16 16, 48 50 16 17, 96 101 16 17"]),
+        (PartedProps { row: c("gap-1"), ..base.clone() }, &days,
+            ["59 34 11 33, 45 67 10 34, 89 168 11 34", "80 34 16 16, 60 50 16 17, 120 101 16 17"]),
+        (PartedProps { body: c("gap-4"), months: 2, ..base.clone() }, &two,
+            ["31 34 8 33, 46 168 8 34, 70 34 8 16, 116 118 8 33, 78 151 7 34", "58 34 15 33, 87 168 15 34, 118 34 15 16, 205 118 15 33, 133 151 14 34"]),
+        (PartedProps { body: c("flex"), months: 2, ..base.clone() }, &two,
+            ["35 34 9 33, 53 168 9 34, 62 34 9 16, 115 118 9 33, 71 151 9 34", "63 34 16 16, 94 101 16 17, 110 34 16 16, 204 84 16 17, 126 101 15 17"]),
+        (PartedProps { item: c("w-8 flex-none"), ..base.clone() }, &days,
+            ["128 34 32 16, 96 50 32 17, 192 101 32 17", "128 34 32 16, 96 50 32 17, 192 101 32 17"]),
+        (PartedProps { item: c("w-8"), ..base.clone() }, &days,
+            ["73 34 18 16, 55 50 18 17, 110 101 18 17", "126 34 31 16, 94 50 32 17, 189 101 31 17"]),
+        (PartedProps { item: c("h-8 min-w-8"), ..base.clone() }, &days,
+            ["128 64 32 32, 96 96 32 32, 192 192 32 32", "128 64 32 32, 96 96 32 32, 192 192 32 32"]),
+        (PartedProps { month: c("flex-none"), months: 2, ..base.clone() }, &two,
+            ["64 34 16 16, 96 101 16 17, 112 34 16 16, 208 84 16 17, 128 101 16 17", "64 34 16 16, 96 101 16 17, 112 34 16 16, 208 84 16 17, 128 101 16 17"]),
+        (PartedProps { ..base.clone() }, &days,
+            ["57 34 14 33, 43 67 14 34, 86 168 14 34", "64 34 16 16, 48 50 16 17, 96 101 16 17"]),
+    ];
+    #[rustfmt::skip]
+    let rooms: Vec<(PartedProps, &[&str], &str)> = vec![
+        (PartedProps { months: 2, item: c("w-8"), space: Some(390.0), ..base.clone() }, &two, "111 50 28 17, 167 118 28 16, 195 50 28 17, 362 101 28 17, 223 118 28 16"),
+        (PartedProps { months: 2, item: c("w-8"), month: c("p-3"), space: Some(390.0), ..base.clone() }, &two, "110 62 24 17, 159 130 24 16, 207 62 24 17, 354 113 24 17, 231 130 25 16"),
+        (PartedProps { item: c("w-10"), space: Some(240.0), ..base.clone() }, &days, "137 34 34 16, 103 50 34 17, 206 101 34 17"),
+        (PartedProps { months: 2, space: Some(160.0), ..base.clone() }, &two, "46 34 11 33, 69 168 11 34, 80 34 11 16, 149 118 11 33, 91 151 12 34"),
+    ];
+    let mut differ = Vec::new();
+    let mut check = |p: PartedProps, days: &[&str], expected: &str| {
+        let laid = frames_of(p.clone(), days);
+        if laid != expected {
+            differ.push(format!("{p:?}\n  laid out {laid}\n  before   {expected}"));
+        }
+    };
+    for (props, days, [narrow, wider]) in cases {
+        for (space, expected) in [(100.0, narrow), (220.0, wider)] {
+            check(
+                PartedProps {
+                    space: Some(space),
+                    ..props.clone()
+                },
+                days,
+                expected,
+            );
+        }
+    }
+    for (props, days, expected) in rooms {
+        check(props, days, expected);
     }
     assert!(differ.is_empty(), "{}", differ.join("\n"));
 }

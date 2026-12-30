@@ -320,3 +320,26 @@ fn the_mark_changing_lays_the_container_out_again() {
         assert_eq!(width(&c.commit().unwrap()), Some(expected));
     }
 }
+
+/// In a room narrower than its content a row shrinks as unmarked: to the
+/// room, but no narrower than its items' bases and minimums.
+#[test]
+fn a_row_in_a_narrower_room_shrinks_as_unmarked() {
+    let shares = [
+        (SHARE, 10.0, 10.0),
+        (SHARE, 30.0, 10.0),
+        (SHARE, 20.0, 10.0),
+    ];
+    let floored: Styles<'_> = &[("flex", Number(1.0)), ("minWidth", Number(30.0))];
+    let held = [
+        (floored, 10.0, 10.0),
+        (floored, 30.0, 10.0),
+        (floored, 20.0, 10.0),
+    ];
+    for (items, width) in [(&shares[..], 60.0), (&held[..], 90.0)] {
+        let parent: Styles<'_> = &[("alignItems", Str("flex-start")), ("width", Number(60.0))];
+        let marked = lay(true, parent, ROW, items);
+        assert_eq!(marked, lay(false, parent, ROW, items));
+        assert_eq!(marked.0.size.width.0, width);
+    }
+}

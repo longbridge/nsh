@@ -2126,7 +2126,7 @@ where
         .resolve_or_zero(None, none),
     };
     let children: Vec<NodeId> = view.child_ids(node).collect();
-    let max_content = shares.size(view, &children, AvailableSpace::MaxContent);
+    let (max_content, bases) = shares.size(view, &children, AvailableSpace::MaxContent);
     let available = if vertical {
         inputs.available_space.height
     } else {
@@ -2134,12 +2134,12 @@ where
     };
     let content = match available {
         AvailableSpace::MaxContent => max_content,
-        AvailableSpace::MinContent => shares.size(view, &children, AvailableSpace::MinContent),
-        // As wide as its content, within the space but no narrower than
-        // its content can be.
-        AvailableSpace::Definite(space) if space - main_insets < max_content => shares
-            .size(view, &children, AvailableSpace::MinContent)
-            .max(space - main_insets),
+        AvailableSpace::MinContent => shares.size(view, &children, AvailableSpace::MinContent).0,
+        // As unmarked: its content's size up to the space, unless its items'
+        // bases and minimums come to more.
+        AvailableSpace::Definite(space) if space - main_insets < max_content => {
+            bases.max(space - main_insets)
+        }
         AvailableSpace::Definite(_) => max_content,
     };
     let mut size = content + main_insets;
@@ -2190,13 +2190,15 @@ struct Share {
 
 impl Shares {
     /// The size of the container's content along its main axis under
-    /// `constraint` (max- or min-content).
+    /// `constraint` (max- or min-content), and what its items' hypothetical
+    /// sizes, margins and gaps come to on one line (none when it wraps): no
+    /// less than that is laid out in a smaller space.
     fn size<C, M>(
         &self,
         view: &mut View<'_, C, M>,
         children: &[NodeId],
         constraint: AvailableSpace,
-    ) -> f32
+    ) -> (f32, f32)
     where
         M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
     {
@@ -2209,9 +2211,20 @@ impl Shares {
             widest = widest.max(contribution + share.margins);
             items.push(share);
         }
+        let gaps = self.gap * items.len().saturating_sub(1) as f32;
+        let bases = match self.wrap {
+            true => 0.0,
+            false => {
+                items
+                    .iter()
+                    .map(|item| item.basis.maybe_min(item.max).max(item.min) + item.margins)
+                    .sum::<f32>()
+                    + gaps
+            }
+        };
         // Items in lines of their own wrap to the widest of them.
         if self.wrap && constraint == AvailableSpace::MinContent {
-            return widest;
+            return (widest, bases);
         }
         let mut chosen = items
             .iter()
@@ -2229,8 +2242,7 @@ impl Shares {
         } else if chosen < 0.0 && shrink < 1.0 {
             chosen *= shrink;
         }
-        let gaps = self.gap * items.len().saturating_sub(1) as f32;
-        items
+        let size = items
             .iter()
             .map(|item| {
                 let flexed = if chosen > 0.0 {
@@ -2243,7 +2255,8 @@ impl Shares {
                 (item.basis + flexed).maybe_min(item.max).max(item.min) + item.margins
             })
             .sum::<f32>()
-            + gaps
+            + gaps;
+        (size, bases)
     }
 
     /// `child` as an item under `constraint` and its contribution (without
