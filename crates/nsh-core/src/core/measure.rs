@@ -530,17 +530,9 @@ impl<M: TextEngine> Core<M> {
     /// from where it is laid out. An animated inset or a mirrored horizontal
     /// list makes this shift unknown.
     fn pin_shift(&self, key: Key) -> Option<(f32, f32)> {
-        match self.pin_range(key) {
-            Some(range) => self.shift_in(range),
-            None => Some((0.0, 0.0)),
-        }
-    }
-
-    /// [`Self::pin_shift`] in the range [`Self::pin_range`] found.
-    fn shift_in(
-        &self,
-        (view, scroll, range): (&Node, &ScrollState, &StickyRange),
-    ) -> Option<(f32, f32)> {
+        let Some((view, scroll, range)) = self.pin_range(key) else {
+            return Some((0.0, 0.0));
+        };
         let horizontal = scroll.horizontal;
         if range.offset.is_some() || (horizontal && view.list.as_ref().is_some_and(|l| l.mirrored))
         {
@@ -1198,15 +1190,17 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Calls `f` with `key` and the views around it up to its root view, and
-    /// whether a scroll view may hold the view in place: list rows, and views
-    /// styled sticky.
+    /// whether a scroll view may hold the view in place: views styled sticky,
+    /// and list rows with a sticky range.
     pub(super) fn anchor_path(&self, mut key: Key, mut f: impl FnMut(Key, bool)) {
         loop {
             let node = &self.nodes[key as usize];
             let last = node.parent == NO_KEY || node.is_overlay() || self.own_root_view(key);
             let may_stick = !last
-                && (node.kind == Kind::Cell
-                    || (node.rare.as_ref()).is_some_and(|rare| rare.sticky.is_some()));
+                && match node.kind {
+                    Kind::Cell => self.pin_range(key).is_some(),
+                    _ => (node.rare.as_ref()).is_some_and(|rare| rare.sticky.is_some()),
+                };
             f(key, may_stick);
             if last {
                 return;
@@ -1232,16 +1226,15 @@ impl<M: TextEngine> Core<M> {
 
     /// How far the scroll views around them hold the rows and views `may_stick`,
     /// innermost first, from where they are laid out, in their root view;
-    /// `None` when none has a sticky range. A shift [`Self::pin_shift`] does
-    /// not know is left out.
+    /// `None` when there are none. A shift [`Self::pin_shift`] does not know is
+    /// left out.
     pub(super) fn pinned_shift(&self, may_stick: &[Key]) -> Option<Point<Points>> {
-        let mut shift = None;
+        if may_stick.is_empty() {
+            return None;
+        }
+        let mut shift = Point::<Points>::default();
         for &key in may_stick {
-            let Some(range) = self.pin_range(key) else {
-                continue;
-            };
-            let shift = shift.get_or_insert_with(Point::<Points>::default);
-            if let Some((x, y)) = self.shift_in(range)
+            if let Some((x, y)) = self.pin_shift(key)
                 && (x, y) != (0.0, 0.0)
             {
                 let scale = self.page_origin(key).scale;
@@ -1249,7 +1242,7 @@ impl<M: TextEngine> Core<M> {
                 shift.y += Points(y * scale);
             }
         }
-        shift
+        Some(shift)
     }
 
     /// [`Self::shown_bounds`] of node `key`, with the scale it shows at.

@@ -2473,6 +2473,82 @@ fn an_overlay_opened_with_the_first_sticky_view_is_told_one_place() {
 }
 
 #[test]
+fn an_overlay_by_a_view_that_does_not_stick_is_told_its_place_before_its_content() {
+    let listen = |id, event| Op::Listen {
+        id,
+        event,
+        enabled: true,
+    };
+    let mut c = sectioned_page();
+    // The view after the section, with the heading stuck beside it.
+    c.set_scroll_offset(2, point(px(0.0), px(400.0)), u32::MAX);
+    popup_below(&mut c, crate::overlay::OverlayAnchor::Node(12));
+    apply(
+        &mut c,
+        vec![
+            listen(90, EventKind::Position),
+            listen(92, EventKind::Layout),
+        ],
+    );
+    c.take_events(&mut Vec::new());
+    let size = [
+        ("width", StyleValue::Number(30.0)),
+        ("height", StyleValue::Number(18.0)),
+    ];
+    apply(&mut c, vec![style_op(92, &size)]);
+    c.commit();
+    let mut events = Vec::new();
+    c.take_events(&mut events);
+    let told: Vec<_> = (events.iter())
+        .filter_map(|event| match event {
+            crate::element::JsEvent::Event(id, kind, _) => Some((*id, *kind)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told, [(90, EventKind::Position), (92, EventKind::Layout)]);
+}
+
+#[test]
+fn a_layout_that_leaves_a_stuck_anchor_in_place_tells_the_platform_no_other_anchor() {
+    let mut c = sectioned_page();
+    popup_below(&mut c, crate::overlay::OverlayAnchor::Node(8));
+    assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 200.0), (20.0, 64.0));
+    // The header grows by 20, and what the popup shows by 2: the heading is
+    // laid out lower and held where it was.
+    let height = |height| [("height", StyleValue::Number(height))];
+    apply(
+        &mut c,
+        vec![style_op(3, &height(120.0)), style_op(92, &height(18.0))],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(shown_at(&c, 90).origin, point(px(20.0), px(64.0)));
+    let props = |item: &&MountItem| matches!(item, MountItem::ViewProps { id: 90, .. });
+    assert_eq!(batch.items.iter().filter(props).count(), 0);
+}
+
+#[test]
+fn an_overlay_by_a_plain_row_keeps_no_rows_and_looks_again_only_for_other_ones() {
+    let kept = |c: &Core<FakeEngine>| {
+        let state = c.overlay(c.key(90).unwrap()).unwrap();
+        state.kept_around_anchor()
+    };
+    let (mut c, _, _) = list_with_sticky_rows(&[0, 10]);
+    let row = cell_showing(&c, 2, 3);
+    popup_below(&mut c, crate::overlay::OverlayAnchor::Node(row));
+    assert!(kept(&c).is_empty());
+    let looked = c.anchor_paths_epoch;
+    apply(&mut c, vec![prop_op(2, Prop::StickyOffset(px(5.0)))]);
+    popup_after_scroll(&mut c, 2, 0.0, 100.0);
+    assert_eq!(c.anchor_paths_epoch, looked, "the ranges only moved");
+    apply(
+        &mut c,
+        vec![prop_op(2, Prop::StickyIndices(vec![0, 3, 10]))],
+    );
+    c.commit();
+    assert_eq!(kept(&c), [c.key(row).unwrap()]);
+}
+
+#[test]
 fn an_overlay_follows_a_view_that_stops_sticking_as_the_popup_is_laid_out() {
     use StyleValue::{Number, Str};
     let mut c = sectioned_page();

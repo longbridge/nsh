@@ -289,6 +289,14 @@ pub(super) struct OverlayState {
     pub(super) explicit_trigger: Option<NodeId>,
 }
 
+#[cfg(test)]
+impl OverlayState {
+    /// The views and rows kept as those that may hold its anchor.
+    pub(super) fn kept_around_anchor(&self) -> Vec<Key> {
+        self.anchor_pins.borrow()[0].may_stick.clone()
+    }
+}
+
 impl OverlayState {
     /// A hint the pointer or the focus the keyboard moved shows.
     pub(super) fn hint_shown(&self) -> bool {
@@ -3140,8 +3148,8 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// How far the sticky views and rows around what overlay `key` is placed
-    /// against hold that from where it is laid out; `None` when none of them
-    /// can. Between two views, as the anchor's bounds take a side from each.
+    /// against hold that from where it is laid out; `None` when there are
+    /// none. Between two views, as the anchor's bounds take a side from each.
     fn anchor_shift(
         &self,
         key: Key,
@@ -3188,22 +3196,25 @@ impl<M: TextEngine> Core<M> {
                 }
             });
         }
-        // Not in the benchmarks, which are release builds.
-        #[cfg(all(test, debug_assertions))]
-        {
+        self.pinned_shift(&pins.may_stick)
+    }
+
+    /// Checks what overlay `key`, just placed, kept around its anchors against
+    /// a fresh walk, and that `pinning_scrolls` counts the scroll views that
+    /// hold views. Not in the benchmarks, which are release builds.
+    #[cfg(all(test, debug_assertions))]
+    fn check_anchor_pins(&self, key: Key) {
+        for pins in self.overlay(key).unwrap().anchor_pins.borrow().iter() {
+            if pins.anchor == NO_KEY || pins.epoch != self.anchor_paths_epoch {
+                continue;
+            }
             let (mut now, paths) = (Vec::new(), self.anchor_paths.borrow());
-            self.anchor_path(anchor, |key, may_stick| {
+            self.anchor_path(pins.anchor, |key, may_stick| {
                 assert!(paths.contains(&key), "{key} is not noted");
                 now.extend(may_stick.then_some(key));
             });
             assert_eq!(pins.may_stick, now, "a change was missed");
         }
-        self.pinned_shift(&pins.may_stick)
-    }
-
-    /// Checks that `pinning_scrolls` counts the scroll views that hold views.
-    #[cfg(all(test, debug_assertions))]
-    fn check_pinning_scrolls(&self) {
         let pins = |node: &super::Node| {
             (node.scroll.as_ref())
                 .is_some_and(|scroll| super::parent_viewport::holds_any(&scroll.page_sticky))
@@ -3266,12 +3277,10 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         };
-        #[cfg(all(test, debug_assertions))]
-        self.check_pinning_scrolls();
+        // A sticky view has no range before the end of its first layout.
+        let sticks = self.pinning_scrolls > 0 || !self.sticky_nodes.is_empty();
         let shift = match anchor {
-            Some(_) if self.pinning_scrolls > 0 => {
-                self.anchor_shift(key, resolved_anchor, config.placement)
-            }
+            Some(_) if sticks => self.anchor_shift(key, resolved_anchor, config.placement),
             _ => None,
         };
         let anchor = anchor.map(|mut bounds| {
@@ -3467,6 +3476,11 @@ impl<M: TextEngine> Core<M> {
             }
             _ => placed,
         };
+        // The sticky ranges are updated after the layout, and the overlay is
+        // placed again then: it is told of that place alone.
+        if during_layout && shift.is_some() {
+            return placed.origin;
+        }
         let bounds = Bounds {
             origin: placed.origin,
             size: frame.size,
@@ -3474,9 +3488,7 @@ impl<M: TextEngine> Core<M> {
         let node = &self.nodes[key as usize];
         let (id, listens) = (node.id, node.events.contains(EventKind::Position));
         let state = self.overlay_mut(key).expect("overlay");
-        // The lists and sticky ranges are updated after the layout, and the
-        // overlay is placed again then: it is told of that place alone.
-        if !during_layout && state.placed != Some((placed, bounds)) {
+        if state.placed != Some((placed, bounds)) {
             state.placed = Some((placed, bounds));
             if listens {
                 state.told = Some(placed.available);
@@ -4031,6 +4043,8 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             let origin = self.overlay_origin(key, frame, false);
+            #[cfg(all(test, debug_assertions))]
+            self.check_anchor_pins(key);
             if origin != frame.origin {
                 self.set_frame(
                     key,

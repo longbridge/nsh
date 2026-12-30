@@ -590,8 +590,12 @@ impl<M: TextEngine> Core<M> {
                 .expect("scroll")
                 .page_sticky;
             let held = usize::from(holds_any(sent));
+            let others = !all.iter().map(|r| r.cell).eq(sent.iter().map(|r| r.cell));
             *sent = all;
             self.pinning_scrolls = self.pinning_scrolls + holds - held;
+            if others {
+                self.forget_anchor_paths();
+            }
             self.mount.push(MountItem::StickyCells { id, cells });
         }
     }
