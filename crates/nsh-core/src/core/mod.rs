@@ -1453,8 +1453,11 @@ impl Node {
         {
             events.set(EventKind::PressOutside, false);
         }
-        // A text that can be cut only hears the pointer.
-        if self.overlay_watched & !overlay::watch::CUT != 0 || self.drag_source {
+        // A text that can be cut only hears the pointer, a root view may
+        // only hear the back button.
+        if self.overlay_watched & !(overlay::watch::CUT | overlay::watch::BACK) != 0
+            || self.drag_source
+        {
             events.set(EventKind::Touch, true);
         }
         if self.input.as_ref().is_some_and(|i| i.reports_selection) {
@@ -1466,6 +1469,9 @@ impl Node {
         }
         if self.overlay_watched & overlay::watch::HOST != 0 {
             events.set(EventKind::PressOutside, true);
+        }
+        if self.overlay_watched & overlay::watch::BACK != 0 {
+            events.set(EventKind::BackPress, true);
         }
         if self.states & crate::tailwind::state::DISABLED != 0 {
             for e in DISABLED_OFF {

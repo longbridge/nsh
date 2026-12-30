@@ -663,10 +663,11 @@ if (action === "rename" && value !== null) name.set(value);
 
 在 Android 上，返回键（或返回手势）按以下顺序处理：
 
-1. 最上层的对话框：报告取消（`on_cancel`、`onCancel`），`close_on_escape` / `closeOnEscape` 为 true（默认）时关闭。
-2. 你的返回监听器（Rust 中是 `on_back_press`，TSX 中是 `nsh/mobile` 的 `BackHandler`），最近添加的最先执行。
-3. 最上层的栈：栈顶页面报告返回事件，`pop_on_back` / `popOnBack` 为 true 时弹出。
-4. 都没有处理：应用退出。
+1. 最上层的对话框里（没有打开的对话框时是页面上）打开着的菜单、弹出框或其他监听 `on_cancel` / `onCancel` 的[浮层](../elements/overlay.md)。
+2. 最上层的对话框：报告取消（`on_cancel`、`onCancel`），`close_on_escape` / `closeOnEscape` 为 true（默认）时关闭。
+3. 你的返回监听器（Rust 中是 `on_back_press`，TSX 中是 `nsh/mobile` 的 `BackHandler`），最近添加的最先执行。
+4. 最上层的栈：栈顶页面报告返回事件，`pop_on_back` / `popOnBack` 为 true 时弹出。
+5. 都没有处理：应用退出。
 
 监听器处理了按键时返回 `true`，栈就不会弹出。注册了监听器时，Android 的返回手势不会预览弹出效果（手势结束后应用才给出答复），所以只在监听器可能处理按键时才注册它：
 

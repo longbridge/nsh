@@ -101,11 +101,16 @@ pub(crate) fn back(tree: &mut Mounter, control: &EngineControl, app_first: bool)
     use nsh_core::navigation::{Back, back_target, innermost};
     let scope = focus_scope(tree);
     let newest = (scope != ROOT_ID).then_some(scope);
-    let app_listens = app_first
+    let listens = app_first
         && tree
-            .get(ROOT_ID)
+            .get(scope)
             .is_some_and(|v| v.events.contains(EventKind::BackPress));
-    let target = back_target(newest, app_listens, |modal| {
+    // An overlay in the newest modal goes before that modal.
+    if listens && newest.is_some() {
+        control.dispatch_event(scope, EventKind::BackPress, EventPayload::None);
+        return true;
+    }
+    let target = back_target(newest, listens, |modal| {
         let stacks: Vec<_> = tree
             .views
             .iter()

@@ -551,6 +551,9 @@ pub(crate) struct ModalIvars {
     /// `closeOnEscape`: the Escape key (and VoiceOver's escape gesture)
     /// closes it natively.
     close_on_escape: Cell<bool>,
+    /// An overlay open in it (a menu) takes those first: the core listens
+    /// to `BackPress` on it.
+    hears_back: Cell<bool>,
     /// It appears and leaves with an animation.
     animated: Cell<bool>,
     /// The user closed it natively; the app has not hidden it yet.
@@ -776,6 +779,7 @@ impl ModalController {
             orientations: Cell::new(UIInterfaceOrientationMask::empty()),
             close_on_swipe: Cell::new(false),
             close_on_escape: Cell::new(false),
+            hears_back: Cell::new(false),
             animated: Cell::new(true),
             closed: Cell::new(false),
             dismissing: Cell::new(false),
@@ -969,8 +973,13 @@ impl ModalController {
         }
     }
 
-    /// Escape: reported as `cancel`, and closed natively with
-    /// `closeOnEscape` (reported when done).
+    /// Whether an overlay open in it takes Escape before it does.
+    pub(crate) fn set_hears_back(&self, hears: bool) {
+        self.ivars().hears_back.set(hears);
+    }
+
+    /// Escape: for an overlay open in it, else reported as `cancel`, and
+    /// closed natively with `closeOnEscape` (reported when done).
     fn cancel(&self) {
         let ivars = self.ivars();
         // Not presented, already dismissing, or under another modal (the top one handles it).
@@ -982,6 +991,10 @@ impl ModalController {
             return;
         }
         let (id, control) = (ivars.id, ivars.control.clone());
+        if ivars.hears_back.get() {
+            control.dispatch_event(id, EventKind::BackPress, EventPayload::None);
+            return;
+        }
         control.dispatch_event(id, EventKind::RequestClose, close_reason("cancel"));
         if !ivars.close_on_escape.get() {
             return;

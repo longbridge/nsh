@@ -2435,7 +2435,9 @@ fn js_turning_its_back_listener_off_leaves_back_to_a_shown_overlay() {
     c.commit();
     let root_hears_back = |c: &Core<FakeEngine>| {
         let root = c.key(ROOT_ID).unwrap();
-        c.nodes[root as usize].events.contains(EventKind::BackPress)
+        c.nodes[root as usize]
+            .mounted_events()
+            .contains(EventKind::BackPress)
     };
     assert!(root_hears_back(&c), "the popover hears back");
 

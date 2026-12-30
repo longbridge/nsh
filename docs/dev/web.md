@@ -1127,7 +1127,8 @@ browsers' touches into what phones report:
   `-selected`, `-checked`, `-busy`, `-expanded`, `-value*`, `-live`, `-hidden`, the hint as `aria-description`);
   `Command::Announce` writes into a polite live region and clears it 7 s later (`ANNOUNCE_CLEAR`), so the message
   does not stay in the accessibility tree; `Command::AccessibilityFocus` focuses the view.
-- **Going back** (`back`) is decided from what is mounted, as on Android and the desktops: a stack inside the newest
+- **Going back** (`back`) is decided from what is mounted, as on Android and the desktops: an overlay open in the newest
+  dialog hears it first (the dialog's `onBackPress`, which the core listens to meanwhile), else a stack inside the
   dialog pops, else the dialog gets the close attempt (`onCancel`, reason `"cancel"`) and closes natively when
   `closeOnEscape` (the default), reporting `onOpenChange({ open: false, reason: "cancel" })` and `onClose`; without a dialog the root's
   `onBackPress` hears it when the app listens, else the innermost stack's top page gets `onBackPress` when it listens
@@ -1208,7 +1209,8 @@ browsers' touches into what phones report:
   of the app's, or an overlay listening to `onCancel`) the app has one entry more, always the top one (pages and
   dialogs that come meanwhile go under it, with the address shown), so the browser's back reaches it
   as Android's back button does instead of leaving the page (a back none of them takes, with nothing to go back, lets
-  the browser go on, and the entry waits until the app listens again); entries the app takes away itself are gone back over with
+  the browser go on, and the entry waits until the app listens again); a dialog has one more above its own while an
+  overlay in it hears the back button (`backDepth`), so it keeps its own when the overlay takes a back; entries the app takes away itself are gone back over with
   `history.go`, whose `popstate` is ignored, and a back the app refuses gets its entry again; a new `run` goes back
   to the first entry. Those steps (`stepHistory`) wait while the page is leaving for another document, since a
   traversal asked for after that navigation started cancels it (a host page sends the page elsewhere as the app closes
