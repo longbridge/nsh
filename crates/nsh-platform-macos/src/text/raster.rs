@@ -1931,18 +1931,13 @@ pub(crate) const UNIT: CGRect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        cell::RefCell,
-        rc::Rc,
-        sync::{Arc, Mutex, MutexGuard},
-        time::Duration,
-    };
+    use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
     use nsh_core::{
         AttributedText, Bounds, Color, MountBatch, MountItem, Point, Points, ROOT_ID,
         ResolvedTextStyle, Size, TextEngine, ViewKind, ViewStyle, platform::Environment,
     };
-    use objc2::{ClassType, MainThreadMarker, define_class, msg_send, rc::Retained};
+    use objc2::{ClassType, define_class, msg_send, rc::Retained};
     use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{
         CGBitmapContextCreate, CGBitmapContextGetBitmapInfo, CGBitmapContextGetBitsPerPixel,
@@ -1958,6 +1953,7 @@ mod tests {
         Painting, Place, Pool, QUIET, RETRIES, Raster, Rasters, SURFACE_STEP_X, State, compact,
         prerender, prerender_into, stepped, surface_key,
     };
+    use crate::test_appkit::lock as detached_views_lock;
 
     /// What the probe layer paints.
     type Paint = Box<dyn Fn(&CGContext)>;
@@ -3244,23 +3240,10 @@ mod tests {
         );
     }
 
-    /// The detached AppKit hierarchies of these tests, one at a time: no
-    /// window or application ever joins them, and no two tests touch AppKit's
-    /// class/object state at once.
-    fn detached_views_lock() -> MutexGuard<'static, ()> {
-        static DETACHED_VIEWS: Mutex<()> = Mutex::new(());
-        DETACHED_VIEWS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     /// A surface with a root that visibility passes treat as shown, without
     /// opening a window. The view hierarchy never leaves the test thread.
     fn mounted_surface() -> Rc<crate::surface::Surface> {
-        // SAFETY: the marker is used only for a detached hierarchy: the test
-        // opens no window, starts no application or event monitor, and keeps
-        // every view on this thread.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         surface.root.set_test_top_shown(true);
         let frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(300.0, 200.0));
