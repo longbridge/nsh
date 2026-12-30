@@ -423,6 +423,7 @@ impl<M: TextEngine> Core<M> {
         self.lap(Phase::Cull);
         // Views that waited for the budget, once lists placed their cells
         // (`pace.rs`).
+        self.rejoin_paced();
         if !self.pace.waiting.is_empty() {
             self.sync_paced();
         }

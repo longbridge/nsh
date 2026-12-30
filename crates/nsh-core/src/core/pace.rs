@@ -106,6 +106,12 @@ pub(super) struct Pace {
     /// Waiting views whose parent is made (by key; their ids tell a slot
     /// taken by another node).
     pub(super) waiting: Vec<(Key, crate::NodeId)>,
+    /// Views that waited in a made parent when a view around it was taken
+    /// out of the tree (a page kept to be shown elsewhere): they wait again
+    /// once it is put back ([`Core::rejoin_paced`]).
+    apart: Vec<(Key, crate::NodeId)>,
+    /// A made view was put in the tree, maybe with some of `apart` in it.
+    pub(super) put_back: bool,
     /// Content culling left views it would have made for the budget.
     pub(super) culled_waiting: bool,
     /// Monotonic turn counter; lists only widen `Core::sight` on active
@@ -124,6 +130,8 @@ impl Default for Pace {
             in_turn: false,
             holding: false,
             waiting: Vec::new(),
+            apart: Vec::new(),
+            put_back: false,
             culled_waiting: false,
             turn: 1,
         }
@@ -349,6 +357,51 @@ impl<M: TextEngine> Core<M> {
         far
     }
 
+    /// Whether view `key` (still `id`'s) waits to be made in a made parent.
+    fn waits(&self, key: Key, id: crate::NodeId) -> bool {
+        self.nodes.get(key as usize).is_some_and(|node| {
+            node.id == id
+                && !node.created
+                && node.culled
+                && node.layout.is_some()
+                && self
+                    .nodes
+                    .get(node.parent as usize)
+                    .is_some_and(|parent| parent.created)
+        })
+    }
+
+    /// The views that waited when a view around them left the tree wait
+    /// again once it is back in it: nothing else would make them, as their
+    /// own parents were not made anew.
+    pub(super) fn rejoin_paced(&mut self) {
+        if !std::mem::take(&mut self.pace.put_back) || self.pace.apart.is_empty() {
+            return;
+        }
+        for (key, id) in std::mem::take(&mut self.pace.apart) {
+            if !self.waits(key, id) {
+                continue;
+            }
+            if self.in_tree(key) {
+                self.pace.waiting.push((key, id));
+            } else {
+                self.pace.apart.push((key, id));
+            }
+        }
+    }
+
+    /// Keeps `key`, which waits in a part of the tree that was taken out,
+    /// for [`Core::rejoin_paced`]. Those gone since leave as the list would
+    /// grow.
+    fn wait_apart(&mut self, key: Key, id: crate::NodeId) {
+        if self.pace.apart.len() == self.pace.apart.capacity() {
+            let mut apart = std::mem::take(&mut self.pace.apart);
+            apart.retain(|&(key, id)| self.waits(key, id));
+            self.pace.apart = apart;
+        }
+        self.pace.apart.push((key, id));
+    }
+
     /// Makes the waiting views that show, down to their leaves, then as
     /// many of the others as the budget allows, nearest first; whether it
     /// made any (their styles, texts and images go out in another round).
@@ -362,23 +415,15 @@ impl<M: TextEngine> Core<M> {
             }
             ranked.clear();
             for (key, id) in waiting {
-                let Some(node) = self.nodes.get(key as usize) else {
-                    continue;
-                };
                 // Made by now, gone, or its parent given up (its parent
                 // holds it back again when it is made). Taken out of its
                 // parent, or its parent released, it has none: it waits
                 // again when it is inserted somewhere.
-                if node.id != id
-                    || node.created
-                    || !node.culled
-                    || node.layout.is_none()
-                    || !self
-                        .nodes
-                        .get(node.parent as usize)
-                        .is_some_and(|parent| parent.created)
-                    || !self.in_tree(key)
-                {
+                if !self.waits(key, id) {
+                    continue;
+                }
+                if !self.in_tree(key) {
+                    self.wait_apart(key, id);
                     continue;
                 }
                 let far = if self.culls_content {

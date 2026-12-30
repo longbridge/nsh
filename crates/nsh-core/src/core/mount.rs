@@ -75,6 +75,7 @@ impl<M: TextEngine> Core<M> {
         if node.created || node.layout.is_none() {
             // Put back, or moved: maybe to another window.
             self.smooth_stale |= self.smooth_windows;
+            self.pace.put_back |= node.created;
             return node.created;
         }
         let has_attachments = self.attachment_blocks.contains(&key);

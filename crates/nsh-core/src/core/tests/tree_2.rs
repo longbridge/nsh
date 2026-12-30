@@ -541,6 +541,41 @@ fn a_waiting_view_taken_out_of_its_parent_is_not_made() {
 }
 
 #[test]
+fn views_waiting_in_a_list_taken_out_are_made_once_it_is_put_back() {
+    // A page kept while it is shown elsewhere: its list is taken out as
+    // some of its rows' views wait. Their parents, made already, are not
+    // made anew as the list comes back, so only the wait can make them.
+    let (mut c, view, _) = paced_cells();
+    let waiting = c.pace.waiting.clone();
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: ROOT_ID,
+            child: 2,
+        }],
+    );
+    drain_paced_without(&mut c, view);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        }],
+    );
+    for _ in 0..200 {
+        c.commit();
+        if !c.has_paced_mounts() {
+            break;
+        }
+    }
+    let unmade = (waiting.iter())
+        .filter(|&&(key, _)| !c.nodes[key as usize].created)
+        .count();
+    assert_eq!(unmade, 0, "of {}", waiting.len());
+}
+
+#[test]
 fn a_waiting_view_whose_parent_is_released_is_not_made() {
     // Its parent goes, released before it: the view is an orphan until its
     // own release comes.
