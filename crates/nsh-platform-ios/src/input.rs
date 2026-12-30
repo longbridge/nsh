@@ -1902,8 +1902,9 @@ define_class!(
         #[unsafe(method(nshTextChanged))]
         fn text_changed(&self) {
             let text = self.text().map(|t| t.to_string()).unwrap_or_default();
-            // An input method may have converted the first part already: the
-            // app gets it with the rest.
+            // Then all of it is marked. A part the user confirms, as a word of
+            // a Japanese sentence, comes in an edit of its own first, which
+            // leaves nothing marked.
             if marked_text(self).is_some() {
                 self.compose(text);
                 return;
