@@ -26,6 +26,10 @@ const INCH: f64 = 96.0;
 /// The digits before the point of a radius that is not large, unless its unit is.
 const SHORT: usize = 6;
 
+/// The fewest bytes of path data with an arc that is too large: `M0 0` and an arc of
+/// seven numbers, one of which has four bytes for more than [`MAX_RADIUS`].
+const SHORTEST: usize = "M0 0a2e14 1 0 001 1".len();
+
 /// The bytes of path data in which so many moves may add up that its numbers do
 /// not tell how far it reaches: short ones, and long ones.
 const MANY_SHORT: usize = 256 << 10;
@@ -35,7 +39,7 @@ const MANY_LONG: usize = 4 << 10;
 /// at, as long as there are no more than so many, and one for so many bytes.
 const LONG: usize = 8 << 10;
 const FEW: usize = 2;
-const APART: usize = 512;
+const APART: usize = 256;
 
 /// The bytes that [`scan`] ends with a whole lot of.
 const LOT: usize = 64;
@@ -133,7 +137,10 @@ impl Arcs {
         match (curves, attribute.name()) {
             (Curves::Path, "d" | "path") => {
                 let data = attribute.value();
-                self.are_large = self.are_large || (may_be_large(data) && has_large_arc(data));
+                // Many icons have paths of a few lines. Here it takes no call.
+                if data.len() >= SHORTEST {
+                    self.are_large = self.are_large || (may_be_large(data) && has_large_arc(data));
+                }
             }
             (Curves::Shape, "r" | "rx" | "ry") if !is_plain_radius(attribute.value()) => {
                 self.radii.add(attribute.value());
@@ -264,6 +271,12 @@ fn look_at(bytes: &[u8]) -> bool {
         }
         has_exponent
     };
+    if data.padded.is_some() && !has_exponent {
+        // The same as below for short data, of which most is told by one look.
+        return has_eight_digits_or_zero(data)
+            && has_five_digits(data)
+            && !has_small_arcs(data, None);
+    }
     let has_power = has_exponent && has_power(data);
     if !has_power && !has_five_digits(data) {
         // A negative one makes a small number.
@@ -556,7 +569,7 @@ fn find_far<const WITH: u8>(data: &[u8], wanted: u8) -> Option<usize> {
 /// from the command before it, if that leads to a place as well.
 fn has_few_small_arcs(data: &[u8], first: usize) -> bool {
     // Where they are close together, none has to be read to tell.
-    if let Some(near) = data[first..].first_chunk::<APART>() {
+    if let Some(near) = data[first..].first_chunk::<{ 2 * APART }>() {
         let is_arc = |byte: &u8| u16::from(byte | 0x20 == b'a');
         let near = near.iter().map(is_arc).sum::<u16>();
         if usize::from(near) > FEW + 1 + first / APART {
@@ -1095,6 +1108,23 @@ mod tests {
         look(Data::new(bytes.as_ref(), &mut [0; PADDED]))
     }
 
+    /// No byte can be left out of these: one number needs four of them to be large, and
+    /// all others have one, after a space where the one before would go on.
+    #[test]
+    fn svg_shortest_large_arcs_are_refused() {
+        for data in [
+            "M0 0a2e14 1 0 001 1",
+            "M0 0a1 2e14 0 001 1",
+            "M0 0a1 1 0 001e15 1",
+            "M0 0a1 1 0 001 1e15",
+            "M1e15 0A1 1 0 001 1",
+            "M0-1e15A1 1 0 001-1",
+        ] {
+            assert_eq!(data.len(), SHORTEST, "{data}");
+            assert_refused(&[&format!("<path d='{data}'/>")]);
+        }
+    }
+
     /// A processor with AVX2 and one without tell the same, wherever something is.
     #[test]
     fn svg_arcs_are_told_alike_by_all_processors() {
@@ -1297,7 +1327,7 @@ mod tests {
     #[test]
     fn svg_few_arcs_are_counted() {
         for (count, are_few) in [(0, true), (2, true), (3, false), (20, false)] {
-            for after in ["", &" ".repeat(APART)] {
+            for after in ["", &" ".repeat(2 * APART)] {
                 let data = format!("M9 9{}{after}", "L1 1A1 1 0 0 1 9 9".repeat(count));
                 let first = data.find('A').unwrap_or(data.len());
                 let found = has_few_small_arcs(data.as_bytes(), first);

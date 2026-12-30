@@ -1590,6 +1590,13 @@ pub(super) struct Sheets<'a, 'input> {
 }
 
 impl<'a, 'input> Sheets<'a, 'input> {
+    /// Takes the next element of the document, which is neither a `<style>` nor a
+    /// `<use>`.
+    #[inline(always)]
+    pub(super) fn add_other(&mut self) {
+        self.elements += 1;
+    }
+
     /// Takes the next element of the document.
     pub(super) fn add(&mut self, node: Node<'a, 'input>) {
         self.elements += 1;

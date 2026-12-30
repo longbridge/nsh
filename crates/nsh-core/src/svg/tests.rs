@@ -2584,7 +2584,7 @@ fn svg_text_of_tiny_documents_is_not_walked() {
             let doc = xml_checked(&text).unwrap();
             let mut sheets = matching::Sheets::default();
             let references = References::of(&doc, &mut sheets, None);
-            assert_eq!(references.plain_resources(), Some(1));
+            assert_eq!(references.plain_resource(), Some(true));
             let tiny = is_tiny(&doc);
             seen[usize::from(tiny)] += 1;
             if tiny {

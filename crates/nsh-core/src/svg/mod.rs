@@ -290,10 +290,14 @@ fn guarded_nesting<T: Send>(
     }
     caught(|| {
         let text = &*text_of(bytes)?;
-        let checked = checked(text)?;
+        let mut checked = checked(text)?;
         let nesting = Nesting::of(&checked.doc)
             .filter(|nesting| nesting.levels <= MAX_LEVELS)
             .ok_or(Error::TooManyNodes)?;
+        // A short document has few styles, but a `<use>` may copy them many times.
+        if nesting.uses && limits::is_short(text) {
+            checked.css = limits::check_css(&checked.doc)?;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if nesting.cyclic || nesting.levels > MAX_INLINE_LEVELS {
             return std::thread::scope(|scope| {
@@ -570,9 +574,9 @@ fn check_references<'a, 'input>(
 ) -> Result<bool, Error> {
     matching::check(doc, sheets, css, |id| references.first(id))?;
     // The walk would find no text.
-    match references.plain_resources() {
-        Some(0) if is_small(doc) => return Ok(false),
-        Some(1) if sheets.styles.is_empty() && is_tiny(doc) => return Ok(false),
+    match references.plain_resource() {
+        Some(false) if is_small(doc) => return Ok(false),
+        Some(true) if sheets.styles.is_empty() && is_tiny(doc) => return Ok(false),
         _ => {}
     }
     walk_text(doc, sheets, references)
@@ -1196,15 +1200,16 @@ struct Checked<'a> {
 }
 
 /// Parses the document's XML. What simplecss would take for its styles is
-/// checked here, as [`Nesting`] reads them before usvg does.
+/// checked here, as [`Nesting`] reads them before usvg does. Those of a short
+/// document are not: only the copies of a `<use>` could take long, and
+/// [`Nesting::uses`] tells whether there are any.
 fn checked(text: &str) -> Result<Checked<'_>, Error> {
     let is_short = limits::is_short(text);
     if !is_short {
         limits::check_xml(text)?;
     }
     let doc = xml_checked(text)?;
-    let is_use = |node: roxmltree::Node<'_, '_>| node.tag_name().name() == "use";
-    let css = match is_short && !doc.descendants().any(is_use) {
+    let css = match is_short {
         true => None,
         false => limits::check_css(&doc)?,
     };

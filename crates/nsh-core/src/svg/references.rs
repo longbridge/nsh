@@ -280,7 +280,8 @@ pub(super) struct References<'a, 'input> {
     /// The resources that have an id, in document order.
     pub(super) resources: Vec<Resource<'a, 'input>>,
     has_markers: bool,
-    /// Whether an element lays out text or draws another one.
+    /// Whether an element lays out text or draws another one. Not looked for any
+    /// more after a second resource, see [`Self::plain_resource`].
     expands: bool,
     known: Vec<Expansion>,
     /// The cuts made where the elements being expanded are, in that order.
@@ -336,20 +337,25 @@ impl<'a, 'input> References<'a, 'input> {
             if !node.is_element() {
                 continue;
             }
-            sheets.add(node);
             let tag = node.tag_name().name();
-            this.expands |= matches!(tag, "use" | "text" | "tref" | "feImage");
+            // Most elements have curves, and those are nothing else that counts here.
+            let curves = Curves::of(tag);
+            if curves.is_some() {
+                sheets.add_other();
+            } else {
+                sheets.add(node);
+                if this.resources.len() < 2 {
+                    this.expands |= matches!(tag, "use" | "text" | "tref" | "feImage");
+                }
+            }
             let is_id = |attribute: Attribute<'_, '_>| attribute.name() == "id";
             // Few other elements have as many attributes as a path.
-            let has_id = match arcs
-                .as_mut()
-                .and_then(|arcs| Some((arcs, Curves::of(tag)?)))
-            {
-                None => node.attributes().any(is_id),
-                Some((arcs, curves)) => node.attributes().fold(false, |has_id, attribute| {
+            let has_id = match (&mut arcs, curves) {
+                (Some(arcs), Some(curves)) => node.attributes().fold(false, |has_id, attribute| {
                     arcs.add(curves, &attribute);
                     has_id | is_id(attribute)
                 }),
+                _ => node.attributes().any(is_id),
             };
             if has_id {
                 this.add_ids(node);
@@ -358,10 +364,11 @@ impl<'a, 'input> References<'a, 'input> {
         this
     }
 
-    /// The resources that elements may draw. None if there may be text, or an
-    /// element that is drawn where it is not.
-    pub(super) fn plain_resources(&self) -> Option<usize> {
-        (!self.expands && !self.has_markers).then_some(self.resources.len())
+    /// Whether there is a resource that elements may draw. None if there are more,
+    /// if there may be text, or an element that is drawn where it is not.
+    pub(super) fn plain_resource(&self) -> Option<bool> {
+        let is_plain = self.resources.len() < 2 && !self.expands && !self.has_markers;
+        is_plain.then_some(!self.resources.is_empty())
     }
 
     fn add_ids(&mut self, node: Node<'a, 'input>) {
