@@ -1330,8 +1330,7 @@ impl AppView {
             return None;
         }
         let id = key_event::target(&self.tree, self.keyboard.focused)?;
-        if crate::keyboard::disabled_in_tree(&self.tree, id) || !key_event::listens(&self.tree, id)
-        {
+        if crate::keyboard::focus_disabled(&self.tree, id) || !key_event::listens(&self.tree, id) {
             return None;
         }
         Some((id, key_event::captures(&self.tree, id, stroke)))
@@ -1443,7 +1442,7 @@ impl AppView {
         let id = self.keyboard.focused?;
         let view = self.tree.get(id)?;
         (view.input.as_ref().is_some_and(|config| config.editable)
-            && !crate::keyboard::disabled_in_tree(&self.tree, id))
+            && !crate::keyboard::focus_disabled(&self.tree, id))
         .then_some(id)
     }
 

@@ -59,6 +59,12 @@ pub(crate) fn disabled_in_tree(tree: &Mounter, id: NodeId) -> bool {
     false
 }
 
+/// [`disabled_in_tree`] for the focused view: the reconcile of a frame drops
+/// the focus of a disabled one, so only a batch since then needs the walk.
+pub(crate) fn focus_disabled(tree: &Mounter, id: NodeId) -> bool {
+    tree.geometry_stale && disabled_in_tree(tree, id)
+}
+
 /// Whether `id` belongs to `scope` and neither it nor any ancestor inside
 /// `scope` is disabled (one walk when `tree.geometry_stale` is true).
 fn enabled_in_scope(tree: &Mounter, id: NodeId, scope: NodeId) -> bool {
@@ -303,44 +309,29 @@ impl Keyboard {
         let mut candidates: Vec<_> = geometry
             .iter()
             .filter(|g| {
-                if fresh {
-                    if g.disabled || g.scope != scope {
-                        return false;
-                    }
-                    // A text's link: while its text is a part of the scope.
-                    if tree.spans.contains_key(&g.id) {
-                        return g.bounds.right > g.bounds.left && g.bounds.bottom > g.bounds.top;
-                    }
-                    return tree.get(g.id).is_some_and(|view| {
-                        let editable = view.input.as_ref().is_some_and(|config| config.editable);
-                        let subcell_input = editable
-                            || (view.input.is_some() && view.props.focusable == Some(true));
-                        // A field narrower than a Cell (an editor's sink
-                        // at its caret, 1 pt wide) is laid out without
-                        // columns, yet takes focus and keyboard navigation
-                        // as on the other platforms (including when
-                        // read-only and explicitly focusable); a control
-                        // without Cells is not there.
-                        view.props.focus_stop(has_press(view.events) || editable)
-                            && (subcell_input
-                                || (g.bounds.right > g.bounds.left
-                                    && g.bounds.bottom > g.bounds.top))
-                    });
+                if fresh && (g.disabled || g.scope != scope) {
+                    return false;
                 }
                 // A text's link: while its text is a part of the scope.
                 if let Some(span) = tree.spans.get(&g.id) {
                     return g.bounds.right > g.bounds.left
                         && g.bounds.bottom > g.bounds.top
-                        && enabled_in_scope(tree, span.view, scope);
+                        && (fresh || enabled_in_scope(tree, span.view, scope));
                 }
                 tree.get(g.id).is_some_and(|view| {
                     let editable = view.input.as_ref().is_some_and(|config| config.editable);
                     let subcell_input =
                         editable || (view.input.is_some() && view.props.focusable == Some(true));
+                    // A field narrower than a Cell (an editor's sink
+                    // at its caret, 1 pt wide) is laid out without
+                    // columns, yet takes focus and keyboard navigation
+                    // as on the other platforms (including when
+                    // read-only and explicitly focusable); a control
+                    // without Cells is not there.
                     view.props.focus_stop(has_press(view.events) || editable)
                         && (subcell_input
                             || (g.bounds.right > g.bounds.left && g.bounds.bottom > g.bounds.top))
-                        && enabled_in_scope(tree, g.id, scope)
+                        && (fresh || enabled_in_scope(tree, g.id, scope))
                 })
             })
             .collect();
@@ -942,9 +933,9 @@ impl Keyboard {
         let mut focus = KeyFocus::default();
         if let Some(id) = self.focused {
             if let Some(span) = tree.spans.get(&id) {
-                focus.control = !disabled_in_tree(tree, span.view) && has_press(span.events);
+                focus.control = !focus_disabled(tree, span.view) && has_press(span.events);
             } else if let Some(view) = tree.get(id) {
-                let enabled = !disabled_in_tree(tree, id);
+                let enabled = !focus_disabled(tree, id);
                 focus.editing = enabled && view.kind == ViewKind::Input;
                 focus.control = enabled && !focus.editing && has_press(view.events);
             }
