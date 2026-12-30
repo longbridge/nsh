@@ -16445,8 +16445,11 @@ test("read-only inputs do not fire onSubmitEditing, blur on Enter, or dispatch o
   assert.equal(blurred, 0);
 
   let fileRead = 0;
+  let pastePrevented = 0;
   const pasteEvent = {
-    preventDefault() {},
+    preventDefault() {
+      pastePrevented += 1;
+    },
     clipboardData: {
       getData: (t) => (t === "text/plain" ? "clip" : ""),
       files: [{ name: "a.png", type: "image/png", size: 2, arrayBuffer: () => { fileRead += 1; return Promise.resolve(new Uint8Array([1, 2]).buffer); } }],
@@ -16456,24 +16459,29 @@ test("read-only inputs do not fire onSubmitEditing, blur on Enter, or dispatch o
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(pasteCalls, 0);
   assert.equal(fileRead, 0);
+  assert.equal(pastePrevented, 0);
 
-  // Disabled editable inputs also suppress onPaste.
+  // Announced-only `accessibilityState={{ disabled: true }}` on an editable input
+  // still honors `pasteBehavior="report"` (`pasteInserts: false`) and dispatches `onPaste`.
   field.readOnly = false;
   el._config.editable = true;
+  el._config.pasteInserts = false;
   el._props = { disabled: true };
   player.pasted(el, pasteEvent);
   await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.equal(pasteCalls, 0);
-  assert.equal(fileRead, 0);
+  assert.equal(pastePrevented, 1);
+  assert.equal(pasteCalls, 1);
+  assert.equal(fileRead, 1);
 
   // Once editable and enabled, Enter submits and blurs, and paste dispatches onPaste.
   el._props = {};
+  el._config.pasteInserts = true;
   assert.equal(pressEnter(), true);
   assert.equal(sent.filter(([name]) => name === "onSubmitEditing").length, 1);
   assert.equal(blurred, 1);
 
   player.pasted(el, pasteEvent);
   await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.equal(pasteCalls, 1);
-  assert.equal(fileRead, 1);
+  assert.equal(pasteCalls, 2);
+  assert.equal(fileRead, 2);
 });

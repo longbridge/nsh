@@ -11839,7 +11839,7 @@ class Player {
    * own paste of the text unless `pasteBehavior` is `"report"`. The browser
    * gives the clipboard only to this event, the user's paste. */
   pasted(el, e) {
-    if (el._field?.readOnly || el._config?.editable === false || this.keysOff(el)) return;
+    if (el._field?.readOnly) return;
     if (el._config?.pasteInserts === false) e.preventDefault();
     if (!el._events.has("onPaste")) return;
     const data = e.clipboardData;
