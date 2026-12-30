@@ -2108,6 +2108,7 @@ final class Mounter {
             // would leave the ripple clipped to the stale (pre-change) shape.
             rippleMaskDirty(id);
             decor.borderStyle = borderStyle;
+            if (decor.continuous != continuous) Box.piecesStale = true;
             decor.continuous = continuous;
             decor.originX = originXFraction ? originX : originX * density;
             decor.originXFraction = originXFraction;
