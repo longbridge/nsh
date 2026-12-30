@@ -220,7 +220,7 @@ fn check_nsh(req: &str, what: &str) -> anyhow::Result<()> {
     if parsed.matches(&version) || !needs_later(&parsed, &version) {
         return Ok(());
     }
-    bail!("{what} requires nsh {req}; this is nsh {version}: update nsh")
+    bail!("{what} requires nsh {req}; this is nsh {version}: update nsh (`nsh upgrade`)")
 }
 
 /// Whether every version `req` accepts is later than `version`: its lower
