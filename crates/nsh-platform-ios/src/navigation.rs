@@ -4609,16 +4609,16 @@ mod tests {
         let mounter = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
         // Kept: see `a_stack_shown_with_no_page_is_left_alone`.
         std::mem::forget(mounter.clone());
-        let item = |key: &str, symbol: &str, menu: bool| HeaderItem {
-            key: Some(Arc::from(key)),
-            content: HeaderItemContent::Symbol(Arc::from(symbol)),
-            label: None,
-            disabled: false,
-            press_id: 1,
-            menu: menu.then(Vec::new),
-            menu_lifetime: None,
-            shares_background: true,
-            badge: None,
+        let item = |key: &str, symbol: &str, menu: bool| {
+            let content = HeaderItemContent::Symbol(Arc::from(symbol));
+            HeaderItem::from_parts(
+                Some(Arc::from(key)),
+                content,
+                None,
+                false,
+                1,
+                menu.then(Vec::new),
+            )
         };
         let words = crate::state_words::for_language("en");
         let made =
