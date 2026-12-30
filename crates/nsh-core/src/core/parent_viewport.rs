@@ -184,6 +184,11 @@ impl Asked {
         }
     }
 
+    /// Whether it goes to an offset, not only by some.
+    pub(super) fn is_absolute(&self) -> bool {
+        self.to.is_some()
+    }
+
     /// Where `at` shows once the instant asked scroll is applied: an
     /// animated scroll not applied yet has not moved the content.
     pub(super) fn shown(&self, at: f32, bounds: Option<(f32, f32)>) -> f32 {

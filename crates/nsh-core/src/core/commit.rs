@@ -353,6 +353,8 @@ impl<M: TextEngine> Core<M> {
             self.needs_layout = false;
             self.cull_epoch += 1;
             let settling = std::mem::take(&mut self.resize_settling);
+            // Once this round's renders made and released their views.
+            self.take_kept_scrolls(commit_anchors);
             if (settling || self.measure_cache.resizing.is_some()) && commit_anchors.is_empty() {
                 *commit_anchors = self.resize_anchors();
             }
@@ -393,6 +395,9 @@ impl<M: TextEngine> Core<M> {
             }
             if !self.edge_pinned.is_empty() {
                 self.keep_edge_pins();
+            }
+            if !commit_anchors.is_empty() {
+                self.send_kept_scrolls(commit_anchors);
             }
         }
         self.lap(Phase::Layout);
@@ -881,7 +886,13 @@ impl<M: TextEngine> Core<M> {
                 // What a `ScrollBy` asked of the view before this command goes
                 // out before it (an edge asked waits for the end of the
                 // commit). A batch without one sends in the order it had.
-                if by_asked.contains(&key)
+                // So does what a change of its layout asked of a plain view:
+                // it is of where the view was before the command.
+                if (by_asked.contains(&key)
+                    || self.nodes[key as usize]
+                        .scroll
+                        .as_ref()
+                        .is_some_and(|s| s.asked.is_some() && s.dependents.is_empty()))
                     && !self.nodes[key as usize]
                         .scroll
                         .as_ref()
