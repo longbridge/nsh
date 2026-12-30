@@ -52,7 +52,8 @@
   source's size in pixels on both platforms, whatever size the view decodes at. On iOS and macOS only the formats that
   animate (GIF, APNG, WebP, HEIF and AVIF sequences, JPEG XL) play their images as frames; a still file of several
   images shows one, the icon size that fits for ICO, ICNS and CUR and the primary image otherwise (a TIFF's first
-  page), and `onLoad` reports that image's size (`nsh_platform_apple::image_source`). Downloads are shared per URI (also between
+  page), and `onLoad` reports that image's size (`nsh_platform_apple::image_source`). Windows picks an icon's image the
+  same way and reports the largest one's size (`icon_frame` in its `image.rs`). Downloads are shared per URI (also between
   views decoding at different sizes) and report `onProgress` at most every 100ms; `Image.getSize` / `Image.prefetch` (Rust,
   `nsh_core::runtime`) ask with `Command::ImageInfo`, are answered by the root's `ImageInfo` event (which the core
   resolves, never JS) and keep the downloaded bytes in a data cache (32 MB) until a view
@@ -251,8 +252,8 @@
   iOS makes those two images always (`nsh_platform_apple::rgba`), at the buffer's own size. Android copies the
   pixels into its bitmap, premultiplied, with no decode (`Native.pixels`), and keeps that bitmap cached like any
   image's until the buffer's last source goes, so a view shown again finds it. The browser's `<img>` shows files
-  only: it gets a PNG made when the source is handed over and not kept. The other backends copy into their own
-  format. `ImageData::bytes()` still encodes a PNG for a caller that asks for one. Old frames leave the caches as
+  only: it gets a PNG made when the source is handed over and not kept. The terminal reads the buffer itself in the
+  frame that gets it, with no load and no cache. The other backends copy into their own format. `ImageData::bytes()` still encodes a PNG for a caller that asks for one. Old frames leave the caches as
   any unshown source does.
 - **Picked images** (`nsh`'s `Picker`, `nsh_core::picker`): `Picker.pickImages` sends the root `Command::PickImages` with a
   `PickRequest` checked in Rust (`limit`: 1 for a single pick, at most `MAX_PICKED` = 100; `max_dimension`, `quality`
