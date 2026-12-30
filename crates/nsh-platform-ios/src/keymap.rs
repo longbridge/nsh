@@ -41,6 +41,9 @@ use objc2_ui_kit::{UIKey, UIKeyModifierFlags, UIPress, UIView};
 
 use crate::target::EventTarget;
 
+/// `UIKeyboardHIDUsageKeyboardEscape`.
+const ESCAPE: u16 = 0x29;
+
 /// How long a key is held before it repeats, and the time between repeats:
 /// iOS's defaults for a hardware keyboard.
 const REPEAT_DELAY: Duration = Duration::from_millis(400);
@@ -94,6 +97,19 @@ fn modifiers(key: &UIKey) -> Modifiers {
     }
 }
 
+/// The HID usage of the key that `usage`, for which UIKit reports
+/// `characters`, stands for: itself, except where UIKit makes it Escape. For
+/// a keyboard without that key, as some iPad ones are, Command-period is
+/// Escape: the press has the period's `keyCode`, Escape's name for its
+/// characters and no Command among its modifiers.
+pub(crate) fn meant_usage(usage: u16, characters: &str) -> u16 {
+    if characters == "UIKeyInputEscape" {
+        ESCAPE
+    } else {
+        usage
+    }
+}
+
 /// The canonical keystroke of `key` (a `UIKey`), by its key on the US
 /// layout: the shortcut spelling mounted `capture_keys` rules and the app's
 /// keymap both use, whatever character the layout actually reports.
@@ -110,7 +126,7 @@ pub(crate) fn keystroke(key: &UIKey) -> Option<Keystroke> {
 /// are themselves.
 fn keystroke_of(usage: u16, typed: &str, mut modifiers: Modifiers) -> Option<Keystroke> {
     let shift = modifiers.shift;
-    let key = match Key::from_hid_usage(usage)? {
+    let key = match Key::from_hid_usage(meant_usage(usage, typed))? {
         // A key that types a character: the one it types without
         // modifiers. UIKit may leave Shift applied (`?` for Shift+/): then
         // the key's own, which the US layout names.
@@ -472,6 +488,21 @@ mod tests {
             ..none
         };
         assert_eq!(keystroke_of(46, "=", shift), parse("shift+="));
+    }
+
+    /// UIKit gives Command-period, Escape on a keyboard without that key, as
+    /// the period's key under Escape's name: it is Escape, not the `U` the
+    /// name starts with.
+    #[test]
+    fn command_period_is_escape() {
+        let none = Modifiers::default();
+        let escape = Keystroke::parse("escape", Os::Ios).ok();
+        assert_eq!(keystroke_of(0x37, "UIKeyInputEscape", none), escape);
+        assert_eq!(keystroke_of(0x29, "UIKeyInputEscape", none), escape);
+        assert_eq!(
+            keystroke_of(0x37, ".", none),
+            Keystroke::parse(".", Os::Ios).ok()
+        );
     }
 
     #[test]

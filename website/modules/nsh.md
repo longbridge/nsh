@@ -3581,6 +3581,8 @@ The key is a letter, digit or punctuation key, written as the character it types
 
 Shortcuts work with any keyboard layout: on a Cyrillic or Greek layout, `mod+k` is the key that types K on a US layout, as menu shortcuts are.
 
+On iPhone and iPad, Command-period is Escape, for keyboards without that key. It fires the bindings on `escape`, and none on `mod+.`.
+
 `bind` throws a `TypeError` that says what is wrong with an invalid keystroke (`keymap.bind: invalid keystroke "cmd+kk": unknown key "kk"`), and refuses the keystrokes the system keeps for itself, so an app can never break them:
 
 | Platform | Reserved |

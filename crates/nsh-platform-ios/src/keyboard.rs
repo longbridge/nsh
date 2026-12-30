@@ -487,7 +487,7 @@ fn event_from(
     state: &Keyboard,
     down: bool,
 ) -> KeyEvent {
-    let key = match named_key(usage) {
+    let key = match named_key(crate::keymap::meant_usage(usage, characters)) {
         Some(name) => SharedString::new_static(name),
         None => reported_key(characters, ignoring_modifiers),
     };
