@@ -900,8 +900,12 @@ final class CanvasPainter {
     /** `nsh_core::canvas::arc_sweep`. */
     private static float sweep(float start, float end, boolean ccw) {
         double tau = Math.PI * 2;
-        if (!ccw) return (float) (end - start >= tau ? tau : mod(end - start, tau));
-        return (float) (start - end >= tau ? -tau : -mod(start - end, tau));
+        // From `start` to `end`, positive in the drawing direction.
+        float delta = ccw ? start - end : end - start;
+        double turn = delta >= tau ? tau : mod(delta, tau);
+        // Whole turns back, give or take rounding, are the whole circle.
+        if (delta < 0 && turn <= 4 * Math.ulp(1f) * tau) turn = tau;
+        return (float) (ccw ? -turn : turn);
     }
 
     private static double mod(double a, double b) {
