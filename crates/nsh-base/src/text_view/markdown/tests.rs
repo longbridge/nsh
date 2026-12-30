@@ -2151,6 +2151,84 @@ fn markdown_inside_an_aligned_div_takes_its_alignment() {
     );
 }
 
+#[test]
+fn dollars_of_shell_variables_are_prose() {
+    for source in [
+        "Compare \"$FOO\" with \"$BAR\" here.",
+        "It goes to $HOME/$USER/bin.",
+        "Run $(pwd)/$(date) now.",
+        "Run $(pwd)$(date) now.",
+        "Copy ${SRC}/a:${DST} there.",
+        "Prefix $x${y} too.",
+        "Set $HOME/bin:$PATH first.",
+        "Both '$FOO','$BAR' and `$BAZ`.",
+        "Named $FOO_$BAR or $FOO-$BAR.",
+        "Joined $FOO$BAR here.",
+        "Mail $user@$host now.",
+        "Price $5 to $6 ok.",
+    ] {
+        let shown = source.replace('`', "");
+        assert_eq!(p_text(&blocks(source)), (shown, 0), "{source}");
+    }
+    // The other dollars of the text still hold formulas.
+    assert_eq!(
+        blocks("In \"$HOME\"/\"$USER\", $x$ is it."),
+        vec![p(vec![
+            t("In \"$HOME\"/\"$USER\", "),
+            Inline::Math { tex: "x".into() },
+            t(" is it."),
+        ])]
+    );
+}
+
+#[test]
+fn formulas_a_word_or_a_parenthesis_follows_stay_formulas() {
+    for (source, tex) in [
+        ("The $n$th item.", "n"),
+        ("The $(n+1)$th item.", "(n+1)"),
+        ("The $f'$s slope.", "f'"),
+        ("An $x_{i}$s sum.", "x_{i}"),
+        ("Of $n!$ways.", "n!"),
+        ("A $C^*$algebra.", "C^*"),
+        ("The $H^+$ion.", "H^+"),
+        ("The $\\alpha$helix.", "\\alpha"),
+        ("The $AB$s.", "AB"),
+        ("Value $f$(x) here.", "f"),
+        ("Value $p$(see below).", "p"),
+        ("Norm $|x|$of it.", "|x|"),
+        ("The $=$sign.", "="),
+        ("\u{5176}\u{4e2d}$x$\u{662f}\u{6570}", "x"),
+        ("Ends $x=1.$", "x=1."),
+        ("In ($a$, $b$)", "a"),
+    ] {
+        let blocks = blocks(source);
+        let Block::Paragraph { content, .. } = &blocks[0] else {
+            panic!("{source}: {blocks:?}");
+        };
+        let math = content.iter().find_map(|i| match i {
+            Inline::Math { tex } => Some(tex.to_string()),
+            _ => None,
+        });
+        assert_eq!(math.as_deref(), Some(tex), "{source}");
+    }
+}
+
+/// The text of the paragraphs in `blocks`, and how many formulas they hold.
+fn p_text(blocks: &[Block]) -> (String, usize) {
+    let mut formulas = 0;
+    let mut out = String::new();
+    for block in blocks {
+        if let Block::Paragraph { content, .. } = block {
+            formulas += content
+                .iter()
+                .filter(|i| matches!(i, Inline::Math { .. }))
+                .count();
+        }
+        out.push_str(&block.plain_text());
+    }
+    (out, formulas)
+}
+
 /// Text `markdown-rs` panics on is shown as it is.
 #[test]
 fn a_text_the_parser_fails_on_is_shown_as_its_source() {
