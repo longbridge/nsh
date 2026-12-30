@@ -1713,6 +1713,47 @@ fn bottom_aligned_follow_end_tracks_a_replacement_tail_across_one_frame() {
     assert_eq!((coalesced, platform.y), (4770.0, 4770.0));
 }
 
+/// The first row of a bottom-aligned list at its end, cut by the
+/// viewport's start, is replaced by one of the same size. By the estimate
+/// the rows are shorter than the viewport for a moment. The cell takes the
+/// row back and is measured in the same commit, so nothing scrolls.
+#[test]
+fn a_row_replaced_above_the_end_of_a_short_bottom_aligned_list_scrolls_nothing() {
+    let mut c = core();
+    estimated_list(&mut c);
+    apply(
+        &mut c,
+        vec![
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(7),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::ListAlignment(crate::ListAlignment::Bottom),
+            },
+        ],
+    );
+    let (mut next_id, mut cells) = (100, Vec::new());
+    let mut platform = ScrollingPlatform::default();
+    // 430 points of rows in a viewport of 400.
+    let height = |i| if i == 0 { 100.0 } else { 55.0 };
+    platform.settle(&mut c, &mut next_id, &mut cells, &height);
+    assert_eq!(platform.y, 30.0);
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::Splice(0, 1, 1),
+        }],
+    );
+    let mut y = platform.y;
+    while let Some(batch) = c.commit() {
+        y = scrolled(&batch, y);
+        assert_eq!(y, 30.0);
+    }
+}
+
 #[test]
 fn changing_follow_end_keeps_the_readers_place() {
     let follow = |threshold| Op::SetProp {
@@ -4669,7 +4710,7 @@ fn big_rows_bench() {
 
 #[test]
 fn a_row_aligned_by_baseline_lines_its_texts_up_by_their_first_baselines() {
-    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let mut c = Core::any(BaselineEngine, size_pt(320.0, 480.0));
     let insert = |parent, child| Op::Insert {
         parent,
         child,
@@ -4733,7 +4774,7 @@ fn a_row_aligned_by_baseline_lines_its_texts_up_by_their_first_baselines() {
 
 #[test]
 fn a_row_aligned_by_baseline_propagates_a_nested_texts_first_baseline() {
-    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let mut c = Core::any(BaselineEngine, size_pt(320.0, 480.0));
     let insert = |parent, child| Op::Insert {
         parent,
         child,

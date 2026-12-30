@@ -219,6 +219,21 @@ pub(crate) fn crate_features(dir: &Path) -> anyhow::Result<Vec<String>> {
     Ok(features_of(&metadata, &package))
 }
 
+/// The names in the `[features]` of the manifest `text`, sorted.
+pub(crate) fn feature_table(text: &str) -> Vec<String> {
+    let mut in_features = false;
+    let mut names = Vec::new();
+    for (t, _) in entries(text) {
+        if let Some(table) = table_name(&t) {
+            in_features = table == "features";
+        } else if in_features && let Some((name, _)) = t.split_once('=') {
+            names.push(name.trim().to_owned());
+        }
+    }
+    names.sort_unstable();
+    names
+}
+
 /// The features of `package` in the `cargo metadata` output `metadata`
 /// (a crate of a workspace lists the workspace's packages), sorted.
 fn features_of(metadata: &serde_json::Value, package: &str) -> Vec<String> {

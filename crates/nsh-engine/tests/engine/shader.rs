@@ -341,6 +341,61 @@ mount(() => (
     );
 }
 
+/// Attributes are set in the order they are written in: a run takes the
+/// others as they are after its `value` changed, wherever they stand.
+#[test]
+fn transitions_take_the_props_that_change_with_their_value_in_any_order() {
+    let run = |tag: &str, attrs: &str| {
+        let (_engine, rx) = start(&format!(
+            r##"import {{ mount, signal, {tag}, Text, View }} from "nsh";
+const page = signal(1);
+setTimeout(() => page.set(2), 50);
+mount(() => (
+  <View>
+    <{tag} {attrs} />
+    <Text>{{`page ${{page()}}`}}</Text>
+  </View>
+));
+"##
+        ));
+        let batches = items_until(&rx, |b| {
+            b.iter().skip(1).flatten().any(|i| {
+                matches!(
+                    i,
+                    MountItem::Text { .. } | MountItem::ShaderTransition { .. }
+                )
+            })
+        });
+        batches
+            .iter()
+            .flatten()
+            .filter_map(|i| match i {
+                MountItem::ShaderTransition { duration, .. } => Some(duration.as_millis()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for tag in ["ShaderTransition", "ScreenTransition"] {
+        let value = "value={page()}";
+        for (other, want) in [
+            ("duration={page() % 2 ? 100 : 500}", vec![500]),
+            (r#"fallback={page() % 2 ? "fade" : "none"}"#, vec![]),
+            (r#"fallback={page() % 2 ? "none" : "fade"}"#, vec![300]),
+        ] {
+            assert_eq!(
+                run(tag, &format!("{value} {other}")),
+                want,
+                "{tag}, value first: {other}"
+            );
+            assert_eq!(
+                run(tag, &format!("{other} {value}")),
+                want,
+                "{tag}, value last: {other}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_toggle_back_turns_the_running_transition_around() {
     // 1 → 2, back to 1 while it runs (a toggle), then 3 (not the value the
@@ -348,9 +403,9 @@ fn a_toggle_back_turns_the_running_transition_around() {
     let (_engine, rx) = start(
         r##"import { mount, signal, ShaderTransition, Text } from "nsh";
 const page = signal(1);
-setTimeout(() => page.set(2), 30);
-setTimeout(() => page.set(1), 90);
-setTimeout(() => page.set(3), 150);
+// One after the other: overdue timers run in one turn, which is one change.
+const later = (n: number, then?: () => void) => setTimeout(() => { page.set(n); then?.(); }, 30);
+later(2, () => later(1, () => later(3)));
 mount(() => (
   <ShaderTransition value={page()} duration={10000} style={{ width: 100, height: 50 }}>
     <Text>{`page ${page()}`}</Text>

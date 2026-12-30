@@ -600,6 +600,9 @@ impl Animator {
         mut set: impl FnMut(V, &str, AnimatedPropValue),
     ) {
         self.sync_dirty();
+        if self.dirty_component_views.is_empty() {
+            return;
+        }
         self.scratch_views.clear();
         self.scratch_views
             .extend(self.dirty_component_views.drain());
