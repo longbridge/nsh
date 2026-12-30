@@ -521,6 +521,12 @@ fn extracted_assets_are_checked_against_their_package() {
             std::fs::remove_dir_all(dir.join("aside")).unwrap();
         }
 
+        std::fs::rename(&assets, dir.join("aside")).unwrap();
+        symlink(dir.join("aside"), &assets).unwrap();
+        intact("a link in the assets' place");
+        assert!(own(&assets));
+        std::fs::remove_dir_all(dir.join("aside")).unwrap();
+
         let package = assets.parent().unwrap();
         std::fs::rename(package, dir.join("aside")).unwrap();
         symlink(dir.join("aside"), package).unwrap();

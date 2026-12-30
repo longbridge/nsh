@@ -370,31 +370,33 @@ fn check_path(path: &str) -> Result<(), Error> {
 /// Checks the names of the assets in `files`: each a valid path, and no two
 /// that land on the same place when written under one directory (the same
 /// path twice, or a path that is a directory of another: the later write
-/// would replace the earlier file, or fail).
+/// would replace the earlier file, or fail). Only once `files` are signed: a
+/// path takes the square of its length.
 fn check_assets(files: &[FileEntry]) -> Result<(), Error> {
+    let assets = || {
+        let assets = files
+            .iter()
+            .filter(|file| file.known_kind() == Some(FileKind::Asset));
+        assets.map(|file| file.path.as_str())
+    };
     let mut seen = HashSet::with_capacity(files.len());
-    for file in files {
-        if file.known_kind() != Some(FileKind::Asset) {
-            continue;
-        }
-        check_path(&file.path)?;
-        if !seen.insert(file.path.as_str()) {
-            return Err(Error::Format(format!(
-                "duplicate file path `{}`",
-                file.path
-            )));
+    for path in assets() {
+        check_path(path)?;
+        if !seen.insert(path) {
+            return Err(Error::Format(format!("duplicate file path `{path}`")));
         }
     }
-    // In their order, so that the same package is refused for the same path.
-    let assets = files.iter().map(|file| file.path.as_str());
-    for path in assets.filter(|path| seen.contains(path)) {
-        for (at, _) in path.match_indices('/') {
-            if seen.contains(&path[..at]) {
-                return Err(Error::Format(format!(
-                    "file path `{}` is a directory of `{path}`",
-                    &path[..at]
-                )));
-            }
+    // Many files share a directory: each is looked at once, with those it is in.
+    let mut dirs = HashSet::new();
+    for path in assets() {
+        let Some((dir, _)) = path.rsplit_once('/').filter(|(dir, _)| dirs.insert(*dir)) else {
+            continue;
+        };
+        let above = dir.match_indices('/').map(|(at, _)| &dir[..at]);
+        if let Some(file) = above.chain([dir]).find(|dir| seen.contains(dir)) {
+            return Err(Error::Format(format!(
+                "file path `{file}` is a directory of `{path}`"
+            )));
         }
     }
     Ok(())
@@ -1245,7 +1247,8 @@ pub(crate) fn open(
     }
     // The signature is over every byte and takes as long as hashing the files,
     // so they are hashed meanwhile. Nothing is made of it until the signature
-    // is checked, and files that tile the payload are hashed once.
+    // is checked, and files that tile the payload are hashed once. Nothing else
+    // goes ahead of it: whoever made the package chose what is in the header.
     let ahead = (!package.compressed())
         .then_some(package.stored)
         .filter(|payload| check_tiling(header, payload.len()).is_ok());
@@ -1254,10 +1257,7 @@ pub(crate) fn open(
             .filter(|payload| payload.len() > ALONE)
             .and_then(|payload| {
                 std::thread::Builder::new()
-                    .spawn_scoped(scope, || {
-                        let assets = check_assets(&header.files);
-                        (assets, all_match(payload, &header.files, 2))
-                    })
+                    .spawn_scoped(scope, || all_match(payload, &header.files, 2))
                     .ok()
             });
         let signed = package.verify(&certified.key);
@@ -1284,11 +1284,8 @@ pub(crate) fn open(
     }
     let payload = package.payload()?;
     check_tiling(header, payload.len())?;
-    let (assets, checked) = ahead.unwrap_or_else(|| {
-        let assets = check_assets(&header.files);
-        (assets, all_match(&payload, &header.files, 4))
-    });
-    assets?;
+    let checked = ahead.unwrap_or_else(|| all_match(&payload, &header.files, 4));
+    check_assets(&header.files)?;
     let mut verified = VerifiedPackage {
         app: header.app.clone(),
         capabilities: header.capabilities.clone(),
@@ -1401,6 +1398,61 @@ mod tests {
             store.verify(&stolen, "v"),
             Err(Error::BadSignature)
         ));
+    }
+
+    /// Before the signature is checked anyone may have written the header: its
+    /// paths are not looked at.
+    #[test]
+    fn a_long_path_does_not_hold_up_a_wrong_signature() {
+        let root = SecretKey::generate().unwrap();
+        let release = SecretKey::generate().unwrap();
+        let mut store = TrustStore::new();
+        store.add_root(root.public());
+        let cert = certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
+        // Put in after signing, which looks at paths itself.
+        let long = vec!["a"; 200_000].join("/");
+        let short = "b".repeat(long.len());
+        let contents = contents("com.example.app")
+            .asset(&short, vec![1; 2 * ALONE])
+            .asset("a.txt", vec![1]);
+        let mut bytes = assemble(&contents, &release, &cert, 1).unwrap();
+        assert!(store.verify(&bytes, "v").is_ok());
+        let at = bytes
+            .windows(short.len())
+            .position(|part| part == short.as_bytes())
+            .unwrap();
+        bytes[at..at + long.len()].copy_from_slice(long.as_bytes());
+        let time = std::time::Instant::now();
+        assert!(matches!(
+            store.verify(&bytes, "v"),
+            Err(Error::BadSignature)
+        ));
+        // Far longer if it took the square.
+        assert!(time.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// A path that is a directory of another is refused wherever the two are,
+    /// one that only starts the same is not.
+    #[test]
+    fn a_path_that_is_a_directory_of_another_is_refused() {
+        let check = |paths: &[&str]| {
+            let files: Vec<FileEntry> = paths
+                .iter()
+                .map(|path| FileEntry {
+                    path: (*path).into(),
+                    kind: Some(FileKind::Asset),
+                    offset: 0,
+                    size: 0,
+                    sha256: String::new(),
+                    unknown: BTreeMap::new(),
+                })
+                .collect();
+            check_assets(&files).map_err(|error| error.to_string())
+        };
+        assert!(check(&["a/b/c", "a/bc", "a/b.c", "ab", "b"]).is_ok());
+        for paths in [["a/b/c", "a/b"], ["a", "a/b/c"], ["x/y", "x/y"]] {
+            assert!(check(&paths).is_err(), "{paths:?}");
+        }
     }
 
     /// Files are hashed on several threads: a changed byte in any one is

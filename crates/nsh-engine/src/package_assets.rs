@@ -8,7 +8,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::{self, Read as _},
+    io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
@@ -24,21 +24,22 @@ pub(crate) fn intact(dir: &Path, at: &[&str], package: &VerifiedPackage) -> bool
     let is = |path: &Path, kind: fn(&fs::FileType) -> bool| {
         fs::symlink_metadata(path).is_ok_and(|meta| kind(&meta.file_type()))
     };
-    if !is(dir, fs::FileType::is_dir) || !is(&dir.join(COMPLETE), fs::FileType::is_file) {
+    let done = dir.join(COMPLETE);
+    if !is(&done, fs::FileType::is_file) {
         return false;
     }
+    // Each directory NSH makes is one, `root` by its [`stamp`].
     let mut root = dir.to_owned();
     for segment in at {
-        root.push(segment);
         if !is(&root, fs::FileType::is_dir) {
             return false;
         }
+        root.push(segment);
     }
     // Before the files are read: a change meanwhile is one the mark has not.
     let Some(stamp) = stamp(&root, package) else {
         return false;
     };
-    let done = dir.join(COMPLETE);
     if marked(&done).is_some_and(|mark| mark == stamp) {
         return true;
     }
@@ -93,11 +94,20 @@ pub(crate) fn stamp(root: &Path, package: &VerifiedPackage) -> Option<String> {
     let facts = |from: usize, paths: &[&str]| -> Option<Vec<u8>> {
         let mut said = Vec::with_capacity(paths.len() * 48);
         for (at, path) in paths.iter().enumerate() {
-            let meta = fs::symlink_metadata(root.join(path)).ok()?;
-            if from + at < count {
-                meta.is_dir().then_some(())?;
+            // Joined with nothing it would end in `/`, which follows a link.
+            let meta = if path.is_empty() {
+                fs::symlink_metadata(root)
             } else {
-                meta.is_file().then_some(())?;
+                fs::symlink_metadata(root.join(path))
+            };
+            let meta = meta.ok()?;
+            let kind = if from + at < count {
+                meta.is_dir()
+            } else {
+                meta.is_file()
+            };
+            if !kind {
+                return None;
             }
             for fact in facts(&meta) {
                 said.extend(fact.to_le_bytes());
@@ -133,8 +143,11 @@ fn sealed(package: &VerifiedPackage, said: &[u8]) -> String {
     let mut hash = Sha256::new();
     hash.update(package.sha256.as_bytes());
     hash.update(said);
-    let hash = hash.finalize();
-    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+    let digit = |half: u8| char::from(b"0123456789abcdef"[usize::from(half)]);
+    hash.finalize()
+        .iter()
+        .flat_map(|byte| [digit(byte >> 4), digit(byte & 15)])
+        .collect()
 }
 
 /// What the disk says of a whole directory, in one call for many entries.
@@ -356,29 +369,110 @@ fn all_hold(files: &[(PathBuf, &[u8])]) -> bool {
 }
 
 /// Writes the assets of `package` to `dir/assets` and marks `dir`
-/// [`COMPLETE`]. Each file is written aside and renamed into place: links
-/// are replaced, never written through, and a process reading a file sees
-/// one of its versions whole. What a failure leaves is not marked.
+/// [`COMPLETE`]. They are written aside and renamed into place: links are
+/// replaced, never written through, and a process reading a file sees one of
+/// its versions whole. What a failure leaves is not marked.
 pub(crate) fn write(dir: &Path, package: &VerifiedPackage) -> Result<(), String> {
+    const TRIES: usize = 3;
+
+    let mut result = Ok(());
+    for _ in 0..TRIES {
+        result = write_once(dir, package);
+        // Another process writing the same may have been in the way.
+        if result.is_ok() || intact(dir, &["assets"], package) {
+            return Ok(());
+        }
+    }
+    result
+}
+
+/// All assets are written here first when there are none yet.
+const NEW: &str = ".new";
+/// Changed assets are put here to be deleted.
+const OLD: &str = ".old";
+
+fn write_once(dir: &Path, package: &VerifiedPackage) -> Result<(), String> {
     let done = dir.join(COMPLETE);
-    // All written before, and changed since: nobody is still writing it.
     let assets = dir.join("assets");
+    let old = dir.join(OLD);
+    // All written before, and changed since: nobody is still writing it.
     if fs::symlink_metadata(&done).is_ok_and(|meta| !meta.is_dir()) {
         // Another process may have found the same change, and written them
         // again and begun to use them by now.
         if intact(dir, &["assets"], package) {
             return Ok(());
         }
-        remove(&done)?;
-        if fs::symlink_metadata(&assets).is_ok() {
-            remove(&assets)?;
+        // Of two only the one that takes the mark away does so with the files.
+        if remove(&done)? && fs::symlink_metadata(&assets).is_ok() {
+            remove(&old)?;
+            if fs::rename(&assets, &old).is_err() {
+                remove(&assets)?;
+            }
         }
     }
     unlink(&assets)?;
-    fs::create_dir_all(&assets).map_err(|e| failed(&assets, &e))?;
+    // Without a stamp the files are read at the next use.
+    if write_new(dir, &assets, package) {
+        let stamp = stamp(&assets, package).unwrap_or_default();
+        // Half a mark says nothing of the files either.
+        let mut options = fs::OpenOptions::new();
+        let mark = options.write(true).create_new(true).open(&done);
+        if mark
+            .and_then(|mut mark| mark.write_all(stamp.as_bytes()))
+            .is_err()
+        {
+            replace(dir, &done, stamp.as_bytes())?;
+        }
+    } else {
+        write_each(dir, &assets, package)?;
+        let stamp = files(&assets)
+            .and_then(|_| stamp(&assets, package))
+            .unwrap_or_default();
+        replace(dir, &done, stamp.as_bytes())?;
+        // What a process that ended early left, or one writing now: with
+        // `assets` there it cannot be renamed any more, and that process goes
+        // on without.
+        let _ = remove(&dir.join(NEW));
+    }
+    let _ = remove(&old);
+    Ok(())
+}
+
+/// Writes the assets of `package` to a directory of this call's own in `dir`
+/// and renames it to `assets`: much faster than one by one. `false` when
+/// there are some already, another process does the same or anything fails.
+fn write_new(dir: &Path, assets: &Path, package: &VerifiedPackage) -> bool {
+    let new = dir.join(NEW);
+    if fs::symlink_metadata(assets).is_ok()
+        || fs::create_dir_all(dir).is_err()
+        || fs::create_dir(&new).is_err()
+    {
+        return false;
+    }
+    let mut made = HashSet::from([""]);
+    // Paths were checked (relative, no `..`) when the package was read.
+    let written = package.assets.iter().try_for_each(|(path, data)| {
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        if made.insert(parent) {
+            fs::create_dir_all(new.join(parent))?;
+        }
+        fs::write(new.join(path), data)
+    });
+    let placed = written.and_then(|()| fs::rename(&new, assets)).is_ok();
+    if !placed {
+        let _ = remove(&new);
+    }
+    placed
+}
+
+/// Writes the assets of `package` to `assets`, where there may be others or
+/// another process may be writing: each to a file of its own that is renamed
+/// into place.
+fn write_each(dir: &Path, assets: &Path, package: &VerifiedPackage) -> Result<(), String> {
+    fs::create_dir_all(assets).map_err(|e| failed(assets, &e))?;
     // Without a mark another process may be writing here: until all is
     // written, only links go, which nothing may be written through.
-    prune(&assets, |_, _| true)?;
+    prune(assets, |_, _| true)?;
     // Paths were checked (relative, no `..`) when the package was read.
     for (path, data) in &package.assets {
         replace(dir, &assets.join(path), data)?;
@@ -390,20 +484,15 @@ pub(crate) fn write(dir: &Path, package: &VerifiedPackage) -> Result<(), String>
         written.insert(id(&path).map_err(|e| failed(&path, &e))?);
     }
     // By name first: another process may just have replaced the file.
-    prune(&assets, |path, at| {
+    prune(assets, |path, at| {
         names.contains(path) || id(at).is_ok_and(|id| written.contains(&id))
-    })?;
-    // Without one the files are read at the next use.
-    let stamp = files(&assets)
-        .and_then(|_| stamp(&assets, package))
-        .unwrap_or_default();
-    replace(dir, &done, stamp.as_bytes())
+    })
 }
 
 /// Removes a link in the place of directory `dir`, which NSH makes itself.
 pub(crate) fn unlink(dir: &Path) -> Result<(), String> {
     match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_symlink() => remove(dir),
+        Ok(meta) if meta.file_type().is_symlink() => remove(dir).map(drop),
         _ => Ok(()),
     }
 }
@@ -510,9 +599,7 @@ fn replace(dir: &Path, path: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| failed(parent, &e))?;
     }
-    if fs::symlink_metadata(&part).is_ok() {
-        remove(&part)?;
-    }
+    remove(&part)?;
     fs::write(&part, data)
         .and_then(|()| fs::rename(&part, path))
         .map_err(|e| {
@@ -521,20 +608,149 @@ fn replace(dir: &Path, path: &Path, data: &[u8]) -> Result<(), String> {
         })
 }
 
-/// Deletes what is at `path`: a link itself, not what it leads to.
-fn remove(path: &Path) -> Result<(), String> {
-    let kind = fs::symlink_metadata(path)
-        .map_err(|e| failed(path, &e))?
-        .file_type();
+/// Deletes what is at `path`: a link itself, not what it leads to. Whether
+/// this did it: nothing is there, or another process was first, if not.
+fn remove(path: &Path) -> Result<bool, String> {
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    let kind = match fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type(),
+        Err(e) if gone(&e) => return Ok(false),
+        Err(e) => return Err(failed(path, &e)),
+    };
     let removed = if kind.is_dir() {
         fs::remove_dir_all(path)
     } else {
         // A link to a directory is removed as one on Windows.
         fs::remove_file(path).or_else(|e| fs::remove_dir(path).map_err(|_| e))
     };
-    removed.map_err(|e| failed(path, &e))
+    match removed {
+        Ok(()) => Ok(true),
+        Err(e) if gone(&e) => Ok(false),
+        Err(e) => Err(failed(path, &e)),
+    }
 }
 
 fn failed(path: &Path, err: &io::Error) -> String {
     format!("{}: {err}", path.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_package::{App, Contents, SecretKey, TrustStore, build, certify};
+
+    use super::*;
+
+    fn package() -> VerifiedPackage {
+        let root = SecretKey::generate().unwrap();
+        let release = SecretKey::generate().unwrap();
+        let cert = certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
+        let mut trust = TrustStore::new();
+        trust.add_root(root.public());
+        let app = App {
+            id: "com.example.app".into(),
+            name: "App".into(),
+            version: "1.0.0".into(),
+            build: 1,
+        };
+        let contents = (0..40).fold(Contents::new(app, "0;"), |contents, i| {
+            contents.asset(format!("d{}/f{i}", i % 4), vec![i; 100])
+        });
+        let bytes = build(&contents, &release, &cert).unwrap();
+        trust.verify(&bytes, "v").unwrap()
+    }
+
+    fn directory(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nsh-assets-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// `dir` holds the assets and the mark, and nothing else.
+    fn whole(dir: &Path, package: &VerifiedPackage) {
+        for (path, data) in &package.assets {
+            assert_eq!(&fs::read(dir.join("assets").join(path)).unwrap(), data);
+        }
+        assert!(intact(dir, &["assets"], package));
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, [COMPLETE, "assets"]);
+    }
+
+    /// Whatever a process that ended early left is used or removed.
+    #[test]
+    fn what_was_left_half_written_is_replaced() {
+        let package = package();
+        let dir = directory("left");
+        for left in [
+            &["assets"][..],
+            &["assets/d0"],
+            &[NEW],
+            &[OLD],
+            &["assets/d0", ".new/d0", ".old/d0"],
+        ] {
+            for left in left {
+                let left = dir.join(left);
+                fs::create_dir_all(&left).unwrap();
+                fs::write(left.join("f0"), b"half").unwrap();
+            }
+            write(&dir, &package).unwrap();
+            whole(&dir, &package);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// As processes do, which no lock keeps apart: together for the first
+    /// time, and together finding a change.
+    #[test]
+    fn several_write_the_same_at_once() {
+        let package = package();
+        let dir = directory("at-once");
+        let at_once = || {
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        start.wait();
+                        if !intact(&dir, &["assets"], &package) {
+                            write(&dir, &package).unwrap();
+                        }
+                    });
+                }
+            });
+            // One that was late may have left its mark out of date.
+            if !intact(&dir, &["assets"], &package) {
+                write(&dir, &package).unwrap();
+            }
+            whole(&dir, &package);
+        };
+        for _ in 0..30 {
+            at_once();
+            fs::write(dir.join("assets/d1/f1"), b"changed").unwrap();
+            at_once();
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// Windows renames no directory with an open file in it.
+    #[test]
+    fn a_change_beside_an_open_file_is_repaired() {
+        let package = package();
+        let dir = directory("open");
+        write(&dir, &package).unwrap();
+        let open = fs::File::open(dir.join("assets/d2/f2")).unwrap();
+        fs::write(dir.join("assets/d1/f1"), b"changed").unwrap();
+        assert!(!intact(&dir, &["assets"], &package));
+        if write(&dir, &package).is_ok() {
+            assert!(intact(&dir, &["assets"], &package));
+        }
+        drop(open);
+        if !intact(&dir, &["assets"], &package) {
+            write(&dir, &package).unwrap();
+        }
+        whole(&dir, &package);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

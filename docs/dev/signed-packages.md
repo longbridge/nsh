@@ -121,7 +121,8 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   starting over would accept what it refused.
 - `nsh_engine::load_package` verifies (the package's requirements against the host profile it is given included),
   extracts the assets to `<root>/<app id>/<sha256>/assets` (used again only while they are what the package holds,
-  `nsh-engine` `package_assets.rs`),
+  `nsh-engine` `package_assets.rs`; this relies on nobody else writing there, so a host that passes an `assets_root` of
+  its own keeps it out of reach of the apps it runs),
   accepts the build and returns the bundle (with the package's declared capabilities) and the asset directory: it is
   `verify_package` (all of that but accepting) then `accept_package`. Accepting after verifying is for hosts that run a
   new package and record it only once it proved healthy: `LoadedPackage::receipt` (`VerifiedPackage::receipt`, a
