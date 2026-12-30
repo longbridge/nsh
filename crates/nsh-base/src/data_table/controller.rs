@@ -10,7 +10,7 @@ use std::{
 };
 
 use nsh_core::{
-    PressEvent, TextLineBreak,
+    PressEvent, TextLineBreak, TouchEvent, TouchPhase,
     element::{ElementRef, Os},
     keymap::{Modifiers, When},
     prelude::*,
@@ -229,6 +229,9 @@ pub(crate) struct Table {
     /// The cell `renderCell` draws that the hit layer last passed the
     /// pointer on to ([`Dt::hover_at`]).
     hovered_cell: Rc<Cell<Option<(u64, ElementRef)>>>,
+    /// The cell `renderCell` draws that a pointer went down on, until it is
+    /// up or taken over ([`Dt::press_state`]).
+    pressed_cell: Rc<Cell<Option<ElementRef>>>,
     /// `cellClasses` by row and column: every cell on screen asks.
     cell_classes: Memo<FxHashMap<(u32, u32), SharedString>>,
 }
@@ -375,6 +378,7 @@ impl Dt {
             last_press: Rc::default(),
             custom_cells: Rc::default(),
             hovered_cell: Rc::default(),
+            pressed_cell: Rc::default(),
             cell_classes,
         }));
         dt.sync_columns();
@@ -1538,6 +1542,7 @@ impl Dt {
     /// Explicit desktop drags (the web scrollbar) use the whole range;
     /// wheels use the local anchor. Both start from the content now shown.
     pub(crate) fn drag_started(&self, horizontal: bool, offset: Point<Points>) {
+        self.release_cell();
         if horizontal {
             self.wheel_x.set(None);
         } else {
@@ -2173,6 +2178,42 @@ impl Dt {
                 });
             }
             None => self.set_cell_cursor(Cursor::Auto),
+        }
+    }
+
+    /// The pointers of the body: the app's views in a cell `renderCell`
+    /// draws show pressed while one is down on them, as they show hovered.
+    pub(crate) fn press_state(&self, event: &TouchEvent) {
+        // A pinch or a second finger presses nothing.
+        let point = match event.points.as_slice() {
+            [point] => point,
+            _ => return self.release_cell(),
+        };
+        match event.phase {
+            TouchPhase::Start => {
+                self.release_cell();
+                let hit = self.target_at(point.location);
+                if let (Some(row), Some(def), false) = (hit.row, hit.column, hit.header)
+                    && let Some((_, view)) = self.custom_cells.borrow().showing(row, def)
+                {
+                    view.press_down_at(Some(point.page));
+                    self.pressed_cell.set(Some(view));
+                }
+            }
+            TouchPhase::Move => {
+                if let Some(view) = self.pressed_cell.get() {
+                    view.press_down_at(Some(point.page));
+                }
+            }
+            TouchPhase::End | TouchPhase::Cancel => self.release_cell(),
+        }
+    }
+
+    /// No view in a cell shows pressed any more: the pointer is up, or a
+    /// scroll or a range selection took it.
+    pub(crate) fn release_cell(&self) {
+        if let Some(view) = self.pressed_cell.take() {
+            view.press_down_at(None);
         }
     }
 
