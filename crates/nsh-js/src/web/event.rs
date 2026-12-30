@@ -386,6 +386,27 @@ fn remove_listener(cx: Ctx, v: Raw, kind: &str, callback: Raw, capture: bool) ->
     Ok(())
 }
 
+/// Removes the listener of target `v` whose [`Listener::removed`] is
+/// `registration`.
+fn remove_registration(cx: Ctx, v: Raw, registration: &Rc<Cell<bool>>) -> R<()> {
+    let (removed, held_by) = {
+        let mut t = target(cx, v)?;
+        let at = t
+            .listeners
+            .iter()
+            .position(|l| Rc::ptr_eq(&l.removed, registration));
+        let removed = at.map(|i| t.listeners.remove(i));
+        (removed, t.dependent)
+    };
+    registration.set(true);
+    // Freed after the borrow (a finalizer may run).
+    drop(removed);
+    if held_by {
+        hold_while_observed(cx, v)?;
+    }
+    Ok(())
+}
+
 native!(
     fn add_event_listener(cx, this, args) {
         let kind = js::to_string(cx, args.get(0))?;
@@ -402,7 +423,7 @@ native!(
         {
             return Ok(V::undefined());
         }
-        let (removed, held_by) = {
+        let (registration, held_by) = {
             let mut t = target(cx, this)?;
             let exists = t.listeners.iter().any(|l| {
                 l.kind == kind && l.capture == capture && js::same(l.callback.raw(), callback)
@@ -410,30 +431,31 @@ native!(
             if exists {
                 return Ok(V::undefined());
             }
+            let held_by = t.dependent && kind == "abort";
             let removed = Rc::<Cell<bool>>::default();
+            // For the signal below, which most listeners have none of.
+            let registration = signal.is_some().then(|| removed.clone());
             t.listeners.push(Listener {
-                kind: kind.clone(),
+                kind,
                 callback: V::dup(cx, callback),
                 capture,
                 once,
                 passive,
-                removed: removed.clone(),
+                removed,
             });
-            (removed, t.dependent && kind == "abort")
+            (registration, held_by)
         };
         if held_by {
             hold_while_observed(cx, this)?;
         }
-        if let Some(s) = signal {
-            // Aborting the signal removes only this registration; if it was
-            // already removed (explicitly or via `once`), a later re-addition
-            // of the same callback must stay registered. Because `addEventListener`
-            // deduplicates by `(kind, capture, callback)`, `!removed.get()`
-            // guarantees the matching entry is still this registration.
-            let captures = vec![V::dup(cx, this), V::dup(cx, callback)];
+        if let (Some(s), Some(registration)) = (signal, registration) {
+            // Aborting the signal removes only this registration: a later one
+            // of the same callback, after this was removed (explicitly or via
+            // `once`), must stay.
+            let captures = vec![V::dup(cx, this)];
             let remove = js::closure(cx, captures, move |cx, c, _| {
-                if !removed.get() {
-                    remove_listener(cx, c[0].raw(), &kind, c[1].raw(), capture)?;
+                if !registration.get() {
+                    remove_registration(cx, c[0].raw(), &registration)?;
                 }
                 Ok(V::undefined())
             })?;
