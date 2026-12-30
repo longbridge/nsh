@@ -24,7 +24,6 @@ mod vt;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    ops::{Deref, DerefMut},
     rc::Rc,
     time::Duration,
 };
@@ -36,6 +35,7 @@ use nsh_core::{
     time::{Instant, now},
 };
 
+use self::vt::CursorStyle;
 pub use self::{
     emulator::{
         TerminalColor, TerminalCursor, TerminalEmulator, TerminalEmulatorEvent,
@@ -65,8 +65,8 @@ pub struct TerminalProps {
     /// What screen readers say the terminal is.
     pub accessibility_label: Prop<Option<SharedString>>,
     /// Blink the focused cursor unless the user prefers reduced motion. A
-    /// program that asks for a blinking or a steady cursor (`CSI Ps SP q`)
-    /// goes before it, until it asks for the terminal's own.
+    /// program that asks NSH's own emulator for a blinking or a steady cursor
+    /// (`CSI Ps SP q`) goes before it, until it asks for the terminal's own.
     #[prop(default = true)]
     pub cursor_blink: Prop<bool>,
     /// Tailwind classes over the one-cell cursor (a foreground block
@@ -161,46 +161,9 @@ impl TerminalApi {
     }
 }
 
-/// The emulator of a terminal: NSH's own, or the app's.
-enum Emulator {
-    Own(Box<VtEmulator>),
-    App(Box<dyn TerminalEmulator>),
-}
-
-impl Emulator {
-    /// Whether the program asked for a cursor that blinks, `None` when it
-    /// did not say or the emulator is the app's, which has no way to tell.
-    fn cursor_blink(&self) -> Option<bool> {
-        match self {
-            Emulator::Own(emu) => emu.cursor_blink(),
-            Emulator::App(_) => None,
-        }
-    }
-}
-
-impl Deref for Emulator {
-    type Target = dyn TerminalEmulator;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Emulator::Own(emu) => &**emu,
-            Emulator::App(emu) => &**emu,
-        }
-    }
-}
-
-impl DerefMut for Emulator {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        match self {
-            Emulator::Own(emu) => &mut **emu,
-            Emulator::App(emu) => &mut **emu,
-        }
-    }
-}
-
 #[derive(Clone)]
 struct Term {
-    emu: Rc<RefCell<Emulator>>,
+    emu: Rc<RefCell<Box<dyn TerminalEmulator>>>,
     /// The size in cells the emulator has, `None` before the first layout.
     size: Rc<Cell<Option<TerminalSize>>>,
     /// The size the latest layout gave while it waits to be applied, and
@@ -230,8 +193,11 @@ struct Term {
     sink_text: Rc<RefCell<SinkText>>,
     /// Which mouse events the program asked for, as of the last output.
     mouse_tracking: Signal<Option<TerminalMouseTracking>>,
-    /// Whether the program asked for a cursor that blinks, as of the last
-    /// output, over the `cursorBlink` prop.
+    /// The cursor style the program asked NSH's own emulator for; an app's
+    /// has no way to tell, and leaves it as it starts.
+    cursor_style: CursorStyle,
+    /// Whether it asked for a cursor that blinks, as of the last output:
+    /// that goes before the `cursorBlink` prop.
     program_blink: Signal<Option<bool>>,
     /// The user scrolled back while the program tracks the mouse: the
     /// screen it means is not (all) shown.
@@ -423,11 +389,12 @@ impl Term {
     }
 
     fn write(&self, bytes: &[u8]) {
-        let (events, blink) = {
+        let events = {
             let mut emu = self.emu.borrow_mut();
             emu.feed(bytes);
-            (emu.take_events(), emu.cursor_blink())
+            emu.take_events()
         };
+        let blink = self.cursor_style.blinks();
         if self.program_blink.get_untracked() != blink {
             self.program_blink.set(blink);
         }
@@ -677,9 +644,14 @@ fn fit_cells(term: &Term, frame: Bounds<Points>, cell_width: Points, line_height
 pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElement {
     let size = TerminalSize::default();
     let scrollback = props.scrollback.get_untracked() as usize;
+    let mut cursor_style = CursorStyle::default();
     let emu = match use_context::<TerminalEmulatorFactory>() {
-        Some(factory) => Emulator::App(factory.make(size, scrollback)),
-        None => Emulator::Own(Box::new(VtEmulator::new(size, scrollback))),
+        Some(factory) => factory.make(size, scrollback),
+        None => {
+            let emu = VtEmulator::new(size, scrollback);
+            cursor_style = emu.cursor_style();
+            Box::new(emu)
+        }
     };
     let tracking = emu.modes().mouse_tracking;
     let term = Term {
@@ -700,6 +672,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         rows_frame: signal(Bounds::default()),
         sink_text: Rc::default(),
         mouse_tracking: signal(tracking),
+        cursor_style,
         program_blink: signal(None),
         scrolled_back: signal(false),
     };
@@ -831,7 +804,7 @@ fn row(
             let emu = term.emu.borrow();
             let first_screen = emu
                 .line_count()
-                .checked_sub(term.screen_size(&**emu).rows as usize)?;
+                .checked_sub(term.screen_size(emu.as_ref()).rows as usize)?;
             let at_cursor = emu.cursor_position();
             (at.index() == first_screen + at_cursor.row as usize).then_some(at_cursor.col)
         })
@@ -851,7 +824,7 @@ fn row(
         }
         term.rev.get();
         let emu = term.emu.borrow();
-        let rows = term.screen_size(&**emu).rows;
+        let rows = term.screen_size(emu.as_ref()).rows;
         let first_screen = emu.line_count().checked_sub(rows as usize)?;
         let cursor = emu.cursor()?;
         (at.index() == first_screen + cursor.row as usize).then_some(cursor)
@@ -1270,7 +1243,7 @@ fn sink(
             let at = emu.cursor_position();
             let frame = term.rows_frame.get();
             let lh = lh.get();
-            let rows = term.screen_size(&**emu).rows as f32;
+            let rows = term.screen_size(emu.as_ref()).rows as f32;
             let above = (frame.size.height - lh * rows).max(Points(0.0));
             point(
                 frame.origin.x + cell_width.get() * at.col as f32,

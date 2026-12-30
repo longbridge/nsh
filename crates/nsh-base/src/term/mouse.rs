@@ -94,7 +94,7 @@ impl Mouse {
     /// back sends nothing ([`layer`]).
     fn place(&self, p: Point<Points>) -> Place {
         let emu = self.term.emu.borrow();
-        let size = self.term.screen_size(&**emu);
+        let size = self.term.screen_size(emu.as_ref());
         let (cw, lh) = (self.cell_width.get_untracked().0, self.lh.get_untracked().0);
         let height = self.term.rows_frame.get_untracked().size.height.0;
         let above = (height - lh * f32::from(size.rows)).max(0.0);
