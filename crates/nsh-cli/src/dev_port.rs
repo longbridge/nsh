@@ -10,6 +10,11 @@
 //! A running session keeps its token for `nsh test --attach` in its port's
 //! `.attach` file ([`AttachFile`]), readable by its user only: what lets
 //! that command, and nothing else on the machine, drive its hosts.
+//!
+//! An app's sessions on the network share one more token, which their hosts on
+//! other machines bring ([`host_token`]). It is the app's rather than a
+//! session's, so an address written into an embedding app stays good; and
+//! apart from the `.attach` one, since devices hold it.
 
 use std::{
     fs::{self, File, TryLockError},
@@ -36,7 +41,7 @@ pub(crate) fn stop_requested() -> bool {
 
 pub(crate) struct Session {
     // Dropped only after the command's hosts, server and forwarding rules.
-    _owner: File,
+    _owner: LockFile,
 }
 
 impl Session {
@@ -190,10 +195,7 @@ impl AttachFile {
     pub(crate) fn new(port: u16) -> anyhow::Result<Self> {
         let dir = crate::check::cache()?.join("dev-sessions");
         fs::create_dir_all(&dir).context("create development session directory")?;
-        let mut bytes = [0u8; 32];
-        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
-            .map_err(|_| anyhow::anyhow!("make the development session's token"))?;
-        let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let token = random_token::<32>()?;
         let path = attach_file(&dir, port);
         write_private(&path, token.as_bytes())
             .context("record the development session's token for nsh test --attach")?;
@@ -212,6 +214,76 @@ impl Drop for AttachFile {
             let _ = fs::remove_file(&self.path);
         }
     }
+}
+
+/// `N` random bytes, in hexadecimal.
+fn random_token<const N: usize>() -> anyhow::Result<String> {
+    let mut bytes = [0u8; N];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
+        .map_err(|_| anyhow::anyhow!("make the development session's token"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The bytes of a token for hosts on other machines.
+const HOST_TOKEN_BYTES: usize = 16;
+
+/// A token for hosts on other machines that no other session takes.
+pub(crate) fn fresh_host_token() -> anyhow::Result<String> {
+    random_token::<HOST_TOKEN_BYTES>()
+}
+
+/// The token hosts on other machines bring to `app`'s sessions: the one its
+/// earlier sessions had, else a new one, kept readable by this user only.
+pub(crate) fn host_token(app: &Path) -> anyhow::Result<String> {
+    host_token_in(&crate::check::cache()?.join("dev-sessions"), app)
+}
+
+/// Where `app`'s [`host_token`] is kept.
+fn host_token_file(dir: &Path, app: &Path) -> PathBuf {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(identity(app).as_os_str().as_encoded_bytes());
+    let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    dir.join(format!("{name}.host-token"))
+}
+
+fn host_token_in(dir: &Path, app: &Path) -> anyhow::Result<String> {
+    fs::create_dir_all(dir).context("create development session directory")?;
+    // Two of the app's sessions starting at once agree on one token.
+    let held = open(&dir.join("host-tokens.lock"))?;
+    held.0.lock().context("lock the apps' host tokens")?;
+    let path = host_token_file(dir, app);
+    if let Some(token) = kept_host_token(&path) {
+        return Ok(token);
+    }
+    let token = fresh_host_token()?;
+    write_private(&path, token.as_bytes()).context("record the app's host token")?;
+    Ok(token)
+}
+
+/// The token kept at `path`; `None` when it is no token, or others may have
+/// read it.
+fn kept_host_token(path: &Path) -> Option<String> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o077 != 0 {
+        return None;
+    }
+    let token = fs::read_to_string(path).ok()?;
+    let is_token = token.len() == 2 * HOST_TOKEN_BYTES
+        && token
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    is_token.then_some(token)
+}
+
+/// Removes `app`'s [`host_token`], which a test's app leaves behind.
+#[cfg(test)]
+pub(crate) fn forget_host_token(app: &Path) {
+    let dir = crate::check::cache().unwrap().join("dev-sessions");
+    let _ = fs::remove_file(host_token_file(&dir, app));
 }
 
 /// Writes `bytes` to `path`, which only this user may read (a new file's
@@ -284,18 +356,30 @@ fn port_is_free(host: Ipv4Addr, port: u16) -> bool {
     std::net::TcpListener::bind((host, port)).is_ok()
 }
 
-fn open(path: &Path) -> anyhow::Result<File> {
+/// Unlocked when dropped. Closing the file is not enough: a program that
+/// another thread is starting has it open too until it runs, and with it the
+/// lock.
+struct LockFile(File);
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn open(path: &Path) -> anyhow::Result<LockFile> {
     File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(path)
+        .map(LockFile)
         .with_context(|| format!("open development session lock {}", path.display()))
 }
 
-fn lock(file: &File) -> anyhow::Result<bool> {
-    match file.try_lock() {
+fn lock(file: &LockFile) -> anyhow::Result<bool> {
+    match file.0.try_lock() {
         Ok(()) => Ok(true),
         Err(TryLockError::WouldBlock) => Ok(false),
         Err(TryLockError::Error(e)) => Err(e).context("lock development session"),
@@ -334,8 +418,10 @@ mod tests {
         let held = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = held.local_addr().unwrap().port();
         assert!(!port_is_free(Ipv4Addr::LOCALHOST, port));
-        drop(held);
-        assert!(port_is_free(Ipv4Addr::LOCALHOST, port));
+        // Not `port` with `held` closed: a program that another test is
+        // starting may have the socket open too until it runs.
+        let mut others = (1024..port).rev();
+        assert!(others.any(|port| port_is_free(Ipv4Addr::LOCALHOST, port)));
     }
 
     /// An address no machine has (TEST-NET-1) is refused before any port is
@@ -426,7 +512,9 @@ mod tests {
         assert!(error.to_string().contains("timed out"));
         assert!(stop.exists());
         assert!(!lock(&open(&dir.0.join("8790.lock")).unwrap()).unwrap());
-        // OS ownership is released even when the stop file survives.
+        // OS ownership is released even when the stop file survives, and with
+        // the file still open in a program that another thread is starting.
+        let _starting = old._owner.0.try_clone().unwrap();
         drop(old);
         let (new, _) = Session::in_dir(&dir.0, 8790, WAIT).unwrap();
         assert!(!stop.exists());
@@ -450,6 +538,63 @@ mod tests {
             identity(Path::new("Cargo.toml")),
             identity(&cwd.join("Cargo.toml"))
         );
+    }
+
+    #[test]
+    fn an_app_keeps_its_host_token_and_shares_it_with_no_other() {
+        let dir = Directory::new();
+        let (a, b) = (Path::new("/apps/a"), Path::new("/apps/b"));
+        let token = host_token_in(&dir.0, a).unwrap();
+        assert_eq!(token.len(), 32);
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(host_token_in(&dir.0, a).unwrap(), token);
+        assert_ne!(host_token_in(&dir.0, b).unwrap(), token);
+        assert_ne!(fresh_host_token().unwrap(), token);
+        // The first sessions of an app starting at once.
+        let tokens: Vec<_> = (0..8)
+            .map(|_| {
+                let dir = dir.0.clone();
+                std::thread::spawn(move || host_token_in(&dir, Path::new("/apps/c")).unwrap())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        assert!(tokens.iter().all(|token| *token == tokens[0]));
+    }
+
+    #[test]
+    fn a_host_token_that_is_damaged_or_was_readable_is_made_again() {
+        let dir = Directory::new();
+        let app = Path::new("/apps/a");
+        let path = host_token_file(&dir.0, app);
+        let mut last = host_token_in(&dir.0, app).unwrap();
+        for damaged in ["", "short", &"g".repeat(32), &format!("{last}\n")] {
+            fs::write(&path, damaged).unwrap();
+            let token = host_token_in(&dir.0, app).unwrap();
+            assert_ne!(token, last);
+            assert_eq!(host_token_in(&dir.0, app).unwrap(), token);
+            last = token;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(), 0o600);
+            for wide in [0o640, 0o604, 0o644] {
+                fs::set_permissions(&path, fs::Permissions::from_mode(wide)).unwrap();
+                let token = host_token_in(&dir.0, app).unwrap();
+                assert_ne!(token, last);
+                assert_eq!(mode(), 0o600);
+                last = token;
+            }
+            // A link is replaced, not followed.
+            let elsewhere = dir.0.join("elsewhere");
+            fs::rename(&path, &elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+            assert_ne!(host_token_in(&dir.0, app).unwrap(), last);
+            assert_eq!(fs::read_to_string(&elsewhere).unwrap(), last);
+        }
     }
 
     #[test]

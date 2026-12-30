@@ -40,7 +40,8 @@ final class Net {
     });
     private static final ConcurrentHashMap<Long, Call> ACTIVE = new ConcurrentHashMap<>();
 
-    static native void nativeHead(long key, int status, String url, boolean redirected, String[] headers);
+    static native void nativeHead(long key, int status, String statusText, String url, boolean redirected,
+                                  String[] headers);
     static native void nativeData(long key, byte[] data);
     static native void nativeEnd(long key);
     static native void nativeFail(long key, String message);
@@ -179,7 +180,9 @@ final class Net {
                 }
             }
             String finalUrl = c.getURL().toString();
-            nativeHead(key, status, finalUrl, !finalUrl.equals(url), flat.toArray(new String[0]));
+            String reason = c.getResponseMessage();
+            nativeHead(key, status, reason != null ? reason : "", finalUrl, !finalUrl.equals(url),
+                    flat.toArray(new String[0]));
             InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream();
             if (in != null) {
                 try (InputStream input = in) {

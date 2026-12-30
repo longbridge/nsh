@@ -21,7 +21,8 @@
 //! [`Environment::file_requests`](crate::platform::Environment::file_requests)
 //! is set get these commands. Desktops support the full set; iOS and
 //! Android support the open dialog, returning app-owned copies without
-//! reading their contents into memory. Android also supports opening paths.
+//! reading their contents into memory, and opening a file of the app's own
+//! (Quick Look; the app Android resolves for it).
 //! Unsupported requests (including all requests on the web) answer with
 //! an error.
 //!

@@ -184,12 +184,14 @@ pub(super) fn text_layout_hash(
     options: &crate::TextOptions,
     merge_paint_spans: bool,
 ) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
+    let base = alignments.layout_hash_for(text, merge_paint_spans);
+    let Some(indent) = options.indent else {
+        return base;
+    };
+    use std::hash::Hasher as _;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    alignments
-        .layout_hash_for(text, merge_paint_spans)
-        .hash(&mut h);
-    options.indent.map(|indent| indent.0.to_bits()).hash(&mut h);
+    h.write_u64(base);
+    h.write_u32(indent.0.to_bits());
     h.finish()
 }
 
@@ -572,6 +574,7 @@ pub(super) fn shown_by(item: &MountItem) -> Shown {
         | M::Animation(_)
         | M::ComponentPropSlots { .. }
         | M::TrackStates { .. }
+        | M::Directions(_)
         | M::InputContent { .. }
         | M::Remove { .. }
         | M::Delete { .. } => Shown::Nothing,

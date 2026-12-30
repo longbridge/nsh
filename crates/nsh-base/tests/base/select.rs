@@ -1694,6 +1694,35 @@ fn the_first_and_last_rows_come_into_view_with_the_lists_padding() {
     .unwrap();
 }
 
+/// Closed before the list says where End took it, the list opens again at
+/// the chosen item, not at the end.
+#[test]
+fn a_scroll_the_close_cuts_off_does_not_move_the_next_opening() {
+    let mut config =
+        EngineConfig::new(nsh_testing::windowed_root_with::<Padded>(|| PaddedProps {}));
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app.press("role:combobox").unwrap();
+    app.wait_for("role:option[Item 0]").unwrap();
+    app.settle();
+    app.press_keys(&["end", "escape"]).unwrap();
+    app.wait_until("the list closed", Duration::from_secs(5), |s| {
+        s.layout("role:listbox").unwrap().is_none()
+    })
+    .unwrap();
+    app.press("role:combobox").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.settle();
+    let at = |selector: &str| app.screen().layout(selector).unwrap().map(|l| l.bounds);
+    let list = at("role:listbox").unwrap();
+    let row = at("role:option[Item 0]").expect("the chosen item is in view");
+    assert!(
+        (row.origin.y.0 - list.origin.y.0 - 8.0).abs() < 0.5,
+        "{row:?} in {list:?}"
+    );
+}
+
 #[test]
 fn opening_reveals_the_chosen_item() {
     let mut app = desktop(HarnessProps {

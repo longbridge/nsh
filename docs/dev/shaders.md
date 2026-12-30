@@ -157,7 +157,8 @@ milliseconds (opening the device about 60 ms on a Mac, a pipeline 7–16 ms):
   `wants_frame` (iOS, Windows, Linux, Android, GPUI) need nothing more; macOS, which renders a view that changed once
   after the batch, waits for `Renderer::on_pipeline_ready`, which the worker calls after each pipeline it compiled,
   and renders the views then (`Drive::Compiling`). A refused pipeline is reported once and cached as refused, as
-  before. Tests that render right after setting a shader wait with `Renderer::wait_for_pipelines`.
+  before; a refusal is a validation error or an internal one (a driver compiler, such as FXC on Windows, turning down
+  what naga wrote). Tests that render right after setting a shader wait with `Renderer::wait_for_pipelines`.
 
 `nsh_engine::shader::ShaderView` is one view's state on the main thread: the layer, its uniforms, size and scale, the
 clock of `nsh.time` (kept while paused), and its frames. Where a frame goes and how it comes back is the engine's
