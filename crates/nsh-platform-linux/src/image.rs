@@ -2063,21 +2063,21 @@ mod tests {
                 "it is sized for the target"
             );
 
-            assert!(!crate::transition::step_for_test(&view, 0.0));
+            assert!(!crate::transition::step_for_test(&surface, &view, 0.0));
             assert!(
-                !crate::transition::step_for_test(&view, 100.0),
+                !crate::transition::step_for_test(&surface, &view, 100.0),
                 "still on its way"
             );
             assert!(view.state().frame.size.width.0 < large.size.width.0);
             assert_eq!(target_size(&view), Some(large.size));
             assert!(
-                crate::transition::step_for_test(&view, 1000.0),
+                crate::transition::step_for_test(&surface, &view, 1000.0),
                 "the move landed"
             );
             assert_eq!(view.state().frame, large);
             assert_eq!(target_size(&view), Some(large.size));
             assert!(
-                !crate::transition::step_for_test(&view, 1100.0),
+                !crate::transition::step_for_test(&surface, &view, 1100.0),
                 "it lands once"
             );
 

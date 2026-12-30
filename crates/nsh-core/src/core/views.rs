@@ -1370,7 +1370,7 @@ impl<M: TextEngine> Core<M> {
         id == host
             || self.components.owners.contains_key(&id)
             || self.components.slot_hosts.get(&id) == Some(&host)
-            || self.adopted_host(id) == Some(host)
+            || self.is_adopted_by(id, host)
     }
 
     fn forget_released(

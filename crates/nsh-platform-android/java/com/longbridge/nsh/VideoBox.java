@@ -30,6 +30,8 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     private Images.Image posterImage;
     private final NshView host;
     private MediaPlayer player;
+    /** What {@link #player} loads. */
+    private MediaSources media;
     private Surface surface;
     private String source;
     private String posterSource;
@@ -143,6 +145,14 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         posterVisible = posterSource != null;
         showPoster();
         if (source == null) return;
+        media = host.media(source);
+        if (mounter.wants(id, Native.LOAD_START)) mounter.event(id, Native.LOAD_START);
+        load();
+    }
+
+    /** Makes the player of {@link #media}, in place of one that failed on its redirects. */
+    private void load() {
+        if (player != null) player.release();
         MediaPlayer p = new MediaPlayer();
         player = p;
         p.setOnPreparedListener(mp -> {
@@ -198,25 +208,22 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         });
         p.setOnErrorListener((mp, what, extra) -> {
             if (mp != player) return true;
-            // Of no more use, and released so it reports once: it can repeat the error for each track, and in its error
-            // state asking it anything (its duration, for the progress) or playing it is an error of its own.
-            release();
-            if (!silenced) {
-                mounter.eventMap(id, Native.ERROR, new String[] {"message"},
-                        new Object[] {"media error " + what + " (" + extra + ")"});
-            }
+            String message = "media error " + what + " (" + extra + ")";
+            if (!prepared && media.redirected(message, this::load, this::failed)) return true;
+            failed(message);
             return true;
         });
         if (surface != null) p.setSurface(surface);
         AudioAttributes attributes = audioAttributes();
         if (attributes != null) p.setAudioAttributes(attributes);
-        if (mounter.wants(id, Native.LOAD_START)) mounter.event(id, Native.LOAD_START);
-        try {
-            host.setMediaSource(p, source);
-            p.prepareAsync();
-        } catch (Exception e) {
-            mounter.eventMap(id, Native.ERROR, new String[] {"message"}, new Object[] {String.valueOf(e.getMessage())});
-        }
+        media.prepare(p, this::failed);
+    }
+
+    private void failed(String message) {
+        // Of no more use, and released so it reports once: it can repeat the error for each track, and in its error state
+        // asking it anything (its duration, for the progress) or playing it is an error of its own.
+        release();
+        if (!silenced) mounter.eventMap(id, Native.ERROR, new String[] {"message"}, new Object[] {message});
     }
 
     /**
@@ -393,6 +400,10 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         prepared = false;
         ended = false;
         waiting = false;
+        if (media != null) {
+            media.cancel();
+            media = null;
+        }
         if (player != null) {
             player.release();
             player = null;

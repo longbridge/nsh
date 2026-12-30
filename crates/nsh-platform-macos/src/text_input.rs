@@ -65,8 +65,8 @@ use std::{
 
 use block2::RcBlock;
 use nsh_core::{
-    Bounds, Color, EventKind, EventPayload, FontSmoothing, InputConfig, Matrix, PayloadValue,
-    Points, SubmitBehavior, TextAlign, ViewKind,
+    Bounds, Color, EventKind, EventPayload, FontSmoothing, InputConfig, Matrix, NodeId,
+    PayloadValue, Points, SubmitBehavior, TabAfter, TextAlign, ViewKind,
     geometry::{Point, Size, px},
     platform::Os,
     tailwind::state,
@@ -1367,7 +1367,7 @@ pub(crate) fn sorting_direction(view: &NSView) -> Option<NSUserInterfaceLayoutDi
                 None => native = crate::view::superview(&native)?,
             }
         };
-        let from_left = ours.try_state()?.from_left;
+        let from_left = ours.try_state()?.directions.children_from_left();
         let placed = if from_left {
             NSUserInterfaceLayoutDirection::LeftToRight
         } else {
@@ -1392,7 +1392,7 @@ impl Sorting {
                 break *laid_out;
             }
             passed.push(key);
-            if let Some(rtl) = view.try_state()?.right_to_left {
+            if let Some(rtl) = view.try_state()?.directions.right_to_left() {
                 break direction(rtl);
             }
             at = view.parent_view();
@@ -1421,7 +1421,7 @@ impl KeyLoop {
             return order;
         }
         let root = crate::input::event_root(surface);
-        let panels = crate::popup::overlays_of(&root);
+        let mut panels = crate::popup::overlays_of(&root);
         // A nested panel can follow a view in another panel. All their
         // loops need to be current before we read the first link.
         for view in std::iter::once(&root).chain(&panels) {
@@ -1431,11 +1431,16 @@ impl KeyLoop {
                 recalculate(surface, &other);
             }
         }
+        // A panel after a list is joined before those after a view in one
+        // of its rows: they come between.
+        panels.sort_by_key(|panel| {
+            matches!(panel.state().props().tab_after, Some(TabAfter::List(_)))
+        });
         // Insert from the last back so panels with the same predecessor
         // keep their order.
         for overlay in panels.into_iter().rev() {
             let first = overlay.ns();
-            if let Some(after) = tab_predecessor(surface, &overlay)
+            if let Some(after) = order.predecessor(surface, &overlay)
                 && let Some(next) = order.next(&after, false)
                 && let Some(last) = order.next(first, true)
             {
@@ -1462,12 +1467,32 @@ impl KeyLoop {
             }
         }
     }
+
+    /// The view of the loop the overlay's panel comes after
+    /// ([`nsh_core::ViewProps::tab_after`]).
+    fn predecessor(&self, surface: &Surface, overlay: &NshView) -> Option<Retained<NSView>> {
+        let after = overlay.state().props().tab_after?;
+        let (TabAfter::View(id) | TabAfter::List(id)) = after;
+        let view = key_loop_view(surface, id)?;
+        if matches!(after, TabAfter::View(_)) {
+            return Some(view);
+        }
+        let mut last = view.clone();
+        // The loop is finite, but a broken one must not hang.
+        for _ in 0..1 << 16 {
+            match self.next(&last, false) {
+                Some(next) if next != view && next.isDescendantOf(&view) => last = next,
+                _ => break,
+            }
+        }
+        Some(last)
+    }
 }
 
-/// The last view before the overlay in the app's tree can be just a
-/// layer (often the trigger's text). Its parent is in the key view loop.
-fn tab_predecessor(surface: &Surface, overlay: &NshView) -> Option<Retained<NSView>> {
-    let id = overlay.state().props().tab_after?;
+/// The view of node `id` in the key view loop: the last view before an
+/// overlay in the app's tree can be just a layer (often the trigger's
+/// text), whose parent is.
+fn key_loop_view(surface: &Surface, id: NodeId) -> Option<Retained<NSView>> {
     let mut view = surface.mounter.try_borrow().ok()?.views.get(&id)?.clone();
     while view.is_leaf_layer() {
         view = view.parent_view()?;
@@ -4222,8 +4247,17 @@ define_class!(
         /// The paragraph's text ([`draw_glyphs`]).
         #[unsafe(method(drawAtPoint:inContext:))]
         fn draw_at(&self, point: CGPoint, context: &CGContext) {
-            let antialiased = self.input().is_some_and(|cx| cx.antialiased());
+            let view = self.input();
+            let antialiased = view
+                .as_ref()
+                .and_then(|view| view.ivars().get())
+                .is_some_and(Ctx::antialiased);
             draw_glyphs(antialiased, Some(context), || {
+                if let Some(view) = &view
+                    && self.draw_visible_lines(view, point, context)
+                {
+                    return;
+                }
                 // SAFETY: the fragment's own drawing, in the context it is given.
                 unsafe { msg_send![super(self), drawAtPoint: point, inContext: context] }
             });
@@ -4245,11 +4279,69 @@ impl TextFragment {
 
     /// The input whose text view lays the fragment out. Views draw on the
     /// main thread; anywhere else the fragment draws as TextKit's own.
-    fn input(&self) -> Option<Ctx> {
+    fn input(&self) -> Option<Retained<TextArea>> {
         let mtm = MainThreadMarker::new()?;
         let view = self.textLayoutManager()?.textContainer()?.textView(mtm)?;
-        view.downcast_ref::<TextArea>()?.ivars().get().cloned()
+        view.downcast().ok()
     }
+
+    fn draw_visible_lines(&self, view: &NSTextView, point: CGPoint, context: &CGContext) -> bool {
+        let clip = CGContext::clip_bounding_box(Some(context));
+        let height = self.layoutFragmentFrame().size.height;
+        if clip.is_empty()
+            || height <= 2.0 * clip.size.height
+            || view.isRichText()
+            || view.hasMarkedText()
+            || view.isContinuousSpellCheckingEnabled()
+            || view.isAutomaticSpellingCorrectionEnabled()
+            || view.selectedRange().length != 0
+            || view.selectedRanges().count() != 1
+        {
+            return false;
+        }
+        let Some(font) = view.font() else {
+            return false;
+        };
+        let overhang = font.boundingRectForFont().size.height;
+        let top = clip.min().y - point.y - overhang;
+        let bottom = clip.max().y - point.y + overhang;
+        if top <= 0.0 && bottom >= height {
+            return false;
+        }
+        let lines = self.textLineFragments();
+        let count = lines.count();
+        if count == 0 {
+            return false;
+        }
+        let first = first_line_at(count, top, |i| {
+            lines.objectAtIndex(i).typographicBounds().max().y
+        });
+        for i in first..count {
+            let line = lines.objectAtIndex(i);
+            let origin = line.typographicBounds().origin;
+            if origin.y > bottom {
+                break;
+            }
+            line.drawAtPoint_inContext(
+                CGPoint::new(point.x + origin.x, point.y + origin.y),
+                context,
+            );
+        }
+        true
+    }
+}
+
+fn first_line_at(count: usize, y: CGFloat, bottom: impl Fn(usize) -> CGFloat) -> usize {
+    let (mut start, mut end) = (0, count);
+    while start < end {
+        let mid = start + (end - start) / 2;
+        if bottom(mid) < y {
+            start = mid + 1;
+        } else {
+            end = mid;
+        }
+    }
+    start
 }
 
 define_class!(
@@ -5094,7 +5186,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             view: text,
             storage,
         } => {
-            let line = LineBox::new(config.style.line_height.0 as CGFloat, natural_height(&font));
+            let line = LineBox::in_view(text, &font, config.style.line_height.0 as CGFloat);
             let style = paragraph(line, align, direction);
             // Ordinary typing needs no storage delegate until an undo record
             // can contain a paragraph style older than the current one.
@@ -5288,11 +5380,6 @@ fn alignment(config: &InputConfig) -> NSTextAlignment {
     }
 }
 
-/// The height the text system gives a line of `font`.
-fn natural_height(font: &objc2_app_kit::NSFont) -> CGFloat {
-    objc2_app_kit::NSLayoutManager::new().defaultLineHeightForFont(font)
-}
-
 /// How a text view's lines take a configured line height. AppKit's caret
 /// is as tall as a line fragment, and a fragment with a minimum line height
 /// holds its extra space above the text: a caret that reaches well above
@@ -5312,6 +5399,22 @@ struct LineBox {
 }
 
 impl LineBox {
+    /// Lines of `line_height` (0: the font's) in `text`, set in `font`.
+    /// TextKit would add the font's line gap below each of them, on top of
+    /// the line height, so `text` leaves it out. A font without a gap keeps
+    /// the setting: the system font's text would move by a point.
+    fn in_view(text: &NSTextView, font: &NSFont, line_height: CGFloat) -> LineBox {
+        let gap = line_height <= 0.0 || font.leading() == 0.0;
+        if let Some(manager) = text.textLayoutManager()
+            && manager.usesFontLeading() != gap
+        {
+            manager.setUsesFontLeading(gap);
+        }
+        let layout = objc2_app_kit::NSLayoutManager::new();
+        layout.setUsesFontLeading(gap);
+        LineBox::new(line_height, layout.defaultLineHeightForFont(font))
+    }
+
     /// Lines of `line_height` (0: the font's) in a font whose lines are
     /// `natural` tall. A line height below the font's clips the fragment.
     fn new(line_height: CGFloat, natural: CGFloat) -> LineBox {
@@ -7174,6 +7277,17 @@ fn input_text(string: &NSString, range: NSRange) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn clipped_paragraph_starts_at_the_first_line_touching_the_clip() {
+        let bottoms = [17.0, 38.5, 59.0, 84.0];
+        let first = |y| first_line_at(bottoms.len(), y, |i| bottoms[i]);
+        assert_eq!(first(-1.0), 0);
+        assert_eq!(first(38.5), 1);
+        assert_eq!(first(38.6), 2);
+        assert_eq!(first(84.0), 3);
+        assert_eq!(first(85.0), 4);
+    }
+
     fn styled(
         text: &str,
         attributes: &[(&NSAttributedStringKey, &AnyObject)],
@@ -7571,6 +7685,43 @@ mod tests {
         assert_eq!(line.fragment, 16.0);
         assert_eq!(line.spacing, 0.0);
         assert_eq!(line.inset, 0.0);
+    }
+
+    /// As the core measures them, or an input as tall as its text scrolls:
+    /// also in a font with a line gap (Hiragino Sans: 7 points at 14).
+    #[test]
+    fn the_lines_of_a_multiline_input_are_a_line_height_apart() {
+        use objc2_app_kit::NSTextElementProvider as _;
+        // SAFETY: a detached view with no window, used on this thread only.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let frame = ns_rect(0.0, 0.0, 200.0, 30.0);
+        let text = NSTextView::initWithFrame(NSTextView::alloc(mtm), frame);
+        without_input_context(&text, c"MultilineInputWithoutInputContext");
+        text.setString(&NSString::from_str("One\nTwo\nThree"));
+        // SAFETY: the view's own storage, which it keeps through the test.
+        let storage = unsafe { text.textStorage() }.expect("its text");
+        let manager = text.textLayoutManager().expect("TextKit 2");
+        let content = manager.textContentManager().expect("its content");
+        for family in [None, Some("Hiragino Sans"), Some("Times New Roman")] {
+            for (font_size, line_height) in [(14.0, 20.0), (16.0, 28.0)] {
+                let font = crate::text::ns_font(&nsh_core::ResolvedTextStyle {
+                    font_size: Points(font_size),
+                    font_family: family.map(nsh_core::FontFamily::new),
+                    ..Default::default()
+                });
+                let line = LineBox::in_view(&text, &font, line_height);
+                let style = paragraph(line, NSTextAlignment::Left, NSWritingDirection::Natural);
+                text.setFont(Some(&font));
+                apply_paragraph(&text, &storage, &style);
+                text.setTextContainerInset(CGSize::new(0.0, line.inset));
+                manager.ensureLayoutForRange(&content.documentRange());
+                let height = text_layout_height(&text);
+                assert!(
+                    (height - 3.0 * line_height).abs() < 0.01,
+                    "three lines of {family:?} at {font_size}/{line_height} are {height} tall"
+                );
+            }
+        }
     }
 
     #[test]
