@@ -552,7 +552,11 @@ fn web_view(
 /// It is made when a web view goes, to take its place: an app that never
 /// closes a page, or never shows one, has none.
 #[derive(Default)]
-pub(crate) struct SpareWeb(RefCell<Option<(Kind, Retained<AnyObject>)>>);
+pub(crate) struct SpareWeb {
+    web: RefCell<Option<(Kind, Retained<AnyObject>)>>,
+    /// Makes the next one ([`Self::make_later`]).
+    timer: RefCell<Option<Retained<NSTimer>>>,
+}
 
 impl SpareWeb {
     /// How long after a web view went the spare is made, in seconds: past
@@ -561,7 +565,7 @@ impl SpareWeb {
 
     /// The spare, if it is of `kind`, for the web view that takes it alone.
     fn take(&self, kind: Kind) -> Option<Retained<AnyObject>> {
-        self.0
+        self.web
             .borrow_mut()
             .take_if(|(made, _)| *made == kind)
             .map(|(_, web)| web)
@@ -575,23 +579,30 @@ impl SpareWeb {
             let (Some(spare), Some(mtm)) = (spare.upgrade(), MainThreadMarker::new()) else {
                 return;
             };
-            let ready = spare.0.borrow().as_ref().is_some_and(|(k, _)| *k == kind);
+            let ready = spare.web.borrow().as_ref().is_some_and(|(k, _)| *k == kind);
             if !ready {
                 let web = web_view(mtm, kind, &[]);
-                spare.0.replace(web.map(|(web, _)| (kind, web)));
+                spare.web.replace(web.map(|(web, _)| (kind, web)));
             }
         });
         // Scheduled in the run loop's default mode: making a web view takes
         // the main thread some milliseconds, which wait while a finger scrolls.
         // SAFETY: the block runs on this run loop's thread, the main one.
-        unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_repeats_block(Self::DELAY, false, &make);
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_repeats_block(Self::DELAY, false, &make)
+        };
+        if let Some(earlier) = self.timer.replace(Some(timer)) {
+            earlier.invalidate();
         }
     }
 
-    /// Lets go of the spare and its process, under memory pressure.
+    /// Lets go of the spare and its process, or does not make the one on its
+    /// way, under memory pressure.
     pub(crate) fn clear(&self) {
-        self.0.take();
+        if let Some(timer) = self.timer.take() {
+            timer.invalidate();
+        }
+        self.web.take();
     }
 }
 
