@@ -27,7 +27,7 @@ function App() {
     for (const count of [-1, 1.5]) await Notifications.setBadge(count).catch((e) => say(e.name));
     await Notifications.show({ id: "", title: "T" }).catch((e) => say(e.name));
     say(await Notifications.requestPermission());
-    say(`shown:${await Notifications.show({ id: "a", title: "T", body: "B" })}`);
+    say(`shown:${await Notifications.show({ id: "a", title: "T", subtitle: "S", body: "B" })}`);
     await Notifications.show({ id: "c", title: "T", sound: "https://x/y.caf" }).catch((e) => say(e.name));
     await Notifications.show({ id: "d", title: "T", sound: "asset:/sounds/ding.caf" });
     await Notifications.show({ id: "e", title: "T", icon: { url: "asset:/ada.png", size: { width: 8, height: 8 }, scales: [1, 2] } });
@@ -190,7 +190,7 @@ fn the_platform_answers_the_app() {
     assert!(commands.contains(&N::Permission { id: 0, ask: true }));
     assert!(commands.contains(&N::Show {
         id: 1,
-        notification: Notification::new("a", "T", "B"),
+        notification: Notification::new("a", "T", "B").subtitle("S"),
     }));
     assert!(commands.contains(&N::Show {
         id: 2,

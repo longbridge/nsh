@@ -1128,6 +1128,7 @@ pub(crate) fn encode(
                                 e.int(id as i32);
                                 e.string(notification.id);
                                 e.string(notification.title);
+                                e.string(notification.subtitle);
                                 e.string(notification.body);
                                 e.bool(notification.silent);
                                 // The app's sound as a raw resource name, "" for none.

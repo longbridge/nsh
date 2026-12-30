@@ -2255,6 +2255,24 @@ Rust 代码使用 `nsh_core::prelude` 的 `request_notification_permission`、`s
 
 `show` 的结果表示系统是否接收了这条通知；没有权限时为 `false`。应用在前台时通知照常显示。用相同的 `id` 再次显示会替换旧通知，`Notifications.close(id)` 用于移除。
 
+`subtitle` 是标题和正文之间的一行，例如消息的主题：标题写谁发的，副标题写什么事，正文写开头几句。
+
+```tsx
+await Notifications.show({ id: "chat:42", title: "Ada", subtitle: "Dinner tonight", body: "Are you coming?" });
+```
+
+```rust
+show_notification(Notification::new("chat:42", "Ada", "Are you coming?").subtitle("Dinner tonight")).await;
+```
+
+| 平台 | 副标题的位置 |
+| --- | --- |
+| macOS、iOS | 标题下面，系统专门的一行 |
+| Android | 正文的第一行。Android 14 及更早的版本会加粗，之后的版本里正文只有一种样式 |
+| Windows | 单独一行，样式与正文相同 |
+| Linux | 正文的第一行；桌面的通知守护进程支持标记时加粗（它的 `body-markup` 能力） |
+| Web | 正文的第一行 |
+
 `silent: true` 让通知显示时不发声、不振动，与 Web 的 `Notification` 一致；默认播放系统提示音。Apple 平台显示不带声音的通知，Android 把它放进不提醒的分组（无声音、振动和弹出横幅），Windows 显示静音的 toast，Linux 附带通知服务的 `suppress-sound` 提示，Web 把 `silent` 交给浏览器。
 
 ```tsx

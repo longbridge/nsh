@@ -593,8 +593,10 @@ fn close_all() -> Result<()> {
 /// button's `arguments`, exactly: [`press_arguments`].
 fn toast_xml(notification: &Notification, icon: Option<&Path>) -> String {
     let mut lines = format!("<text>{}</text>", escape(&notification.title));
-    if !notification.body.is_empty() {
-        lines += &format!("<text>{}</text>", escape(&notification.body));
+    for text in [&notification.subtitle, &notification.body] {
+        if !text.is_empty() {
+            lines += &format!("<text>{}</text>", escape(text));
+        }
     }
     if let Some(icon) = icon {
         lines += &format!(
@@ -1042,7 +1044,11 @@ mod tests {
             "<toast launch=\"61\"><visual><binding template=\"ToastGeneric\">\
              <text>&lt;T&gt; &amp; x</text></binding></visual></toast>"
         );
-        assert!(toast_xml(&Notification::new("a", "T", "B"), None).contains("<text>B</text>"));
+        let xml = toast_xml(&Notification::new("a", "T", "B").subtitle("S"), None);
+        assert!(
+            xml.contains("<text>T</text><text>S</text><text>B</text>"),
+            "{xml}"
+        );
     }
 
     #[test]
