@@ -8544,6 +8544,7 @@ impl<M: TextEngine> Core<M> {
     pub fn component_event(&mut self, id: NodeId, kind: EventKind, payload: &EventPayload) -> bool {
         let _entered = self.components.runtime.enter();
         self.flush_js_children();
+        let _window = self.event_window(id);
         // A Rust text block's final layout, for its `on_text_layout`.
         let _geometry = (kind == EventKind::TextLayout)
             .then(|| self.geometries.remove(&id))
@@ -8815,6 +8816,7 @@ impl<M: TextEngine> Core<M> {
                 .any(|(kind, current)| *kind == EventKind::Layout && current.ptr_eq(listener))
         });
         if installed {
+            let _window = self.event_window(id);
             self.run_listener(host, listener, &EventPayload::Layout(frame));
             self.flush_component_emits();
         }

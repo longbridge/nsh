@@ -229,8 +229,8 @@ An attribute a platform's windows do not have is kept and has no effect there: o
 ### A window's color scheme
 
 A window can show in a color scheme of its own while the app shows in another: a viewer or a terminal in dark next to a
-light main window, as SwiftUI's `preferredColorScheme`, AppKit's `NSWindow.appearance` and WinUI's `RequestedTheme`
-do. It opens in it, without a frame in the app's first.
+light main window, as SwiftUI's `preferredColorScheme`, UIKit's `UIWindow.overrideUserInterfaceStyle`, AppKit's
+`NSWindow.appearance` and WinUI's `RequestedTheme` do. It opens in it, without a frame in the app's first.
 
 ```tsx tabs
 import { signal } from "nsh";
@@ -276,6 +276,31 @@ app's (`setColorScheme`, `nsh.json` `"appearance"`, else the system's), whatever
 never changes the app's choice. In the app root, `currentWindow()` is the main window: the attribute applies to it as to
 any other. On iOS, Android, the web and in a terminal there are no windows and it has no effect, as the other window
 attributes.
+
+An event handler (`onPress` and the others, a Rust listener) reads the scheme of the window of the view the event is
+on, so a press can switch its window by what it reads. Code that runs later on its own, a timer's callback or what
+follows an `await`, is in no window: it reads the main window's. Read the scheme in the handler, before the first
+`await`, or keep it in a signal of your own and switch that:
+
+```tsx
+import { colorScheme } from "nsh";
+import { Button } from "nsh/base";
+import { currentWindow } from "nsh/desktop";
+
+function SchemeButton() {
+  const win = currentWindow();
+  return (
+    <Button
+      onPress={async () => {
+        // The viewer's, read before awaiting.
+        const scheme = colorScheme();
+        await saveLayout();
+        win.set({ colorScheme: scheme === "dark" ? "light" : "dark" });
+      }}
+    />
+  );
+}
+```
 
 - **macOS**: the window's `NSWindow.appearance`, which its title bar, backdrop, sheets and menus take, its popovers'
   panels and the background behind its root.

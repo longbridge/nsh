@@ -443,14 +443,23 @@ unsafe extern "C" fn schemes_started_job(
     UNDEFINED
 }
 
-/// The color scheme of its own of the window the caller renders in, as
-/// `"light"` or `"dark"` (owned); `None` when it follows the app's, and off
-/// the desktops. Reading subscribes, also to the window's getting one.
+/// Whether a window has had a color scheme of its own: from then on,
+/// `colorScheme()` and `accentColor()` answer for the caller's window.
+#[inline]
+pub(crate) fn schemes_used(cx: *mut JsContext) -> bool {
+    windows(cx).schemes_used.get()
+}
+
+/// The color scheme of its own of the window the caller renders in, or for
+/// a handler, which runs with no owner, of the window of the view whose
+/// event it is, as `"light"` or `"dark"` (owned); `None` when it follows the
+/// app's, and off the desktops. Reading subscribes, also to the window's
+/// getting one.
 pub(crate) fn own_scheme(cx: *mut JsContext) -> Option<JsValue> {
     if !windows(cx).schemes_used.get() || !windows_supported(cx) {
         return None;
     }
-    let id = current_ref_id(cx)?;
+    let id = scheme_window(cx)?;
     let existing = windows(cx)
         .schemes
         .borrow()
@@ -462,12 +471,44 @@ pub(crate) fn own_scheme(cx: *mut JsContext) -> Option<JsValue> {
         windows(cx).schemes.borrow_mut().push((id, signal));
         signal
     });
-    let value = read(cx, signal);
+    let value = reactive::read(cx, signal);
     if nullish(value) {
         free(cx, value);
         return None;
     }
     Some(value)
+}
+
+/// The window [`own_scheme`] reads: the one the caller renders in, or in a
+/// handler (no owner) the window of the view whose event runs, as
+/// [`focus_window`] finds it; `"main"`'s for the app root and outside both.
+fn scheme_window(cx: *mut JsContext) -> Option<NodeId> {
+    if !reactive::has_owner(cx) {
+        if let Some(view) = crate::keymap::event_view(cx).filter(|&view| view != ROOT_ID) {
+            let list = windows(cx).list.borrow();
+            let window = dom::closest(cx, view, |id| {
+                id == ROOT_ID || list.iter().any(|w| w.id == id)
+            });
+            drop(list);
+            if let Some(window) = window.filter(|&id| id != ROOT_ID) {
+                return Some(window);
+            }
+        }
+    } else if let Some(handle) = reactive::lookup(cx, context_key(cx)) {
+        // Its window's handle, by identity: no read of its id, as a
+        // component reads it each time.
+        let id = windows(cx)
+            .list
+            .borrow()
+            .iter()
+            // SAFETY: compares two live objects.
+            .find(|w| unsafe { qjs::JS_IsStrictEqual(cx, w.handle, handle) })
+            .map(|w| w.id);
+        let id = id.or_else(|| key_node(cx, handle));
+        free(cx, handle);
+        return id;
+    }
+    current_ref_id(cx)
 }
 
 fn context_key(cx: *mut JsContext) -> JsValue {

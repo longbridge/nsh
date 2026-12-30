@@ -265,6 +265,7 @@ impl<M: TextEngine> Core<M> {
             // So does its color scheme.
             self.window_schemes.remove(&id);
             self.components.runtime.forget_window_scheme(id);
+            self.window_scheme_gone();
         }
         // The last window went: the quit mode decides whether that ends the
         // app. The app's own close path has run by now (its root is gone),
@@ -502,15 +503,12 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The surface is in a window whose attributes its platform applies: a
-    /// desktop's (the OSes `nsh/desktop`'s `isAvailable` answers for), or
-    /// a browser's page, whose title is the main window's. A mobile surface
-    /// is a view in its app's screen: window attributes have nothing to
-    /// apply to there, so none are kept or sent.
     /// The color scheme of its own of the window `key` shows in, if it has
     /// one: the nearest window around `key` (its root node included; the
     /// app root is the main window's) decides, so a window without one
-    /// follows the app inside a window that has one.
+    /// follows the app inside a window that has one. Out of the tree, it is
+    /// the scheme of the window it was taken out of, kept until it goes
+    /// into the tree again ([`Core::taken_out_schemes`]).
     #[inline]
     pub(super) fn own_scheme_of(&self, key: Key) -> Option<crate::platform::ColorScheme> {
         // Every class resolution asks: with no window having one, it costs
@@ -519,6 +517,25 @@ impl<M: TextEngine> Core<M> {
             return None;
         }
         self.nearest_window_scheme(key)
+    }
+
+    /// While an event of node `id` is dispatched: the color scheme its
+    /// listeners read is its window's ([`crate::element::dark`]; they run
+    /// with no owner). Nothing while no window has one of its own: every
+    /// window's is the app's then.
+    pub(super) fn event_window(&self, id: NodeId) -> Option<crate::element::EventWindow> {
+        if self.window_schemes.is_empty() {
+            return None;
+        }
+        let mut k = self.key(id).ok()?;
+        while k != NO_KEY {
+            let node = &self.nodes[k as usize];
+            if node.id == crate::ROOT_ID || self.windows.contains_key(&node.id) {
+                return Some(crate::element::with_event_window(node.id));
+            }
+            k = node.parent;
+        }
+        None
     }
 
     /// [`Core::own_scheme_of`] once a window has one: the walk up to the
@@ -530,6 +547,9 @@ impl<M: TextEngine> Core<M> {
             let node = &self.nodes[k as usize];
             if node.id == crate::ROOT_ID || self.windows.contains_key(&node.id) {
                 return self.window_schemes.get(&node.id).copied();
+            }
+            if node.parent == NO_KEY {
+                return self.taken_out_schemes.get(&k).copied();
             }
             k = node.parent;
         }
@@ -568,8 +588,49 @@ impl<M: TextEngine> Core<M> {
         {
             self.restyle_dark_in(key);
         }
+        self.window_scheme_gone();
     }
 
+    /// `key` leaves its parent: out of the tree, it keeps the color scheme
+    /// of its own of the window it was in, if that has one, until it goes
+    /// into the tree again ([`Core::own_scheme_of`]). Only while a window
+    /// has one.
+    pub(super) fn taking_out(&mut self, key: Key) {
+        match self.nearest_window_scheme(key) {
+            Some(scheme) => {
+                self.taken_out_schemes.insert(key, scheme);
+            }
+            None => {
+                self.taken_out_schemes.remove(&key);
+            }
+        }
+    }
+
+    /// A window's color scheme of its own went: when it was the last,
+    /// the views out of the tree that kept one take the app's
+    /// ([`Core::taking_out`]).
+    fn window_scheme_gone(&mut self) {
+        if !self.window_schemes.is_empty() || self.taken_out_schemes.is_empty() {
+            return;
+        }
+        let app = self.class_env.dark;
+        for (key, scheme) in std::mem::take(&mut self.taken_out_schemes) {
+            if (scheme == crate::platform::ColorScheme::Dark) != app
+                && self
+                    .nodes
+                    .get(key as usize)
+                    .is_some_and(|n| n.parent == NO_KEY)
+            {
+                self.restyle_dark_in(key);
+            }
+        }
+    }
+
+    /// The surface is in a window whose attributes its platform applies: a
+    /// desktop's (the OSes `nsh/desktop`'s `isAvailable` answers for), or
+    /// a browser's page, whose title is the main window's. A mobile surface
+    /// is a view in its app's screen: window attributes have nothing to
+    /// apply to there, so none are kept or sent.
     pub(super) fn has_window(&self) -> bool {
         let os = self.components.environment.os;
         os.is_desktop() || os == crate::platform::Os::Web

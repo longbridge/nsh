@@ -3,8 +3,11 @@
 //! theme's colors, in the app's one window (`one`), in a second window that
 //! follows the app (`second`), or in a second window with a scheme of its
 //! own (`own`). It times creating the rows, switching the app's color
-//! scheme with them shown, and 100,000 reads of `theme()`'s background
-//! resolved in the window's scheme, and gives the process's peak memory.
+//! scheme with them shown, 100,000 reads of `theme()`'s background
+//! resolved in the window's scheme, and 100,000 reads of TSX's
+//! `colorScheme()`, `accentColor()` and `token("background")` each, made
+//! in the window's content as its components make them; and gives the
+//! process's peak memory.
 //! The core runs as the engine runs it, on one thread with the app's JS, as
 //! on macOS; nothing is drawn.
 //!
@@ -73,22 +76,39 @@ fn app(case: &str) -> String {
         ),
     };
     format!(
-        r#"import {{ mount, setColorScheme, signal, Text, View }} from "nsh";
+        r#"import {{ accentColor, colorScheme, mount, setColorScheme, signal, Text, token, View }} from "nsh";
 import {{ Window }} from "nsh/desktop";
 import {{ ThemeReads }} from "{SPECIFIER}";
 
 const rows = signal(0);
 const reads = signal(0);
+const js = signal({{ what: "", n: 0 }});
 (globalThis as any).bench = {{
   rows: (n: number) => rows.set(n),
   scheme: (s: "light" | "dark") => setColorScheme(s),
   reads: (n: number) => reads.set(n),
+  js: (what: string, n: number) => js.set({{ what, n }}),
 }};
+
+// `n` reads of what `js` names, as a component in the window makes them.
+function jsReads() {{
+  const {{ what, n }} = js();
+  let sum = 0;
+  if (what === "scheme") {{
+    for (let i = 0; i < n; i++) sum += colorScheme().length;
+  }} else if (what === "accent") {{
+    for (let i = 0; i < n; i++) sum += (accentColor() ?? "").length;
+  }} else if (what === "token") {{
+    for (let i = 0; i < n; i++) sum += String(token("background")).length;
+  }}
+  return `js ${{what}} ${{sum}}`;
+}}
 
 function Content() {{
   return (
     <View class="flex-1">
       <ThemeReads reads={{reads()}} />
+      <Text>{{jsReads}}</Text>
       <View class="flex-1">
         {{() =>
           Array.from({{ length: rows() }}, (_, i) => (
@@ -241,12 +261,29 @@ fn run(case: &str) {
     for i in 0..20 {
         reads.push(app.turn(&format!("bench.reads({})", 100_000 + i)));
     }
+    // Before the TSX reads, which keep what they track.
+    let peak = peak_mib();
+    let mut js = Vec::new();
+    for what in ["scheme", "accent", "token"] {
+        let mut times = Vec::new();
+        for i in 0..20 {
+            times.push(app.turn(&format!("bench.js(\"{what}\", {})", 100_000 + i)));
+        }
+        js.push(stats(times));
+    }
     println!(
         "{case:6} first frame {first:?}; 1,000 rows {} (core {}); switch the app's scheme {}; 100,000 theme reads {}; peak {:.1} MiB",
         stats(create),
         stats(create_core),
         stats(switch),
         stats(reads),
+        peak
+    );
+    println!(
+        "{case:6} 100,000 TSX reads: colorScheme() {}; accentColor() {}; token() {}; peak {:.1} MiB",
+        js[0],
+        js[1],
+        js[2],
         peak_mib()
     );
 }

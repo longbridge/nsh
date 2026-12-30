@@ -1344,8 +1344,9 @@ struct WindowLook {
     /// Clear `NSWindow.backgroundColor` to `clearColor` (else keep or
     /// restore an opaque window background).
     clear_window_background: bool,
-    /// Paint `surface.background` on the root container's layer behind the
-    /// root (skipped when transparent or covered by a backdrop view).
+    /// Paint the window's background ([`crate::system::background_of`]) on
+    /// the root container's layer behind the root (skipped when transparent
+    /// or covered by a backdrop view).
     paint_container_background: bool,
 }
 
@@ -1395,15 +1396,17 @@ fn set_look(
             .and_then(|w| w.get(&id).map(|w| w.view.clone()))
     };
     let container = root.as_ref().and_then(|r| crate::view::superview(r.ns()));
+    // Its own color scheme's, where it has one.
+    let background = crate::system::background_of(surface, id);
     if look.clear_window_background {
         window.setBackgroundColor(Some(&NSColor::clearColor()));
     } else {
-        window.setBackgroundColor(Some(&window_background(surface.background.get())));
+        window.setBackgroundColor(Some(&window_background(background)));
     }
     if let Some(layer) = container.as_ref().and_then(|c| c.layer()) {
         let cg = look
             .paint_container_background
-            .then(|| opaque_surface_color(surface.background.get()).map(crate::text::cg_color))
+            .then(|| opaque_surface_color(background).map(crate::text::cg_color))
             .flatten();
         crate::surface::quiet(|| layer.setBackgroundColor(cg.as_deref()));
     }
@@ -3139,6 +3142,41 @@ pub(crate) fn set_appearance(surface: &Surface) {
     }
 }
 
+/// Whether window `id` (its root node) shows dark: its own color scheme
+/// (`WindowAttributes::color_scheme`), else the app's.
+pub(crate) fn window_dark(surface: &Surface, id: NodeId) -> bool {
+    match surface.window_schemes.borrow().get(&id) {
+        Some(&scheme) => scheme == nsh_core::platform::ColorScheme::Dark,
+        None => crate::system::dark(surface),
+    }
+}
+
+/// Whether the window `view` is in shows dark ([`window_dark`]): the app's
+/// while no window has a color scheme of its own.
+pub(crate) fn view_dark(surface: &Surface, view: &NshView) -> bool {
+    if surface.window_schemes.borrow().is_empty() {
+        return crate::system::dark(surface);
+    }
+    let id = root_containing(surface, view).map_or(ROOT_ID, |root| root.id());
+    window_dark(surface, id)
+}
+
+/// The root view of the window whose `NSWindow` is `window`: one of the
+/// app's own, else the surface's (the main window's).
+pub(crate) fn root_of_window(surface: &Surface, window: &NSWindow) -> NshView {
+    surface
+        .windows
+        .try_borrow()
+        .ok()
+        .and_then(|windows| {
+            windows
+                .values()
+                .find(|w| std::ptr::eq::<NSWindow>(&*w.window, window))
+                .map(|w| w.view.clone())
+        })
+        .unwrap_or_else(|| surface.root.clone())
+}
+
 /// The appearance AppKit draws window `id` (its root node) in: its own
 /// color scheme's (`WindowAttributes::color_scheme`), else the app's.
 pub(crate) fn window_appearance(
@@ -3180,6 +3218,8 @@ fn set_scheme(
             // Unset, it takes the application's.
             window.setAppearance(scheme.and(appearance.as_deref()));
         }
+        // Behind its root, its scheme's, unless the app fills it.
+        crate::system::follow_background(surface);
     } else {
         window.setAppearance(appearance.as_deref());
         if let Ok(windows) = surface.windows.try_borrow()
@@ -3199,6 +3239,18 @@ fn set_scheme(
         }
     }
     crate::popup::set_appearance_of(surface, Some(id));
+    let root = if id == ROOT_ID {
+        Some(surface.root.clone())
+    } else {
+        surface
+            .windows
+            .try_borrow()
+            .ok()
+            .and_then(|w| w.get(&id).map(|w| w.view.clone()))
+    };
+    if let Some(root) = root {
+        crate::scroll::scheme_changed(surface, &root);
+    }
 }
 
 /// The surface's background behind the app (the color scheme's, or the

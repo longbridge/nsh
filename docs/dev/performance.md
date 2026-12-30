@@ -3401,31 +3401,44 @@ examples/tasks --target windows`) reads 15.8 MB private working set shown, Quick
 ## A window's color scheme (desktops)
 
 A window's own color scheme (`colorScheme`) costs nothing until a window has one: the core resolves classes in the
-app's environment after one check (`Core::own_scheme_of`), Rust's `dark()` reads one signal of the app's dark, and
-JS's `colorScheme()`, `accentColor()` and `token()` read the environment's signals. From the first window with one,
-`dark()` reads one memo of the caller's window, and class resolution walks up to the nearest window. Reading a
-window's scheme and the app's dark in turn in one computation made two edges per read (the graph merges only
-repeated reads of the same source in a row): 100,000 theme reads took 84% longer and 3 MiB more, which is why
-`dark()` reads one source in each case.
+app's environment after one check (`Core::own_scheme_of`; taking a view out of the tree, inserting it and dispatching
+an event check the same map), Rust's `dark()` reads one signal of the app's dark, and JS's `colorScheme()` and
+`accentColor()` are callable objects of their own class that read the app's accessor as calling it did (a class call,
+no native function's frame; one flag more). From the first window with one, `dark()` reads one memo of the caller's
+window, class resolution walks up to the nearest window, and the JS accessors look up the caller's window (its handle
+by identity). Reading a window's scheme and the app's dark in turn in one computation made two edges per read (the
+graph merges only repeated reads of the same source in a row): 100,000 theme reads took 84% longer and 3 MiB more,
+which is why `dark()` reads one source in each case. A native function in place of the accessor made `colorScheme()`
+and `accentColor()` 10% slower without any window scheme, which is why they are objects of a callable class.
 
 `cargo test --release -p nsh-engine --test engine window_scheme_bench::one -- --ignored --exact --nocapture` (and
 `::second`, `::own`) runs a desktop app (macOS environment, the core and the app's JS on one thread, nothing drawn)
 with 1,000 rows styled by classes with `dark:` variants and a Rust component reading `color(theme().background)`:
 in the app's one window, in a second window that follows the app, or in a second window with a scheme of its own.
-It times creating the rows, switching the app's scheme with them shown, and 100,000 theme reads in the component,
-and gives the process's peak memory. Apple M4, macOS 27.2, medians of seven alternating runs of the best of 20,
-`main` → this change:
+It times creating the rows, switching the app's scheme with them shown, 100,000 theme reads in the component, and
+100,000 reads each of TSX's `colorScheme()`, `accentColor()` and `token("background")` in a text of the window's
+content; and gives the process's peak memory before the TSX reads. Apple M4, macOS 27.2: 20 rounds, each running
+`main` twice (A and B, the same build: how far `main` differs from itself) and this change, each case in a process
+of its own, who goes first rotating; each run reports the median of 20 turns, the table the median of the rounds
+(their range in brackets), `main` A / `main` B / this change:
 
 | Case | 1,000 rows (core) | Switch the app's scheme | 100,000 theme reads | Peak memory |
 | --- | --- | --- | --- | --- |
-| One window | 3.795 → 3.773 ms (3.186 → 3.163) | 516.7 → 518.3 µs | 2.366 → 2.343 ms | 39.8 → 40.2 MiB |
-| A second window | 3.814 → 3.839 ms (3.172 → 3.199) | 517.6 → 521.5 µs | 2.342 → 2.366 ms | 40.0 → 40.1 MiB |
-| A second window with its own scheme | 4.009 ms (3.412) | 158.7 µs | 3.597 ms | 40.2 MiB |
+| One window | 3.846 / 3.866 / 3.844 ms (3.230 / 3.241 / 3.225) | 521.8 / 525.3 / 525.7 µs (515–570) | 2.378 / 2.393 / 2.370 ms | 40.2 / 40.2 / 40.1 MiB (39.8–42.9) |
+| A second window | 3.847 / 3.845 / 3.842 ms (3.235 / 3.235 / 3.231) | 526.2 / 527.0 / 527.6 µs (517–556) | 2.378 / 2.391 / 2.380 ms | 40.2 / 40.2 / 40.2 MiB (39.9–42.6) |
+| A second window with its own scheme | 4.100 ms (3.482) | 173.5 µs | 3.640 ms | 40.2 MiB |
 
-Without the attribute the differences are within about 1% either way, as the runs spread (the switches over
-511–538 µs on `main`, 511–540 µs with the change; the peaks over 39.8–40.2 MiB on `main`, 40.0–40.3 MiB with the change). In a window with its own
-scheme, the rows' classes resolve through the walk up to the window (+5%), a switch of the app's scheme leaves them
-as they are, and a theme read looks up its window and reads its memo (about 12 ns more a read).
+| Case, 100,000 reads | `colorScheme()` | `accentColor()` | `token("background")` |
+| --- | --- | --- | --- |
+| One window | 2.404 / 2.425 / 2.399 ms (2.350–2.513) | 2.840 / 2.862 / 2.821 ms (2.716–2.950) | 7.976 / 8.018 / 7.965 ms (7.715–8.856) |
+| A second window | 2.410 / 2.418 / 2.381 ms (2.342–2.570) | 2.827 / 2.871 / 2.802 ms (2.721–2.957) | 8.034 / 7.983 / 7.927 ms (7.661–8.521) |
+| A second window with its own scheme | 4.056 ms | 8.266 ms | 10.100 ms |
+
+Without the attribute this change differs from `main` A by −1.3% to +0.8%, as `main` B does by −0.6% to +1.6%. In a
+window with its own scheme, the rows' classes resolve through the walk up to the window (+7%), a switch of the app's
+scheme leaves them as they are, a theme read looks up its window and reads its memo (about 13 ns more a read), and a
+TSX read looks up its window's handle (`colorScheme()` about 17 ns more; `accentColor()` and `token()` also take the
+shade of the window's scheme, about 54 and 21 ns more).
 
 ## Plot data updates
 

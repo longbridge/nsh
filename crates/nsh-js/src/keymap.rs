@@ -114,6 +114,11 @@ pub(crate) fn in_event_of<T>(cx: Ctx, view: NodeId, f: impl FnOnce() -> T) -> T 
     f()
 }
 
+/// The view whose event handler runs ([`in_event_of`]), if one does.
+pub(crate) fn event_view(cx: Ctx) -> Option<NodeId> {
+    keymap(cx).event_view.get()
+}
+
 /// Runs `f` on the action keymap, made with the platform's defaults first.
 fn with_actions<T>(cx: Ctx, f: impl FnOnce(&mut ActionKeymap) -> T) -> T {
     let k = keymap(cx);

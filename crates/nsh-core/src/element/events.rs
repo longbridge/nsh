@@ -368,6 +368,34 @@ impl Drop for ScrollLanded {
     }
 }
 
+crate::pooled_thread_local! {
+    /// The window, by its root node, of the view whose event is dispatched
+    /// now ([`with_event_window`]).
+    static EVENT_WINDOW: Cell<Option<crate::NodeId>> = const { Cell::new(None) };
+}
+
+/// Restores the window [`with_event_window`] set before when it drops.
+pub(crate) struct EventWindow(Option<crate::NodeId>);
+
+impl Drop for EventWindow {
+    fn drop(&mut self) {
+        EVENT_WINDOW.with(|w| w.set(self.0));
+    }
+}
+
+/// While an event of a view in window `window` (its root node) is
+/// dispatched: [`super::dark`] in its listeners, which run with no owner,
+/// reads that window's color scheme, not the main window's.
+pub(crate) fn with_event_window(window: crate::NodeId) -> EventWindow {
+    EventWindow(EVENT_WINDOW.with(|w| w.replace(Some(window))))
+}
+
+/// The window of the view whose event is dispatched now
+/// ([`with_event_window`]).
+pub(crate) fn event_window() -> Option<crate::NodeId> {
+    EVENT_WINDOW.with(Cell::get)
+}
+
 /// Has [`scroll_landed`] answer `landed` to the event dispatched now.
 pub(crate) fn with_scroll_landed(landed: Option<bool>) -> ScrollLanded {
     ScrollLanded(SCROLL_LANDED.with(|l| l.replace(landed)))

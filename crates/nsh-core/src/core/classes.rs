@@ -399,13 +399,16 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// `key` went into the tree, or moved in it, from where it was styled
-    /// `was` dark ([`Core::styled_dark`], taken before): where the window it
-    /// shows in now has another appearance, its views that read it are
-    /// styled again. A view styled before it was inserted took the app's.
+    /// `was` dark ([`Core::styled_dark`], taken before: out of the tree, the
+    /// appearance of the window it was taken out of, else the app's): where
+    /// the window it shows in now has another appearance, its views that
+    /// read it are styled again.
     pub(super) fn window_scheme_moved(&mut self, key: Key, was: Option<bool>) {
         if self.window_schemes.is_empty() {
             return;
         }
+        // In the tree, it has its window's.
+        self.taken_out_schemes.remove(&key);
         let was = was.unwrap_or(self.class_env.dark);
         if self.class_env_for(key).dark != was {
             self.restyle_dark_in(key);

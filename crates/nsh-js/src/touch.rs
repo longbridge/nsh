@@ -445,8 +445,12 @@ fn call_with(
     let Some(f) = dom::touch_handler(cx, id, prop) else {
         return Ok(UNDEFINED);
     };
-    // SAFETY: an owned function, called then freed.
-    let r = unsafe { qjs::JS_Call(cx, f, UNDEFINED, args.len() as c_int, args.as_mut_ptr()) };
+    // Run as the handler of an event of the view, as its other events are
+    // (`Host::dispatch_event`).
+    let r = crate::keymap::in_event_of(cx, id, || {
+        // SAFETY: an owned function, called then freed.
+        unsafe { qjs::JS_Call(cx, f, UNDEFINED, args.len() as c_int, args.as_mut_ptr()) }
+    });
     free(cx, f);
     // SAFETY: an inline tag check.
     if unsafe { qjs::JS_IsException(r) } {

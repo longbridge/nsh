@@ -544,8 +544,13 @@ pub(crate) struct Surface {
     pub(crate) input_syncs: Cell<usize>,
     /// Views resized since the last pass ([`Surface::draw_when_shown`]).
     resized: RefCell<Vec<NshView>>,
-    /// The background set under the root ([`crate::system`]).
+    /// The background set under the root ([`crate::system`]): the app's, which
+    /// the windows that follow its color scheme show too.
     pub(crate) background: Cell<Option<nsh_core::Color>>,
+    /// The background behind the main window's root: [`Self::background`],
+    /// or its own color scheme's where it has one and the app does not fill
+    /// it ([`crate::system::background_of`]).
+    pub(crate) main_background: Cell<Option<nsh_core::Color>>,
     /// The color scheme of each window that has its own
     /// (`WindowAttributes::color_scheme`), by its root node: what AppKit
     /// draws it, its popups and its background in ([`crate::window`]).
@@ -705,6 +710,7 @@ impl Surface {
             input_syncs: Cell::new(0),
             resized: RefCell::default(),
             background: Cell::new(None),
+            main_background: Cell::new(None),
             window_schemes: RefCell::default(),
             standalone: Cell::new(false),
             keep_size: Cell::new(false),

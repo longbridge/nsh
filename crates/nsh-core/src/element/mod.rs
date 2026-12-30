@@ -80,7 +80,7 @@ pub(crate) mod watch;
 
 #[doc(hidden)]
 pub use events::scroll_landed;
-pub(crate) use events::{download_target, with_scroll_landed};
+pub(crate) use events::{EventWindow, download_target, with_event_window, with_scroll_landed};
 
 /// Whether this build carries the text of declarations: the documentation
 /// and TypeScript of the specs, which only make `.nsh/types` (feature

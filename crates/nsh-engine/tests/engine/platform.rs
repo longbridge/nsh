@@ -1616,6 +1616,132 @@ fn a_windows_scheme_reaches_rust_and_js_inside_it() {
     assert!(warned.is_empty(), "{warned:?}");
 }
 
+const PRESS_SCHEME_APP: &str = r#"import { colorScheme, mount, signal, Text, token, View } from "nsh";
+import { Window } from "nsh/desktop";
+import { PressInSchemedWindow, PressReadsScheme } from "test/ui";
+
+console.log("press scheme app starts");
+const scheme = signal<"light" | "dark">("dark");
+const read = signal("none");
+mount(() => (
+  <Window id="main">
+    <View>
+      <Text>{`js main ${colorScheme()}`}</Text>
+      <Window id="viewer" title="Viewer" colorScheme={scheme()}>
+        <View
+          onPress={() => {
+            read.set(`${colorScheme()} ${token("background")}`);
+            scheme.set(colorScheme() === "dark" ? "light" : "dark");
+          }}
+        >
+          <Text>{`js toggle ${scheme()} read ${read()}`}</Text>
+        </View>
+        <PressReadsScheme />
+      </Window>
+      <PressInSchemedWindow />
+    </View>
+  </Window>
+));
+"#;
+
+/// A handler runs with no owner: `colorScheme()` and `token()` in a TSX
+/// `onPress`, and `dark()` in a Rust listener, answer for the window of the
+/// view pressed (a dark window of a light app), not the main window, so a
+/// press can toggle its window's scheme by what it reads. So does a Rust
+/// window's view whose component is placed in the main window.
+#[test]
+fn a_press_reads_the_scheme_of_its_window() {
+    let (engine, rx) = crate::components::start_with(
+        PRESS_SCHEME_APP,
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        None,
+        None,
+    );
+    let mut shown: Vec<MountBatch> = Vec::new();
+    for text in [
+        "js main light",
+        "js toggle dark read none",
+        "rust pressed none",
+        "rust window pressed none",
+    ] {
+        wait_for_text(&rx, &mut shown, &|t| t == text);
+    }
+    // The view a text is in: the one pressed.
+    let view_of = |shown: &[MountBatch], wanted: &str| {
+        let items = || shown.iter().flat_map(|b| &b.items);
+        let text = items()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text == wanted => Some(*id),
+                _ => None,
+            })
+            .expect("shown");
+        items()
+            .find_map(|item| match item {
+                MountItem::Insert { parent, child, .. } if *child == text => Some(*parent),
+                _ => None,
+            })
+            .expect("in a view")
+    };
+    let toggle = view_of(&shown, "js toggle dark read none");
+    let rust = view_of(&shown, "rust pressed none");
+    let rust_window = view_of(&shown, "rust window pressed none");
+    let press = |id| {
+        engine
+            .control()
+            .dispatch_event(id, EventKind::Press, EventPayload::None)
+    };
+    press(rust);
+    wait_for_text(&rx, &mut shown, &|t| t == "rust pressed dark");
+    press(rust_window);
+    wait_for_text(&rx, &mut shown, &|t| t == "rust window pressed dark");
+    // The viewer's dark, read in the press, makes it light.
+    press(toggle);
+    let dark = wait_for_text(&rx, &mut shown, &|t| {
+        t.starts_with("js toggle light read dark #")
+    });
+    press(rust);
+    wait_for_text(&rx, &mut shown, &|t| t == "rust pressed light");
+    press(toggle);
+    let light = wait_for_text(&rx, &mut shown, &|t| {
+        t.starts_with("js toggle dark read light #")
+    });
+    let token = |text: &str| text.rsplit(' ').next().map(str::to_owned);
+    assert_ne!(
+        token(&dark),
+        token(&light),
+        "token() reads its window's too"
+    );
+}
+
+/// A text `is` holds for, in the batches `shown` or those `rx` sends next
+/// (kept in `shown`).
+fn wait_for_text(
+    rx: &Receiver<MountBatch>,
+    shown: &mut Vec<MountBatch>,
+    is: &dyn Fn(&str) -> bool,
+) -> String {
+    let find = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .find_map(|item| match item {
+                MountItem::Text { text, .. } if is(&text.text) => Some(text.text.to_string()),
+                _ => None,
+            })
+    };
+    if let Some(text) = find(shown) {
+        return text;
+    }
+    let more = crate::components::until(rx, |b| find(std::slice::from_ref(b)).is_some());
+    let text = find(&more);
+    shown.extend(more);
+    text.expect("shown")
+}
+
 /// The first color scheme a window gets comes after its content read the
 /// app's: what read it runs again, in Rust and in JS, in that window only.
 #[test]

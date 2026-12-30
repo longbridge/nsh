@@ -209,3 +209,97 @@ fn the_main_windows_scheme_does_not_reach_another_window() {
     assert!(background(&batch, IN_WINDOW).is_none_or(|b| b == WHITE.unwrap()));
     assert_eq!(c.appearance(), Appearance::System);
 }
+
+/// `child` taken out of `parent`, in a batch of its own.
+fn take_out(c: &mut Core<FakeEngine>, parent: NodeId, child: NodeId) {
+    apply(c, vec![Op::Remove { parent, child }]);
+    c.commit();
+}
+
+/// `child` put in `parent`, in a later batch; the batch.
+fn put_in(c: &mut Core<FakeEngine>, parent: NodeId, child: NodeId) -> MountBatch {
+    apply(
+        c,
+        vec![Op::Insert {
+            parent,
+            child,
+            before: None,
+        }],
+    );
+    c.commit().unwrap()
+}
+
+/// The background view `id` is styled with now.
+fn styled(c: &Core<FakeEngine>, id: NodeId) -> Option<Color> {
+    let key = c.key(id).ok()?;
+    Some(c.nodes[key as usize].view_style.background_color)
+}
+
+/// A view out of the tree keeps the scheme of the window it was taken out
+/// of: where it goes later, it is styled again when that window's differs.
+#[test]
+fn a_view_taken_out_of_a_dark_window_goes_light_in_a_light_one_later() {
+    let mut c = window_with(scheme(Some(ColorScheme::Dark)));
+    assert_eq!(background(&c.commit().unwrap(), IN_WINDOW), BLACK);
+    take_out(&mut c, WINDOW, IN_WINDOW);
+    assert_eq!(styled(&c, IN_WINDOW), BLACK, "out of the tree, as it was");
+    let batch = put_in(&mut c, ROOT_ID, IN_WINDOW);
+    assert_eq!(background(&batch, IN_WINDOW), WHITE);
+    assert_eq!(styled(&c, IN_WINDOW), WHITE);
+    // And back: dark again.
+    take_out(&mut c, ROOT_ID, IN_WINDOW);
+    let batch = put_in(&mut c, WINDOW, IN_WINDOW);
+    assert_eq!(background(&batch, IN_WINDOW), BLACK);
+    assert!(c.taken_out_schemes.is_empty(), "in the tree, it keeps none");
+}
+
+#[test]
+fn a_view_taken_out_of_a_light_window_goes_dark_in_a_dark_one_later() {
+    let mut c = window_with(scheme(Some(ColorScheme::Dark)));
+    assert_eq!(background(&c.commit().unwrap(), IN_MAIN), WHITE);
+    take_out(&mut c, ROOT_ID, IN_MAIN);
+    assert_eq!(background(&put_in(&mut c, WINDOW, IN_MAIN), IN_MAIN), BLACK);
+    // Put back where it was taken out of: it keeps what it is styled with.
+    take_out(&mut c, WINDOW, IN_MAIN);
+    assert_eq!(background(&put_in(&mut c, WINDOW, IN_MAIN), IN_MAIN), None);
+    assert_eq!(styled(&c, IN_MAIN), BLACK);
+}
+
+/// Styled again while out of the tree (its classes changed), it keeps the
+/// scheme of the window it left, which decides where it goes next.
+#[test]
+fn a_view_styled_out_of_the_tree_keeps_its_windows_scheme() {
+    let mut c = window_with(scheme(Some(ColorScheme::Dark)));
+    c.commit();
+    take_out(&mut c, WINDOW, IN_WINDOW);
+    apply(
+        &mut c,
+        vec![class_op(IN_WINDOW, "bg-white dark:bg-black p-1")],
+    );
+    c.commit();
+    assert_eq!(styled(&c, IN_WINDOW), BLACK, "styled in its window's");
+    assert_eq!(
+        background(&put_in(&mut c, ROOT_ID, IN_WINDOW), IN_WINDOW),
+        WHITE
+    );
+    assert_eq!(styled(&c, IN_WINDOW), WHITE);
+}
+
+/// When the last window scheme goes, a view out of the tree that kept one
+/// takes the app's, as everything then does.
+#[test]
+fn a_view_out_of_the_tree_takes_the_apps_when_the_last_scheme_goes() {
+    let mut c = window_with(scheme(Some(ColorScheme::Dark)));
+    c.commit();
+    take_out(&mut c, WINDOW, IN_WINDOW);
+    command(
+        &mut c,
+        WINDOW,
+        DesktopCommand::SetAttributes(Box::new(scheme(None))),
+    );
+    c.commit();
+    assert!(c.window_schemes.is_empty() && c.taken_out_schemes.is_empty());
+    assert_eq!(styled(&c, IN_WINDOW), WHITE, "styled in the app's");
+    put_in(&mut c, ROOT_ID, IN_WINDOW);
+    assert_eq!(styled(&c, IN_WINDOW), WHITE);
+}

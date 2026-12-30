@@ -227,7 +227,7 @@ macOS 使用 `NSScreenSaverWindowLevel`（1000）。Windows 上的置顶效果�
 
 ### 窗口的配色方案
 
-窗口可以使用自己的配色方案，与应用的不同：例如在浅色主窗口旁边用深色显示查看器或终端，和 SwiftUI 的 `preferredColorScheme`、AppKit 的 `NSWindow.appearance`、WinUI 的 `RequestedTheme` 一样。窗口打开时就是这个配色，不会先以应用的配色闪一帧。
+窗口可以使用自己的配色方案，与应用的不同：例如在浅色主窗口旁边用深色显示查看器或终端，和 SwiftUI 的 `preferredColorScheme`、UIKit 的 `UIWindow.overrideUserInterfaceStyle`、AppKit 的 `NSWindow.appearance`、WinUI 的 `RequestedTheme` 一样。窗口打开时就是这个配色，不会先以应用的配色闪一帧。
 
 ```tsx tabs
 import { signal } from "nsh";
@@ -268,6 +268,28 @@ fn viewer(dark: Signal<bool>) -> impl IntoElement {
 ```
 
 在窗口内，`colorScheme()`、`accentColor()` 的色调、`token()`、`dark:` 类，以及 Rust 中的 `dark()` 和 `theme()` 的颜色都按窗口的配色方案取值，`nsh/base` 的组件也一样。没有设置的窗口跟随应用（`setColorScheme`、`nsh.json` 的 `"appearance"`，否则是系统的），与外层窗口无关。设置它不会改变应用自己的选择。在应用根组件中，`currentWindow()` 就是主窗口：这个属性像对其他窗口一样作用于它。iOS、Android、Web 和终端里没有窗口，它和其他窗口属性一样不起作用。
+
+事件处理函数（`onPress` 等，以及 Rust 的监听函数）读取的是事件所在视图那个窗口的配色方案，所以按一下就能根据读到的值切换它所在的窗口。之后独立运行的代码，例如定时器回调或 `await` 之后的部分，不属于任何窗口：它读取的是主窗口的。请在处理函数里、第一个 `await` 之前读取，或者把配色方案存在自己的 signal 里再切换它：
+
+```tsx
+import { colorScheme } from "nsh";
+import { Button } from "nsh/base";
+import { currentWindow } from "nsh/desktop";
+
+function SchemeButton() {
+  const win = currentWindow();
+  return (
+    <Button
+      onPress={async () => {
+        // 查看器窗口的配色，在 await 之前读取。
+        const scheme = colorScheme();
+        await saveLayout();
+        win.set({ colorScheme: scheme === "dark" ? "light" : "dark" });
+      }}
+    />
+  );
+}
+```
 
 - **macOS**：设置窗口的 `NSWindow.appearance`，它的标题栏、背景材质、表单和菜单都随之变化，还有它的弹出框面板和根视图后面的背景。
 - **Windows**：边框和标题栏（DWM 的沉浸式深色模式，Mica 和 Acrylic 的色调也随之变化）、标题栏上的按钮和菜单栏、根视图后面的背景，以及它的浮层弹出窗口。

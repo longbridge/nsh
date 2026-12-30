@@ -423,17 +423,30 @@ current default (the window the component renders in) stays.
   resolves, never to the app's choice (`setColorScheme`, `"appearance"`). The core keeps the schemes of the windows
   that have one by their root node (`Core::window_schemes`; the main window's under `ROOT_ID`) and resolves a node's
   classes in its nearest window's (`Core::class_env_for`; with none set, nothing is walked). A change, or a node moved
-  into another window, restyles what reads `dark:` under it (`restyle_dark_in`). Until a window has had a scheme,
-  Rust's `dark()` reads one signal of the app's dark and JS's `colorScheme()`, `accentColor()` and `token()` the
-  environment's signals, as without windows; the first scheme makes their readers run once more, outside of any
-  run: in Rust as the core takes the window's attributes (`ambient::set_window_scheme`), in JS in a job after the
-  run that sent them (`env::window_schemes_started`). From then on `dark()` reads one memo of the window its
-  `WindowRef` names (its own scheme, else the app's: one source however often it is read) and the JS functions the
-  scheme of the window `currentWindow()` is. A window of the app's own in Rust opens with its scheme on its ref;
-  later changes come back from the core (`desktop::own_window_scheme`). The platforms draw the native window,
-  its popups and menus in it: `NSWindow.appearance` on macOS; on Windows DWM's dark mode, the backgrounds and the
-  drawing of the window (`shell::dark`), with the process-wide menu theme switched for a window's menus as they open;
-  on Linux the root's `nsh-dark` / `nsh-light` class and its window controls, as GTK's own preference is the display's.
+  into another window, restyles what reads `dark:` under it (`restyle_dark_in`). A node taken out of the tree keeps
+  the scheme of its window (`Core::taken_out_schemes`, written as it is unlinked while a window has one), so that
+  where it goes in later, even batches on, it is restyled when that window's differs; the last scheme going
+  restyles those in the app's. Until a window has had a scheme, Rust's `dark()` reads one signal of the app's dark,
+  JS's `colorScheme()` and `accentColor()` read the app's accessors through a callable class of their own
+  (`reactive::window_accessor`: called as the accessor memo is) and `token()` tracks the scheme's accessor, as
+  without windows; the first scheme makes their readers run once more, outside of any run: in Rust as the core
+  takes the window's attributes (`ambient::set_window_scheme`), in JS in a job after the run that sent them
+  (`env::window_schemes_started`: the accessors pass on one change that gives the same value). From then on
+  `dark()` reads one memo of the window its `WindowRef` names (its own scheme, else the app's: one source however
+  often it is read) and the JS functions the scheme of the window `currentWindow()` is. A listener runs with no
+  owner: in it, they answer for the window of the view whose event it is, in Rust through the window the core
+  finds for the event's node (`Core::event_window`, set for each listener of `component_event` and the touch
+  responder's), in JS through the view the handler runs for (`keymap::event_view`, as `forFocus` bindings use it).
+  A timer or what follows an `await` reads the main window's. A window of the app's own in Rust opens with its scheme
+  on its ref; later changes come back from the core (`desktop::own_window_scheme`). The platforms draw the native
+  window, its popups and menus in it: `NSWindow.appearance` on macOS; on Windows DWM's dark mode, the backgrounds
+  and the drawing of the window (`shell::dark`), with the process-wide menu theme switched for a window's menus as
+  they open; on Linux the root's `nsh-dark` / `nsh-light` class and its window controls, as GTK's own preference is
+  the display's. What the backends draw for a view takes the scheme of the view's window (`window::view_dark` on
+  macOS and Linux): scroll indicators, refreshed as the window's scheme changes, and the backgrounds of pages; the
+  backgrounds behind a window's root, an alert (from the window it slides down from) and the controls over a hidden
+  title bar take their window's. What is the app's stays the app's: the application's appearance, GTK's display-wide
+  preference and theme, and the windows that follow the app.
 - A `<Window>` unmount disposes its owner, its effects and its bindings; the
   app root is not disposed.
 

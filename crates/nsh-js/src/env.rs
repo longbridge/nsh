@@ -484,12 +484,12 @@ unsafe extern "C" fn token(
     let tracked = [
         Some(e.tokens_signal.get()),
         own.is_none()
-            .then(|| e.signals[Part::ColorScheme as usize].get()),
+            .then(|| e.accessors[Part::ColorScheme as usize].get()),
     ];
     for tracked in tracked.into_iter().flatten() {
-        // SAFETY: calls a signal and an accessor the environment owns.
+        let read = reactive::read(cx, tracked);
+        // SAFETY: an inline tag check, then a free of an owned value.
         unsafe {
-            let read = qjs::JS_Call(cx, tracked, UNDEFINED, 0, ptr::null_mut());
             if qjs::JS_IsException(read) {
                 return read;
             }
@@ -599,56 +599,21 @@ fn own_is_dark(cx: *mut JsContext, own: JsValue) -> bool {
     dark
 }
 
-/// `colorScheme()`: the color scheme of its own of the window the caller
-/// renders in (`<Window colorScheme>`), else the app's (tracked).
-unsafe extern "C" fn color_scheme(
-    cx: *mut JsContext,
-    _this: JsValue,
-    _argc: c_int,
-    _argv: *mut JsValue,
-) -> JsValue {
-    if let Some(own) = crate::window::own_scheme(cx) {
-        return own;
-    }
-    read_part(cx, Part::ColorScheme)
-}
-
-/// What part `part` of the environment is now (owned), tracked. Its signal
-/// rather than its accessor: [`window_schemes_started`] makes its readers
-/// run again.
-fn read_part(cx: *mut JsContext, part: Part) -> JsValue {
-    let signal = env(cx).signals[part as usize].get();
-    // SAFETY: calls a signal the environment owns.
-    unsafe { qjs::JS_Call(cx, signal, UNDEFINED, 0, ptr::null_mut()) }
-}
-
-/// The first window got a color scheme of its own
-/// ([`crate::window::own_scheme`]): what read the app's scheme or accent
-/// runs again, now through its window's. In one batch each part's signal
-/// takes another value and its own back, which its readers see as a change
-/// and its accessor, which compares what it gives, does not pass on.
-pub(crate) fn window_schemes_started(cx: *mut JsContext) {
+/// `colorScheme()` or `accentColor()` (the accessor of node `accessor`) once
+/// a window has had a color scheme of its own
+/// ([`crate::reactive::window_accessor`]): the color scheme of its own of
+/// the window the caller renders in (`<Window colorScheme>`), or in a
+/// handler the window of the view whose event it is, else the app's; the
+/// accent in that scheme's shade (tracked).
+pub(crate) fn part_in_window(cx: *mut JsContext, accessor: u32) -> JsValue {
     let e = env(cx);
-    reactive::batch_with(cx, || {
-        for part in [Part::ColorScheme, Part::AccentColor] {
-            let signal = e.signals[part as usize].get();
-            // SAFETY: the signal's value, borrowed: duplicated to write back.
-            let value = unsafe { qjs::JS_DupValue(cx, reactive::peek(cx, signal)) };
-            // SAFETY: a new object, owned by the write.
-            reactive::set_signal(cx, signal, unsafe { qjs::JS_NewObject(cx) });
-            reactive::set_signal(cx, signal, value);
+    let accent = !reactive::names(cx, e.accessors[Part::ColorScheme as usize].get(), accessor);
+    if !accent {
+        if let Some(own) = crate::window::own_scheme(cx) {
+            return own;
         }
-    });
-}
-
-/// `accentColor()`: the system's accent in the shade of the color scheme of
-/// the window the caller renders in (tracked).
-unsafe extern "C" fn accent_color(
-    cx: *mut JsContext,
-    _this: JsValue,
-    _argc: c_int,
-    _argv: *mut JsValue,
-) -> JsValue {
+        return read_part(cx, Part::ColorScheme);
+    }
     let app = read_part(cx, Part::AccentColor);
     let Some(own) = crate::window::own_scheme(cx) else {
         return app;
@@ -661,6 +626,38 @@ unsafe extern "C" fn accent_color(
         Some(color) => string(cx, &(if dark { color.dark } else { color.light }).to_hex()),
         None => qjs::JS_NULL,
     }
+}
+
+/// What part `part` of the environment is now (owned), tracked: its
+/// accessor, which [`window_schemes_started`] makes its readers run again.
+fn read_part(cx: *mut JsContext, part: Part) -> JsValue {
+    reactive::read(cx, env(cx).accessors[part as usize].get())
+}
+
+/// The first window got a color scheme of its own
+/// ([`crate::window::own_scheme`]): what read the app's scheme or accent
+/// runs again, now through its window's. In one batch each part's signal
+/// takes another value and its own back, which its accessor passes on as a
+/// change this once.
+pub(crate) fn window_schemes_started(cx: *mut JsContext) {
+    let e = env(cx);
+    let accessors = [Part::ColorScheme, Part::AccentColor].map(|p| e.accessors[p as usize].get());
+    reactive::batch_notifying(cx, &accessors, || {
+        for part in [Part::ColorScheme, Part::AccentColor] {
+            let signal = e.signals[part as usize].get();
+            // SAFETY: the signal's value, borrowed: duplicated to write back.
+            let value = unsafe { qjs::JS_DupValue(cx, reactive::peek(cx, signal)) };
+            // SAFETY: a new object, owned by the write.
+            reactive::set_signal(cx, signal, unsafe { qjs::JS_NewObject(cx) });
+            reactive::set_signal(cx, signal, value);
+        }
+    });
+}
+
+/// The accessor of `part` as `colorScheme` and `accentColor` export it
+/// ([`crate::reactive::window_accessor`]).
+fn window_part(cx: *mut JsContext, part: Part) -> JsValue {
+    reactive::window_accessor(cx, env(cx).accessors[part as usize].get())
 }
 
 /// The color scheme shown: the app's, else the system's.
@@ -1390,7 +1387,7 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
     ),
     (
         "colorScheme",
-        Export::Function(color_scheme, 0),
+        Export::Value(|cx| window_part(cx, Part::ColorScheme)),
         Ts::value(
             "The appearance shown (reactive): the system's, unless the app set its\nown (`nsh.json` `\"appearance\"`, `setColorScheme`); in a desktop window\nwith a color scheme of its own (`<Window colorScheme>`), that one.",
             "Accessor<\"light\" | \"dark\">",
@@ -1398,7 +1395,7 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
     ),
     (
         "accentColor",
-        Export::Function(accent_color, 0),
+        Export::Value(|cx| window_part(cx, Part::AccentColor)),
         Ts::value(
             "The accent color the user chose in the system's settings, as `#RRGGBB`\nin the shade of the appearance shown (reactive): macOS's accent color,\nWindows' accent color, the desktop portal's `accent-color`, Android's\ndynamic colors, a browser's `AccentColor`. `null` where the system has\nnone (iOS, the terminal) or does not say.",
             "Accessor<string | null>",

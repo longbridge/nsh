@@ -476,8 +476,10 @@ pub fn keyboard_duration() -> f32 {
 
 /// Dark appearance (TS: `colorScheme() === "dark"`): the color scheme of
 /// the window the caller renders in when it has its own
-/// (`WindowAttributes::color_scheme`), else the app's. Theme colors follow
-/// it without this; read it for anything else.
+/// (`WindowAttributes::color_scheme`), else the app's; in a listener, of the
+/// window of the view whose event it is (in a task, after an `await`, the
+/// main window's). Theme colors follow it without this; read it for
+/// anything else.
 pub fn dark() -> bool {
     match with_data(|d| d.ambient.fast_dark) {
         Some(app) => app.get(),
@@ -554,7 +556,9 @@ fn use_window_schemes() {
 }
 
 /// The color scheme of the window the caller renders in (the app root's is
-/// the main window's); `None` in one of the app's that is not mounted.
+/// the main window's), or for a listener, which runs with no owner, of the
+/// window of the view whose event it is ([`super::events::event_window`]); `None` in
+/// one of the app's that is not mounted.
 fn window_scheme() -> Option<WindowScheme> {
     let window = match super::use_context::<super::desktop::WindowRef>() {
         Some(window) => {
@@ -563,7 +567,16 @@ fn window_scheme() -> Option<WindowScheme> {
             }
             window.node()?
         }
-        None => crate::ROOT_ID,
+        None => match super::events::event_window().filter(|_| !Owner::exists()) {
+            // A window of the app's own keeps its own on its ref.
+            Some(window) => {
+                return Some(
+                    super::desktop::own_window_scheme(window)
+                        .unwrap_or_else(|| window_scheme_of(window)),
+                );
+            }
+            None => crate::ROOT_ID,
+        },
     };
     Some(window_scheme_of(window))
 }
