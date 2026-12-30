@@ -5082,7 +5082,7 @@ fn sort_buttons_say_their_column_and_direction_and_handles_nothing() {
     let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<NamedSort>()));
     app.wait_for("Ada").unwrap();
     app.wait_for("id:resize:name").unwrap();
-    assert!(said(&app, AccessibilityRole::Adjustable).is_empty());
+    assert!(said(&app, AccessibilityRole::Splitter).is_empty());
     let titles = said(&app, AccessibilityRole::ColumnHeader);
     let titles: Vec<_> = titles.iter().map(|(label, _)| label.as_str()).collect();
     assert_eq!(titles, ["Name", "Score"], "without the button's name");

@@ -321,7 +321,17 @@
   over the whole box, a radial one's rings out to its farthest corner: Core Animation's gradient layers and Android's
   shaders repeat nothing, so macOS and iOS take `Gradient::unrolled_stops` (the stops repeated over the line, cut at
   its ends with the colors there, at most 16384; a period of at most 1e-4 of the line is drawn once) and Android's
-  `Decor.Gradient.place` does the same; stops at percentages, at lengths along linear and radial gradients
+  `Decor.Gradient.place` does the same; Core Animation draws a gradient layer from 256 colors, however long the
+  gradient's line is, so on macOS and iOS a linear one that changes only at one hard edge has them all around it, and
+  one with more edges or a band too narrow for them is a picture of its line, stretched over the box
+  (`nsh_platform_apple::gradient_layer`; the gradient layer's own contents where the line goes straight across, else a
+  turned layer in it, which costs a layer more; it has more pixels than the layer has colors, so that a box that zooms
+  in or shrinks looks no worse, and a line of up to 128 pixels keeps the colors; gradients with the same stops and as
+  many pixels share one, because Core Animation copies each new picture at its commit, so the pixels are rounded up to a
+  multiple of 500, unless a band is under 8 pixels wide or a stop is in points, whose place on the line changes with the
+  box, and a resize mostly keeps the picture; it is made in the color space of the screen, on iOS in sRGB, so that the
+  commit need not convert it), while radial and conic ones have the 256; stops at percentages, at lengths along linear
+  and radial gradients
   (a `DefiniteLength::Absolute` position: `Gradient::resolve_stops` places them against `Gradient::line_length` of the box when it is
   drawn, so every native backend passes the view's size; Android's `Decor.Gradient.place` does the same for the
   gradients `encode.rs` sends as written, with their stop count negated; the web hands them to the browser as `px`), or

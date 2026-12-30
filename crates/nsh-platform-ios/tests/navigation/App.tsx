@@ -91,6 +91,20 @@ function App() {
                   panActivation={{ activeOffsetX: 18, failOffsetY: 12 }}
                   onPanStart={() => panned.update((n) => n + 1)}
                 />
+                <View
+                  style={{ position: "absolute", left: 0, top: 420, width: 280, height: 60, backgroundColor: "#ddf4ff" }}
+                  panActivation={{ activeOffsetX: 4 }}
+                  onPanStart={() => panned.update((n) => n + 1)}
+                >
+                  <View testID="edge-pan" style={{ width: 4, height: 60 }} />
+                </View>
+                <View
+                  style={{ position: "absolute", left: 0, top: 500, width: 280, height: 60, backgroundColor: "#ddf4ff" }}
+                  panActivation={{ activeOffsetX: 4 }}
+                  onResponderGrant={() => { pad.set("granted"); return true; }}
+                >
+                  <View testID="edge-responder" style={{ width: 4, height: 60 }} />
+                </View>
               </If>
               <If when={route.name === responders.name}>
                 <Each of={pads}>

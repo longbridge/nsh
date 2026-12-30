@@ -184,17 +184,32 @@ pub(crate) fn band(
             end_active(Points::ZERO);
         }
     };
+    // ARIA `aria-orientation` is the direction of the separator bar itself:
+    // a vertical bar separates horizontal panes, and a horizontal bar separates
+    // vertical panes.
+    let bar_orientation = match axis {
+        Axis::Horizontal => Axis::Vertical,
+        Axis::Vertical => Axis::Horizontal,
+    };
     let band = view()
         .group()
         // Assistive technologies cannot drag one kept to the pointer. A view
         // without a role is nothing to them in a desktop's window; a terminal
-        // and Android know a handle by its role, so there it is hidden.
-        .map(|v| match use_context::<PointerOnly>() {
-            Some(PointerOnly) if is_desktop() && cell.is_none() => v,
-            Some(PointerOnly) => v
-                .role(AccessibilityRole::Adjustable)
-                .accessibility_elements_hidden(true),
-            None => v.role(AccessibilityRole::Adjustable),
+        // and Android know a handle by its role (Android with its direction,
+        // to keep a drag of it from the back gesture), so there it is hidden.
+        .map(|v| {
+            let pointer_only = use_context::<PointerOnly>().is_some();
+            if pointer_only && is_desktop() && cell.is_none() {
+                return v;
+            }
+            let v = v
+                .role(AccessibilityRole::Splitter)
+                .accessibility_orientation(Some(bar_orientation));
+            if pointer_only {
+                v.accessibility_elements_hidden(true)
+            } else {
+                v
+            }
         })
         .map(|v| match axis {
             Axis::Horizontal => v.flex_row().w(extent).cursor(Cursor::ColResize),
