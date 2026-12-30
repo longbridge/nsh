@@ -659,7 +659,7 @@ define_class!(
                 let modifiers: isize = unsafe { msg_send![recognizer, modifierFlags] };
                 let clicks = self.click_count(location);
                 let shift = modifiers & SHIFT != 0;
-                let window_start = recognizer.locationInView(None);
+                let window_start = crate::touch::recognizer_in_window(recognizer);
                 let has_press = has_press_target(&area, location);
                 self.ivars().pointer_start.set(Some(window_start));
                 self.ivars()
@@ -682,7 +682,7 @@ define_class!(
                 }
             } else if state == UIGestureRecognizerState::Changed {
                 if !self.ivars().pointer_dragging.get() {
-                    let window_at = recognizer.locationInView(None);
+                    let window_at = crate::touch::recognizer_in_window(recognizer);
                     let past_slop = self.ivars().pointer_start.get().is_some_and(|start| {
                         (window_at.x - start.x).hypot(window_at.y - start.y)
                             > CGFloat::from(nsh_core::input::PRESS_SLOP.0)
@@ -701,7 +701,7 @@ define_class!(
                 }
                 // A drag held near or past the edge of a scroll view around
                 // its focus scrolls it (#2996).
-                let window_at = recognizer.locationInView(None);
+                let window_at = crate::touch::recognizer_in_window(recognizer);
                 self.ivars().pointer.set(Some(window_at));
                 if self.past_edge(window_at).is_some() {
                     self.autoscroll();
@@ -1117,7 +1117,8 @@ impl AreaResponder {
             {
                 let b = scroll.bounds();
                 let (min, max) = offset_limits(scroll);
-                let p = scroll.convertPoint_fromView(at, None);
+                let p =
+                    scroll.convertPoint_fromView(at, crate::touch::window_of(scroll).as_deref());
                 let step = |at: CGFloat, origin: CGFloat, extent: CGFloat| {
                     autoscroll_step(Points((at - origin) as f32), Points(extent as f32)).0
                         as CGFloat
@@ -1184,7 +1185,7 @@ impl AreaResponder {
         scroll.setContentOffset_animated(to, false);
         // The texts moved: the focus follows the pointer over them.
         self.refresh_texts();
-        let local = area.convertPoint_fromView(at, None);
+        let local = area.convertPoint_fromView(at, crate::touch::window_of(&area).as_deref());
         let changed = {
             let texts = self.ivars().texts.borrow();
             self.ivars().model.borrow_mut().drag(&*texts, pt(local))

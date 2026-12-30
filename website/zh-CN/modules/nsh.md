@@ -1970,7 +1970,7 @@ set_clipboard_image(image.url.clone());
 readFiles(): Promise<string[]>;
 ```
 
-返回在文件管理器（访达、资源管理器、Files）里复制的文件和文件夹的 `file:` URL，按原顺序，没有时为 `[]`：与[文件拖放](../elements/view.md#桌面文件拖放)给出的 URL 相同。Rust：`clipboard_files()`。解析 URL 得到路径。Android 上是其他应用以 `content:` URI 放到剪贴板上的文件（包括 `writeImage` 放上的图片），拷贝到应用的缓存中。
+返回在文件管理器（访达、资源管理器、Files）里复制的文件和文件夹的 `file:` URL，按原顺序，没有时为 `[]`：与[文件拖放](../elements/view.md#桌面文件拖放)给出的 URL 相同。Rust：`clipboard_files()`。解析 URL 得到路径。iOS 和 Android 的剪贴板放的是文件内容而不是路径（Android 上为 `content:` URI，包括 `writeImage` 放上的图片），这时 URL 指向应用临时目录或缓存目录里的副本。iOS 上的图片（例如在“照片”里复制的照片）是图像而不是文件，用 [`Clipboard.readImage`](#clipboard-readimage) 读取。
 
 ```tsx tabs
 const files = await Clipboard.readFiles();
