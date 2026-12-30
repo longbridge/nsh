@@ -1047,6 +1047,61 @@ fn a_destination_takes_a_drag_where_the_zooms_around_it_show_it() {
 }
 
 #[test]
+fn a_clipped_destination_in_a_zoomed_scroll_view_takes_a_drag_only_where_it_shows() {
+    use EventKind::*;
+    use StyleValue::Str;
+    let size = crate::geometry::size(px(100.0), px(100.0));
+    for zoom in [0.5, 2.0] {
+        // 10, 100 by 100, shows only its left 40 and its top 30: cut off by
+        // the scroll view's own edges, then by a view in it.
+        for by_scroll in [true, false] {
+            let mut c = zoomed(zoom);
+            let (left, top) = if by_scroll {
+                let (left, top) = (300.0 / zoom - 40.0, 300.0 / zoom - 30.0);
+                add(&mut c, 10, Tag::View, 4, &at(left, top, 100.0, 100.0));
+                (left, top)
+            } else {
+                let mut around = at(30.0, 60.0, 50.0, 50.0).to_vec();
+                around.push(("overflow", Str("hidden")));
+                add(&mut c, 8, Tag::View, 4, &around);
+                add(&mut c, 10, Tag::View, 8, &at(10.0, 20.0, 100.0, 100.0));
+                (40.0, 80.0)
+            };
+            apply(&mut c, listen(10, &DESTINATION));
+            c.commit();
+            // The pointer at `x`, `y` of the destination, in its own points.
+            let to = |c: &mut Core<FakeEngine>, phase, x: f32, y: f32| {
+                hears(c, phase, (left + x) * zoom, 40.0 + (top + y) * zoom)
+            };
+            for (x, y) in [(1.0, 1.0), (39.0, 1.0), (1.0, 29.0), (39.0, 29.0)] {
+                let what = format!("zoom {zoom}, by the scroll view {by_scroll}, {x}, {y}");
+                let heard = to(&mut c, TouchPhase::Move, x, y);
+                let over = heard.iter().find(|(_, kind, _)| *kind == DragOver);
+                let (id, _, e) = over.unwrap_or_else(|| panic!("{what}: over it"));
+                assert_eq!(
+                    (*id, e.position, e.size),
+                    (10, point(px(x), px(y)), size),
+                    "{what}"
+                );
+            }
+            // Cut off there, though still in its box.
+            for (x, y) in [(41.0, 1.0), (1.0, 31.0), (41.0, 31.0), (99.0, 99.0)] {
+                let what = format!("zoom {zoom}, by the scroll view {by_scroll}, {x}, {y}");
+                to(&mut c, TouchPhase::Move, 20.0, 15.0);
+                let heard = to(&mut c, TouchPhase::Move, x, y);
+                let kinds: Vec<_> = heard.iter().map(|(id, kind, _)| (*id, *kind)).collect();
+                assert_eq!(kinds, [(10, DragLeave)], "{what}");
+            }
+            // Released on the part that shows.
+            let heard = to(&mut c, TouchPhase::End, 39.0, 29.0);
+            let drop = heard.iter().find(|(_, kind, _)| *kind == Drop);
+            let (_, _, e) = drop.unwrap_or_else(|| panic!("zoom {zoom}: a drop"));
+            assert_eq!((e.position, e.size), (point(px(39.0), px(29.0)), size));
+        }
+    }
+}
+
+#[test]
 fn of_two_destinations_the_one_that_shows_smaller_gets_the_drag() {
     // 8 lies over 6 with more points, and shows smaller: 6 is zoomed.
     let mut c = zoomed(3.0);
