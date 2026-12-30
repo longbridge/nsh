@@ -164,7 +164,11 @@ public final class HeroFlightRegression extends Instrumentation {
                 touchedWhilePageGoes(fade, false);
                 touchedWhilePageGoes(fade, true);
             }
+            touchedBesideShaderPage();
             passed.add("touches while a page goes");
+            focusedWhilePageGoes(false);
+            focusedWhilePageGoes(true);
+            passed.add("the keyboard's focus while a page goes");
             twoPopsInARow();
             passed.add("two pops in a row");
             poppedDuringPush(BY_BUTTON);
@@ -994,6 +998,60 @@ public final class HeroFlightRegression extends Instrumentation {
             });
         }
         nothingSent("the end of the pop");
+    }
+
+    /** So does a touch beside a page that goes through its `transitionShader`, which no animator of the stack's runs. */
+    private void touchedBesideShaderPage() throws Exception {
+        routes(LIST, DETAIL);
+        settled(DETAIL);
+        sent();
+        onMain(() -> {
+            stacks().add(host.stack);
+            host.mounter.navShaders.put(DETAIL, true);
+            host.stack.setTranslationX(host.stack.getWidth() / 2f);
+        });
+        try {
+            onMain(() -> {
+                host.stack.pop();
+                require(stackTransition() == null && host.sent.isEmpty(), "the page waits for its shader ("
+                        + host.sent + ")");
+                touch(10, 10);
+                require(host.stack.indexOfChild(host.screens[DETAIL]) < 0, "the page is gone");
+            });
+            dismissedOnly(DETAIL);
+            settled(LIST);
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                host.mounter.navShaders.delete(DETAIL);
+                host.stack.setTranslationX(0);
+            });
+        }
+        nothingSent("the end of the pop");
+    }
+
+    /**
+     * A page on its way out takes no keys either, whoever popped it: what has the focus in it loses it, and neither
+     * Tab nor the app gives it back. On the stack again, the page takes the focus as before.
+     */
+    private void focusedWhilePageGoes(boolean byApp) throws Exception {
+        routes(LIST, DETAIL);
+        settled(DETAIL);
+        View box = host.views[DETAIL_BOX];
+        onMain(() -> batch(EVENTS, DETAIL_BOX, 1 << Native.PRESS, 0, 0, 0));
+        try {
+            onMain(() -> {
+                require(host.mounter.moveFocus(host.stack, null, true) && box.isFocused(), "Tab goes to the box");
+                if (byApp) setRoutes(LIST);
+                else host.stack.pop();
+                require(stackTransition().isRunning() && !box.isFocused(), "the box loses the focus as its page goes");
+                require(!host.mounter.moveFocus(host.stack, null, true) && !box.requestFocus(), "nothing gives it back");
+            });
+            settled(LIST);
+        } finally {
+            onMain(() -> batch(EVENTS, DETAIL_BOX, 0, 0, 0, 0));
+        }
+        sent();
     }
 
     /** Whether the list and the plain page listen to touches ({@code onTouchStart}; main thread). */

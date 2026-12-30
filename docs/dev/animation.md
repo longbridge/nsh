@@ -261,8 +261,9 @@ On Android, `StackBox` flies them in a layer above both pages, on the same progr
 the stack's own animation). One animator moves a stack's pages at a time: a pop during the page's push turns that push
 back from where it got, and the heroes fly from where they are. A page the user pops is dismissed once its motion is
 over, except one whose heroes the core moves (a page with a `transitionShader`, any before Android 10): the core moves
-them as the app takes the page out, so that page is dismissed as it starts to go. A page on its way out takes no touches,
-and a touch anywhere else lands the user's pop first, so the app hears of the pop before the touch (`StackBox.touched`).
+them as the app takes the page out, so that page is dismissed as it starts to go. A page on its way out takes no touches
+and no keys (`StackBox.releaseFocusIn`), and a touch anywhere else lands the user's pop first, so the app hears of the
+pop before the touch (`StackBox.touched`).
 On iOS, the navigation delegate's `willShow` flies them above both pages alongside UIKit's transition (the finger,
 then UIKit's own curve), and the page's `Dismiss` follows once it completes.
 The pages hear `onTransitionStart` / `onTransitionEnd` / `onGestureCancel` (payload `navigation::transition_payload`)

@@ -1750,8 +1750,11 @@ final class Mounter {
     private void dropNavShader(int id) {
         if (!navShaders.get(id)) return;
         navShaders.delete(id);
-        long handle = handle();
-        if (handle != 0) Native.navShaderGone(handle, id);
+        // Not before libnsh has taken in the batch that runs ({@link Native#afterBatch}): it may bring the shader too.
+        host.post(() -> {
+            long handle = handle();
+            if (handle != 0) Native.navShaderGone(handle, id);
+        });
     }
 
     /** Whether {@code v} is in a page a stack still shows leaving ({@link StackBox#keeps}). */
@@ -6120,6 +6123,8 @@ final class Mounter {
         }
         if (view instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) view;
+            // A page on its way out ({@link StackBox}).
+            if (group.getDescendantFocusability() == ViewGroup.FOCUS_BLOCK_DESCENDANTS) return;
             for (int i = 0; i < group.getChildCount(); i++) {
                 collectFocusStops(group.getChildAt(i), stops, mark);
             }
