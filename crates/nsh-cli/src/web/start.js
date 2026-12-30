@@ -87,57 +87,96 @@ const loadFont = (font) => {
 const localeKey = `nsh-locale:${app.id}`;
 const tables = {};
 const loadLocale = async (tag) => (await get(app.locales[tag])).json();
+// `tag`, or the longest shorter tag of it, that has a file.
+const fileOf = (tag) => {
+  for (; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") if (Object.hasOwn(app.locales, tag)) return tag;
+};
+// The language the address names, for which many an app looks there: its
+// first directory (`/de/`), or `?lang=de` or `?locale=de`. Other parts are not
+// languages, though `/orders?id=42` has the tag of Indonesian.
+function namedLocale() {
+  const { pathname, search } = location;
+  const from = app.base ? new URL(app.base, document.baseURI).pathname : "/";
+  const query = new URLSearchParams(search);
+  return [query.get("lang"), query.get("locale"), pathname.startsWith(from) ? pathname.slice(from.length).split("/")[0] : ""]
+    .find((tag) => tag && Object.hasOwn(app.locales, tag));
+}
 // The language the app starts in, as `t` finds it, and the one it may choose
 // as it starts.
 function firstLocales() {
-  const has = (tag) => {
-    for (; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") if (Object.hasOwn(app.locales, tag)) return tag;
-  };
   let chosen = null;
   try {
     const [tag, languages] = (localStorage.getItem(localeKey) ?? "").split(" ");
     if (languages === String(navigator.languages)) chosen = tag;
   } catch { /* Storage is off. */ }
-  const shown = navigator.languages.map(has).find(Boolean) ?? has("en");
-  // One the address names (`/de/`, `?lang=de`) is chosen from it.
-  const named = location.href.split(/[/?&=#]/).find((part) => Object.hasOwn(app.locales, part));
+  const shown = navigator.languages.map(fileOf).find(Boolean) ?? fileOf("en");
   // `zh-CN` is `zh-Hans`, which many an app chooses.
-  const next = named ?? has(chosen) ?? navigator.languages.map((tag) => {
-    try { return has(tag) ?? has(new Intl.Locale(tag).maximize().toString()); } catch { /* Not a tag. */ }
+  const next = namedLocale() ?? fileOf(chosen) ?? navigator.languages.map((tag) => {
+    try { return fileOf(tag) ?? fileOf(new Intl.Locale(tag).maximize().toString()); } catch { /* Not a tag. */ }
   }).find(Boolean);
   return { shown, next };
 }
-// The files the app asks for as it starts, such as that of a language it
-// chooses then on the first visit: it shows once they are here (or fail), not
-// first in the browser's language. It is transparent until then, not hidden, so
-// that a field can take the focus.
-let awaited = [];
+// The file of the language the app may choose, until it asks for it.
+const early = new Map();
+// An app that chooses a language as it starts, whose file is on its way, shows
+// once it is here (or fails), not first in the browser's language. It is
+// transparent until then, not hidden, so that a field can take the focus.
 const root = document.getElementById("app");
+const pending = new Set();
+let starting = true;
+let awaited, limit, shows, showing;
+function show() {
+  awaited = undefined;
+  root.style.opacity = "";
+  shows?.();
+}
+function hideFor(file) {
+  awaited = file;
+  root.style.opacity = "0";
+  showing = new Promise((resolve) => { shows = resolve; });
+  // One that never comes must not keep the app from showing: 3 seconds in all.
+  limit ??= setTimeout(() => { starting = false; show(); }, 3000);
+}
 const locales = app.locales && {
   tables,
   load: (tag) => {
-    const table = loadLocale(tag);
-    if (awaited) {
-      root.style.opacity = "0";
-      awaited.push(table.catch(() => {}));
-    }
+    const table = early.get(tag) ?? loadLocale(tag);
+    early.delete(tag);
+    pending.add(tag);
+    // One step later than the runtime, which queues the drawing of the texts as
+    // they come: the app shows in a task after that one.
+    table.catch(() => {}).then(() => {
+      pending.delete(tag);
+      setTimeout(() => { if (awaited === tag) show(); });
+    });
     return table;
   },
+  // Called once the file of the language is asked for.
   chosen: (tag) => {
     try {
       if (tag === null) localStorage.removeItem(localeKey);
       else localStorage.setItem(localeKey, `${tag} ${navigator.languages}`);
     } catch { /* Storage is off: the next visit downloads it once it is chosen. */ }
+    if (!starting) return;
+    const file = tag === null ? undefined : fileOf(tag) ?? fileOf("en");
+    if (file === awaited) return;
+    show();
+    if (pending.has(file)) hideFor(file);
   },
 };
 
 try {
-  // The app does not start without the texts it shows; those of a language it
-  // may choose are asked for again once it does.
+  // The app does not start without the texts it shows, but does not wait for
+  // those of a language it may choose.
   const { shown, next } = locales ? firstLocales() : {};
-  const texts = Promise.all([...new Set([shown, next])].filter(Boolean).map((tag) =>
-    loadLocale(tag).then((table) => { tables[tag] = table; }, (err) => { if (tag === shown) throw err; })));
-  texts.catch(() => {});
+  const texts = shown && loadLocale(shown).then((table) => { tables[shown] = table; });
+  texts?.catch(() => {});
+  if (next && next !== shown) {
+    const table = loadLocale(next);
+    early.set(next, table);
+    // One that failed is asked for again once the app chooses it.
+    table.then((texts) => { tables[next] = texts; }, () => early.delete(next));
+  }
   const { createPlayer } = await import(url(app.runtime));
   let host;
   const [loaded, hostModule] = await Promise.all([
@@ -196,19 +235,13 @@ try {
   await entrySides;
   if (app.rust) player.runRust();
   else await player.runModule(app.code, { ...app, capabilities: app.capabilities ?? "", appId: app.id, params });
-  if (awaited.length) {
-    // One that never comes must not keep the app from showing.
-    const late = new Promise((resolve) => setTimeout(resolve, 3000));
-    for (const table of awaited) await Promise.race([table, late]);
-    // The app draws them in a task of its own, queued before this one.
-    await new Promise((resolve) => setTimeout(resolve));
-    root.style.opacity = "";
-  }
-  awaited = null;
+  // A language chosen from here on leaves the app on screen.
+  starting = false;
+  if (awaited) await showing;
   if (status.className !== "failed") status.hidden = true;
   player.preloadSides(app.sides);
 } catch (err) {
-  awaited = null;
-  root.style.opacity = "";
+  starting = false;
+  show();
   fail("This app could not be loaded.", String(err?.message ?? err));
 }

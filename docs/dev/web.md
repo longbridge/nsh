@@ -259,10 +259,11 @@ build to the same file) and takes `nsh.js` from the crate.
   the app has none of them. `setLocale` lasts while the app runs, so no other visit starts in the language it chose;
   that one is remembered (`localStorage` `nsh-locale:<id>`, while the browser's languages are the same) and its file
   fetched at the same time, for an app that saved the choice and makes it again as it starts. One
-  the address names (`/de/`, `?lang=de`) comes before it. Without either, a tag that means another (`zh-CN` is
-  `zh-Hans`) has that one's fetched, as many an app chooses it. A file the app asks for only while it starts (a language
-  it chooses on the first visit) keeps `#app` transparent until it is there, for 3 seconds at most, so the browser's
-  language does not show first. `browser/i18n.js` asks for
+  the address names (its first directory below `web.base`, `/de/`, or `?lang=de` or `?locale=de`) comes before it. Without either, a tag that means another (`zh-CN` is
+  `zh-Hans`) has that one's fetched, as many an app chooses it. The app does not wait for either to start.
+  While the file of the language `setLocale` chose last is on its way as the app starts, `#app` is transparent, for 3
+  seconds at most in all, so the browser's language does not show first; a file only `t(key, { locale })` asks for does
+  not hide it. `browser/i18n.js` asks for
   another file when `t` or `setLocale` first needs it and shows the texts on screen until it is there; one that fails to
   load is asked for again after 3 seconds, while its texts are still needed. What the app adds (`addTranslations`) stays
   over the files' texts, whichever comes first. `nsh run` and `nsh build` keep the translations in the bundle, and a

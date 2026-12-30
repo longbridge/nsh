@@ -20,6 +20,9 @@ export function createI18n(reactive, invoke, env, wake = () => {}, apart) {
   let translations = Object.create(null);
   /** The languages with a file, those whose file is here, and the requests of others. */
   let files = [];
+  /** The languages the app has: those with a file, and those of `translations`. An object, as a `Set` takes longer
+   * to look up a tag that was just put together. */
+  let languages = Object.create(null);
   const here = new Set(), loads = new Map();
   /** What the app added itself: a file that comes later leaves it as it is. */
   const added = Object.create(null);
@@ -32,29 +35,26 @@ export function createI18n(reactive, invoke, env, wake = () => {}, apart) {
     return undefined;
   };
   const hasFile = tag => files.includes(tag);
-  /** Whether the app has `tag` or a shorter tag of it. */
-  const has = tag => match(tag, tag => hasFile(tag) || Object.hasOwn(translations, tag)) !== undefined;
-  /** `key`'s text in `locale`, or in a shorter tag of it. */
-  const own = (locale, key) => {
-    const tag = match(locale, tag => Object.hasOwn(translations, tag) && Object.hasOwn(translations[tag], key));
-    return tag === undefined ? undefined : translations[tag][key];
+  /** `tag`, or the longest shorter tag of it, that the app has. */
+  const known = tag => {
+    while (!Object.hasOwn(languages, tag)) {
+      const end = tag.lastIndexOf("-");
+      if (end <= 0) return undefined;
+      tag = tag.slice(0, end);
+    }
+    return tag || undefined;
   };
-  /** `key`'s text in `locale`, each shorter tag, then English. */
-  const lookup = (locale, key) => own(locale, key) ?? own("en", key);
-  /** Whether the texts of `locale` are on their way: its language's file, or
-   * English's for a language the app has none of. The file is asked for once,
-   * and again a while after a failure. */
-  const waiting = locale => {
-    const file = match(locale, hasFile) ?? match("en", hasFile);
-    if (file === undefined || here.has(file)) return false;
-    if (!loads.has(file)) loads.set(file, apart.load(file).then(tables => {
+  /** The file with the texts of `locale`: its language's, or English's for a language the app has none of. */
+  const fileOf = locale => match(locale, hasFile) ?? match("en", hasFile);
+  /** Asks for `file`, unless it is here or on its way: once, and again a while after a failure. */
+  const ask = file => {
+    if (file !== undefined && !here.has(file) && !loads.has(file)) loads.set(file, apart.load(file).then(tables => {
       here.add(file);
       add(fromFile(tables));
     }).catch(error => {
       console.warn(`[nsh] translations of ${file}: ${error?.message ?? error}`);
       setTimeout(() => { loads.delete(file); version.update(value => value + 1); }, 3000);
     }));
-    return true;
   };
   /** The entries of a file, with what the app added to them over its texts. */
   const fromFile = tables => Object.entries(tables).map(([locale, table]) => [locale, Object.assign(texts(table), added[locale])]);
@@ -72,6 +72,7 @@ export function createI18n(reactive, invoke, env, wake = () => {}, apart) {
   /** Adds the `[locale, texts]` of `entries` to the translations. */
   const add = entries => {
     translations = merged(translations, entries);
+    for (const [locale] of entries) languages[locale] = true;
     forget();
     version.update(value => value + 1);
     write(409, [JSON.stringify(merged({}, entries))]);
@@ -83,58 +84,65 @@ export function createI18n(reactive, invoke, env, wake = () => {}, apart) {
   /** The first of the user's preferred languages the app has, else the locale. Each call reads the languages,
    * for a view to follow them. */
   const shown = () => {
-    const languages = env.api.localeSettings().languages;
-    if (languages !== shownFrom) { shownTag = languages.find(has); shownFrom = languages; }
+    const preferred = env.api.localeSettings().languages;
+    if (preferred !== shownFrom) { shownTag = preferred.find(tag => known(tag) !== undefined); shownFrom = preferred; }
     return shownTag ?? env.api.locale();
   };
-  /** By language the app has, and `""` for the others, the tables to look a key up in, in their order (`own`, then
-   * English's); `null` while its file or English's is not here, which only `t`'s whole way handles. Another locale is
-   * looked up as the longest tag of it that is here, and the first ones asked for are kept too: `{ locale }` can name
-   * any. The last one asked for is kept apart. */
-  const plans = new Map([["", []]]);
-  let planned, plan;
+  /** By language the app has, and `""` for the others, the tables to look a key up in, in their order: its own, those
+   * of its shorter tags, then English's. `null` while its file or English's is not here, which `ways` has then. Another
+   * locale has those of the longest tag of it that the app has (`known`): `{ locale }` can name any, so none is kept
+   * but the last one asked for (`planned`), with its language and `plan`. */
+  const plans = new Map(), ways = new Map();
+  let planned, language, plan;
   const forget = () => {
     plans.clear();
-    for (const tag of ["", ...files, ...Object.keys(translations)]) if (!plans.has(tag)) plans.set(tag, tablesOf(tag));
+    ways.clear();
     planned = undefined;
     shownFrom = null;
   };
-  const tablesOf = locale => {
-    if (files.length) {
-      const file = match(locale, hasFile) ?? match("en", hasFile);
-      if (file !== undefined && !here.has(file)) return null;
-    }
+  /** The tables of `tag` and its shorter tags, without English's for another language. */
+  const own = tag => {
     const tables = [];
-    let en = false;
-    for (let tag = locale; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") {
+    for (; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") {
       if (Object.hasOwn(translations, tag)) tables.push(translations[tag]);
-      if (tag === "en") en = true;
     }
-    if (!en && Object.hasOwn(translations, "en")) tables.push(translations.en);
     return tables;
+  };
+  const withEnglish = tables => {
+    if (Object.hasOwn(translations, "en") && !tables.includes(translations.en)) tables.push(translations.en);
+    return tables;
+  };
+  const find = (tables, key) => {
+    let text;
+    for (let i = 0; i < tables.length && text === undefined; i++) text = tables[i][key];
+    return text;
   };
   const tablesFor = locale => {
     if (locale === planned) return plan;
-    let tables = plans.get(locale);
-    if (tables === undefined) {
-      for (let tag = locale; tables === undefined;) {
-        const end = tag.lastIndexOf("-");
-        tag = end < 0 ? "" : tag.slice(0, end);
-        tables = plans.get(tag);
-      }
-      if (plans.size < 1024) plans.set(locale, tables);
+    language = known(locale) ?? "";
+    plan = plans.get(language);
+    if (plan === undefined) {
+      const file = files.length ? fileOf(language) : undefined;
+      plans.set(language, plan = file !== undefined && !here.has(file) ? null : withEnglish(own(language)));
     }
     planned = locale;
-    plan = tables;
-    return tables;
+    return plan;
   };
-  /** `t` while the texts of `locale` may be on their way. */
+  /** `t` while the file of `locale` (`tablesFor` was called for it), or English's, is not here. */
   const wait = (locale, asked, key) => {
-    let text = own(locale, key);
+    let way = ways.get(language);
+    if (way === undefined) ways.set(language, way = { tables: own(language), file: match(language, hasFile), from: undefined, before: null });
+    let text = find(way.tables, key);
     // A language without a file needs English's only for a text it does not have.
-    const waits = files.length > 0 && (text === undefined || match(locale, hasFile) !== undefined) && waiting(locale);
-    if (text === undefined) text = lookup(waits ? last : "en", key);
-    if (!waits && asked === undefined) last = locale;
+    if (text !== undefined && way.file === undefined) {
+      if (asked === undefined) last = locale;
+      return text;
+    }
+    ask(way.file ?? fileOf("en"));
+    if (text === undefined) {
+      if (way.from !== last) { way.from = last; way.before = withEnglish(own(last)); }
+      text = find(way.before, key);
+    }
     return text;
   };
   const api = {
@@ -149,7 +157,7 @@ export function createI18n(reactive, invoke, env, wake = () => {}, apart) {
       if (tables === null) text = wait(locale, asked, key);
       else {
         if (asked === undefined) last = locale;
-        for (let i = 0; i < tables.length && text === undefined; i++) text = tables[i][key];
+        text = find(tables, key);
       }
       if (text === undefined) return `${locale}.${key}`;
       if (args === undefined || !text.includes("%{")) return text;
@@ -160,11 +168,11 @@ export function createI18n(reactive, invoke, env, wake = () => {}, apart) {
       let tag;
       try { [tag] = Intl.getCanonicalLocales(locale); } catch { tag = undefined; }
       if (typeof locale !== "string" || !tag) throw new RangeError('setLocale: expected a BCP 47 language tag ("zh-CN") or null');
-      if (files.length) { apart.chosen(tag); waiting(tag); }
+      if (files.length) { ask(fileOf(tag)); apart.chosen(tag); }
       env.showLocale(tag);
       write(408, [tag]);
     },
-    availableLocales: () => { version(); return [...new Set([...files, ...Object.keys(translations)])].sort(); },
+    availableLocales: () => { version(); return Object.keys(languages).sort(); },
     addTranslations(map) {
       if (!map || typeof map !== "object" || Array.isArray(map)) {
         throw new TypeError("addTranslations: expected an object of { [locale]: { [key]: string } }");
@@ -200,11 +208,15 @@ export function createI18n(reactive, invoke, env, wake = () => {}, apart) {
           here.add(file);
           translations = merged(translations, fromFile(tables));
         }
+        languages = Object.create(null);
+        for (const tag of [...files, ...Object.keys(translations)]) languages[tag] = true;
         forget();
         last = shown();
       } else {
         const tables = Object.entries(parsed.translations ?? {}).filter(([, table]) => table && typeof table === "object");
         translations = merged({}, tables.map(([locale, table]) => [locale, texts(table)]));
+        languages = Object.create(null);
+        for (const tag of Object.keys(translations)) languages[tag] = true;
         forget();
       }
       version.update(value => value + 1);
