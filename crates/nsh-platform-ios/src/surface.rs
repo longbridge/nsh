@@ -34,8 +34,9 @@ use objc2_ui_kit::{
     UIApplicationWillEnterForegroundNotification, UIApplicationWillResignActiveNotification,
     UIDevice, UIFocusAnimationCoordinator, UIFocusUpdateContext, UIFont, UIFontTextStyleBody,
     UIKeyboardAnimationCurveUserInfoKey, UIKeyboardAnimationDurationUserInfoKey,
-    UIKeyboardDidChangeFrameNotification, UIKeyboardFrameEndUserInfoKey,
-    UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification, UIPress, UIPressesEvent,
+    UIKeyboardDidChangeFrameNotification, UIKeyboardDidShowNotification,
+    UIKeyboardFrameEndUserInfoKey, UIKeyboardWillChangeFrameNotification,
+    UIKeyboardWillHideNotification, UIKeyboardWillShowNotification, UIPress, UIPressesEvent,
     UIResponder, UISceneActivationState, UISceneDidActivateNotification,
     UISceneDidEnterBackgroundNotification, UISceneWillDeactivateNotification,
     UISceneWillEnterForegroundNotification, UITraitCollection, UITraitEnvironment,
@@ -1057,8 +1058,10 @@ impl RootView {
         let names = unsafe {
             [
                 UIKeyboardWillChangeFrameNotification,
+                UIKeyboardWillShowNotification,
                 UIKeyboardWillHideNotification,
                 UIKeyboardDidChangeFrameNotification,
+                UIKeyboardDidShowNotification,
             ]
         };
         let mut observers = this.ivars().observers.borrow_mut();
@@ -1103,10 +1106,12 @@ impl RootView {
     fn keyboard_changed(&self, note: &NSNotification) {
         let name = note.name();
         // SAFETY: immutable UIKit constants.
-        let (completed, hiding) = unsafe {
+        let (completed, hiding, showing) = unsafe {
             (
                 name.isEqualToString(UIKeyboardDidChangeFrameNotification),
                 name.isEqualToString(UIKeyboardWillHideNotification),
+                name.isEqualToString(UIKeyboardWillShowNotification)
+                    || name.isEqualToString(UIKeyboardDidShowNotification),
             )
         };
         let start = objc2_quartz_core::CACurrentMediaTime();
@@ -1140,6 +1145,38 @@ impl RootView {
         } else if frame.is_some() {
             self.ivars().keyboard_frame.set(frame);
         }
+        // UIKit can bring a keyboard up with an empty end frame, as it does
+        // for one asked for while the interface turns: only the docked guide
+        // says where that keyboard is.
+        let unplaced = frame.is_none_or(|frame| frame.size.height <= 0.0);
+        if showing {
+            if unplaced {
+                // Until it is tracked, the notified frame, empty here, stands
+                // in for the guide: the first keyboard of the process.
+                self.track_keyboard_guide();
+            }
+            let inset = docked_guide_inset(
+                self.bounds(),
+                self.keyboard_guide(),
+                self.safeAreaInsets().bottom,
+            );
+            if unplaced && inset > 0.0 && self.ivars().keyboard.get().0.inset() != inset {
+                self.publish_keyboard(
+                    Keyboard::Shown(inset),
+                    crate::mount::KeyboardMotion {
+                        curve,
+                        duration,
+                        start,
+                        marker: Some(mark_keyboard(
+                            self,
+                            &self.ivars().keyboard_marker,
+                            self.mtm(),
+                        )),
+                    },
+                );
+            }
+            return;
+        }
         let target = if hiding {
             None
         } else {
@@ -1163,7 +1200,7 @@ impl RootView {
             self.track_keyboard_guide();
         }
         if completed {
-            if frame.is_none() || target.is_some() {
+            if unplaced || target.is_some() {
                 self.layoutIfNeeded();
                 self.reconcile_keyboard();
             } else {

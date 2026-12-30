@@ -115,7 +115,7 @@ define_class!(
             let Some(view) = recognizer.view() else { return };
             let id = view.tag() as NodeId;
             let state = recognizer.state();
-            let in_window = recognizer.locationInView(None);
+            let in_window = crate::touch::recognizer_in_window(recognizer);
             // SAFETY: UIGestureRecognizer's `modifierFlags` (iOS 13.4), a
             // UIKeyModifierFlags (NSInteger).
             let modifiers: isize = unsafe { msg_send![recognizer, modifierFlags] };
@@ -209,7 +209,7 @@ define_class!(
             }
             let Some(view) = recognizer.view() else { return };
             let id = view.tag() as NodeId;
-            let in_window = recognizer.locationInView(None);
+            let in_window = crate::touch::recognizer_in_window(recognizer);
             // SAFETY: UIGestureRecognizer's `modifierFlags` (iOS 13.4), a
             // UIKeyModifierFlags (NSInteger).
             let modifiers: isize = unsafe { msg_send![recognizer, modifierFlags] };
@@ -476,7 +476,7 @@ define_class!(
             {
                 return self
                     .still_tap(
-                        recognizer.locationInView(None),
+                        crate::touch::recognizer_in_window(recognizer),
                         objc2_quartz_core::CACurrentMediaTime(),
                     )
                     .into();
@@ -528,7 +528,7 @@ define_class!(
                 m.pan_touch(
                     view.tag() as NodeId,
                     &touched,
-                    first.then(|| touch.locationInView(None)),
+                    first.then(|| crate::touch::in_window(touch)),
                 );
             }
             if !recognizer.isKindOfClass(UITapGestureRecognizer::class()) {
@@ -546,7 +546,7 @@ define_class!(
                 .filter(|_| dismisses && (never || !typing))
                 .map(|input| KeyboardTap {
                     touch: touch.retain(),
-                    start: touch.locationInView(None),
+                    start: crate::touch::in_window(touch),
                     since: touch.timestamp(),
                     input,
                     only_dismisses: typing,
@@ -1025,7 +1025,7 @@ impl EventTarget {
             .borrow()
             .as_ref()
             .is_some_and(|t| t.only_dismisses && std::ptr::eq::<UITouch>(&*t.touch, touch));
-        same && self.still_tap(touch.locationInView(None), touch.timestamp())
+        same && self.still_tap(crate::touch::in_window(touch), touch.timestamp())
     }
 
     /// Whether the touch `tap_start` holds, at `at` (in the window) at

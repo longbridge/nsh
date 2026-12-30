@@ -522,8 +522,8 @@ try app.loadBundle(at: bundledURL)
 #endif
 ```
 
-在 Mac 上运行 `nsh dev App.tsx`。模拟器与 Mac 共享网络，所以 `127.0.0.1` 就能访问服务器；真机则使用 `nsh dev`
-打印的局域网地址（`devices on this network: ws://192.168.1.20:8790/ws`）。每次保存都会就地更新应用，日志显示在 `nsh dev`
+在 Mac 上运行 `nsh dev App.tsx`。模拟器与 Mac 共享网络，所以 `127.0.0.1` 就能访问服务器；真机则使用 `nsh dev --server-only`
+打印的局域网地址，连同其中的令牌（`devices on this network: ws://192.168.1.20:8790/ws?token=…`），同一应用的令牌保持不变。每次保存都会就地更新应用，日志显示在 `nsh dev`
 终端中，错误显示在应用上方。参见[开发服务器与调试](./dev-server-and-debugging.md)。
 
 > [!NOTE]
