@@ -17,7 +17,7 @@ use nsh_base::editor::{
     EditorPosition, EditorSearch, EditorSearchResult, EditorSelection, editor,
 };
 use nsh_core::{
-    AccessibilityValue, MountItem, NodeId, PayloadValue, PointerEvents, Size,
+    AccessibilityValue, MountItem, NodeId, PayloadValue, Point, PointerEvents, Size,
     platform::{Idiom, Os},
     prelude::*,
 };
@@ -5275,6 +5275,75 @@ fn selection_rects_follow_the_clamped_sink() {
     // Back at the top, the sink stays on the last of 20 visible rows
     // while the selection head is still on row 32.
     assert_eq!(value.text_selection_rects[0].origin.y, px(-380.0));
+}
+
+/// The tops the sink was placed at since the last look, in the editor.
+fn watch_sink(app: &mut Headless) -> Arc<Mutex<Vec<f32>>> {
+    let tops = Arc::new(Mutex::new(Vec::new()));
+    let (into, mut sink) = (tops.clone(), None);
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            match item {
+                MountItem::ViewProps { id, props }
+                    if props.accessibility.label.as_deref() == Some("Code") =>
+                {
+                    sink = Some(*id);
+                }
+                MountItem::Frame { id, frame } if Some(*id) == sink => {
+                    into.lock().unwrap().push(frame.origin.y.0);
+                }
+                _ => {}
+            }
+        }
+    });
+    // It is known once its props changed.
+    focus(app);
+    keys(app, &["ctrl+home", "shift+right", "left"]);
+    keys(app, &["down", "down", "down", "down", "down", "down"]);
+    tops
+}
+
+/// A view that moves on every frame of a scroll has AppKit lay out the
+/// whole window again.
+#[test]
+fn the_sink_waits_for_the_end_of_a_scroll() {
+    let text = ["line"; 200].join("\n");
+    let (mut app, _) = start_accessibility(&text);
+    let tops = watch_sink(&mut app);
+    let caret = *tops.lock().unwrap().last().expect("the sink's place");
+    assert_eq!(caret, 120.0, "on the seventh row");
+    tops.lock().unwrap().clear();
+
+    // Ten frames, with the caret in view all the way.
+    app.scroll("id:editor", px(100.0)).unwrap();
+    let expected = [caret - 10.0, caret - 100.0];
+    assert_eq!(*tops.lock().unwrap(), expected, "at its start and its end");
+}
+
+/// A wheel's turn tells no end here, and the caret may move meanwhile.
+#[test]
+fn the_sink_finds_the_caret_again_without_the_end_of_a_scroll() {
+    let text = ["line"; 200].join("\n");
+    let (mut app, _) = start_accessibility(&text);
+    let tops = watch_sink(&mut app);
+    let wheel = |app: &mut Headless| {
+        app.wheel("id:editor", Point::new(px(0.0), px(20.0)))
+            .unwrap();
+    };
+    wheel(&mut app);
+    wheel(&mut app);
+    for _ in 0..200 {
+        if tops.lock().unwrap().last() == Some(&80.0) {
+            break;
+        }
+        app.wait(Duration::from_millis(10)).unwrap();
+    }
+    assert_eq!(tops.lock().unwrap().last(), Some(&80.0), "once it is quiet");
+
+    wheel(&mut app);
+    wheel(&mut app);
+    keys(&mut app, &["down"]);
+    assert_eq!(tops.lock().unwrap().last(), Some(&60.0), "at the new caret");
 }
 
 #[test]

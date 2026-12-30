@@ -1,6 +1,10 @@
 use std::{io::Write, path::PathBuf, time::Instant};
 
-use super::{nesting::Sheets, *};
+use super::{
+    nesting::Sheets,
+    root::{MAX_NODES, MIN_CONTENT},
+    *,
+};
 
 const ICON: &[u8] = include_bytes!("testdata/icon.svg");
 const LOGO: &[u8] = include_bytes!("testdata/logo.svg");
@@ -179,6 +183,114 @@ fn svg_raster_size_percentages() {
         pt(22.0, 13.0)
     );
     assert_eq!(size(&drawing("")).unwrap(), pt(22.0, 13.0));
+}
+
+#[test]
+fn svg_size_from_the_root_alone_is_that_of_the_whole_document() {
+    let is_alone = |text: &str| {
+        let doc = xml(text).unwrap();
+        root_alone(&doc, text, Nesting::of(&doc).unwrap()).is_some()
+    };
+    let ns = r#"xmlns="http://www.w3.org/2000/svg""#;
+    let filler = format!(
+        r##"<path d="M1 2h6v4z"/><!--{}-->"##,
+        "x".repeat(MIN_CONTENT)
+    );
+    let style = "<style>svg{font-size:30px;width:77px;height:9px}</style>";
+    // The prolog, the root's attributes, what is in it before the drawing, and
+    // whether its size comes from the root alone.
+    let cases = [
+        ("", r#"viewBox="0 0 24 24""#, "", true),
+        ("", r#"viewBox="-5,-5, 10 ,20.5""#, "", true),
+        ("", r#"viewBox="0 0 24 24" width="50%""#, "", true),
+        ("", r#"width="1in" height="2.5cm""#, "", true),
+        ("", r#"width="8" viewBox="0 0 32 64""#, "", true),
+        (
+            "",
+            r#"height="8pt" viewBox="0 0 32 64" data-x="a>b""#,
+            "",
+            true,
+        ),
+        ("", r#"viewBox="0 0 24 24" display="none""#, "", true),
+        ("<!-- > --><?a >?>", r#"viewBox="0 0 24 24""#, "text", true),
+        // A stylesheet sets the font size of `em`, but no side.
+        ("", r#"width="9" height="9""#, style, true),
+        ("", r#"width="2em" height="9""#, style, false),
+        ("", r#"width="2ex" viewBox="0 0 32 64""#, style, false),
+        // As large as the drawing.
+        ("", "", "", false),
+        ("", r#"width="50%" height="9""#, "", false),
+        ("", r#"viewBox="0 0 0 24""#, "", false),
+        (
+            "",
+            r#"viewBox="9007199791611905 0 536870912 24""#,
+            "",
+            false,
+        ),
+        ("", r#"viewBox="0 0 24""#, "", false),
+        ("", r#"viewBox="0 0 24 24x" width="9""#, "", false),
+        // Refused, as a whole.
+        ("", r#"width="0" height="9""#, "", true),
+        ("", r#"width="-3" height="9""#, "", true),
+        // What an entity stands for is not in the tag, nor in the root.
+        (
+            r#"<!DOCTYPE svg [<!ENTITY e "24">]>"#,
+            r#"width="&e;" height="9""#,
+            "",
+            false,
+        ),
+        (
+            r#"<!DOCTYPE svg [<!ENTITY e "24">]>"#,
+            r#"width="9" height="9""#,
+            "&e;",
+            false,
+        ),
+        // usvg reads these as if they had no prefix.
+        ("", r#"xlink:width="7" viewBox="0 0 24 24""#, "", false),
+    ];
+    for (prolog, attributes, content, alone) in cases {
+        let text = format!(
+            r#"{prolog}<svg {ns} xmlns:xlink="{XLINK_NS}" {attributes}>{content}{filler}</svg>"#
+        );
+        assert_eq!(is_alone(&text), alone, "{text}");
+        let whole = parse(checked(&text).unwrap(), &text).map(|tree| points(tree.size()));
+        assert_eq!(size(text.as_bytes()), whole, "{text}");
+    }
+    // Sooner converted than another document is parsed.
+    let icon = format!(r#"<svg {ns} viewBox="0 0 24 24"><path d="M1 2h6v4z"/></svg>"#);
+    assert!(!is_alone(&icon));
+    // usvg refuses these: they nest too deep, or are too many with the copies.
+    let deep = format!("<defs>{}{}</defs>", "<g>".repeat(1100), "</g>".repeat(1100));
+    let cycle =
+        r##"<symbol id="a"><use href="#b"/></symbol><symbol id="b"><use href="#a"/></symbol>"##;
+    let copies: String = (1..21)
+        .map(|n| {
+            format!(
+                r##"<g id="g{n}">{}</g>"##,
+                format!(r##"<use href="#g{}"/>"##, n - 1).repeat(2)
+            )
+        })
+        .collect();
+    let copies = format!(r#"<defs><g id="g0"/>{copies}</defs>"#);
+    let many = format!("<defs>{}</defs>", "<g/>".repeat(1_000_001));
+    for content in [&deep, cycle, &copies, &many] {
+        let text = format!(r#"<svg {ns} viewBox="0 0 24 24">{content}{filler}</svg>"#);
+        assert!(
+            matches!(size(text.as_bytes()), Err(Error::Invalid(_))),
+            "{:.200}",
+            text
+        );
+    }
+    // The document, its root, the path and the comment are the others.
+    let few = "<g/>".repeat(MAX_NODES - 4);
+    for (more, alone) in [("", true), ("<g/>", false)] {
+        let text = format!(r#"<svg {ns} viewBox="0 0 24 24">{few}{more}{filler}</svg>"#);
+        assert_eq!(is_alone(&text), alone);
+    }
+    // What is too much to draw has no size either.
+    let text = "x".repeat(MAX_TEXT_CHARS + 1);
+    let doc = format!(r#"<svg {ns} viewBox="0 0 24 24"><text>{text}</text></svg>"#);
+    assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText));
 }
 
 #[test]

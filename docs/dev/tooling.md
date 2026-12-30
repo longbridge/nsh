@@ -1480,7 +1480,8 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
   which Cargo cannot load without nsh's other crates, so its manifest is read as text. `repo_dir` gives two
   repositories two directories: `<host>/<path>` for an `https` address whose host and path are plain names,
   `<name>+<hash of the address>` for any other. A clone whose `origin` is another repository (`is_clone_of`) is made
-  again.
+  again. Every Git command of the CLI starts from `git::command`, without the variables Git sets in a hook: they name
+  the user's repository and come before the directory.
 - `resolve.rs`: a depth-first search over the app's dependencies and each chosen nshm's, one version per package,
   trying the locked version first (unless the command upgrades that package), then the others newest first, and
   backtracking out of dead ends. A locked Git nshm installs by its commit, whatever named it then; the lock's `dir` counts
