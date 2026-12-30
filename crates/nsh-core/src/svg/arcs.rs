@@ -30,8 +30,8 @@ const MANY_LONG: usize = 4 << 10;
 
 /// In data of more bytes than this, the arcs are read before the rest is looked
 /// at, as long as there are no more than so many, and one for so many bytes.
-const LONG: usize = 32 << 10;
-const FEW: usize = 8;
+const LONG: usize = 8 << 10;
+const FEW: usize = 2;
 const APART: usize = 512;
 
 /// The bytes that [`scan`] ends with a whole lot of.
@@ -257,15 +257,16 @@ fn look_at(bytes: &[u8]) -> bool {
     }
     let has_power = has_exponent && has_power(data);
     if !has_power && !has_five_digits(data) {
+        // A negative one makes a small number.
         return bytes.len() > MANY_SHORT
             && adds_up(data)
-            && has_small(data)
+            && (has_exponent || has_zero(data))
             && !has_small_arcs(data, Some(1e4));
     }
     // An exponent of up to 3 is no more than three more digits.
     let is_plain = match has_power {
-        true => !(has_five_digits(data) || has_long_power(data) || has_small(data)),
-        false => !has_eight_digits_or_small(data),
+        true => !has_five_digits_or_other_power(data),
+        false => !(has_exponent || has_eight_digits_or_zero(data)),
     };
     if is_plain {
         return bytes.len() > MANY_LONG && adds_up(data) && !has_small_arcs(data, Some(1e7));
@@ -284,7 +285,7 @@ fn letters(data: Data<'_>) -> (bool, bool) {
         })
     });
     let has_exponent = found & 0x04 != 0;
-    let has_arc = found != 0 && (!has_exponent || find(data.bytes, b'a', 0x20).is_some());
+    let has_arc = found != 0 && (!has_exponent || find::<0x20>(data.bytes, b'a').is_some());
     (has_arc, has_exponent)
 }
 
@@ -296,64 +297,56 @@ fn has_power(data: Data<'_>) -> bool {
         let found = part
             .array_windows::<2>()
             .fold(false, |found, at| found | is_power(at));
-        u8::from(found)
+        // Most data with one has it early.
+        if found {
+            return true;
+        }
+        0
     });
     found != 0
 }
 
-/// Whether there is an exponent of 4 or more.
+/// Whether a number has a zero after the point. Others are 0.1 or more, but for those
+/// with a negative exponent.
 #[inline(always)]
-fn has_long_power(data: Data<'_>) -> bool {
-    // All bits or none, which takes fewer instructions than to compare.
-    let all = |is: bool| u8::from(is).wrapping_neg();
-    let found = scan!(data, 2, |part| {
-        part.array_windows::<3>().fold(0, |found, at| {
-            // 0 for a `-`, and over 6 from the digit 4 on.
-            let first = at[1].wrapping_sub(b'-');
-            let second = all(at[2].wrapping_sub(b'0') < 10);
-            found | (all(at[0] | 0x20 == b'e') & (first.saturating_sub(6) | (second & first)))
-        })
-    });
-    // Nothing is after a single digit at the end.
-    let end = &data.bytes[data.bytes.len().saturating_sub(2)..];
-    found != 0 || end.iter().any(|byte| byte | 0x20 == b'e')
-}
-
-/// Whether a number may be between 0 and 0.1: it has a zero after the point, or a
-/// negative exponent.
-#[inline(always)]
-fn has_small(data: Data<'_>) -> bool {
+fn has_zero(data: Data<'_>) -> bool {
     let found = scan!(data, 1, |part| {
         let found = part
             .array_windows::<2>()
-            .fold(false, |found, at| found | is_small(at));
+            .fold(false, |found, at| found | is_zero(at));
         u8::from(found)
     });
     found != 0
 }
 
 #[inline(always)]
-fn is_small(at: &[u8; 2]) -> bool {
-    ((at[0] == b'.') & (at[1] == b'0')) | ((at[0] | 0x20 == b'e') & (at[1] == b'-'))
-}
-
-/// Whether a number has eight digits before the point, or [`has_small`] is true.
-#[inline(always)]
-fn has_eight_digits_or_small(data: Data<'_>) -> bool {
-    has_small(data) || has_eight_digits(data)
+fn is_zero(at: &[u8; 2]) -> bool {
+    (at[0] == b'.') & (at[1] == b'0')
 }
 
 /// Whether an arc ends at a place and not at a distance, and something may lead
 /// by distances to where it starts.
 #[inline(always)]
 fn adds_up(data: Data<'_>) -> bool {
+    has_distance(data) && find::<0>(data.bytes, b'A').is_some()
+}
+
+/// Whether there is a letter in lower case that is no `z` and no `e`. A few bytes that
+/// are in no path count too.
+#[inline(always)]
+fn has_distance(data: Data<'_>) -> bool {
     let found = scan!(data, 0, |part| {
-        part.iter().fold(0, |found, byte| {
-            let is_distance = (byte.wrapping_sub(b'a') < 25) & (*byte != b'e');
-            found | u8::from(*byte == b'A') | if is_distance { 2 } else { 0 }
-        })
+        // Exclusive or with a `z` makes these 1 to 30, an `e` 31, a `z` 0 and all else
+        // more than 31. One less makes the 0 the largest.
+        let least = part.iter().fold(u8::MAX, |least, byte| {
+            least.min((byte ^ b'z').wrapping_sub(1))
+        });
+        if least < (b'e' ^ b'z') - 1 {
+            return true;
+        }
+        0
     });
-    found == 3
+    found != 0
 }
 
 /// Whether a number has five digits before the point.
@@ -372,11 +365,58 @@ fn has_eight_digits(data: Data<'_>) -> bool {
 /// lengths of the parts, for as many bytes after the first of a number.
 #[inline(always)]
 fn has_digits<const PLACES: usize, const LONG: usize, const SHORT: usize>(data: Data<'_>) -> bool {
+    has_digits_or::<PLACES, LONG, SHORT>(data, |_| false)
+}
+
+/// Whether a number has eight digits before the point, or [`has_zero`] is true.
+#[inline(always)]
+fn has_eight_digits_or_zero(data: Data<'_>) -> bool {
+    #[inline(always)]
+    fn is_other(at: &[u8; 9]) -> bool {
+        is_zero(&[at[0], at[1]])
+    }
+
+    let is_at_end = match data.bytes.last_chunk() {
+        Some(end) => (find_in(end, b'.', 0) << 8) & find_in(end, b'0', 0) != 0,
+        None => data.bytes.array_windows().any(is_zero),
+    };
+    is_at_end || has_digits_or::<9, { 4 * LOT + 8 }, { LOT + 8 }>(data, is_other)
+}
+
+/// Whether a number has five digits before the point, or an exponent that is not a
+/// single digit up to 3, or [`has_zero`] is true.
+#[inline(always)]
+fn has_five_digits_or_other_power(data: Data<'_>) -> bool {
+    #[inline(always)]
+    fn is_other<const PLACES: usize>(at: &[u8; PLACES]) -> bool {
+        let is_short = (at[1].wrapping_sub(b'0') < 4) & (at[2].wrapping_sub(b'0') >= 10);
+        is_zero(&[at[0], at[1]]) | ((at[0] | 0x20 == b'e') & !is_short)
+    }
+
+    let end = &data.bytes[data.bytes.len().saturating_sub(7)..];
+    // An exponent at the very end counts, as nothing tells that it ends there.
+    end.array_windows::<3>().any(is_other)
+        || end.ends_with(b".0")
+        || end.iter().rev().take(2).any(|byte| byte | 0x20 == b'e')
+        || has_digits_or::<6, { 4 * LOT + 5 }, { LOT + 5 }>(data, is_other)
+}
+
+/// [`has_digits`], or whether `is_other` is true for some of the bytes. Those at the
+/// end, of which there are fewer than `PLACES`, are not looked at with it.
+#[inline(always)]
+fn has_digits_or<const PLACES: usize, const LONG: usize, const SHORT: usize>(
+    data: Data<'_>,
+    is_other: impl Fn(&[u8; PLACES]) -> bool,
+) -> bool {
     let found = scan!(data, LONG, SHORT, |part| {
         // Nearly all that has none is told by this, which is faster.
-        let mut most = 0;
+        let (mut most, mut has_other) = (0, false);
         for bytes in part.array_windows::<PLACES>() {
             most = most.max(wholeness(bytes));
+            has_other |= is_other(bytes);
+        }
+        if has_other {
+            return true;
         }
         if most >= OTHER {
             let mut found = false;
@@ -413,13 +453,16 @@ fn wholeness<const PLACES: usize>(bytes: &[u8; PLACES]) -> u8 {
     start.min(all.saturating_sub(b'0' - OTHER))
 }
 
-/// Where the first byte is that is `wanted` with the bits `with`. This is faster
+/// Where the first byte is that is `wanted` with the bits `WITH`. This is faster
 /// than to search for it.
 #[inline(always)]
-pub(super) fn find(data: &[u8], wanted: u8, with: u8) -> Option<usize> {
+pub(super) fn find<const WITH: u8>(data: &[u8], wanted: u8) -> Option<usize> {
     let (near, far) = data.split_at(data.len().min(LOT));
-    let found = find_near(near, wanted, with);
-    found.or_else(|| find_far(far, wanted, with).map(|found| near.len() + found))
+    // A closure would be left as a function of its own.
+    match find_near(near, wanted, WITH) {
+        None => find_far::<WITH>(far, wanted).map(|found| near.len() + found),
+        found => found,
+    }
 }
 
 /// The highest bit of each byte that is `wanted` with the bits `with`. The first one
@@ -449,10 +492,11 @@ fn find_near(data: &[u8], wanted: u8, with: u8) -> Option<usize> {
 
 /// Many bytes at a time, as there may be megabytes.
 #[inline(always)]
-fn find_far(data: &[u8], wanted: u8, with: u8) -> Option<usize> {
+fn find_far<const WITH: u8>(data: &[u8], wanted: u8) -> Option<usize> {
+    // With a 0 for what is wanted, which takes fewer instructions than to compare.
     let holds = |lot: &[u8]| {
-        let found = lot.iter();
-        found.fold(false, |found, byte| found | (byte | with == wanted))
+        let least = lot.iter().map(|byte| (byte | WITH) ^ wanted);
+        least.fold(u8::MAX, u8::min) == 0
     };
     let mut at = 0;
     while let Some(lot) = data[at..].first_chunk::<256>()
@@ -465,7 +509,7 @@ fn find_far(data: &[u8], wanted: u8, with: u8) -> Option<usize> {
     {
         at += lot.len();
     }
-    find_near(&data[at..], wanted, with).map(|found| at + found)
+    find_near(&data[at..], wanted, WITH).map(|found| at + found)
 }
 
 /// Whether there are few arcs (see [`FEW`]), and none has a radius over
@@ -473,7 +517,7 @@ fn find_far(data: &[u8], wanted: u8, with: u8) -> Option<usize> {
 /// from the command before it, if that leads to a place as well.
 fn has_few_small_arcs(data: &[u8]) -> bool {
     let (mut count, mut at) = (0, 0);
-    while let Some(next) = find(&data[at..], b'a', 0x20) {
+    while let Some(next) = find::<0x20>(&data[at..], b'a') {
         at += next;
         let is_relative = data[at] == b'a';
         let mut from = match is_relative {
@@ -536,7 +580,7 @@ fn has_small_arcs(data: Data<'_>, longest: Option<f64>) -> bool {
     // and not at a distance.
     let mut reach = longest.map(|longest| longest * bytes.len() as f64);
     let mut at = 0;
-    while let Some(found) = find(&bytes[at..], b'a', 0x20) {
+    while let Some(found) = find::<0x20>(&bytes[at..], b'a') {
         let is_relative = bytes[at + found] == b'a';
         at += found + 1;
         // One may follow another without a letter.
@@ -1205,7 +1249,7 @@ mod tests {
 
     #[test]
     fn svg_few_arcs_are_counted() {
-        for (count, are_few) in [(0, true), (8, true), (9, false), (20, false)] {
+        for (count, are_few) in [(0, true), (2, true), (3, false), (20, false)] {
             let data = format!("M9 9{}", "L1 1A1 1 0 0 1 9 9".repeat(count));
             assert_eq!(has_few_small_arcs(data.as_bytes()), are_few, "{count}");
         }
@@ -1226,8 +1270,8 @@ mod tests {
                 for letter in *b"aA" {
                     let mut data = vec![b'b'; length];
                     data[at..].fill(letter);
-                    assert_eq!(find(&data, b'a', 0x20), Some(at), "{at} of {length}");
-                    assert_eq!(find(&data[..at], b'a', 0x20), None, "{at} of {length}");
+                    assert_eq!(find::<0x20>(&data, b'a'), Some(at), "{at} of {length}");
+                    assert_eq!(find::<0x20>(&data[..at], b'a'), None, "{at} of {length}");
                 }
             }
         }
@@ -1245,20 +1289,23 @@ mod tests {
                         data[at..at + count].fill(b'0' + (at % 10) as u8);
                         let case = || format!("{count} at {at} of {length} after {before}");
                         let is_whole = before != b'.';
-                        let is_small = before == b'.' && at % 10 == 0 && count >= 1;
+                        let is_zero = before == b'.' && at % 10 == 0 && count >= 1;
                         assert_eq!(
                             look(&data, has_six_digits),
                             is_whole && count >= 6,
                             "{}",
                             case()
                         );
-                        assert_eq!(look(&data, has_small), is_small, "{}", case());
+                        assert_eq!(look(&data, has_zero), is_zero, "{}", case());
                         let is_long = is_whole && count >= 8;
                         assert_eq!(look(&data, has_eight_digits), is_long, "{}", case());
-                        let found = look(&data, has_eight_digits_or_small);
-                        assert_eq!(found, is_long || is_small, "{}", case());
+                        let found = look(&data, has_eight_digits_or_zero);
+                        assert_eq!(found, is_long || is_zero, "{}", case());
                         let found = look(&data, has_five_digits);
-                        assert_eq!(found, is_whole && count >= 5, "{}", case());
+                        let is_five = is_whole && count >= 5;
+                        assert_eq!(found, is_five, "{}", case());
+                        let found = look(&data, has_five_digits_or_other_power);
+                        assert_eq!(found, is_five || is_zero, "{}", case());
                     }
                 }
             }
@@ -1358,25 +1405,51 @@ mod tests {
 
     #[test]
     fn svg_exponents_of_a_path_are_found() {
-        for (data, power, long, small) in [
-            ("a1 1", false, false, false),
-            ("a1e2 1", true, false, false),
-            ("a1e3 1", true, false, false),
-            ("a1E3", true, true, false),
-            ("a1e4 1", true, true, false),
-            ("a1e+1 1", true, true, false),
-            ("a1e12 1", true, true, false),
-            ("a1e-12 1", false, false, true),
-            ("a1E-2", false, false, true),
+        // Whether one is not negative, and whether one is no digit up to 3.
+        for (data, has_one, has_other) in [
+            ("a1 1", false, false),
+            ("a1e2 1", true, false),
+            ("a1e3 1", true, false),
+            ("a1e0-1", true, false),
+            // It may go on after the part that is looked at.
+            ("a1E3", true, true),
+            ("a1e4 1", true, true),
+            ("a1e+1 1", true, true),
+            ("a1e12 1", true, true),
+            ("a1e-12 1", false, true),
+            ("a1E-2", false, true),
         ] {
-            for before in 0..100 {
+            for (before, after) in (0..100).flat_map(|before| (0..12).map(move |at| (before, at))) {
                 let data = " ".repeat(before) + data;
+                let has_exponent = data.contains(['e', 'E']);
+                // A space tells that the exponent ends there.
+                let has_other = has_other && !(data.ends_with("E3") && after > 0);
+                let data = data + &" ".repeat(after);
                 let data = data.as_bytes();
-                let has_exponent = data.contains(&b'e') || data.contains(&b'E');
                 assert_eq!(look(data, letters), (true, has_exponent), "{data:?}");
-                assert_eq!(look(data, has_power), power, "{data:?}");
-                assert_eq!(power && look(data, has_long_power), long, "{data:?}");
-                assert_eq!(look(data, has_small), small, "{data:?}");
+                assert_eq!(look(data, has_power), has_one, "{data:?}");
+                let found = look(data, has_five_digits_or_other_power);
+                assert_eq!(found, has_other, "{data:?}");
+            }
+        }
+    }
+
+    /// Moves by distances may add up to where an arc starts that ends at a place.
+    #[test]
+    fn svg_arcs_after_distances_are_found() {
+        for letter in 0..=u8::MAX {
+            let is_distance = letter.is_ascii_lowercase() && !matches!(letter, b'e' | b'z');
+            for at in 0..100 {
+                let mut data = [b' '; 100];
+                data[at] = letter;
+                let found = look(data, has_distance);
+                // Those are in no path.
+                let is_other = matches!(letter, b'`' | b'{'..=0x7F);
+                assert_eq!(found, is_distance || is_other, "{letter} at {at}");
+                data[99 - at] = b'A';
+                let found = look(data, adds_up);
+                assert!(found || !is_distance || at == 99 - at, "{letter} at {at}");
+                assert!(!found || is_distance || is_other, "{letter} at {at}");
             }
         }
     }

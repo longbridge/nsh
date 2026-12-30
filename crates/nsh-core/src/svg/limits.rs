@@ -105,7 +105,7 @@ fn look_for_namespace(text: &str) -> Option<usize> {
         let end = text.len().min(at + LOT + NAME.len());
         let part = &text.as_bytes()[at..end];
         let mut next = 0;
-        while let Some(found) = find(&part[next..], b'x', 0) {
+        while let Some(found) = find::<0>(&part[next..], b'x') {
             next += found;
             if part[next..].starts_with(NAME.as_bytes()) {
                 return Some(at + next);
@@ -194,20 +194,22 @@ pub(super) fn check_xml(text: &str) -> Result<(), Error> {
 
 /// Where the first `byte` is in `text`.
 fn find_byte(text: &str, byte: u8) -> Option<usize> {
-    find(text.as_bytes(), byte, 0)
+    find::<0>(text.as_bytes(), byte)
 }
 
 /// Whether there may be more than [`SHORT`] bytes from a `<` in `text` to the next
 /// one, or to the end.
 fn has_long_tag(text: &str) -> bool {
     const LOT: usize = 256;
+    const { assert!(SHORT.is_multiple_of(LOT)) };
 
     let is_tag = |byte: &u8| *byte == b'<';
     let mut rest = text.as_bytes();
     while rest.len() > SHORT {
         // The last one there is. Several bytes at a time, as there may be none.
-        let mut parts = rest[1..=SHORT].rchunks(LOT);
-        let part = parts.position(|part| part.iter().fold(false, |found, it| found | is_tag(it)));
+        let (_, parts) = rest[1..=SHORT].as_rchunks::<LOT>();
+        let has_tag = |part: &[u8; LOT]| part.iter().fold(false, |found, it| found | is_tag(it));
+        let part = parts.iter().rev().position(has_tag);
         let end = part.map(|part| 1 + SHORT - LOT * part);
         match end.and_then(|end| rest[..end].iter().rposition(is_tag)) {
             Some(at) if at > 0 => rest = &rest[at..],
