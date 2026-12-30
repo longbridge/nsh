@@ -368,6 +368,8 @@ fn inbox(messages: Signal<Vec<Message>>) -> impl IntoElement {
 
 `ScrollEvent` 包含偏移（`offset`，一个 `Point`；Rust 中同名）、内容尺寸，含缩放（`contentSize`，一个 `Size`；`content_size`）、视口（`size`）以及 `zoomScale`（`zoom_scale`）。其他事件携带偏移：TSX 中为 `{ offset }`，其值是一个 `Point`；Rust 中为 `Point<Points>`。
 
+偏移从内容的起点算起。内容前面有 `contentInset` 时，停在起点的视图偏移是这段留白的负值，用 `scrollTo` 滚到那里也传这个数。
+
 ```tsx tabs
 const atBottom = signal(false);
 
@@ -694,7 +696,7 @@ view().on_press(move || scroller.scroll_to(point(px(0.0), px(0.0)), true))
 
 ### 把视图滚到可见处
 
-每个元素的 ref 都有 `reveal`：它按这次更新的布局，从内到外滚动视图外围的滚动视图，让视图显示出来。`vertical` 决定视图在纵向滚动视图里的位置，`horizontal` 决定在横向滚动视图里的位置：`"start"`（`vertical` 的默认值）、`"center"`、`"end"` 或 `"nearest"`（`horizontal` 的默认值）。`"nearest"` 下已经完整可见或铺满视口的视图不动，否则把它越出的那一边对齐到视口的同一边（比视口长的视图则把另一边对齐到视口的另一边）。`"nearest"` 的视口是滚动视图除去 `contentInset` 后剩下的部分，视图不会停在悬浮于那里的栏后面（Android 和 Web 除外）。`"start"` 和 `"end"` 指物理方向：纵向滚动视图里是上和下，横向滚动视图里是左和右，从左到右和从右到左的布局都一样。每个滚动视图从之前发给它的滚动所到的位置出发（无论平台是否已经回报），停在内容两端（含 `contentInset` 留出的部分）。视图的位置按布局计算，与 `measure()` 一样，因此不计入变换（包括动画），也不计入平台尚未应用的 `zoomTo`。默认带动画，`animated: false` 直接跳到位置。`List` 的行用列表自己的 `scrollToIndex` 滚动。
+每个元素的 ref 都有 `reveal`：它按这次更新的布局，从内到外滚动视图外围的滚动视图，让视图显示出来。`vertical` 决定视图在纵向滚动视图里的位置，`horizontal` 决定在横向滚动视图里的位置：`"start"`（`vertical` 的默认值）、`"center"`、`"end"` 或 `"nearest"`（`horizontal` 的默认值）。`"nearest"` 下已经完整可见或铺满视口的视图不动，否则把它越出的那一边对齐到视口的同一边（比视口长的视图则把另一边对齐到视口的另一边）。`"nearest"` 的视口是滚动视图除去 `contentInset` 后剩下的部分，视图不会停在悬浮于那里的栏后面（Web 除外）。`"start"` 和 `"end"` 指物理方向：纵向滚动视图里是上和下，横向滚动视图里是左和右，从左到右和从右到左的布局都一样。每个滚动视图从之前发给它的滚动所到的位置出发（无论平台是否已经回报），停在内容两端（含 `contentInset` 留出的部分）。视图的位置按布局计算，与 `measure()` 一样，因此不计入变换（包括动画），也不计入平台尚未应用的 `zoomTo`。默认带动画，`animated: false` 直接跳到位置。`List` 的行用列表自己的 `scrollToIndex` 滚动。
 
 ```tsx tabs
 let row!: ViewRef;

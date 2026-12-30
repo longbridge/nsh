@@ -6179,26 +6179,22 @@ mod tests {
             };
             top("Row 0") - top("id:list")
         };
-        // Offsets count from the content, on Android from the room before it.
-        for (os, card, list) in [
-            (Os::MacOs, -80.0, -40.0),
-            (Os::Ios, -80.0, -40.0),
-            (Os::Android, 0.0, 0.0),
-        ] {
+        for os in [Os::MacOs, Os::Ios, Os::Android] {
             let mut app = start(os);
-            // The content starts after the room before it.
-            assert_eq!(offset(&app, "id:card"), px(card), "{os:?}");
-            assert_eq!(offset(&app, "id:list"), px(list), "{os:?}");
+            // The content starts after the room before it, where offsets
+            // count from.
+            assert_eq!(offset(&app, "id:card"), px(-80.0), "{os:?}");
+            assert_eq!(offset(&app, "id:list"), px(-40.0), "{os:?}");
             assert_eq!(first_row(&app), px(40.0), "{os:?}");
             app.scroll("id:card", px(80.0)).unwrap();
-            app.wait_for(&format!("Card at {}", card + 80.0)).unwrap();
+            app.wait_for("Card at 0").unwrap();
             app.scroll("id:card", px(1000.0)).unwrap();
-            app.wait_for(&format!("Card at {}", card + 140.0)).unwrap();
+            app.wait_for("Card at 60").unwrap();
             app.wheel("id:card", point(px(-1000.0), px(0.0))).unwrap();
-            app.wait_for(&format!("Card at {card}")).unwrap();
+            app.wait_for("Card at -80").unwrap();
         }
         // A pull starts at the first offset, and the list goes back to it.
-        for (os, list) in [(Os::Ios, -40.0), (Os::Android, 0.0)] {
+        for os in [Os::Ios, Os::Android] {
             let mut app = start(os);
             app.drag("Row 2", point(px(0.0), px(30.0)), DragOptions::default())
                 .unwrap();
@@ -6206,7 +6202,7 @@ mod tests {
             app.drag("Row 2", point(px(0.0), px(300.0)), DragOptions::default())
                 .unwrap();
             app.wait_for("Refreshes 1").unwrap();
-            app.wait_for(&format!("List at {list}")).unwrap();
+            app.wait_for("List at -40").unwrap();
         }
         // The browser host keeps no such room.
         let mut app = start(Os::Web);
@@ -6247,7 +6243,7 @@ mod tests {
         for (os, small, grown, then) in [
             (Os::MacOs, -40.0, -90.0, 50.0),
             (Os::Ios, -40.0, -90.0, 100.0),
-            (Os::Android, 0.0, 0.0, 140.0),
+            (Os::Android, -40.0, -90.0, 50.0),
         ] {
             let mut config = EngineConfig::new(crate::windowed_root::<UnderHeader>());
             config.environment.os = os;
@@ -6259,20 +6255,20 @@ mod tests {
                 assert_eq!(offset(app, "id:page"), px(y), "{os:?}");
                 assert!(app.shows(&format!("At {told}")), "{os:?}: {told}");
             };
-            // UIKit tells of an offset it moves; elsewhere the next scroll
-            // does.
-            let ios = |moved: f32, last: f32| if os == Os::Ios { moved } else { last };
-            at(&mut app, small, ios(small, 0.0));
+            // The phones tell of an offset the inset moves; elsewhere the
+            // next scroll does.
+            let phone = |moved: f32, last: f32| if os == Os::MacOs { last } else { moved };
+            at(&mut app, small, phone(small, 0.0));
             // A page at its start stays there.
             app.press("Header").unwrap();
-            at(&mut app, grown, ios(grown, 0.0));
+            at(&mut app, grown, phone(grown, 0.0));
             app.press("Header").unwrap();
-            at(&mut app, small, ios(small, 0.0));
+            at(&mut app, small, phone(small, 0.0));
             app.scroll("id:page", px(140.0)).unwrap();
             let scrolled = small + 140.0;
             at(&mut app, scrolled, scrolled);
             app.press("Header").unwrap();
-            at(&mut app, then, scrolled);
+            at(&mut app, then, phone(then, scrolled));
             app.press("Header").unwrap();
             at(&mut app, scrolled, scrolled);
         }
