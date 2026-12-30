@@ -288,6 +288,12 @@ impl Live {
         self.frame.as_ref().map(|t| t.to)
     }
 
+    /// The style a running style transition is heading to, if any.
+    #[doc(hidden)]
+    pub fn style_target(&self) -> Option<&ViewStyle> {
+        self.style.as_ref().map(|t| &*t.to)
+    }
+
     /// Stops a running layout animation (the new frame applies at once).
     pub fn stop_frame(&mut self) {
         self.frame = None;

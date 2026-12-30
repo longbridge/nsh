@@ -8872,6 +8872,185 @@ fn a_components_root_draws_as_any_shader_element() {
     }
 }
 
+#[test]
+fn shader_transition_skips_when_reduce_motion_is_enabled() {
+    for element in [shader_transition, screen_transition] {
+        ROOT_SHADER.set(element);
+        let mut c = core();
+        let root = crate::element::Root::new::<RootShader>(|| ());
+        c.mount_root(&root);
+        let batch = c.commit().unwrap();
+        let [(id, _)] = layers(&batch)[..] else {
+            panic!("expected one shader layer");
+        };
+        let value = ROOT_VALUE.get().unwrap();
+
+        c.set_class_environment(crate::tailwind::ClassEnvironment {
+            reduce_motion: true,
+            ..Default::default()
+        });
+        {
+            let _entered = c.components.runtime.enter();
+            value.set(1);
+        }
+        let runs_reduced = c.commit().is_some_and(|batch| {
+            batch
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::ShaderTransition { id: at, .. } if *at == id))
+        });
+        assert!(!runs_reduced, "reduce_motion should suppress transitions");
+
+        c.set_class_environment(crate::tailwind::ClassEnvironment {
+            reduce_motion: false,
+            ..Default::default()
+        });
+        {
+            let _entered = c.components.runtime.enter();
+            value.set(2);
+        }
+        let runs_normal = c.commit().is_some_and(|batch| {
+            batch.items.iter().any(|item| {
+                matches!(
+                    item,
+                    MountItem::ShaderTransition {
+                        id: at,
+                        reverse: false,
+                        ..
+                    } if *at == id
+                )
+            })
+        });
+        assert!(
+            runs_normal,
+            "transition should resume cleanly once reduce_motion is off"
+        );
+
+        // Changing back while reduce_motion is enabled must not emit a reversal either.
+        c.set_class_environment(crate::tailwind::ClassEnvironment {
+            reduce_motion: true,
+            ..Default::default()
+        });
+        {
+            let _entered = c.components.runtime.enter();
+            value.set(1);
+        }
+        let runs_reversal = c.commit().is_some_and(|batch| {
+            batch
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::ShaderTransition { id: at, .. } if *at == id))
+        });
+        assert!(
+            !runs_reversal,
+            "reduce_motion should suppress transition reversals too"
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReactiveTransitionSignals {
+    value: crate::element::Signal<u64>,
+    duration: crate::element::Signal<std::time::Duration>,
+    fallback: crate::element::Signal<crate::TransitionFallback>,
+}
+
+thread_local! {
+    static REACTIVE_TRANSITION: Cell<Option<ReactiveTransitionSignals>> = const { Cell::new(None) };
+}
+
+#[component]
+fn ReactiveTransitionHost() -> impl IntoElement {
+    let value = signal(0u64);
+    let duration = signal(std::time::Duration::from_millis(120));
+    let fallback = signal(crate::TransitionFallback::Fade);
+    REACTIVE_TRANSITION.set(Some(ReactiveTransitionSignals {
+        value,
+        duration,
+        fallback,
+    }));
+    shader_transition()
+        .value(move || crate::shader::TransitionKey::Number(value.get()))
+        .duration(move || duration.get())
+        .fallback(move || fallback.get())
+}
+
+#[test]
+fn shader_transition_duration_and_fallback_update_reactively() {
+    use std::time::Duration;
+
+    // Static values remain source-compatible alongside reactive bindings.
+    let _static_check = shader_transition()
+        .duration(Duration::from_millis(200))
+        .fallback(crate::TransitionFallback::Fade);
+
+    let mut c = core();
+    let root = crate::element::Root::new::<ReactiveTransitionHost>(|| ());
+    c.mount_root(&root);
+    let batch = c.commit().unwrap();
+    let [(id, _)] = layers(&batch)[..] else {
+        panic!("expected one fallback transition layer");
+    };
+    let ReactiveTransitionSignals {
+        value,
+        duration,
+        fallback,
+    } = REACTIVE_TRANSITION.get().unwrap();
+
+    let transition_duration = |batch: Option<MountBatch>| -> Option<Duration> {
+        batch?.items.into_iter().find_map(|item| match item {
+            MountItem::ShaderTransition {
+                id: at, duration, ..
+            } if at == id => Some(duration),
+            _ => None,
+        })
+    };
+
+    {
+        let _entered = c.components.runtime.enter();
+        value.set(1);
+    }
+    assert_eq!(
+        transition_duration(c.commit()),
+        Some(Duration::from_millis(120))
+    );
+
+    {
+        let _entered = c.components.runtime.enter();
+        duration.set(Duration::from_millis(450));
+        value.set(2);
+    }
+    assert_eq!(
+        transition_duration(c.commit()),
+        Some(Duration::from_millis(450))
+    );
+
+    {
+        let _entered = c.components.runtime.enter();
+        fallback.set(crate::TransitionFallback::Cut);
+        value.set(3);
+    }
+    assert_eq!(transition_duration(c.commit()), None);
+
+    {
+        let _entered = c.components.runtime.enter();
+        fallback.set(crate::TransitionFallback::Fade);
+        duration.set(Duration::ZERO);
+        value.set(4);
+    }
+    assert_eq!(transition_duration(c.commit()), None);
+
+    {
+        let _entered = c.components.runtime.enter();
+        duration.set(Duration::from_millis(300));
+        value.set(5);
+    }
+    assert_eq!(
+        transition_duration(c.commit()),
+        Some(Duration::from_millis(300))
+    );
+}
+
 /// JS makes the host, and gives it a style: in the batch the component is
 /// made in, or in one sent before, where the host stays a view with the
 /// shader inside it.

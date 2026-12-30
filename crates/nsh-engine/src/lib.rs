@@ -1236,6 +1236,21 @@ pub trait MountSink: Send + 'static {
         false
     }
 
+    /// [`Self::decode_icons`] is to be called.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn needs_icons(&self) -> bool {
+        false
+    }
+
+    /// Called on the engine's thread before the batch that shows `icons`
+    /// ([`Core::mounted_icons`]) is submitted, when it shows any: a platform
+    /// that has them decoded now shows them in the batch's frame, and not
+    /// one or more after the text beside them.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn decode_icons(&self, _icons: Vec<nsh_core::image::Request>) {}
+
     /// Include the states views show as parts of a control
     /// ([`nsh_core::MountItem::ProjectStates`]): for a platform that marks
     /// a list's highlighted option itself, as a terminal does.
@@ -6798,6 +6813,15 @@ impl<M: TextEngine> State<M> {
         // Laid out without its texts: the last frame stays.
         if self.stopping() {
             return false;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(batch) = &batch
+            && sink.needs_icons()
+        {
+            let icons = self.core.mounted_icons(batch);
+            if !icons.is_empty() {
+                sink.decode_icons(icons);
+            }
         }
         if sink.needs_content_height() {
             // In the platform's points, as the batch's frames.
