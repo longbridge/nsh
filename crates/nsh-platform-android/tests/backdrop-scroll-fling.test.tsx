@@ -1,89 +1,81 @@
-// Run with --target android (API 31+): stacked backdrop blurs over a scrolling
-// view must not invoke computeScroll during Backdrop.onPreDraw, so a fling
-// keeps the same duration and smooth per-frame steps as without blurs.
-import { expect, open, test } from "nsh/test";
+// Run with --target android (API 31+). Plain blur bars can use pictures.
+// Tinting the first bar forces the overlapping blur to record a render node.
+import { type App, expect, open, test } from "nsh/test";
 
-function parse(text: string) {
-  const map: Record<string, number> = {};
-  for (const part of text.split(" ")) {
-    const [k, v] = part.split(":");
-    if (k && v) map[k] = Number(v);
+async function fling(app: App, seq: number, delta: number, horizontal = false) {
+  await app.drag("id:page", horizontal ? { x: delta, y: 0 } : { x: 0, y: delta });
+  // A slow fling can outlive app.drag. Never reuse the previous result.
+  await app.waitFor(`text:/ seq:${seq}$/`, { timeout: 4000 });
+  const report = app.texts().find((t) => t.endsWith(` seq:${seq}`))!;
+  const values: Record<string, number> = {};
+  for (const field of report.split(" ")) {
+    const [name, value] = field.split(":");
+    values[name!] = Number(value);
   }
-  return map;
+  return values;
 }
 
-async function waitReport(app: Awaited<ReturnType<typeof open>>, seq: number) {
-  const tag = ` seq:${seq}`;
-  for (let i = 0; i < 40; i++) {
-    const text = app.texts().find((t) => t.startsWith("dist:") && t.endsWith(tag));
-    if (text) return parse(text);
-    await app.wait(100);
-  }
-  return {};
-}
-
-test("a fling under stacked backdrop blurs does not jump or speed up", async () => {
-  const app = await open("./BackdropScrollFling.tsx");
-  await app.waitFor("id:page");
-  let seq = 0;
-
-  // Baseline without backdrop blurs.
+async function compareFlings(app: App, horizontal = false) {
   await app.press("id:toggle");
   await app.waitFor("text:blur:off");
-  await app.drag("id:page", { x: 0, y: -120 });
-  const offReport = await waitReport(app, ++seq);
-  await app.drag("id:page", { x: 0, y: 120 });
-  await waitReport(app, ++seq);
+  // A return fling can stop at the edge. Compare each direction with its own run.
+  const forward = await fling(app, 1, -120, horizontal);
+  const back = await fling(app, 2, 120, horizontal);
+  expect(forward.dist).toBeGreaterThan(80);
+  expect(Math.min(forward.events, back.events)).toBeGreaterThan(3);
 
-  // Three consecutive flings under three stacked blurred overlays.
   await app.press("id:toggle");
   await app.waitFor("text:blur:on");
-  const onReports: Record<string, number>[] = [];
-  for (const dy of [-120, 120, -120]) {
-    await app.drag("id:page", { x: 0, y: dy });
-    onReports.push(await waitReport(app, ++seq));
+  let seq = 2;
+  async function check(delta: number) {
+    const baseline = delta < 0 ? forward : back;
+    const r = await fling(app, ++seq, delta, horizontal);
+    // Check progress as well as duration. A single jump can be shorter than
+    // the drag itself, and Android still sends a delayed momentum end.
+    expect(r.dist).toBeGreaterThan(baseline.dist * 0.8);
+    expect(r.events).toBeGreaterThan(Math.max(3, baseline.events * 0.5));
+    expect(r.dur).toBeGreaterThan(baseline.dur * 0.6);
+    expect(r.maxStep).toBeLessThan(Math.min(r.dist * 0.7, baseline.maxStep * 3));
   }
+  await check(-120);
+  await check(120);
+  await app.press("id:tint");
+  await app.waitFor("text:tint:on");
+  await check(-120);
+}
 
-  expect(offReport.dist ?? 0).toBeGreaterThan(80);
-  for (const r of onReports) {
-    expect(r.dist ?? 0).toBeGreaterThan(80);
-    expect(r.maxStep ?? 999).toBeLessThan(120);
-    expect(r.dur ?? 0).toBeGreaterThan((offReport.dur ?? 0) * 0.6);
-  }
-});
-
-test("a zoomed Scroll fling under stacked backdrop blurs does not stall or speed up", async () => {
+test("a vertical fling under stacked blurs keeps moving smoothly", async () => {
   const app = await open("./BackdropScrollFling.tsx");
   await app.waitFor("id:page");
-  let seq = 0;
+  await compareFlings(app);
+});
 
-  // Switch to ZScroll and zoom to 2x.
+test("a horizontal fling under stacked blurs keeps moving smoothly", async () => {
+  const app = await open("./BackdropScrollFling.tsx");
+  await app.press("id:axis");
+  await app.waitFor("text:axis:x");
+  await compareFlings(app, true);
+});
+
+test("a zoomed Scroll keeps flinging under stacked blurs", async () => {
+  const app = await open("./BackdropScrollFling.tsx");
   await app.press("id:zoom");
   await app.waitFor("text:zoom:on");
   await app.press("id:zoom2");
   await app.waitFor("text:scale:2.0");
+  await compareFlings(app);
+});
 
-  // Baseline without backdrop blurs.
-  await app.press("id:toggle");
-  await app.waitFor("text:blur:off");
-  await app.drag("id:page", { x: 0, y: -120 });
-  const offReport = await waitReport(app, ++seq);
-  await app.drag("id:page", { x: 0, y: 120 });
-  await waitReport(app, ++seq);
-
-  // Flings under three stacked blurred overlays must keep flinging smoothly.
-  await app.press("id:toggle");
-  await app.waitFor("text:blur:on");
-  const onReports: Record<string, number>[] = [];
-  for (const dy of [-120, 120]) {
-    await app.drag("id:page", { x: 0, y: dy });
-    onReports.push(await waitReport(app, ++seq));
-  }
-
-  expect(offReport.dist ?? 0).toBeGreaterThan(80);
-  for (const r of onReports) {
-    expect(r.dist ?? 0).toBeGreaterThan(80);
-    expect(r.maxStep ?? 999).toBeLessThan(120);
-    expect(r.dur ?? 0).toBeGreaterThan((offReport.dur ?? 0) * 0.6);
-  }
+test("a native smooth scroll snaps to the next interval under stacked blurs", async () => {
+  const app = await open("./BackdropScrollFling.tsx");
+  await app.press("id:snap");
+  await app.waitFor("text:snap:on");
+  const first = await fling(app, 1, -120);
+  expect(first.events).toBeGreaterThan(3);
+  expect(first.end).toBe(200);
+  await app.press("id:tint");
+  await app.waitFor("text:tint:on");
+  const next = await fling(app, 2, -120);
+  expect(next.events).toBeGreaterThan(3);
+  expect(next.end).toBe(400);
 });

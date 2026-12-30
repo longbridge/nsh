@@ -1,28 +1,32 @@
 import { mount, Scroll, type ScrollRef, signal, Text, View } from "nsh";
 
 // Run via backdrop-scroll-fling.test.tsx (--target android, API 31+):
-// A vertical scroll view covered by stacked blurred overlays reports each fling's
-// travel, event count, max single-step jump, and max events arriving in a single
-// 4 ms burst (multiple computeScroll calls in one VSync frame).
+// Compare the same gesture with and without the blurred bars. Measure until
+// the last movement, excluding Android's delay before onMomentumEnd.
 function App() {
   const blur = signal(true);
+  const tint = signal(false);
   const zoom = signal(false);
+  const horizontal = signal(false);
+  const snap = signal(false);
   const scale = signal("1.0");
   const report = signal("ready");
 
   let scroller: ScrollRef | undefined;
   let seq = 0;
   let dragEndTime = 0;
-  let dragEndY = 0;
-  let lastY = 0;
+  let start = 0;
+  let last = 0;
+  let duration = 0;
+  let events = 0;
   let maxStep = 0;
-  let times: number[] = [];
+  const position = (offset: { x: number; y: number }) => (horizontal() ? offset.x : offset.y);
 
   const rows = Array.from({ length: 30 }, (_, i) => i);
 
   return (
     <View class="flex-1 flex-col bg-white">
-      <View class="flex-row items-center gap-2 px-3 pb-2" style={{ paddingTop: 48 }}>
+      <View class="flex-row flex-wrap items-center gap-2 px-3 pb-2" style={{ paddingTop: 48 }}>
         <View
           testID="toggle"
           onPress={() => {
@@ -54,54 +58,61 @@ function App() {
         >
           <Text testID="scale">{`scale:${scale()}`}</Text>
         </View>
-        <Text testID="report">{report()}</Text>
+        <View testID="axis" onPress={() => horizontal.set(!horizontal())}>
+          <Text>{horizontal() ? "axis:x" : "axis:y"}</Text>
+        </View>
+        <View testID="snap" onPress={() => snap.set(!snap())}>
+          <Text>{snap() ? "snap:on" : "snap:off"}</Text>
+        </View>
+        <View testID="tint" onPress={() => tint.set(!tint())}>
+          <Text>{tint() ? "tint:on" : "tint:off"}</Text>
+        </View>
       </View>
+      <Text testID="report" class="px-3 text-xs" style={{ height: 40 }}>
+        {report()}
+      </Text>
       <View class="relative flex-1 min-h-0">
         <Scroll
           ref={(node) => (scroller = node)}
           testID="page"
           class="flex-1"
+          horizontal={horizontal()}
+          snapToInterval={snap() ? 200 : 0}
           minimumZoomScale={1}
           maximumZoomScale={zoom() ? 3 : 1}
           onScroll={(e) => {
             const s = e.zoomScale.toFixed(1);
             if (s !== scale()) scale.set(s);
-            const y = e.offset.y;
-            if (dragEndTime > 0) {
-              const step = Math.abs(y - lastY);
-              if (step > maxStep) maxStep = step;
-              times.push(Date.now());
-            }
-            lastY = y;
+            const at = position(e.offset);
+            if (!dragEndTime || at === last) return;
+            maxStep = Math.max(maxStep, Math.abs(at - last));
+            events++;
+            duration = Date.now() - dragEndTime;
+            last = at;
           }}
           onScrollDragEnd={(e) => {
             dragEndTime = Date.now();
-            dragEndY = e.offset.y;
-            lastY = e.offset.y;
+            start = last = position(e.offset);
             maxStep = 0;
-            times = [];
+            events = 0;
+            duration = 0;
             report.set("flinging");
           }}
           onMomentumEnd={(e) => {
             if (dragEndTime <= 0) return;
-            const duration = Date.now() - dragEndTime;
-            const distance = Math.round(Math.abs(e.offset.y - dragEndY));
-            let maxBurst = 0;
-            for (let i = 0, j = 0; i < times.length; i++) {
-              while (times[i]! - times[j]! > 4) j++;
-              const count = i - j + 1;
-              if (count > maxBurst) maxBurst = count;
-            }
+            const end = position(e.offset);
+            const distance = Math.round(Math.abs(end - start));
+            maxStep = Math.max(maxStep, Math.abs(end - last));
             report.set(
-              `dist:${distance} dur:${duration} events:${times.length} burst:${maxBurst} maxStep:${Math.round(maxStep)} seq:${++seq}`,
+              `dist:${distance} dur:${duration} events:${events} maxStep:${Math.round(maxStep)} end:${Math.round(end)} seq:${++seq}`,
             );
             dragEndTime = 0;
           }}
         >
-          <View class="gap-3 px-3 pb-6" style={{ paddingTop: 96 }}>
+          <View class="gap-3 px-3 pb-6" style={{ paddingTop: 96, flexDirection: horizontal() ? "row" : "column" }}>
             <Each of={rows} key={(i) => i}>
               {(i) => (
-                <View class="gap-1">
+                <View class="gap-1 shrink-0">
                   <Text class="text-xs">{`Section ${i()}`}</Text>
                   <View
                     class="gap-1 px-4 py-3"
@@ -122,7 +133,12 @@ function App() {
           <View
             testID="bar-low"
             class="absolute inset-x-0 top-0"
-            style={{ height: 80, backdropFilter: "blur(7px)", pointerEvents: "none" }}
+            style={{
+              height: 80,
+              backgroundColor: tint() ? "#ffffff22" : "transparent",
+              backdropFilter: "blur(7px)",
+              pointerEvents: "none",
+            }}
           />
           <View
             testID="bar-high"

@@ -572,11 +572,13 @@ final class ScrollBox extends FrameLayout implements Node {
         return true;
     }
 
-    /** Re-invalidates {@code view} after a backdrop recording skipped its {@code computeScroll()}. */
-    private void flushDeferredScroll(View view) {
+    /** Only recording a render node consumes the invalidation needed for the frame's own draw. */
+    private void flushDeferredScroll(View view, Canvas canvas) {
         if (!deferredScroll) return;
         deferredScroll = false;
-        view.invalidate();
+        // A software picture leaves PFLAG_INVALIDATED set. Invalidating again when only a
+        // descendant changed (which also sets isDirty) would schedule a second traversal.
+        if (canvas.isHardwareAccelerated()) view.invalidate();
     }
 
     /**
@@ -1062,7 +1064,7 @@ final class ScrollBox extends FrameLayout implements Node {
                 super.draw(canvas);
                 drawing = false;
             }
-            flushDeferredScroll(this);
+            flushDeferredScroll(this, canvas);
             frames++;
         }
 
@@ -1197,7 +1199,7 @@ final class ScrollBox extends FrameLayout implements Node {
                 super.draw(canvas);
                 drawing = false;
             }
-            flushDeferredScroll(this);
+            flushDeferredScroll(this, canvas);
             frames++;
         }
 
@@ -2070,7 +2072,7 @@ final class ScrollBox extends FrameLayout implements Node {
         @Override
         protected void dispatchDraw(Canvas canvas) {
             drawFaded(this, canvas, horizontal ? maxX() : maxY(), () -> super.dispatchDraw(canvas));
-            flushDeferredScroll(this);
+            flushDeferredScroll(this, canvas);
         }
 
         @Override
