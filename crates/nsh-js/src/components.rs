@@ -2103,13 +2103,27 @@ impl Renders {
                     );
                 }
                 let mut terminated = None;
-                let (pass, mut next_state, old_children) =
-                    dom::prepare_slot_update(ctx, holder.1, state, &mut terminated)?;
+                // A lone text is written in place, as a reactive child does.
+                let lone_text = dom::lone_text(ctx, holder.1).map(|v| Owned(ctx, v));
+                let (pass, mut next_state, old_children) = if lone_text.is_some() {
+                    (
+                        dom::SlotPass::Untracked,
+                        dom::SLOT_STATE_UNTESTED,
+                        Vec::new(),
+                    )
+                } else {
+                    dom::prepare_slot_update(ctx, holder.1, state, &mut terminated)?
+                };
                 let (new_root, (root_handle, ran)) = reactive::untracked_with(ctx, || {
                     reactive::with_root_under(ctx, self.owner, || {
                         let handle = reactive::owner_handle(ctx);
                         let r = call_render_fn(ctx, f.1, value.1, spread).and_then(|content| {
-                            dom::insert_value_at(ctx, holder.1, content.1, None)
+                            match &lone_text {
+                                Some(text) => {
+                                    dom::update_lone_text(ctx, holder.1, text.1, content.1)
+                                }
+                                None => dom::insert_value_at(ctx, holder.1, content.1, None),
+                            }
                         });
                         (handle, r)
                     })

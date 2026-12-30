@@ -1322,3 +1322,192 @@ mount(() => (
     app_mo.press("id:m-Mix-39").unwrap();
     app_mo.wait_for("text:Hit=Mix-39:0").unwrap();
 }
+
+#[derive(Clone, Copy, PartialEq, Props)]
+struct InlineProbeProps {
+    value: Prop<SharedString>,
+    render_item: Prop<Option<Renderer<SharedString>>>,
+}
+
+#[component]
+fn InlineProbe(props: InlineProbeProps, _cx: Scope<NoEvent>) -> impl IntoElement {
+    text("").child(dynamic(move || {
+        props
+            .render_item
+            .get()
+            .map(|r| r.__render_inline("slot", props.value.get()))
+    }))
+}
+
+#[test]
+fn tsx_data_table_lone_text_updates_in_place_and_transitions_cleanly() {
+    let source = r##"
+import { ErrorBoundary, Text, View, mount, signal } from "nsh";
+import { DataTable } from "nsh/base";
+import { InlineProbe } from "app/probe";
+
+const rev = signal(false);
+const mode = signal<"str" | "num" | "jsx" | "empty" | "boom">("str");
+let cellCalls = 0;
+const baseRows = Array.from({ length: 120 }, (_, r) => ({
+  a: `Str-${r}`,
+  b: `ColB-${r}`,
+}));
+
+function switchMode(next: "str" | "num" | "jsx" | "empty" | "boom") {
+  mode.set(next);
+  rev.update((x) => !x);
+}
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <View testID="flip" onPress={() => rev.update((x) => !x)}>
+      <Text>Flip</Text>
+    </View>
+    <View testID="to-num" onPress={() => switchMode("num")}>
+      <Text>ToNum</Text>
+    </View>
+    <View testID="to-jsx" onPress={() => switchMode("jsx")}>
+      <Text>ToJsx</Text>
+    </View>
+    <View testID="to-empty" onPress={() => switchMode("empty")}>
+      <Text>ToEmpty</Text>
+    </View>
+    <View testID="to-str" onPress={() => switchMode("str")}>
+      <Text>ToStr</Text>
+    </View>
+    <View testID="to-boom" onPress={() => switchMode("boom")}>
+      <Text>ToBoom</Text>
+    </View>
+    <ErrorBoundary fallback={(err) => <Text>{`Caught:${err.message}`}</Text>}>
+      <InlineProbe
+        value={`${mode()}:${(rev() ? baseRows[119] : baseRows[0]).a}`}
+        renderItem={(v) => {
+          const [m, label] = v.split(":");
+          if (m === "str") return `Inline:${label}`;
+          if (m === "num") return 42;
+          if (m === "jsx") return <Text>{`InlineJsx:${label}`}</Text>;
+          if (m === "empty") return null;
+          throw new Error("lone-text-boom");
+        }}
+      />
+      <DataTable
+        testID="table"
+        style={{ width: 420, height: 180 }}
+        rowHeight={40}
+        rowHeader={false}
+        columns={[
+          { key: "a", title: "A", width: 200 },
+          { key: "b", title: "B", width: 200 },
+        ]}
+        data={(rev() ? [...baseRows].reverse() : baseRows).map((r) => ({
+          ...r,
+          m: mode(),
+        }))}
+        renderCell={(c) => {
+          cellCalls += 1;
+          const m = mode();
+          if (m === "str") return c.text;
+          if (m === "num") return c.row * 10 + c.column;
+          if (m === "jsx") {
+            return (
+              <View class="px-1">
+                <Text>{`jsx:${c.text}:${cellCalls > 20}`}</Text>
+              </View>
+            );
+          }
+          if (m === "empty") return null;
+          throw new Error("lone-text-boom");
+        }}
+      />
+    </ErrorBoundary>
+  </View>
+));
+"##;
+
+    static NEXT_PROBE: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "nsh-dt-lone-text-{}-{}",
+        std::process::id(),
+        NEXT_PROBE.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("App.tsx");
+    std::fs::write(&entry, source).unwrap();
+    let mut probe_reg = nsh_core::element::Registry::ui_set("app/probe");
+    probe_reg.register::<InlineProbe>();
+    let ui_sets = vec![nsh_base::registry(), probe_reg];
+    let bundle = compile_tsx(&entry, &ui_sets).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let viewport = Size::new(px(500.0), px(400.0));
+    let mut config = EngineConfig {
+        ui_sets,
+        viewport,
+        ..EngineConfig::new(bundle)
+    };
+    config.environment.window = viewport;
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+
+    app.wait_for("text:Inline:Str-0").unwrap();
+
+    let seen: Arc<Mutex<Vec<MountItem>>> = Arc::default();
+    let into = seen.clone();
+    app.observe(move |_, batch| into.lock().unwrap().extend(batch.items.iter().cloned()));
+
+    // Render #2 (first update!) and Render #3+ must update lone text nodes in
+    // place with zero Create / Delete / Insert / Remove items.
+    for expected in [119, 0, 119] {
+        app.press("id:flip").unwrap();
+        app.wait_for(&format!("text:Inline:Str-{expected}"))
+            .unwrap();
+    }
+    app.press("id:to-num").unwrap();
+    app.wait_for("text:42").unwrap();
+    app.press("id:to-str").unwrap();
+    app.wait_for("text:Inline:Str-119").unwrap();
+
+    let items = std::mem::take(&mut *seen.lock().unwrap());
+    let structural: Vec<_> = items
+        .iter()
+        .filter(|i| {
+            matches!(
+                i,
+                MountItem::Create { .. }
+                    | MountItem::Delete { .. }
+                    | MountItem::Insert { .. }
+                    | MountItem::Remove { .. }
+            )
+        })
+        .collect();
+    assert!(
+        structural.is_empty(),
+        "in-place lone text updates emitted structural items: {:?}",
+        &structural[..structural.len().min(10)]
+    );
+
+    // Transition lone text -> JSX -> null -> lone text -> throw inside ErrorBoundary.
+    // (`switchMode` flips `rev`, so `rev` goes true -> false -> true -> false -> true.)
+    app.press("id:to-jsx").unwrap();
+    app.wait_for("text:InlineJsx:Str-0").unwrap();
+    app.wait_for("text:jsx:Str-0:true").unwrap();
+    app.press("id:flip").unwrap();
+    app.wait_for("text:InlineJsx:Str-119").unwrap();
+    app.wait_for("text:jsx:Str-119:true").unwrap();
+
+    app.press("id:to-empty").unwrap();
+    app.settle();
+    assert!(!app.screen().shows("text:InlineJsx:Str-119"));
+    assert!(!app.screen().shows("text:jsx:Str-119:true"));
+
+    app.press("id:to-str").unwrap();
+    app.wait_for("text:Inline:Str-119").unwrap();
+    app.press("id:flip").unwrap();
+    app.wait_for("text:Inline:Str-0").unwrap();
+
+    app.press("id:to-boom").unwrap();
+    app.wait_for("text:Caught:lone-text-boom").unwrap();
+    assert!(!app.screen().shows("text:Inline:Str-0"));
+}

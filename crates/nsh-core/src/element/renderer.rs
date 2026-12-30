@@ -442,10 +442,36 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
     /// Hidden while `nsh-base`'s DataTable is its only user.
     #[doc(hidden)]
     pub fn render_into<E: Element>(
-        mut el: E,
+        el: E,
         place: impl Fn() -> Option<(Self, SharedString, T, u64)> + 'static,
     ) -> E {
-        let place = crate::element::computed(place);
+        Self::mount_render_into(el, crate::element::computed(place))
+    }
+
+    /// [`Renderer::render_into`] whose bound closure inspects the previous
+    /// placement and may keep it in place ([`RenderKeep::Keep`]) while a
+    /// spare slot sits temporarily out of view, without storing a second
+    /// copy of the placement per cell. Hidden while `nsh-base`'s DataTable
+    /// is its only user.
+    #[doc(hidden)]
+    pub fn render_into_kept<E: Element>(
+        el: E,
+        place: impl Fn(Option<&(Self, SharedString, T, u64)>) -> RenderKeep<Self, T> + 'static,
+    ) -> E {
+        let place = crate::element::reactive::computed_keep(move |prev| {
+            match place(prev.and_then(Option::as_ref)) {
+                RenderKeep::Show(render, key, value, rev) => Some(Some((render, key, value, rev))),
+                RenderKeep::Keep => None,
+                RenderKeep::Clear => Some(None),
+            }
+        });
+        Self::mount_render_into(el, place)
+    }
+
+    fn mount_render_into<E: Element>(
+        mut el: E,
+        place: super::Memo<Option<(Self, SharedString, T, u64)>>,
+    ) -> E {
         let set = Rc::new(move |attrs: &mut Attrs| {
             let at = place.with(|place| {
                 let (renderer, key, value, rev) = place.as_ref()?;
@@ -489,6 +515,18 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
         el.node().children.push(content.0);
         el
     }
+}
+
+/// What a [`Renderer::render_into_kept`] placement does on an update.
+#[doc(hidden)]
+pub enum RenderKeep<R, T> {
+    /// Render `(renderer, key, value, rev)`.
+    Show(R, SharedString, T, u64),
+    /// Keep the previously rendered content in place without re-rendering
+    /// or tearing down its JS holder.
+    Keep,
+    /// Clear the rendered content.
+    Clear,
 }
 
 /// A renderer in a prop's data (a field of an object a prop holds, as a

@@ -26,17 +26,18 @@ A cell is drawn by its column's `renderCell`, else the table's, else shown as na
 follows the recycled slot's current column (`layout_rev`) with one boolean memo whose `when` picks `cell_content`'s
 custom or native path (keeping the mounted branch across off-window `def == None` gaps); tables with no renderer
 anywhere skip it. Native cells get no renderer holder, render key or `CustomCells` registration, and never call
-JavaScript. Each custom cell view has one stable render key (`cell:<n>`), and `KeptCell` holds its last render only
-for the single spare row or scrolling column slot immediately past the active window (`Slots::is_spare`), dropping it
-as soon as `rowCount`, `columns`, the viewport, or the effective `renderCell` changes (each decoded JS `Renderer`
-carries a monotonic generation so switching `renderCell` invalidates kept slots) so `Unrender` frees excess views.
-Hidden row and cell slots of custom-cell tables set `visibility: hidden` (`s.invisible()`) and
-`accessibility_elements_hidden` (matching `Core::set_spare`) so spare slots keep their cached layout frames while
-assistive trees skip them, without adding `ViewProps` to native-text tables. When a recycled
-slot claims a new row or column, JS disposes the previous render's reactive root, recycles bounded (`<= 64`-node)
-unreferenced stateless plain subtrees in the holder in place from Render #3 onward (`nsh-js` `Renders::render`,
-`dom::RecyclePool`), and leaves non-plain or oversized cells on the untracked path. A column's
-renderer comes from column data
+JavaScript. Each custom cell view has one stable render key (`cell:<n>`), and `Renderer::render_into_kept`
+(`computed_keep`) keeps its previous placement in place inside the memo's existing `Rc` only for the single spare row
+or scrolling column slot immediately past the active window (`Slots::is_spare`, without an extra per-cell `KeptCell`
+copy), dropping it as soon as `rowCount`, `columns`, the viewport, or the effective `renderCell` changes (each decoded
+JS `Renderer` carries a monotonic generation so switching `renderCell` invalidates kept slots) so `Unrender` frees
+excess views. Hidden row and cell slots of custom-cell tables set `visibility: hidden` (`s.invisible()`), which
+preserves cached layout frames and hides spare subtrees from assistive technologies across all platform backends and
+headless `Screen::accessibility` without extra per-row or per-cell `accessibility_elements_hidden` effects or
+`ViewProps`. When a recycled slot claims a new row or column, JS disposes the previous render's reactive root, updates a
+lone raw text child in place (`dom::update_lone_text`), recycles bounded (`<= 64`-node) unreferenced stateless plain
+subtrees in the holder in place from Render #3 onward (`nsh-js` `Renders::render`, `dom::RecyclePool`), and leaves
+non-plain or oversized cells on the untracked path. A column's renderer comes from column data
 (`Renderer`'s `JsValue`, nsh-core's `Kind::JsData`): JS calls it again for each value, as a prop's function. A
 `columns` value decoded again holds new renderers, so its custom cells render again.
 `tests/base/data_table.rs`, `crates/nsh-testing/tests/testing/data_table_reuse.rs` and

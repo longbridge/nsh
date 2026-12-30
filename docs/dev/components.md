@@ -226,7 +226,9 @@ design and its reasons: `reactive-components.md`.
     the app's function in a root of its own under the component's owner (so context reaches it), inserts what it
     returns into a holder view (`componentRender`: the prop, U+001F, the key) and, on first render, inserts the holder
     into the host; this applies to every `Option<Renderer<T>>` render prop (`$render`), not only `DataTable`. Render #1
-    stays untracked for zero first-mount overhead; slots whose previous render consisted of `1..=64` plain views alone
+    stays untracked for zero first-mount overhead; a holder whose only child is a raw text node writes a new string,
+    number or `BigInt` return value directly in place (`dom::lone_text`, `dom::update_lone_text`) without detaching the
+    node or running a slot pass; slots whose previous render consisted of `1..=64` plain views alone
     (`dom::MAX_SLOT_NODES`) arm prop tracking on Render #2 and recycle unreferenced stateless plain views (`View`,
     `Text`), raw text nodes and intact static templates in place from Render #3 onward (`dom::RecyclePool`, persistent
     O(1) queues), while slots with non-plain views (event/touch handlers, `hover:` / `group` / `peer` / `transition-*`

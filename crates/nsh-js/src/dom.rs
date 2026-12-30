@@ -6254,6 +6254,52 @@ fn insert_value(
     result
 }
 
+/// The text node that is all `parent` shows, if it is one (owned).
+pub(crate) fn lone_text(cx: *mut JsContext, parent: JsValue) -> Option<JsValue> {
+    let p = node_ptr(cx, parent);
+    // SAFETY: live node data; the child's object is dup'ed.
+    unsafe {
+        let child = p.as_ref()?.first_child;
+        let only = !child.is_null() && (*child).text && (*child).next_sibling.is_null();
+        if !only {
+            return None;
+        }
+        if (*child).recycle_flags & (FLAG_TRACKS | FLAG_HAS_META | FLAG_ADOPTED) != 0 {
+            purge_node_subtree_meta(dom(cx), child);
+        }
+        Some(qjs::JS_DupValue(cx, (*child).object))
+    }
+}
+
+/// Shows `value` in `parent` in place of its [`lone_text`] `node`, which
+/// takes the new text if `value` is one.
+pub(crate) fn update_lone_text(
+    cx: *mut JsContext,
+    parent: JsValue,
+    node: JsValue,
+    value: JsValue,
+) -> Result<(), JsValue> {
+    // SAFETY: inline tag checks on borrowed `value`.
+    let tag = unsafe { qjs::JS_VALUE_GET_TAG(value) };
+    let is_primitive_text =
+        unsafe { qjs::JS_IsString(value) || qjs::JS_IsNumber(value) || tag == qjs::JS_TAG_BIG_INT };
+    let pp = node_ptr(cx, parent);
+    let p = node_ptr(cx, node);
+    // SAFETY: `p` and `pp` are live `NodeData` pointers when non-null.
+    let still_child = !p.is_null() && !pp.is_null() && unsafe { (*p).parent_ptr == pp };
+    if is_primitive_text && still_child && unsafe { (*p).text } {
+        let Some(text) = to_string(cx, value) else {
+            return Err(qjs::JS_EXCEPTION);
+        };
+        let id = unsafe { (*p).id };
+        return dom(cx).push(cx, Op::SetText { id, text });
+    }
+    if still_child {
+        remove_child(cx, parent, node)?;
+    }
+    insert_value_at(cx, parent, value, None)
+}
+
 /// A render effect of an insert running `run` with `data` (borrowed:
 /// the parent, the marker, the value and the [`ShownData`] of the nodes shown).
 fn insert_effect(
