@@ -2,7 +2,8 @@
 //! laid out: a plain row and one that scrolls sideways, laid out left to
 //! right, right to left (its first items are furthest right) or the way the
 //! app is, and a list laid out right to left. A row that turns around as it
-//! shows goes the other way from then on. The order is AppKit's, read from
+//! shows goes the other way from then on. The right-to-left list scrolls each
+//! item that gets the focus into view. The order is AppKit's, read from
 //! the window's first responder in a real `AppView`, Tab sent as AppKit sends
 //! the key.
 //!
@@ -84,7 +85,9 @@ fn Page() -> impl IntoElement {
                 .horizontal()
                 .estimated_item_size(px(60.0))
                 .direction(LayoutDirection::Rtl)
-                .w(px(300.0))
+                .test_id("M")
+                // Less than its three items: Tab scrolls it.
+                .w(px(150.0))
                 .h(px(28.0)),
         )
         // Lists that are not mirrored: `G` has two rows of two, `H` scrolls
@@ -236,6 +239,32 @@ pub(super) fn run() {
         x("T1") > x("T3") && x("U1") > x("U3")
     });
     let turned = orders();
+
+    // Its third item is past the list's left edge.
+    let place = |id| {
+        let view = find(&root, id).unwrap();
+        let rect = view.convertRect_toView(view.bounds(), None);
+        (rect.origin.x, rect.origin.x + rect.size.width)
+    };
+    assert!(window.makeFirstResponder(Some(&find(&root, "M1").unwrap())));
+    for id in ["M2", "M3"] {
+        tab(&window, false);
+        assert_eq!(focused(&window).as_deref(), Some(id));
+        let shows = || {
+            let ((left, right), (start, end)) = (place(id), place("M"));
+            left >= start - 0.5 && right <= end + 0.5
+        };
+        // In long turns: a locked Mac gives an animation few frames, and none
+        // in turns of a few milliseconds.
+        let shown = (0..20).any(|_| {
+            pump(250);
+            shows()
+        });
+        assert!(shown, "the list never showed {id} whole");
+        // Where it comes to rest, not on its way past.
+        pump(500);
+        assert!(shows(), "{id} rests out of view");
+    }
     window.close();
 
     // The same both times: the first item comes first either way.

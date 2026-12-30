@@ -1778,6 +1778,8 @@ public class NshView extends FrameLayout {
         getViewTreeObserver().removeOnTouchModeChangeListener(keyboardFocus);
         // While the window's observer is still the view's.
         cancelUnfocusedReport();
+        // The keyboard may go while the view is out: back in, it would still wait for it to come.
+        mounter.keyboardMotionEnds(this);
         watchFold(false);
         super.onDetachedFromWindow();
         keys.focusLost();

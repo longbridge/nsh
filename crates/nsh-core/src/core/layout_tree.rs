@@ -1308,6 +1308,36 @@ impl<C> LayoutTree<C> {
         &self.dirty_boundaries
     }
 
+    /// The waiting boundary around `node` whose layout reaches it: no node
+    /// between the two has a layout cached, which would answer in its place,
+    /// and none is `fixed`, which the root lays out.
+    fn laid_out_by(&self, node: NodeId) -> Option<NodeId> {
+        let mut n = &self.nodes[key(node)];
+        while let Some(parent) = n.parent.get() {
+            let around = &self.nodes[key(parent)];
+            if !around.queued && !around.cache.is_empty() || n.style.position == Position::Fixed {
+                return None;
+            }
+            if around.queued {
+                return Some(parent);
+            }
+            n = around;
+        }
+        None
+    }
+
+    /// Whether `node` is inside `around`.
+    fn is_inside(&self, node: NodeId, around: NodeId) -> bool {
+        let mut at = self.nodes[key(node)].parent.get();
+        while let Some(node) = at {
+            if node == around {
+                return true;
+            }
+            at = self.nodes[key(node)].parent.get();
+        }
+        false
+    }
+
     /// Lays out the boundaries a change inside made dirty, each with what
     /// its parent gave it last time; one whose parent-visible output stands
     /// ([`boundary_output_stands`]: size, baselines, margins, and any
@@ -1324,6 +1354,9 @@ impl<C> LayoutTree<C> {
         if self.dirty_boundaries.is_empty() {
             return relaid;
         }
+        // Boundaries that those inside them dirtied, each inside the one
+        // before it, and those that one around them is going to lay out.
+        let (mut dirtied, mut covered) = (Vec::new(), Vec::new());
         let mut view = View {
             tree: self,
             measure,
@@ -1331,7 +1364,37 @@ impl<C> LayoutTree<C> {
             nest: 0,
             flexed: None,
         };
-        while let Some(node) = view.tree.dirty_boundaries.pop() {
+        loop {
+            // The last one queued, but one that was dirtied from inside only
+            // once the next is not in it as well: that could dirty it again.
+            let next = view.tree.dirty_boundaries.last();
+            let node = match dirtied.last() {
+                Some(&around) if !next.is_some_and(|&n| view.tree.is_inside(n, around)) => {
+                    dirtied.pop()
+                }
+                _ => view.tree.dirty_boundaries.pop(),
+            };
+            let Some(node) = node else {
+                if covered.is_empty() {
+                    break;
+                }
+                view.tree.dirty_boundaries.append(&mut covered);
+                continue;
+            };
+            // Laid out now, it would be again in the box the one around it
+            // then gives it. After that one, its cache answers. One around
+            // it that was only dirtied from inside gives it the same box.
+            if view.tree.nodes[key(node)].last.is_some()
+                && let Some(around) = view.tree.laid_out_by(node)
+                && !dirtied.contains(&around)
+            {
+                if view.tree.is_boundary(node) {
+                    covered.push(node);
+                } else {
+                    view.tree.nodes[key(node)].queued = false;
+                }
+                continue;
+            }
             let n = &mut view.tree.nodes[key(node)];
             n.queued = false;
             // Hidden since, with what is around it, by a layout after the
@@ -1365,7 +1428,10 @@ impl<C> LayoutTree<C> {
                 }
                 relaid.extend(view.tree.nodes[key(node)].tag);
             } else if let Some(parent) = parent {
+                let waiting = view.tree.dirty_boundaries.len();
                 view.tree.mark_dirty(parent);
+                // At most one, unless it waits already.
+                dirtied.extend(view.tree.dirty_boundaries.drain(waiting..));
             }
         }
         relaid
@@ -1624,9 +1690,90 @@ impl<C> LayoutTree<C> {
         Some(restyled)
     }
 
-    /// Whether the box of `node` has percentages of the width around it.
-    pub(crate) fn reads_width(&self, node: NodeId) -> bool {
-        self.nodes[key(node)].reads_parent.width
+    /// What laying out `node`, a view in a line of text, asks of it.
+    #[inline]
+    pub(crate) fn inline_box(&self, node: NodeId) -> InlineBox<'_> {
+        let n = &self.nodes[key(node)];
+        let margined = if n.holder {
+            &self.nodes[key(self.laid_out(node))]
+        } else {
+            n
+        };
+        InlineBox {
+            style: &n.style,
+            has_margin: margined.style.margin != Rect::zero(),
+            reads_width: n.reads_parent.width,
+        }
+    }
+
+    /// The margin of the box of `node`, a view in a line of text, in that
+    /// text's content `width`: on whole device pixels (`ratio` of them per
+    /// point), so that what its line keeps for it is where it is placed. An
+    /// `auto` one is none, as an `inline-block`'s.
+    pub(crate) fn inline_margin(
+        &self,
+        node: NodeId,
+        width: Option<f32>,
+        ratio: Size<f32>,
+    ) -> InlineMargin {
+        let shown = self.laid_out(node);
+        let inside = shown != node;
+        if self.displays_none(node) || self.displays_none(shown) {
+            return InlineMargin {
+                kept: Rect::zero(),
+                laid_x: 0.0,
+                inside,
+            };
+        }
+        let style = &self.nodes[key(shown)].style;
+        let margin = style.margin.resolve_or_zero(width, |_, _| 0.0);
+        let laid_x = margin.horizontal_axis_sum();
+        if let Some(grid) = self.grid() {
+            let kept = terminal_layout::inline_margin(grid, style, width);
+            return InlineMargin {
+                kept,
+                // Only that of the root itself is taken in points.
+                laid_x: if inside {
+                    kept.horizontal_axis_sum()
+                } else {
+                    laid_x
+                },
+                inside,
+            };
+        }
+        // Both sides together are rounded once: two half pixels take one.
+        let sides = |before: f32, after: f32, ratio: f32| {
+            let first = super::text_measure::round(before, ratio);
+            (
+                first,
+                super::text_measure::round(before + after, ratio) - first,
+            )
+        };
+        let (left, right) = sides(margin.left, margin.right, ratio.width);
+        let (top, bottom) = sides(margin.top, margin.bottom, ratio.height);
+        InlineMargin {
+            kept: Rect {
+                left,
+                right,
+                top,
+                bottom,
+            },
+            laid_x,
+            inside,
+        }
+    }
+
+    /// Keeps `margin` ([`Self::inline_margin`]) as that of `node`'s last
+    /// layout, in place of what laying it out as a root made of it: a holder
+    /// is then as large as the view it shows, without that one's margins.
+    #[inline(never)]
+    pub(crate) fn set_inline_margin(&mut self, node: NodeId, margin: InlineMargin) {
+        let mut layout = *self.unrounded_layout(node);
+        layout.margin = margin.kept;
+        if margin.inside {
+            layout.size = self.unrounded_layout(self.laid_out(node)).size;
+        }
+        self.set_unrounded(node, layout);
     }
 
     /// Whether the maximum width of the box of `node` is a percentage that
@@ -1709,6 +1856,29 @@ impl<C> LayoutTree<C> {
         n.measured = None;
         n.cache.clear_measures();
     }
+}
+
+/// The margins of a view in a line of text ([`LayoutTree::inline_margin`]).
+#[derive(Clone, Copy)]
+pub(crate) struct InlineMargin {
+    /// What its line keeps for them.
+    pub(crate) kept: Rect<f32>,
+    /// What laying it out takes of its width for them: not on whole pixels,
+    /// nor on Cells.
+    pub(crate) laid_x: f32,
+    /// They are of the view a holder shows, whose box is laid out around
+    /// them.
+    pub(crate) inside: bool,
+}
+
+/// A view in a line of text ([`LayoutTree::inline_box`]).
+pub(crate) struct InlineBox<'a> {
+    pub(crate) style: &'a Style,
+    /// Its box sets a margin. One that sets none has a zero one in its
+    /// layout too.
+    pub(crate) has_margin: bool,
+    /// It has percentages of the width around it.
+    pub(crate) reads_width: bool,
 }
 
 /// A node that is laid out with another style than its own, which is kept
@@ -2560,19 +2730,22 @@ where
     }
 
     /// [`Self::nest`] while `node` is laid out, `around` being what it is
-    /// while its parent is.
-    fn nest_in(&self, node: NodeId, around: u8) -> u8 {
+    /// while its parent is: asked only where it counts.
+    fn nest_in(&self, node: NodeId, around: impl FnOnce() -> u8) -> u8 {
         let style = &self.node(node).style;
+        if is_length(style.size.width.into_raw()) {
+            return 0;
+        }
         let (around, hugs) = match self.tree.layout_parent(node) {
             Some(parent) => {
                 let parent = &self.node(parent).style;
                 // Laid out as if nothing was around it.
-                let around = if fixed(style, parent) { 0 } else { around };
+                let around = if fixed(style, parent) { 0 } else { around() };
                 (around, hugs(style, parent))
             }
-            None => (around, false),
+            None => (around(), false),
         };
-        if around == 0 && !hugs || is_length(style.size.width.into_raw()) {
+        if around == 0 && !hugs {
             return 0;
         }
         (around.max(1) + u8::from(self.widths_in(node).own())).min(WIDTHS_IN + 2)
@@ -2581,7 +2754,9 @@ where
     /// [`Self::nest`] while the parent of `node` is laid out.
     fn nest_around(&self, node: NodeId) -> u8 {
         let parent = self.tree.layout_parent(node);
-        parent.map_or(0, |parent| self.nest_in(parent, self.nest_around(parent)))
+        parent.map_or(0, |parent| {
+            self.nest_in(parent, || self.nest_around(parent))
+        })
     }
 
     /// The part of [`Self::nest`] that `node`'s layouts are cached by: it
@@ -2808,7 +2983,7 @@ where
                 };
             }
             let around = view.nest;
-            view.nest = view.nest_in(node, around);
+            view.nest = view.nest_in(node, || around);
             let display = view.node(node).style.display;
             let has_children = !view.node(node).children.is_empty();
             let mut output = match (display, has_children) {
@@ -4192,6 +4367,157 @@ mod tests {
         for &(_, cell) in &cells {
             let size = tree.unrounded_layout(cell).size;
             assert_eq!((size.width, size.height), (20.0, 20.0));
+        }
+    }
+
+    /// A list that grows with the rows in it changed: each row is laid out
+    /// once, whichever of them changed first.
+    #[test]
+    fn a_boundary_inside_another_is_laid_out_once_in_either_order() {
+        let placed = |bottom: LengthPercentageAuto, height: f32| Style {
+            display: Display::Flex,
+            position: taffy::Position::Absolute,
+            inset: Rect {
+                left: LengthPercentageAuto::length(0.0),
+                right: LengthPercentageAuto::length(0.0),
+                top: LengthPercentageAuto::length(0.0),
+                bottom,
+            },
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(height),
+            },
+            ..Style::DEFAULT
+        };
+        let auto = LengthPercentageAuto::auto();
+        let measure = |_: LayoutInput, _, _: Option<&mut ()>, _: &Style, _| {
+            LayoutOutput::from_outer_size(Size {
+                width: 10.0,
+                height: 10.0,
+            })
+        };
+        let computed = |rows_first: bool| {
+            let mut tree = LayoutTree::<()>::with_capacity(0);
+            let root = tree.new_leaf(Style {
+                size: Size {
+                    width: Dimension::length(100.0),
+                    height: Dimension::length(100.0),
+                },
+                ..Style::DEFAULT
+            });
+            let around = tree.new_leaf(placed(auto, 100.0));
+            tree.insert_child_at_index(root, 0, around);
+            let list = tree.new_leaf(placed(auto, 100.0));
+            tree.insert_child_at_index(around, 0, list);
+            let (mut rows, mut texts) = (Vec::new(), Vec::new());
+            for at in 0..4 {
+                let row = tree.new_leaf(placed(auto, 20.0));
+                tree.insert_child_at_index(list, at, row);
+                let text = tree.new_leaf(Style::DEFAULT);
+                tree.insert_child_at_index(row, 0, text);
+                rows.push(row);
+                texts.push(text);
+            }
+            let space = Size {
+                width: AvailableSpace::Definite(100.0),
+                height: AvailableSpace::Definite(100.0),
+            };
+            tree.compute_layout_with_measure(root, space, measure);
+            if rows_first {
+                texts.iter().for_each(|&text| tree.mark_dirty(text));
+            }
+            // Wider, so that each row is given another box.
+            let mut wider = placed(auto, 100.0);
+            wider.inset.right = auto;
+            wider.size.width = Dimension::length(200.0);
+            tree.set_style(list, wider);
+            if !rows_first {
+                texts.iter().for_each(|&text| tree.mark_dirty(text));
+            }
+            assert_eq!(tree.dirty_boundaries().len(), 5);
+            let before = tree.computed;
+            tree.relayout_boundaries(measure);
+            let widths: Vec<f32> = rows
+                .iter()
+                .map(|&row| tree.unrounded_layout(row).size.width)
+                .collect();
+            assert_eq!(widths, [200.0; 4]);
+            tree.computed - before
+        };
+        // What is around the list, the list, and four for each row and its
+        // text. Four more if the rows were laid out before the list as well.
+        assert_eq!([computed(true), computed(false)], [18; 2]);
+    }
+
+    /// Cells whose texts grow out of them, in rows as tall as their cells:
+    /// the list around them is laid out once for all of them. When it
+    /// changed as well it is the first or the last to wait, and as the last
+    /// it is laid out before the cells, whose rows still answer from their
+    /// caches, and again after them.
+    #[test]
+    fn a_boundary_that_several_inside_it_dirty_is_laid_out_once() {
+        let sized = |width: f32, height: f32| Style {
+            display: Display::Flex,
+            position: taffy::Position::Relative,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(width),
+                height: Dimension::length(height),
+            },
+            ..Style::DEFAULT
+        };
+        let measure = |input: LayoutInput, _, _: Option<&mut ()>, _: &Style, _| {
+            LayoutOutput::from_outer_size(input.known_dimensions.map(|known| known.unwrap_or(10.0)))
+        };
+        let computed = |rows: usize, list_first: Option<bool>| {
+            let mut tree = LayoutTree::<()>::with_capacity(0);
+            let root = tree.new_leaf(sized(100.0, 100.0));
+            let list = tree.new_leaf(Style {
+                flex_direction: FlexDirection::Column,
+                ..sized(100.0, 100.0)
+            });
+            tree.insert_child_at_index(root, 0, list);
+            let mut texts = Vec::new();
+            for at in 0..rows {
+                let row = tree.new_leaf(Style {
+                    display: Display::Flex,
+                    position: taffy::Position::Relative,
+                    ..Style::DEFAULT
+                });
+                tree.insert_child_at_index(list, at, row);
+                let cell = tree.new_leaf(sized(20.0, 10.0));
+                tree.insert_child_at_index(row, 0, cell);
+                let text = tree.new_leaf(sized(10.0, 10.0));
+                tree.insert_child_at_index(cell, 0, text);
+                texts.push(text);
+            }
+            let space = Size {
+                width: AvailableSpace::Definite(100.0),
+                height: AvailableSpace::Definite(100.0),
+            };
+            tree.compute_layout_with_measure(root, space, measure);
+            if list_first == Some(true) {
+                tree.mark_dirty(list);
+            }
+            for &text in &texts {
+                tree.set_style(text, sized(40.0, 10.0));
+            }
+            if list_first == Some(false) {
+                tree.mark_dirty(list);
+            }
+            let waiting = rows + usize::from(list_first.is_some());
+            assert_eq!(tree.dirty_boundaries().len(), waiting);
+            let before = tree.computed;
+            tree.relayout_boundaries(measure);
+            for &text in &texts {
+                assert_eq!(tree.unrounded_layout(text).size.width, 40.0);
+            }
+            tree.computed - before
+        };
+        for rows in [1, 4, 12] {
+            let once = 7 * rows as u64 + 1;
+            let counts = [None, Some(true), Some(false)].map(|list| computed(rows, list));
+            assert_eq!(counts, [once, once, once + 1]);
         }
     }
 

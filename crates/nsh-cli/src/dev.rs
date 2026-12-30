@@ -372,6 +372,9 @@ impl DevSession {
         }
         self.watch_imports(&mut watcher, &mut imported_dirs)?;
         let mut changes = Changes::default();
+        if rust.as_ref().is_some_and(|app| app.edited_in_build()) {
+            changes.rust(Instant::now());
+        }
         loop {
             if ui::stop_requested() || stop()? {
                 return Ok(());

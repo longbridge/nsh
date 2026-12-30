@@ -530,6 +530,18 @@ impl Paced {
         self.seen.errors.lock().unwrap().clone()
     }
 
+    /// The core's work counts as of now, with any batches queued meanwhile
+    /// collected so the test's view of the app stays current.
+    fn work_counts(&mut self) -> nsh_core::WorkCounts {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.engine.control().work_counts(move |counts| {
+            let _ = tx.send(counts);
+        });
+        let _ = self.turn();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the core's work counts")
+    }
+
     /// Rows `first..=last` are what text views show.
     fn shows(&self, first: u32, last: u32) -> bool {
         (first..=last).all(|i| self.texts.values().any(|t| *t == format!("row {i}")))
@@ -1797,6 +1809,196 @@ mount(App);
     assert_eq!(last_text(&after_noop, "bumps:").as_deref(), Some("bumps:1"));
     assert_eq!(last_text(&after_noop, "sizes:"), None);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A reactive JS `<List>` opened at its end by `initialScrollAtEnd`, with
+/// variable 240–600 pt multi-view rows and the default 50 pt estimate:
+/// coalesced scroll reports on non-frame turns scroll into unmeasured tall
+/// rows without binding a burst or making many cells, and the children of
+/// cells in the urgent span ahead materialize in the scroll turn instead of
+/// waiting for the viewport or a display frame.
+#[test]
+fn reactive_list_fling_materializes_urgent_children_and_bounds_unmeasured_binds() {
+    const APP: &str = r#"
+import { mount } from "nsh";
+import { list, element, prop, append, insert } from "nsh:rt";
+
+function rowHeight(i) {
+  const m = i % 3;
+  return m === 0 ? 240 : m === 1 ? 480 : 600;
+}
+function makeRow(i) {
+  const h = rowHeight(i);
+  const row = element("view");
+  prop(row, "style", { width: "100%", height: h, flexDirection: "column", flexShrink: 0 });
+  for (let k = 0; k < 24; k++) {
+    const t = element("text");
+    prop(t, "style", { width: "100%", height: h / 24, fontSize: 10 });
+    insert(t, "row " + i + "." + k);
+    append(row, t);
+  }
+  return row;
+}
+const items = Array.from({ length: 100 }, (_, i) => i);
+mount(() => {
+  const root = element("view");
+  prop(root, "style", { width: "100%", height: "100%", flexDirection: "column" });
+  const l = list({
+    each: items,
+    initialScrollAtEnd: true,
+    testID: "list",
+    style: { flex: 1, width: "100%" },
+    children: (item, index) => {
+      const slot = element("view");
+      prop(slot, "style", { width: "100%", flexDirection: "column" });
+      insert(slot, () => makeRow(index()));
+      return slot;
+    },
+  });
+  append(root, l);
+  return root;
+});
+"#;
+    let (mut cfg, dir) = config(APP);
+    cfg.viewport = Size::new(px(800.0), px(800.0));
+    cfg.content_culling = true;
+    let mut paced = Paced::start_with(cfg, dir);
+    paced.settle(|_, _| {});
+    let list = paced.list.expect("the list's scroll view");
+
+    let scroll_y = |start: f32, items: &[MountItem]| {
+        let mut y = start;
+        for item in items {
+            match item {
+                MountItem::ScrollBy { id, dy, .. } if *id == list => y += dy.0,
+                MountItem::Command {
+                    id,
+                    command: nsh_core::Command::ScrollTo { y: to, .. },
+                } if *id == list => y = to.0,
+                _ => {}
+            }
+        }
+        y
+    };
+    // Phase 1: fling upward from the end through unmeasured tall rows in
+    // coalesced non-frame turns, checking the bind burst and cell count stay
+    // bounded.
+    let mut y = scroll_y(0.0, &paced.items);
+    assert!(y > 1.0, "initialScrollAtEnd opened at the end: {y}");
+    let mut turns = 0usize;
+    let mut max_bound = 0usize;
+    while y > 1.0 {
+        turns += 1;
+        assert!(turns < 120, "the fling never reached the start: y={y}");
+        let before = paced.work_counts();
+        let step = 600.0f32.min(y);
+        for k in 1..=4 {
+            paced.scroll_to(y - step * k as f32 / 4.0);
+        }
+        let items_before = paced.items.len();
+        paced.turn();
+        let after = paced.work_counts();
+        let bound = after.list_binds.saturating_sub(before.list_binds) as usize;
+        max_bound = max_bound.max(bound);
+        assert!(
+            bound <= 12,
+            "turn {turns} at y={y}: bound {bound} cells in one coalesced non-frame turn (max {max_bound})"
+        );
+        y = scroll_y(y - step, &paced.items[items_before..]).max(0.0);
+    }
+    assert!(max_bound > 0, "the fling bound rows as it scrolled up");
+    let cells_created = paced
+        .items
+        .iter()
+        .filter(|item| matches!(item, MountItem::Insert { parent, .. } if *parent == list))
+        .count();
+    assert!(
+        cells_created <= 32,
+        "{cells_created} cells created over the fling"
+    );
+    assert_eq!(paced.errors(), Vec::<String>::new());
+
+    // Phase 2: fresh list with known 400 pt 120-view rows settled away from
+    // the ends at offset 1550 (viewport [1550, 2350], symmetric overscan
+    // [750, 3150] = rows 1..=7, so rows 8 and 9 have never been bound). Turn 1
+    // scrolls to 1800 (+250), binding row 8 ([3200, 3600]) whose 120 views
+    // leave off-screen views waiting in `pace.waiting` while row 9 stays
+    // unbound. Turn 2 then delivers five coalesced +120 reports on a non-frame
+    // turn (1800 -> 2400, +600 pt lead): the urgent span [2400, 4000] binds
+    // row 9 ([3600, 4000]), while one-step sight [2400, 3800] materializes row
+    // 9's top half (texts 0..60, strictly below the viewport [2400, 3200])
+    // immediately and leaves the tail past `PACE_AFTER + PACE_VIEWS`
+    // (text 119 at [3996.7, 4000]) paced.
+    const URGENT_APP: &str = r#"
+import { mount } from "nsh";
+import { list, element, prop, append, insert } from "nsh:rt";
+
+function makeRow(i) {
+  const row = element("view");
+  prop(row, "style", { width: "100%", height: 400, flexDirection: "column", flexShrink: 0 });
+  for (let k = 0; k < 120; k++) {
+    const t = element("text");
+    prop(t, "style", { width: "100%", height: 400 / 120, fontSize: 5 });
+    insert(t, "row " + i + "." + k);
+    append(row, t);
+  }
+  return row;
+}
+const items = Array.from({ length: 40 }, (_, i) => i);
+mount(() => {
+  const root = element("view");
+  prop(root, "style", { width: "100%", height: "100%", flexDirection: "column" });
+  const l = list({
+    each: items,
+    estimatedItemSize: 400,
+    testID: "list",
+    style: { flex: 1, width: "100%" },
+    children: (item, index) => {
+      const slot = element("view");
+      prop(slot, "style", { width: "100%", flexDirection: "column" });
+      insert(slot, () => makeRow(index()));
+      return slot;
+    },
+  });
+  append(root, l);
+  return root;
+});
+"#;
+    let (mut cfg2, dir2) = config(URGENT_APP);
+    cfg2.viewport = Size::new(px(800.0), px(800.0));
+    cfg2.content_culling = true;
+    let mut urgent = Paced::start_with(cfg2, dir2);
+    urgent.settle(|_, _| {});
+    urgent.scroll_to(1550.0);
+    urgent.turn();
+    urgent.settle(|_, _| {});
+    // Start the fling to 1800 so row 8's off-screen views wait in `pace.waiting`.
+    urgent.scroll_to(1800.0);
+    urgent.turn();
+    assert!(
+        urgent.texts.values().all(|t| !t.starts_with("row 9.")),
+        "row 9 should not be bound before the coalesced fling turn"
+    );
+    // Five coalesced +120 reports on a non-frame turn (1800 -> 2400): urgent
+    // span reaches 2400 + 800 + 800 = 4000, binding row 9 ([3600, 4000]);
+    // one-step sight reaches 2400 + 800 + 600 = 3800, materializing its top
+    // half (0..60) at once while leaving its tail past one-step sight paced.
+    for k in 1..=5 {
+        urgent.scroll_to(1800.0 + 120.0 * k as f32);
+    }
+    urgent.turn();
+    for k in 0..60 {
+        let label = format!("row 9.{k}");
+        assert!(
+            urgent.texts.values().any(|t| *t == label),
+            "{label} was not materialized in the non-frame scroll turn though it overlaps one-step sight [2400, 3800]"
+        );
+    }
+    assert!(
+        urgent.texts.values().all(|t| t != "row 9.119"),
+        "row 9.119 (y ~3997..4000) is past one-step sight [2400, 3800] and should remain paced"
+    );
+    assert_eq!(urgent.errors(), Vec::<String>::new());
 }
 
 /// UIKit, Android and browsers tell only of offsets that change. An animated
