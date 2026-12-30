@@ -1002,6 +1002,10 @@ nsh-platform-tui = { version = "0.6", default-features = false }
   `loadBundle` / `loadAssetBundle` / `run`, so the first frame finds them.
 - **The container owns decoration and touches.** Background, borders, corner radius, shadows, opacity, transforms and
   `overflow: "hidden"` apply to the container NSH draws. Your view fills it and receives the touches that land inside.
+- **Android native components** clip their view to the element's bounds like any Android child. `Canvas.drawColor`
+  therefore fills only the component. Set `overflow: "visible"` (`.overflow_visible()`) on the element to let the view
+  draw past its box, for the view's own shadow or glow. `overflow: "hidden"` clips the view to the element's rounded
+  corners.
 - **Capabilities do not apply.** A registered component is the host app's own code; the
   [capabilities](./sandbox-and-capabilities.md) an app declares do not restrict what it does. If you embed apps you
   do not trust, only register components that are safe for them to use.

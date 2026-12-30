@@ -595,7 +595,8 @@ impl ElementRef {
     /// Focuses an input (showing the keyboard), or gives a view that takes
     /// presses the keyboard focus where Tab stops at it (macOS, the web),
     /// as Tab does: `focus:` styles, `on_focus`. A view `focusable(false)`,
-    /// disabled or hidden stays unfocused.
+    /// disabled or hidden stays unfocused. On iOS and Android a web view
+    /// gives its page the hardware keyboard.
     pub fn focus(&self) {
         self.send(Command::Focus);
     }
