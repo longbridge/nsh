@@ -547,23 +547,38 @@ pub(crate) fn is_kept(data: &Path, path: &Path, moved: bool) -> bool {
             })
             .collect()
     }
-    let real = |path: &Path| {
-        let link = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
-        match (path.parent(), path.file_name()) {
-            (Some(parent), Some(name)) if link => resolved(parent).map(|p| p.join(name)),
-            _ => resolved(path),
-        }
-    };
     if !data.is_absolute() {
         return false;
     }
     // Nothing can be written through what the disk does not resolve: its text
     // is enough.
+    let there = std::fs::symlink_metadata(path).ok();
+    let link = there.as_ref().is_some_and(|meta| meta.is_symlink());
+    // Only a directory holds others; one put where nothing is does when the
+    // data directory is still to be made.
+    let moved = moved
+        && match &there {
+            Some(meta) => meta.is_dir(),
+            None => std::fs::metadata(data).is_err(),
+        };
+    let real = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if link => resolved(parent).map(|p| p.join(name)),
+        _ => resolved(path),
+    };
+    let path = folded(&real.unwrap_or_else(|_| lexical(path)));
+    let updates = data.join(UPDATES);
+    let linked = std::fs::symlink_metadata(&updates).is_ok_and(|meta| meta.is_symlink());
+    // Most writes end here. The data directory is resolved anew for the
+    // others: a link may have taken its place since.
+    if !moved && !linked && !path.contains(&UPDATES.to_uppercase()) {
+        return false;
+    }
     let data = resolved(data).unwrap_or_else(|_| lexical(data));
-    let path = real(path).unwrap_or_else(|_| lexical(path));
-    let kept = folded(&data.join(UPDATES));
-    let path = folded(&path);
-    path.starts_with(&kept) || (moved && kept.starts_with(&path))
+    let within = |kept: PathBuf| {
+        let kept = folded(&kept);
+        path.starts_with(&kept) || (moved && kept.starts_with(&path))
+    };
+    within(data.join(UPDATES)) || (linked && resolved(&updates).is_ok_and(within))
 }
 
 /// The error of a write into [`UPDATES`], until [`Grant::error`] names it.
@@ -1409,19 +1424,20 @@ impl Grant {
     /// A target outside the root keeps the path as written, so cap-std
     /// still refuses it.
     fn open(&self, follow: bool) -> std::io::Result<(cap_std::fs::Dir, PathBuf)> {
-        self.open_resolving(follow, true)
+        self.open_resolving(follow, true, false)
     }
 
     /// [`open`], leaving a dangling last link for operations such as
     /// `mkdir` that must meet the link itself rather than create its target.
     fn open_without_dangling(&self, follow: bool) -> std::io::Result<(cap_std::fs::Dir, PathBuf)> {
-        self.open_resolving(follow, false)
+        self.open_resolving(follow, false, false)
     }
 
     fn open_resolving(
         &self,
         follow: bool,
         follow_dangling: bool,
+        moved: bool,
     ) -> std::io::Result<(cap_std::fs::Dir, PathBuf)> {
         let mut failed = None;
         for (root, relative) in &self.within {
@@ -1437,7 +1453,7 @@ impl Grant {
                     } else {
                         through_links_without_dangling(root, relative, follow)
                     }?;
-                    self.refuse_kept(&root.join(&relative), false)?;
+                    self.refuse_kept(&root.join(&relative), moved)?;
                     return Ok((dir, relative));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1452,7 +1468,7 @@ impl Grant {
         let Some((root, relative)) = self.within.first().filter(|_| self.write) else {
             return Err(std::io::ErrorKind::NotFound.into());
         };
-        self.refuse_kept(&root.join(relative), false)?;
+        self.refuse_kept(&root.join(relative), moved)?;
         std::fs::create_dir_all(root)?;
         Ok((confined::open_root(root)?, relative.clone()))
     }
@@ -1470,11 +1486,7 @@ impl Grant {
     /// [`Grant::open`] for an entry to move, or to put one in place of: not a
     /// directory that holds what the app is kept from either.
     fn open_moved(&self) -> std::io::Result<(cap_std::fs::Dir, PathBuf)> {
-        let opened = self.open(false)?;
-        for (root, relative) in &self.within {
-            self.refuse_kept(&root.join(relative), true)?;
-        }
-        Ok(opened)
+        self.open_resolving(false, true, true)
     }
 
     /// I/O error `error` of `syscall` as Node's: the message names the
@@ -2152,7 +2164,7 @@ pub(crate) mod confined {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn extreme_times_are_told_without_a_panic() {
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -2180,7 +2192,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn writable_system(root: &std::path::Path) -> crate::element::System {
+    pub(crate) fn writable_system(root: &std::path::Path) -> crate::element::System {
         use std::sync::Arc;
 
         use crate::{
@@ -2221,6 +2233,46 @@ mod tests {
         super::grant(sys, path.to_str().unwrap(), true)?
             .mkdir(recursive, None)
             .await
+    }
+
+    /// By the names a disk may take for it, there or not yet; a directory above
+    /// it only when that is moved.
+    #[test]
+    fn the_directory_of_updates_is_known_by_its_other_names() {
+        let temp = std::env::temp_dir().join(format!("nsh-kept-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let data = temp.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let kept = |name: &str, moved| super::is_kept(&data, &data.join(name), moved);
+        for there in [false, true] {
+            if there {
+                std::fs::create_dir(data.join("updates")).unwrap();
+            }
+            for name in ["updates", "updates/a", "Updates/a", "UPDATES"] {
+                assert!(kept(name, false), "{name}");
+            }
+            #[cfg(windows)]
+            for name in [
+                "updates.",
+                "updates ",
+                "Updates. ./a",
+                "updates:stream",
+                "updates::$INDEX_ALLOCATION",
+            ] {
+                assert!(kept(name, false), "{name}");
+            }
+            for name in ["updates-2", "my/updates", "a"] {
+                assert!(!kept(name, false) && !kept(name, true), "{name}");
+            }
+            assert!(!super::is_kept(&data, &data, false));
+            assert!(super::is_kept(&data, &data, true));
+            assert!(super::is_kept(&data, &temp, true));
+        }
+        // Before there is a data directory, one put in its place holds it.
+        std::fs::remove_dir_all(&data).unwrap();
+        assert!(super::is_kept(&data, &data, true));
+        assert!(!super::is_kept(&data, &temp.join("other"), true));
+        let _ = std::fs::remove_dir_all(&temp);
     }
 
     /// Whatever name leads there, and by moving a directory above it neither;
@@ -2290,6 +2342,39 @@ mod tests {
                 .map(drop)
         }))
         .unwrap();
+
+        // As the directory's `cwd`, a program would write there.
+        let access = |name: &str| {
+            sys.access
+                .authorize_file_with_paths(&data.join(name), &data, &sys.paths, true)
+        };
+        assert!(matches!(
+            access("updates/assets"),
+            Err(crate::access::FileRefusal::NotGranted(_))
+        ));
+        assert!(access("updates-2").is_ok());
+
+        // Wherever a link in its place, or in the data directory's, leads.
+        let elsewhere = root.join("elsewhere");
+        std::fs::rename(&updates, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &updates).unwrap();
+        refused(run(Box::pin(
+            of("updates/assets/a.txt", true).write(b"b".to_vec()),
+        )));
+        refused(run(Box::pin(
+            of("../elsewhere/assets/a.txt", true).write(b"b".to_vec()),
+        )));
+        std::fs::remove_file(&updates).unwrap();
+        std::fs::rename(&elsewhere, &updates).unwrap();
+        let moved = root.join("moved");
+        std::fs::rename(&data, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &data).unwrap();
+        for name in ["updates/assets/a.txt", "../moved/updates/assets/a.txt"] {
+            refused(run(Box::pin(of(name, true).write(b"b".to_vec()))));
+        }
+        std::fs::remove_file(&data).unwrap();
+        std::fs::rename(&moved, &data).unwrap();
+        assert_eq!(std::fs::read(updates.join("assets/a.txt")).unwrap(), b"a");
 
         // Nor make the directory where there is none yet.
         std::fs::remove_dir_all(&updates).unwrap();

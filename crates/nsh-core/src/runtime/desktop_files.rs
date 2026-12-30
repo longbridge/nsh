@@ -413,3 +413,26 @@ impl SaveFileOptions {
         Ok(dialog)
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    /// Nor a directory that holds them; what is beside them goes to the trash.
+    #[test]
+    fn installed_updates_are_not_trashed() {
+        let temp = std::env::temp_dir().join(format!("nsh-trash-updates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(temp.join("data/updates")).unwrap();
+        std::fs::write(temp.join("data/updates/current"), "").unwrap();
+        std::fs::write(temp.join("data/mine"), "").unwrap();
+        let root = std::fs::canonicalize(&temp).unwrap();
+        let mut sys = crate::runtime::fs::tests::writable_system(&root);
+        sys.data_dir = Some(root.join("data"));
+        let removable = |name: &str| super::removable(&sys, root.join(name).to_str().unwrap());
+        for name in ["data/updates/current", "data/updates", "data"] {
+            let error = removable(name).unwrap_err();
+            assert_eq!(error.code(), Some("ERR_ACCESS_DENIED"), "{name}");
+        }
+        assert!(removable("data/mine").is_ok());
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+}
