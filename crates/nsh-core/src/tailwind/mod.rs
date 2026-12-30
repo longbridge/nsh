@@ -22,6 +22,8 @@
 //! by `nsh.json` `"tailwind"`, compiled into the bundle as
 //! `nsh:tailwind-theme` and pushed as a root prop at startup.
 
+pub(crate) use self::utilities::rem_lengths;
+
 pub(crate) mod palette;
 mod theme;
 mod utilities;
@@ -34,7 +36,7 @@ pub use self::theme::{Theme, ThemeError};
 pub(crate) use self::utilities::{Decl, Len, Part, PropDecl};
 use self::{theme::ClassTokens, utilities::Parts};
 use crate::{
-    geometry::{Points, Size},
+    geometry::{Points, REM_SIZE, Size},
     props::PointerEvents,
     style::{Color, EllipsizeMode, PropertyValue, Style, TextShadow},
 };
@@ -146,6 +148,10 @@ pub mod deps {
     /// The width of an ancestor `@container` (`@md:`, `@max-[480px]:`),
     /// known after layout: the core resolves them again when it changes.
     pub const CONTAINER: u16 = 16384;
+    /// The base font size: a Rust style's or a state style's lengths in
+    /// `rem`, multiplied when they are applied. (A class string's are when
+    /// it is parsed.)
+    pub const REM: u16 = 32768;
 }
 
 /// CSS's `ch` where no font is known ([`ClassList::apply`]): half a `rem`,
@@ -902,6 +908,7 @@ impl ClassList {
                     rule.important,
                     current,
                     ch,
+                    theme.rem_scale,
                     style,
                     props,
                     parts.as_mut(),
@@ -973,6 +980,7 @@ impl ClassList {
                             rule.important,
                             current,
                             ch,
+                            theme.rem_scale,
                             style,
                             props,
                             parts.as_mut(),
@@ -1170,22 +1178,30 @@ impl Tailwind {
     /// stay.
     pub fn set_theme(&mut self, mut theme: Theme) {
         theme.share_tokens(&self.theme);
+        theme.rem_scale = self.theme.rem_scale;
         self.theme = theme;
         self.cache.clear();
         self.token_cache.entries.clear();
     }
 
-    /// Takes design tokens `theme`. Returns which classes
+    /// Takes design tokens `theme` and the base font size `rem`. Returns which classes
     /// to resolve again: none ([`None`]) when the tokens did not change,
     /// those that name tokens ([`deps::THEME`]) when only their values
-    /// did, else all (`u16::MAX`: unknown classes may name new ones).
-    pub(crate) fn set_tokens(&mut self, theme: &crate::element::Tokens) -> Option<u16> {
+    /// did, else all (`u16::MAX`: unknown classes may name new ones, and
+    /// another base font size changes every step).
+    pub(crate) fn set_tokens(
+        &mut self,
+        theme: &crate::element::Tokens,
+        rem: Points,
+    ) -> Option<u16> {
         let tokens = ClassTokens::new(theme);
         let current = self.theme.tokens();
-        if *current == tokens {
+        let rem_scale = rem.0 / REM_SIZE.0;
+        let resized = rem_scale != self.theme.rem_scale;
+        if *current == tokens && !resized {
             return None;
         }
-        let changed = if current.same_names(&tokens) {
+        let changed = if !resized && current.same_names(&tokens) {
             self.cache.retain(|_, list| list.deps & deps::THEME == 0);
             self.token_cache.retain_token_independent();
             deps::THEME
@@ -1194,6 +1210,7 @@ impl Tailwind {
             self.token_cache.entries.clear();
             u16::MAX
         };
+        self.theme.rem_scale = rem_scale;
         self.theme.replace_tokens(Arc::new(tokens));
         Some(changed)
     }

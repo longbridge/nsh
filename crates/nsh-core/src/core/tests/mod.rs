@@ -4126,6 +4126,8 @@ mod drag_escape;
 
 mod ui_scale;
 
+mod base_font_size;
+
 // Structural variants share positions without changing immediate restyling.
 mod positional_regressions;
 

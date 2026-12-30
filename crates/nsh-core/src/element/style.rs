@@ -428,6 +428,8 @@ pub(crate) enum Declaration {
     /// width's solid style).
     Default(StyleKey, PropertyValue),
     Color(StyleKey, AdaptiveColor),
+    /// A length in `rem`.
+    Rem(StyleKey, Bits),
     /// Tailwind's `text-*` size and line height.
     TextPreset(&'static str),
     /// Tailwind's `shadow-*` (`"none"` removes it).
@@ -545,6 +547,10 @@ impl Declaration {
     fn lower(&self, out: &mut Vec<Decl>) {
         let part = |out: &mut Vec<Decl>, p: Part| out.push(Decl::Part(p));
         match self {
+            Declaration::Value(
+                StyleKey::LineHeight,
+                PropertyValue::LineHeight(LineHeight::Rems(n)),
+            ) => Declaration::Rem(StyleKey::LineHeight, Bits(*n)).lower(out),
             Declaration::Value(key, value) => {
                 out.push(Decl::Set(*key, value.clone()));
                 // As the classes': a width's color is `currentColor` unless
@@ -577,10 +583,16 @@ impl Declaration {
                     [color_value(*key, c.light), color_value(*key, c.dark)],
                 )
             }),
+            Declaration::Rem(key, n) => {
+                if let Ok(value) = key.length_value(Rems(n.0).into()) {
+                    out.push(Decl::Rem(*key, n.0, value));
+                }
+            }
             Declaration::TextPreset(name) => {
                 if let Some(&(size, line)) = PRESETS.text.get(*name) {
-                    out.push(Decl::Set(
+                    out.push(Decl::Rem(
                         StyleKey::FontSize,
+                        size / REM_SIZE.0,
                         PropertyValue::FontSize(Some(px(size)), None),
                     ));
                     // As `text-lg`'s: a line height set anywhere wins.
@@ -1091,8 +1103,26 @@ impl StyleRefinement {
 
     pub(crate) fn lengths(&mut self, keys: &[StyleKey], length: impl Into<Length>) {
         let length = length.into();
+        if let Length::Definite(DefiniteLength::Absolute(AbsoluteLength::Rems(n))) = length {
+            // In points when it is applied: it follows the base font size.
+            for key in keys {
+                match key.length_value(length) {
+                    Ok(_) => self.push(Declaration::Rem(*key, Bits(n.0))),
+                    Err(_) => debug_assert!(false, "an invalid typed value of `{}`", key.name()),
+                }
+            }
+            return;
+        }
         for key in keys {
             self.checked(*key, key.length_value(length));
+        }
+    }
+
+    /// `points` at the default base font size, a step of Tailwind's scales
+    /// (`gap_2`, `rounded_lg`), which are in `rem`.
+    pub(crate) fn steps(&mut self, keys: &[StyleKey], points: f32) {
+        for key in keys {
+            self.push(Declaration::Rem(*key, Bits(points / REM_SIZE.0)));
         }
     }
 
@@ -2461,38 +2491,45 @@ pub trait Styled: Sized {
     }
 
     /// 2pt corners.
-    fn rounded_xs(self) -> Self {
-        self.rounded(px(2.0))
+    fn rounded_xs(mut self) -> Self {
+        self.style().steps(&[StyleKey::BorderRadius], 2.0);
+        self
     }
 
     /// 4pt corners.
-    fn rounded_sm(self) -> Self {
-        self.rounded(px(4.0))
+    fn rounded_sm(mut self) -> Self {
+        self.style().steps(&[StyleKey::BorderRadius], 4.0);
+        self
     }
 
     /// 6pt corners.
-    fn rounded_md(self) -> Self {
-        self.rounded(px(6.0))
+    fn rounded_md(mut self) -> Self {
+        self.style().steps(&[StyleKey::BorderRadius], 6.0);
+        self
     }
 
     /// 8pt corners.
-    fn rounded_lg(self) -> Self {
-        self.rounded(px(8.0))
+    fn rounded_lg(mut self) -> Self {
+        self.style().steps(&[StyleKey::BorderRadius], 8.0);
+        self
     }
 
     /// 12pt corners.
-    fn rounded_xl(self) -> Self {
-        self.rounded(px(12.0))
+    fn rounded_xl(mut self) -> Self {
+        self.style().steps(&[StyleKey::BorderRadius], 12.0);
+        self
     }
 
     /// 16pt corners.
-    fn rounded_2xl(self) -> Self {
-        self.rounded(px(16.0))
+    fn rounded_2xl(mut self) -> Self {
+        self.style().steps(&[StyleKey::BorderRadius], 16.0);
+        self
     }
 
     /// 24pt corners.
-    fn rounded_3xl(self) -> Self {
-        self.rounded(px(24.0))
+    fn rounded_3xl(mut self) -> Self {
+        self.style().steps(&[StyleKey::BorderRadius], 24.0);
+        self
     }
 
     /// Fully round ends (pills, circles).
@@ -5104,7 +5141,9 @@ mod tests {
         let typed = typed.lower();
         let parsed = tailwind::parse(&PRESETS, classes);
         assert!(parsed.unknown().is_empty(), "{:?}", parsed.unknown());
-        assert_eq!(typed.deps(), parsed.deps(), "{classes}: deps");
+        // A class string's `rem`s are resolved when it is parsed.
+        let deps = typed.deps() & !tailwind::deps::REM;
+        assert_eq!(deps, parsed.deps(), "{classes}: deps");
         assert_eq!(typed.groups(), parsed.groups(), "{classes}: groups");
         for dark in [false, true] {
             for states in [0, state::PRESSED, state::DISABLED] {
