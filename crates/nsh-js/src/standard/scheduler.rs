@@ -76,7 +76,7 @@ impl Scheduler {
     pub(crate) fn new() -> Rc<Self> {
         Rc::new(Self {
             wake: Arc::new(EngineWake::default()),
-            io: Io::default(),
+            io: Default::default(),
         })
     }
     pub(crate) fn set_wake(&self, callback: WakeCallback) {

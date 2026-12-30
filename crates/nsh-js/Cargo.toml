@@ -21,7 +21,8 @@ zlib = ["quickjs-jit-stdlib/zlib", "quickjs-jit-stdlib/zlib-zstd"]
 crypto = ["quickjs-jit-stdlib/crypto"]
 # The global `WebSocket` on native hosts (tokio-tungstenite, rustls). Without
 # it, and with no host transport, the constructor throws
-# ERR_FEATURE_UNAVAILABLE_ON_PLATFORM. The code follows `nsh-core`'s feature.
+# ERR_FEATURE_UNAVAILABLE_ON_PLATFORM. The code follows `nsh-core`'s feature:
+# any crate that turns that one on adds the global here too.
 websocket = ["nsh-core/websocket"]
 # Route optional standard modules (`zlib`, `crypto`) through runtime-installed
 # hooks populated by Link Kit release runners (`nsh-*-app`) via linker aliases
