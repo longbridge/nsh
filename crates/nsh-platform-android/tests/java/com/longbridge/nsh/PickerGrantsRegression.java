@@ -93,6 +93,12 @@ public final class PickerGrantsRegression extends Instrumentation {
                 expect(kind + "several", files, clip(path, granted, own, open, guarded), "granted.txt", "public.txt");
                 expect(kind + "an item without a URI", files, text(), new String[0]);
             }
+            expectVideo("a file: path", single(path), null);
+            expectVideo("the app's own provider", clip(own), null);
+            expectVideo("content the picker did not grant", single(guarded), null);
+            expectVideo("content the picker granted", clip(guarded, granted, open), "granted.txt");
+            expectVideo("an answer without a URI", text(), null);
+            expectVideo("no answer", null, null);
             if (failures.length() > 0) throw new AssertionError(failures.toString());
             result.putString("stream", "PickerGrantsRegression: PASS\n");
         } catch (Throwable error) {
@@ -171,6 +177,16 @@ public final class PickerGrantsRegression extends Instrumentation {
         }
         if (!got.equals(Arrays.asList(want))) {
             failures.append('\n').append(name).append(": picked ").append(got).append(", expected ").append(Arrays.asList(want));
+        }
+    }
+
+    /** A pick of a video the picker answers with {@code data} opens the file named {@code want}, or none (null). */
+    private void expectVideo(String name, Intent data, String want) {
+        Object[] opened = PickedVideo.open(data);
+        String got = opened.length > 1 ? (String) opened[0] : null;
+        if (opened.length > 1) PickedVideo.close((android.content.res.AssetFileDescriptor) opened[1]);
+        if (!java.util.Objects.equals(got, want)) {
+            failures.append("\nvideo: ").append(name).append(": opened ").append(got).append(", expected ").append(want);
         }
     }
 
