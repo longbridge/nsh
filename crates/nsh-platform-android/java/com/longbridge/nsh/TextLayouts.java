@@ -532,18 +532,20 @@ final class TextLayouts {
         int desired() {
             if (desired < 0) {
                 float w;
-                if (android.os.Build.VERSION.SDK_INT >= 29 && text instanceof PrecomputedText && singleParagraph()) {
-                    // Already measured: no shaping again.
-                    w = ((PrecomputedText) text).getWidth(0, text.length());
+                if (android.os.Build.VERSION.SDK_INT >= 29 && text instanceof PrecomputedText && singleParagraph() && !hasTab()) {
+                    // Already measured: no shaping again. The first line's
+                    // margin has to fit beside the text too.
+                    w = ((PrecomputedText) text).getWidth(0, text.length()) + (text.length() > 0 ? indent : 0);
                 } else {
+                    // Takes tabs to their stops, which the measured advances
+                    // do not, and counts the margin itself.
                     w = Layout.getDesiredWidth(text, paint);
                 }
                 // Minikin gives each glyph half the letter spacing on both
                 // sides and trims the halves at line edges: a negative
                 // spacing (`tracking-tight`) makes a line wider than its sum
                 // of advances, and text laid out at that sum wraps.
-                // The first line's margin has to fit beside the text too.
-                desired = wholeWidth(w + (text.length() > 0 ? indent : 0));
+                desired = wholeWidth(w);
             }
             return desired;
         }
@@ -572,6 +574,10 @@ final class TextLayouts {
             return TextUtils.indexOf(text, '\n') < 0;
         }
 
+        private boolean hasTab() {
+            return TextUtils.indexOf(text, '\t') >= 0;
+        }
+
         /** Whether {@link #lineWidth} reads the measured widths (-1: not known yet). */
         private int measuredLines = -1;
 
@@ -592,7 +598,7 @@ final class TextLayouts {
 
         private boolean measuresLines() {
             if (android.os.Build.VERSION.SDK_INT < 29 || !(text instanceof PrecomputedText)) return false;
-            if (justify || indent != 0 || !singleParagraph() || TextUtils.indexOf(text, '\t') >= 0) return false;
+            if (justify || indent != 0 || !singleParagraph() || hasTab()) return false;
             if (paint.getLetterSpacing() != 0) return false;
             Spanned spanned = (Spanned) text;
             if (spanned.getSpans(0, text.length(), LeadingMarginSpan.class).length > 0) return false;
