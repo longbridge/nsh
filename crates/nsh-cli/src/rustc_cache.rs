@@ -584,6 +584,9 @@ fn store_entry(
         })
         .collect();
 
+    // Before the first copy, since one that fails halfway takes room, too, and
+    // again after the last: another `nsh` may [`trim`] in between.
+    let _ = fs::remove_file(cache_root.join(TRIMMED));
     let mut outputs = Vec::with_capacity(artifact_paths.len());
     for artifact in artifact_paths {
         let filename = artifact.file_name()?.to_str()?.to_owned();
@@ -929,6 +932,17 @@ mod tests {
         let after_entries = fs::read_dir(cache.join("entries")).unwrap().count();
         assert_eq!(after_entries, before_entries + 1);
         assert!(!trimmed.exists(), "what was stored is to be checked");
+
+        // A store that fails leaves the build alone and asks for a check, too.
+        trim(&cache, LIMIT);
+        fs::remove_dir_all(cache.join("blobs")).unwrap();
+        fs::write(cache.join("blobs"), "").unwrap();
+        fs::write(&src, "pub fn answer() -> u32 { 7 }\n").unwrap();
+        assert_eq!(
+            try_cached(&cache, OsStr::new("rustc"), &make_args(&out2)),
+            Some(ExitCode::SUCCESS)
+        );
+        assert!(!trimmed.exists(), "a failed store may take room");
 
         let _ = fs::remove_dir_all(&dir);
     }
