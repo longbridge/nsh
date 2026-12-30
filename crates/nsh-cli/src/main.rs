@@ -18,6 +18,7 @@ mod dev_port;
 mod elf;
 mod entry;
 mod extension;
+mod git;
 mod headless;
 mod icon_resize;
 mod init;
@@ -1279,7 +1280,7 @@ fn warn_of_stale_checkout() {
     let Some(dir) = exe.as_deref().and_then(checkout_of) else {
         return;
     };
-    let Ok(output) = std::process::Command::new("git")
+    let Ok(output) = git::command()
         .current_dir(dir)
         .args(["rev-parse", "HEAD"])
         .output()
