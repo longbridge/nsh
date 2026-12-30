@@ -322,6 +322,50 @@ impl SegmentEditor {
         self.select_segment(*next)
     }
 
+    /// The bound a step by `delta` crosses when it would otherwise wrap
+    /// past the segment's end: e.g. stepping `23:30` up with `max = 23:45`
+    /// lands on `23:45` rather than wrapping to `00:30` and clamping to
+    /// `min`.
+    fn bound_crossed(&self, delta: i32) -> Option<NaiveTime> {
+        match self.segment {
+            TimeSegment::Hour => {
+                let raw = (self.time.hour() as i32).saturating_add(delta);
+                if delta > 0 && raw > 23 {
+                    self.max
+                } else if delta < 0 && raw < 0 {
+                    self.min
+                } else {
+                    None
+                }
+            }
+            TimeSegment::Minute => {
+                let raw = (self.time.minute() as i32).saturating_add(delta);
+                if delta > 0 && raw > 59 {
+                    self.max.filter(|max| self.time.hour() >= max.hour())
+                } else if delta < 0 && raw < 0 {
+                    self.min.filter(|min| self.time.hour() <= min.hour())
+                } else {
+                    None
+                }
+            }
+            TimeSegment::Second => {
+                let raw = (self.time.second() as i32).saturating_add(delta);
+                if delta > 0 && raw > 59 {
+                    self.max.filter(|max| {
+                        (self.time.hour(), self.time.minute()) >= (max.hour(), max.minute())
+                    })
+                } else if delta < 0 && raw < 0 {
+                    self.min.filter(|min| {
+                        (self.time.hour(), self.time.minute()) <= (min.hour(), min.minute())
+                    })
+                } else {
+                    None
+                }
+            }
+            TimeSegment::Period => None,
+        }
+    }
+
     /// Steps the selected segment by `delta`, wrapping within it; a step
     /// past a bound lands on it.
     ///
@@ -336,6 +380,12 @@ impl SegmentEditor {
             || (delta < 0 && self.min.is_some_and(|min| self.time <= min))
         {
             return false;
+        }
+        if let Some(bound) = self.bound_crossed(delta) {
+            let before = self.time;
+            self.time = bound;
+            self.hold();
+            return self.time != before;
         }
         let before = self.time;
         if self.segment == TimeSegment::Hour && self.hour_cycle == HourCycle::H12 {
@@ -986,6 +1036,71 @@ mod tests {
         assert_eq!(e.time, t(0, 0, 0));
         e.step(-1);
         assert_eq!(e.time, t(23, 0, 0));
+    }
+
+    #[test]
+    fn bounded_steps_land_on_the_bound_instead_of_wrapping_past_it() {
+        for cycle in [HourCycle::H23, HourCycle::H12] {
+            // 23:30 + 1h with max = 23:45 lands on 23:45 instead of wrapping
+            // to 00:30 and clamping back to min = 09:00.
+            let mut up = SegmentEditor::new(t(23, 30, 0), TimePrecision::Minute, cycle);
+            up.set_bounds(Some(t(9, 0, 0)), Some(t(23, 45, 0)));
+            assert!(up.step(1));
+            assert_eq!(up.time, t(23, 45, 0));
+            assert!(!up.step(1));
+
+            // Single-sided max only: still lands on 23:45 instead of 00:30.
+            let mut max_only = SegmentEditor::new(t(23, 30, 0), TimePrecision::Minute, cycle);
+            max_only.set_bounds(None, Some(t(23, 45, 0)));
+            assert!(max_only.step(1));
+            assert_eq!(max_only.time, t(23, 45, 0));
+
+            // 00:30 - 1h with min = 00:15 lands on 00:15 instead of wrapping
+            // to 23:30 and clamping up to max = 17:00.
+            let mut down = SegmentEditor::new(t(0, 30, 0), TimePrecision::Minute, cycle);
+            down.set_bounds(Some(t(0, 15, 0)), Some(t(17, 0, 0)));
+            assert!(down.step(-1));
+            assert_eq!(down.time, t(0, 15, 0));
+            assert!(!down.step(-1));
+
+            // Single-sided min only: still lands on 00:15 instead of 23:30.
+            let mut min_only = SegmentEditor::new(t(0, 30, 0), TimePrecision::Minute, cycle);
+            min_only.set_bounds(Some(t(0, 15, 0)), None);
+            assert!(min_only.step(-1));
+            assert_eq!(min_only.time, t(0, 15, 0));
+        }
+
+        // Minute in the bound's edge hour lands on the bound instead of
+        // wrapping 59 minutes in the opposite direction.
+        let mut min_edge = SegmentEditor::new(t(9, 0, 30), TimePrecision::Second, HourCycle::H23);
+        min_edge.set_bounds(Some(t(9, 0, 0)), Some(t(17, 45, 0)));
+        min_edge.select_segment(TimeSegment::Minute);
+        assert!(min_edge.step(-1));
+        assert_eq!(min_edge.time, t(9, 0, 0));
+        assert!(!min_edge.step(-1));
+
+        let mut max_edge = SegmentEditor::new(t(17, 59, 10), TimePrecision::Second, HourCycle::H23);
+        max_edge.set_bounds(Some(t(9, 0, 0)), Some(t(17, 59, 30)));
+        max_edge.select_segment(TimeSegment::Minute);
+        assert!(max_edge.step(1));
+        assert_eq!(max_edge.time, t(17, 59, 30));
+        assert!(!max_edge.step(1));
+
+        // Away from the bound's edge hour, Minute still wraps within its hour.
+        let mut inner_hour =
+            SegmentEditor::new(t(10, 0, 30), TimePrecision::Second, HourCycle::H23);
+        inner_hour.set_bounds(Some(t(9, 0, 0)), Some(t(17, 59, 30)));
+        inner_hour.select_segment(TimeSegment::Minute);
+        assert!(inner_hour.step(-1));
+        assert_eq!(inner_hour.time, t(10, 59, 30));
+
+        // Sub-precision seconds on max do not cause a wrap back to 00.
+        let mut sub_precision =
+            SegmentEditor::new(t(17, 59, 0), TimePrecision::Minute, HourCycle::H23);
+        sub_precision.set_bounds(Some(t(9, 0, 0)), Some(t(17, 59, 30)));
+        sub_precision.select_segment(TimeSegment::Minute);
+        assert!(!sub_precision.step(1));
+        assert_eq!(sub_precision.time, t(17, 59, 0));
     }
 
     #[test]

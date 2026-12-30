@@ -242,6 +242,35 @@ ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
 });
 ```
 
+### A folding display
+
+Android tells of a fold only in the Jetpack library WindowManager (`androidx.window:window` and, for Java,
+`androidx.window:window-java`). NSH does not bring it: a host that does passes a fold that divides the display to
+`setWindowFold`, and the app lays out around it with `reservedRegions()`
+([Reserved regions](./device-and-environment.md#reserved-regions)). The fold is the window's; the app gets the part
+that crosses its view, so a view beside the fold has none. An app NSH packages on its own has no host to pass it and
+gets no fold on Android.
+
+A fold divides the display while `FoldingFeature.isSeparating()`: a display folded part way, or two panels with a hinge
+between them, even lying flat. Its bounds are the fold itself, without the margin UIKit adds to them: on a display that
+folds without a gap it is a line. A host may pass a wider rectangle to keep the app's content further from it.
+
+```java
+WindowInfoTrackerCallbackAdapter tracker =
+        new WindowInfoTrackerCallbackAdapter(WindowInfoTracker.getOrCreate(activity));
+Consumer<WindowLayoutInfo> folds = info -> {
+    Rect fold = null;
+    for (DisplayFeature feature : info.getDisplayFeatures()) {
+        if (feature instanceof FoldingFeature && ((FoldingFeature) feature).isSeparating()) {
+            fold = feature.getBounds(); // in the window's pixels
+        }
+    }
+    nshView.setWindowFold(fold);
+};
+// In onStart; tracker.removeWindowLayoutInfoListener(folds) in onStop.
+tracker.addWindowLayoutInfoListener(activity, ContextCompat.getMainExecutor(activity), folds);
+```
+
 ## `NshView`
 
 | Method | Description |
@@ -255,6 +284,7 @@ ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
 | `setFontScale(float scale)` | The text size in place of the system's font size (1 is the default): texts and inputs are laid out again at it and `fontScale()` reads it, at once and for the apps loaded later; lengths keep their size. `0` follows the system's. |
 | `setUiScale(float scale)` | The interface zoom (1 is the default, 0.5 to 3): text, spacing, sizes, borders and images grow together and the app lays out in a view that many times smaller, at once and for the apps loaded later ([Interface zoom](./device-and-environment.md#interface-zoom)). |
 | `setAdditionalSafeAreaInsets(int left, int top, int right, int bottom)` | Pixels the host adds to the safe area for its own UI floating over the view (a tab bar drawn over the content), like UIKit's `additionalSafeAreaInsets`: `safeAreaInsets()` reads them on top of the system bars the view sits under, so content can scroll under that UI and still end clear of it, and pages already shown follow a change. All `0` removes them. Call it on the UI thread. |
+| `setWindowFold(Rect bounds)` | A fold that divides the display (`FoldingFeature.isSeparating()`), in the window's pixels, from the Jetpack library WindowManager, which the host brings; `null` while none does. The bounds are the fold itself, without a margin; a host may pass a wider rectangle. The app reads a `"division"` among `reservedRegions()` where it crosses the view, none where it does not, following the view as it moves ([A folding display](#a-folding-display)). Call it on the UI thread. |
 | `setThemeOverrides(String json)` | The host's brand over the app's [theme](./tailwind.md#theme-tokens): a theme file in the format of `nsh.json`'s `"theme"`. Its tokens win over the app's of the same names, in light and dark mode, and the app's others stay. Applies at once and to the apps loaded later; `null` gives the app its own theme back. Throws `IllegalArgumentException` for a file that does not parse. |
 | `registerFont(byte[] data)` | Registers a font file (TrueType, OpenType, WOFF or WOFF2) the host ships. Apps name its family in `fontFamily` and do not bundle the file. A font registered before a load is in that app's first frame; one registered while an app runs is used from the next layout. Throws `IllegalArgumentException` when `data` is not a font. Registering the same file again does nothing. |
 | `setStorageDirectory(File dir)` | Where the apps loaded next keep their [storage](../modules/nsh.md#storage); `null`: `files/nsh/<app id>` in the app's private directory, by the app's own id. |
