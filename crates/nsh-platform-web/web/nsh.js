@@ -45,7 +45,10 @@
 // whose `call(name, args)` returns the result or a promise of it; a throw
 // or a rejection rejects the app's call; its optional `post(name, args)`
 // takes the app's `host.post`, which goes to `call` without one, its result
-// and failures dropped; without it `host.available()` is
+// and failures dropped; its optional `openUrl(url)` gets each URL the app
+// opens (`openUrl`, a `TextView`'s links) before the browser does: `true`,
+// or a promise of it, when the page opened it itself, anything else for
+// the browser to open it; without a `host`, `host.available()` is
 // false). The page sends
 // `host.on` listeners events with `player.hostEvent(event, payload)`
 // (JSON; it throws when the payload is not); events sent before the app
@@ -143,12 +146,12 @@ const CARET_STYLE = [
 const ARIA_ROLES = {
   none: null, header: "heading", image: "img", imagebutton: "button", keyboardkey: "button", adjustable: "slider",
   search: "searchbox", textbox: "textbox", text: null, summary: "status", togglebutton: "button",
-  dropdownlist: "combobox",
+  dropdownlist: "combobox", splitter: "separator",
 };
 
 /** The roles ARIA allows `aria-valuenow`, `aria-valuetext`, `aria-valuemin`
  * and `aria-valuemax` on (ARIA 1.2, range widgets). */
-const RANGE_ROLES = new Set(["slider", "scrollbar", "spinbutton", "progressbar", "meter"]);
+const RANGE_ROLES = new Set(["slider", "scrollbar", "spinbutton", "progressbar", "meter", "separator"]);
 
 /** Reconcile accessibility props with the element's current attributes. */
 function setAriaAttribute(el, name, value) {
@@ -634,6 +637,14 @@ const KEYFRAMES = `
 /* Chromium drops the backdrop filters (or their masks) inside a view that clips with \`corner-shape\` corners
    (placeCorners): such a view with a backdrop-filtered view inside clips with circular corners of the radius. */
 .nsh-curve-clip:has(.nsh-backdrop) { corner-shape: round !important; border-radius: var(--nsh-round) !important; }
+/* Under Reduce Transparency, backdrop-filtered views with a solid fill at least
+   40% opaque (\`placeSolid\`) drop their blur and promote that same color to full
+   opacity; fainter tints, gradients, masked blurs, and fill-less blurs keep
+   their blur so underlying content never clashes or disappears. */
+@media (prefers-reduced-transparency: reduce) {
+  .nsh-solid { -webkit-backdrop-filter: none !important; backdrop-filter: none !important;
+    background-color: var(--nsh-solid) !important; }
+}
 /* A sticky list cell's range of travel (op_sticky): it lifts the cell above the other cells, and with no breadth
    across it takes no pointer events. The cell sticks inside it, at its left in either direction. */
 .nsh-track { position: absolute; z-index: 5; }
@@ -1273,6 +1284,20 @@ function defineClass(name, text, replace, weight = 2) {
 
 /** Whether the browser draws `corner-shape` (Chromium; not Safari or Firefox so far). */
 const CORNER_SHAPE = typeof CSS !== "undefined" && CSS.supports?.("corner-shape", "squircle");
+/** The opaque color of a blurred view under Reduce Transparency; "" keeps its blur. */
+function solidFill(s) {
+  const none = (v) => !v || v === "none";
+  if (
+    !s
+    || (none(s.backdropFilter) && none(s.webkitBackdropFilter))
+    || !none(s.backgroundImage)
+    || !(none(s.maskImage) && none(s.webkitMaskImage))
+    || s.backgroundClip === "text"
+    || s.webkitBackgroundClip === "text"
+  ) return "";
+  const m = /^rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)$/.exec(s.backgroundColor);
+  return m && +(m[4] ?? 1) >= 0.4 ? `rgb(${m[1]}, ${m[2]}, ${m[3]})` : "";
+}
 /** How far along each edge a continuous corner of radius 1 reaches, as Core Animation's. */
 const CONTINUOUS_REACH = 1.528;
 /** The `superellipse()` that at that reach passes where a circle of radius 1 does on the diagonal. */
@@ -1870,6 +1895,9 @@ function setTextColor(el, color) {
   }
 }
 
+/** The tag of the elements a link of text is drawn as (`fillRun`). */
+const linkTag = (link) => (link.presses && link.address ? "a" : "span");
+
 /**
  * Fills a run with `text`, the characters of links (`parts`: `[from, to,
  * link]`, UTF-16) in elements inside it that name their link (`links`):
@@ -1880,7 +1908,8 @@ function setTextColor(el, color) {
  * (`LINK_SELECTOR`), and its menu is the browser's link menu
  * (`contextMenu`). Any other link that takes presses is a span read as a
  * link (`role="link"`). Each link's elements are kept in its `parts`, in
- * text order: the first is its stop of Tab (`linkStops`).
+ * text order: the first is its stop of Tab (`linkStops`). The ones it had
+ * (`kept`, `Player.textLinks`) are used again, in that order.
  */
 function fillRun(run, text, parts, links, join = 0) {
   run._join = join || 0;
@@ -1894,27 +1923,49 @@ function fillRun(run, text, parts, links, join = 0) {
   for (const [from, to, index] of parts) {
     if (from > at) run.append((at === 0 ? lead : "") + text.slice(at, from));
     const link = links[index];
-    const presses = PRESS_EVENTS.some((e) => link.events?.has(e));
-    const el = document.createElement(presses && link.address ? "a" : "span");
-    el.textContent = (from === 0 ? lead : "") + text.slice(from, to) + (to === text.length ? tail : "");
-    el._link = link;
-    (link.parts ??= []).push(el);
-    if (el.localName === "a") {
-      el.setAttribute("href", link.address);
-      // A drag selects its characters, as a span's do. Tab reaches only
-      // the link's first element, when the link is a stop (`linkStops`).
-      el.draggable = false;
-      el.tabIndex = -1;
-    } else if (presses) {
-      el.setAttribute("role", "link");
+    let el = link.kept?.shift();
+    if (!el) {
+      el = document.createElement(linkTag(link));
+      if (el.localName === "a") {
+        // A drag selects its characters, as a span's do. Tab reaches only
+        // the link's first element, when the link is a stop (`linkStops`).
+        el.draggable = false;
+        el.tabIndex = -1;
+      }
     }
-    // A link's pointer over the I-beam of selectable text, as a browser's
-    // `<a>` and the other desktops' link spans.
-    if (presses) el.classList.add("nsh-link");
+    const drawn = (from === 0 ? lead : "") + text.slice(from, to) + (to === text.length ? tail : "");
+    if (el.textContent !== drawn) el.textContent = drawn;
+    setLink(el, link);
+    (link.parts ??= []).push(el);
     run.append(el);
     at = to;
   }
   if (at < text.length) run.append(text.slice(at) + tail);
+}
+
+/** Whether the runs with links in `runs` are those in `had`, the runs their
+ * text was drawn with last: the same characters, links and joiners, so that
+ * they can stay as they are (`Player.updateRuns`). */
+function sameLinks(had, runs) {
+  for (let i = 0; i < Math.max(had.length, runs.length); i++) {
+    const [, , oldText, , , oldParts, , , , , oldJoin] = had[i] ?? [];
+    const [, , text, , , parts, , , , , join] = runs[i] ?? [];
+    if (!oldParts && !parts) continue;
+    if (oldParts?.length !== parts?.length || oldText !== text || (oldJoin || 0) !== (join || 0)) return false;
+    if (parts.some(([from, to, link], k) => from !== oldParts[k][0] || to !== oldParts[k][1] || link !== oldParts[k][2])) return false;
+  }
+  return true;
+}
+
+/** Element `el` of a link of text, new or kept, is `link`'s as it is now. */
+function setLink(el, link) {
+  el._link = link;
+  if (el.localName === "a") el.setAttribute("href", link.address);
+  else if (link.presses) el.setAttribute("role", "link");
+  else el.removeAttribute("role");
+  // A link's pointer over the I-beam of selectable text, as a browser's
+  // `<a>` and the other desktops' link spans.
+  el.classList.toggle("nsh-link", link.presses);
 }
 
 /** The text node and offset of character `offset` of a run. */
@@ -2875,6 +2926,7 @@ class Player {
     this.measureUses = 0;
     this.metricsCache = new Map();
     this.layoutAnimation = null;
+    this.reducedTransparency = false;
     // The batches applied (`apply`): a view styled twice in one starts
     // its transition from the first style (`op_s`).
     this.batchCount = 0;
@@ -4435,6 +4487,12 @@ class Player {
     const changed = () => this.environmentChanged();
     this.reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
     this.reducedMotion.addEventListener("change", changed);
+    const reducedTransparency = matchMedia("(prefers-reduced-transparency: reduce)");
+    this.reducedTransparency = reducedTransparency.matches;
+    reducedTransparency.addEventListener("change", (e) => {
+      this.reducedTransparency = e.matches;
+      for (const el of this.views.values()) this.placeSolid(el);
+    });
     // The pixel ratio changes with the page's zoom and the screen: a query
     // for the current one says when it no longer holds.
     const resolution = () => {
@@ -5625,10 +5683,14 @@ class Player {
       if (!el._animation.transform && !el._transientTransform) el.style.transform = nextTransform;
     }
     if (CORNER_SHAPE) {
-      // Marks the views a clipping `corner-shape` ancestor must not hide (`.nsh-curve-clip`).
       const backdrop = CLASSES.rules.get(el._class)?.style.backdropFilter;
-      el.classList.toggle("nsh-backdrop", !!backdrop && backdrop !== "none");
+      const hasBackdrop = !!backdrop && backdrop !== "none";
+      if (hasBackdrop !== !!el._backdrop) {
+        el._backdrop = hasBackdrop;
+        el.classList.toggle("nsh-backdrop", hasBackdrop);
+      }
     }
+    if (this.reducedTransparency || el._solid) this.placeSolid(el);
     const overflow = CLASSES.rules.get(el._class)?.style.overflow;
     el._clips = !!(overflow && overflow !== "visible") || el._kind === "scroll" || el._kind === "stack" || el._kind === "image";
     // The bars in it stay unless its transform (whose origin is the class's)
@@ -5696,6 +5758,16 @@ class Player {
       el._inset.remove();
       el._inset = null;
     }
+  }
+
+  /** Applies or clears the opaque reduced-transparency fallback on `el`. */
+  placeSolid(el) {
+    const color = this.reducedTransparency ? solidFill(CLASSES.rules.get(el._class)?.style) : "";
+    if (color === (el._solid ?? "")) return;
+    el._solid = color;
+    if (color) el.style.setProperty("--nsh-solid", color);
+    else el.style.removeProperty("--nsh-solid");
+    el.classList.toggle("nsh-solid", !!color);
   }
 
   /**
@@ -5855,15 +5927,20 @@ class Player {
   }
 
   /**
-   * A text of plain runs that had plain runs (a cell's new value, a
-   * counter, an answer streamed in): its spans take the new texts and
-   * places in place, and only the runs it gained or lost are made or
-   * removed, so a text that changes often remakes no nodes for the lines
-   * that stayed. False when the runs cannot be updated so (backgrounds,
-   * links, runs of parts).
+   * A text drawn again with the links it has, or none (a cell's new value,
+   * a counter, an answer streamed in, a link's `hover:` style): its spans
+   * take the new texts, places and styles in place, and only the plain runs
+   * it gained or lost are made or removed. So a text that changes often
+   * remakes no nodes for the lines that stayed, and one that only looks
+   * otherwise keeps the nodes under the pointer and in a selection. False
+   * when the runs cannot be updated so (backgrounds, other links, links
+   * that hold other characters).
    */
   updateRuns(el, cx, cy, runs, styles, backgrounds, links) {
-    if (backgrounds?.length || links?.length || !runs.length) return false;
+    if (backgrounds?.length || !runs.length || (links?.length ?? 0) !== (el._links?.length ?? 0)) return false;
+    // Told before the page is read: a `hover:` style that splits a link's run
+    // ends here each time.
+    if (el._links && !sameLinks(el._linkRuns, runs)) return false;
     const spans = [];
     for (const child of el.children) {
       if (child.classList.contains("nsh-run-bg")) return false;
@@ -5872,12 +5949,16 @@ class Player {
     if (!spans.length) return false;
     for (let i = 0; i < runs.length; i++) {
       const [, , text, , , parts] = runs[i];
-      if (parts || !text) return false;
+      if (parts) continue;
+      if (!text) return false;
       if (i >= spans.length) continue;
       const node = spans[i].firstChild;
       // Only a span holding one text node, as `fillRun` leaves plain text.
       if (!node || node.nodeType !== 3 || node.nextSibling) return false;
     }
+    // The same nodes in the same order, drawn as the same elements.
+    const now = links?.length ? this.textLinks(el, links) : null;
+    if (now?.some((link, i) => link.kept !== el._links[i].parts)) return false;
     // The runs it lost go; those it gained follow the last span kept (past
     // its line's break, which `lineBreaks` keeps).
     for (const span of spans.splice(runs.length)) span.remove();
@@ -5890,7 +5971,7 @@ class Player {
       el.insertBefore(span, before ?? null);
       spans.push(span);
     }
-    runs.forEach(([x, y, text, style, start, , after, height, rtl, spread, join], i) => {
+    runs.forEach(([x, y, text, style, start, parts, after, height, rtl, spread, join], i) => {
       const span = spans[i];
       const name = this.styleClass(styles[style]);
       const className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
@@ -5899,12 +5980,19 @@ class Player {
       this.placeRun(span, name, cx + x, cy + y, height, spread);
       span._join = join || 0;
       const drawn = ((join & 1) ? "\u200d" : "") + text + ((join & 2) ? "\u200d" : "");
-      if (span.firstChild.data !== drawn) span.firstChild.data = drawn;
+      if (!parts && span.firstChild.data !== drawn) span.firstChild.data = drawn;
       span._start = start;
       span._run = i;
       if (after) span._after = after;
       else delete span._after;
     });
+    if (now) {
+      for (const link of now) {
+        link.parts = link.kept;
+        for (const part of link.parts) setLink(part, link);
+      }
+      this.linksDrawn(el, now, runs);
+    }
     this.lineBreaks(el);
     return true;
   }
@@ -5931,7 +6019,61 @@ class Player {
     for (const span of spans) if (span._after && !kept.has(span)) span.after(span._after);
   }
 
-  /** The runs of a text made again: its spans and their backgrounds. */
+  /**
+   * The links text `el` is drawn with, from their records `[node, events,
+   * stop, href?]`: nested texts that take presses or hear the mouse, which
+   * runs name (`stop`: a stop of Tab, `TextLink::focus_stop`); one that goes
+   * somewhere a browser opens is drawn as an `a`. A link the text has
+   * already, drawn as the same tag, finds its elements in `kept`: they stay
+   * in the page. The browser looks once for what a press lands on, then
+   * sends it `pointerover` (no move came before, as on a link that scrolled
+   * under a resting mouse) and `pointerdown`: an element that the link's
+   * `hover:` style took off the page in between would lose the press.
+   */
+  textLinks(el, links) {
+    const had = el._links;
+    let byNode = null;
+    return links.map(([node, events, stop, href], i) => {
+      const link = {
+        node,
+        events: new Set(events),
+        // Takes presses (else it only hears the mouse).
+        presses: events.some((e) => PRESS_EVENTS.includes(e)),
+        stop: !!stop,
+        address: this.textLinkAddress(href),
+        parts: [],
+      };
+      // In its place, unless links came or went before it: then by its node,
+      // from a map where there are many, as each of them may look for its own.
+      let old = had?.[i];
+      if (had && old?.node !== node) {
+        old = had.length > 16 ? (byNode ??= new Map(had.map((l) => [l.node, l]))).get(node) : had.find((l) => l.node === node);
+      }
+      if (old && linkTag(old) === linkTag(link)) link.kept = old.parts;
+      return link;
+    });
+  }
+
+  /** Text `el` is drawn with `links` (`textLinks`) in `runs`: sets their stops
+   * of Tab, and listens to the focus and the mouse on them once one needs it. */
+  linksDrawn(el, links, runs) {
+    // An element its link has no more characters for went with its old run.
+    for (const link of links) link.kept = null;
+    el._links = links.length ? links : null;
+    // What the next draw is compared with (`sameLinks`), on texts with links
+    // only: a property more on every text's element makes drawing a plain one
+    // again slower (by 0.1 µs in Chromium on Linux).
+    if (links.length) el._linkRuns = runs;
+    else if (el._linkRuns) el._linkRuns = null;
+    this.linkStops(el);
+    if (!el._linkFocusListeners && links.some((l) => l.stop)) this.installLinkFocus(el);
+    if (!el._linkHoverListeners && links.some((l) => l.events.has("onMouseEnter") || l.events.has("onMouseLeave"))) {
+      this.installLinkHover(el);
+    }
+  }
+
+  /** The runs of a text made again: its spans and their backgrounds. The
+   * elements of the links it still has move to the new spans (`textLinks`). */
   replaceRuns(el, cx, cy, runs, styles, backgrounds, links) {
     const frag = document.createDocumentFragment();
     // Span backgrounds, behind the runs: one box per span and line.
@@ -5942,35 +6084,11 @@ class Player {
         `border-radius:${r}px;background:${color}`;
       frag.append(box);
     }
-    // Nested texts that take presses: `[node, events, stop, href?]`, which
-    // runs name (`stop`: a stop of Tab, `TextLink::focus_stop`); one that
-    // goes somewhere a browser opens is drawn as an `a`.
-    const spans = (links ?? []).map(([node, events, stop, href]) => ({
-      node,
-      events: new Set(events),
-      stop: !!stop,
-      address: this.textLinkAddress(href),
-    }));
+    const spans = this.textLinks(el, links ?? []);
     // A link with the focus keeps it as its text is drawn again (a style
-    // of its `focus:` state, new characters): its new element takes it.
+    // of its `focus:` state, new characters): its element takes it back.
     const active = document.activeElement;
     const focused = active?._link && el.contains(active) ? active._link.node : null;
-    runs.forEach(([x, y, text, style, start, parts, after, height, rtl, spread, join], i) => {
-      const span = document.createElement("span");
-      const name = this.styleClass(styles[style]);
-      span.className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
-      span._styleClass = name || null;
-      this.placeRun(span, name, cx + x, cy + y, height, spread);
-      fillRun(span, text, parts, spans, join);
-      // Where its characters are in the text (UTF-16, as JS strings).
-      span._start = start;
-      // Which run it is (attachments' copy texts name it).
-      span._run = i;
-      // The line's break, for copying (`copy`).
-      if (after) span._after = after;
-      if (el._animation.color) span.style.color = el._animation.color;
-      frag.append(span);
-    });
     if (!runs.length && el._copyTexts) {
       // Placeholder run so `.nsh-run` selection walks visit attachment-only
       // selectable texts (such as display formula blocks) in DOM order.
@@ -5983,10 +6101,27 @@ class Player {
     }
     el._relinking = true;
     try {
+      // `fillRun` takes a link's elements out of their old runs, and so the
+      // focus off the one that has it.
+      runs.forEach(([x, y, text, style, start, parts, after, height, rtl, spread, join], i) => {
+        const span = document.createElement("span");
+        const name = this.styleClass(styles[style]);
+        span.className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
+        span._styleClass = name || null;
+        this.placeRun(span, name, cx + x, cy + y, height, spread);
+        fillRun(span, text, parts, spans, join);
+        // Where its characters are in the text (UTF-16, as JS strings).
+        span._start = start;
+        // Which run it is (attachments' copy texts name it).
+        span._run = i;
+        // The line's break, for copying (`copy`).
+        if (after) span._after = after;
+        if (el._animation.color) span.style.color = el._animation.color;
+        frag.append(span);
+      });
       for (const span of [...el.querySelectorAll(":scope > .nsh-run, :scope > .nsh-run-bg")]) span.remove();
       el.insertBefore(frag, firstOver(el));
-      el._links = spans.length ? spans : null;
-      this.linkStops(el);
+      this.linksDrawn(el, spans, runs);
       const part = focused === null ? null : spans.find((l) => l.node === focused && l.parts?.[0]?.tabIndex === 0)?.parts[0];
       part?.focus({ preventScroll: true });
     } finally {
@@ -5997,10 +6132,6 @@ class Player {
     if (el._focusedLink != null && !(now?._link?.node === el._focusedLink && el.contains(now))) this.linkFocus(el, null);
     else this.linkRing(el);
     this.lineBreaks(el);
-    if (spans.some((l) => l.stop) && !el._linkFocusListeners) this.installLinkFocus(el);
-    if (!el._linkHoverListeners && spans.some((l) => l.events.has("onMouseEnter") || l.events.has("onMouseLeave"))) {
-      this.installLinkHover(el);
-    }
   }
 
   /**
@@ -6045,7 +6176,7 @@ class Player {
     const p = el._props;
     const reach = this.seenByKeys(el) && !this.keysOff(el) && !p?.hidden;
     for (const link of el._links ?? []) {
-      const stop = reach && link.stop && PRESS_EVENTS.some((e) => link.events.has(e));
+      const stop = reach && link.stop && link.presses;
       link.parts?.forEach((part, i) => {
         if (stop && i === 0) part.tabIndex = 0;
         // An `a` is a stop of its own unless told otherwise.
@@ -6506,9 +6637,10 @@ class Player {
     // read on its own (a rich editor's text area, which places its caret).
     const pressable = el._button && el._kind !== "input" && p.accessible !== false;
     const role = ARIA_ROLES[p.role] ?? (p.role && p.role !== "none" ? p.role : pressable ? "button" : null);
-    // A combo box or text box that is an input is its field, which keeps
-    // the focus (`fieldAria`); the view around it is no second element.
-    set("role", el._field && (p.role === "combobox" || p.role === "textbox") ? null : role);
+    // A combo box, text box or spinbutton that is an input is its field, which
+    // keeps the focus (`fieldAria`); the view around it is no second element.
+    const fieldRole = el._field && (p.role === "combobox" || p.role === "textbox" || p.role === "spinbutton");
+    set("role", fieldRole ? null : role);
     if (!el._field) {
       set("aria-label", p.label ?? el._textLabel);
       set("aria-description", p.hint);
@@ -6541,14 +6673,20 @@ class Player {
     set("aria-level", p.level);
     const [min, max, now, text] = p.value ?? [];
     // On a range widget only: ARIA refuses `aria-value*` on any other role.
-    const range = RANGE_ROLES.has(role);
+    // A spinbutton input exposes its range on the field (`fieldAria`).
+    const range = RANGE_ROLES.has(role) && !(el._field && p.role === "spinbutton");
     set("aria-valuemin", range ? min : null);
     set("aria-valuemax", range ? max : null);
-    set("aria-valuenow", range ? now : null);
+    // ARIA 1.2 requires `aria-valuenow` on a focusable `separator`; default to
+    // 0 when no numeric value was provided (such as a standalone resize handle).
+    const valueNow = range
+      ? (now ?? (role === "separator" && el.tabIndex >= 0 ? 0 : null))
+      : null;
+    set("aria-valuenow", valueNow);
     set("aria-valuetext", range ? text : null);
     // Any other role's value (a combo box's, a button's) describes it
     // (`valueNode`); an input's field holds its own.
-    const value = range || el._field ? null : (text ?? now);
+    const value = RANGE_ROLES.has(role) || el._field ? null : (text ?? now);
     if (value != null && value !== "") {
       el._value = String(value);
       (this.valued ??= new Set()).add(el);
@@ -6691,10 +6829,33 @@ class Player {
     const combobox = p.role === "combobox";
     // A text box's field is the text box, and a textarea is multi-line.
     const textbox = p.role === "textbox";
-    set("role", combobox ? "combobox" : textbox ? "textbox" : null);
+    // A spinbutton's field is the spinbutton, with its range attributes.
+    const spinbutton = p.role === "spinbutton";
+    const role = combobox || textbox || spinbutton ? p.role : null;
+    const had = field._role ?? null;
+    if (role !== had) {
+      field._role = role;
+      set("role", role);
+      // The wrapper held it until now, as it did the name.
+      if (role) setAriaAttribute(el, "role", null);
+    }
     set("aria-multiline", textbox && field.tagName === "TEXTAREA" ? "true" : null);
     set("aria-expanded", combobox && p.expanded != null ? String(p.expanded) : null);
     set("aria-haspopup", combobox && p.hasPopup && "listbox");
+    // Any other field has no range to write, nor one to clear.
+    if (spinbutton || had === "spinbutton") {
+      const [min, max, now, text] = (spinbutton && p.value) || [];
+      set("aria-valuemin", min);
+      set("aria-valuemax", max);
+      set("aria-valuenow", now);
+      set("aria-valuetext", text);
+      if (had !== "spinbutton") {
+        setAriaAttribute(el, "aria-valuemin", null);
+        setAriaAttribute(el, "aria-valuemax", null);
+        setAriaAttribute(el, "aria-valuenow", null);
+        setAriaAttribute(el, "aria-valuetext", null);
+      }
+    }
     // A field made after the relations takes them (`linkRelations`).
     if (el._related) (this.relating ??= new Set()).add(el);
   }
@@ -12244,7 +12405,8 @@ class Player {
     this.earlierEntries = earlierEntries(history.state);
     // A press or key of the user's is a navigation of its own: its pages
     // get new entries, as the browser drops the forward ones for them.
-    for (const type of ["pointerdown", "keydown"]) {
+    // (`click`: a screen reader's press has neither of the others.)
+    for (const type of ["pointerdown", "keydown", "click"]) {
       window.addEventListener(type, () => (this.earlierEntries = null), { capture: true, once: true });
     }
     // Entries are this page load's: those of an earlier load (a reload
@@ -12433,6 +12595,8 @@ class Player {
    * Pages deeper than the earlier load's are pushed after it. Returns the
    * depth the entries now have. An app whose first pages are its root only
    * (a wide layout) keeps the entry as its first, in a session of its own.
+   * With fewer pages than the entry had, `syncHistory` takes the entry over
+   * as deep as it was and goes back from it.
    */
   takeEarlierEntries(depth, earlier) {
     const have = this.historyDepth;
@@ -12448,6 +12612,15 @@ class Player {
     history.replaceState(this.historyState(at), "");
     this.historyDepth = at;
     return at;
+  }
+
+  /** Whether the entry the earlier load's root had, under its current one,
+   * has the address shown (the Navigation API tells; `false` without it). */
+  earlierRootHere(earlier) {
+    const index = earlier.depth ? earlier.depths.lastIndexOf(0) : earlier.index;
+    const at = navigationIndex();
+    if (index < 0 || at == null) return false;
+    return globalThis.navigation.entries?.()[at - (earlier.index - index)]?.url === location.href;
   }
 
   /** A new run starts at the app's first entry. */
@@ -12740,12 +12913,36 @@ class Player {
     const depth = this.backDepth();
     let have = this.historyDepth;
     // Entries pushed now would go after the entry a waiting step leaves
-    // (`stepHistory`): they are written once its traversal lands.
-    if (this.owedTo != null && depth > have) return;
-    // The first pages shown on an earlier load's entry take its entries.
+    // (`stepHistory`), or the one a step back from an earlier load's entry
+    // does: they are written once its traversal lands.
+    if (!this.ignoredPops) this.leavingEarlier = false;
+    if ((this.owedTo != null || this.leavingEarlier) && depth > have) return;
     const earlierLoad = this.earlierEntries;
-    this.earlierEntries = null;
-    if (depth > have) have = this.takeEarlierEntries(depth, earlierLoad);
+    if (earlierLoad && !depth && (this.pageUrl == null || this.pageUrl === location.href)) {
+      // The app's root at the entry's own address: all it shows (a wide
+      // layout), or its pages are still to come.
+      earlierLoad.rootShown = true;
+    } else if (earlierLoad) {
+      // The first pages shown on an earlier load's entry take its entries,
+      // and so does the root at an address of its own, whose pages are
+      // still to come (one pushed goes after the entry). Pages that come
+      // over the root with no address (a dialog) leave the root's when they
+      // go: they take the entries only over a root of that address.
+      this.earlierEntries = null;
+      const fewer = depth < earlierLoad.depth && (depth > 0 || !this.pageUrlPush);
+      if ((fewer || depth) && (!earlierLoad.rootShown || this.pageUrl != null || this.earlierRootHere(earlierLoad))) {
+        have = this.takeEarlierEntries(fewer ? earlierLoad.depth : depth, earlierLoad);
+        if (depth < have) {
+          this.leavingEarlier = true;
+          // The entry gone back to is the page's shown, at the address the
+          // page loaded unless the app set another.
+          if (this.pageUrl == null) {
+            this.pageUrl = location.href;
+            this.pageUrlDepth = depth;
+          }
+        }
+      }
+    }
     const held = depth > have && this.heldIndex === this.historyIndex && this.holdsBack();
     const earlier = this.writeEarlierUrls(depth, have, held);
     if (held) this.liftHeldEntry();
@@ -14206,7 +14403,7 @@ class Player {
       case "playerSet": this.playerSet(args[0], { volume: args[1], rate: args[2], loop: args[3] }); break;
       case "playerClose": this.playerClose(args[0]); break;
       case "setBadge": this.setBadge(args[0]); break;
-      case "openUrl": this.event(ROOT_ID, "onOpenUrl", { id: args[0], opened: this.openUrl(args[1]) }); break;
+      case "openUrl": this.hostOpenUrl(args[0], args[1]); break;
       case "setClipboard": this.writeClipboard(args[0], undefined, (written) => this.event(ROOT_ID, "onClipboardWrite", { written })); break;
       case "setClipboardItem": this.writeClipboard(args[0], args[1] ?? undefined, (written) => this.event(ROOT_ID, "onClipboardWrite", { written })); break;
       case "readClipboard": this.readClipboard(args[0], args[1]); break;
@@ -14916,9 +15113,10 @@ class Player {
     }
   }
 
-  // `openUrl` (the URL passed nsh_core::open_url's check): a web page in a
-  // new tab, another scheme (mailto:, tel:, ...) through the browser's
-  // handler. Whether the browser let it open (a blocked pop-up is false).
+  // `openUrl` of a URL the page's host did not take (`hostOpenUrl`; the URL
+  // passed nsh_core::open_url's check): a web page in a new tab, another
+  // scheme (mailto:, tel:, ...) through the browser's handler. Whether the
+  // browser let it open (a blocked pop-up is false).
   openUrl(url) {
     let opened = null;
     try {
@@ -15189,6 +15387,42 @@ class Player {
       const done = typeof host?.post === "function" ? host.post(name, args) : host?.call?.(name, args);
       Promise.resolve(done).catch(() => {});
     } catch {}
+  }
+
+  /**
+   * The app's `openUrl`: `options.host.openUrl(url)` takes the URL when it
+   * answers `true` or a promise of it. Any other answer leaves it to the
+   * browser (`openUrl`), as a throw or a rejection does, which the console
+   * reports. Only a promise is waited for: a browser lets a page open a
+   * tab only shortly after the user's press (Safari is the strictest), so
+   * any other answer goes on in this task.
+   */
+  hostOpenUrl(request, url) {
+    const app = this.app;
+    const settle = (taken) => {
+      // An app replaced meanwhile gets no answer, and its URL stays closed.
+      if (app !== this.app) return;
+      this.event(ROOT_ID, "onOpenUrl", { id: request, opened: taken === true || this.openUrl(url) });
+    };
+    if (!this.options.host?.openUrl) return settle(false);
+    const failed = (err) => {
+      console.warn("[nsh] host.openUrl:", err);
+      settle(false);
+    };
+    // Once the current engine call finished, still in this task: the page
+    // may run another app in this one's place, which stops the engine.
+    this.call(() => {
+      // It did, over an earlier URL of the same batch.
+      if (app !== this.app) return;
+      let taken;
+      try {
+        taken = this.options.host.openUrl(url);
+      } catch (err) {
+        return failed(err);
+      }
+      if (typeof taken?.then === "function") Promise.resolve(taken).then(settle, failed);
+      else settle(taken);
+    });
   }
 
   /**
