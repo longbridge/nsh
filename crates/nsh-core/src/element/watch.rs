@@ -319,8 +319,13 @@ impl Watches {
         self.pending.set(true);
     }
 
-    /// Marks the placement watches whose container `node` was, which is
-    /// gone: their elements are on their own.
+    /// Whether a watch that follows placement has no container.
+    pub(crate) fn some_uncontained(&self) -> bool {
+        self.containers.len() < self.counts.watches.get()
+    }
+
+    /// Marks the placement watches whose container is `node`, which a node
+    /// left or came to, or which is gone.
     pub(crate) fn dirty_contained(&self, node: NodeId) {
         let first = self.containers.partition_point(|&(at, _)| at < node);
         let contained = self.containers[first..].iter();
