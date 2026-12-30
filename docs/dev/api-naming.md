@@ -470,7 +470,6 @@ them yet (`compatibility.md`). The frozen RN-shaped modules keep their names. A 
 | **`nsh`: the environment** | | | |
 | `Platform.OS`, `Platform.Version`, `Platform.constants` | `platform.os`, `platform.version: string` | Environment | A constant object; Android's version is its API level as a string (`"35"`) |
 | `Platform.isPad`, `isTV`, `isDesktop`, `isMacCatalyst`, `constants.interfaceIdiom` | `platform.idiom: "phone" \| "pad" \| "mac" \| "tv" \| "desktop" \| "terminal"`, `platform.desktop`, `platform.catalyst` | Environment | `isDesktop` is `platform.desktop` ("One definition of desktop") |
-| Android `Sensor.TYPE_HINGE_ANGLE`; Jetpack WindowManager's `FoldingFeature` | `platform.foldable: boolean` (Rust `is_foldable() -> bool`) | Environment | A fact of the device next to `idiom`, constant: the idiom of a fold changes as it opens, and `reservedRegions()` is where the fold is, which is empty while it lies flat. An adjective, as `desktop` and `catalyst`. Android alone tells, by the sensor (its system feature can be missing where the sensor is there), so no Jetpack library; UIKit does not name the device, so an iPhone that folds is `false` |
 | `Platform.select(spec)` | `platform.select(spec)` | Environment | Same spec |
 | `PixelRatio.get()` | `pixelRatio(): number` (accessor, reactive) | Environment | Follows the window to another screen |
 | `PixelRatio.getFontScale()` | `fontScale()` | Environment | Already exists |

@@ -41,9 +41,6 @@ pub struct Environment {
     pub font_curve: Option<[Points; 9]>,
     /// Less motion asked for.
     pub reduce_motion: bool,
-    /// A keyboard with keys is there to type on
-    /// ([`crate::platform::Environment::hardware_keyboard`]).
-    pub hardware_keyboard: bool,
     /// A screen reader runs.
     pub screen_reader: bool,
     /// The platform's screen readers follow active descendants
@@ -65,8 +62,6 @@ pub struct Environment {
     pub os_version: (u16, u16),
     /// The kind of device.
     pub idiom: Idiom,
-    /// The device folds ([`crate::platform::Environment::foldable`]).
-    pub foldable: bool,
     /// The user's locale, for formatting numbers and dates.
     pub locale: Locale,
     /// The user's locale settings: the preferred languages, the time zone
@@ -167,7 +162,6 @@ impl Default for Environment {
             font_scale: 1.0,
             font_curve: None,
             reduce_motion: false,
-            hardware_keyboard: false,
             screen_reader: false,
             reads_active_descendants: false,
             keyboard_cues: None,
@@ -177,7 +171,6 @@ impl Default for Environment {
             platform: None,
             os_version: (0, 0),
             idiom: Idiom::Phone,
-            foldable: false,
             locale: Locale::EN_US,
             locale_settings: LocaleSettings::default(),
             apple_keyboard: false,

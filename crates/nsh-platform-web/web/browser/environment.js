@@ -26,8 +26,7 @@ export function createEnvironment(reactive, invoke, dom, wake) {
   const initial = { window: { width: 0, height: 0 }, safeArea: { top: 0, right: 0, bottom: 0, left: 0 },
     reservedRegions: [],
     titleBar: { height: 0, left: 0, right: 0 }, keyboard: { height: 0, duration: 0.25 },
-    colorScheme: "light", accentColor: null, fontScale: 1, pixelRatio: 1, locale: "en-US", reduceMotion: false,
-    hardwareKeyboard: false, screenReader: false, host: false,
+    colorScheme: "light", accentColor: null, fontScale: 1, pixelRatio: 1, locale: "en-US", reduceMotion: false, screenReader: false, host: false,
     lifecycle: "active", shaders: true, wakeCount: 0,
     network: { online: true, kind: "unknown", expensive: false, constrained: false, cellularData: "unknown" },
     horizontalSizeClass: "compact", verticalSizeClass: "compact",
@@ -39,7 +38,7 @@ export function createEnvironment(reactive, invoke, dom, wake) {
   // (`setInputModality`): none before any.
   const inputModality = reactive.signal(null);
   const insets = reactive.context(() => fields.safeArea());
-  const platform = { name: "web", os: "web", version: "0.0", idiom: "desktop", desktop: true, catalyst: false, foldable: false,
+  const platform = { name: "web", os: "web", version: "0.0", idiom: "desktop", desktop: true, catalyst: false,
     select(spec) {
       if (!spec || typeof spec !== "object") return undefined;
       const keys = platform.name !== platform.os ? [platform.name, platform.os] : [platform.os];
@@ -99,8 +98,6 @@ export function createEnvironment(reactive, invoke, dom, wake) {
     fpsEnabled: () => false,
     perfStats: () => null,
     inputModality: () => inputModality(),
-    // The page's idiom decides: a phone's or a tablet's browser cannot tell.
-    hardwareKeyboard: () => fields.hardwareKeyboard(),
   };
   const accessibility = { reduceMotion: () => fields.reduceMotion(), screenReaderEnabled: () => fields.screenReader() };
   // nsh-js's `appInfo` (`env.rs`): what the build wrote, handed over by

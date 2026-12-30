@@ -6204,7 +6204,6 @@
 			pixelRatio: 1,
 			locale: "en-US",
 			reduceMotion: false,
-			hardwareKeyboard: false,
 			screenReader: false,
 			host: false,
 			lifecycle: "active",
@@ -6239,7 +6238,6 @@
 			idiom: "desktop",
 			desktop: true,
 			catalyst: false,
-			foldable: false,
 			select(spec) {
 				if (!spec || typeof spec !== "object") return void 0;
 				const keys = platform.name !== platform.os ? [platform.name, platform.os] : [platform.os];
@@ -6294,8 +6292,7 @@
 			network: () => fields.network(),
 			fpsEnabled: () => false,
 			perfStats: () => null,
-			inputModality: () => inputModality(),
-			hardwareKeyboard: () => fields.hardwareKeyboard()
+			inputModality: () => inputModality()
 		};
 		const accessibility = {
 			reduceMotion: () => fields.reduceMotion(),

@@ -1313,24 +1313,6 @@ const choose = (item: string) => {
 };
 ```
 
-### hardwareKeyboard
-
-```ts
-const hardwareKeyboard: Accessor<boolean>;
-```
-
-用户是否有带按键的键盘可以打字，响应式。在 iOS 和 iPadOS 上，连接着键盘（妙控键盘、蓝牙或 USB 键盘）时为 `true`；在 Android 上，连接着且没有收起时为 `true`；键盘接上或断开时随之变化。在桌面、桌面浏览器和终端中始终为 `true`；在手机和平板的浏览器里无从得知，与 tvOS 一样为 `false`。Rust：`hardware_keyboard() -> bool`。
-
-它决定一个界面可以自己做什么：打开时让输入框获得焦点（在手机上这会弹出屏幕键盘，挡住用户要看的内容）；用 Return 发送（屏幕键盘的 Return 是换行）；只把快捷键展示给按得到的人。要知道用户此刻在用键盘还是指针，用 [`inputModality`](#inputmodality)。
-
-```tsx
-import { hardwareKeyboard, Text } from "nsh";
-
-<If when={hardwareKeyboard()}>
-  <Text>Return 发送，Shift+Return 换行</Text>
-</If>
-```
-
 ### shadersAvailable
 
 ```ts
@@ -1356,7 +1338,6 @@ interface Platform {
   readonly idiom: "phone" | "pad" | "mac" | "tv" | "desktop" | "terminal";
   readonly desktop: boolean;
   readonly catalyst: boolean;
-  readonly foldable: boolean;
   select<T>(spec: PlatformSelectSpec<T>): T | undefined;
 }
 ```
@@ -1370,7 +1351,6 @@ interface Platform {
 | `idiom` | `idiom() -> Idiom` | 设备类型：在终端里（`--target tui`）是 `"terminal"`：画在字符格子上，适用桌面行为（`desktop` 为 `true`；`os` 仍是本机的操作系统）；其他情况下 `desktop` 为 `true` 时恰好是 `"desktop"`，否则是 `"phone"`、`"pad"`（iPad、Android 平板、以 iPad 形态运行的 Mac Catalyst）、`"mac"`（以 UIKit 的 Mac 形态运行的 Mac Catalyst，属于移动端形态）或 `"tv"`（Apple TV、Android TV）。 |
 | `desktop` | `is_desktop() -> bool` | 适用桌面行为：macOS、Windows、Linux、有鼠标且窗口较宽的浏览器，以及终端。`desktop={{…}}` 属性、`select({ desktop })` 和 `idiom` 的 `"desktop"`（终端除外）都以它为准。Mac Catalyst 运行 iOS 后端，属于移动端：那里适用 `ios={{…}}` 属性。[`nsh/desktop`](./nsh-desktop.md#isavailable) 的 `isAvailable` 是更窄的判断，表示它的窗口和菜单 API 可用，即 macOS、Windows 和 Linux。 |
 | `catalyst` | `is_catalyst() -> bool` | 应用运行在 Mac Catalyst 下，无论是 Mac 形态还是 iPad 形态（`os` 为 `"ios"`）。 |
-| `foldable` | `is_foldable() -> bool` | 设备可以折叠（以系统能告知的为准）：带铰链角度传感器的 Android 设备，折叠或展开时都是。展开后，内屏与平板一样宽时 `idiom` 为 `"pad"`，因此 `platform.foldable && platform.idiom === "pad"` 就是展开的折叠屏。iOS 上由 [`reservedRegions`](#reservedregions) 报告折痕的位置。 |
 | `select(spec)` | `match os() { … }` | 当前平台对应的值（见下文）。 |
 
 ```tsx tabs

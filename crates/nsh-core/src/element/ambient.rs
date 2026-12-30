@@ -107,7 +107,6 @@ struct EnvSignals {
     font_scale: Memo<f32>,
     font_scaling: Memo<crate::platform::FontScaling>,
     reduce_motion: Memo<bool>,
-    hardware_keyboard: Memo<bool>,
     screen_reader: Memo<bool>,
     rtl: Memo<bool>,
     pixel_ratio: Memo<f32>,
@@ -160,7 +159,6 @@ impl EnvSignals {
                     signal.with(|e| crate::platform::FontScaling::new(e.font_scale, e.font_curve))
                 }),
                 reduce_motion: part!(reduce_motion),
-                hardware_keyboard: part!(hardware_keyboard),
                 screen_reader: part!(screen_reader),
                 rtl: part!(rtl),
                 pixel_ratio: part!(pixel_ratio),
@@ -458,16 +456,6 @@ pub fn reduce_motion() -> bool {
     env(|e| e.reduce_motion)
 }
 
-/// The user types on a keyboard with keys, not only on the screen's (TS:
-/// `hardwareKeyboard()`): one attached to a phone or tablet, folded out or
-/// connected over Bluetooth, followed as it comes and goes; always so on a
-/// desktop ([`crate::platform::Environment::hardware_keyboard`]). It tells
-/// whether to say which keys do what, whether Return sends a message, and
-/// whether taking the keyboard focus on its own brings the on-screen keyboard
-/// up.
-pub fn hardware_keyboard() -> bool {
-    env(|e| e.hardware_keyboard)
-}
 /// A screen reader runs (TS: `screenReaderEnabled()`).
 ///
 /// On Windows this is the system's screen reader flag
@@ -643,18 +631,6 @@ pub fn cell_size() -> Option<Size<Points>> {
     with_data(|d| d.ambient.env.as_ref().map(|e| e.env))
         .expect("the core sets the environment")
         .with_untracked(|e| e.cell)
-}
-
-/// Whether the device folds, as far as its system tells (TS:
-/// `platform.foldable`): an Android device with a hinge angle sensor, folded
-/// or not; it does not change. `false` elsewhere, an iPhone that folds
-/// included: UIKit reports its fold where it is ([`reserved_regions`]), not
-/// the hinge. An unfolded one is [`Idiom::Pad`] only when its inner display is
-/// as wide as a tablet's, so read [`idiom`] too for a tablet that folds.
-pub fn is_foldable() -> bool {
-    with_data(|d| d.ambient.env.as_ref().map(|e| e.env))
-        .expect("the core sets the environment")
-        .with_untracked(|e| e.foldable)
 }
 
 /// Whether the app runs under Mac Catalyst, in every idiom (TS:

@@ -35,7 +35,6 @@ import ModuleUrl from "./module-url";
 import WebLoad from "./web-load";
 import WebEvaluate from "./web-evaluate";
 import WebAvailable from "./web-available";
-import PlatformFoldable from "./platform-foldable";
 import ShadersAvailable from "./shaders-available";
 import Steps from "./steps";
 
@@ -73,7 +72,6 @@ const cases: Record<string, () => JSX.Element> = {
   "web-evaluate": WebEvaluate,
   "web-available": WebAvailable,
   "shaders-available": ShadersAvailable,
-  "platform-foldable": PlatformFoldable,
 };
 const shown = signal("");
 

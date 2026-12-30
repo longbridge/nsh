@@ -486,13 +486,6 @@ pub struct Environment {
     /// The user asked for less motion (iOS Reduce Motion, Android's
     /// animator duration scale at 0).
     pub reduce_motion: bool,
-    /// A keyboard with keys is there to type on, besides the screen's:
-    /// `GCKeyboard` on iOS, the configuration's `keyboard` on Android, each
-    /// followed as one comes and goes. `None` (the default) where the
-    /// platform does not say: yes where desktop behavior applies
-    /// ([`Self::desktop`]) and in a terminal, no in a phone's or a tablet's
-    /// browser, which cannot tell ([`Environment::hardware_keyboard()`]).
-    pub hardware_keyboard: Option<bool>,
     /// Device pixels per point.
     pub pixel_ratio: f32,
     /// A screen reader runs (VoiceOver, TalkBack).
@@ -525,10 +518,6 @@ pub struct Environment {
     pub os_version: (u16, u16),
     /// The kind of device.
     pub idiom: Idiom,
-    /// The device folds (TS: `platform.foldable`): it has a hinge the
-    /// platform can tell of, Android's hinge angle sensor. `false` where the
-    /// system says nothing of it.
-    pub foldable: bool,
     /// A browser on an Apple platform (macOS, iOS): its keyboard shortcuts
     /// follow Apple's conventions ([`crate::keymap::apple_keys`]: `mod` is
     /// Command, labels use ⌘). Only read for [`Os::Web`]; the other OSes
@@ -688,13 +677,6 @@ impl Environment {
         self.idiom.desktop_on(self.os)
     }
 
-    /// Whether a keyboard with keys is there to type on
-    /// ([`field@Environment::hardware_keyboard`], or by the idiom; TS:
-    /// `hardwareKeyboard()`).
-    pub fn hardware_keyboard(&self) -> bool {
-        self.hardware_keyboard.unwrap_or_else(|| self.desktop())
-    }
-
     /// The idiom apps see (TS: `platform.idiom`, [`Idiom::reported_on`]).
     pub fn reported_idiom(&self) -> Idiom {
         self.idiom.reported_on(self.os)
@@ -728,7 +710,6 @@ impl Default for Environment {
             rtl: false,
             explicit_direction: false,
             reduce_motion: false,
-            hardware_keyboard: None,
             pixel_ratio: 1.0,
             screen_reader: false,
             reads_active_descendants: false,
@@ -737,7 +718,6 @@ impl Default for Environment {
             platform: None,
             os_version: (0, 0),
             idiom: Idiom::Phone,
-            foldable: false,
             apple_keyboard: false,
             ctrl_for_command: false,
             locale: Locale::EN_US,

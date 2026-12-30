@@ -22,7 +22,6 @@ demo: guide-device
 | `safe_area()` | `safeArea()`（`nsh`） | surface 中未被系统 UI 遮挡的 inset：上、右、下、左。 |
 | `cx.insets()` | `safeAreaInsets()`（`nsh`） | 调用组件渲染位置（页面、对话框）的 inset。 |
 | `keyboard_height()`、`keyboard_duration()` | `keyboardFrame()`（`nsh`） | 软键盘的高度和动画时长。 |
-| `hardware_keyboard()` | `hardwareKeyboard()`（`nsh`） | 是否有带按键的键盘可以打字：iOS 和 Android 上看是否连接着，桌面和桌面浏览器上始终有（[`hardwareKeyboard`](../modules/nsh.md#hardwarekeyboard)）。 |
 | `locale()` | `locale()`（`nsh`） | 用户的区域设置，BCP 47 标签（`"en-US"`、`"zh-Hans-CN"`）：`Intl` 默认按它格式化。 |
 | `locale_settings()` | `localeSettings()`（`nsh`） | 用户的语言与地区设置：偏好语言、时区、12 小时制或 24 小时制、每周的第一天、度量单位和温度单位（[语言与地区设置](#语言与地区设置)）。 |
 | `lifecycle()` | `lifecycle()`（`nsh`） | 应用是否正在使用：`active`、`inactive`（可见但没有焦点）或 `background`（[在后台](#在后台)）。 |
@@ -535,7 +534,9 @@ fn BottomBar(cx: Scope<NoEvent>) -> impl IntoElement {
 - `"division"`：屏幕在这里分开（折痕）。让内容避开它：把居中的栏移到一侧，或在中间留出空隙。
 - `"occlusion"`：这里被遮住（摄像头）。让重要内容避开它。
 
-每个区域的 `bounds` 已经包含可交互内容需要留出的边距。系统自己的控件（alert、菜单、sheet、分栏视图）会自己避开；这个列表是给应用自己的布局用的。只做小调整，不要整体换布局，这样折叠时界面不会跳动。平台不报告时列表为空：iOS 27.1 之前、其他设备，以及其他平台。Android 的折叠屏（Jetpack WindowManager 的 display feature）可能是下一个来源。
+每个区域的 `bounds` 已经包含可交互内容需要留出的边距。系统自己的控件（alert、菜单、sheet、分栏视图）会自己避开；这个列表是给应用自己的布局用的。只做小调整，不要整体换布局，这样折叠时界面不会跳动。平台不报告时列表为空：iOS 27.1 之前、其他设备，以及其他平台。
+
+在 Android 上，系统只通过 Jetpack 库 WindowManager 告知折痕，嵌入原生应用的 NSH 应用要经由宿主获得：宿主自带这个库，把半折状态下的折痕传给 [`NshView.setWindowFold`](./android.md#折叠屏)，应用就会在折痕穿过其视图的位置读到一个 `"division"`。NSH 单独打包的应用没有这样的宿主，在 Android 上读不到折痕。
 
 ```tsx tabs
 import { View, reservedRegions } from "nsh";
@@ -568,7 +569,7 @@ fn chat() -> impl IntoElement {
 
 ## 平台
 
-Rust 中的 `os()`、`os_version()`、`idiom()`、`is_desktop()`、`is_catalyst()` 和 `is_foldable()`，以及 TSX 中 `nsh` 的常量 `platform`，描述应用运行的平台。它们在应用运行期间保持不变。
+Rust 中的 `os()`、`os_version()`、`idiom()`、`is_desktop()` 和 `is_catalyst()`，以及 TSX 中 `nsh` 的常量 `platform`，描述应用运行的平台。它们在应用运行期间保持不变。
 
 | Rust | TSX | 说明 |
 |---|---|---|
@@ -577,7 +578,6 @@ Rust 中的 `os()`、`os_version()`、`idiom()`、`is_desktop()`、`is_catalyst(
 | `idiom()` | `platform.idiom` | `Idiom::Phone`、`Pad`、`Mac`、`Tv`、`Desktop` 或 `Terminal`；在终端中为 `Terminal`，否则 `is_desktop()` 成立时恰好是 `Desktop`。 |
 | `is_desktop()` | `platform.desktop` | macOS、Windows 或 Linux、桌面浏览器或终端（[桌面与移动端](./platform-specific.md#桌面与移动端)）。 |
 | `is_catalyst()` | `platform.catalyst` | Mac Catalyst，无论哪种界面风格。 |
-| `is_foldable()` | `platform.foldable` | 带铰链角度传感器的 Android 设备，折叠或展开时都是。 |
 
 TSX 的 `platform` 完整成员：
 
@@ -588,7 +588,6 @@ TSX 的 `platform` 完整成员：
 | `platform.idiom` | `"phone"`、`"pad"`、`"mac"`、`"tv"`、`"desktop"` 或 `"terminal"`。在终端中为 `"terminal"`，否则 `platform.desktop` 为 `true` 时恰好是 `"desktop"`。`"mac"` 是 Mac Catalyst 下 UIKit 的 Mac 界面风格，属于移动端界面风格。 |
 | `platform.desktop` | 适用桌面行为：macOS、Windows、Linux、桌面浏览器和终端。`desktop={{…}}` 属性和 `platform.select({ desktop })` 以它为准。 |
 | `platform.catalyst` | 应用运行在 Mac Catalyst 下（`os` 为 `"ios"`），无论是 Mac 还是 iPad 界面风格。 |
-| `platform.foldable` | 设备可以折叠（以系统能告知的为准）：带铰链角度传感器的 Android 设备，折叠或展开时都是。展开后，内屏与平板一样宽时 idiom 为 `"pad"`。iOS 上由 `reservedRegions()` 报告折痕的位置。 |
 | `platform.select(spec)` | 当前平台对应的值；见[平台特定代码](./platform-specific.md#platformselect)。 |
 
 ```tsx tabs

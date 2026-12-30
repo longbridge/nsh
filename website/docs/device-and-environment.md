@@ -22,7 +22,6 @@ In Rust the accessors are functions of `nsh_core::prelude`; in TSX they come fro
 | `safe_area()` | `safeArea()` (`nsh`) | Insets of the surface not covered by system UI: top, right, bottom, left. |
 | `cx.insets()` | `safeAreaInsets()` (`nsh`) | The insets where the calling component renders (a page, a dialog). |
 | `keyboard_height()`, `keyboard_duration()` | `keyboardFrame()` (`nsh`) | The software keyboard's height and animation duration. |
-| `hardware_keyboard()` | `hardwareKeyboard()` (`nsh`) | Whether a keyboard with keys is there to type on: one connected on iOS and Android, always on the desktops and in a desktop browser ([`hardwareKeyboard`](../modules/nsh.md#hardwarekeyboard)). |
 | `locale()` | `locale()` (`nsh`) | The user's locale as a BCP 47 tag (`"en-US"`, `"zh-Hans-CN"`): what `Intl` formats for by default. |
 | `locale_settings()` | `localeSettings()` (`nsh`) | The user's locale settings: the preferred languages, the time zone, 12- or 24-hour time, the day weeks start on, the units of measurements and of temperatures ([Locale settings](#locale-settings)). |
 | `lifecycle()` | `lifecycle()` (`nsh`) | Whether the app is in use: `active`, `inactive` (visible without the focus) or `background` ([In the background](#in-the-background)). |
@@ -548,7 +547,9 @@ Inside the safe area, a device can reserve parts of the surface. On iPhone Duo, 
 - `"division"`: the display divides there (a fold). Keep content clear of it: move a centered column to one side, or leave a gap down the middle.
 - `"occlusion"`: something covers it (a camera). Keep what matters out of it.
 
-Each region's `bounds` include the margin that interactive content keeps from it. The system's own controls (alerts, menus, sheets, split views) move by themselves; the list is for the app's own layout. Make small adjustments rather than a new layout, so nothing jumps as the device folds. The list is empty where the platform reports none: before iOS 27.1, on other devices, and on the other platforms. Android's folding displays (Jetpack WindowManager's display features) are a likely next source.
+Each region's `bounds` include the margin that interactive content keeps from it. The system's own controls (alerts, menus, sheets, split views) move by themselves; the list is for the app's own layout. Make small adjustments rather than a new layout, so nothing jumps as the device folds. The list is empty where the platform reports none: before iOS 27.1, on other devices, and on the other platforms.
+
+Android tells of a fold only in the Jetpack library WindowManager, so an app embedded in a native app gets it through its host: the host brings the library and passes the fold of a half-open display to [`NshView.setWindowFold`](./android.md#a-folding-display), and the app reads a `"division"` where the fold crosses its view. An app NSH packages on its own has no such host and gets no fold on Android.
 
 ```tsx tabs
 import { View, reservedRegions } from "nsh";
@@ -581,7 +582,7 @@ In tests, `open(entry, { reservedRegions })` of `nsh/test` gives the app a fold 
 
 ## The platform
 
-`os()`, `os_version()`, `idiom()`, `is_desktop()`, `is_catalyst()` and `is_foldable()` in Rust, and the `platform` constant from `nsh` in TSX, describe where the app runs. They stay the same while the app runs.
+`os()`, `os_version()`, `idiom()`, `is_desktop()` and `is_catalyst()` in Rust, and the `platform` constant from `nsh` in TSX, describe where the app runs. They stay the same while the app runs.
 
 | Rust | TSX | Description |
 |---|---|---|
@@ -590,7 +591,6 @@ In tests, `open(entry, { reservedRegions })` of `nsh/test` gives the app a fold 
 | `idiom()` | `platform.idiom` | `Idiom::Phone`, `Pad`, `Mac`, `Tv`, `Desktop` or `Terminal`; `Terminal` in a terminal, else `Desktop` exactly where `is_desktop()` holds. |
 | `is_desktop()` | `platform.desktop` | macOS, Windows or Linux, a desktop browser or a terminal ([Desktop and mobile](./platform-specific.md#desktop-and-mobile)). |
 | `is_catalyst()` | `platform.catalyst` | Mac Catalyst, in either of its idioms. |
-| `is_foldable()` | `platform.foldable` | An Android device with a hinge angle sensor, folded or not. |
 
 TSX's `platform` in full:
 
@@ -601,7 +601,6 @@ TSX's `platform` in full:
 | `platform.idiom` | `"phone"`, `"pad"`, `"mac"`, `"tv"`, `"desktop"` or `"terminal"`. `"terminal"` in a terminal, else `"desktop"` exactly where `platform.desktop` is `true`. `"mac"` is UIKit's Mac idiom under Mac Catalyst, a mobile idiom. |
 | `platform.desktop` | Desktop behavior applies: macOS, Windows, Linux, desktop browsers and terminals. `desktop={{…}}` props and `platform.select({ desktop })` follow it. |
 | `platform.catalyst` | The app runs under Mac Catalyst (`os` `"ios"`), in the Mac or the iPad idiom. |
-| `platform.foldable` | The device folds, as far as its system tells: an Android device with a hinge angle sensor, folded or not. Unfolded, its idiom is `"pad"` when the inner display is as wide as a tablet's. On iOS, `reservedRegions()` reports the fold where it is. |
 | `platform.select(spec)` | The value for this platform; see [Platform-specific code](./platform-specific.md#platformselect). |
 
 ```tsx tabs

@@ -782,7 +782,6 @@ impl RootView {
             font_scale: (body / 17.0) as f32,
             rtl: preferred_language_rtl(),
             reduce_motion: objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled(),
-            hardware_keyboard: Some(crate::hardware_keyboard::connected()),
             pixel_ratio: scale as f32,
             screen_reader: objc2_ui_kit::UIAccessibilityIsVoiceOverRunning(),
             os: nsh_engine::Os::Ios,
@@ -1065,8 +1064,7 @@ impl RootView {
             ]
         };
         let mut observers = this.ivars().observers.borrow_mut();
-        // Accessibility settings that classes (`motion-reduce:`) and JS read,
-        // and keyboards coming and going (`hardwareKeyboard()`).
+        // Accessibility settings that classes (`motion-reduce:`) and JS read.
         let weak = Weak::from_retained(this);
         let settings = RcBlock::new(move |_: NonNull<NSNotification>| {
             if let Some(view) = weak.load() {
@@ -1080,10 +1078,7 @@ impl RootView {
                 objc2_ui_kit::UIAccessibilityVoiceOverStatusDidChangeNotification,
             ]
         };
-        for name in settings_names
-            .into_iter()
-            .chain(crate::hardware_keyboard::notifications())
-        {
+        for name in settings_names {
             // SAFETY: as below.
             observers.push(unsafe {
                 center.addObserverForName_object_queue_usingBlock(
