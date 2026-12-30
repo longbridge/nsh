@@ -1506,7 +1506,9 @@ pub(crate) fn show_web_dialog(
         log::warn!("a web page out of sight may not show a dialog");
         return;
     }
-    show(surface, request, to);
+    if matches!(&to, AnswerTo::Page(_, _, dialog) if dialog.may_show()) {
+        show(surface, request, to);
+    }
 }
 
 /// Shows `dialog` as an `NSAlert`, its buttons in the dialog's order (see

@@ -61,6 +61,20 @@ test("the alert goes with its web view", async () => {
   await app.waitFor("text:heard: ready still false missed");
 });
 
+test("a page that keeps asking gives the app back", async () => {
+  const app = await start();
+  await app.press("on");
+  let asked = 0;
+  while (asked < 20 && !app.texts().includes("heard: ready done")) {
+    await app.wait(700);
+    await app.press("id:under-ok");
+    asked++;
+  }
+  // The last answer lets the page finish; nothing asks after it.
+  await app.waitFor("text:heard: ready done");
+  expect(asked).toBeLessThan(13);
+});
+
 test("a page whose web view fades away shows none", async () => {
   const app = await start();
   await app.press("remove slowly");

@@ -11,7 +11,7 @@
 
 use std::{
     io::{Read, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{
         Mutex,
         atomic::{AtomicU32, Ordering},
@@ -38,23 +38,27 @@ use platform::{
 static HEARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The script the page runs.
 static SCRIPT: Mutex<&str> = Mutex::new("");
-/// What the app is to do next: [`RELOAD`], [`REMOVE`] or [`SOURCE`].
+/// What the app is to do next: [`RELOAD`], [`REMOVE`], [`SOURCE`] or
+/// [`AGAIN`].
 static APP: AtomicU32 = AtomicU32::new(0);
 const RELOAD: u32 = 1;
 const REMOVE: u32 = 2;
 const SOURCE: u32 = 3;
+const AGAIN: u32 = 4;
 
 #[component]
 fn Page() -> impl IntoElement {
     let page = element_ref();
     let shown = signal(true);
     let other = signal(false);
+    let round = signal(0);
     let reload = page;
     set_interval(Duration::from_millis(10), move || {
         match APP.swap(0, Ordering::SeqCst) {
             RELOAD => reload.reload(),
             REMOVE => shown.set(false),
             SOURCE => other.set(true),
+            AGAIN => round.set(round.get_untracked() + 1),
             _ => {}
         }
     });
@@ -67,7 +71,8 @@ fn Page() -> impl IntoElement {
                         return "<body>another page".to_owned();
                     }
                     format!(
-                        "<body><script>const say = (m) => window.nsh.postMessage(String(m)); {script}</script></body>"
+                        "<body><script>const say = (m) => window.nsh.postMessage(String(m)); {script}</script></body><!--{}-->",
+                        round.get()
                     )
                 },
                 Some("https://example.com/a/b"),
@@ -200,16 +205,9 @@ fn check_leaving(mtm: MainThreadMarker) {
     );
     let (go, wait) = mpsc::channel::<()>();
     let answers = std::thread::spawn(move || {
-        let (mut stream, _) = server.accept().unwrap();
-        let _ = stream.read(&mut [0; 4096]);
+        let stream = server.accept().unwrap().0;
         wait.recv().unwrap();
-        let body = "<script>window.nsh.postMessage('there')</script>";
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
+        serve(stream, "<script>window.nsh.postMessage('there')</script>");
     });
     check(mtm, Box::leak(script.into_boxed_str()), |_, window| {
         sheet(window, "leaving?");
@@ -220,6 +218,86 @@ fn check_leaving(mtm: MainThreadMarker) {
         });
     });
     answers.join().unwrap();
+}
+
+/// Answers the sheets that come up until none does for a while.
+fn answer_all(window: &NSWindow) -> usize {
+    let (mut answered, mut last) = (0, Instant::now());
+    while last.elapsed() < Duration::from_millis(1500) {
+        assert!(answered < 30, "the page goes on asking");
+        if let Some(sheet) = window.attachedSheet() {
+            press(&sheet, OK);
+            answered += 1;
+            last = Instant::now();
+        }
+        pump(0.05);
+    }
+    answered
+}
+
+/// A page that keeps asking, or reloads itself to, does not keep the app from
+/// the user, and what the app loads after may ask again.
+fn check_asking_on(mtm: MainThreadMarker) {
+    let on = "say('here'); for (let i = 0; i < 40; i++) confirm('again'); say('done');";
+    check(mtm, on, |_, window| {
+        assert_eq!(answer_all(window), 10);
+        until("the loop's end", || heard("done"));
+        HEARD.lock().unwrap().clear();
+        APP.store(AGAIN, Ordering::SeqCst);
+        assert_eq!(answer_all(window), 10, "the page the app loaded");
+        until("the loop's end", || heard("done"));
+    });
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let script = format!("location = 'http://{}/';", server.local_addr().unwrap());
+    let pages = std::thread::spawn(move || {
+        for page in 0..40 {
+            let body = if page < 39 {
+                "<script>alert('again'); location.reload()</script>"
+            } else {
+                "<script>window.nsh.postMessage('done')</script>"
+            };
+            serve(server.accept().unwrap().0, body);
+        }
+    });
+    check(mtm, Box::leak(script.into_boxed_str()), |_, window| {
+        assert_eq!(answer_all(window), 10, "the page that reloads itself");
+        until("the last page", || heard("done"));
+    });
+    pages.join().unwrap();
+}
+
+/// Answers one request with a page of `body`.
+fn serve(mut stream: TcpStream, body: &str) {
+    let _ = stream.read(&mut [0; 4096]);
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
+/// The buttons under a long message are on the screen.
+fn check_long(mtm: MainThreadMarker) {
+    for script in [
+        "alert('line\\n'.repeat(300)); say('closed');",
+        "alert('\u{5b57}'.repeat(5e6)); say('closed');",
+        "const t = 'text'.repeat(1e5); if (prompt('W'.repeat(5e6), t) === t) say('closed');",
+    ] {
+        check(mtm, script, |_, window| {
+            let mut sheet = None;
+            until("the sheet", || {
+                sheet = window.attachedSheet();
+                sheet.is_some()
+            });
+            let sheet = sheet.unwrap();
+            // Under the menu bar and above the Dock of the smallest screens.
+            let height = sheet.frame().size.height;
+            assert!(height < 640.0, "{script}: {height} pt tall");
+            press(&sheet, OK);
+            until("the answer", || heard("closed"));
+        });
+    }
 }
 
 /// Runs `script` in a page, then `check` with the window.
@@ -291,6 +369,8 @@ pub(super) fn run() {
     );
     check_second_window(mtm);
     check_leaving(mtm);
+    check_asking_on(mtm);
+    check_long(mtm);
     // A frame with no origin does not pass for the page or the app.
     check(
         mtm,

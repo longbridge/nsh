@@ -794,7 +794,9 @@ pub(crate) fn show_web_dialog(
     view: &UIView,
     dialogs: &Dialogs,
 ) {
-    show(request, AnswerTo::Page(id, dialog), None, view, dialogs);
+    if dialog.may_show() {
+        show(request, AnswerTo::Page(id, dialog), None, view, dialogs);
+    }
 }
 
 /// Shows `dialog` over `view`'s window (a `UIAlertController`), tinted

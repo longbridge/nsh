@@ -67,7 +67,10 @@ use nsh_core::{
     webview::{WebViewOperation, WebViewRequest},
 };
 use nsh_engine::{Access, App, EngineControl};
-use nsh_platform_apple::{web_dialog::WebDialog, web_download, web_frame};
+use nsh_platform_apple::{
+    web_dialog::{WebDialog, WebDialogs},
+    web_download, web_frame,
+};
 use objc2::{
     DefinedClass, Encode, Encoding, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Allocated, Retained},
@@ -1225,7 +1228,7 @@ fn apply_command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
                     command,
                     Command::Reload | Command::GoBack | Command::GoForward | Command::Load(_)
                 ) {
-                    handler.leave_page();
+                    handler.app_loads();
                 }
                 web_command(&web, command);
             }
@@ -2477,6 +2480,8 @@ struct WebIvars {
     limits: Rc<web_download::WebLimits>,
     /// `evaluate()`'s requests in this web view.
     evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
+    /// The page's dialogs in a row.
+    asked: Rc<WebDialogs>,
     /// A navigation whose page may not have painted yet is under way.
     loading: Rc<Cell<bool>>,
 }
@@ -2617,7 +2622,7 @@ define_class!(
             frame: &AnyObject,
             complete: &block2::Block<dyn Fn()>,
         ) {
-            self.show_dialog(WebDialog::alert(complete), message, None, frame);
+            self.show_dialog(WebDialog::alert(&self.ivars().asked, complete), message, None, frame);
         }
 
         #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
@@ -2628,7 +2633,7 @@ define_class!(
             frame: &AnyObject,
             complete: &block2::Block<dyn Fn(Bool)>,
         ) {
-            self.show_dialog(WebDialog::confirm(complete), message, None, frame);
+            self.show_dialog(WebDialog::confirm(&self.ivars().asked, complete), message, None, frame);
         }
 
         #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
@@ -2640,7 +2645,7 @@ define_class!(
             frame: &AnyObject,
             complete: &block2::Block<dyn Fn(*mut NSString)>,
         ) {
-            self.show_dialog(WebDialog::prompt(complete), message, text, frame);
+            self.show_dialog(WebDialog::prompt(&self.ivars().asked, complete), message, text, frame);
         }
 
         /// `<input type="file">`: the open panel, the files the user chose
@@ -2716,6 +2721,7 @@ define_class!(
         fn did_commit(&self, _web: &AnyObject, _navigation: Option<&AnyObject>) {
             // The page left could still ask until now.
             self.close_dialogs();
+            self.ivars().asked.page_came();
         }
 
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
@@ -2803,6 +2809,12 @@ impl WebHandler {
         }
     }
 
+    /// The app loads something: what the page asked for ends.
+    fn app_loads(&self) {
+        self.ivars().asked.app_loads();
+        self.leave_page();
+    }
+
     /// Another page comes: what this one asked for ends.
     fn leave_page(&self) {
         self.close_dialogs();
@@ -2829,6 +2841,7 @@ impl WebHandler {
             app_page: RefCell::default(),
             limits,
             evaluations,
+            asked: Rc::default(),
             loading,
         });
         // SAFETY: NSObject's designated initializer.
@@ -3458,6 +3471,7 @@ impl WebHost {
                 *self.handler.ivars().app_page.borrow_mut() =
                     AppPage::shown(&p.source, &p.url_schemes);
                 self.handler.ivars().evaluations.navigated();
+                self.handler.ivars().asked.app_loads();
                 // Not in the batch, which holds the native views' state:
                 // AppKit moves the focus as a sheet ends.
                 let handler = self.handler.clone();

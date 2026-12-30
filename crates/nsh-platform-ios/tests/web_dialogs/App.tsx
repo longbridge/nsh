@@ -13,6 +13,7 @@ const HTML = `<body>page<script>
     prompt() { say(prompt("name?", "Ann")); },
     both() { say("both"); say(confirm("sure?")); },
     later() { say("later"); setTimeout(cases.confirm, 700); },
+    on() { for (let i = 0; i < 40; i++) confirm("again"); say("done"); },
     frame() {
       const f = document.createElement("iframe");
       f.sandbox = "allow-scripts allow-modals";
@@ -75,7 +76,7 @@ function App() {
       <View testID="prompt-ok" onPress={() => say("missed")} style={{ position: "absolute", right: "20%", width: "24%", top: "42.6%", marginTop: -15, height: 30 }} />
       <Text>{() => `heard: ${heard().join(" ")}`}</Text>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 16 }}>
-        {["alert", "confirm", "prompt", "both", "frame"].map((name) => button(name, () => web?.postMessage(name)))}
+        {["alert", "confirm", "prompt", "both", "frame", "on"].map((name) => button(name, () => web?.postMessage(name)))}
         {button("reload", during(() => web?.reload()))}
         {button("remove", during(() => shown.set(false)))}
         {button("reload, ask", during(() => {

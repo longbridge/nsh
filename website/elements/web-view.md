@@ -258,7 +258,8 @@ download of the page's own content (`data:` and `blob:` URLs) comes from no host
   a web `baseUrl` has none). One still open when the page is left, reloaded or its web view removed closes, and the page
   reads it as cancelled. So it reads, without one showing, for a frame without an origin (a sandboxed `data:` one) and
   for a web view that the app removed (its removal may still animate), that is in no window or, on macOS, whose window
-  is hidden or minimized.
+  is hidden or minimized. After ten in a row, with less than a second between an answer and the next one, a page's
+  dialogs are cancelled too until it pauses or the app loads something. A long message is cut.
 - On macOS `onDownload` saves downloads with WebKit's `WKDownload`.
 - On Android the page's `postMessage` calls arrive on a background thread and are forwarded to the app in order.
 - On Android the page's `prefers-color-scheme` is the appearance the app shows: the system's, or the one

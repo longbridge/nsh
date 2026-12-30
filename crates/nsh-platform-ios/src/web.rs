@@ -15,7 +15,10 @@ use nsh_core::{
     webview::{WebViewOperation, WebViewRequest},
 };
 use nsh_engine::EngineControl;
-use nsh_platform_apple::{web_dialog::WebDialog, web_download, web_frame};
+use nsh_platform_apple::{
+    web_dialog::{WebDialog, WebDialogs},
+    web_download, web_frame,
+};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Allocated, Retained},
@@ -72,6 +75,8 @@ pub(crate) struct WebIvars {
     /// Only these navigations may report an expected policy interruption.
     downloading: RefCell<FxHashSet<usize>>,
     evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
+    /// The page's dialogs in a row.
+    asked: Rc<WebDialogs>,
     /// The surface's alerts, the page's among them.
     dialogs: Dialogs,
     target: objc2::rc::Weak<EventTarget>,
@@ -230,7 +235,7 @@ define_class!(
             frame: &AnyObject,
             complete: &block2::Block<dyn Fn()>,
         ) {
-            self.show_dialog(WebDialog::alert(complete), web, message, None, frame);
+            self.show_dialog(WebDialog::alert(&self.ivars().asked, complete), web, message, None, frame);
         }
 
         #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
@@ -241,7 +246,7 @@ define_class!(
             frame: &AnyObject,
             complete: &block2::Block<dyn Fn(Bool)>,
         ) {
-            self.show_dialog(WebDialog::confirm(complete), web, message, None, frame);
+            self.show_dialog(WebDialog::confirm(&self.ivars().asked, complete), web, message, None, frame);
         }
 
         #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
@@ -253,7 +258,7 @@ define_class!(
             frame: &AnyObject,
             complete: &block2::Block<dyn Fn(*mut NSString)>,
         ) {
-            self.show_dialog(WebDialog::prompt(complete), web, message, text, frame);
+            self.show_dialog(WebDialog::prompt(&self.ivars().asked, complete), web, message, text, frame);
         }
 
         #[unsafe(method(webView:didStartProvisionalNavigation:))]
@@ -269,6 +274,7 @@ define_class!(
         fn did_commit(&self, _web: &AnyObject, _navigation: Option<&AnyObject>) {
             // The page left could still ask until now.
             self.close_dialogs();
+            self.ivars().asked.page_came();
         }
 
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
@@ -338,6 +344,7 @@ impl WebHandler {
             navigation: Cell::default(),
             downloading: RefCell::default(),
             evaluations,
+            asked: Rc::default(),
             dialogs,
             target: objc2::rc::Weak::from_retained(target),
         });
@@ -368,6 +375,12 @@ impl WebHandler {
     /// Takes the page's dialogs away, cancelled.
     fn close_dialogs(&self) {
         crate::system::close_web_dialogs(&self.ivars().dialogs, self.ivars().id);
+    }
+
+    /// The app loads something: what the page asked for ends.
+    fn app_loads(&self) {
+        self.ivars().asked.app_loads();
+        self.leave_page();
     }
 
     /// Another page comes: what this one asked for ends.
@@ -782,7 +795,7 @@ impl WebHost {
                 // Without a source the page, which `load()` may have opened,
                 // stays.
                 if p.source != WebSource::None {
-                    self.handler.leave_page();
+                    self.handler.app_loads();
                     self.handler
                         .set_app_page(AppPage::shown(&p.source, &p.url_schemes));
                 }
@@ -829,7 +842,7 @@ impl WebHost {
             | nsh_core::Command::GoBack
             | nsh_core::Command::GoForward
             | nsh_core::Command::Load(_) => {
-                self.handler.leave_page();
+                self.handler.app_loads();
             }
             _ => {}
         }
