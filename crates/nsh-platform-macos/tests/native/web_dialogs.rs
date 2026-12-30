@@ -282,6 +282,9 @@ fn check_long(mtm: MainThreadMarker) {
     for script in [
         "alert('line\\n'.repeat(300)); say('closed');",
         "alert('\u{5b57}'.repeat(5e6)); say('closed');",
+        // Far wider, and far taller, than other characters.
+        "alert('\u{fdfd}'.repeat(900)); say('closed');",
+        "alert('\u{1242b}'.repeat(900)); say('closed');",
         "const t = 'text'.repeat(1e5); if (prompt('W'.repeat(5e6), t) === t) say('closed');",
     ] {
         check(mtm, script, |_, window| {
@@ -293,7 +296,7 @@ fn check_long(mtm: MainThreadMarker) {
             let sheet = sheet.unwrap();
             // Under the menu bar and above the Dock of the smallest screens.
             let height = sheet.frame().size.height;
-            assert!(height < 640.0, "{script}: {height} pt tall");
+            assert!(height <= 640.0, "{script}: {height} pt tall");
             press(&sheet, OK);
             until("the answer", || heard("closed"));
         });

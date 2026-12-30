@@ -1491,6 +1491,10 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     show(surface, dialog, AnswerTo::App(dialog.id));
 }
 
+/// How tall a page's alert may be, in points: its buttons stay between the
+/// menu bar and the Dock of a small screen.
+const PAGE_ALERT: f64 = 640.0;
+
 /// Shows what the page in web view `id` (in `view`) asks as `dialog`
 /// ([`show`]).
 pub(crate) fn show_web_dialog(
@@ -1581,6 +1585,9 @@ fn show(surface: &Rc<Surface>, dialog: &AlertDialogRequest, to: AnswerTo) {
         }
     }
     follow_text_field(&alert, dialog, &order, &answer);
+    if matches!(answer.to, AnswerTo::Page(..)) {
+        fit(&alert, dialog);
+    }
     // The alert takes the surface's appearance, which the app may force.
     alert
         .window()
@@ -1618,6 +1625,26 @@ fn show(surface: &Rc<Surface>, dialog: &AlertDialogRequest, to: AnswerTo) {
             });
         }
         None => schedule_alone(),
+    }
+}
+
+/// Cuts the message of a page's `dialog` until its `alert` is no taller than
+/// [`PAGE_ALERT`]: some characters are many times as wide or tall as others.
+fn fit(alert: &NSAlert, dialog: &AlertDialogRequest) {
+    let mut message = dialog.message.clone().unwrap_or_default();
+    loop {
+        alert.layout();
+        let left = message.chars().count() / 2;
+        if alert.window().frame().size.height <= PAGE_ALERT || left == 0 {
+            return;
+        }
+        message = message.chars().take(left).chain(['…']).collect();
+        let text = NSString::from_str(&message);
+        if dialog.title.is_some() {
+            alert.setInformativeText(&text);
+        } else {
+            alert.setMessageText(&text);
+        }
     }
 }
 
