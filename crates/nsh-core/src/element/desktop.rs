@@ -152,6 +152,10 @@ pub struct WindowRef {
     /// What a window of the app's own was set to and asked for before its
     /// element was mounted (its content's first render): opened with it.
     early: Option<Signal<Early>>,
+    /// The color scheme of its own of a window of the app's own
+    /// (`WindowAttributes::color_scheme`), known before its content first
+    /// renders ([`crate::element::dark`]); the others' are the core's.
+    scheme: Option<super::ambient::WindowScheme>,
 }
 
 /// What a window's ref was given before its element was mounted.
@@ -197,6 +201,7 @@ pub fn main_window() -> WindowRef {
         close: None,
         close_press: None,
         early: None,
+        scheme: None,
     }
 }
 
@@ -236,6 +241,7 @@ pub(crate) fn js_window(
                 close: None,
                 close_press: Some(super::signal((0, CloseReason::default()))),
                 early: None,
+                scheme: None,
             }
         })
     })
@@ -272,6 +278,21 @@ impl WindowRef {
         match &self.target {
             Target::Main | Target::Js(_) => None,
             Target::Own(element) => Some(*element),
+        }
+    }
+
+    /// The color scheme of a window of the app's own, as its attributes
+    /// say; `None` for the others, whose the core keeps.
+    pub(crate) fn scheme(&self) -> Option<super::ambient::WindowScheme> {
+        self.scheme
+    }
+
+    /// The root node of the window (the app root's for [`main_window`]);
+    /// `None` until a window of the app's own is mounted.
+    pub(crate) fn node(&self) -> Option<crate::NodeId> {
+        match &self.target {
+            Target::Main => Some(crate::ROOT_ID),
+            Target::Own(element) | Target::Js(element) => element.node(),
         }
     }
 
@@ -330,6 +351,9 @@ impl WindowRef {
     pub fn set(&self, attributes: WindowAttributes) {
         if attributes.is_empty() {
             return;
+        }
+        if let (Some(scheme), Some(own)) = (self.scheme, attributes.color_scheme) {
+            scheme.set(own);
         }
         self.command(DesktopCommand::SetAttributes(Box::new(attributes)));
     }
@@ -761,23 +785,46 @@ impl IntoElement for Window {
         let bound = Rc::new(bound);
         let reactive = Rc::new(reactive);
         super::when(is_open, move || {
-            let (element, state, title_bar, close_press, early) = match &opened {
+            let (element, state, title_bar, close_press, early, scheme) = match &opened {
                 Some(WindowRef {
                     target: Target::Own(element),
                     state: Some(state),
                     title_bar: Some(title_bar),
                     close_press: Some(close_press),
                     early: Some(early),
+                    scheme: Some(scheme),
                     ..
-                }) => (*element, *state, *title_bar, *close_press, *early),
+                }) => (*element, *state, *title_bar, *close_press, *early, *scheme),
                 _ => (
                     super::element_ref(),
                     super::signal(None::<WindowState>),
                     super::signal(Edges::<Points>::default()),
                     super::signal((0u64, CloseReason::default())),
                     super::signal(Early::default()),
+                    super::ambient::WindowScheme::new(None),
                 ),
             };
+            // Its own color scheme as its attributes say, for what renders in
+            // it: set before its content first renders, so it opens in it.
+            let own_scheme = {
+                let options = options.clone();
+                let bound = bound.clone();
+                let reactive = reactive.clone();
+                move || {
+                    let mut attributes = options.attributes.clone();
+                    for b in bound.iter() {
+                        b(&mut attributes);
+                    }
+                    for r in reactive.iter() {
+                        attributes.merge(&r.get());
+                    }
+                    early.with(|e| attributes.merge(&e.attributes));
+                    attributes.color_scheme.flatten()
+                }
+            };
+            // Later changes come back from the core as it takes them
+            // ([`own_window_scheme`]), outside of any run.
+            scheme.set(super::untracked(&own_scheme));
             // Closed, its ref reaches nothing: what it is asked for then is
             // not kept for a later opening.
             super::cleanup(move || {
@@ -806,6 +853,7 @@ impl IntoElement for Window {
                 close: Some(close.clone()),
                 close_press: Some(close_press),
                 early: Some(early),
+                scheme: Some(scheme),
             };
             LiveWindows::add(this.clone());
             super::provide_context(this);
@@ -890,6 +938,16 @@ impl IntoElement for Window {
 /// aside), however it opened: a [`window`] in the tree or [`open_window`].
 #[derive(Default, Clone)]
 struct LiveWindows(Vec<WindowRef>);
+
+/// The color scheme of the open window of the app's own whose root node is
+/// `node`, which its ref keeps.
+pub(crate) fn own_window_scheme(node: crate::NodeId) -> Option<super::ambient::WindowScheme> {
+    super::global::<LiveWindows>().with_untracked(|l| {
+        l.0.iter()
+            .find(|w| matches!(w.target, Target::Own(_)) && w.node() == Some(node))
+            .and_then(|w| w.scheme)
+    })
+}
 
 impl LiveWindows {
     /// Lists `window` until the owner rendering it is disposed (it closes).
@@ -1069,6 +1127,7 @@ pub fn open_window(mut window: Window) -> Option<WindowRef> {
             }),
             close_press: Some(super::signal((0, CloseReason::default()))),
             early: Some(super::signal(Early::default())),
+            scheme: Some(super::ambient::WindowScheme::new(None)),
         })
     });
     window.on_open_change = Some(on_open_change);

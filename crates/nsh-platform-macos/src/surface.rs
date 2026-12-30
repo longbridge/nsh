@@ -396,9 +396,6 @@ pub(crate) struct Surface {
     /// left), which the engine does not know: it hears that one as the
     /// system's.
     pub(crate) appearance_set: Cell<bool>,
-    /// Per-window appearance overrides (`WindowRef.setColorScheme`), by window
-    /// root node id.
-    pub(crate) window_appearances: RefCell<FxHashMap<NodeId, nsh_core::platform::Appearance>>,
     /// The embedding app's light or dark mode
     /// ([`crate::AppView::set_appearance`]), which stands in for the
     /// system's (`None`: the system's).
@@ -549,6 +546,11 @@ pub(crate) struct Surface {
     resized: RefCell<Vec<NshView>>,
     /// The background set under the root ([`crate::system`]).
     pub(crate) background: Cell<Option<nsh_core::Color>>,
+    /// The color scheme of each window that has its own
+    /// (`WindowAttributes::color_scheme`), by its root node: what AppKit
+    /// draws it, its popups and its background in ([`crate::window`]).
+    pub(crate) window_schemes:
+        RefCell<rustc_hash::FxHashMap<NodeId, nsh_core::platform::ColorScheme>>,
     /// The surface fills the standalone runner's window ([`crate::run_app`]),
     /// not a view of a host app.
     pub(crate) standalone: Cell<bool>,
@@ -652,7 +654,6 @@ impl Surface {
             environment: Cell::new(environment),
             appearance: Cell::default(),
             appearance_set: Cell::new(false),
-            window_appearances: RefCell::default(),
             host_dark: Cell::new(None),
             chunks: RefCell::new(None),
             host_environment: Cell::default(),
@@ -704,6 +705,7 @@ impl Surface {
             input_syncs: Cell::new(0),
             resized: RefCell::default(),
             background: Cell::new(None),
+            window_schemes: RefCell::default(),
             standalone: Cell::new(false),
             keep_size: Cell::new(false),
             popups: Default::default(),

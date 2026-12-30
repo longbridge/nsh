@@ -37,7 +37,9 @@ pub(crate) fn registry() -> Registry {
         .register::<Counts>()
         .register::<Renews>()
         .register::<ReadsRenewed>()
-        .register::<ThemeToggle>();
+        .register::<ThemeToggle>()
+        .register::<ReadsScheme>()
+        .register::<SchemedWindow>();
     registry
 }
 
@@ -784,6 +786,54 @@ pub(crate) fn ReadsRenewed(props: ReadsRenewedProps) -> impl IntoElement {
         props.tag.get_untracked(),
         window.id()
     ))
+}
+
+/// `<window id> <dark or light> <the theme's background as #rrggbbaa>` of
+/// the window it renders in, as `dark()` and `theme()` read it.
+#[component]
+pub(crate) fn ReadsScheme() -> impl IntoElement {
+    scheme_text()
+}
+
+/// What [`ReadsScheme`] shows.
+fn scheme_text() -> impl IntoElement {
+    let window = nsh_core::element::desktop::current_window();
+    text(move || {
+        let background = nsh_core::Color::from(color(theme().background));
+        format!(
+            "{} {} #{:08x}",
+            window.id(),
+            if dark() { "dark" } else { "light" },
+            background.0
+        )
+    })
+}
+
+/// What [`SchemedWindow`] opens its window with.
+#[derive(Debug, Clone, PartialEq, Props)]
+pub(crate) struct SchemedWindowProps {
+    /// Its own color scheme is dark; else it follows the app's.
+    #[prop(default)]
+    pub(crate) dark: Prop<bool>,
+}
+
+/// A window of the app's own written in Rust (`"rust"`), with a color
+/// scheme of its own while `dark` is, showing what [`ReadsScheme`] does.
+#[component]
+pub(crate) fn SchemedWindow(props: SchemedWindowProps) -> impl IntoElement {
+    let dark = props.dark;
+    view().child(
+        nsh_core::element::desktop::window()
+            .id("rust")
+            .title("Rust")
+            .attributes(move || {
+                let mut attributes = nsh_core::desktop::WindowAttributes::default();
+                attributes.color_scheme =
+                    Some(dark.get().then_some(nsh_core::platform::ColorScheme::Dark));
+                attributes
+            })
+            .content(scheme_text),
+    )
 }
 
 /// Switches the app's appearance from Rust (`set_color_scheme`) when pressed.

@@ -18,18 +18,17 @@ use std::{
     cell::{Cell, RefCell},
     ffi::{CStr, c_int},
     ptr,
-    sync::Arc,
 };
 
 use nsh_core::{
-    Command, EventKind, NodeId, Op, Prop, ROOT_ID, Tag,
+    Command, EventKind, NodeId, Op, ROOT_ID, Tag,
     desktop::{
         DesktopCommand, OpenWindow, WindowAttributes, WindowCloseCause, WindowEvent, WindowFrame,
         WindowMode, WindowOptions, WindowPlacement, WindowRequest, WindowState,
     },
-    element::{JsError, JsOwned, Tokens, codes},
+    element::{JsError, JsOwned, codes},
     geometry::{Edges, Points},
-    platform::Appearance,
+    platform::ColorScheme,
 };
 use rquickjs::qjs;
 
@@ -115,44 +114,7 @@ struct Own {
     title_bar: JsValue,
     /// What the platform reported last for the title bar.
     last_title_bar: Edges<Points>,
-    /// Per-window appearance override (`None`: inherits app appearance).
-    appearance: Cell<Option<Appearance>>,
-    /// Resolved `"light" | "dark"` signal for this window (owned).
-    color_scheme: JsValue,
-    /// Resolved accent color signal for this window (owned).
-    accent_color: JsValue,
-    /// Per-window design tokens (`None`: inherits app tokens).
-    tokens: RefCell<Option<Arc<Tokens>>>,
-    /// Token version signal for this window (owned).
-    tokens_signal: JsValue,
-    tokens_version: Cell<u32>,
     how: How,
-}
-
-/// The implicit first window while the app root renders, before it opens
-/// or is discarded.
-struct Pending {
-    id: NodeId,
-    handle: JsValue,
-    attributes: WindowAttributes,
-    requests: Vec<WindowRequest>,
-    appearance: Option<Appearance>,
-    color_scheme: JsValue,
-    accent_color: JsValue,
-    theme: Option<(String, Option<Arc<Tokens>>)>,
-    tokens_signal: JsValue,
-    tokens_version: u32,
-}
-
-impl Pending {
-    fn free(self, raw: *mut JsContext) {
-        // SAFETY: owned signals.
-        unsafe {
-            qjs::JS_FreeValue(raw, self.color_scheme);
-            qjs::JS_FreeValue(raw, self.accent_color);
-            qjs::JS_FreeValue(raw, self.tokens_signal);
-        }
-    }
 }
 
 /// The windows' part of a context's state.
@@ -173,7 +135,7 @@ pub(crate) struct Windows {
     /// (its node, the attributes the app set while the root rendered, and
     /// the requests it made): opened when the root turns out to return
     /// plain content, dropped when it declares windows of its own.
-    pending: RefCell<Option<Pending>>,
+    pending: RefCell<Option<(NodeId, WindowAttributes, Vec<WindowRequest>)>>,
     /// The `WindowRef`s of implicit first windows that were dropped
     /// unopened (owned). The app root's context may still hold one: a
     /// callback of the root that calls `currentWindow()` finds it rather
@@ -181,6 +143,14 @@ pub(crate) struct Windows {
     unopened: RefCell<Vec<JsValue>>,
     /// The windows of the app's own, oldest first.
     list: RefCell<Vec<Own>>,
+    /// The color scheme signal of each window (owned), by its root node: its
+    /// own (`"light"`, `"dark"`) or `null` (the app's). Made as a window gets
+    /// one or something in it reads `colorScheme()`.
+    schemes: RefCell<Vec<(NodeId, JsValue)>>,
+    /// A window has had a color scheme of its own: `colorScheme()`,
+    /// `accentColor()` and `token()` look up the caller's window from then
+    /// on, and until then read only the app's ([`crate::env`]).
+    schemes_used: Cell<bool>,
     listeners: RefCell<Vec<Listener>>,
     next: Cell<u32>,
 }
@@ -196,6 +166,8 @@ impl Default for Windows {
             pending: RefCell::default(),
             unopened: RefCell::default(),
             list: RefCell::default(),
+            schemes: RefCell::default(),
+            schemes_used: Cell::new(false),
             listeners: RefCell::default(),
             next: Cell::new(0),
         }
@@ -210,9 +182,6 @@ impl Windows {
             for c in [&self.key, &self.version, &self.focused, &self.surface] {
                 qjs::JS_FreeValue(raw, c.replace(UNDEFINED));
             }
-            if let Some(pending) = self.pending.get_mut().take() {
-                pending.free(raw);
-            }
             for v in self.unopened.get_mut().drain(..) {
                 qjs::JS_FreeValue(raw, v);
             }
@@ -220,9 +189,6 @@ impl Windows {
                 qjs::JS_FreeValue(raw, w.handle);
                 qjs::JS_FreeValue(raw, w.state);
                 qjs::JS_FreeValue(raw, w.title_bar);
-                qjs::JS_FreeValue(raw, w.color_scheme);
-                qjs::JS_FreeValue(raw, w.accent_color);
-                qjs::JS_FreeValue(raw, w.tokens_signal);
                 match w.how {
                     How::Opened { node, .. } => qjs::JS_FreeValue(raw, node),
                     How::Element { close, .. } => qjs::JS_FreeValue(raw, close),
@@ -230,6 +196,9 @@ impl Windows {
             }
             for l in self.listeners.get_mut().drain(..) {
                 qjs::JS_FreeValue(raw, l.f);
+            }
+            for (_, signal) in self.schemes.get_mut().drain(..) {
+                qjs::JS_FreeValue(raw, signal);
             }
         }
     }
@@ -382,6 +351,13 @@ fn encode<T: nsh_core::element::JsValue>(cx: *mut JsContext, value: &T) -> JsVal
 
 /// Queues `command` for node `id`.
 fn send(cx: *mut JsContext, id: NodeId, command: DesktopCommand) -> Result<(), JsValue> {
+    match &command {
+        DesktopCommand::SetAttributes(attributes) => note_scheme(cx, id, attributes),
+        DesktopCommand::OpenWindow(open) => {
+            set_scheme(cx, id, open.options.attributes.color_scheme.flatten());
+        }
+        _ => {}
+    }
     dom::push_op(
         cx,
         Op::Command {
@@ -389,6 +365,109 @@ fn send(cx: *mut JsContext, id: NodeId, command: DesktopCommand) -> Result<(), J
             command: Command::Desktop(Box::new(command)),
         },
     )
+}
+
+/// What `attributes` set of window `id`'s color scheme, as its content's
+/// `colorScheme()` reads it.
+fn note_scheme(cx: *mut JsContext, id: NodeId, attributes: &WindowAttributes) {
+    if let Some(scheme) = attributes.color_scheme {
+        set_scheme(cx, id, scheme);
+    }
+}
+
+/// Window `id` has a color scheme of its own now, or follows the app's
+/// (`None`): what read `colorScheme()` in it runs again.
+fn set_scheme(cx: *mut JsContext, id: NodeId, scheme: Option<ColorScheme>) {
+    let value = match scheme {
+        Some(ColorScheme::Light) => string(cx, "light"),
+        Some(ColorScheme::Dark) => string(cx, "dark"),
+        None => qjs::JS_NULL,
+    };
+    let existing = windows(cx)
+        .schemes
+        .borrow()
+        .iter()
+        .find(|(node, _)| *node == id)
+        .map(|(_, signal)| *signal);
+    // This runs where the window's attributes are sent, an effect among
+    // them: what changes for readers is written by a job after the run.
+    match existing {
+        Some(signal) => {
+            let mut args = [signal, value];
+            // SAFETY: the job keeps its own references to the arguments.
+            unsafe { qjs::JS_EnqueueJob(cx, Some(write_scheme_job), 2, args.as_mut_ptr()) };
+            free(cx, value);
+        }
+        // Nothing read it yet: the next read finds it.
+        None if scheme.is_none() => {}
+        None => {
+            let signal = reactive::new_signal(cx, value);
+            free(cx, value);
+            windows(cx).schemes.borrow_mut().push((id, signal));
+        }
+    }
+    // The first: what reads next reads its window's, what read the app's
+    // before runs again after the run.
+    let w = windows(cx);
+    if scheme.is_some() && !w.schemes_used.get() && windows_supported(cx) {
+        w.schemes_used.set(true);
+        // SAFETY: a job with no arguments.
+        unsafe { qjs::JS_EnqueueJob(cx, Some(schemes_started_job), 0, ptr::null_mut()) };
+    }
+}
+
+/// Writes a window's color scheme (the second argument) into its signal
+/// (the first) after the run that changed it ([`set_scheme`]).
+unsafe extern "C" fn write_scheme_job(
+    cx: *mut JsContext,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    if argc < 2 {
+        return UNDEFINED;
+    }
+    // SAFETY: the job's two arguments, borrowed for the call.
+    let (signal, value) = unsafe { (*argv, *argv.add(1)) };
+    reactive::set_signal(cx, signal, dup(cx, value));
+    UNDEFINED
+}
+
+/// The first window got a color scheme of its own: what read the app's
+/// runs again ([`crate::env::window_schemes_started`]), after the run.
+unsafe extern "C" fn schemes_started_job(
+    cx: *mut JsContext,
+    _argc: c_int,
+    _argv: *mut JsValue,
+) -> JsValue {
+    crate::env::window_schemes_started(cx);
+    UNDEFINED
+}
+
+/// The color scheme of its own of the window the caller renders in, as
+/// `"light"` or `"dark"` (owned); `None` when it follows the app's, and off
+/// the desktops. Reading subscribes, also to the window's getting one.
+pub(crate) fn own_scheme(cx: *mut JsContext) -> Option<JsValue> {
+    if !windows(cx).schemes_used.get() || !windows_supported(cx) {
+        return None;
+    }
+    let id = current_ref_id(cx)?;
+    let existing = windows(cx)
+        .schemes
+        .borrow()
+        .iter()
+        .find(|(node, _)| *node == id)
+        .map(|(_, signal)| *signal);
+    let signal = existing.unwrap_or_else(|| {
+        let signal = reactive::new_signal(cx, qjs::JS_NULL);
+        windows(cx).schemes.borrow_mut().push((id, signal));
+        signal
+    });
+    let value = read(cx, signal);
+    if nullish(value) {
+        free(cx, value);
+        return None;
+    }
+    Some(value)
 }
 
 fn context_key(cx: *mut JsContext) -> JsValue {
@@ -512,9 +591,6 @@ pub(crate) fn state_value(cx: *mut JsContext, state: Option<&WindowState>) -> Js
 const METHODS: &[(&CStr, c_int)] = &[
     (c"state", 0),
     (c"titleBar", 0),
-    (c"colorScheme", 0),
-    (c"setColorScheme", 1),
-    (c"setTheme", 1),
     (c"set", 1),
     (c"show", 0),
     (c"hide", 0),
@@ -554,7 +630,7 @@ fn is_open(cx: *mut JsContext, id: NodeId) -> bool {
             .pending
             .borrow()
             .as_ref()
-            .is_some_and(|pending| pending.id == id)
+            .is_some_and(|(pending, _, _)| *pending == id)
 }
 
 /// A `WindowRef`'s methods: `METHODS[magic]` of the window at the node
@@ -576,10 +652,10 @@ unsafe extern "C" fn ref_call(
         }
         // The implicit first window has not opened yet: what the app asks
         // of it goes to it once it opens.
-        if let Some(pending) = windows(cx).pending.borrow_mut().as_mut()
-            && pending.id == id
+        if let Some((pending, _, requests)) = windows(cx).pending.borrow_mut().as_mut()
+            && *pending == id
         {
-            pending.requests.push(r);
+            requests.push(r);
             return UNDEFINED;
         }
         match send(cx, id, DesktopCommand::Request(r)) {
@@ -591,9 +667,6 @@ unsafe extern "C" fn ref_call(
     match name {
         "state" => state_of(cx, id),
         "titleBar" => title_bar_of(cx, id),
-        "colorScheme" => color_scheme_of(cx, id),
-        "setColorScheme" => set_window_color_scheme(cx, id, a0),
-        "setTheme" => set_window_theme(cx, id, a0),
         "set" => {
             let attributes = match decode::<WindowAttributes>(cx, a0) {
                 Ok(a) => a,
@@ -604,10 +677,15 @@ unsafe extern "C" fn ref_call(
             }
             // The implicit first window has not opened yet: what the app
             // sets joins the options it opens with.
-            if let Some(pending) = windows(cx).pending.borrow_mut().as_mut()
-                && pending.id == id
-            {
-                pending.attributes.merge(&attributes);
+            let joined = match windows(cx).pending.borrow_mut().as_mut() {
+                Some((pending, pending_attributes, _)) if *pending == id => {
+                    pending_attributes.merge(&attributes);
+                    true
+                }
+                _ => false,
+            };
+            if joined {
+                note_scheme(cx, id, &attributes);
                 return UNDEFINED;
             }
             match send(cx, id, DesktopCommand::SetAttributes(Box::new(attributes))) {
@@ -1018,6 +1096,17 @@ fn unregister(cx: *mut JsContext, id: NodeId) {
     let Some(w) = removed else {
         return;
     };
+    // Its color scheme goes with it.
+    let scheme = {
+        let mut schemes = windows(cx).schemes.borrow_mut();
+        schemes
+            .iter()
+            .position(|(node, _)| *node == id)
+            .map(|i| schemes.remove(i).1)
+    };
+    if let Some(signal) = scheme {
+        free(cx, signal);
+    }
     reactive::batch_with(cx, || {
         reactive::set_signal(cx, w.state, qjs::JS_NULL);
         if w.last_title_bar != Edges::default() {
@@ -1041,9 +1130,6 @@ fn unregister(cx: *mut JsContext, id: NodeId) {
     free(cx, w.handle);
     free(cx, w.state);
     free(cx, w.title_bar);
-    free(cx, w.color_scheme);
-    free(cx, w.accent_color);
-    free(cx, w.tokens_signal);
     match w.how {
         // The caller removes the node; its content's signals, effects and
         // bindings go with the window.
@@ -1124,7 +1210,6 @@ fn open_node(
         free(cx, node);
         return Err(e);
     }
-    let (color_scheme, accent_color, tokens_signal) = new_window_theme_signals(cx, None);
     windows(cx).list.borrow_mut().push(Own {
         key,
         id,
@@ -1138,12 +1223,6 @@ fn open_node(
             signal
         },
         last_title_bar: Edges::default(),
-        appearance: Cell::new(None),
-        color_scheme,
-        accent_color,
-        tokens: RefCell::new(None),
-        tokens_signal,
-        tokens_version: Cell::new(0),
         how: how(node),
     });
     bump(cx);
@@ -1178,19 +1257,7 @@ pub(crate) fn begin_implicit(cx: *mut JsContext) -> Result<Implicit, JsValue> {
     // Not a window `keymap.bind` scopes to: a released app's root bindings
     // stay app-wide, as the old model's were.
     set(cx, handle, c"implicit", qjs::JS_TRUE);
-    let (color_scheme, accent_color, tokens_signal) = new_window_theme_signals(cx, None);
-    *windows(cx).pending.borrow_mut() = Some(Pending {
-        id,
-        handle,
-        attributes: WindowAttributes::default(),
-        requests: Vec::new(),
-        appearance: None,
-        color_scheme,
-        accent_color,
-        theme: None,
-        tokens_signal,
-        tokens_version: 0,
-    });
+    *windows(cx).pending.borrow_mut() = Some((id, WindowAttributes::default(), Vec::new()));
     reactive::provide(cx, context_key(cx), handle);
     Ok(Implicit { node, handle, id })
 }
@@ -1198,9 +1265,7 @@ pub(crate) fn begin_implicit(cx: *mut JsContext) -> Result<Implicit, JsValue> {
 /// Drops the implicit first window, unopened: the app declared windows of
 /// its own, so it never was the app's. Its node leaves the app root.
 pub(crate) fn discard_implicit(cx: *mut JsContext, implicit: Implicit) {
-    if let Some(pending) = windows(cx).pending.borrow_mut().take() {
-        pending.free(cx);
-    }
+    windows(cx).pending.borrow_mut().take();
     let _ = dom::remove_node(cx, dom::root_value(cx), implicit.node);
     free(cx, implicit.node);
     // Its ref stays alive: the app root's context points at it.
@@ -1211,9 +1276,7 @@ pub(crate) fn discard_implicit(cx: *mut JsContext, implicit: Implicit) {
 /// scenes of its own, whose nodes were inserted into its node (the app
 /// root's only content). The node stays in the app root as their home.
 pub(crate) fn forget_implicit(cx: *mut JsContext, implicit: Implicit) -> Result<(), JsValue> {
-    if let Some(pending) = windows(cx).pending.borrow_mut().take() {
-        pending.free(cx);
-    }
+    windows(cx).pending.borrow_mut().take();
     // A home is not shown: it appears at once, without the motion of a
     // dialog presented over the main window, which a platform would play
     // (and a test wait for) at launch, though nothing on screen moves.
@@ -1230,41 +1293,10 @@ pub(crate) fn forget_implicit(cx: *mut JsContext, implicit: Implicit) -> Result<
 /// what the app set and asked while it rendered. `mount_owner` is the
 /// root owner: the window goes when the mount does.
 pub(crate) fn finish_implicit(cx: *mut JsContext, implicit: Implicit, mount_owner: u32) {
-    let pending = windows(cx).pending.borrow_mut().take();
-    let (
-        attributes,
-        requests,
-        appearance,
-        color_scheme,
-        accent_color,
-        theme,
-        tokens_signal,
-        tokens_version,
-    ) = match pending {
-        Some(p) => (
-            p.attributes,
-            p.requests,
-            p.appearance,
-            p.color_scheme,
-            p.accent_color,
-            p.theme,
-            p.tokens_signal,
-            p.tokens_version,
-        ),
-        None => {
-            let (color_scheme, accent_color, tokens_signal) = new_window_theme_signals(cx, None);
-            (
-                WindowAttributes::default(),
-                Vec::new(),
-                None,
-                color_scheme,
-                accent_color,
-                None,
-                tokens_signal,
-                0,
-            )
-        }
-    };
+    let (attributes, requests) = windows(cx).pending.borrow_mut().take().map_or_else(
+        || (WindowAttributes::default(), Vec::new()),
+        |(_, attributes, requests)| (attributes, requests),
+    );
     let mut options = WindowOptions::default();
     options.id = "main".to_owned();
     options.attributes = attributes;
@@ -1276,37 +1308,9 @@ pub(crate) fn finish_implicit(cx: *mut JsContext, implicit: Implicit, mount_owne
     if let Err(e) = send(cx, implicit.id, DesktopCommand::OpenWindow(Box::new(open))) {
         // The app root's context points at its ref.
         windows(cx).unopened.borrow_mut().push(implicit.handle);
-        free(cx, color_scheme);
-        free(cx, accent_color);
-        free(cx, tokens_signal);
         free(cx, e);
         return;
     }
-    if let Some(appearance) = appearance
-        && let Err(e) = dom::push_op(
-            cx,
-            Op::SetProp {
-                id: implicit.id,
-                prop: Prop::WindowAppearance(Some(appearance)),
-            },
-        )
-    {
-        free(cx, e);
-    }
-    let tokens = if let Some((json, tokens)) = theme {
-        if let Err(e) = dom::push_op(
-            cx,
-            Op::SetProp {
-                id: implicit.id,
-                prop: Prop::WindowTheme(Some(json.into())),
-            },
-        ) {
-            free(cx, e);
-        }
-        tokens
-    } else {
-        None
-    };
     for request in requests {
         if let Err(e) = send(cx, implicit.id, DesktopCommand::Request(request)) {
             free(cx, e);
@@ -1326,12 +1330,6 @@ pub(crate) fn finish_implicit(cx: *mut JsContext, implicit: Implicit, mount_owne
             signal
         },
         last_title_bar: Edges::default(),
-        appearance: Cell::new(appearance),
-        color_scheme,
-        accent_color,
-        tokens: RefCell::new(tokens),
-        tokens_signal,
-        tokens_version: Cell::new(tokens_version),
         how: How::Opened {
             node: dup(cx, implicit.node),
             owner,
@@ -2048,7 +2046,7 @@ pub(crate) fn focus_window(cx: *mut JsContext, view: Option<NodeId>) -> Option<N
 /// The implicit first window while the calling code renders in it, before it
 /// opens. It never does where the app declares windows of its own.
 pub(crate) fn rendering_first_window(cx: *mut JsContext) -> Option<NodeId> {
-    let id = windows(cx).pending.borrow().as_ref().map(|p| p.id)?;
+    let id = windows(cx).pending.borrow().as_ref().map(|(id, ..)| *id)?;
     if !reactive::has_owner(cx) {
         return None;
     }
@@ -2084,305 +2082,6 @@ fn key_node(cx: *mut JsContext, handle: JsValue) -> Option<NodeId> {
     let key = dom::string_arg(cx, id);
     free(cx, id);
     key.and_then(|k| node_of_key(cx, &k))
-}
-
-fn same_object(a: JsValue, b: JsValue) -> bool {
-    // SAFETY: inline tag and pointer checks.
-    unsafe {
-        qjs::JS_IsObject(a)
-            && qjs::JS_IsObject(b)
-            && qjs::JS_VALUE_GET_PTR(a) == qjs::JS_VALUE_GET_PTR(b)
-    }
-}
-
-/// Creates `(color_scheme, accent_color, tokens_signal)` signals for a new window.
-fn new_window_theme_signals(
-    cx: *mut JsContext,
-    appearance: Option<Appearance>,
-) -> (JsValue, JsValue, JsValue) {
-    let initial_scheme = string(cx, crate::env::scheme_for(cx, appearance));
-    let color_scheme = reactive::new_signal(cx, initial_scheme);
-    free(cx, initial_scheme);
-
-    let initial_accent = crate::env::accent_for(cx, appearance);
-    let accent_color = reactive::new_signal(cx, initial_accent);
-    free(cx, initial_accent);
-
-    let tokens_signal = reactive::new_signal(cx, number(0.0));
-    (color_scheme, accent_color, tokens_signal)
-}
-
-/// `WindowRef.colorScheme()` (owned; tracked).
-fn color_scheme_of(cx: *mut JsContext, id: NodeId) -> JsValue {
-    if id == ROOT_ID {
-        return crate::env::read_app_color_scheme(cx);
-    }
-    let signal = windows(cx)
-        .list
-        .borrow()
-        .iter()
-        .find(|w| w.id == id)
-        .map(|w| dup(cx, w.color_scheme))
-        .or_else(|| {
-            windows(cx)
-                .pending
-                .borrow()
-                .as_ref()
-                .filter(|p| p.id == id)
-                .map(|p| dup(cx, p.color_scheme))
-        });
-    match signal {
-        Some(signal) => {
-            let v = read(cx, signal);
-            free(cx, signal);
-            v
-        }
-        None => {
-            free(cx, read(cx, version(cx)));
-            crate::env::read_app_color_scheme(cx)
-        }
-    }
-}
-
-/// `WindowRef.setColorScheme(scheme)`.
-fn set_window_color_scheme(cx: *mut JsContext, id: NodeId, v: JsValue) -> JsValue {
-    let appearance = if nullish(v) {
-        None
-    } else {
-        let name = dom::string_arg(cx, v).unwrap_or_default();
-        match crate::env::parse_appearance(&name) {
-            Some(a) => Some(a),
-            None => {
-                return type_error(
-                    cx,
-                    "WindowRef.setColorScheme: expected \"light\", \"dark\", \"system\" or null",
-                );
-            }
-        }
-    };
-    if id == ROOT_ID {
-        return crate::env::set_appearance(cx, appearance.unwrap_or(Appearance::System));
-    }
-    if !is_open(cx, id) {
-        return UNDEFINED;
-    }
-    let signals = {
-        let mut pending = windows(cx).pending.borrow_mut();
-        if let Some(p) = pending.as_mut()
-            && p.id == id
-        {
-            p.appearance = appearance;
-            Some((dup(cx, p.color_scheme), dup(cx, p.accent_color), true))
-        } else {
-            None
-        }
-    };
-    let (cs_sig, ac_sig, is_pending) = match signals {
-        Some(s) => s,
-        None => {
-            if let Err(e) = dom::push_op(
-                cx,
-                Op::SetProp {
-                    id,
-                    prop: Prop::WindowAppearance(appearance),
-                },
-            ) {
-                return e;
-            }
-            let list = windows(cx).list.borrow();
-            let Some(w) = list.iter().find(|w| w.id == id) else {
-                return UNDEFINED;
-            };
-            w.appearance.set(appearance);
-            (dup(cx, w.color_scheme), dup(cx, w.accent_color), false)
-        }
-    };
-    let _ = is_pending;
-    let scheme_val = string(cx, crate::env::scheme_for(cx, appearance));
-    let accent_val = crate::env::accent_for(cx, appearance);
-    reactive::batch_with(cx, || {
-        reactive::set_signal(cx, cs_sig, scheme_val);
-        reactive::set_signal(cx, ac_sig, accent_val);
-    });
-    free(cx, cs_sig);
-    free(cx, ac_sig);
-    reactive::finish_value(cx, UNDEFINED)
-}
-
-/// `WindowRef.setTheme(theme)`.
-fn set_window_theme(cx: *mut JsContext, id: NodeId, v: JsValue) -> JsValue {
-    if id == ROOT_ID {
-        return crate::env::set_theme_value(cx, v, "WindowRef.setTheme");
-    }
-    let parsed = match crate::env::parse_theme_arg(cx, v, "WindowRef.setTheme") {
-        Ok(parsed) => parsed,
-        Err(err) => return err,
-    };
-    if !is_open(cx, id) {
-        return UNDEFINED;
-    }
-    let pending_sig = {
-        let mut pending = windows(cx).pending.borrow_mut();
-        if let Some(p) = pending.as_mut()
-            && p.id == id
-        {
-            p.theme = parsed.clone();
-            p.tokens_version = p.tokens_version.wrapping_add(1);
-            Some((dup(cx, p.tokens_signal), p.tokens_version))
-        } else {
-            None
-        }
-    };
-    let (tokens_sig, version) = match pending_sig {
-        Some(s) => s,
-        None => {
-            let prop = Prop::WindowTheme(parsed.as_ref().map(|(json, _)| json.as_str().into()));
-            if let Err(e) = dom::push_op(cx, Op::SetProp { id, prop }) {
-                return e;
-            }
-            let list = windows(cx).list.borrow();
-            let Some(w) = list.iter().find(|w| w.id == id) else {
-                return UNDEFINED;
-            };
-            w.tokens.replace(parsed.and_then(|(_, tokens)| tokens));
-            let next = w.tokens_version.get().wrapping_add(1);
-            w.tokens_version.set(next);
-            (dup(cx, w.tokens_signal), next)
-        }
-    };
-    reactive::set_signal(cx, tokens_sig, number(version as f64));
-    free(cx, tokens_sig);
-    reactive::finish_value(cx, UNDEFINED)
-}
-
-/// Reads the current window's `colorScheme` signal (tracked), if rendering
-/// inside an open or pending window.
-pub(crate) fn read_current_color_scheme(cx: *mut JsContext) -> Option<JsValue> {
-    if !reactive::has_owner(cx) {
-        return None;
-    }
-    let handle = reactive::lookup(cx, context_key(cx))?;
-    let signal = windows(cx)
-        .list
-        .borrow()
-        .iter()
-        .find(|w| same_object(w.handle, handle))
-        .map(|w| dup(cx, w.color_scheme))
-        .or_else(|| {
-            windows(cx)
-                .pending
-                .borrow()
-                .as_ref()
-                .filter(|p| same_object(p.handle, handle))
-                .map(|p| dup(cx, p.color_scheme))
-        });
-    free(cx, handle);
-    let signal = signal?;
-    let v = read(cx, signal);
-    free(cx, signal);
-    Some(v)
-}
-
-/// Reads the current window's `accentColor` signal (tracked), if rendering
-/// inside an open or pending window.
-pub(crate) fn read_current_accent_color(cx: *mut JsContext) -> Option<JsValue> {
-    if !reactive::has_owner(cx) {
-        return None;
-    }
-    let handle = reactive::lookup(cx, context_key(cx))?;
-    let signal = windows(cx)
-        .list
-        .borrow()
-        .iter()
-        .find(|w| same_object(w.handle, handle))
-        .map(|w| dup(cx, w.accent_color))
-        .or_else(|| {
-            windows(cx)
-                .pending
-                .borrow()
-                .as_ref()
-                .filter(|p| same_object(p.handle, handle))
-                .map(|p| dup(cx, p.accent_color))
-        });
-    free(cx, handle);
-    let signal = signal?;
-    let v = read(cx, signal);
-    free(cx, signal);
-    Some(v)
-}
-
-/// The current window's token tracking state `(tokens_signal, color_scheme_signal,
-/// tokens_override, appearance_override)` (owned signal dups), if rendering
-/// inside an open or pending window.
-pub(crate) fn current_token_state(
-    cx: *mut JsContext,
-) -> Option<(JsValue, JsValue, Option<Arc<Tokens>>, Option<Appearance>)> {
-    if !reactive::has_owner(cx) {
-        return None;
-    }
-    let handle = reactive::lookup(cx, context_key(cx))?;
-    let state = windows(cx)
-        .list
-        .borrow()
-        .iter()
-        .find(|w| same_object(w.handle, handle))
-        .map(|w| {
-            (
-                dup(cx, w.tokens_signal),
-                dup(cx, w.color_scheme),
-                w.tokens.borrow().clone(),
-                w.appearance.get(),
-            )
-        })
-        .or_else(|| {
-            windows(cx)
-                .pending
-                .borrow()
-                .as_ref()
-                .filter(|p| same_object(p.handle, handle))
-                .map(|p| {
-                    (
-                        dup(cx, p.tokens_signal),
-                        dup(cx, p.color_scheme),
-                        p.theme.as_ref().and_then(|(_, t)| t.clone()),
-                        p.appearance,
-                    )
-                })
-        });
-    free(cx, handle);
-    state
-}
-
-/// Updates every open (and pending) window's `colorScheme` and `accentColor`
-/// signals after an app-level or system appearance change.
-pub(crate) fn sync_all_appearances(cx: *mut JsContext) {
-    let mut entries: Vec<(JsValue, JsValue, Option<Appearance>)> = windows(cx)
-        .list
-        .borrow()
-        .iter()
-        .map(|w| {
-            (
-                dup(cx, w.color_scheme),
-                dup(cx, w.accent_color),
-                w.appearance.get(),
-            )
-        })
-        .collect();
-    if let Some(p) = windows(cx).pending.borrow().as_ref() {
-        entries.push((
-            dup(cx, p.color_scheme),
-            dup(cx, p.accent_color),
-            p.appearance,
-        ));
-    }
-    for (cs_sig, ac_sig, appearance) in entries {
-        let scheme_val = string(cx, crate::env::scheme_for(cx, appearance));
-        let accent_val = crate::env::accent_for(cx, appearance);
-        reactive::set_signal(cx, cs_sig, scheme_val);
-        reactive::set_signal(cx, ac_sig, accent_val);
-        free(cx, cs_sig);
-        free(cx, ac_sig);
-    }
 }
 
 #[cfg(test)]
@@ -3658,108 +3357,5 @@ mod tests {
         println!(
             "window_bench dup_state_ms={dup_state_ms:.3} dup_bar_ms={dup_bar_ms:.3} focus_bounds_ms={focus_bounds_ms:.3} runs={runs}"
         );
-    }
-
-    #[test]
-    fn per_window_color_scheme_and_theme_isolate_windows() {
-        let host = desktop_host();
-        host.eval_source(
-            r##"
-            import { colorScheme, effect, mount } from "nsh";
-            import { currentWindow, Window } from "nsh/desktop";
-            import { element } from "nsh:rt";
-
-            globalThis.__mainSchemes = [];
-            globalThis.__secondSchemes = [];
-            globalThis.__mainWin = null;
-            globalThis.__secondWin = null;
-
-            mount(() =>
-                Window({
-                    id: "main",
-                    get children() {
-                        globalThis.__mainWin = currentWindow();
-                        effect(() => {
-                            globalThis.__mainSchemes.push(colorScheme());
-                        });
-                        return element("view");
-                    },
-                }),
-            );
-
-            globalThis.__secondWin = Window.open(
-                () => {
-                    effect(() => {
-                        globalThis.__secondSchemes.push(colorScheme());
-                    });
-                    return element("view");
-                },
-                { id: "second" },
-            );
-
-            __mainWin.setColorScheme("dark");
-            __secondWin.setColorScheme("light");
-
-            // Outside a render, win.colorScheme() returns that window's scheme.
-            if (__mainWin.colorScheme() !== "dark") {
-                throw new Error(`expected main dark, got ${__mainWin.colorScheme()}`);
-            }
-            if (__secondWin.colorScheme() !== "light") {
-                throw new Error(`expected second light, got ${__secondWin.colorScheme()}`);
-            }
-            if (__mainSchemes[__mainSchemes.length - 1] !== "dark") {
-                throw new Error(`main reactive schemes: ${JSON.stringify(__mainSchemes)}`);
-            }
-            if (__secondSchemes[__secondSchemes.length - 1] !== "light") {
-                throw new Error(`second reactive schemes: ${JSON.stringify(__secondSchemes)}`);
-            }
-
-            // Flipping second window to dark must not disturb main window's light/dark.
-            __mainWin.setColorScheme("light");
-            __secondWin.setColorScheme("dark");
-            if (__mainWin.colorScheme() !== "light" || __secondWin.colorScheme() !== "dark") {
-                throw new Error(`after flip: ${__mainWin.colorScheme()} / ${__secondWin.colorScheme()}`);
-            }
-
-            // Per-window themes emit WindowTheme ops.
-            __mainWin.setTheme({ cssVars: { light: { background: "#112233" }, dark: { background: "#223344" } } });
-            __secondWin.setTheme({ cssVars: { light: { background: "#aabbcc" }, dark: { background: "#ddeeff" } } });
-            __secondWin.setTheme(null);
-            "##,
-        )
-        .unwrap();
-
-        let ops = host.take_ops().ops;
-        let appearance_ops: Vec<_> = ops
-            .iter()
-            .filter_map(|op| match op {
-                Op::SetProp {
-                    id,
-                    prop: Prop::WindowAppearance(a),
-                } => Some((*id, *a)),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            appearance_ops.len() >= 4,
-            "expected per-window appearance ops, got {appearance_ops:?}"
-        );
-
-        let theme_ops: Vec<_> = ops
-            .iter()
-            .filter_map(|op| match op {
-                Op::SetProp {
-                    id,
-                    prop: Prop::WindowTheme(t),
-                } => Some((*id, t.is_some())),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            theme_ops.len(),
-            3,
-            "expected 2 set + 1 clear WindowTheme ops, got {theme_ops:?}"
-        );
-        assert!(theme_ops[0].1 && theme_ops[1].1 && !theme_ops[2].1);
     }
 }

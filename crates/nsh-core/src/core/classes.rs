@@ -28,18 +28,6 @@ use crate::{
     text::TextEngine,
 };
 
-/// Per-window design-token theme override ([`Core::set_window_theme`]).
-pub(super) struct WindowThemeOverride {
-    /// Non-zero unique id included in [`ResolvedKey`] to isolate cached styles.
-    pub(super) id: u32,
-    /// App-supplied tokens for this window, before `host_tokens` overlay.
-    pub(super) app_tokens: std::sync::Arc<crate::element::Tokens>,
-    /// Effective tokens for this window (`host_tokens` over `app_tokens`).
-    pub(super) tokens: std::sync::Arc<crate::element::Tokens>,
-    /// Tailwind parser/cache holding this window's tokens.
-    pub(super) tailwind: crate::tailwind::Tailwind,
-}
-
 /// Maximum entries kept in [`Core::resolved_styles`] before clearing.
 pub(super) const RESOLVED_STYLE_CACHE: usize = 4096;
 
@@ -50,14 +38,12 @@ pub(super) struct ResolvedKey {
     states: u16,
     position: u8,
     flags: u8,
-    theme_id: u32,
     width: u32,
     height: u32,
     inherited_color: u32,
 }
 
 impl ResolvedKey {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         classes: &ClassList,
         env: &ClassEnvironment,
@@ -66,7 +52,6 @@ impl ResolvedKey {
         states: u16,
         position: u8,
         inherited_color: Option<Color>,
-        theme_id: u32,
     ) -> Self {
         let deps = classes.deps();
         let has_current = deps & deps::CURRENT_COLOR != 0;
@@ -85,7 +70,6 @@ impl ResolvedKey {
                 0
             },
             flags,
-            theme_id: if deps & deps::THEME != 0 { theme_id } else { 0 },
             width: if deps & deps::WIDTH != 0 {
                 viewport.width.0.to_bits()
             } else {
@@ -391,25 +375,73 @@ impl<M: TextEngine> Core<M> {
     /// Sets the environment class variants depend on (`dark:`, `ios:`,
     /// `motion-reduce:`): nodes whose classes depend on it are styled again.
     pub fn set_class_environment(&mut self, mut env: ClassEnvironment) {
-        let prev_system_dark = self.system_dark;
         self.system_dark = env.dark;
         env.dark = self.shown_dark();
-        let app_dark_changed = env.dark != self.class_env.dark;
         self.apply_class_environment(env);
-        if prev_system_dark != self.system_dark {
-            // Even when the app forces light or dark, a window explicitly set
-            // to `Appearance::System` still flips with the OS.
-            if !app_dark_changed && !self.window_appearances.is_empty() {
-                let windows: Vec<NodeId> = self
-                    .window_appearances
-                    .iter()
-                    .filter_map(|(&id, &a)| (a == Appearance::System).then_some(id))
-                    .collect();
-                for window in windows {
-                    self.restyle_window_where(window, deps::DARK);
+    }
+
+    /// The environment `key`'s classes resolve in: the app's, with the dark
+    /// appearance of the window it shows in where that has a color scheme
+    /// of its own ([`Core::own_scheme_of`]).
+    #[inline]
+    pub(super) fn class_env_for(&self, key: Key) -> ClassEnvironment {
+        let mut env = self.class_env;
+        if let Some(scheme) = self.own_scheme_of(key) {
+            env.dark = scheme == ColorScheme::Dark;
+        }
+        env
+    }
+
+    /// The dark appearance `key` is styled with where it is now; `None`
+    /// while no window has a color scheme of its own (it is the app's).
+    pub(super) fn styled_dark(&self, key: Key) -> Option<bool> {
+        (!self.window_schemes.is_empty()).then(|| self.class_env_for(key).dark)
+    }
+
+    /// `key` went into the tree, or moved in it, from where it was styled
+    /// `was` dark ([`Core::styled_dark`], taken before): where the window it
+    /// shows in now has another appearance, its views that read it are
+    /// styled again. A view styled before it was inserted took the app's.
+    pub(super) fn window_scheme_moved(&mut self, key: Key, was: Option<bool>) {
+        if self.window_schemes.is_empty() {
+            return;
+        }
+        let was = was.unwrap_or(self.class_env.dark);
+        if self.class_env_for(key).dark != was {
+            self.restyle_dark_in(key);
+        }
+    }
+
+    /// Restyles `key` and the views inside it whose classes, or whose
+    /// parts' classes, read the appearance (`dark:`, theme colors).
+    pub(super) fn restyle_dark_in(&mut self, key: Key) {
+        let mut keys = Vec::new();
+        let mut parts = Vec::new();
+        let mut stack = vec![key];
+        while let Some(k) = stack.pop() {
+            self.flush_detached_node(k);
+            let node = &self.nodes[k as usize];
+            stack.extend_from_slice(&node.children);
+            if node
+                .classes
+                .as_ref()
+                .is_some_and(|c| c.deps() & deps::DARK != 0)
+            {
+                keys.push(k);
+            }
+            if let Some(node_parts) = node.parts.as_deref() {
+                for (part, classes) in &node_parts.classes {
+                    if classes.deps() & deps::DARK != 0 {
+                        parts.push((k, *part));
+                    }
                 }
             }
-            self.sync_ambient_window_dark();
+        }
+        for k in keys {
+            self.restyle(k);
+        }
+        for (k, part) in parts {
+            self.part_changed(k, part);
         }
     }
 
@@ -427,91 +459,6 @@ impl<M: TextEngine> Core<M> {
     /// `setColorScheme`, [`crate::element::set_color_scheme`]).
     pub fn appearance(&self) -> Appearance {
         self.appearance
-    }
-
-    /// Effective dark appearance for window `window` (`ROOT_ID` or an own window).
-    pub(super) fn window_shown_dark(&self, window: NodeId) -> bool {
-        let appearance = self
-            .window_appearances
-            .get(&window)
-            .copied()
-            .unwrap_or(self.appearance);
-        let system = if self.system_dark {
-            ColorScheme::Dark
-        } else {
-            ColorScheme::Light
-        };
-        appearance.resolve(system) == ColorScheme::Dark
-    }
-
-    /// Class environment resolved for `key` (uses its window's dark override, if any).
-    pub(super) fn class_env_for(&self, key: Key) -> ClassEnvironment {
-        let mut env = self.class_env;
-        if !self.window_appearances.is_empty() {
-            env.dark = self.window_shown_dark(self.style_window_of(key));
-        }
-        env
-    }
-
-    /// Tailwind theme and cache id for window `window`.
-    pub(super) fn tailwind_theme_for(&self, window: NodeId) -> (&Theme, u32) {
-        if let Some(ov) = self.window_themes.get(&window) {
-            (ov.tailwind.theme(), ov.id)
-        } else {
-            (self.tailwind.theme(), 0)
-        }
-    }
-
-    /// Mutable Tailwind parser for window `window`.
-    pub(super) fn tailwind_for_mut(&mut self, window: NodeId) -> &mut crate::tailwind::Tailwind {
-        if window != crate::ROOT_ID && self.window_themes.contains_key(&window) {
-            self.window_themes
-                .get_mut(&window)
-                .map(|ov| &mut ov.tailwind)
-                .unwrap_or(&mut self.tailwind)
-        } else {
-            &mut self.tailwind
-        }
-    }
-
-    /// Mutable Tailwind parser for node `id`.
-    pub(super) fn tailwind_for_node_mut(&mut self, id: NodeId) -> &mut crate::tailwind::Tailwind {
-        let window = if self.window_themes.is_empty() {
-            crate::ROOT_ID
-        } else {
-            self.key(id)
-                .map(|key| self.style_window_of(key))
-                .unwrap_or(crate::ROOT_ID)
-        };
-        self.tailwind_for_mut(window)
-    }
-
-    /// Effective design tokens for window `window`.
-    pub(super) fn window_tokens(&self, window: NodeId) -> std::sync::Arc<crate::element::Tokens> {
-        self.window_themes
-            .get(&window)
-            .map(|ov| ov.tokens.clone())
-            .unwrap_or_else(|| self.components.tokens.clone())
-    }
-
-    /// Keeps per-window ambient dark signals in sync with effective window appearances.
-    pub(super) fn sync_ambient_window_dark(&self) {
-        let tracked = self.components.runtime.tracked_window_dark();
-        for window in tracked {
-            self.components
-                .runtime
-                .set_window_dark(window, self.window_shown_dark(window));
-        }
-    }
-
-    /// Keeps per-window ambient token signals in sync with effective window tokens.
-    pub(super) fn sync_ambient_window_tokens(&self) {
-        let tracked = self.components.runtime.tracked_window_tokens();
-        for window in tracked {
-            self.components
-                .runtime
-                .set_window_tokens(window, self.window_tokens(window));
-        }
     }
 
     /// The appearance the app asks for (`nsh.json` `"appearance"`, TS
@@ -532,360 +479,6 @@ impl<M: TextEngine> Core<M> {
         let mut environment = self.components.environment;
         environment.dark = dark;
         self.apply_environment(environment);
-        self.sync_ambient_window_dark();
-    }
-
-    /// Sets or clears a window's own appearance override (`None` inherits app).
-    pub fn set_window_appearance(&mut self, id: NodeId, appearance: Option<Appearance>) {
-        if id == crate::ROOT_ID {
-            self.set_appearance(appearance.unwrap_or(Appearance::System));
-            return;
-        }
-        let prev = self.window_appearances.get(&id).copied();
-        if prev == appearance {
-            return;
-        }
-        let was_dark = self.window_shown_dark(id);
-        match appearance {
-            Some(a) => {
-                self.window_appearances.insert(id, a);
-            }
-            None => {
-                self.window_appearances.remove(&id);
-            }
-        }
-        self.mount
-            .push(MountItem::WindowAppearance { id, appearance });
-        let is_dark = self.window_shown_dark(id);
-        self.components.runtime.set_window_dark(id, is_dark);
-        if was_dark != is_dark {
-            self.restyle_window_where(id, deps::DARK);
-        }
-    }
-
-    /// Sets or clears a window's own design-token theme JSON (`None` inherits app).
-    pub fn set_window_theme(&mut self, id: NodeId, json: Option<&str>) {
-        if id == crate::ROOT_ID {
-            if let Some(json) = json {
-                self.set_ui_theme(json);
-            }
-            return;
-        }
-        let old_theme_id = self.window_themes.get(&id).map(|ov| ov.id);
-        let changed = match json {
-            Some(json) => {
-                let app_tokens = match self.components.registry.tokens(Some(json)) {
-                    Some(Ok((tokens, left_out))) => {
-                        for what in left_out {
-                            log::warn!("theme: {what}, ignored");
-                        }
-                        std::sync::Arc::new(tokens)
-                    }
-                    Some(Err(e)) => {
-                        log::warn!("theme: {e}");
-                        return;
-                    }
-                    None => {
-                        log::warn!("theme: no UI set reads themes");
-                        return;
-                    }
-                };
-                let effective = match &self.components.host_tokens {
-                    Some(host) => std::sync::Arc::new(host.over(&app_tokens)),
-                    None => app_tokens.clone(),
-                };
-                if let Some(existing) = self.window_themes.get(&id)
-                    && *existing.tokens == *effective
-                {
-                    return;
-                }
-                let next_id = self.alloc_window_theme_id();
-                let changed = if let Some(existing) = self.window_themes.get_mut(&id) {
-                    existing.id = next_id;
-                    existing.app_tokens = app_tokens;
-                    existing.tokens = effective.clone();
-                    existing
-                        .tailwind
-                        .set_tokens(&effective)
-                        .unwrap_or(deps::THEME)
-                } else {
-                    let mut tw = crate::tailwind::Tailwind::new();
-                    tw.set_theme(self.tailwind.theme().clone());
-                    let c = tw.set_tokens(&effective).unwrap_or(u16::MAX);
-                    self.window_themes.insert(
-                        id,
-                        WindowThemeOverride {
-                            id: next_id,
-                            app_tokens,
-                            tokens: effective.clone(),
-                            tailwind: tw,
-                        },
-                    );
-                    c
-                };
-                self.components.runtime.set_window_tokens(id, effective);
-                changed
-            }
-            None => {
-                let Some(_) = self.window_themes.remove(&id) else {
-                    return;
-                };
-                self.components
-                    .runtime
-                    .set_window_tokens(id, self.components.tokens.clone());
-                u16::MAX
-            }
-        };
-        if let Some(old_id) = old_theme_id {
-            self.resolved_styles.retain(|k, _| k.theme_id != old_id);
-        }
-        self.components.merges.clear();
-        self.reparse_window_classes(id, changed);
-    }
-
-    fn alloc_window_theme_id(&mut self) -> u32 {
-        let id = self.next_window_theme_id.max(1);
-        self.next_window_theme_id = id.wrapping_add(1).max(1);
-        id
-    }
-
-    /// Re-overlays `host_tokens` onto all per-window theme overrides when the
-    /// embedding host's tokens change.
-    pub(super) fn sync_window_themes_for_host_tokens(&mut self) {
-        if self.window_themes.is_empty() {
-            return;
-        }
-        let ids: Vec<NodeId> = self.window_themes.keys().copied().collect();
-        for id in ids {
-            let Some(existing) = self.window_themes.get(&id) else {
-                continue;
-            };
-            let effective = match &self.components.host_tokens {
-                Some(host) => std::sync::Arc::new(host.over(&existing.app_tokens)),
-                None => existing.app_tokens.clone(),
-            };
-            if *existing.tokens == *effective {
-                continue;
-            }
-            let old_id = existing.id;
-            let next_id = self.alloc_window_theme_id();
-            let changed = if let Some(ov) = self.window_themes.get_mut(&id) {
-                ov.id = next_id;
-                ov.tokens = effective.clone();
-                ov.tailwind.set_tokens(&effective).unwrap_or(deps::THEME)
-            } else {
-                continue;
-            };
-            self.resolved_styles.retain(|k, _| k.theme_id != old_id);
-            self.components.merges.clear();
-            self.components.runtime.set_window_tokens(id, effective);
-            self.reparse_window_classes(id, changed);
-        }
-    }
-
-    /// Releases per-window appearance and theme state after a window closes.
-    pub(super) fn forget_window_appearance_and_theme(&mut self, id: NodeId) {
-        self.window_appearances.remove(&id);
-        if let Some(removed) = self.window_themes.remove(&id) {
-            self.resolved_styles.retain(|k, _| k.theme_id != removed.id);
-        }
-        self.components.runtime.forget_window(id);
-    }
-
-    /// Restyles nodes and node parts inside window `window` whose classes depend on `changed`.
-    fn restyle_window_where(&mut self, window: NodeId, changed: u16) {
-        if changed == 0 {
-            return;
-        }
-        let Ok(root) = self.key(window) else { return };
-        let mut stack = vec![root];
-        let mut keys = Vec::new();
-        let mut parts = Vec::new();
-        while let Some(k) = stack.pop() {
-            let n = &self.nodes[k as usize];
-            stack.extend_from_slice(&n.children);
-            if n.classes.as_ref().is_some_and(|c| c.deps() & changed != 0) {
-                keys.push(k);
-            }
-            if let Some(node_parts) = n.parts.as_deref() {
-                for (part, classes) in &node_parts.classes {
-                    if classes.deps() & changed != 0 {
-                        parts.push((k, *part));
-                    }
-                }
-            }
-        }
-        for key in keys {
-            self.restyle(key);
-        }
-        for (key, part) in parts {
-            self.part_changed(key, part);
-        }
-    }
-
-    /// Re-parses token-dependent classes inside window `window` after its theme changed.
-    fn reparse_window_classes(&mut self, window: NodeId, changed: u16) {
-        let Ok(root) = self.key(window) else { return };
-        let mut stack = vec![root];
-        let mut keys = Vec::new();
-        let mut part_entries: Vec<(Key, Part, Box<str>)> = Vec::new();
-        let mut node_ids = Vec::new();
-        let reads = |c: &Option<std::rc::Rc<ClassList>>| {
-            c.as_ref().is_some_and(|c| c.deps() & changed != 0)
-        };
-        while let Some(k) = stack.pop() {
-            let n = &self.nodes[k as usize];
-            stack.extend_from_slice(&n.children);
-            node_ids.push(n.id);
-            if n.class_names.is_some() && (changed == u16::MAX || reads(&n.classes)) {
-                keys.push(k);
-            }
-            if let Some(p) = n.parts.as_deref() {
-                for (part, names) in &p.class_names {
-                    let hit = changed == u16::MAX
-                        || p.classes
-                            .iter()
-                            .any(|(of, list)| of == part && list.deps() & changed != 0);
-                    if hit {
-                        part_entries.push((k, *part, names.clone()));
-                    }
-                }
-            }
-        }
-        for key in keys {
-            self.set_classes(key, None, None);
-        }
-        for (key, part, names) in part_entries {
-            self.set_part_class(key, part, &names);
-        }
-        for id in node_ids {
-            if let Some(inst) = self.components.instances.get(&id) {
-                let has_user = (!inst.class.is_empty() || !inst.class_list.is_empty())
-                    && (changed == u16::MAX || reads(&inst.user));
-                let given_class = inst
-                    .given
-                    .as_ref()
-                    .and_then(|g| g.class.as_ref())
-                    .filter(|c| !c.trim().is_empty())
-                    .cloned();
-                if has_user {
-                    self.update_user_class(id);
-                }
-                if let Some(class) = given_class
-                    && (changed == u16::MAX
-                        || self.app_class_list_for(id, &class).deps() & changed != 0)
-                {
-                    self.components.mark(id);
-                }
-            }
-            if let Some((own, class, outer)) = self.components.app_classes.get(&id).cloned() {
-                let app = self.app_class_list_for(id, &class);
-                let user = self.merge_user(Some(app), outer);
-                let list = self.merge_user(own, user);
-                if let Ok(key) = self.key(id) {
-                    self.set_class_list(key, list);
-                }
-            }
-        }
-    }
-
-    /// After inserting `root_key` into a parent, refreshes styles of nodes in its
-    /// subtree when attached under a window that overrides appearance or theme
-    /// (since classes set while detached were parsed/resolved against the app default).
-    pub(super) fn sync_subtree_window_style(&mut self, root_key: Key) {
-        if self.window_appearances.is_empty() && self.window_themes.is_empty() {
-            return;
-        }
-        let window = self.style_window_of(root_key);
-        if window == crate::ROOT_ID {
-            return;
-        }
-        let has_theme = self.window_themes.contains_key(&window);
-        let dark_differs = self.window_shown_dark(window) != self.shown_dark();
-        if !has_theme && !dark_differs {
-            return;
-        }
-        let mut stack = vec![root_key];
-        let mut reparse_keys = Vec::new();
-        let mut reparse_parts: Vec<(Key, Part, Box<str>)> = Vec::new();
-        let mut restyle_keys = Vec::new();
-        let mut restyle_parts = Vec::new();
-        let mut node_ids = Vec::new();
-        while let Some(k) = stack.pop() {
-            let n = &self.nodes[k as usize];
-            stack.extend_from_slice(&n.children);
-            if has_theme {
-                node_ids.push(n.id);
-                if n.class_names.is_some()
-                    && n.classes
-                        .as_ref()
-                        .is_none_or(|c| c.deps() & deps::THEME != 0 || !c.unknown().is_empty())
-                {
-                    reparse_keys.push(k);
-                } else if dark_differs
-                    && n.classes
-                        .as_ref()
-                        .is_some_and(|c| c.deps() & deps::DARK != 0)
-                {
-                    restyle_keys.push(k);
-                }
-                if let Some(p) = n.parts.as_deref() {
-                    for (part, names) in &p.class_names {
-                        reparse_parts.push((k, *part, names.clone()));
-                    }
-                    if dark_differs {
-                        for (part, classes) in &p.classes {
-                            if classes.deps() & deps::DARK != 0 {
-                                restyle_parts.push((k, *part));
-                            }
-                        }
-                    }
-                }
-            } else if dark_differs {
-                if n.classes
-                    .as_ref()
-                    .is_some_and(|c| c.deps() & deps::DARK != 0)
-                {
-                    restyle_keys.push(k);
-                }
-                if let Some(p) = n.parts.as_deref() {
-                    for (part, classes) in &p.classes {
-                        if classes.deps() & deps::DARK != 0 {
-                            restyle_parts.push((k, *part));
-                        }
-                    }
-                }
-            }
-        }
-        for key in reparse_keys {
-            self.set_classes(key, None, None);
-        }
-        for (key, part, names) in reparse_parts {
-            self.set_part_class(key, part, &names);
-        }
-        for key in restyle_keys {
-            self.restyle(key);
-        }
-        for (key, part) in restyle_parts {
-            self.part_changed(key, part);
-        }
-        if has_theme {
-            for id in node_ids {
-                if let Some(inst) = self.components.instances.get(&id)
-                    && (!inst.class.is_empty() || !inst.class_list.is_empty())
-                {
-                    self.update_user_class(id);
-                }
-                if let Some((own, class, outer)) = self.components.app_classes.get(&id).cloned() {
-                    let app = self.app_class_list_for(id, &class);
-                    let user = self.merge_user(Some(app), outer);
-                    let list = self.merge_user(own, user);
-                    if let Ok(key) = self.key(id) {
-                        self.set_class_list(key, list);
-                    }
-                }
-            }
-        }
     }
 
     fn apply_class_environment(&mut self, env: ClassEnvironment) {
@@ -1740,9 +1333,7 @@ impl<M: TextEngine> Core<M> {
     /// Sets the classes of `key`'s `part` (a page's header, a list's
     /// content).
     pub(super) fn set_part_class(&mut self, key: Key, part: Part, names: &str) {
-        let window = self.style_window_of(key);
-        let classes =
-            (!names.trim().is_empty()).then(|| self.tailwind_for_mut(window).classes(names));
+        let classes = (!names.trim().is_empty()).then(|| self.tailwind.classes(names));
         let named = classes.is_some();
         self.set_part_class_list(key, part, classes);
         if named && let Some(parts) = self.nodes[key as usize].parts.as_deref_mut() {
@@ -1752,16 +1343,11 @@ impl<M: TextEngine> Core<M> {
 
     /// Parses again the parts' classes set by name whose rules `reads`
     /// (the theme was replaced, or design tokens they name changed).
-    fn part_classes_again(&mut self, only_inheriting: bool, reads: impl Fn(&ClassList) -> bool) {
+    fn part_classes_again(&mut self, reads: impl Fn(&ClassList) -> bool) {
         let named: Vec<(Key, Part, Box<str>)> = self
             .nodes
             .iter()
             .filter_map(|(k, n)| Some((k as Key, n.parts.as_deref()?)))
-            .filter(|(k, _)| {
-                !only_inheriting
-                    || self.window_themes.is_empty()
-                    || !self.window_themes.contains_key(&self.style_window_of(*k))
-            })
             .flat_map(|(k, p)| {
                 let reads = &reads;
                 p.class_names
@@ -1900,8 +1486,6 @@ impl<M: TextEngine> Core<M> {
         };
         match classes {
             Some(classes) => {
-                let window = self.style_window_of(key);
-                let (theme, _) = self.tailwind_theme_for(window);
                 let group = |_: &str| 0;
                 let cx = Context {
                     env: self.class_env_for(key),
@@ -1912,7 +1496,7 @@ impl<M: TextEngine> Core<M> {
                     group: &group,
                 };
                 let mut props = ClassProps::default();
-                classes.apply(&cx, theme, &mut style, &mut props, apply);
+                classes.apply(&cx, self.tailwind.theme(), &mut style, &mut props, apply);
             }
             None => apply(&mut style),
         }
@@ -1959,7 +1543,6 @@ impl<M: TextEngine> Core<M> {
         names: Option<Box<str>>,
         list: Option<Vec<Box<str>>>,
     ) {
-        let window = self.style_window_of(key);
         let node = &mut self.nodes[key as usize];
         let current = node.class_names.get_or_insert_default();
         if let Some(n) = names {
@@ -1972,8 +1555,7 @@ impl<M: TextEngine> Core<M> {
             if current.class.trim().is_empty() {
                 (None, false)
             } else {
-                let text = current.class.clone();
-                let (classes, fresh) = self.tailwind_for_mut(window).get(&text);
+                let (classes, fresh) = self.tailwind.get(&current.class);
                 (Some(classes), fresh)
             }
         } else {
@@ -1986,7 +1568,7 @@ impl<M: TextEngine> Core<M> {
             if combined.trim().is_empty() {
                 (None, false)
             } else {
-                let (classes, fresh) = self.tailwind_for_mut(window).get(&combined);
+                let (classes, fresh) = self.tailwind.get(&combined);
                 (Some(classes), fresh)
             }
         };
@@ -2112,9 +1694,6 @@ impl<M: TextEngine> Core<M> {
                 return;
             }
         };
-        for ov in self.window_themes.values_mut() {
-            ov.tailwind.set_theme(theme.clone());
-        }
         self.tailwind.set_theme(theme);
         self.resolved_styles.clear();
         self.components.merges.clear();
@@ -2127,7 +1706,7 @@ impl<M: TextEngine> Core<M> {
         for key in keys {
             self.set_classes(key, None, None);
         }
-        self.part_classes_again(false, |_| true);
+        self.part_classes_again(|_| true);
     }
 
     /// The design tokens changed: classes naming them
@@ -2139,15 +1718,11 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         if changed == u16::MAX {
-            if self.window_themes.is_empty() {
-                self.resolved_styles.clear();
-            } else {
-                self.resolved_styles.retain(|k, _| k.theme_id != 0);
-            }
+            self.resolved_styles.clear();
             self.components.merges.clear();
         } else {
             self.resolved_styles
-                .retain(|k, entry| k.theme_id != 0 || entry.classes.deps() & changed == 0);
+                .retain(|_, entry| entry.classes.deps() & changed == 0);
             self.components
                 .merges
                 .retain(|_, [a, b, merged]| (a.deps() | b.deps() | merged.deps()) & changed == 0);
@@ -2155,79 +1730,52 @@ impl<M: TextEngine> Core<M> {
         let reads = |c: &Option<std::rc::Rc<ClassList>>| {
             c.as_ref().is_some_and(|c| c.deps() & changed != 0)
         };
-        let has_overrides = !self.window_themes.is_empty();
         let keys: Vec<Key> = self
             .nodes
             .iter()
-            .filter(|(k, n)| {
-                n.class_names.is_some()
-                    && (changed == u16::MAX || reads(&n.classes))
-                    && (!has_overrides
-                        || !self
-                            .window_themes
-                            .contains_key(&self.style_window_of(*k as Key)))
-            })
+            .filter(|(_, n)| n.class_names.is_some() && (changed == u16::MAX || reads(&n.classes)))
             .map(|(k, _)| k as Key)
             .collect();
         for key in keys {
             self.set_classes(key, None, None);
         }
-        self.part_classes_again(true, |c| changed == u16::MAX || c.deps() & changed != 0);
+        self.part_classes_again(|c| changed == u16::MAX || c.deps() & changed != 0);
         let hosts: Vec<NodeId> = self
             .components
             .instances
             .iter()
-            .filter(|(host, inst)| {
-                let host = **host;
+            .filter(|(_, inst)| {
                 (!inst.class.is_empty() || !inst.class_list.is_empty())
                     && (changed == u16::MAX || reads(&inst.user))
-                    && (!has_overrides
-                        || self.key(host).ok().is_none_or(|k| {
-                            !self.window_themes.contains_key(&self.style_window_of(k))
-                        }))
             })
             .map(|(host, _)| *host)
             .collect();
         for host in hosts {
             self.update_user_class(host);
         }
-        let given: Vec<_> =
-            self.components
-                .instances
-                .iter()
-                .filter_map(|(&host, inst)| {
-                    if has_overrides
-                        && self.key(host).ok().is_some_and(|k| {
-                            self.window_themes.contains_key(&self.style_window_of(k))
-                        })
-                    {
-                        return None;
-                    }
-                    let class = inst.given.as_ref()?.class.as_ref()?;
-                    (!class.trim().is_empty()).then_some((host, class.clone()))
-                })
-                .collect();
+        let given: Vec<_> = self
+            .components
+            .instances
+            .iter()
+            .filter_map(|(&host, inst)| {
+                let class = inst.given.as_ref()?.class.as_ref()?;
+                (!class.trim().is_empty()).then_some((host, class.clone()))
+            })
+            .collect();
         for (host, class) in given {
-            if changed == u16::MAX || self.app_class_list_for(host, &class).deps() & changed != 0 {
+            if changed == u16::MAX || self.app_class_list(&class).deps() & changed != 0 {
                 self.components.mark(host);
             }
         }
         // The app's classes on the views' elements (`app_class`).
-        let nodes: Vec<_> =
-            self.components
-                .app_classes
-                .iter()
-                .filter(|(id, _)| {
-                    let id = **id;
-                    !has_overrides
-                        || self.key(id).ok().is_none_or(|k| {
-                            !self.window_themes.contains_key(&self.style_window_of(k))
-                        })
-                })
-                .map(|(&id, entry)| (id, entry.clone()))
-                .collect();
+        let nodes: Vec<_> = self
+            .components
+            .app_classes
+            .iter()
+            .map(|(&id, entry)| (id, entry.clone()))
+            .collect();
         for (id, (own, class, outer)) in nodes {
-            let app = self.app_class_list_for(id, &class);
+            let app = self.app_class_list(&class);
             let user = self.merge_user(Some(app), outer);
             let list = self.merge_user(own, user);
             if let Ok(key) = self.key(id) {
@@ -3275,28 +2823,24 @@ impl<M: TextEngine> Core<M> {
         // step with `update_direction`: if its final parent differs from
         // `node.rtl`, `flip_direction` refreshes its parts on insert.
         let rtl = node.rtl;
-        let window_id = self.style_window_of(key);
-        let class_env = self.class_env_for(key);
-        let (_, theme_id) = self.tailwind_theme_for(window_id);
+        let env = self.class_env_for(key);
         let cache_key = ResolvedKey::new(
             &classes,
-            &class_env,
+            &env,
             self.class_window(),
             rtl,
             states,
             pos,
             inherited_color,
-            theme_id,
         );
         let resolved = if let Some(cached) = self.resolved_styles.get(&cache_key) {
             self.work.style_cache_hits += 1;
             cached.clone()
         } else {
             self.work.style_cache_misses += 1;
-            let (theme, _) = self.tailwind_theme_for(window_id);
             let group = |_: &str| 0;
             let cx = Context {
-                env: class_env,
+                env,
                 window: self.class_window(),
                 rtl,
                 states,
@@ -3308,7 +2852,7 @@ impl<M: TextEngine> Core<M> {
             classes.apply_with_current(
                 &cx,
                 &crate::tailwind::NO_TREE,
-                theme,
+                self.tailwind.theme(),
                 crate::tailwind::CurrentColor {
                     inherited: inherited_color,
                     inline: None,
@@ -3611,8 +3155,6 @@ impl<M: TextEngine> Core<M> {
             };
             let positional = pos != 0 && node.parent != NO_KEY;
             let window = self.class_window();
-            let style_window = self.style_window_of(key);
-            let (theme, _) = self.tailwind_theme_for(style_window);
             let cx = Context {
                 env: self.class_env_for(key),
                 window,
@@ -3641,7 +3183,7 @@ impl<M: TextEngine> Core<M> {
                 classes.apply_with_current(
                     &cx,
                     &data,
-                    theme,
+                    self.tailwind.theme(),
                     current,
                     Some(text_color),
                     ch,
@@ -3659,7 +3201,7 @@ impl<M: TextEngine> Core<M> {
                 classes.apply_with_current(
                     &cx,
                     &data,
-                    theme,
+                    self.tailwind.theme(),
                     current,
                     None,
                     ch,

@@ -336,73 +336,6 @@ pub(crate) fn set_tokens(cx: *mut JsContext, tokens: Arc<Tokens>) {
     reactive::set_signal(cx, e.tokens_signal.get(), number(version as f32));
 }
 
-/// Parses a `Theme | null` argument (`setTheme`, `WindowRef.setTheme`):
-/// `Ok(None)` for `null` / `undefined`, `Ok(Some((json, tokens)))` for an
-/// object, or `Err(exception)` on an invalid value.
-pub(crate) fn parse_theme_arg(
-    cx: *mut JsContext,
-    v: JsValue,
-    fn_name: &str,
-) -> Result<Option<(String, Option<Arc<Tokens>>)>, JsValue> {
-    let e = env(cx);
-    // SAFETY: inline tag checks.
-    let nullish = unsafe { qjs::JS_IsNull(v) || qjs::JS_IsUndefined(v) };
-    // SAFETY: an inline tag check.
-    let object = unsafe { qjs::JS_IsObject(v) };
-    if nullish {
-        return Ok(None);
-    }
-    if !object {
-        return Err(type_error(
-            cx,
-            &format!("{fn_name}: expected a theme ({{ cssVars }}) or null"),
-        ));
-    }
-    // SAFETY: a context reference and a dup for the converter.
-    let value = unsafe {
-        let rcx = rquickjs::Ctx::from_raw(ptr::NonNull::new_unchecked(cx));
-        rquickjs::Value::from_raw(rcx, qjs::JS_DupValue(cx, v))
-    };
-    let Ok(json) = crate::protocol::to_json(&value) else {
-        return Err(qjs::JS_EXCEPTION);
-    };
-    let json = json.to_string();
-    let checked = e.theme.borrow().checked(&json);
-    match checked {
-        Some(Err(what)) => Err(type_error(cx, &format!("{fn_name}: {what}"))),
-        Some(Ok(tokens)) => Ok(Some((json, Some(Arc::new(tokens))))),
-        // No UI set reads themes: the core says so.
-        None => Ok(Some((json, None))),
-    }
-}
-
-/// Sets the app's theme from JS argument `v` (`setTheme`, or
-/// `WindowRef.setTheme` on a non-desktop surface).
-pub(crate) fn set_theme_value(cx: *mut JsContext, v: JsValue, fn_name: &str) -> JsValue {
-    let e = env(cx);
-    let (json, tokens) = match parse_theme_arg(cx, v, fn_name) {
-        Ok(Some((json, tokens))) => (json, tokens),
-        Ok(None) => {
-            let json = e.built_theme.borrow().clone();
-            let json = json.unwrap_or_else(|| NO_THEME.to_owned());
-            let tokens = e.theme.borrow().of(&json).map(Arc::new);
-            (json, tokens)
-        }
-        Err(err) => return err,
-    };
-    let op = nsh_core::Op::SetProp {
-        id: nsh_core::ROOT_ID,
-        prop: nsh_core::Prop::UiTheme(json.into()),
-    };
-    if let Err(err) = crate::dom::push_op(cx, op) {
-        return err;
-    }
-    if let Some(tokens) = tokens {
-        set_tokens(cx, tokens);
-    }
-    reactive::finish_value(cx, UNDEFINED)
-}
-
 /// Sets how the app's theme file makes the tokens it is drawn with
 /// ([`nsh_core::Core::theme_tokens`]).
 pub(crate) fn set_theme_tokens(cx: *mut JsContext, theme: ThemeTokens) {
@@ -437,7 +370,48 @@ unsafe extern "C" fn set_theme(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    set_theme_value(cx, arg(argc, argv, 0), "setTheme")
+    let e = env(cx);
+    let v = arg(argc, argv, 0);
+    // SAFETY: inline tag checks.
+    let nullish = unsafe { qjs::JS_IsNull(v) || qjs::JS_IsUndefined(v) };
+    // SAFETY: an inline tag check.
+    let object = unsafe { qjs::JS_IsObject(v) };
+    let (json, tokens) = if nullish {
+        let json = e.built_theme.borrow().clone();
+        let json = json.unwrap_or_else(|| NO_THEME.to_owned());
+        let tokens = e.theme.borrow().of(&json);
+        (json, tokens)
+    } else if object {
+        // SAFETY: a context reference and a dup for the converter.
+        let value = unsafe {
+            let rcx = rquickjs::Ctx::from_raw(ptr::NonNull::new_unchecked(cx));
+            rquickjs::Value::from_raw(rcx, qjs::JS_DupValue(cx, v))
+        };
+        let Ok(json) = crate::protocol::to_json(&value) else {
+            return qjs::JS_EXCEPTION;
+        };
+        let json = json.to_string();
+        let checked = e.theme.borrow().checked(&json);
+        match checked {
+            Some(Err(what)) => return type_error(cx, &format!("setTheme: {what}")),
+            Some(Ok(tokens)) => (json, Some(tokens)),
+            // No UI set reads themes: the core says so.
+            None => (json, None),
+        }
+    } else {
+        return type_error(cx, "setTheme: expected a theme ({ cssVars }) or null");
+    };
+    let op = nsh_core::Op::SetProp {
+        id: nsh_core::ROOT_ID,
+        prop: nsh_core::Prop::UiTheme(json.into()),
+    };
+    if let Err(err) = crate::dom::push_op(cx, op) {
+        return err;
+    }
+    if let Some(tokens) = tokens {
+        set_tokens(cx, Arc::new(tokens));
+    }
+    reactive::finish_value(cx, UNDEFINED)
 }
 
 /// Throws a `TypeError` of `message`.
@@ -505,61 +479,28 @@ unsafe extern "C" fn token(
     argv: *mut JsValue,
 ) -> JsValue {
     let e = env(cx);
-    let win_state = crate::window::current_token_state(cx);
-    let (dark, win_tokens) =
-        if let Some((win_tokens_sig, win_scheme_sig, win_tokens, appearance)) = win_state {
-            let track = |sig: JsValue| -> Option<JsValue> {
-                // SAFETY: calls a signal the window or environment owns.
-                unsafe {
-                    let read = qjs::JS_Call(cx, sig, UNDEFINED, 0, ptr::null_mut());
-                    if qjs::JS_IsException(read) {
-                        return Some(read);
-                    }
-                    qjs::JS_FreeValue(cx, read);
-                    None
-                }
-            };
-            let err = track(win_tokens_sig)
-                .or_else(|| track(win_scheme_sig))
-                .or_else(|| {
-                    if win_tokens.is_none() {
-                        track(e.tokens_signal.get())
-                    } else {
-                        None
-                    }
-                });
-            // SAFETY: owned dups returned by `current_token_state`.
-            unsafe {
-                qjs::JS_FreeValue(cx, win_tokens_sig);
-                qjs::JS_FreeValue(cx, win_scheme_sig);
+    // The window's own scheme, else the app's: each read tracks it.
+    let own = crate::window::own_scheme(cx).map(|own| own_is_dark(cx, own));
+    let tracked = [
+        Some(e.tokens_signal.get()),
+        own.is_none()
+            .then(|| e.signals[Part::ColorScheme as usize].get()),
+    ];
+    for tracked in tracked.into_iter().flatten() {
+        // SAFETY: calls a signal and an accessor the environment owns.
+        unsafe {
+            let read = qjs::JS_Call(cx, tracked, UNDEFINED, 0, ptr::null_mut());
+            if qjs::JS_IsException(read) {
+                return read;
             }
-            if let Some(err) = err {
-                return err;
-            }
-            (scheme_for(cx, appearance) == "dark", win_tokens)
-        } else {
-            for tracked in [
-                e.tokens_signal.get(),
-                e.accessors[Part::ColorScheme as usize].get(),
-            ] {
-                // SAFETY: calls a signal and an accessor the environment owns.
-                unsafe {
-                    let read = qjs::JS_Call(cx, tracked, UNDEFINED, 0, ptr::null_mut());
-                    if qjs::JS_IsException(read) {
-                        return read;
-                    }
-                    qjs::JS_FreeValue(cx, read);
-                }
-            }
-            (scheme(e, &current(cx)) == "dark", None)
-        };
+            qjs::JS_FreeValue(cx, read);
+        }
+    }
     let Some(name) = crate::dom::string_arg(cx, arg(argc, argv, 0)) else {
         return UNDEFINED;
     };
-    let value = match &win_tokens {
-        Some(tokens) => tokens.get(&name),
-        None => e.tokens.borrow().get(&name),
-    };
+    let dark = own.unwrap_or_else(|| scheme(e, &current(cx)) == "dark");
+    let value = e.tokens.borrow().get(&name);
     match value {
         Some(Token::Color(c)) => {
             let c = nsh_core::Color::from(if dark { c.dark } else { c.light });
@@ -649,68 +590,77 @@ fn string(cx: *mut JsContext, s: &str) -> JsValue {
     unsafe { qjs::JS_NewStringLen(cx, s.as_ptr().cast(), s.len() as _) }
 }
 
-/// The color scheme shown: `window_override`, else the app's, else the system's.
-pub(crate) fn scheme_for(cx: *mut JsContext, window_override: Option<Appearance>) -> &'static str {
-    let e = env(cx);
-    let env = current(cx);
-    let appearance = window_override.unwrap_or_else(|| e.appearance.get());
-    match appearance.resolve(env.color_scheme) {
-        ColorScheme::Light => "light",
-        ColorScheme::Dark => "dark",
-    }
+/// Whether `own`, a window's own color scheme ([`crate::window::own_scheme`],
+/// freed here), is dark.
+fn own_is_dark(cx: *mut JsContext, own: JsValue) -> bool {
+    let dark = crate::dom::string_arg(cx, own).is_some_and(|s| s == "dark");
+    // SAFETY: an owned value.
+    unsafe { qjs::JS_FreeValue(cx, own) };
+    dark
 }
 
-/// The system's accent in the shade of the appearance shown for
-/// `window_override`, as `#RRGGBB` (`null` where the system reports none).
-pub(crate) fn accent_for(cx: *mut JsContext, window_override: Option<Appearance>) -> JsValue {
+/// `colorScheme()`: the color scheme of its own of the window the caller
+/// renders in (`<Window colorScheme>`), else the app's (tracked).
+unsafe extern "C" fn color_scheme(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+) -> JsValue {
+    if let Some(own) = crate::window::own_scheme(cx) {
+        return own;
+    }
+    read_part(cx, Part::ColorScheme)
+}
+
+/// What part `part` of the environment is now (owned), tracked. Its signal
+/// rather than its accessor: [`window_schemes_started`] makes its readers
+/// run again.
+fn read_part(cx: *mut JsContext, part: Part) -> JsValue {
+    let signal = env(cx).signals[part as usize].get();
+    // SAFETY: calls a signal the environment owns.
+    unsafe { qjs::JS_Call(cx, signal, UNDEFINED, 0, ptr::null_mut()) }
+}
+
+/// The first window got a color scheme of its own
+/// ([`crate::window::own_scheme`]): what read the app's scheme or accent
+/// runs again, now through its window's. In one batch each part's signal
+/// takes another value and its own back, which its readers see as a change
+/// and its accessor, which compares what it gives, does not pass on.
+pub(crate) fn window_schemes_started(cx: *mut JsContext) {
     let e = env(cx);
-    let env = current(cx);
-    let appearance = window_override.unwrap_or_else(|| e.appearance.get());
-    match env.accent_color {
-        Some(color) => {
-            let shade = match appearance.resolve(env.color_scheme) {
-                ColorScheme::Light => color.light,
-                ColorScheme::Dark => color.dark,
-            };
-            string(cx, &shade.to_hex())
+    reactive::batch_with(cx, || {
+        for part in [Part::ColorScheme, Part::AccentColor] {
+            let signal = e.signals[part as usize].get();
+            // SAFETY: the signal's value, borrowed: duplicated to write back.
+            let value = unsafe { qjs::JS_DupValue(cx, reactive::peek(cx, signal)) };
+            // SAFETY: a new object, owned by the write.
+            reactive::set_signal(cx, signal, unsafe { qjs::JS_NewObject(cx) });
+            reactive::set_signal(cx, signal, value);
         }
+    });
+}
+
+/// `accentColor()`: the system's accent in the shade of the color scheme of
+/// the window the caller renders in (tracked).
+unsafe extern "C" fn accent_color(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+) -> JsValue {
+    let app = read_part(cx, Part::AccentColor);
+    let Some(own) = crate::window::own_scheme(cx) else {
+        return app;
+    };
+    // The app's tracked the accent; the shade is the window's.
+    // SAFETY: an owned value.
+    unsafe { qjs::JS_FreeValue(cx, app) };
+    let dark = own_is_dark(cx, own);
+    match current(cx).accent_color {
+        Some(color) => string(cx, &(if dark { color.dark } else { color.light }).to_hex()),
         None => qjs::JS_NULL,
     }
-}
-
-/// Reads the app-level `colorScheme` accessor (tracked).
-pub(crate) fn read_app_color_scheme(cx: *mut JsContext) -> JsValue {
-    read_app_part(cx, Part::ColorScheme)
-}
-
-fn read_app_part(cx: *mut JsContext, part: Part) -> JsValue {
-    let accessor = env(cx).accessors[part as usize].get();
-    // SAFETY: calls an accessor the environment owns.
-    unsafe { qjs::JS_Call(cx, accessor, UNDEFINED, 0, ptr::null_mut()) }
-}
-
-unsafe extern "C" fn read_color_scheme(
-    cx: *mut JsContext,
-    _this: JsValue,
-    _argc: c_int,
-    _argv: *mut JsValue,
-) -> JsValue {
-    if let Some(value) = crate::window::read_current_color_scheme(cx) {
-        return value;
-    }
-    read_app_part(cx, Part::ColorScheme)
-}
-
-unsafe extern "C" fn read_accent_color(
-    cx: *mut JsContext,
-    _this: JsValue,
-    _argc: c_int,
-    _argv: *mut JsValue,
-) -> JsValue {
-    if let Some(value) = crate::window::read_current_accent_color(cx) {
-        return value;
-    }
-    read_app_part(cx, Part::AccentColor)
 }
 
 /// The color scheme shown: the app's, else the system's.
@@ -736,14 +686,11 @@ pub(crate) fn set_appearance(cx: *mut JsContext, appearance: Appearance) -> JsVa
         return err;
     }
     let env = current(cx);
-    reactive::batch_with(cx, || {
-        let value = string(cx, scheme(e, &env));
-        reactive::set_signal(cx, e.signals[Part::ColorScheme as usize].get(), value);
-        // The accent's shade follows the appearance shown.
-        let value = accent(cx, e, &env);
-        reactive::set_signal(cx, e.signals[Part::AccentColor as usize].get(), value);
-        crate::window::sync_all_appearances(cx);
-    });
+    let value = string(cx, scheme(e, &env));
+    reactive::set_signal(cx, e.signals[Part::ColorScheme as usize].get(), value);
+    // The accent's shade follows the appearance shown.
+    let value = accent(cx, e, &env);
+    reactive::set_signal(cx, e.signals[Part::AccentColor as usize].get(), value);
     reactive::finish_value(cx, UNDEFINED)
 }
 
@@ -1036,17 +983,12 @@ pub(crate) fn set_environment(cx: *mut JsContext, next: &Environment) -> Result<
             crate::window::state_value(cx, next.window_state.as_ref()),
         ));
     }
-    let sync_windows =
-        changed(&|p| p.color_scheme == next.color_scheme && p.accent_color == next.accent_color);
     // The layout direction follows the user's language.
     // SAFETY: the state's renderer, by shared reference.
     unsafe { &(*crate::state::state(cx)).dom }.set_direction(next.rtl);
     reactive::batch_with(cx, || {
         for (part, value) in writes {
             reactive::set_signal(cx, e.signals[part as usize].get(), value);
-        }
-        if sync_windows {
-            crate::window::sync_all_appearances(cx);
         }
     });
     let failed = reactive::finish_value(cx, UNDEFINED);
@@ -1448,15 +1390,15 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
     ),
     (
         "colorScheme",
-        Export::Function(read_color_scheme, 0),
+        Export::Function(color_scheme, 0),
         Ts::value(
-            "The appearance shown (reactive): the current window's override\n(`WindowRef.setColorScheme`), else the app's (`nsh.json` `\"appearance\"`,\n`setColorScheme`), else the system's.",
+            "The appearance shown (reactive): the system's, unless the app set its\nown (`nsh.json` `\"appearance\"`, `setColorScheme`); in a desktop window\nwith a color scheme of its own (`<Window colorScheme>`), that one.",
             "Accessor<\"light\" | \"dark\">",
         ),
     ),
     (
         "accentColor",
-        Export::Function(read_accent_color, 0),
+        Export::Function(accent_color, 0),
         Ts::value(
             "The accent color the user chose in the system's settings, as `#RRGGBB`\nin the shade of the appearance shown (reactive): macOS's accent color,\nWindows' accent color, the desktop portal's `accent-color`, Android's\ndynamic colors, a browser's `AccentColor`. `null` where the system has\nnone (iOS, the terminal) or does not say.",
             "Accessor<string | null>",

@@ -404,6 +404,25 @@ pub(crate) fn is_popup_of(surface: &Surface, hwnd: HWND) -> bool {
     surface.popups.list.borrow().iter().any(|p| p.hwnd == hwnd)
 }
 
+/// The window popup window `hwnd` of one of `surface`'s overlays belongs to.
+pub(crate) fn host_of(surface: &Surface, hwnd: HWND) -> Option<HWND> {
+    let list = surface.popups.list.try_borrow().ok()?;
+    list.iter().find(|p| p.hwnd == hwnd).map(|p| p.host.hwnd)
+}
+
+/// The popup windows of `surface`'s overlays that belong to window `host`.
+pub(crate) fn of_host(surface: &Surface, host: HWND) -> Vec<HWND> {
+    surface.popups.list.try_borrow().map_or_else(
+        |_| Vec::new(),
+        |list| {
+            list.iter()
+                .filter(|p| p.host.hwnd == host)
+                .map(|p| p.hwnd)
+                .collect()
+        },
+    )
+}
+
 /// Whether `hwnd` is a popup window belonging specifically to host window `host`.
 pub(crate) fn is_popup_of_host(surface: &Surface, host: HWND, hwnd: HWND) -> bool {
     surface

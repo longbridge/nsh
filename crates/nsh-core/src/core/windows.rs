@@ -69,6 +69,9 @@ impl<M: TextEngine> Core<M> {
                     self.smooth_windows = true;
                     self.smooth_stale = true;
                 }
+                if let Some(scheme) = attributes.color_scheme {
+                    self.set_window_scheme(id, scheme);
+                }
             }
             DesktopCommand::SetQuitMode(mode) => {
                 self.quit_mode = Some(mode);
@@ -205,6 +208,8 @@ impl<M: TextEngine> Core<M> {
                 self.window_ids
                     .insert(options.id.clone(), (id, options.restore_bounds));
                 self.key_ancestry_dirty = true;
+                // Its content is styled in its scheme from its first frame.
+                self.set_window_scheme(id, options.attributes.color_scheme.flatten());
                 self.commands.push((
                     id,
                     Command::Desktop(Box::new(DesktopCommand::OpenWindow(open))),
@@ -257,7 +262,9 @@ impl<M: TextEngine> Core<M> {
             // Its overlays' room goes with it: a node that takes its id
             // later is no window the platform told of.
             self.overlay_bounds.retain(|(root, _)| *root != id);
-            self.forget_window_appearance_and_theme(id);
+            // So does its color scheme.
+            self.window_schemes.remove(&id);
+            self.components.runtime.forget_window_scheme(id);
         }
         // The last window went: the quit mode decides whether that ends the
         // app. The app's own close path has run by now (its root is gone),
@@ -495,32 +502,74 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The window root node whose appearance or theme override applies to `key`
-    /// (including `key` itself when `key` is a window modal root), or [`ROOT_ID`]
-    /// when `key` inherits the app-level appearance and theme.
-    pub(crate) fn style_window_of(&self, key: Key) -> NodeId {
-        if self.window_appearances.is_empty() && self.window_themes.is_empty() {
-            return crate::ROOT_ID;
-        }
-        let mut k = key;
-        while k != NO_KEY {
-            let n = &self.nodes[k as usize];
-            if n.kind == Kind::Modal
-                && (self.window_appearances.contains_key(&n.id)
-                    || self.window_themes.contains_key(&n.id))
-            {
-                return n.id;
-            }
-            k = n.parent;
-        }
-        crate::ROOT_ID
-    }
-
     /// The surface is in a window whose attributes its platform applies: a
     /// desktop's (the OSes `nsh/desktop`'s `isAvailable` answers for), or
     /// a browser's page, whose title is the main window's. A mobile surface
     /// is a view in its app's screen: window attributes have nothing to
     /// apply to there, so none are kept or sent.
+    /// The color scheme of its own of the window `key` shows in, if it has
+    /// one: the nearest window around `key` (its root node included; the
+    /// app root is the main window's) decides, so a window without one
+    /// follows the app inside a window that has one.
+    #[inline]
+    pub(super) fn own_scheme_of(&self, key: Key) -> Option<crate::platform::ColorScheme> {
+        // Every class resolution asks: with no window having one, it costs
+        // a check.
+        if self.window_schemes.is_empty() {
+            return None;
+        }
+        self.nearest_window_scheme(key)
+    }
+
+    /// [`Core::own_scheme_of`] once a window has one: the walk up to the
+    /// nearest window.
+    #[inline(never)]
+    fn nearest_window_scheme(&self, key: Key) -> Option<crate::platform::ColorScheme> {
+        let mut k = key;
+        while k != NO_KEY {
+            let node = &self.nodes[k as usize];
+            if node.id == crate::ROOT_ID || self.windows.contains_key(&node.id) {
+                return self.window_schemes.get(&node.id).copied();
+            }
+            k = node.parent;
+        }
+        None
+    }
+
+    /// Window `id` (its root node) has a color scheme of its own now, or
+    /// follows the app's (`None`; [`crate::desktop::WindowAttributes::color_scheme`]):
+    /// its views that read the appearance are styled again where what they
+    /// show changes, and its components hear it ([`crate::element::dark`]).
+    /// Only a desktop's windows have one: the app's choice is never changed.
+    pub(super) fn set_window_scheme(
+        &mut self,
+        id: NodeId,
+        scheme: Option<crate::platform::ColorScheme>,
+    ) {
+        let env = self.components.environment;
+        if !env.os.is_desktop() || env.idiom == crate::platform::Idiom::Terminal {
+            return;
+        }
+        let before = self.window_schemes.get(&id).copied();
+        if before == scheme {
+            return;
+        }
+        let app = self.class_env.dark;
+        let dark = |s: Option<crate::platform::ColorScheme>| {
+            s.map_or(app, |s| s == crate::platform::ColorScheme::Dark)
+        };
+        match scheme {
+            Some(scheme) => self.window_schemes.insert(id, scheme),
+            None => self.window_schemes.remove(&id),
+        };
+        self.components.runtime.set_window_scheme(id, scheme);
+        if dark(before) != dark(scheme)
+            && let Ok(key) = self.key(id)
+        {
+            self.restyle_dark_in(key);
+        }
+    }
+
     pub(super) fn has_window(&self) -> bool {
         let os = self.components.environment.os;
         os.is_desktop() || os == crate::platform::Os::Web

@@ -1506,6 +1506,195 @@ mount(() => <Text>{`reserved [${show()}]`}</Text>);
     read("reserved []");
 }
 
+const WINDOW_SCHEME_APP: &str = r#"import { colorScheme, mount, signal, Text, View } from "nsh";
+import { Window } from "nsh/desktop";
+import { ReadsScheme, SchemedWindow } from "test/ui";
+
+console.log("window scheme app starts");
+const scheme = signal<"light" | "dark" | null>("dark");
+mount(() => (
+  <Window id="main">
+    <View onPress={() => scheme.set(scheme() === "dark" ? null : "dark")}>
+      <ReadsScheme />
+      <Text>{`js main ${colorScheme()}`}</Text>
+      <Window id="viewer" title="Viewer" colorScheme={scheme()}>
+        <View>
+          <ReadsScheme />
+          <Text>{`js viewer ${colorScheme()}`}</Text>
+        </View>
+      </Window>
+      <SchemedWindow dark={scheme() === "dark"} />
+    </View>
+  </Window>
+));
+"#;
+
+/// A window's own color scheme (`<Window colorScheme>`) reaches a Rust
+/// component in it, through `dark()` and the theme's colors, and TSX's
+/// `colorScheme()`, from the frame it opens in; clearing it gives it the
+/// app's again, and the main window keeps the app's throughout.
+#[test]
+fn a_windows_scheme_reaches_rust_and_js_inside_it() {
+    crate::logs::capture();
+    let (engine, rx) = crate::components::start_with(
+        WINDOW_SCHEME_APP,
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        None,
+        None,
+    );
+    let texts = |batches: &[MountBatch]| -> Vec<String> {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .filter_map(|item| match item {
+                MountItem::Text { text, .. } => Some(text.text.to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+    let (light, dark) = ("#ffffffff", "#0a0a0aff");
+    let opened = crate::components::until(&rx, |b| crate::components::shows(b, "js viewer dark"));
+    let first = texts(&opened);
+    assert!(first.contains(&"js viewer dark".to_string()), "{first:?}");
+    assert!(first.contains(&format!("viewer dark {dark}")), "{first:?}");
+    assert!(first.contains(&format!("rust dark {dark}")), "{first:?}");
+    assert!(
+        !first.iter().any(|t| t.starts_with("rust light")),
+        "a window of Rust's opens in its scheme too: {first:?}"
+    );
+    assert!(first.contains(&format!("main light {light}")), "{first:?}");
+    assert!(first.contains(&"js main light".to_string()), "{first:?}");
+    assert!(
+        !first.iter().any(|t| t.starts_with("viewer light")),
+        "it opens in its scheme: {first:?}"
+    );
+    let trigger = opened
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the trigger");
+    let press = || {
+        engine
+            .control()
+            .dispatch_event(trigger, EventKind::Press, EventPayload::None)
+    };
+    press();
+    let cleared = texts(&crate::components::until(&rx, |b| {
+        crate::components::shows(b, "js viewer light")
+    }));
+    assert!(
+        cleared.contains(&"js viewer light".to_string()),
+        "{cleared:?}"
+    );
+    assert!(
+        cleared.contains(&format!("viewer light {light}")),
+        "{cleared:?}"
+    );
+    assert!(
+        cleared.contains(&format!("rust light {light}")),
+        "{cleared:?}"
+    );
+    press();
+    let again = texts(&crate::components::until(&rx, |b| {
+        crate::components::shows(b, "js viewer dark")
+    }));
+    assert!(again.contains(&"js viewer dark".to_string()), "{again:?}");
+    assert!(again.contains(&format!("viewer dark {dark}")), "{again:?}");
+    assert!(again.contains(&format!("rust dark {dark}")), "{again:?}");
+    // Nothing is written in a run: the app's effects send the attributes.
+    let warned = crate::logs::lines_containing_on_thread_of(
+        "window scheme app starts",
+        "a signal was written in",
+    );
+    assert!(warned.is_empty(), "{warned:?}");
+}
+
+/// The first color scheme a window gets comes after its content read the
+/// app's: what read it runs again, in Rust and in JS, in that window only.
+#[test]
+fn a_windows_first_scheme_reaches_what_already_read_the_apps() {
+    let app = WINDOW_SCHEME_APP.replace(
+        r#"signal<"light" | "dark" | null>("dark")"#,
+        r#"signal<"light" | "dark" | null>(null)"#,
+    );
+    assert_ne!(app, WINDOW_SCHEME_APP);
+    let app = app.replace("window scheme app starts", "window scheme app starts late");
+    crate::logs::capture();
+    let (engine, rx) = crate::components::start_with(
+        &app,
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        None,
+        None,
+    );
+    let texts = |batches: &[MountBatch]| -> Vec<String> {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .filter_map(|item| match item {
+                MountItem::Text { text, .. } => Some(text.text.to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+    let opened = crate::components::until(&rx, |b| crate::components::shows(b, "js viewer light"));
+    let first = texts(&opened);
+    assert!(first.contains(&"js viewer light".to_string()), "{first:?}");
+    assert!(
+        first.contains(&"viewer light #ffffffff".to_string()),
+        "{first:?}"
+    );
+    assert!(
+        first.contains(&"rust light #ffffffff".to_string()),
+        "{first:?}"
+    );
+    let trigger = opened
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the trigger");
+    // `null` → `"dark"`.
+    engine
+        .control()
+        .dispatch_event(trigger, EventKind::Press, EventPayload::None);
+    let dark = texts(&crate::components::until(&rx, |b| {
+        crate::components::shows(b, "js viewer dark")
+    }));
+    assert!(dark.contains(&"js viewer dark".to_string()), "{dark:?}");
+    assert!(
+        dark.contains(&"viewer dark #0a0a0aff".to_string()),
+        "{dark:?}"
+    );
+    assert!(
+        dark.contains(&"rust dark #0a0a0aff".to_string()),
+        "{dark:?}"
+    );
+    assert!(
+        !dark
+            .iter()
+            .any(|t| t.starts_with("main dark") || t == "js main dark"),
+        "the main window keeps the app's: {dark:?}"
+    );
+    let warned = crate::logs::lines_containing_on_thread_of(
+        "window scheme app starts late",
+        "a signal was written in",
+    );
+    assert!(warned.is_empty(), "{warned:?}");
+}
+
 const RUST_IN_JS_WINDOWS_APP: &str = r#"import { mount, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { WindowArea } from "test/ui";

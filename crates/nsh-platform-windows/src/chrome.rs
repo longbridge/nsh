@@ -2684,7 +2684,7 @@ fn load_icons(
     bitmaps: &Rc<RefCell<IconBitmaps>>,
 ) -> Vec<crate::image::Load> {
     let (side, scale) = icon_size(hwnd);
-    let dark = crate::system::dark(surface);
+    let dark = crate::shell::dark(surface, hwnd);
     pending
         .into_iter()
         .filter_map(|item| {
@@ -3131,7 +3131,13 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         let loads = load_icons(surface, hwnd, icons, &bitmaps);
         surface.chrome.popup_icons.borrow_mut().clear();
         let p = popup_screen_point(surface, hwnd, at);
-        theme_menus(crate::system::dark(surface));
+        // The window it opens from, which may show a color scheme of its
+        // own; a tray's belongs to no window, but the app.
+        theme_menus(if tray {
+            crate::system::dark(surface)
+        } else {
+            crate::shell::dark(surface, hwnd)
+        });
         // The window must be in front for the menu to close when clicking
         // elsewhere; a background app's stays behind (the test agent closes
         // its menus itself).
@@ -3168,6 +3174,8 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         );
         surface.chrome.tracking_app_popup.set(false);
         surface.chrome.tracking_edit_menu.set(false);
+        // The process's menus are the app's again (the menu bars' menus).
+        theme_menus(crate::system::dark(surface));
         if tracks_tray && let Some(open) = surface.chrome.tray_menu.borrow_mut().take() {
             entries = open.entries;
         }
@@ -3324,6 +3332,18 @@ fn menu_bar_rect(hwnd: HWND) -> Option<RECT> {
     Some(r)
 }
 
+/// The menu loop of window `hwnd`'s bar starts or ends
+/// (`WM_ENTERMENULOOP`, `WM_EXITMENULOOP`): its menus show in the window's
+/// color scheme, which may be its own; then the app's again. The theme of
+/// menus is the process's, and a context menu sets its own ([`show_popup`]).
+pub(crate) fn menu_loop(surface: &Surface, hwnd: HWND, entering: bool) {
+    theme_menus(if entering {
+        crate::shell::dark(surface, hwnd)
+    } else {
+        crate::system::dark(surface)
+    });
+}
+
 /// The menu bar's messages in the dark theme (`WM_UAHDRAWMENU`,
 /// `WM_UAHDRAWMENUITEM`); `None` in the light theme, whose bar is the
 /// system's.
@@ -3333,7 +3353,7 @@ pub(crate) fn draw_menu_bar(
     msg: u32,
     lparam: LPARAM,
 ) -> Option<LRESULT> {
-    if !crate::system::dark(surface) || !has_menu_bar(hwnd) {
+    if !crate::shell::dark(surface, hwnd) || !has_menu_bar(hwnd) {
         return None;
     }
     match msg {
@@ -3397,7 +3417,7 @@ pub(crate) fn draw_menu_bar(
 /// Paints over the light line the system draws under the menu bar (after
 /// `WM_NCPAINT` and `WM_NCACTIVATE`), in the dark theme.
 pub(crate) fn paint_menu_bar_line(surface: &Surface, hwnd: HWND) {
-    if !crate::system::dark(surface) || !has_menu_bar(hwnd) {
+    if !crate::shell::dark(surface, hwnd) || !has_menu_bar(hwnd) {
         return;
     }
     let Some(bar) = menu_bar_rect(hwnd) else {

@@ -1433,8 +1433,7 @@ impl Mounter {
             | MountItem::Animation(_)
             | MountItem::Directions(_)
             | MountItem::ScreenConfig { .. }
-            | MountItem::ModalConfig { .. }
-            | MountItem::WindowAppearance { .. } => {}
+            | MountItem::ModalConfig { .. } => {}
         }
     }
 
@@ -2367,7 +2366,6 @@ impl Mounter {
                     }
                 }
             }
-            MountItem::WindowAppearance { .. } => {}
             MountItem::LayoutDirection { rtl } => {
                 self.rtl = rtl;
                 for (_, s) in self.views.iter() {

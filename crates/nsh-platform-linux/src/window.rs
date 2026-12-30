@@ -1568,6 +1568,9 @@ fn set_attributes(surface: &Rc<Surface>, id: NodeId, diff: &WindowAttributes) {
     if let Some(view) = &view {
         apply(surface, &window, view.upcast_ref(), &full, diff);
     }
+    if diff.color_scheme.is_some() {
+        apply_scheme(surface, id);
+    }
     if diff.title_bar.is_some()
         || diff.frame.is_some()
         || diff.minimizable.is_some()
@@ -1598,7 +1601,8 @@ fn apply_scheme(surface: &Surface, id: NodeId) {
     else {
         return;
     };
-    let (add, remove) = if main_dark(surface) {
+    let dark = window_dark(surface, id);
+    let (add, remove) = if dark {
         ("nsh-dark", "nsh-light")
     } else {
         ("nsh-light", "nsh-dark")
@@ -1611,8 +1615,23 @@ fn apply_scheme(surface: &Surface, id: NodeId) {
         .get(&id)
         .and_then(|w| w.controls.clone());
     if let Some((start, end)) = controls {
-        controls_scheme(&start.controls(), main_dark(surface));
-        controls_scheme(&end.controls(), main_dark(surface));
+        controls_scheme(&start.controls(), dark);
+        controls_scheme(&end.controls(), dark);
+    }
+}
+
+/// Whether window `id` (its root node) shows dark: its own color scheme
+/// (`colorScheme`), else the app's. GTK's own drawing (its theme's header
+/// bar, dialogs and popovers) follows one scheme for the whole display.
+fn window_dark(surface: &Surface, id: NodeId) -> bool {
+    let own = surface
+        .windows
+        .borrow()
+        .get(&id)
+        .and_then(|w| w.attributes.color_scheme.flatten());
+    match own {
+        Some(scheme) => scheme == nsh_core::platform::ColorScheme::Dark,
+        None => crate::system::dark(surface),
     }
 }
 
@@ -1650,9 +1669,19 @@ fn hides_glyphs(controls: &gtk::WindowControls) -> bool {
     hidden
 }
 
-/// Whether the app's content is dark (its appearance).
+/// Whether the main window's content is dark: its own color scheme
+/// (`colorScheme`), else the app's.
 pub(crate) fn main_dark(surface: &Surface) -> bool {
-    crate::system::dark(surface)
+    let own = surface
+        .main_window
+        .borrow()
+        .attributes
+        .color_scheme
+        .flatten();
+    match own {
+        Some(scheme) => scheme == nsh_core::platform::ColorScheme::Dark,
+        None => crate::system::dark(surface),
+    }
 }
 
 /// The app's appearance changed: every window of its own follows.
@@ -3372,6 +3401,10 @@ pub(crate) fn main_attributes(surface: &Rc<Surface>, diff: &WindowAttributes) {
         window.set_title(Some(&crate::text::sanitize_nul(title)));
     }
     apply(surface, &window, surface.root.upcast_ref(), &full, diff);
+    if diff.color_scheme.is_some() {
+        // The main window's content, its controls and its menu bar.
+        crate::system::environment_applied(surface);
+    }
     if diff.pointer_events.is_some() {
         pass_pointer(surface, ROOT_ID);
     }

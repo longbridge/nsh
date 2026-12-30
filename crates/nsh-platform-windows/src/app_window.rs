@@ -1066,51 +1066,6 @@ pub(crate) fn invalidate_all(surface: &Surface) {
     }
 }
 
-/// Updates window `id`'s per-window appearance override (`WindowRef.setColorScheme`).
-pub(crate) fn set_window_appearance(
-    surface: &Surface,
-    id: NodeId,
-    appearance: Option<nsh_core::platform::Appearance>,
-) {
-    {
-        let mut overrides = surface.window_appearances.borrow_mut();
-        match appearance {
-            Some(a) => {
-                overrides.insert(id, a);
-            }
-            None => {
-                overrides.remove(&id);
-            }
-        }
-    }
-    if let Some(window) = get(surface, id) {
-        crate::shell::set_color_scheme(
-            surface,
-            window.hwnd,
-            nsh_core::platform::Appearance::System,
-        );
-        fill_background(surface, id, window.hwnd);
-        invalidate(&window);
-    }
-}
-
-/// Whether `hwnd` (if it belongs to an app window with a per-window override)
-/// should draw dark; `None` when the window inherits the app's appearance.
-pub(crate) fn window_dark_for_hwnd(surface: &Surface, hwnd: HWND) -> Option<bool> {
-    let overrides = surface.window_appearances.try_borrow().ok()?;
-    if overrides.is_empty() {
-        return None;
-    }
-    let windows = surface.windows.try_borrow().ok()?;
-    let id = windows.iter().find(|w| w.hwnd == hwnd)?.id;
-    let appearance = overrides.get(&id).copied()?;
-    Some(match appearance {
-        nsh_core::platform::Appearance::Dark => true,
-        nsh_core::platform::Appearance::Light => false,
-        nsh_core::platform::Appearance::System => crate::system::system_dark_for_surface(surface),
-    })
-}
-
 /// The app's appearance changed: the windows' frames follow it.
 pub(crate) fn appearance_changed(surface: &Surface) {
     let Ok(windows) = surface.windows.try_borrow() else {
@@ -1122,9 +1077,26 @@ pub(crate) fn appearance_changed(surface: &Surface) {
             window.hwnd,
             nsh_core::platform::Appearance::System,
         );
-        fill_background(surface, window.id, window.hwnd);
         invalidate(window);
     }
+}
+
+/// Window `hwnd` took a color scheme of its own, or the app's again: its
+/// background, its caption and its overlays' popup windows follow.
+pub(crate) fn scheme_changed(surface: &Surface, hwnd: HWND) {
+    if let Ok(windows) = surface.windows.try_borrow()
+        && let Some(window) = windows.iter().find(|w| w.hwnd == hwnd)
+    {
+        fill_background(surface, window.id, window.hwnd);
+        invalidate(window);
+    } else if hwnd == surface.hwnd() {
+        crate::window::fill_background(surface, hwnd);
+        surface.invalidate();
+    }
+    for popup in crate::popup::of_host(surface, hwnd) {
+        crate::shell::set_color_scheme(surface, popup, nsh_core::platform::Appearance::System);
+    }
+    crate::chrome::appearance_changed(surface);
 }
 
 /// The color behind the views of the window showing root `id`: none where
@@ -1905,7 +1877,6 @@ impl Drop for InputRoot<'_> {
 
 /// Dialog root `view` was removed: its window goes. Whether it had one.
 pub(crate) fn removed(surface: &Surface, view: &NshView) -> bool {
-    surface.window_appearances.borrow_mut().remove(&view.id());
     let window = {
         let mut windows = surface.windows.borrow_mut();
         let Some(i) = windows.iter().position(|w| w.id == view.id()) else {
@@ -1936,7 +1907,6 @@ pub(crate) fn primary(surface: &Surface) -> Option<(Size<Points>, f32)> {
 
 /// Closes every window of the app's own (the app stopped).
 pub(crate) fn close_all(surface: &Surface) {
-    surface.window_appearances.borrow_mut().clear();
     let windows = std::mem::take(&mut *surface.windows.borrow_mut());
     for window in &windows {
         destroy(surface, window);
@@ -2793,6 +2763,90 @@ pub(crate) mod tests {
             expected
         );
         assert_eq!(background(surface, 7).0 & 0xff, 0xff);
+    }
+
+    /// Whether DWM draws window `hwnd`'s frame dark; `None` before the
+    /// attribute exists (Windows 10 before 20H1).
+    fn dwm_dark(hwnd: HWND) -> Option<bool> {
+        use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmGetWindowAttribute};
+        let mut dark = 0i32;
+        // SAFETY: a BOOL-sized attribute of the test's own window.
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &mut dark as *mut i32 as *mut _,
+                std::mem::size_of::<i32>() as u32,
+            )
+        }
+        .ok()
+        .map(|()| dark != 0)
+    }
+
+    /// A window's own color scheme (`colorScheme`): it opens in it, its
+    /// frame, background and drawing take it, the main window keeps the
+    /// app's, and `None` gives it the app's again.
+    #[test]
+    fn a_window_shows_in_its_own_color_scheme() {
+        use nsh_core::{Command, MountItem, desktop::WindowOptions, platform::ColorScheme};
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let app_dark = crate::system::dark(surface);
+        let own = if app_dark {
+            ColorScheme::Light
+        } else {
+            ColorScheme::Dark
+        };
+        let mut opts = OpenWindow::default();
+        opts.options = WindowOptions::new("window-7");
+        opts.options.attributes.color_scheme = Some(Some(own));
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Create {
+                    id: 7,
+                    kind: ViewKind::Modal,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 7,
+                    before: None,
+                },
+                MountItem::Command {
+                    id: 7,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(opts)))),
+                },
+            ] {
+                m.apply(surface, &item);
+            }
+            m.end_batch(surface);
+        }
+        let hwnd = hwnd_of(surface, 7).unwrap();
+        let shows = |dark: bool| {
+            assert_eq!(crate::shell::dark(surface, hwnd), dark);
+            if let Some(frame) = dwm_dark(hwnd) {
+                assert_eq!(frame, dark, "the frame");
+            }
+            let background = background(surface, 7);
+            if background.0 & 0xff == 0xff {
+                assert_eq!(background == Color(0x0a0a_0aff), dark, "the background");
+            }
+        };
+        shows(!app_dark);
+        assert_eq!(
+            crate::shell::dark(surface, surface.hwnd()),
+            app_dark,
+            "the main window"
+        );
+        let set = |scheme| {
+            let mut diff = WindowAttributes::default();
+            diff.color_scheme = Some(scheme);
+            crate::shell::apply(surface, hwnd, &diff);
+        };
+        set(None);
+        shows(app_dark);
+        set(Some(own));
+        shows(!app_dark);
     }
 
     /// A window opened with no backdrop tells DWM so (`DWMSBT_NONE`), not

@@ -555,7 +555,6 @@ fn scale_item(item: &mut MountItem, s: f32, ratio: f32) {
         | M::ScrollConfig { .. }
         | M::LayoutDirection { .. }
         | M::Appearance { .. }
-        | M::WindowAppearance { .. }
         | M::Keymap(_)
         | M::Refreshing { .. }
         | M::Shader { .. }

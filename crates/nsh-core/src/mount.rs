@@ -1182,15 +1182,6 @@ pub enum MountItem {
         /// What the app asks for.
         appearance: crate::platform::Appearance,
     },
-    /// A window's appearance override changed (`WindowRef.setColorScheme`):
-    /// `Some(a)` overrides that window's appearance (`System` follows the
-    /// OS even when the app forces another), `None` inherits the app's.
-    WindowAppearance {
-        /// The window's root node.
-        id: NodeId,
-        /// The window's own appearance, or `None` to inherit the app's.
-        appearance: Option<crate::platform::Appearance>,
-    },
     /// The surface's keyboard shortcuts (replaces the previous table;
     /// empty: none). The platform matches every key it gets against it on
     /// the spot ([`crate::keymap::Keymap::find`]), consumes the keys that

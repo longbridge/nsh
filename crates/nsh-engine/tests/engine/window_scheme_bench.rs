@@ -1,0 +1,270 @@
+//! Benchmark of a window's own color scheme (`colorScheme`): 1,000 rows
+//! styled by classes with `dark:` variants and a Rust component reading the
+//! theme's colors, in the app's one window (`one`), in a second window that
+//! follows the app (`second`), or in a second window with a scheme of its
+//! own (`own`). It times creating the rows, switching the app's color
+//! scheme with them shown, and 100,000 reads of `theme()`'s background
+//! resolved in the window's scheme, and gives the process's peak memory.
+//! The core runs as the engine runs it, on one thread with the app's JS, as
+//! on macOS; nothing is drawn.
+//!
+//! Run each case in a process of its own, for its peak memory:
+//! `cargo test --release -p nsh-engine --test engine window_scheme_bench::one -- --ignored --exact --nocapture`
+//! (and `::second`, `::own`); the numbers are in `docs/dev/performance.md`.
+
+use std::time::{Duration, Instant};
+
+use nsh_base::theme;
+use nsh_core::{
+    ApproxTextEngine, Core, Size,
+    element::Registry,
+    geometry::px,
+    platform::{Idiom, Os},
+    prelude::*,
+};
+use nsh_js::Host;
+
+/// The module the app imports [`ThemeReads`] from.
+const SPECIFIER: &str = "bench/scheme";
+
+/// What [`ThemeReads`] does.
+#[derive(Debug, Clone, PartialEq, Props)]
+pub(crate) struct ThemeReadsProps {
+    /// How many times it reads the theme's background in the window's
+    /// scheme.
+    pub(crate) reads: Prop<u32>,
+}
+
+/// Reads `color(theme().background)` `reads` times, as a component of
+/// `nsh/base` resolves its colors, and shows what it read.
+#[component]
+pub(crate) fn ThemeReads(props: ThemeReadsProps) -> impl IntoElement {
+    let reads = props.reads;
+    text(move || {
+        let mut sum = 0u64;
+        for _ in 0..reads.get() {
+            let background = nsh_core::Color::from(color(theme().background));
+            sum = sum.wrapping_add(u64::from(background.0));
+        }
+        format!("read {sum}")
+    })
+}
+
+fn registry() -> Registry {
+    let mut registry = Registry::ui_set(SPECIFIER);
+    registry.register::<ThemeReads>();
+    registry
+}
+
+/// The app of case `case`.
+fn app(case: &str) -> String {
+    let content = "<Content />";
+    let (main, second) = match case {
+        "one" => (content.to_owned(), String::new()),
+        "second" => (
+            "<View />".to_owned(),
+            format!("<Window id=\"second\" title=\"Second\">{content}</Window>"),
+        ),
+        _ => (
+            "<View />".to_owned(),
+            format!(
+                "<Window id=\"second\" title=\"Second\" colorScheme=\"dark\">{content}</Window>"
+            ),
+        ),
+    };
+    format!(
+        r#"import {{ mount, setColorScheme, signal, Text, View }} from "nsh";
+import {{ Window }} from "nsh/desktop";
+import {{ ThemeReads }} from "{SPECIFIER}";
+
+const rows = signal(0);
+const reads = signal(0);
+(globalThis as any).bench = {{
+  rows: (n: number) => rows.set(n),
+  scheme: (s: "light" | "dark") => setColorScheme(s),
+  reads: (n: number) => reads.set(n),
+}};
+
+function Content() {{
+  return (
+    <View class="flex-1">
+      <ThemeReads reads={{reads()}} />
+      <View class="flex-1">
+        {{() =>
+          Array.from({{ length: rows() }}, (_, i) => (
+            <View class="flex-row items-center gap-2 px-3 py-1 bg-white dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800">
+              <Text class="text-sm text-zinc-900 dark:text-zinc-100">{{`Row ${{i}}`}}</Text>
+            </View>
+          ))}}
+      </View>
+    </View>
+  );
+}}
+
+mount(() => (
+  <Window id="main">
+    {main}
+    {second}
+  </Window>
+));
+"#
+    )
+}
+
+fn bytecode(case: &str) -> Vec<u8> {
+    let dir = std::env::temp_dir().join(format!(
+        "nsh-window-scheme-bench-{}-{case}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("App.tsx"), app(case)).unwrap();
+    let ui_sets = [registry()];
+    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        entry: dir.join("App.tsx"),
+        minify: false,
+        split: false,
+        ui_sets: ui_sets.iter().map(Into::into).collect(),
+        ..Default::default()
+    })
+    .unwrap();
+    nsh_js::compile_bytecode_with(
+        &bundle.code,
+        true,
+        &ui_sets.iter().map(Into::into).collect::<Vec<_>>(),
+    )
+    .unwrap()
+}
+
+struct App {
+    host: Host,
+    core: Core<ApproxTextEngine>,
+    ops: Vec<nsh_core::Op>,
+    /// The core's part of the last turn.
+    native: Duration,
+}
+
+impl App {
+    fn new() -> Self {
+        let window = Size::new(px(1280.0), px(800.0));
+        let environment = nsh_js::Environment {
+            window,
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Default::default()
+        };
+        let host = Host::with_options(nsh_js::HostOptions {
+            ui_sets: vec![registry()],
+            ..Default::default()
+        })
+        .unwrap();
+        // The runtime reads the environment while it loads.
+        host.set_environment(&environment);
+        let mut core = Core::new(ApproxTextEngine, window);
+        core.set_components(registry());
+        core.set_environment(nsh_core::element::Environment {
+            window,
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Default::default()
+        });
+        Self {
+            host,
+            core,
+            ops: Vec::new(),
+            native: Duration::ZERO,
+        }
+    }
+
+    /// Runs `script`, then applies its ops and commits: the time of the
+    /// whole turn.
+    fn turn(&mut self, script: &str) -> Duration {
+        let t = Instant::now();
+        assert!(self.host.eval_script("bench", script).is_ok(), "{script}");
+        self.host.run_jobs();
+        self.ops.extend(self.host.take_ops().ops);
+        let native = Instant::now();
+        for op in self.ops.drain(..) {
+            self.core.apply(op).unwrap();
+        }
+        let _ = self.core.commit();
+        self.native = native.elapsed();
+        t.elapsed()
+    }
+}
+
+/// `min / median`.
+fn stats(mut v: Vec<Duration>) -> String {
+    v.sort();
+    format!("{:?} / {:?}", v[0], v[v.len() / 2])
+}
+
+/// The process's peak resident memory, in MiB.
+fn peak_mib() -> f64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: fills the struct it is given.
+    let usage = unsafe {
+        libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr());
+        usage.assume_init()
+    };
+    // Bytes on macOS, KiB on Linux.
+    let bytes = if cfg!(target_os = "macos") {
+        usage.ru_maxrss as f64
+    } else {
+        usage.ru_maxrss as f64 * 1024.0
+    };
+    bytes / (1024.0 * 1024.0)
+}
+
+fn run(case: &str) {
+    let code = bytecode(case);
+    let mut app = App::new();
+    let t = Instant::now();
+    assert!(app.host.eval_bytecode(&code).is_ok());
+    app.turn("0");
+    let first = t.elapsed();
+    let (mut create, mut create_core) = (Vec::new(), Vec::new());
+    for _ in 0..20 {
+        create.push(app.turn("bench.rows(1000)"));
+        create_core.push(app.native);
+        app.turn("bench.rows(0)");
+    }
+    app.turn("bench.rows(1000)");
+    let mut switch = Vec::new();
+    for i in 0..20 {
+        switch.push(app.turn(if i % 2 == 0 {
+            "bench.scheme(\"dark\")"
+        } else {
+            "bench.scheme(\"light\")"
+        }));
+    }
+    let mut reads = Vec::new();
+    for i in 0..20 {
+        reads.push(app.turn(&format!("bench.reads({})", 100_000 + i)));
+    }
+    println!(
+        "{case:6} first frame {first:?}; 1,000 rows {} (core {}); switch the app's scheme {}; 100,000 theme reads {}; peak {:.1} MiB",
+        stats(create),
+        stats(create_core),
+        stats(switch),
+        stats(reads),
+        peak_mib()
+    );
+}
+
+#[test]
+#[ignore]
+fn one() {
+    run("one");
+}
+
+#[test]
+#[ignore]
+fn second() {
+    run("second");
+}
+
+#[test]
+#[ignore]
+fn own() {
+    run("own");
+}

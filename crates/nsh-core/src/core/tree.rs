@@ -362,7 +362,8 @@ impl<M: TextEngine> Core<M> {
         self.outer_moved |= !self.parent_lists.is_empty() && self.may_hold_page_list(new_key);
         self.sticky_changed |= !self.sticky_nodes.is_empty();
         self.update_direction(new_key);
-        self.sync_subtree_window_style(new_key);
+        // It was styled out of the tree, as the app's.
+        self.window_scheme_moved(new_key, None);
         if self.nodes[parent as usize]
             .rare()
             .child_perspective
@@ -459,6 +460,7 @@ impl<M: TextEngine> Core<M> {
             self.input_bar_moves(child);
             self.note_move(from, parent);
         }
+        let styled_dark = self.styled_dark(child);
         let mut before = before.map(|b| self.key(b)).transpose()?;
         // Appended below the built-in bar, which stays on top.
         if before.is_none()
@@ -662,7 +664,7 @@ impl<M: TextEngine> Core<M> {
         self.outer_moved |= !self.parent_lists.is_empty() && self.may_hold_page_list(child);
         self.sticky_changed |= !self.sticky_nodes.is_empty();
         self.update_direction(child);
-        self.sync_subtree_window_style(child);
+        self.window_scheme_moved(child, styled_dark);
         if self.nodes[parent as usize]
             .rare()
             .child_perspective

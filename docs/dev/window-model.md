@@ -419,6 +419,21 @@ current default (the window the component renders in) stays.
   and `on_close_press` there are the window's, not the hidden host's. Only the context comes from the window: a
   component JS goes on showing elsewhere after the window went keeps working, and its ref then does nothing.
   `focusedWindow()` and `windows()` work in the app root and in any window.
+- A window's own color scheme (`colorScheme`, `WindowAttributes::color_scheme`) applies where its content
+  resolves, never to the app's choice (`setColorScheme`, `"appearance"`). The core keeps the schemes of the windows
+  that have one by their root node (`Core::window_schemes`; the main window's under `ROOT_ID`) and resolves a node's
+  classes in its nearest window's (`Core::class_env_for`; with none set, nothing is walked). A change, or a node moved
+  into another window, restyles what reads `dark:` under it (`restyle_dark_in`). Until a window has had a scheme,
+  Rust's `dark()` reads one signal of the app's dark and JS's `colorScheme()`, `accentColor()` and `token()` the
+  environment's signals, as without windows; the first scheme makes their readers run once more, outside of any
+  run: in Rust as the core takes the window's attributes (`ambient::set_window_scheme`), in JS in a job after the
+  run that sent them (`env::window_schemes_started`). From then on `dark()` reads one memo of the window its
+  `WindowRef` names (its own scheme, else the app's: one source however often it is read) and the JS functions the
+  scheme of the window `currentWindow()` is. A window of the app's own in Rust opens with its scheme on its ref;
+  later changes come back from the core (`desktop::own_window_scheme`). The platforms draw the native window,
+  its popups and menus in it: `NSWindow.appearance` on macOS; on Windows DWM's dark mode, the backgrounds and the
+  drawing of the window (`shell::dark`), with the process-wide menu theme switched for a window's menus as they open;
+  on Linux the root's `nsh-dark` / `nsh-light` class and its window controls, as GTK's own preference is the display's.
 - A `<Window>` unmount disposes its owner, its effects and its bindings; the
   app root is not disposed.
 

@@ -322,9 +322,8 @@ fn appearance_changed(surface: &Rc<Surface>) {
     });
     if watched {
         if appearance(surface) == nsh_core::platform::Appearance::System {
-            crate::popup::set_appearance(surface, None);
+            crate::popup::set_appearance(surface);
         }
-        crate::window::refresh_appearances(surface);
         update(surface);
     }
 }
@@ -1268,18 +1267,41 @@ pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: nsh_core::platfo
 /// app's alone. `System` clears them all: they follow the host window's or
 /// the system's again.
 pub(crate) fn apply_appearance(surface: &Surface) {
+    let appearance = app_ns_appearance(surface);
+    // The main window's own color scheme, if it has one, over the app's.
+    let root = crate::window::window_appearance(surface, nsh_core::ROOT_ID);
+    surface.root.ns().setAppearance(root.as_deref());
+    crate::window::set_appearance(surface);
+    crate::popup::set_appearance(surface);
+    if surface.standalone.get() {
+        NSApplication::sharedApplication(surface.mtm).setAppearance(appearance.as_deref());
+    }
+}
+
+/// The AppKit appearance of the app's appearance (`None`: the system's or
+/// the host window's).
+pub(crate) fn app_ns_appearance(surface: &Surface) -> Option<Retained<NSAppearance>> {
     use nsh_core::platform::Appearance;
     let appearance = match (appearance(surface), simulated_dark()) {
         (Appearance::System, Some(true)) => Appearance::Dark,
         (Appearance::System, Some(false)) => Appearance::Light,
         (appearance, _) => appearance,
     };
-    let appearance = ns_appearance(appearance);
-    surface.root.ns().setAppearance(appearance.as_deref());
-    crate::window::set_appearance(surface, appearance.as_deref());
-    crate::popup::set_appearance(surface, appearance.as_deref());
-    if surface.standalone.get() {
-        NSApplication::sharedApplication(surface.mtm).setAppearance(appearance.as_deref());
+    ns_appearance(appearance)
+}
+
+/// The background a window with a color scheme of its own shows behind its
+/// root: the scheme's, as the surface's default is the app's.
+pub(crate) fn scheme_background(
+    surface: &Surface,
+    scheme: nsh_core::platform::ColorScheme,
+) -> nsh_core::Color {
+    if !surface.standalone.get() {
+        nsh_core::Color::rgba(0, 0, 0, 0)
+    } else if scheme == nsh_core::platform::ColorScheme::Dark {
+        nsh_core::Color::rgba(10, 10, 10, 255)
+    } else {
+        nsh_core::Color::rgba(255, 255, 255, 255)
     }
 }
 
@@ -1295,47 +1317,6 @@ pub(crate) fn ns_appearance(
         Appearance::System => return None,
     };
     NSAppearance::appearanceNamed(name)
-}
-
-/// Whether macOS itself is currently in Dark Mode (`AppleInterfaceStyle`).
-fn macos_system_is_dark() -> bool {
-    NSUserDefaults::standardUserDefaults()
-        .stringForKey(ns_string!("AppleInterfaceStyle"))
-        .is_some_and(|s| s.to_string().eq_ignore_ascii_case("dark"))
-}
-
-/// The AppKit appearance for window `id`: its per-window override when set,
-/// else the surface's app appearance. When a window explicitly requests
-/// `Appearance::System` while the application itself forces light or dark,
-/// this resolves against the host/system appearance so the window does not
-/// inherit `NSApplication`'s forced appearance.
-pub(crate) fn window_ns_appearance(
-    surface: &Surface,
-    id: nsh_core::NodeId,
-) -> Option<Retained<NSAppearance>> {
-    use nsh_core::platform::Appearance;
-    let override_appearance = surface
-        .window_appearances
-        .try_borrow()
-        .ok()
-        .and_then(|map| map.get(&id).copied());
-    match override_appearance {
-        Some(Appearance::Light) => ns_appearance(Appearance::Light),
-        Some(Appearance::Dark) => ns_appearance(Appearance::Dark),
-        Some(Appearance::System) => {
-            if appearance(surface) == Appearance::System {
-                None
-            } else {
-                let dark = surface.host_dark.get().unwrap_or_else(macos_system_is_dark);
-                ns_appearance(if dark {
-                    Appearance::Dark
-                } else {
-                    Appearance::Light
-                })
-            }
-        }
-        None => ns_appearance(appearance(surface)),
-    }
 }
 
 /// Reports one dialog's answer, once.

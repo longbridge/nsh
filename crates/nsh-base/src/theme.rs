@@ -58,26 +58,18 @@ impl std::fmt::Display for ThemeError {
 impl std::error::Error for ThemeError {}
 
 nsh_core::pooled_thread_local! {
-    /// Small cache of recently constructed themes keyed by `Arc<Tokens>` pointer
-    /// identity so multi-window apps with distinct per-window themes do not
-    /// rebuild `Theme::of` on every read.
-    static CURRENT: std::cell::RefCell<Vec<Arc<Theme>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The theme of the tokens last read: `theme()` makes one only when
+    /// the tokens change.
+    static CURRENT: std::cell::RefCell<Option<Arc<Theme>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The theme the app (or current window) is drawn with (reading it subscribes:
-/// a new theme reaches what read it).
+/// The theme the app is drawn with (reading it subscribes: a new theme
+/// reaches what read it).
 pub fn theme() -> Arc<Theme> {
     let tokens = nsh_core::element::tokens();
-    CURRENT.with_borrow_mut(|cache| {
-        if let Some(found) = cache.iter().find(|t| Arc::ptr_eq(&t.tokens, &tokens)) {
-            return found.clone();
-        }
-        let built = Arc::new(Theme::of(tokens));
-        if cache.len() >= 8 {
-            cache.remove(0);
-        }
-        cache.push(built.clone());
-        built
+    CURRENT.with_borrow_mut(|current| match current {
+        Some(theme) if Arc::ptr_eq(&theme.tokens, &tokens) => theme.clone(),
+        _ => current.insert(Arc::new(Theme::of(tokens))).clone(),
     })
 }
 

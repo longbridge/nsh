@@ -199,6 +199,7 @@ Each platform shows a kind as its own windows of that role: an `NSPanel` on macO
 | Chrome | `title` | Shown in the title bar, the taskbar, the window switcher and to assistive technologies. In a browser there is no window: the page's title is its [`Head`](./nsh-web.md#head)'s, shown on its tab. |
 | | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset?; controls?: "system" \| "app" }`: the system's title bar, or a title bar of the app's own ([below](#a-title-bar-of-your-own)). `controls: "app"` hides the system's window buttons in a hidden title bar, for an app that draws its own ([below](#window-buttons-of-your-own)); `"system"` (the default) keeps them. `controlsOffset` (`{ x, y }`) places macOS's traffic lights in a hidden title bar; on Windows it moves the caption buttons `x` in from the top right corner and `y` down, with the same inset below them, so their hover fill stays inside an inset header; it has no effect on Linux (GTK follows the desktop's button layout). |
 | | `frame` | `"default"`, or `"none"`: no title bar or border, the app draws everything. |
+| Appearance | `colorScheme` | `"light"`, `"dark"`, or `null` (the default): its own color scheme, or the app's. Its title bar and frame, its backdrop, the menus and popovers opened from it, and inside it `colorScheme()`, `dark()`, `dark:` classes and the theme's colors follow it. See [A window's color scheme](#a-windows-color-scheme). |
 | Size | `minSize`, `maxSize` | The least and largest content size the user or `sizeToContent` may give it, `{ width, height }` in points; `null` clears it. |
 | | `aspectRatio` | The shape the user's resizes keep the content at: width divided by height (`16 / 9`), so a video or a canvas fills the window as the user drags an edge or a corner. `null` clears it. It limits only the user's resizes: `setBounds`, `sizeToContent` and maximizing do not keep it, and the window keeps its current size until the user resizes it. Windows and macOS keep it (in GPUI apps, macOS only); Linux does not yet ([below](#aspect-ratio)). |
 | | `sizeToContent` | `true`, `"width"` or `"height"`: the window follows its content's laid-out size, natively, without JS on the path. |
@@ -224,6 +225,67 @@ For screenshot selection, set `level: "screenSaver"` and list `"screenSaver"` in
 passes clicks through. Set `pointerEvents: "auto"` to receive clicks in the overlay.
 
 An attribute a platform's windows do not have is kept and has no effect there: on Linux under Wayland the compositor places and stacks windows itself, while under X11 positions, levels and `taskbar` are requested through EWMH hints.
+
+### A window's color scheme
+
+A window can show in a color scheme of its own while the app shows in another: a viewer or a terminal in dark next to a
+light main window, as SwiftUI's `preferredColorScheme`, AppKit's `NSWindow.appearance` and WinUI's `RequestedTheme`
+do. It opens in it, without a frame in the app's first.
+
+```tsx tabs
+import { signal } from "nsh";
+import { currentWindow, Window } from "nsh/desktop";
+
+const dark = signal(true);
+
+function Viewer() {
+  return (
+    <Window id="viewer" title="Viewer" colorScheme={dark() ? "dark" : null}>
+      <ViewerContent />
+    </Window>
+  );
+}
+
+function ViewerContent() {
+  const win = currentWindow();
+  // Or on its ref, as any attribute: `null` follows the app again.
+  const light = () => win.set({ colorScheme: "light" });
+  // …
+}
+```
+
+```rust tabs
+use nsh_core::platform::ColorScheme;
+
+fn viewer(dark: Signal<bool>) -> impl IntoElement {
+    window()
+        .id("viewer")
+        .title("Viewer")
+        .attributes(move || {
+            let mut attributes = WindowAttributes::default();
+            attributes.color_scheme = Some(dark.get().then_some(ColorScheme::Dark));
+            attributes
+        })
+        .content(viewer_content)
+}
+```
+
+Inside the window, `colorScheme()`, `accentColor()`'s shade, `token()`, `dark:` classes, and in Rust `dark()` and the
+colors of `theme()` give the window's scheme, in the components of `nsh/base` too. A window without one follows the
+app's (`setColorScheme`, `nsh.json` `"appearance"`, else the system's), whatever the window around it shows. Setting it
+never changes the app's choice. In the app root, `currentWindow()` is the main window: the attribute applies to it as to
+any other. On iOS, Android, the web and in a terminal there are no windows and it has no effect, as the other window
+attributes.
+
+- **macOS**: the window's `NSWindow.appearance`, which its title bar, backdrop, sheets and menus take, its popovers'
+  panels and the background behind its root.
+- **Windows**: the frame and title bar (DWM's immersive dark mode, which tints Mica and Acrylic too), the caption's
+  buttons and menu bar, the background behind its root and its overlays' popup windows.
+- **Linux**: the window's background and NSH's content, its window controls over a hidden title bar and its context
+  menus. GTK's dark preference is a setting of the whole display: what GTK's theme draws itself (a header bar from the
+  theme, the file chooser and other GTK dialogs, GTK widgets an app embeds) stays in the app's scheme.
+- **GPUI** (embedding): NSH's content in the window follows it; the window's frame and what GPUI draws itself are the
+  host app's and keep its appearance.
 
 ### Aspect ratio
 

@@ -45,13 +45,30 @@ pub(crate) struct Ambient {
     executor: Option<Rc<Executor>>,
     env: Option<EnvSignals>,
     tokens: Option<Signal<Arc<Tokens>>>,
-    /// Per-window dark appearance signals, keyed by window root node.
-    window_dark: FxHashMap<NodeId, Signal<bool>>,
-    /// Per-window design-token signals, keyed by window root node.
-    window_tokens: FxHashMap<NodeId, Signal<Arc<Tokens>>>,
     globals: FxHashMap<TypeId, Box<dyn Any>>,
     /// The insets of the screens or modals components are on, by host.
     insets: FxHashMap<NodeId, Signal<EdgeInsets>>,
+    /// The surface is a desktop's, whose windows may have color schemes of
+    /// their own (`WindowAttributes::color_scheme`).
+    windowed: bool,
+    /// The app's dark: the environment's, in a signal that
+    /// [`set_window_scheme`] can make its readers run again.
+    app_dark: Option<Signal<bool>>,
+    /// [`Self::app_dark`] while no window has had a color scheme of its
+    /// own, which is all [`dark`] reads then, as on a surface without
+    /// windows; `None` from then on.
+    fast_dark: Option<Signal<bool>>,
+    /// A window has had a color scheme of its own: [`dark`] reads the
+    /// caller's window's.
+    schemes_used: bool,
+    /// What read [`dark`] before that ran again, to read its window's
+    /// ([`set_window_scheme`]).
+    schemes_moved: bool,
+    /// The color schemes of windows the core keeps them for (the app's
+    /// TSX windows and the main window), by their root node, each with the
+    /// owner it lives in: made as a window gets one or a component in it
+    /// reads it, dropped as it closes.
+    window_schemes: FxHashMap<NodeId, (Owner, WindowScheme)>,
     measure: Option<MeasureFn>,
     /// The app's key-value storage (`nsh/storage`).
     storage: Option<crate::storage::Store>,
@@ -242,13 +259,49 @@ impl super::Runtime {
     /// The environment now: what read a part that changed runs again.
     pub(crate) fn set_environment(&self, env: Environment) {
         let _entered = self.enter();
-        let signal = with_data(|d| d.ambient.env.as_ref().map(|e| e.env));
+        let windowed = env.os.is_desktop() && env.idiom != crate::platform::Idiom::Terminal;
+        let dark = env.dark;
+        let (signal, app_dark) = with_data(|d| {
+            d.ambient.windowed = windowed;
+            (d.ambient.env.as_ref().map(|e| e.env), d.ambient.app_dark)
+        });
         match signal {
             Some(signal) => signal.set(env),
             None => {
                 let signals = EnvSignals::new(env);
                 with_data(|d| d.ambient.env = Some(signals));
             }
+        }
+        match app_dark {
+            Some(app_dark) => app_dark.set(dark),
+            None => {
+                let app_dark = Owner::detached().run(|| super::signal(dark));
+                with_data(|d| {
+                    d.ambient.app_dark = Some(app_dark);
+                    if !d.ambient.schemes_used {
+                        d.ambient.fast_dark = Some(app_dark);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Window `window` (its root node) has a color scheme of its own now,
+    /// or follows the app's (`None`): what read [`dark`] in it runs again.
+    pub(crate) fn set_window_scheme(
+        &self,
+        window: NodeId,
+        scheme: Option<crate::platform::ColorScheme>,
+    ) {
+        let _entered = self.enter();
+        set_window_scheme(window, scheme);
+    }
+
+    /// Window `window` closed: its color scheme is no longer read.
+    pub(crate) fn forget_window_scheme(&self, window: NodeId) {
+        let _entered = self.enter();
+        if let Some((owner, _)) = with_data(|d| d.ambient.window_schemes.remove(&window)) {
+            owner.dispose();
         }
     }
 
@@ -351,74 +404,6 @@ impl super::Runtime {
             }
         });
     }
-
-    /// Sets the effective dark appearance for window `window`, creating its
-    /// signal if needed.
-    pub(crate) fn set_window_dark(&self, window: NodeId, dark: bool) {
-        let _entered = self.enter();
-        let existing = with_data(|d| d.ambient.window_dark.get(&window).copied());
-        match existing {
-            Some(signal) => {
-                if signal.get_untracked() != dark {
-                    signal.set(dark);
-                }
-            }
-            None => {
-                let signal = Owner::detached().run(|| super::signal(dark));
-                with_data(|d| d.ambient.window_dark.insert(window, signal));
-            }
-        }
-    }
-
-    /// Sets the effective design tokens for window `window`, creating its
-    /// signal if needed.
-    pub(crate) fn set_window_tokens(&self, window: NodeId, tokens: Arc<Tokens>) {
-        let _entered = self.enter();
-        let existing = with_data(|d| d.ambient.window_tokens.get(&window).copied());
-        match existing {
-            Some(signal) => {
-                let same = {
-                    let prev = signal.get_untracked();
-                    Arc::ptr_eq(&prev, &tokens) || *prev == *tokens
-                };
-                if !same {
-                    signal.set(tokens);
-                }
-            }
-            None => {
-                let signal = Owner::detached().run(|| signal_with(tokens, SignalEquals::Never));
-                with_data(|d| d.ambient.window_tokens.insert(window, signal));
-            }
-        }
-    }
-
-    /// Windows whose dark appearance has been read or set.
-    pub(crate) fn tracked_window_dark(&self) -> Vec<NodeId> {
-        let _entered = self.enter();
-        with_data(|d| d.ambient.window_dark.keys().copied().collect())
-    }
-
-    /// Windows whose design tokens have been read or set.
-    pub(crate) fn tracked_window_tokens(&self) -> Vec<NodeId> {
-        let _entered = self.enter();
-        with_data(|d| d.ambient.window_tokens.keys().copied().collect())
-    }
-
-    /// Window `window` closed: release its ambient appearance/token signals.
-    pub(crate) fn forget_window(&self, window: NodeId) {
-        let _entered = self.enter();
-        with_data(|d| {
-            d.ambient.window_dark.remove(&window);
-            d.ambient.window_tokens.remove(&window);
-        });
-    }
-}
-
-/// The window root node of the current reactive context, when inside an own window.
-fn current_window_node() -> Option<NodeId> {
-    super::use_context::<super::desktop::WindowRef>()
-        .and_then(|w| w.dialog_root())
-        .and_then(|el| el.node())
 }
 
 fn env<T: Clone + 'static>(part: impl FnOnce(&EnvSignals) -> Memo<T>) -> T {
@@ -489,21 +474,146 @@ pub fn keyboard_duration() -> f32 {
     env(|e| e.keyboard_duration)
 }
 
-/// Dark appearance (TS: `colorScheme() === "dark"`). Theme colors follow
+/// Dark appearance (TS: `colorScheme() === "dark"`): the color scheme of
+/// the window the caller renders in when it has its own
+/// (`WindowAttributes::color_scheme`), else the app's. Theme colors follow
 /// it without this; read it for anything else.
 pub fn dark() -> bool {
-    if let Some(window) = current_window_node() {
-        let existing = with_data(|d| d.ambient.window_dark.get(&window).copied());
-        let signal = existing.unwrap_or_else(|| {
-            let initial = with_data(|d| d.ambient.env.as_ref().map(|e| e.env))
-                .is_some_and(|s| s.with_untracked(|e| e.dark));
-            let signal = Owner::detached().run(|| super::signal(initial));
-            with_data(|d| d.ambient.window_dark.insert(window, signal));
-            signal
-        });
-        return signal.get();
+    match with_data(|d| d.ambient.fast_dark) {
+        Some(app) => app.get(),
+        None => window_dark(),
     }
-    env(|e| e.dark)
+}
+
+/// [`dark`] once a window has had a color scheme of its own: its window's.
+/// Out of line, as most apps never get here.
+#[cold]
+#[inline(never)]
+fn window_dark() -> bool {
+    if with_data(|d| d.ambient.schemes_used)
+        && let Some(scheme) = window_scheme()
+    {
+        return scheme.dark.get();
+    }
+    app_dark()
+}
+
+/// The app's dark, tracked.
+fn app_dark() -> bool {
+    match with_data(|d| d.ambient.app_dark) {
+        Some(app) => app.get(),
+        None => env(|e| e.dark),
+    }
+}
+
+/// A window's own color scheme (`WindowAttributes::color_scheme`) and the
+/// dark it shows: its own, else the app's. [`dark`] reads only the latter,
+/// one source however often a computation reads it.
+#[derive(Clone, Copy)]
+pub(crate) struct WindowScheme {
+    own: Signal<Option<crate::platform::ColorScheme>>,
+    dark: Memo<bool>,
+}
+
+impl WindowScheme {
+    /// A window's with `own` as its color scheme (`None`: the app's), made
+    /// under the current owner: what renders in it after reads it.
+    pub(crate) fn new(own: Option<crate::platform::ColorScheme>) -> Self {
+        if own.is_some() {
+            use_window_schemes();
+        }
+        let own = super::signal(own);
+        let dark = super::computed(move || match own.get() {
+            Some(scheme) => scheme == crate::platform::ColorScheme::Dark,
+            None => app_dark(),
+        });
+        Self { own, dark }
+    }
+
+    /// The window has `own` as its color scheme now (`None`: the app's).
+    pub(crate) fn set(&self, own: Option<crate::platform::ColorScheme>) {
+        if own.is_some() {
+            use_window_schemes();
+        }
+        if super::untracked(|| self.own.try_get()) != Some(own) {
+            self.own.try_set(own);
+        }
+    }
+}
+
+/// From now on [`dark`] reads the caller's window's (on a desktop): what
+/// renders next reads it, what read the app's before still does until
+/// [`set_window_scheme`] makes it run again.
+fn use_window_schemes() {
+    with_data(|d| {
+        if d.ambient.windowed && !d.ambient.schemes_used {
+            d.ambient.schemes_used = true;
+            d.ambient.fast_dark = None;
+        }
+    });
+}
+
+/// The color scheme of the window the caller renders in (the app root's is
+/// the main window's); `None` in one of the app's that is not mounted.
+fn window_scheme() -> Option<WindowScheme> {
+    let window = match super::use_context::<super::desktop::WindowRef>() {
+        Some(window) => {
+            if let Some(scheme) = window.scheme() {
+                return Some(scheme);
+            }
+            window.node()?
+        }
+        None => crate::ROOT_ID,
+    };
+    Some(window_scheme_of(window))
+}
+
+/// The color scheme the runtime keeps for window `window` (its root node),
+/// made following the app's.
+fn window_scheme_of(window: NodeId) -> WindowScheme {
+    if let Some(scheme) = with_data(|d| d.ambient.window_schemes.get(&window).map(|w| w.1)) {
+        return scheme;
+    }
+    let owner = Owner::detached();
+    let scheme = owner.run(|| WindowScheme::new(None));
+    with_data(|d| d.ambient.window_schemes.insert(window, (owner, scheme)));
+    scheme
+}
+
+/// Window `window` (its root node) has its own color scheme `scheme` now
+/// (`None`: the app's): from the core, as it takes the window's attributes,
+/// outside of any run. The first makes what read the app's in [`dark`]
+/// before run again, now reading its window's. Off the desktops there are
+/// no windows: nothing is kept.
+pub(crate) fn set_window_scheme(window: NodeId, scheme: Option<crate::platform::ColorScheme>) {
+    let (windowed, kept) = with_data(|d| {
+        (
+            d.ambient.windowed,
+            d.ambient.window_schemes.get(&window).map(|w| w.1),
+        )
+    });
+    if !windowed {
+        return;
+    }
+    // A window of the app's own in Rust keeps its own, on its ref.
+    let kept = kept.or_else(|| super::desktop::own_window_scheme(window));
+    super::batch(|| {
+        match kept {
+            Some(kept) => kept.set(scheme),
+            None if scheme.is_some() => window_scheme_of(window).set(scheme),
+            None => {}
+        }
+        if scheme.is_some() {
+            let app = with_data(|d| {
+                let first = !d.ambient.schemes_moved;
+                d.ambient.schemes_moved = true;
+                first.then_some(d.ambient.app_dark).flatten()
+            });
+            if let Some(app) = app {
+                app.update(|_| {});
+            }
+        }
+    });
 }
 
 /// `color` for the appearance now (props that take one color, such as an
@@ -736,18 +846,6 @@ pub fn is_desktop() -> bool {
 /// The design tokens the app is drawn with (reading them subscribes: new
 /// tokens reach what read them).
 pub fn tokens() -> Arc<Tokens> {
-    if let Some(window) = current_window_node() {
-        let existing = with_data(|d| d.ambient.window_tokens.get(&window).copied());
-        let signal = existing.unwrap_or_else(|| {
-            let initial = with_data(|d| d.ambient.tokens)
-                .map(|s| s.get_untracked())
-                .unwrap_or_default();
-            let signal = Owner::detached().run(|| signal_with(initial, SignalEquals::Never));
-            with_data(|d| d.ambient.window_tokens.insert(window, signal));
-            signal
-        });
-        return signal.get();
-    }
     with_data(|d| d.ambient.tokens)
         .expect("the core sets the tokens")
         .get()

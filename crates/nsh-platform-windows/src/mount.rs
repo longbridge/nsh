@@ -633,9 +633,6 @@ impl Mounter {
             MountItem::Appearance { appearance } => {
                 crate::system::set_appearance(surface, *appearance);
             }
-            MountItem::WindowAppearance { id, appearance } => {
-                crate::app_window::set_window_appearance(surface, *id, *appearance);
-            }
             MountItem::Keymap(keymap) => crate::keymap::set(surface, keymap.clone()),
             MountItem::AccessibilityLabel { id, label } => {
                 if let Some(view) = &self.get(*id) {
@@ -1056,8 +1053,7 @@ fn redrawn(item: &MountItem) -> Redraw {
         | MountItem::NativeProps { id, .. }
         | MountItem::Component { id, .. }
         | MountItem::ComponentProps { id, .. }
-        | MountItem::Command { id, .. }
-        | MountItem::WindowAppearance { id, .. } => Redraw::View(*id),
+        | MountItem::Command { id, .. } => Redraw::View(*id),
         MountItem::LayoutDirection { .. } | MountItem::Appearance { .. } => Redraw::Window,
     }
 }

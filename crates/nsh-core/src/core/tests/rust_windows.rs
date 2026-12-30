@@ -3213,3 +3213,57 @@ fn rust_windows_render_nothing_off_desktops() {
     let batch = c.commit().unwrap();
     assert!(window_commands(&batch).is_empty());
 }
+
+thread_local! {
+    static SCHEME: RefCell<Option<Signal<Option<crate::platform::ColorScheme>>>> =
+        const { RefCell::new(None) };
+}
+
+fn shade() -> &'static str {
+    if dark() { "dark" } else { "light" }
+}
+
+#[component]
+fn SchemedWindow() -> impl IntoElement {
+    let scheme = signal(None::<crate::platform::ColorScheme>);
+    SCHEME.with(|s| *s.borrow_mut() = Some(scheme));
+    view()
+        .child(text(move || format!("main {}", shade())))
+        .child(
+            window()
+                .id("viewer")
+                .attributes(move || WindowAttributes {
+                    color_scheme: Some(scheme.get()),
+                    ..Default::default()
+                })
+                .content(|| text(move || format!("viewer {}", shade()))),
+        )
+}
+
+/// A Rust window's own color scheme reaches `dark()` in its content: the
+/// first, after the content read the app's, then clearing it. The app root
+/// keeps the app's.
+#[test]
+fn a_rust_windows_scheme_reaches_dark_in_it() {
+    use crate::platform::ColorScheme;
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.mount_root(&Root::of::<SchemedWindow>());
+    let texts = texts_of(&c.commit().unwrap());
+    assert!(texts.iter().any(|t| t == "viewer light"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "main light"), "{texts:?}");
+    let set = |c: &mut Core<FakeEngine>, scheme: Option<ColorScheme>| {
+        let _entered = c.components.runtime.enter();
+        SCHEME.with(|s| s.borrow().unwrap().set(scheme));
+    };
+    set(&mut c, Some(ColorScheme::Dark));
+    let texts = texts_of(&c.commit().unwrap());
+    assert!(texts.iter().any(|t| t == "viewer dark"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "main dark"), "{texts:?}");
+    set(&mut c, None);
+    let texts = texts_of(&c.commit().unwrap());
+    assert!(texts.iter().any(|t| t == "viewer light"), "{texts:?}");
+}

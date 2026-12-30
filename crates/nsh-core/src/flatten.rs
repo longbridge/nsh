@@ -703,7 +703,6 @@ fn subject(item: &MountItem) -> Option<NodeId> {
         // Not sent where views are flattened.
         | M::Directions(_)
         | M::Appearance { .. }
-        | M::WindowAppearance { .. }
         | M::Keymap(_)
         | M::LayoutAnimation(_)
         | M::Animation(_) => return None,

@@ -277,7 +277,7 @@ fn is_back_key(vk: u16, m: Modifiers) -> bool {
 fn record(surface: &Surface, view: &NshView, rasterize: bool) -> Option<Picture> {
     let gfx = crate::gfx::get().ok()?;
     let (hwnd, scale) = crate::app_window::window_showing(surface, view);
-    let dark = crate::system::dark(surface);
+    let dark = crate::shell::dark(surface, hwnd);
     let params = crate::text::rendering_params(hwnd, scale);
     let dc = &gfx.dc;
     // Draws the subtree on `dc`'s current target, under `transform`.

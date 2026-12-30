@@ -3398,6 +3398,35 @@ bytes are the GPU driver's writable image sections (`nvwgf2umx.dll`, `nvgpucomp6
 brings; the app's own private regions are about 22 MB committed. The TSX build of the same app (`nsh package
 examples/tasks --target windows`) reads 15.8 MB private working set shown, QuickJS included.
 
+## A window's color scheme (desktops)
+
+A window's own color scheme (`colorScheme`) costs nothing until a window has one: the core resolves classes in the
+app's environment after one check (`Core::own_scheme_of`), Rust's `dark()` reads one signal of the app's dark, and
+JS's `colorScheme()`, `accentColor()` and `token()` read the environment's signals. From the first window with one,
+`dark()` reads one memo of the caller's window, and class resolution walks up to the nearest window. Reading a
+window's scheme and the app's dark in turn in one computation made two edges per read (the graph merges only
+repeated reads of the same source in a row): 100,000 theme reads took 84% longer and 3 MiB more, which is why
+`dark()` reads one source in each case.
+
+`cargo test --release -p nsh-engine --test engine window_scheme_bench::one -- --ignored --exact --nocapture` (and
+`::second`, `::own`) runs a desktop app (macOS environment, the core and the app's JS on one thread, nothing drawn)
+with 1,000 rows styled by classes with `dark:` variants and a Rust component reading `color(theme().background)`:
+in the app's one window, in a second window that follows the app, or in a second window with a scheme of its own.
+It times creating the rows, switching the app's scheme with them shown, and 100,000 theme reads in the component,
+and gives the process's peak memory. Apple M4, macOS 27.2, medians of seven alternating runs of the best of 20,
+`main` → this change:
+
+| Case | 1,000 rows (core) | Switch the app's scheme | 100,000 theme reads | Peak memory |
+| --- | --- | --- | --- | --- |
+| One window | 3.795 → 3.773 ms (3.186 → 3.163) | 516.7 → 518.3 µs | 2.366 → 2.343 ms | 39.8 → 40.2 MiB |
+| A second window | 3.814 → 3.839 ms (3.172 → 3.199) | 517.6 → 521.5 µs | 2.342 → 2.366 ms | 40.0 → 40.1 MiB |
+| A second window with its own scheme | 4.009 ms (3.412) | 158.7 µs | 3.597 ms | 40.2 MiB |
+
+Without the attribute the differences are within about 1% either way, as the runs spread (the switches over
+511–538 µs on `main`, 511–540 µs with the change; the peaks over 39.8–40.2 MiB on `main`, 40.0–40.3 MiB with the change). In a window with its own
+scheme, the rows' classes resolve through the walk up to the window (+5%), a switch of the app's scheme leaves them
+as they are, and a theme read looks up its window and reads its memo (about 12 ns more a read).
+
 ## Plot data updates
 
 A data update records each mark's canvas once, in the pass that reads the new rows; with `motion.update` once more

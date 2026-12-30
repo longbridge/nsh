@@ -1007,6 +1007,9 @@ fn apply(
     held: &Held,
     a: &WindowAttributes,
 ) {
+    if let Some(scheme) = a.color_scheme {
+        set_scheme(surface, id, window, scheme);
+    }
     if let Some(title) = &a.title {
         window.setTitle(&NSString::from_str(title));
     }
@@ -2080,8 +2083,8 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         let windows = surface.windows.borrow();
         let w = windows.get(&id).expect("just inserted");
         apply(surface, id, &window, kind, &w.held, a);
-        let initial_appearance = crate::system::window_ns_appearance(surface, id);
-        window.setAppearance(initial_appearance.as_deref());
+        // It takes its own color scheme's appearance, else the app's.
+        window.setAppearance(window_appearance(surface, id).as_deref());
         crate::window_state::observe(surface, Target::Own(id), &w.watch, Some(&window));
     }
     // The mode it opens in: zoomed now, in full screen once it shows.
@@ -2120,8 +2123,9 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         w.showing.set(Showing::Waiting(1));
     }
     view.set_window_of(Rc::downgrade(surface));
-    let initial_appearance = crate::system::window_ns_appearance(surface, id);
-    view.ns().setAppearance(initial_appearance.as_deref());
+    if let Some(appearance) = window_appearance(surface, id) {
+        view.ns().setAppearance(Some(&appearance));
+    }
     if crate::file_drop::accepting(surface) {
         crate::file_drop::register(view.ns());
     }
@@ -2976,10 +2980,10 @@ fn resigned_key(surface: &Surface, blur: PendingBlur) {
 /// owns close. Whether it had one.
 pub(crate) fn removed(surface: &Surface, view: &NshView) -> bool {
     let id = view.id();
-    surface.window_appearances.borrow_mut().remove(&id);
     let Some(w) = surface.windows.borrow_mut().remove(&id) else {
         return false;
     };
+    surface.window_schemes.borrow_mut().remove(&id);
     for child in children(surface, id) {
         dismiss(surface, child, WindowCloseCause::ParentClose);
     }
@@ -2999,7 +3003,6 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) -> bool {
 /// windows go with it.
 pub(crate) fn close_all(surface: &Surface) {
     crate::popup::clear(surface);
-    surface.window_appearances.borrow_mut().clear();
     let windows: Vec<(NodeId, AppWindow)> = surface.windows.borrow_mut().drain().collect();
     for (id, w) in windows {
         dock::set(surface.key(), id, None);
@@ -3122,67 +3125,80 @@ pub(crate) fn root_containing(surface: &Surface, view: &NshView) -> Option<NshVi
         .map(|w| w.view.clone())
 }
 
-/// Updates window `id`'s per-window appearance override (`WindowRef.setColorScheme`).
-pub(crate) fn set_window_appearance(
+/// The app's appearance changed (`setColorScheme`): its windows follow,
+/// as the main window's root does, but those with a color scheme of their
+/// own.
+pub(crate) fn set_appearance(surface: &Surface) {
+    let Ok(windows) = surface.windows.try_borrow() else {
+        return;
+    };
+    for (&id, w) in windows.iter() {
+        let appearance = window_appearance(surface, id);
+        w.window.setAppearance(appearance.as_deref());
+        w.view.ns().setAppearance(appearance.as_deref());
+    }
+}
+
+/// The appearance AppKit draws window `id` (its root node) in: its own
+/// color scheme's (`WindowAttributes::color_scheme`), else the app's.
+pub(crate) fn window_appearance(
     surface: &Surface,
     id: NodeId,
-    appearance: Option<nsh_core::platform::Appearance>,
+) -> Option<Retained<objc2_app_kit::NSAppearance>> {
+    use nsh_core::platform::{Appearance, ColorScheme};
+    match surface.window_schemes.borrow().get(&id) {
+        Some(ColorScheme::Dark) => crate::system::ns_appearance(Appearance::Dark),
+        Some(ColorScheme::Light) => crate::system::ns_appearance(Appearance::Light),
+        None => crate::system::app_ns_appearance(surface),
+    }
+}
+
+/// Window `id` (its root node, `window` its `NSWindow`) has a color scheme
+/// of its own now, or follows the app's (`None`): its frame and title bar,
+/// its views, its popups and its background take it. The main window of an
+/// embedded surface is the host's: only the surface's views take it.
+fn set_scheme(
+    surface: &Surface,
+    id: NodeId,
+    window: &NSWindow,
+    scheme: Option<nsh_core::platform::ColorScheme>,
 ) {
     {
-        let mut overrides = surface.window_appearances.borrow_mut();
-        match appearance {
-            Some(a) => {
-                overrides.insert(id, a);
-            }
-            None => {
-                overrides.remove(&id);
+        let mut schemes = surface.window_schemes.borrow_mut();
+        let before = match scheme {
+            Some(scheme) => schemes.insert(id, scheme),
+            None => schemes.remove(&id),
+        };
+        if before == scheme {
+            return;
+        }
+    }
+    let appearance = window_appearance(surface, id);
+    if id == ROOT_ID {
+        surface.root.ns().setAppearance(appearance.as_deref());
+        if surface.standalone.get() {
+            // Unset, it takes the application's.
+            window.setAppearance(scheme.and(appearance.as_deref()));
+        }
+    } else {
+        window.setAppearance(appearance.as_deref());
+        if let Ok(windows) = surface.windows.try_borrow()
+            && let Some(w) = windows.get(&id)
+        {
+            w.view.ns().setAppearance(appearance.as_deref());
+            if !w.held.transparent.get() {
+                let color = match scheme {
+                    Some(scheme) => crate::system::scheme_background(surface, scheme),
+                    None => surface
+                        .background
+                        .get()
+                        .unwrap_or(nsh_core::Color::rgba(0, 0, 0, 0)),
+                };
+                window_background_of(w, color);
             }
         }
     }
-    let target = crate::system::window_ns_appearance(surface, id);
-    if let Ok(windows) = surface.windows.try_borrow()
-        && let Some(w) = windows.get(&id)
-    {
-        w.window.setAppearance(target.as_deref());
-        w.view.ns().setAppearance(target.as_deref());
-    }
-    crate::popup::set_window_appearance(surface, id, target.as_deref());
-}
-
-/// Re-applies every open window's effective AppKit appearance (after an
-/// app-level or system appearance change), respecting per-window overrides.
-pub(crate) fn refresh_appearances(surface: &Surface) {
-    let Ok(windows) = surface.windows.try_borrow() else {
-        return;
-    };
-    for (&id, w) in windows.iter() {
-        let target = crate::system::window_ns_appearance(surface, id);
-        w.window.setAppearance(target.as_deref());
-        w.view.ns().setAppearance(target.as_deref());
-        crate::popup::set_window_appearance(surface, id, target.as_deref());
-    }
-}
-
-/// The app's appearance changed (`setColorScheme`): windows without a
-/// per-window override follow, while overriding windows keep theirs.
-pub(crate) fn set_appearance(surface: &Surface, appearance: Option<&objc2_app_kit::NSAppearance>) {
-    let Ok(windows) = surface.windows.try_borrow() else {
-        return;
-    };
-    let has_overrides = surface
-        .window_appearances
-        .try_borrow()
-        .is_ok_and(|m| !m.is_empty());
-    for (&id, w) in windows.iter() {
-        if has_overrides {
-            let target = crate::system::window_ns_appearance(surface, id);
-            w.window.setAppearance(target.as_deref());
-            w.view.ns().setAppearance(target.as_deref());
-        } else {
-            w.window.setAppearance(appearance);
-            w.view.ns().setAppearance(appearance);
-        }
-    }
+    crate::popup::set_appearance_of(surface, Some(id));
 }
 
 /// The surface's background behind the app (the color scheme's, or the
@@ -3190,18 +3206,29 @@ pub(crate) fn set_appearance(surface: &Surface, appearance: Option<&objc2_app_ki
 /// root, as the main window does behind its root, but for those that show
 /// through.
 pub(crate) fn set_background(surface: &Surface, color: nsh_core::Color) {
-    let ns = window_background(Some(color));
-    let cg = opaque_surface_color(Some(color)).map(crate::text::cg_color);
     let Ok(windows) = surface.windows.try_borrow() else {
         return;
     };
-    for w in windows.values().filter(|w| !w.held.transparent.get()) {
-        w.window.setBackgroundColor(Some(&ns));
-        if !w.held.has_backdrop()
-            && let Some(layer) = w.container.layer()
-        {
-            crate::surface::quiet(|| layer.setBackgroundColor(cg.as_deref()));
-        }
+    let schemes = surface.window_schemes.borrow();
+    for (id, w) in windows.iter().filter(|(_, w)| !w.held.transparent.get()) {
+        // A window with a color scheme of its own shows that one's.
+        let color = match schemes.get(id) {
+            Some(&scheme) => crate::system::scheme_background(surface, scheme),
+            None => color,
+        };
+        window_background_of(w, color);
+    }
+}
+
+/// Shows `color` behind window `w`'s root.
+fn window_background_of(w: &AppWindow, color: nsh_core::Color) {
+    let ns = window_background(Some(color));
+    w.window.setBackgroundColor(Some(&ns));
+    if !w.held.has_backdrop()
+        && let Some(layer) = w.container.layer()
+    {
+        let cg = opaque_surface_color(Some(color)).map(crate::text::cg_color);
+        crate::surface::quiet(|| layer.setBackgroundColor(cg.as_deref()));
     }
 }
 

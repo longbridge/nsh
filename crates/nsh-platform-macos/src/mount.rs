@@ -249,7 +249,6 @@ fn item_keeps_selection_geometry(item: &MountItem) -> bool {
             | MountItem::NavShader { .. }
             | MountItem::ShaderInput { .. }
             | MountItem::Appearance { .. }
-            | MountItem::WindowAppearance { .. }
             | MountItem::Keymap(_)
             | MountItem::AccessibilityLabel { .. }
             | MountItem::LayoutAnimation(_)
@@ -1276,9 +1275,6 @@ impl Mounter {
             }
             MountItem::Appearance { appearance } => {
                 crate::system::set_appearance(surface, *appearance);
-            }
-            MountItem::WindowAppearance { id, appearance } => {
-                crate::window::set_window_appearance(surface, *id, *appearance);
             }
             MountItem::Keymap(keymap) => crate::keymap::set(surface, keymap.clone()),
             MountItem::AccessibilityLabel { id, label } => {

@@ -73,6 +73,8 @@ pub(crate) struct Attrs {
     /// It shows in screen captures and recordings.
     pub(crate) capture: bool,
     pub(crate) progress: Option<WindowProgress>,
+    /// Its own color scheme (`colorScheme`); `None`: the app's.
+    pub(crate) color_scheme: Option<nsh_core::platform::ColorScheme>,
 }
 
 impl Default for Attrs {
@@ -103,6 +105,7 @@ impl Default for Attrs {
             shadow: true,
             capture: true,
             progress: None,
+            color_scheme: None,
         };
         attrs.merge(&WindowAttributes::for_kind(WindowKind::Normal));
         attrs
@@ -148,7 +151,8 @@ impl Attrs {
             backdrop,
             shadow,
             capture,
-            progress
+            progress,
+            color_scheme
         );
         if let Some(pointer) = diff.pointer_events {
             self.click_through = pointer == WindowPointerEvents::None;
@@ -778,8 +782,13 @@ pub(crate) fn sync(surface: &Surface, hwnd: HWND, before: Option<Attrs>, after: 
             surface.invalidate();
         }
     }
-    if before.is_none() {
+    if changed(&|b| b.color_scheme != after.color_scheme) {
         set_color_scheme(surface, hwnd, Appearance::System);
+        if before.is_some() {
+            // Its background, its caption's buttons and menu bar, and its
+            // popups follow ([`dark`]); its views the core styles again.
+            crate::app_window::scheme_changed(surface, hwnd);
+        }
     }
     if changed(&|b| b.progress != after.progress) && (before.is_some() || after.progress.is_some())
     {
@@ -1035,7 +1044,7 @@ pub(crate) fn zoom_changed(hwnd: HWND) {
     }
 }
 
-/// The window's frame dark or light: its own scheme, else the window/app's.
+/// The window's frame dark or light: its own scheme, else the app's.
 pub(crate) fn set_color_scheme(surface: &Surface, hwnd: HWND, scheme: Appearance) {
     let dark = match scheme {
         Appearance::Dark => true,
@@ -1097,11 +1106,19 @@ fn backdrop_refresh(backdrop: Backdrop) -> Vec<i32> {
     }
 }
 
-/// Draws window `hwnd` (its caption buttons) dark: its per-window override
-/// when set, else the app's scheme.
+/// Draws window `hwnd` (its caption buttons) dark: the app's scheme.
 pub(crate) fn dark(surface: &Surface, hwnd: HWND) -> bool {
-    crate::app_window::window_dark_for_hwnd(surface, hwnd)
-        .unwrap_or_else(|| crate::system::dark(surface))
+    match own_scheme(surface, hwnd) {
+        Some(scheme) => scheme == nsh_core::platform::ColorScheme::Dark,
+        None => crate::system::dark(surface),
+    }
+}
+
+/// The color scheme of its own of window `hwnd` (`colorScheme`), or of the
+/// window an overlay's popup window `hwnd` belongs to.
+fn own_scheme(surface: &Surface, hwnd: HWND) -> Option<nsh_core::platform::ColorScheme> {
+    let of = |hwnd: HWND| crate::window::shell(hwnd).and_then(|s| s.attrs().color_scheme);
+    of(hwnd).or_else(|| crate::popup::host_of(surface, hwnd).and_then(of))
 }
 
 /// The progress on the window's taskbar button.

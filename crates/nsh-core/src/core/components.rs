@@ -1474,7 +1474,7 @@ struct SecondInstances {
 pub(super) struct Components {
     pub(super) web_evaluations: super::web_evaluation::Evaluations,
     pub(super) canvas_renders: super::canvas_render::Renders,
-    pub(super) registry: Registry,
+    registry: Registry,
     /// The specs of the components made by type (not by name from the
     /// registry), one per type.
     specs: FxHashMap<&'static str, Arc<ComponentSpec>>,
@@ -1485,7 +1485,7 @@ pub(super) struct Components {
     /// ([`Core::set_host_tokens`]).
     app_tokens: Arc<Tokens>,
     /// The embedding app's tokens: win over [`Self::app_tokens`].
-    pub(super) host_tokens: Option<Arc<Tokens>>,
+    host_tokens: Option<Arc<Tokens>>,
     /// Boxed: making a view (or applying its patches) takes its instance
     /// out of the map and back.
     pub(super) instances: FxHashMap<NodeId, Box<Instance>>,
@@ -2516,8 +2516,6 @@ impl<M: TextEngine> Core<M> {
             .map(|f| crate::style::FontFamily::new(f));
         self.set_default_font(font);
         self.class_tokens_changed();
-        self.sync_window_themes_for_host_tokens();
-        self.sync_ambient_window_tokens();
     }
 
     /// Mounts a Rust app's root component as the content of the root view;
@@ -2590,13 +2588,9 @@ impl<M: TextEngine> Core<M> {
     pub fn set_environment(&mut self, mut environment: Environment) {
         let _entered = self.components.runtime.enter();
         environment.rtl = self.surface_rtl(environment.rtl);
-        let prev_system_dark = self.system_dark;
         self.system_dark = environment.dark;
         environment.dark = self.shown_dark();
         self.apply_environment(environment);
-        if prev_system_dark != self.system_dark {
-            self.sync_ambient_window_dark();
-        }
     }
 
     /// Whether the platform's performance monitor measures
@@ -3597,8 +3591,7 @@ impl<M: TextEngine> Core<M> {
             combined.push(' ');
             combined.push_str(name);
         }
-        let user = (!combined.trim().is_empty())
-            .then(|| self.tailwind_for_node_mut(host).get(&combined).0);
+        let user = (!combined.trim().is_empty()).then(|| self.tailwind.get(&combined).0);
         self.set_user(host, user);
     }
 
@@ -3936,7 +3929,7 @@ impl<M: TextEngine> Core<M> {
             self.components.mark(rooted);
             return;
         }
-        let cx = self.root_context(host, inst);
+        let cx = self.root_context(inst);
         let given_changed = std::mem::take(&mut inst.given_changed);
         let attrs = if let Some(node) = inst.bound.get_mut(&host) {
             let (style, classes) = (node.style.clone(), node.classes.clone());
@@ -4868,7 +4861,7 @@ impl<M: TextEngine> Core<M> {
             };
         // What the views above give it and the components on its host, the
         // outer last.
-        let cx = self.root_context(host, inst);
+        let cx = self.root_context(inst);
         let app = if cx.combined {
             cx.app.as_ref()
         } else {
@@ -5029,7 +5022,7 @@ impl<M: TextEngine> Core<M> {
     /// animated values and insets the views above give it and the
     /// components whose views' roots it is (the outer last), the app's
     /// style and JS's events on the top host.
-    pub(super) fn root_context(&mut self, host: NodeId, inst: &Instance) -> RootContext {
+    pub(super) fn root_context(&mut self, inst: &Instance) -> RootContext {
         let mut cx = RootContext {
             user: inst.user.clone(),
             combined: false,
@@ -5065,7 +5058,7 @@ impl<M: TextEngine> Core<M> {
         // The classes the element was given in Rust (`app_class`), as the
         // app's `class` on its host.
         if let Some(class) = inst.given.as_ref().and_then(|g| g.class.clone()) {
-            let given = self.app_class_list_for(host, &class);
+            let given = self.app_class_list(&class);
             cx.user = self.merge_user(cx.user.take(), Some(given));
         }
         let mut app = inst.app_style.clone();
@@ -5087,7 +5080,7 @@ impl<M: TextEngine> Core<M> {
             }
             cx.user = self.merge_user(cx.user.take(), outer);
             if let Some(class) = given.and_then(|g| g.class.clone()) {
-                let given = self.app_class_list_for(id, &class);
+                let given = self.app_class_list(&class);
                 cx.user = self.merge_user(cx.user.take(), Some(given));
             }
         }
@@ -5111,7 +5104,7 @@ impl<M: TextEngine> Core<M> {
     /// [`Self::root_context`] of the component hosted by `host`.
     pub(super) fn root_context_of(&mut self, host: NodeId) -> Option<RootContext> {
         let inst = self.components.instances.remove(&host)?;
-        let cx = self.root_context(host, &inst);
+        let cx = self.root_context(&inst);
         self.components.instances.insert(host, inst);
         Some(cx)
     }
@@ -5496,7 +5489,7 @@ impl<M: TextEngine> Core<M> {
             }
             return self.apply_styles(id, style, old_style, old, outer);
         };
-        let app = self.app_class_list_for(id, class);
+        let app = self.app_class_list(class);
         let user = self.merge_user(Some(app), outer.clone());
         let classes = self.apply_styles(id, style, old_style, old, user);
         self.components
@@ -5505,10 +5498,10 @@ impl<M: TextEngine> Core<M> {
         classes
     }
 
-    /// The rules of the app's classes `class` for `id`'s window (the unknown
-    /// ones warned of once, as a host's).
-    pub(super) fn app_class_list_for(&mut self, id: NodeId, class: &str) -> std::rc::Rc<ClassList> {
-        let (list, fresh) = self.tailwind_for_node_mut(id).get(class);
+    /// The rules of the app's classes `class` (the unknown ones warned of
+    /// once, as a host's).
+    pub(super) fn app_class_list(&mut self, class: &str) -> std::rc::Rc<ClassList> {
+        let (list, fresh) = self.tailwind.get(class);
         if fresh && !list.unknown().is_empty() {
             log::warn!(
                 "unknown classes: {}",
