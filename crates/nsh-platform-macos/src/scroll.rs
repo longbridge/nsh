@@ -1326,6 +1326,13 @@ pub(crate) fn bounds_origin(view: &NshView) -> (f32, f32) {
     scroll.map_or((0.0, 0.0), |s| origin_of(&state, s))
 }
 
+/// [`bounds_origin`] and [`zoom`].
+pub(crate) fn origin_and_zoom(view: &NshView) -> ((f32, f32), f32) {
+    let state = view.state();
+    let scroll = state.scroll.as_ref();
+    scroll.map_or(((0.0, 0.0), 1.0), |s| (origin_of(&state, s), s.zoom))
+}
+
 /// [`bounds_origin`] of the scroll view with state `state`, `s` its scroll
 /// state.
 pub(crate) fn origin_of(state: &ViewState, s: &ScrollState) -> (f32, f32) {
@@ -1358,7 +1365,6 @@ const COMMIT_MS: u64 = 140;
 /// clipped away still has its text drawn (its `visibleRect` counts it as
 /// shown, nsh#7123), so revealing one draws nothing new.
 fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
-    let origin = bounds_origin(view);
     // Every offset, inset, zoom and mirroring change comes through here:
     // scrolling can only reveal deferred views inside this view's subtree.
     if view.has_waiting() {
@@ -1373,8 +1379,9 @@ fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
     };
     let live = zooms || (inputs && crate::text_input::needs_live_bounds(surface, view));
     if live {
-        view.commit_bounds(origin.0, origin.1);
+        view.commit_bounds();
     } else {
+        let origin = bounds_origin(view);
         view.set_layer_scroll(origin.0, origin.1);
         arm_commit(surface, view);
     }
@@ -1391,21 +1398,23 @@ pub(crate) fn snapped_to(view: &NshView, grid: f64) {
     }
 }
 
-/// `at`, along either axis, on the grid the content was last snapped to.
-fn snapped(s: &ScrollState, at: f32) -> f32 {
-    if s.live.grid > 0.0 {
-        crate::view::snap_to_scale(at, s.live.grid) as f32
+/// `at` on the grid the content was last snapped to.
+fn snapped(s: &ScrollState, (x, y): (f32, f32)) -> (f32, f32) {
+    let grid = s.live.grid;
+    if grid > 0.0 {
+        let snap = |at| crate::view::snap_to_scale(at, grid) as f32;
+        (snap(x), snap(y))
     } else {
-        at
+        (x, y)
     }
 }
 
-/// [`bounds_origin`] on the grid the content was last snapped to.
-pub(crate) fn snapped_origin(view: &NshView) -> (f32, f32) {
+/// [`bounds_origin`] on the grid the content was last snapped to, and
+/// [`zoom`].
+pub(crate) fn snapped_origin(view: &NshView) -> ((f32, f32), f32) {
     let state = view.state();
-    state.scroll.as_ref().map_or((0.0, 0.0), |s| {
-        let (x, y) = origin_of(&state, s);
-        (snapped(s, x), snapped(s, y))
+    state.scroll.as_ref().map_or(((0.0, 0.0), 1.0), |s| {
+        (snapped(s, origin_of(&state, s)), s.zoom)
     })
 }
 
@@ -1440,11 +1449,18 @@ impl std::fmt::Debug for Shifted {
 /// Gives the sticky cells of `view` pinned by their layers alone
 /// ([`pin_sticky`]) their `NSView` frames, as its offset reaches its
 /// container's bounds ([`NshView::commit_bounds`]): AppKit's hit tests,
-/// conversions and accessibility read the frames.
-pub(crate) fn place_shifted(view: &NshView) {
+/// conversions and accessibility read the frames. The bounds were snapped to
+/// `grid` ([`snapped_to`]).
+pub(crate) fn place_shifted(view: &NshView, grid: f64) {
     let cells = match view.state_mut().scroll.as_mut() {
-        Some(s) if !s.live.shifted.0.is_empty() => std::mem::take(&mut s.live.shifted.0),
-        _ => return,
+        Some(s) => {
+            s.live.grid = grid;
+            if s.live.shifted.0.is_empty() {
+                return;
+            }
+            std::mem::take(&mut s.live.shifted.0)
+        }
+        None => return,
     };
     for cell in cells {
         cell.place();
@@ -1518,8 +1534,7 @@ pub(crate) fn commit_ancestors(view: &NshView) {
 }
 
 fn commit_now(view: &NshView) {
-    let origin = bounds_origin(view);
-    crate::surface::quiet(|| view.commit_bounds(origin.0, origin.1));
+    crate::surface::quiet(|| view.commit_bounds());
 }
 
 /// How long [`commit`] waits before checking again (ms): sleeps straight to
@@ -1581,8 +1596,7 @@ fn commit(key: u64, id: nsh_core::NodeId) {
         later(delay, move || commit(key, id));
         return;
     }
-    let origin = bounds_origin(&view);
-    crate::surface::quiet(|| view.commit_bounds(origin.0, origin.1));
+    crate::surface::quiet(|| view.commit_bounds());
 }
 
 /// Moves `view`'s offset to `to` (not clamped: drags rubber band) and
@@ -2739,11 +2753,11 @@ fn pin_sticky_with(surface: &Surface, view: &NshView, layer_owner: Option<&NshVi
         // From where the content shows, not from the offset itself: up to
         // half a pixel apart, which would show a line of the content past a
         // cell's edge.
-        let shown = |at: f32| {
-            let snaps = s.zoom == 1.0;
-            Points(if snaps { snapped(s, at) } else { at })
-        };
-        let origin = point(shown(s.x - inset.left.0), shown(s.y - inset.top.0));
+        let mut shown = (s.x - inset.left.0, s.y - inset.top.0);
+        if s.zoom == 1.0 {
+            shown = snapped(s, shown);
+        }
+        let origin = point(Points(shown.0), Points(shown.1));
         // The list is shared: this runs on every scroll frame.
         (Rc::clone(&s.sticky), origin, s.horizontal, layered, lifted)
     };

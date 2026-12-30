@@ -4050,8 +4050,8 @@ impl NshView {
     fn size_container(&self) {
         if let Some(c) = &*self.ivars().container.borrow() {
             let f = self.state().frame;
-            let origin = crate::scroll::snapped_origin(self);
-            let zoom = CGFloat::from(crate::scroll::zoom(self));
+            let (origin, zoom) = crate::scroll::snapped_origin(self);
+            let zoom = CGFloat::from(zoom);
             let frame = ns_rect(0.0, 0.0, f.size.width.0, f.size.height.0);
             c.setFrame(frame);
             c.setBounds(NSRect::new(
@@ -4096,10 +4096,11 @@ impl NshView {
     /// they are there. The origin is snapped to the backing pixels, as the
     /// live transform is ([`NshView::set_layer_scroll`]): a content point
     /// is `zoom` points on screen.
-    pub(crate) fn commit_bounds(&self, x: f32, y: f32) {
+    pub(crate) fn commit_bounds(&self) {
         let c = self.ensure_container();
+        let ((x, y), zoom) = crate::scroll::origin_and_zoom(self);
         // In AppKit's floats: unzoomed, the bounds' size is the frame's.
-        let zoom = CGFloat::from(crate::scroll::zoom(self));
+        let zoom = CGFloat::from(zoom);
         let grid = self.backing_scale().max(1.0) * zoom;
         let size = c.frame().size;
         let bounds = NSRect::new(
@@ -4112,8 +4113,7 @@ impl NshView {
         if let Some(layer) = c.layer() {
             layer.setSublayerTransform(IDENTITY);
         }
-        crate::scroll::snapped_to(self, grid);
-        crate::scroll::place_shifted(self);
+        crate::scroll::place_shifted(self, grid);
         // A fading-edge mask stays over the viewport the bounds moved to.
         crate::scroll::update_fade(self);
     }

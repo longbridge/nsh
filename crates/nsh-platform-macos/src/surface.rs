@@ -2485,8 +2485,7 @@ mod tests {
             };
             crate::scroll::command(&surface, &scroll, &command);
             assert!(top().abs() < 1e-3, "at {y}: {}", top());
-            let origin = crate::scroll::bounds_origin(&scroll);
-            scroll.commit_bounds(origin.0, origin.1);
+            scroll.commit_bounds();
             assert!(top().abs() < 1e-3, "at {y}, committed: {}", top());
             let frame = Bounds::new(
                 Point::new(Points(0.0), Points(0.0)),
