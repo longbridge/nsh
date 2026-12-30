@@ -10671,7 +10671,7 @@ class Player {
     const s = layer.style;
     const unmask = () => {
       if (!el._fadeImage) return;
-      el._fadeImage = el._fadeSize = el._fadeBox = el._fadePosition = null;
+      el._fadeImage = el._fadeBox = el._fadePosition = null;
       for (const k of ["Image", "Size", "Position", "Repeat", "Origin", "Clip"]) s[p + k] = "";
       for (const k of ["left", "top", "width", "height", "borderLeft", "borderTop", "boxSizing", "transformOrigin"]) s[k] = "";
     };
@@ -10717,7 +10717,8 @@ class Player {
     const across = (el._content[1 - axis] * z + el._frame[3 - axis]) / z;
     const image = `linear-gradient(${h ? "to right" : "to bottom"}, rgba(0,0,0,${1 - s0}) ${pad}px, #000 ${pad + l0 / z}px, `
       + `#000 ${pad + len - l1 / z}px, rgba(0,0,0,${1 - s1}) ${pad + len}px)`;
-    if (el._fadeImage !== image) {
+    const newImage = el._fadeImage !== image;
+    if (newImage) {
       el._fadeImage = image;
       s[`${p}Image`] = image;
       s[`${p}Repeat`] = "no-repeat";
@@ -10725,11 +10726,11 @@ class Player {
       s[`${p}Origin`] = "padding-box";
       s[`${p}Clip`] = "border-box";
     }
-    // Apart from the image, which a change across the axis leaves the same.
-    const size = h ? `${len + 2 * pad}px ${2 * across}px` : `${2 * across}px ${len + 2 * pad}px`;
-    if (el._fadeSize !== size) {
-      el._fadeSize = size;
-      s[`${p}Size`] = size;
+    // Apart from the image, which a change across the axis leaves the same;
+    // compared as a number, as this runs on every scroll.
+    if (newImage || el._fadeAcross !== across) {
+      el._fadeAcross = across;
+      s[`${p}Size`] = h ? `${len + 2 * pad}px ${2 * across}px` : `${2 * across}px ${len + 2 * pad}px`;
     }
     const position = h ? `${start - pad}px ${-across}px` : `${-across}px ${start - pad}px`;
     if (el._fadePosition !== position) {
