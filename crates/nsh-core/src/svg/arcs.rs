@@ -12,6 +12,9 @@ use svgtypes::{FontShorthand, Length, LengthUnit, PathParser, PathSegment, ViewB
 
 use super::{Error, MAX_DEPTH, nesting::Copies};
 
+#[cfg(target_arch = "aarch64")]
+mod neon;
+
 /// The largest radius of an arc, in points: an ellipse of it takes 300 curves,
 /// one of a common size four. In 28 000 SVGs of icons, flags, logos and diagrams
 /// the largest is 570 000.
@@ -358,6 +361,16 @@ fn has_distance(data: Data<'_>) -> bool {
 /// Whether a number has five digits before the point.
 #[inline(always)]
 fn has_five_digits(data: Data<'_>) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    return neon::has_five_digits(data);
+    #[cfg(not(target_arch = "aarch64"))]
+    has_five_digits_anywhere(data)
+}
+
+/// The same for all processors.
+#[cfg(any(test, not(target_arch = "aarch64")))]
+#[inline(always)]
+fn has_five_digits_anywhere(data: Data<'_>) -> bool {
     has_digits::<6, { 4 * LOT + 5 }, { LOT + 5 }>(data)
 }
 
@@ -377,6 +390,16 @@ fn has_digits<const PLACES: usize, const LONG: usize, const SHORT: usize>(data: 
 /// Whether a number has eight digits before the point, or [`has_zero`] is true.
 #[inline(always)]
 fn has_eight_digits_or_zero(data: Data<'_>) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    return neon::has_eight_digits_or_zero(data);
+    #[cfg(not(target_arch = "aarch64"))]
+    has_eight_digits_or_zero_anywhere(data)
+}
+
+/// The same for all processors.
+#[cfg(any(test, not(target_arch = "aarch64")))]
+#[inline(always)]
+fn has_eight_digits_or_zero_anywhere(data: Data<'_>) -> bool {
     #[inline(always)]
     fn is_other(at: &[u8; 9]) -> bool {
         is_zero(&[at[0], at[1]])
@@ -393,6 +416,16 @@ fn has_eight_digits_or_zero(data: Data<'_>) -> bool {
 /// single digit up to 3, or [`has_zero`] is true.
 #[inline(always)]
 fn has_five_digits_or_other_power(data: Data<'_>) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    return neon::has_five_digits_or_other_power(data);
+    #[cfg(not(target_arch = "aarch64"))]
+    has_five_digits_or_other_power_anywhere(data)
+}
+
+/// The same for all processors.
+#[cfg(any(test, not(target_arch = "aarch64")))]
+#[inline(always)]
+fn has_five_digits_or_other_power_anywhere(data: Data<'_>) -> bool {
     #[inline(always)]
     fn is_other<const PLACES: usize>(at: &[u8; PLACES]) -> bool {
         let is_short = (at[1].wrapping_sub(b'0') < 4) & (at[2].wrapping_sub(b'0') >= 10);
@@ -1319,10 +1352,16 @@ mod tests {
                         assert_eq!(look(&data, has_eight_digits), is_long, "{}", case());
                         let found = look(&data, has_eight_digits_or_zero);
                         assert_eq!(found, is_long || is_zero, "{}", case());
+                        let found = look(&data, has_eight_digits_or_zero_anywhere);
+                        assert_eq!(found, is_long || is_zero, "{}", case());
                         let found = look(&data, has_five_digits);
                         let is_five = is_whole && count >= 5;
                         assert_eq!(found, is_five, "{}", case());
+                        let found = look(&data, has_five_digits_anywhere);
+                        assert_eq!(found, is_five, "{}", case());
                         let found = look(&data, has_five_digits_or_other_power);
+                        assert_eq!(found, is_five || is_zero, "{}", case());
+                        let found = look(&data, has_five_digits_or_other_power_anywhere);
                         assert_eq!(found, is_five || is_zero, "{}", case());
                     }
                 }
@@ -1421,6 +1460,35 @@ mod tests {
         }
     }
 
+    /// A number of eight digits, or a zero after a point, is found wherever it is, and
+    /// nothing else is. arm64 has a form of its own.
+    #[test]
+    fn svg_eight_digits_of_a_path_are_found() {
+        for (number, is_found) in [
+            ("1234567", false),
+            ("12345678", true),
+            ("1234567890123", true),
+            ("1234567.123456789", false),
+            (".123456789", false),
+            ("12.340", false),
+            ("12.034", true),
+            (".0", true),
+            ("0.5", false),
+            // A command between two numbers.
+            ("6682s49337t9", false),
+        ] {
+            for length in (0..150).chain([190, 191, 192, 255, 256, 257, 320, 1000]) {
+                for after in [0, 1, 6, 7, 8, 9, 55, 56, 57, 63, 64, 65, 300] {
+                    let data = format!("{}M{number}{}", "a".repeat(length), " ".repeat(after));
+                    let found = look(&data, has_eight_digits_or_zero);
+                    assert_eq!(found, is_found, "{data}");
+                    let found = look(&data, has_eight_digits_or_zero_anywhere);
+                    assert_eq!(found, is_found, "{data}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn svg_exponents_of_a_path_are_found() {
         // Whether one is not negative, and whether one is no digit up to 3.
@@ -1447,6 +1515,8 @@ mod tests {
                 assert_eq!(look(data, letters), (true, has_exponent), "{data:?}");
                 assert_eq!(look(data, has_power), has_one, "{data:?}");
                 let found = look(data, has_five_digits_or_other_power);
+                assert_eq!(found, has_other, "{data:?}");
+                let found = look(data, has_five_digits_or_other_power_anywhere);
                 assert_eq!(found, has_other, "{data:?}");
             }
         }
