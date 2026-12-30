@@ -439,6 +439,22 @@ let application = unsafe { jni::objects::JObject::from_raw(context.context().cas
 `ndk_context::initialize_android_context`。要从前台的 activity 显示系统界面，通过下面的 `activity` 启动并取回结果，或通过上面的
 `permissions` 申请权限。
 
+有些 crate 要你把 context 交给它。`rustls-platform-verifier` 按系统信任的根证书校验 TLS 证书，`reqwest` 从 0.13 起默认使用它；没有拿到
+context 之前，它在第一次连接时就会 panic。在你的 Rust 代码发起任何连接之前交给它：
+
+```rust
+let android = ndk_context::android_context();
+// SAFETY: VM 与进程同寿。
+let vm = unsafe { jni::JavaVM::from_raw(android.vm().cast()) }; // jni 0.22，与该 crate 一致
+vm.attach_current_thread(|env| {
+    // SAFETY: NSH 在进程的整个生命周期内保留的全局引用。
+    let application = unsafe { jni::objects::JObject::from_raw(env, android.context().cast()) };
+    rustls_platform_verifier::android::init_with_env(env, application)
+})?;
+```
+
+每个 NSH 应用都带有 `rustls-platform-verifier` 0.7 的 Java 部分，所以它的 README 里 Gradle 和 ProGuard 的步骤可以跳过。
+
 ## 在 Rust 中启动 activity
 
 需要启动另一个应用并取回结果（相机应用、文档选择器）的 Rust 代码，使用同一个 crate 的 `activity`。`start_for_result(env, &intent)`
