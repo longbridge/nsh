@@ -1856,16 +1856,19 @@ unsafe fn line_has_hard_break(source: &CFAttributedString, line: &CTLine) -> boo
     let len = source.length();
     // SAFETY: valid line and source.
     unsafe {
-        let shown = shown_end(line, len);
         let runs = line.glyph_runs();
         for i in 0..runs.count() {
             let run = &*runs.value_at_index(i).cast::<CTRun>();
             if run.attributes().contains_ptr_key(token.cast()) {
                 continue;
             }
-            let range = text_range(run.string_range(), shown, len);
+            // Where the ellipsis is matters only to a run with a break.
+            let range = text_range(run.string_range(), len, len);
             if range.length > 0 && range_has_hard_break(source, range) {
-                return true;
+                let range = text_range(range, shown_end(line, len), len);
+                if range.length > 0 && range_has_hard_break(source, range) {
+                    return true;
+                }
             }
         }
     }
@@ -1931,7 +1934,7 @@ unsafe fn frame_slot(framesetter: &CTFramesetter, range: CFRange) -> LineSlot {
 /// # Safety
 ///
 /// `source` and `line` must be valid, and `line` made of `source`'s characters.
-unsafe fn can_use_resolved_runs(source: &CFAttributedString, line: &CTLine) -> bool {
+unsafe fn can_use_resolved_runs(source: &CFAttributedString, line: &CTLine) -> (bool, CFIndex) {
     const MAX_RUNS: usize = 16;
     let token: *const CFString = ellipsis_key();
     let len = source.length();
@@ -1940,13 +1943,18 @@ unsafe fn can_use_resolved_runs(source: &CFAttributedString, line: &CTLine) -> b
         let runs = line.glyph_runs();
         let count = runs.count();
         if count <= 0 || count as usize > MAX_RUNS {
-            return false;
+            return (false, shown_end(line, len));
         }
+        let (mut ellipsis, mut shown) = (count, len);
         let mut run_fonts = [std::ptr::null::<CTFont>(); MAX_RUNS];
         let mut n_fonts = 0usize;
         for i in 0..count {
             let run = &*runs.value_at_index(i).cast::<CTRun>();
             let attributes = run.attributes();
+            if ellipsis == count && attributes.contains_ptr_key(token.cast()) {
+                ellipsis = i;
+                shown = run.string_range().location.clamp(0, len);
+            }
             let attributes: &CFDictionary<CFString, CFType> = attributes.cast_unchecked();
             if let Some(font) = attributes
                 .get(kCTFontAttributeName)
@@ -1958,10 +1966,10 @@ unsafe fn can_use_resolved_runs(source: &CFAttributedString, line: &CTLine) -> b
         }
         let bounds = line_bounds(line);
         for i in 0..count {
-            let run = &*runs.value_at_index(i).cast::<CTRun>();
-            if run.attributes().contains_ptr_key(token.cast()) {
+            if i == ellipsis {
                 continue;
             }
+            let run = &*runs.value_at_index(i).cast::<CTRun>();
             // Only its start is read, which an ellipsis leaves as it is.
             let range = text_range(run.string_range(), len, len);
             if range.length <= 0 {
@@ -1975,17 +1983,17 @@ unsafe fn can_use_resolved_runs(source: &CFAttributedString, line: &CTLine) -> b
                 )
                 .and_then(|f| f.downcast::<CTFont>().ok())
             else {
-                return false;
+                return (false, shown);
             };
             let ptr = (&*src_font) as *const CTFont;
             if !run_fonts[..n_fonts].contains(&ptr) {
                 let src_metrics = (src_font.ascent(), src_font.descent(), src_font.leading());
                 if metrics_reach_past(src_metrics, bounds) {
-                    return false;
+                    return (false, shown);
                 }
             }
         }
-        true
+        (true, shown)
     }
 }
 
@@ -1999,13 +2007,12 @@ unsafe fn line_slot(source: &CFAttributedString, line: &CTLine) -> LineSlot {
     let string = CFMutableAttributedString::new(None, 0).expect("CFAttributedStringCreateMutable");
     let token: *const CFString = ellipsis_key();
     // SAFETY: valid source and line.
-    let use_resolved = unsafe { can_use_resolved_runs(source, line) };
+    let (use_resolved, shown) = unsafe { can_use_resolved_runs(source, line) };
     let source_str = source.string();
     let len = source.length();
     // SAFETY: the line's own run array (of CTRuns); ranges within `source`
     // (`text_range`) and appending is at the end.
     unsafe {
-        let shown = shown_end(line, len);
         let runs = line.glyph_runs();
         for r in 0..runs.count() {
             let run = &*runs.value_at_index(r).cast::<CTRun>();
@@ -2466,7 +2473,7 @@ pub fn language_ranges(text: &str, language: &str) -> Vec<std::ops::Range<usize>
             )
         {
             Class::Other
-        } else if !c.is_ascii() && mark_set().is_long_character_member(c.into()) {
+        } else if may_be_mark(c) && mark_set().is_long_character_member(c.into()) {
             // The marks of other scripts that are not letters: a Thai tone
             // mark, a virama. CoreText misreports the characters of a cut
             // line's runs where an attribute starts inside a Thai cluster.
@@ -2536,6 +2543,13 @@ fn is_cjk_form_punctuation(c: char) -> bool {
     matches!(c as u32,
         0x00B7 | 0x2014..=0x2016 | 0x2018..=0x201F | 0x2025..=0x2027 | 0x2030 | 0x2032..=0x2033 | 0x203B
     )
+}
+
+/// Whether the system's set of marks is worth asking about `c`: no mark is in
+/// Latin text, nor among the punctuation, symbols and emoji (but for those
+/// [`is_mark`] has).
+fn may_be_mark(c: char) -> bool {
+    !matches!(c as u32, 0..=0x02FF | 0x2000..=0x2BFF | 0x1F000..=0x1FAFF)
 }
 
 /// Combining marks, variation selectors and joiners: they shape with the
@@ -3459,6 +3473,13 @@ mod tests {
     }
 
     #[test]
+    fn characters_not_asked_about_are_no_marks() {
+        for c in ('\0'..=char::MAX).filter(|&c| !may_be_mark(c) && !is_mark(c)) {
+            assert!(!mark_set().is_long_character_member(c.into()), "{c:?}");
+        }
+    }
+
+    #[test]
     fn a_runs_range_stays_inside_the_text() {
         let range = |location, length| CFRange { location, length };
         for (run, shown, len, expected) in [
@@ -3876,7 +3897,7 @@ mod tests {
                     .truncated_line(120.0, CTLineTruncationType::Start, Some(&token))
                     .unwrap();
                 if require_rejected {
-                    assert!(!can_use_resolved_runs(source, &shown), "{name}");
+                    assert!(!can_use_resolved_runs(source, &shown).0, "{name}");
                 }
                 let expected = reference_truncated_line_growth(source, &set, &shown);
                 let actual = truncated_line_growth(&framesetter, source, &set, &shown, None);
