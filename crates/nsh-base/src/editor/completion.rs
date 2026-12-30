@@ -279,9 +279,17 @@ pub(crate) struct Hit {
     pub(crate) highlights: Vec<Range<usize>>,
 }
 
-/// Whether two chars are the same in any case.
+/// Whether two chars are the same in any case, the Turkish dotted and
+/// dotless i all one letter, as in the other lists' search.
 fn same_char(a: char, b: char) -> bool {
-    a == b || a.eq_ignore_ascii_case(&b) || a.to_lowercase().eq(b.to_lowercase())
+    // One char stands for each: only `İ` lowers to more, and it is taken
+    // first.
+    let lower = |c: char| match c {
+        'ı' | 'İ' => 'i',
+        c if c.is_ascii() => c.to_ascii_lowercase(),
+        c => c.to_lowercase().next().unwrap_or(c),
+    };
+    a == b || lower(a) == lower(b)
 }
 
 /// How `query` matches `text` as a subsequence, in any case: the most
@@ -2621,6 +2629,18 @@ mod tests {
         assert_eq!(f.ranges, vec![4..6]);
         // Multi-byte chars: byte ranges.
         assert_eq!(fuzzy("你好世界", "好世").unwrap().ranges, vec![3..9]);
+    }
+
+    #[test]
+    fn the_turkish_i_letters_match_as_case_pairs() {
+        let items = [item("İstanbul"), item("Isparta"), item("ılık")];
+        // As in the other lists' search; those in the query's letters first.
+        assert_eq!(labels(&items, "is"), ["Isparta", "İstanbul"]);
+        assert_eq!(labels(&items, "İs"), ["İstanbul", "Isparta"]);
+        assert_eq!(labels(&items, "ı"), ["ılık", "Isparta", "İstanbul"]);
+        assert_eq!(labels(&[item("IŞIK")], "ışık"), ["IŞIK"]);
+        // The label's own bytes are highlighted.
+        assert_eq!(filter(&items[..1], "is")[0].highlights, vec![0..3]);
     }
 
     #[test]

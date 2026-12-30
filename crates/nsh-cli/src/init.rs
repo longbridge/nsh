@@ -117,7 +117,7 @@ pub(crate) fn init(
     let run = if dir == Path::new(".") {
         "nsh run".to_owned()
     } else {
-        format!("nsh run {}", dir.display())
+        format!("nsh run {}", ui::word(&dir.display().to_string()))
     };
     let dir = dunce::canonicalize(dir)?;
     let name = name.unwrap_or_else(|| {
@@ -253,7 +253,7 @@ pub(crate) fn init(
     if template == Template::Rust {
         ui::note(format!(
             "or on this machine's desktop with `cargo run --manifest-path {}`",
-            ui::path(&dir.join("Cargo.toml"))
+            ui::word(&ui::path(&dir.join("Cargo.toml")))
         ));
     }
     Ok(())
@@ -522,6 +522,16 @@ fn migrate_tsconfig(dir: &Path) {
 /// written.
 pub(crate) fn tsconfig_extends_nsh(dir: &Path) -> bool {
     fs::read_to_string(dir.join("tsconfig.json")).is_ok_and(|text| text.contains(TSCONFIG_BASE))
+}
+
+/// Whether an earlier command wrote the declarations of the app whose entry
+/// is `entry`: its `.nsh/tsconfig.json`, written after `.nsh/types`
+/// ([`write_types_for`]).
+pub(crate) fn has_types(entry: &Path) -> bool {
+    dunce::canonicalize(entry)
+        .ok()
+        .and_then(|entry| entry.parent().map(|dir| dir.join(TSCONFIG_BASE).is_file()))
+        .unwrap_or(false)
 }
 
 /// Removes the files under `dir` (inside `types`) that are not among
