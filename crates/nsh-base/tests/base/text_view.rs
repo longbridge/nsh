@@ -5309,8 +5309,8 @@ fn StreamedItem() -> impl IntoElement {
         .child(
             text_view()
                 .test_id("reply")
-                .markdown(move || source.get())
-                .streaming_caret(|| view().test_id("caret").size(px(8.0))),
+                .markdown(move || Some(SharedString::from(source.get())))
+                .streaming_caret(view().test_id("caret").size(px(8.0))),
         )
         .child(
             view()
