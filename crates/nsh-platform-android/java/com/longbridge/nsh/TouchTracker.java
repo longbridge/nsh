@@ -263,7 +263,7 @@ final class TouchTracker {
         if (!toRoot(root, p, transform)) return false;
         if (p instanceof Box) ((Box) p).scaleChild(view, transform);
         transform.preTranslate(view.getLeft() - p.getScrollX(), view.getTop() - p.getScrollY());
-        transform.preConcat(Skew.matrix(view));
+        Skew.preConcat(view, transform);
         return true;
     }
 

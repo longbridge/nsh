@@ -34,7 +34,7 @@ final class WebLayer {
     boolean follow(View web) {
         View root = web.getRootView();
         // Turned edge on, nothing of it shows.
-        if (!TouchTracker.into(root, web, intoWeb)) return false;
+        if (!HeroFlight.into(root, web, intoWeb)) return false;
         window.set(0, 0, root.getWidth(), root.getHeight());
         intoWeb.mapRect(window);
         int w = web.getWidth(), h = web.getHeight();

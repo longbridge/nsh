@@ -978,10 +978,11 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     }
 
     /**
-     * A scroll view moved what is in it. An animated scroll steps as the window draws, after the pre-draw, and may go
-     * several windows at once: the layers of the web views sampled ({@link WebLayer}) follow in the same frame.
+     * Something moved as the window draws, after the pre-draw: a scroll view's content, which an animated scroll may
+     * take several windows at once, or the heroes of a flight that starts. The layers of the web views sampled
+     * ({@link WebLayer}) follow in the same frame.
      */
-    static void scrolled() {
+    static void moved() {
         for (int i = 0; i < attached.size(); i++) {
             java.util.Set<WebBox> sampled = attached.get(i).webViews;
             if (sampled.isEmpty()) continue;

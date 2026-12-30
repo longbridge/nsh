@@ -304,7 +304,7 @@ final class ScrollBox extends FrameLayout implements Node {
             if (y != oy && headerScrollListener != null) headerScrollListener.accept(y);
             // Last: sticky cells and values that follow the offset have moved what is in them.
             // Backdrop needs API 31; checking first keeps older systems from loading it.
-            if (Build.VERSION.SDK_INT >= 31) Backdrop.scrolled();
+            if (Build.VERSION.SDK_INT >= 31) Backdrop.moved();
         });
         addView(scroller, 0, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         // Built again after this view was placed (its axis changed): Box.place

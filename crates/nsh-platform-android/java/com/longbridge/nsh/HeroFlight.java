@@ -119,6 +119,7 @@ final class HeroFlight {
         }
         // Drawn now, in this frame: no other frame needs asking for.
         for (Hero h : heroes) h.place(t, lerp(fromAlpha, 1, t));
+        if (Build.VERSION.SDK_INT >= 31) Backdrop.moved();
     }
 
     /**
@@ -147,6 +148,34 @@ final class HeroFlight {
                 if (h.hero == v) h.redrawHero();
             }
         }
+    }
+
+    /**
+     * As {@link TouchTracker#into}, for {@code view} as it is drawn: what a hero holds shows where its flight is, not
+     * where it lies.
+     */
+    static boolean into(View root, View view, Matrix into) {
+        for (ViewParent p = view.getParent(); p instanceof View; p = p.getParent()) {
+            HeroFlight flight = p instanceof StackBox ? ((StackBox) p).flight() : null;
+            if (flight == null) continue;
+            into.reset();
+            if (TouchTracker.toRoot(root, flight.stack, into) && flight.toStack(view, into)) return into.invert(into);
+        }
+        return TouchTracker.into(root, view, into);
+    }
+
+    /** Takes {@code to} from the stack to {@code view}, as the flight draws it; false unless a hero holds it. */
+    private boolean toStack(View view, Matrix to) {
+        for (View v = view; v != stack; v = (View) v.getParent()) {
+            for (Hero h : heroes) {
+                RenderNode content = v == h.hero ? h.heroContent : v == h.source ? h.sourceContent : null;
+                if (content == null) continue;
+                to.preTranslate(h.frame.getTranslationX(), h.frame.getTranslationY() + content.getTranslationY());
+                to.preScale(content.getScaleX(), content.getScaleY());
+                return TouchTracker.toRoot(v, view, to);
+            }
+        }
+        return false;
     }
 
     /** Draws the heroes over the pages, the first link lowest. */

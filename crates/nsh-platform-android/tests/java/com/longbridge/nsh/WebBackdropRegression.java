@@ -114,6 +114,10 @@ public final class WebBackdropRegression extends Instrumentation {
             onMain(host::finish);
             waitForIdleSync();
             longPage(intent, HostActivity::makeSticky);
+            onMain(host::finish);
+            waitForIdleSync();
+            longPage(intent, HostActivity::makeHero);
+            flyBack();
             result.putString("stream",
                     "WebBackdropRegression: PASS (pixels, blur, shared layer lifetime, long pages)\n");
         } catch (Throwable error) {
@@ -148,6 +152,42 @@ public final class WebBackdropRegression extends Instrumentation {
         glide(0);
         assertRows(0);
         glide(most);
+    }
+
+    /**
+     * The long page goes back into the page below with the finger, as a hero: its layer holds the rows that show where
+     * the flight is, others than the scroll view would show, from the first frame on, which places the heroes as it is
+     * drawn.
+     */
+    private void flyBack() throws Exception {
+        int from = host.web.getHeight() / 2;
+        onMain(() -> host.scroller.scrollToPx(0, from, false));
+        assertRows(from);
+        CountDownLatch flies = new CountDownLatch(1);
+        AtomicBoolean held = new AtomicBoolean();
+        onMain(() -> {
+            host.stack.backStarted();
+            host.stack.backProgressed(0.3f);
+            host.root.postOnAnimation(new Runnable() {
+                @Override public void run() {
+                    if (host.stack.flight().flying() == 0) {
+                        host.root.postOnAnimation(this);
+                        return;
+                    }
+                    // Nothing has moved yet since the last frame was drawn.
+                    held.set(host.layerHoldsWindow());
+                    flies.countDown();
+                }
+            });
+        });
+        require(flies.await(5, TimeUnit.SECONDS), "the hero must fly");
+        require(held.get(), "the first frame of the flight showed the page past its layer");
+        assertRows(Math.round(from * 0.7f));
+        onMain(() -> host.stack.backProgressed(0.6f));
+        assertRows(Math.round(from * 0.4f));
+        onMain(host.stack::backCancelled);
+        await(() -> host.stack.flight() == null);
+        assertRows(from);
     }
 
     /** The long page, scrolled to {@code at}, is painted there and comes to rest. */
@@ -195,12 +235,12 @@ public final class WebBackdropRegression extends Instrumentation {
         Bitmap image = getUiAutomation().takeScreenshot();
         require(image != null, "OS screenshot unavailable");
         try {
-            int[] at = new int[2];
-            onMain(() -> host.web.getLocationOnScreen(at));
+            AtomicInteger top = new AtomicInteger();
+            onMain(() -> top.set(host.top()));
             float row = ROW * host.density * host.scale;
             int bottom = image.getHeight() - Math.round(48 * host.density);
-            for (int i = (int) ((bottom / 3 - at[1]) / row) + 1; ; i++) {
-                int middle = Math.round(at[1] + (i + 0.5f) * row);
+            for (int i = (int) ((bottom / 3 - top.get()) / row) + 1; ; i++) {
+                int middle = Math.round(top.get() + (i + 0.5f) * row);
                 if (middle >= bottom) return true;
                 int pixel = image.getPixel(image.getWidth() * 7 / 8, middle);
                 if (Math.abs(Color.green(pixel) - green(i)) > 5) return false;
@@ -307,6 +347,7 @@ public final class WebBackdropRegression extends Instrumentation {
         Box first, second;
         TextView counter;
         ScrollBox scroller;
+        StackBox stack;
         final AtomicInteger frames = new AtomicInteger();
         float density, scale = 1;
 
@@ -353,18 +394,33 @@ public final class WebBackdropRegression extends Instrumentation {
 
         /** Puts {@code view} in the scroll view, {@code width} by {@code height}. */
         private void scroll(View view, int width, int height) {
+            scroller.content.contentWidth = width;
+            scroller.content.contentHeight = height;
+            put(view, scroller.content, width, height);
+        }
+
+        private static void put(View view, Box in, int width, int height) {
             Box.Frame frame = Box.frame(view);
-            frame.right = scroller.content.contentWidth = width;
-            frame.bottom = scroller.content.contentHeight = height;
-            scroller.content.addView(view, frame);
+            frame.right = width;
+            frame.bottom = height;
+            in.addView(view, frame);
+        }
+
+        /** Where the top of the page is on the screen: a hero shows where its flight is. */
+        int top() {
+            int[] at = new int[2];
+            HeroFlight flight = stack == null ? null : stack.flight();
+            (flight == null ? web : stack).getLocationOnScreen(at);
+            return flight == null ? at[1] : at[1] + Math.round(flight.bounds(0).top);
         }
 
         /** Whether the page's layer holds what the window shows of the page. */
         boolean layerHoldsWindow() {
-            float top = (scroller.hostScrollY() - box.getTranslationY()) / scale;
-            float bottom = top + scroller.getHeight() / scale;
+            int[] at = new int[2];
+            root.getLocationOnScreen(at);
+            float top = (at[1] - top()) / scale, bottom = top + root.getHeight() / scale;
             Rect part = box.captureLayer().part;
-            return part.top <= top && part.bottom >= Math.min(bottom, web.getHeight());
+            return part.top <= Math.max(0, top) && part.bottom >= Math.min(bottom, web.getHeight());
         }
 
         /** {@code overflow: "hidden"} and an outer {@code boxShadow}: a box of its own goes around the web view. */
@@ -395,6 +451,34 @@ public final class WebBackdropRegression extends Instrumentation {
             owner.mounter().views.put(4, box);
             float half = box.getHeight() / 2f;
             scroller.setSticky(new int[] {4}, new float[] {0}, new float[] {half}, new boolean[] {false});
+        }
+
+        /** A hero, at its full length, of a page over its source's, which is as wide as the window and half as high. */
+        void makeHero() {
+            Mounter mounter = owner.mounter();
+            int width = root.getWidth(), height = root.getHeight();
+            stack = new StackBox(this, mounter, 9);
+            StackBox.ScreenBox[] pages = new StackBox.ScreenBox[2];
+            for (int i = 0; i < 2; i++) {
+                pages[i] = new StackBox.ScreenBox(this, mounter, 10 + i);
+                Box.Frame frame = Box.frame(pages[i].root);
+                frame.right = width;
+                frame.bottom = height;
+                pages[i].root.setLayoutParams(frame);
+                mounter.views.put(10 + i, pages[i]);
+                stack.screens.add(10 + i);
+            }
+            Box source = new Box(this, mounter, 12);
+            put(source, pages[0].root, width, height / 2);
+            root.removeView(page);
+            put(page, pages[1].root, width, height);
+            root.addView(stack, 0, new FrameLayout.LayoutParams(-1, -1));
+            stack.reconcile();
+            mounter.views.put(4, box);
+            mounter.views.put(12, source);
+            // A page that fades; the hero, its source, not their bounds alone, and both clipped as they change size.
+            pages[1].animation = 1;
+            pages[1].heroLinks = new int[] {4, 12, 0, 1, 1};
         }
 
         /** Rows striped on the left half, each of a color of its own on the right. */
