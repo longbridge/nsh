@@ -659,12 +659,13 @@ fn folded(part: std::path::Component<'_>) -> String {
 }
 
 /// Whether a disk may have an entry under `name` that [`Updates::hold`] does not
-/// see is the same: a short name of Windows, or one with characters that a disk
-/// ignores or writes in another way.
+/// see is the same: one with characters that a disk ignores or writes in another
+/// way, or a short name that Windows made, which has a `~`. What else Windows
+/// reads as the same name is [`folded`].
 #[cfg(not(target_arch = "wasm32"))]
 fn has_other_names(name: &std::ffi::OsStr) -> bool {
     let name = name.as_encoded_bytes();
-    cfg!(windows) || !name.is_ascii() || name.contains(&b'~')
+    !name.is_ascii() || name.contains(&b'~')
 }
 
 /// The error of a write into [`UPDATES`], until [`Grant::error`] names it.
@@ -2286,7 +2287,7 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn writable_system(root: &std::path::Path) -> crate::element::System {
         use std::sync::Arc;
 
@@ -2367,6 +2368,65 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&data).unwrap();
         assert!(super::is_kept(&data, &data, true));
         assert!(!super::is_kept(&data, &temp.join("other"), true));
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    /// By each name the disk takes for it, writing, deleting and moving are
+    /// refused; everything beside it stays the app's.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn an_app_cannot_change_its_updates_by_another_name() {
+        let temp = std::env::temp_dir().join(format!("nsh-kept-other-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(temp.join("data/updates")).unwrap();
+        let root = crate::access::canonicalize(&temp).unwrap();
+        let data = root.join("data");
+        for file in ["data/updates/a.txt", "data/mine", "data/gone"] {
+            std::fs::write(root.join(file), "a").unwrap();
+        }
+        std::fs::create_dir(root.join("dir")).unwrap();
+        let mut sys = writable_system(&root);
+        sys.data_dir = Some(data.clone());
+        let of = |name: &str| super::grant(&sys, root.join(name).to_str().unwrap(), true).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let refused = |what: &str, result: Result<(), super::JsError>| {
+            let error = result.expect_err(what);
+            assert_eq!(error.code(), Some("ERR_ACCESS_DENIED"), "{what}: {error:?}");
+        };
+
+        let file = "data/updates/a.txt";
+        refused(file, runtime.block_on(of(file).write(b"b".to_vec())));
+        refused(file, runtime.block_on(of(file).unlink()));
+        refused("rmdir", runtime.block_on(of("data/updates").rmdir()));
+        let mut names = vec!["data/updates", "data"];
+        // A disk that ignores case has the same directory there.
+        if data.join("UPDATES").exists() {
+            names.extend(["data/UPDATES", "DATA"]);
+        }
+        if cfg!(windows) {
+            names.extend([
+                "data/updates.",
+                "data/updates ",
+                "data/updates::$INDEX_ALLOCATION",
+                "DATA.",
+            ]);
+        }
+        for name in names {
+            refused(name, runtime.block_on(of(name).rename(of("other"))));
+            refused(name, runtime.block_on(of("dir").rename(of(name))));
+        }
+        assert_eq!(std::fs::read(data.join("updates/a.txt")).unwrap(), b"a");
+
+        runtime
+            .block_on(of("data/mine").write(b"b".to_vec()))
+            .unwrap();
+        runtime
+            .block_on(of("data/mine").rename(of("data/updates-2")))
+            .unwrap();
+        runtime.block_on(of("data/gone").unlink()).unwrap();
+        assert_eq!(std::fs::read(data.join("updates-2")).unwrap(), b"b");
         let _ = std::fs::remove_dir_all(&temp);
     }
 
