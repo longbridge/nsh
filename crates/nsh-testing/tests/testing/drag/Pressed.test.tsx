@@ -115,7 +115,7 @@ test("activeStyle clears on move-responder takeover and stays on stationary hold
 });
 
 test("pressed state preserves hover, text span activeStyle, and cleans up on removal", async () => {
-  const app = await open("./Pressed.tsx", { platform: "macos" });
+  const app = await open("./Pressed.tsx", { platform: "macos", clock: {} });
 
   await app.hover("id:hover-press");
   expect(app.viewStyle("id:hover-press")!.backgroundColor).toBe("#334455ff");
@@ -138,13 +138,15 @@ test("pressed state preserves hover, text span activeStyle, and cleans up on rem
   expect(app.spanStyle("id:span-link").color).toBe("#112233ff");
 
   // Removing a pressed view while held clears pressed state and cancels its
-  // press and long-press deadline even before drop.
+  // press and long-press deadline even before drop. The clock is paused, so a
+  // slow machine does not reach the deadline before the view is removed.
+  app.clock!.pause();
   await app.dragAndHold("id:removable", { x: 0, y: 0 }, { hold: 0 });
   try {
     expect(app.viewStyle("id:removable")!.backgroundColor).toBe("#aa2233ff");
     await app.press("id:toggle-remove");
     expect(app.viewStyle("id:removable")).toBeNull();
-    await app.wait(120);
+    await app.clock!.runFor(120);
   } finally {
     await app.drop();
   }
