@@ -375,6 +375,16 @@ impl ViewState {
     /// Its transform (static entries, overridden by animated ones) around
     /// its transform origin, or `None` when it has none.
     pub(crate) fn transform(&self) -> Option<Mat4> {
+        self.compose_transform(false)
+    }
+
+    /// The same transform at unit positive scale. Keep translations in list
+    /// order, including fractional ones and the transition's vertical shift.
+    pub(crate) fn text_reference(&self) -> Option<Mat4> {
+        self.compose_transform(true)
+    }
+
+    fn compose_transform(&self, unit_scale: bool) -> Option<Mat4> {
         let t = &self.style.transform;
         let animated = self.anim.transform.iter().any(Option::is_some);
         let extra = self.live.as_ref().and_then(|l| l.extra());
@@ -391,6 +401,15 @@ impl ViewState {
         let mut m = Mat4::new().translate_3d(ox, oy, oz);
         for op in t.animated_ops(&self.anim.transform) {
             let v = op.value;
+            if unit_scale
+                && v > 0.0
+                && matches!(
+                    op.kind,
+                    TransformKind::Scale | TransformKind::ScaleX | TransformKind::ScaleY
+                )
+            {
+                continue;
+            }
             m = match op.kind {
                 TransformKind::TranslateX => m.translate(v, 0.0),
                 TransformKind::TranslateY => m.translate(0.0, v),
@@ -407,7 +426,10 @@ impl ViewState {
                 TransformKind::Perspective => m.perspective(v),
             };
         }
-        if let Some(extra) = extra {
+        if let Some(mut extra) = extra {
+            if unit_scale && extra.scale > 0.0 {
+                extra.scale = 1.0;
+            }
             m = crate::transition::apply_extra(extra, m, h);
         }
         Some(m.translate_3d(-ox, -oy, -oz))

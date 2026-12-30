@@ -5837,8 +5837,8 @@ struct Painter<'a> {
     /// their colors and decorations to the text's own pass.
     fill: Option<&'a ID2D1Brush>,
     res: &'a Resources,
-    /// Context world transform, to snap glyph baselines and decorations to
-    /// device pixels under axis-aligned transforms.
+    /// Reference transform for snapping line origins, baselines and decorations.
+    /// Direct2D applies the live world transform to the corrected coordinates.
     transform: Matrix3x2,
     /// Pixels per point.
     scale: f32,
@@ -5991,8 +5991,8 @@ impl Painter<'_> {
             }
             #[cfg(test)]
             LINES_DRAWN.with(|n| n.set(n.get() + 1));
-            // Keep all runs on the same offset. During zoom, rounding the moving
-            // left edge shifts the whole line by a pixel while advances scale smoothly.
+            // All runs share the same correction. Without a unit-scale reference
+            // (e.g. scroll zoom), keep the moving left edge fractional.
             let line_ox = if self.transform.M11.abs() == 1.0 {
                 let line_left = ox + line.info.x.0;
                 ox + (self.snap_x(line_left) - line_left)
@@ -6766,7 +6766,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
             dc: cx.dc,
             brush: &brush,
             res: &res,
-            transform: cx.transform.to_3x2(),
+            transform: cx.text_transform(),
             scale,
             px: 1.0 / scale,
         };
@@ -6938,7 +6938,7 @@ fn draw_clipped_background(
         dc: cx.dc,
         brush: &brush,
         res: &res,
-        transform: cx.transform.to_3x2(),
+        transform: cx.text_transform(),
         scale,
         px: 1.0 / scale,
     };

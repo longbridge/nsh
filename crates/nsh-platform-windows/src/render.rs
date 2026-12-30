@@ -158,6 +158,9 @@ pub(crate) struct DrawCx<'a> {
     /// The world transform of the view being drawn (its coordinates to
     /// the target's DIPs).
     pub(crate) transform: Mat4,
+    /// Origin in target DIPs with positive view scales removed, scoped to
+    /// the current subtree. The device context always uses the real world.
+    pub(crate) text_origin: Option<(f32, f32)>,
     /// Pixels per point.
     pub(crate) scale: f32,
     /// The surface draws in its dark appearance.
@@ -301,6 +304,7 @@ impl<'a> DrawCx<'a> {
             dc,
             text_params,
             transform: Mat4::new(),
+            text_origin: None,
             scale,
             dark,
             now,
@@ -701,6 +705,18 @@ impl<'a> DrawCx<'a> {
         // SAFETY: a COM call on a live brush.
         unsafe { self.brush.SetColor(&c) };
         &self.brush
+    }
+
+    /// Only for aligning ink. Visibility, clipping and drawing use the world matrix.
+    pub(crate) fn text_transform(&self) -> Matrix3x2 {
+        match self.text_origin {
+            Some((x, y)) => Matrix3x2 {
+                M31: x,
+                M32: y,
+                ..Matrix3x2::identity()
+            },
+            None => self.transform.to_3x2(),
+        }
     }
 
     /// Sets the world transform (`m` must be affine: see
@@ -1552,7 +1568,50 @@ pub(crate) fn cached_geometry(
 /// Draws `view` and its subtree; `parent` is the world transform of the
 /// parent's coordinates and `origin` where the view goes in them.
 pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, place: Mat4) {
+    let saved = cx.text_origin;
     draw_view_inner(cx, view, parent, place, false);
+    cx.text_origin = saved;
+}
+
+/// Carry layout and scroll translations through a chain of positive view scales.
+/// Other transforms keep their existing device-space snapping rules.
+fn text_origin(
+    inherited: Option<(f32, f32)>,
+    state: &ViewState,
+    parent: &Mat4,
+    place: &Mat4,
+    transform: Option<&Mat4>,
+) -> Option<(f32, f32)> {
+    if inherited.is_none() && transform.is_none_or(Mat4::is_pure_translation) {
+        return None;
+    }
+    let [mut x, mut y, ..] = place.m[3];
+    if !place.is_pure_translation() {
+        return None;
+    }
+    if let Some(t) = transform {
+        // A scale about a pivot contributes to the translation row too.
+        // Replay only at the scaling node, never per descendant or glyph.
+        let reference = if t.is_pure_translation() {
+            *t
+        } else {
+            if t.m[0][0] <= 0.0 || t.m[1][1] <= 0.0 || t.m[0][1] != 0.0 || t.m[1][0] != 0.0 {
+                return None;
+            }
+            state.text_reference()?
+        };
+        if !reference.is_pure_translation() {
+            return None;
+        }
+        x += reference.m[3][0];
+        y += reference.m[3][1];
+    }
+    let (px, py) = inherited.or_else(|| {
+        parent
+            .is_pure_translation()
+            .then_some((parent.m[3][0], parent.m[3][1]))
+    })?;
+    Some((x + px, y + py))
 }
 
 fn draw_view_inner(
@@ -1571,14 +1630,13 @@ fn draw_view_inner(
         }
         return;
     }
-    let local = if flatten_self {
-        place
+    let transform = if flatten_self {
+        None
     } else {
-        match state.transform() {
-            Some(t) => Mat4::mul(&t, &place),
-            None => place,
-        }
+        state.transform()
     };
+    cx.text_origin = text_origin(cx.text_origin, &state, &parent, &place, transform.as_ref());
+    let local = transform.map_or(place, |t| Mat4::mul(&t, &place));
     let world = Mat4::mul(&local, &parent);
     if !flatten_self && crate::decor::backface_away(&state, &world) {
         drop(state);
@@ -3842,6 +3900,7 @@ mod tests {
 
     mod capture;
     mod corners;
+    mod text_scale;
 
     thread_local! {
         /// How many views the passes on this thread drew ([`draw_content`]).
