@@ -2301,19 +2301,34 @@ impl Shares {
             BoxSizing::BorderBox => v,
             BoxSizing::ContentBox => v.maybe_add(insets),
         };
-        let across = |size: Size<Dimension>| if vertical { size.width } else { size.height };
         let pref = sized(along(s.size, vertical).maybe_resolve(None, none), pb);
         let min = sized(along(s.min_size, vertical).maybe_resolve(None, none), pb);
         let max = sized(along(s.max_size, vertical).maybe_resolve(None, none), pb);
+        // Across, as Taffy measures it: in the container's inner size where
+        // known, else the space, less its margins and within its own
+        // minimum and maximum.
+        let cross_min = sized(
+            along(s.min_size, !vertical).maybe_resolve(self.across, none),
+            cross_pb,
+        );
+        let cross_max = sized(
+            along(s.max_size, !vertical).maybe_resolve(self.across, none),
+            cross_pb,
+        );
         let cross_space = self
             .cross_space
-            .map_definite_value(|space| (space - cross_margins).max(0.0));
+            .map_definite_value(|space| (self.across.unwrap_or(space) - cross_margins).max(0.0))
+            .maybe_clamp(cross_min, cross_max);
         let stretched = is_stretch(
             s.align_self
                 .unwrap_or(view.node(self.node).style.align_items),
         );
-        let cross = sized(across(s.size).maybe_resolve(self.across, none), cross_pb)
-            .or_else(|| stretched.then(|| cross_space.into_option()).flatten());
+        let cross = sized(
+            along(s.size, !vertical).maybe_resolve(self.across, none),
+            cross_pb,
+        )
+        .maybe_clamp(cross_min, cross_max)
+        .or_else(|| stretched.then(|| cross_space.into_option()).flatten());
         let (known, parent, available) = if vertical {
             (
                 Size {

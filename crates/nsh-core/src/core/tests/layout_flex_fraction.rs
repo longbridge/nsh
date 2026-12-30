@@ -343,3 +343,111 @@ fn a_row_in_a_narrower_room_shrinks_as_unmarked() {
         assert_eq!(marked.0.size.width.0, width);
     }
 }
+
+/// A column (3) in a row (2) that does not stretch it, of two items (10,
+/// 11) sharing its height, each holding a wrapping row (20, 21) of two
+/// boxes 40 wide: the column's frame and its items'.
+fn lay_wrapping(
+    marked: bool,
+    column: Styles<'_>,
+    item: Styles<'_>,
+) -> (Bounds<Points>, Vec<Bounds<Points>>) {
+    let mut c = core();
+    let parent: Styles<'_> = &[
+        ("flexDirection", Str("row")),
+        ("alignItems", Str("flex-start")),
+    ];
+    let wrapping: Styles<'_> = &[("flexDirection", Str("row")), ("flexWrap", Str("wrap"))];
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(2, parent),
+        Op::Create {
+            id: 3,
+            tag: Tag::View,
+        },
+        style_op(3, column),
+    ];
+    if marked {
+        ops.push(Op::SetProp {
+            id: 3,
+            prop: Prop::IntrinsicFlexFraction(true),
+        });
+    }
+    for i in 0..2 {
+        let (it, row) = (10 + i, 20 + i);
+        ops.extend([
+            Op::Create {
+                id: it,
+                tag: Tag::View,
+            },
+            style_op(it, item),
+            Op::Create {
+                id: row,
+                tag: Tag::View,
+            },
+            style_op(row, wrapping),
+        ]);
+        for b in 0..2 {
+            let id = 30 + 2 * i + b;
+            ops.extend([
+                Op::Create { id, tag: Tag::View },
+                style_op(id, &[("width", Number(40.0)), ("height", Number(10.0))]),
+                Op::Insert {
+                    parent: row,
+                    child: id,
+                    before: None,
+                },
+            ]);
+        }
+        ops.extend([
+            Op::Insert {
+                parent: it,
+                child: row,
+                before: None,
+            },
+            Op::Insert {
+                parent: 3,
+                child: it,
+                before: None,
+            },
+        ]);
+    }
+    for (parent, child) in [(2, 3), (ROOT_ID, 2)] {
+        ops.push(Op::Insert {
+            parent,
+            child,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    let frame = |id| frame_of(&batch, id).unwrap_or_default();
+    (frame(3), vec![frame(10), frame(11)])
+}
+
+/// A column's items are measured at the width they are laid out at: the
+/// column's own, or their own maximum, or the column's maximum. Content
+/// that wraps there is as tall as unmarked.
+#[test]
+fn a_column_measures_its_items_at_their_width() {
+    let share: Styles<'_> = &[("flex", Number(1.0)), ("minHeight", Number(0.0))];
+    let capped: Styles<'_> = &[
+        ("flex", Number(1.0)),
+        ("minHeight", Number(0.0)),
+        ("maxWidth", Number(50.0)),
+    ];
+    for (column, item) in [
+        (&[("width", Number(50.0))][..], share),
+        (&[][..], capped),
+        (&[("maxWidth", Number(50.0))][..], share),
+    ] {
+        let marked = lay_wrapping(true, column, item);
+        assert_eq!(marked, lay_wrapping(false, column, item));
+        assert_eq!(marked.0.size.height.0, 40.0);
+        let heights: Vec<_> = marked.1.iter().map(|f| f.size.height.0).collect();
+        assert_eq!(heights, vec![20.0, 20.0]);
+    }
+}
