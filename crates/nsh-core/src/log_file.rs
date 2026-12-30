@@ -1,5 +1,5 @@
 //! The file the process's logger writes: the desktop release runners keep
-//! a rolling log in the app's data directory (`nsh_engine::logging`) and
+//! a rolling log in the app's log directory (`nsh_engine::logging`) and
 //! record its path here, where apps read it ([`crate::element::log_file`],
 //! TS `process.logFile`). A process has one logger (the `log` facade's), so
 //! it has at most one log file, shared by every engine it runs.

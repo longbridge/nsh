@@ -607,11 +607,7 @@ pub fn line_underlines(line: &CTLine) -> Vec<Option<RunUnderline>> {
             if thickness <= 0.0 {
                 thickness = underline_thickness(&font);
             }
-            let shift = attributes
-                .get(objc2_core_text::kCTBaselineOffsetAttributeName)
-                .and_then(|n| n.downcast::<objc2_core_foundation::CFNumber>().ok())
-                .and_then(|n| n.as_cgfloat())
-                .unwrap_or(0.0);
+            let shift = baseline_shift(attributes);
             let below = if offset.is_nan() {
                 underline_below(&font, thickness)
             } else {
@@ -1588,9 +1584,12 @@ pub unsafe fn truncated_line_growth(
     shown: &CTLine,
     cache: Option<&mut Option<Box<TruncationGrowthCache>>>,
 ) -> (CGFloat, CGFloat) {
-    // Most truncated lines keep only fonts the set line has.
+    // Most truncated lines keep only fonts the set line has. A line of a frame
+    // is as tall as the paragraph's `lineHeight`, so its runs tell too.
     // SAFETY: valid lines.
-    if !unsafe { reaches_past(shown, set) } {
+    if unsafe {
+        !reaches_past(shown, set) || !metrics_reach_past(line_bounds(shown), run_bounds(set))
+    } {
         return (0.0, 0.0);
     }
     // SAFETY: valid lines and source.
@@ -1755,6 +1754,48 @@ unsafe fn line_bounds(line: &CTLine) -> (CGFloat, CGFloat, CGFloat) {
     // SAFETY: valid line and out pointers.
     unsafe { line.typographic_bounds(&mut ascent, &mut descent, &mut leading) };
     (ascent, descent, leading)
+}
+
+/// How far a run with these attributes is raised above the baseline. A line's
+/// typographic bounds include it, a run's do not.
+fn baseline_shift(attributes: &CFDictionary<CFString, CFType>) -> CGFloat {
+    // SAFETY: an immutable CoreText key.
+    attributes
+        .get(unsafe { objc2_core_text::kCTBaselineOffsetAttributeName })
+        .and_then(|n| n.downcast::<objc2_core_foundation::CFNumber>().ok())
+        .and_then(|n| n.as_cgfloat())
+        .unwrap_or(0.0)
+}
+
+/// How far `line`'s runs reach above and below its baseline, and their largest
+/// leading: by their fonts' own metrics, also where a frame set `line` to a
+/// fixed `lineHeight`.
+///
+/// # Safety
+///
+/// `line` must be a valid CoreText line.
+unsafe fn run_bounds(line: &CTLine) -> (CGFloat, CGFloat, CGFloat) {
+    let mut largest: (CGFloat, CGFloat, CGFloat) = (0.0, 0.0, 0.0);
+    // SAFETY: the line's own run array (of CTRuns) and valid out pointers.
+    unsafe {
+        let runs = line.glyph_runs();
+        for i in 0..runs.count() {
+            let run = &*runs.value_at_index(i).cast::<CTRun>();
+            let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
+            let whole = CFRange {
+                location: 0,
+                length: 0,
+            };
+            run.typographic_bounds(whole, &mut ascent, &mut descent, &mut leading);
+            let shift = baseline_shift(run.attributes().cast_unchecked());
+            largest = (
+                largest.0.max(ascent + shift),
+                largest.1.max(descent - shift),
+                largest.2.max(leading),
+            );
+        }
+    }
+    largest
 }
 
 fn metrics_reach_past(
@@ -2012,6 +2053,17 @@ unsafe fn line_slot(source: &CFAttributedString, line: &CTLine) -> LineSlot {
     }
 }
 
+/// CoreText gets a fixed `lineHeight` this much smaller, and the rest of it as
+/// space below each line. A line that is exactly as tall by itself (the rounded
+/// ascent and descent of the system font at 16/18) it would leave its font's
+/// own metrics, whose descent can reach half a point below the line, and drop
+/// from the end of a box as tall as the lines. A hair less, and it fits every
+/// line to the height.
+///
+/// Without the space the hair would be room at the end of that box, where
+/// CoreText would break one more line, only to drop it.
+pub const LINE_HEIGHT_SLACK: CGFloat = 1e-7;
+
 /// Whether `line_height` equals `font`'s natural rounded integer height
 /// (`round(ascent) + round(descent)`). When `MinimumLineHeight` equals a
 /// font's natural rounded line height, CoreText skips expanding `CTLine`
@@ -2034,15 +2086,15 @@ pub fn is_near_natural_line_height(font: &CTFont, line_height: CGFloat) -> bool 
 /// When `max_line_height <= line_height`, every non-final line steps by exact
 /// `line_height`. When `max_line_height > line_height` (a tall inline
 /// attachment raised `MaximumLineHeight`), lines taller than `line_height`
-/// step by CoreText's quantized metrics rather than raw `ascent + descent +
-/// leading`, so each line's top is derived from CoreText's actual
-/// `origins_y` and typographic `bounds`.
+/// step by CoreText's quantized metrics rather than raw `ascent + descent`,
+/// so each line's top is derived from CoreText's actual `origins_y` and the
+/// lines' ascents and descents in `bounds`.
 pub fn fixed_line_tops(
     height: CGFloat,
     line_height: CGFloat,
     max_line_height: CGFloat,
     origins_y: &[CGFloat],
-    bounds: &[(CGFloat, CGFloat, CGFloat)],
+    bounds: &[(CGFloat, CGFloat)],
 ) -> Vec<CGFloat> {
     let n = origins_y.len().min(bounds.len());
     if n == 0 {
@@ -2056,8 +2108,8 @@ pub fn fixed_line_tops(
     let mut tops = vec![0.0; n];
     tops[0] = height;
     for i in 1..n {
-        let (an, dn, ln) = bounds[i];
-        if an + dn + ln >= line_height - 0.01 {
+        let (an, dn) = bounds[i];
+        if an + dn >= line_height - 0.01 {
             // Outside the natural-height fast path, CoreText places line `i`'s
             // baseline `round(an)` below its top edge.
             tops[i] = origins_y[i] + an.round();
@@ -2065,15 +2117,15 @@ pub fn fixed_line_tops(
             // Line `i` took the natural-height fast path (integer `line_height`
             // and integer placed ascent), so derive its top from line `i - 1`'s
             // baseline and CoreText's quantized (or clamped) descent.
-            let (ap, dp, lp) = bounds[i - 1];
+            let (ap, dp) = bounds[i - 1];
             let prev_top = tops[i - 1];
-            if ap + dp + lp < line_height - 0.01 {
+            if ap + dp < line_height - 0.01 {
                 tops[i] = prev_top - line_height;
             } else {
                 let up_prev = prev_top - origins_y[i - 1];
-                let down_q = (dp.round() + lp.round()).max(line_height - up_prev);
-                let down_c = (dp + lp).max(line_height - up_prev);
-                let down_prev = if ((ap + dp + lp) - max_line_height).abs() < 1e-2
+                let down_q = dp.round().max(line_height - up_prev);
+                let down_c = dp.max(line_height - up_prev);
+                let down_prev = if ((ap + dp) - max_line_height).abs() < 1e-2
                     && (ap - up_prev).abs() < 1e-2
                     && (down_c - down_q).abs() > 1e-3
                 {
@@ -2103,12 +2155,11 @@ pub fn fixed_line_tops(
 pub fn placed_line_ascent(
     ascent: CGFloat,
     descent: CGFloat,
-    leading: CGFloat,
     line_top: CGFloat,
     origin_y: CGFloat,
     line_height: CGFloat,
 ) -> CGFloat {
-    if ascent + descent + leading >= line_height - 0.01 {
+    if ascent + descent >= line_height - 0.01 {
         ascent.round()
     } else {
         (line_top - origin_y).max(ascent.round())
@@ -2174,10 +2225,55 @@ impl DeviceScale {
     }
 }
 
-/// A line's ascent, descent and leading (`CTLineGetTypographicBounds`).
-pub fn line_metrics(line: &CTLine) -> (CGFloat, CGFloat, CGFloat) {
+/// A line's ascent and descent (`CTLineGetTypographicBounds`).
+pub fn line_metrics(line: &CTLine) -> (CGFloat, CGFloat) {
     // SAFETY: a valid line.
-    unsafe { line_bounds(line) }
+    let (ascent, descent, _) = unsafe { line_bounds(line) };
+    (ascent, descent)
+}
+
+/// The box of a laid out line, as `TextEngine::lines` reports it.
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct LineExtent {
+    /// How far it reaches above its baseline.
+    pub ascent: CGFloat,
+    /// How far it reaches below its baseline.
+    pub descent: CGFloat,
+    /// The space below that which belongs to it: the font's line gap, unless
+    /// the line is of a fixed height.
+    pub leading: CGFloat,
+    pub width: CGFloat,
+}
+
+impl LineExtent {
+    /// The box of `line` under a fixed `line_height` (0 without one), with its
+    /// top `strut_ascent` above the baseline where the line was moved onto its
+    /// paragraph's strut.
+    pub fn of(line: &CTLine, strut_ascent: Option<CGFloat>, line_height: CGFloat) -> Self {
+        let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
+        // SAFETY: a valid line and out pointers.
+        let width = unsafe { line.typographic_bounds(&mut ascent, &mut descent, &mut leading) };
+        // CoreText reports the gap, which the paragraph style leaves out.
+        if line_height > 0.0 {
+            leading = 0.0;
+        }
+        if let Some(strut) = strut_ascent {
+            let total = (ascent + descent).max(line_height);
+            ascent = strut;
+            descent = (total - strut).max(0.0);
+        }
+        Self {
+            ascent,
+            descent,
+            leading,
+            width,
+        }
+    }
+
+    pub fn height(&self) -> CGFloat {
+        self.ascent + self.descent + self.leading
+    }
 }
 
 /// Height CoreText omitted from the last line of `frame` (laid out in a
@@ -2195,7 +2291,6 @@ unsafe fn last_line_height_deficit_in_frame(
     measured_height: CGFloat,
     line_height: CGFloat,
     max_line_height: CGFloat,
-    uniform_step: bool,
 ) -> CGFloat {
     // SAFETY: caller guarantees `frame` is a live `CTFrame`.
     unsafe {
@@ -2205,13 +2300,9 @@ unsafe fn last_line_height_deficit_in_frame(
             return 0.0;
         }
         let last = &*lines.value_at_index(count - 1).cast::<CTLine>();
-        let (mut last_a, mut last_d, mut last_l) = (0.0, 0.0, 0.0);
-        last.typographic_bounds(&mut last_a, &mut last_d, &mut last_l);
-        if last_a + last_d + last_l >= line_height - 0.01 {
+        let (last_a, last_d) = line_metrics(last);
+        if last_a + last_d >= line_height - 0.01 {
             return 0.0;
-        }
-        if uniform_step {
-            return (count as CGFloat * line_height - measured_height).max(0.0);
         }
         let mut origins = vec![CGPoint::new(0.0, 0.0); count as usize];
         if let Some(ptr) = NonNull::new(origins.as_mut_ptr()) {
@@ -2224,14 +2315,9 @@ unsafe fn last_line_height_deficit_in_frame(
             );
         }
         let origins_y: Vec<CGFloat> = origins.iter().map(|p| p.y).collect();
-        let mut bounds = Vec::with_capacity(count as usize);
-        for i in 0..count - 1 {
-            let line = &*lines.value_at_index(i).cast::<CTLine>();
-            let (mut a, mut d, mut l) = (0.0, 0.0, 0.0);
-            line.typographic_bounds(&mut a, &mut d, &mut l);
-            bounds.push((a, d, l));
-        }
-        bounds.push((last_a, last_d, last_l));
+        let bounds: Vec<_> = (0..count)
+            .map(|i| line_metrics(&*lines.value_at_index(i).cast::<CTLine>()))
+            .collect();
         let tops = fixed_line_tops(
             frame_height,
             line_height,
@@ -2249,8 +2335,7 @@ unsafe fn last_line_height_deficit_in_frame(
 /// with a smaller descent than the base font.
 ///
 /// When `measured_frame` is `Some((frame, frame_height))`, inspects that
-/// already-typeset `CTFrame` directly without building another frame (and in
-/// O(1) with no allocations when `max_line_height <= line_height`). Falls
+/// already-typeset `CTFrame` directly without building another frame. Falls
 /// back to building a `CTFrame` from `framesetter` only when no measuring
 /// frame was built (for example, `numberOfLines`-truncated text).
 ///
@@ -2274,13 +2359,6 @@ pub unsafe fn measure_last_line_deficit(
     if size.height < line_height {
         return line_height - size.height;
     }
-    let uniform_step = max_line_height <= line_height + 1e-4;
-    if uniform_step {
-        let nearest = (size.height / line_height).round() * line_height;
-        if (size.height - nearest).abs() < 1e-2 {
-            return 0.0;
-        }
-    }
     if let Some((frame, frame_height)) = measured_frame {
         // SAFETY: caller guarantees `frame` is a live `CTFrame` at `frame_height`.
         return unsafe {
@@ -2290,7 +2368,6 @@ pub unsafe fn measure_last_line_deficit(
                 size.height,
                 line_height,
                 max_line_height,
-                uniform_step,
             )
         };
     }
@@ -2317,7 +2394,6 @@ pub unsafe fn measure_last_line_deficit(
             size.height,
             line_height,
             max_line_height,
-            uniform_step,
         )
     }
 }
@@ -4094,6 +4170,60 @@ mod tests {
         }
     }
 
+    /// A raised word reaches less far below the baseline than its font, a
+    /// lowered one less far above: the end that a head ellipsis keeps can reach
+    /// further than the line it replaces.
+    #[test]
+    fn a_kept_end_reaches_past_a_shifted_start() {
+        use objc2_core_foundation::CFNumber;
+        use objc2_core_text::{CTLineTruncationType, kCTBaselineOffsetAttributeName};
+
+        let big = system_font_size_weight(40.0, 400);
+        let small = system_font_size_weight(17.0, 400);
+        for shift in [20.0, -30.0] {
+            let (attr, whole) = set_in("Shifted start, then a plain end", &small);
+            let start = CFRange {
+                location: 0,
+                length: 7,
+            };
+            let offset = CFNumber::new_cgfloat(shift);
+            // SAFETY: a valid attributed string, ranges and attributes.
+            unsafe {
+                let attributes: [(_, &CFType); 2] = [
+                    (kCTFontAttributeName, &big),
+                    (kCTBaselineOffsetAttributeName, &offset),
+                ];
+                for (key, value) in attributes {
+                    CFMutableAttributedString::set_attribute(
+                        Some(&attr),
+                        start,
+                        Some(key),
+                        Some(value),
+                    );
+                }
+                let source: &CFAttributedString = &attr;
+                let framesetter = CTFramesetter::with_attributed_string(source);
+                let typesetter = framesetter.typesetter();
+                let set = typesetter.line(start);
+                let token = ellipsis_token(source, whole.length - 1);
+                let shown = typesetter
+                    .line(whole)
+                    .truncated_line(100.0, CTLineTruncationType::Start, Some(&token))
+                    .expect("a truncated line");
+                let growth = truncated_line_growth(&framesetter, source, &set, &shown, None);
+                assert_eq!(
+                    growth,
+                    reference_truncated_line_growth(source, &set, &shown),
+                    "raised by {shift}"
+                );
+                assert!(
+                    growth.0.max(growth.1) > 3.0,
+                    "raised by {shift}: {growth:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn fixed_line_height_head_truncation_with_overflowing_start_does_not_grow() {
         use std::ffi::c_void;
@@ -4403,22 +4533,19 @@ mod tests {
     fn placed_line_ascent_distinguishes_expanded_and_natural_fast_path_lines() {
         // Expanded fixed-height line (small 12.6pt span inside 22.75pt line
         // height): CoreText reports quantized ascent 16.0, total 22.75.
-        assert_eq!(placed_line_ascent(16.0, 6.75, 0.0, 23.0, 7.0, 22.75), 16.0);
+        assert_eq!(placed_line_ascent(16.0, 6.75, 23.0, 7.0, 22.75), 16.0);
         // Natural-height fast path (pure CJK 13pt / 16pt): CoreText leaves
         // typographic bounds at PingFang's raw 11.18 + 1.82 = 13.0 while
         // placing the baseline 13.0pt below the line top (line_top 15 - oy 2).
-        assert_eq!(placed_line_ascent(11.18, 1.82, 0.0, 15.0, 2.0, 16.0), 13.0);
+        assert_eq!(placed_line_ascent(11.18, 1.82, 15.0, 2.0, 16.0), 13.0);
         // Natural-height fast path (22pt / 26pt ASCII: raw 21.27 + 4.64 = 25.91):
         // quantized ascent uses round(21.27) = 21.0, matching line_top - oy.
-        assert_eq!(placed_line_ascent(21.27, 4.64, 0.0, 26.0, 5.0, 26.0), 21.0);
+        assert_eq!(placed_line_ascent(21.27, 4.64, 26.0, 5.0, 26.0), 21.0);
         // Unexpanded taller font (e.g. PingFang 13.78 + 4.42 = 18.20 in 18pt,
         // or 30pt span 29.004 + 6.328 in 26pt): CoreText places the baseline
         // round(ascent) below the line top.
-        assert_eq!(placed_line_ascent(13.78, 4.42, 0.0, 19.0, 5.0, 18.0), 14.0);
-        assert_eq!(
-            placed_line_ascent(29.004, 6.328, 0.0, 61.0, 32.0, 26.0),
-            29.0
-        );
+        assert_eq!(placed_line_ascent(13.78, 4.42, 19.0, 5.0, 18.0), 14.0);
+        assert_eq!(placed_line_ascent(29.004, 6.328, 61.0, 32.0, 26.0), 29.0);
     }
 
     #[test]
@@ -4430,12 +4557,7 @@ mod tests {
                 16.0,
                 16.0,
                 &[50.0, 34.0, 18.0, 2.0],
-                &[
-                    (12.57, 2.74, 0.0),
-                    (12.57, 2.74, 0.0),
-                    (12.57, 2.74, 0.0),
-                    (11.18, 1.82, 0.0),
-                ],
+                &[(12.57, 2.74), (12.57, 2.74), (12.57, 2.74), (11.18, 1.82),],
             ),
             vec![63.0, 47.0, 31.0, 15.0]
         );
@@ -4447,7 +4569,7 @@ mod tests {
                 16.0,
                 20.5,
                 &[20.0, 3.0],
-                &[(16.4, 4.1, 0.0), (12.57, 2.74, 0.0)],
+                &[(16.4, 4.1), (12.57, 2.74)],
             ),
             vec![36.0, 16.0]
         );
@@ -4459,7 +4581,7 @@ mod tests {
                 26.0,
                 36.0,
                 &[31.0, 4.0],
-                &[(29.004, 6.328, 0.0), (18.919, 3.081, 0.0)],
+                &[(29.004, 6.328), (18.919, 3.081)],
             ),
             vec![60.0, 25.0]
         );
@@ -4470,7 +4592,7 @@ mod tests {
             26.0,
             30.2,
             &[31.0, 4.8],
-            &[(25.0, 5.2, 0.0), (21.27, 4.64, 0.0)],
+            &[(25.0, 5.2), (21.27, 4.64)],
         );
         assert!((clamped_tops[1] - 25.8).abs() < 1e-6, "{clamped_tops:?}");
     }
