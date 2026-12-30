@@ -63,16 +63,18 @@ use crate::{
     ContextMenuEvent, EventKind, EventPayload, MouseEvent, NodeId, PayloadValue, PointerType, Prop,
     ROOT_ID, TabAfter, Tag, TextEngine, TouchEvent, TouchPhase,
     element::{
-        HintReason,
+        HintReason, Signal,
         task::{Action, Task, act_after},
+        untracked,
+        watch::shown_bit,
     },
     geometry::{Bounds, Point, Points, Size, point, px, rect},
     keymap::{Key as KeyName, KeyBinding, Keystroke, Modifiers, When},
     mount::MountItem,
     ops::{Op, OverlayProp},
     overlay::{
-        HINT_DELAY, HINT_ENDLESS, HINT_GRACE_PERIOD, OverlayAnchor, OverlayConfig, Placed,
-        Placement, TooltipContent, inset, place, place_fitted, place_fitted_on, place_on,
+        AnchorWidth, HINT_DELAY, HINT_ENDLESS, HINT_GRACE_PERIOD, OverlayAnchor, OverlayConfig,
+        Placed, Placement, TooltipContent, inset, place, place_fitted, place_fitted_on, place_on,
     },
     props::PointerEvents,
 };
@@ -217,6 +219,9 @@ pub(super) struct OverlayState {
     /// Internal (`OverlayProp::EscapeOnly`): its `onCancel` hears Escape,
     /// not the back button.
     pub(super) escape_only: bool,
+    /// Internal (`OverlayProp::SizedAnchor`): hears the scale its anchor
+    /// shows at ([`Core::sync_anchor_scales`]).
+    pub(super) anchor_width: Option<Signal<AnchorWidth>>,
     /// Its `margin` was set: it keeps that from the edges, else the app's
     /// overlay margin ([`Core::set_snap_to_window_margin`]).
     pub(super) margin_set: bool,
@@ -404,6 +409,7 @@ impl<M: TextEngine> Core<M> {
                 pass_secondary_press: false,
                 closing: false,
                 escape_only: false,
+                anchor_width: None,
                 margin_set: false,
                 hinted: false,
                 waiting: None,
@@ -878,6 +884,7 @@ impl<M: TextEngine> Core<M> {
             }
         }
         if let Some((old_anchor, new_anchor, trigger)) = anchor_change {
+            self.anchor_scale_changed(key);
             if let Some(id) = old_anchor
                 && Some(id) != trigger
             {
@@ -1279,6 +1286,7 @@ impl<M: TextEngine> Core<M> {
                 (false, false) => {}
             }
             self.dirty_overlay_watch();
+            self.anchor_scale_changed(key);
             let state = self.overlay_mut(key).expect("overlay");
             state.host = target_id;
             state.placed = None;
@@ -3896,6 +3904,71 @@ impl<M: TextEngine> Core<M> {
             self.overlay(key).is_some_and(|s| s.host == Some(root))
                 && self.resolved_anchor(key) != OverlayAnchor::None
         })
+    }
+
+    /// The scale the anchor of overlay `key` shows at may not be the one it
+    /// was told ([`OverlayState::anchor_width`]): it is told at the end of the
+    /// round.
+    pub(super) fn anchor_scale_changed(&mut self, key: Key) {
+        if self.overlay(key).is_some_and(|s| s.anchor_width.is_some()) {
+            let mut watches = self.components.executor.watches.borrow_mut();
+            // Until the first zoom each scale is 1, which it starts from.
+            if watches.scales.zoomed {
+                watches.shown_dirty |= shown_bit::SCALE;
+            }
+        }
+    }
+
+    /// The scale each shown overlay is to be told its anchor shows at, and
+    /// the anchor. None of an anchor that is gone: it keeps the last.
+    fn anchor_scales(&self) -> impl Iterator<Item = (Signal<AnchorWidth>, Key)> + '_ {
+        let shown = self.overlay_state.shown_overlays.iter();
+        shown.filter_map(|&key| {
+            let state = self.overlay(key)?;
+            let OverlayAnchor::Node(anchor) = state.config.anchor else {
+                return None;
+            };
+            Some((state.anchor_width?, self.key(anchor).ok()?))
+        })
+    }
+
+    /// Tells the shown overlays that follow their anchor's width of another
+    /// scale; whether one was told. Only in a round that may change one: they
+    /// are few, and are found among those shown rather than listed. Out of
+    /// line: most commits have none.
+    #[inline(never)]
+    pub(super) fn sync_anchor_scales(&mut self) -> bool {
+        let seen: Vec<_> = self.anchor_scales().collect();
+        // All first: a note makes the page origins below stale.
+        for &(_, anchor) in &seen {
+            self.note_scale_watched(anchor);
+        }
+        let _entered = self.components.runtime.enter();
+        let mut told = false;
+        for (width, anchor) in seen {
+            let scale = self.shown_scale(anchor);
+            if let Some(known) = untracked(|| width.try_get())
+                && known.scale != scale
+            {
+                told |= width.try_set(AnchorWidth { scale, ..known });
+            }
+        }
+        told
+    }
+
+    /// Each shown overlay with nothing to be told knows its anchor's scale.
+    #[cfg(test)]
+    pub(super) fn check_anchor_scales(&self) {
+        let _entered = self.components.runtime.enter();
+        for (width, anchor) in self.anchor_scales() {
+            if let Some(known) = untracked(|| width.try_get()) {
+                assert_eq!(
+                    known.scale,
+                    self.shown_scale(anchor),
+                    "an anchor's scale changed unmarked"
+                );
+            }
+        }
     }
 
     /// Places the shown overlays with an anchor again, at the end of the

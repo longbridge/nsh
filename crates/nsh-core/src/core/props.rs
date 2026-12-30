@@ -2613,6 +2613,17 @@ impl<M: TextEngine> Core<M> {
                 }
                 return Ok(());
             }
+            Prop::Overlay(crate::OverlayProp::SizedAnchor(anchor)) => {
+                if let Some(state) = self.overlay_mut(key) {
+                    state.anchor_width = Some(anchor.width);
+                }
+                let node = (anchor.node).map_or(
+                    crate::overlay::OverlayAnchor::None,
+                    crate::overlay::OverlayAnchor::Node,
+                );
+                self.set_overlay_config(key, |c| c.anchor = node);
+                return Ok(());
+            }
             Prop::Overlay(crate::OverlayProp::DragPreview(mark)) => {
                 self.set_drag_preview_mark(key, mark);
                 return Ok(());
@@ -2654,6 +2665,7 @@ impl<M: TextEngine> Core<M> {
                     | OverlayProp::PassSecondaryPress(_)
                     | OverlayProp::Closing(_)
                     | OverlayProp::EscapeOnly(_)
+                    | OverlayProp::SizedAnchor(_)
                     | OverlayProp::DragPreview(_) => {
                         unreachable!()
                     }

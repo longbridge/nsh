@@ -23,7 +23,7 @@
 
 use std::{rc::Rc, time::Duration};
 
-use nsh_core::{element::Style, prelude::*};
+use nsh_core::{element::Style, overlay::AnchorWidth, prelude::*};
 
 use crate::{MenuPresentation, roving::leave_bar};
 
@@ -955,28 +955,15 @@ fn dropdown_is_sheet(presentation: MenuPresentation) -> bool {
     }
 }
 
-/// How wide a dropdown's trigger shows, for what goes at least as wide. In
-/// one signal: what the popup asks for is worked out again as it moves.
+/// How wide a dropdown's trigger shows, for what goes at least as wide: laid
+/// out as the component says, at the zoom the core says while the popup is
+/// there ([`nsh_core::element::Overlay::sized_anchor`]).
 #[derive(Clone, Copy)]
-pub(crate) struct TriggerWidth(Signal<Trigger>);
-
-#[derive(Clone, Copy, PartialEq)]
-struct Trigger {
-    /// As it is laid out.
-    laid: Option<Points>,
-    /// The zoom it shows at, as of the last popup.
-    scale: f32,
-}
-
-impl Trigger {
-    fn shown(self) -> Option<Points> {
-        self.laid.map(|width| width * self.scale)
-    }
-}
+pub(crate) struct TriggerWidth(Signal<AnchorWidth>);
 
 impl TriggerWidth {
     pub(crate) fn new() -> Self {
-        Self(signal(Trigger {
+        Self(signal(AnchorWidth {
             laid: None,
             scale: 1.0,
         }))
@@ -985,7 +972,7 @@ impl TriggerWidth {
     /// The trigger is laid out this wide.
     pub(crate) fn laid_out(self, width: Points) {
         let laid = Some(width);
-        self.0.set(Trigger {
+        self.0.set(AnchorWidth {
             laid,
             ..self.0.get_untracked()
         });
@@ -997,26 +984,16 @@ impl TriggerWidth {
 
     /// As it shows; `None` before it is laid out.
     pub(crate) fn shown(self) -> Option<Points> {
-        self.0.get().shown()
+        Self::as_shown(self.0.get())
     }
 
     /// [`Self::shown`], subscribing nothing.
     pub(crate) fn shown_untracked(self) -> Option<Points> {
-        self.0.get_untracked().shown()
+        Self::as_shown(self.0.get_untracked())
     }
 
-    /// Follows the zoom `trigger` shows at until the current owner is
-    /// disposed; `then` hears how wide it shows at each other one. For what a
-    /// dropdown's popup holds: a sheet is as wide as the window.
-    pub(crate) fn follow_zoom(self, trigger: &ElementRef, then: impl Fn(Points) + 'static) {
-        trigger.watch_shown_scale(self.0.get_untracked().scale, move |scale| {
-            let trigger = Trigger {
-                scale,
-                ..self.0.get_untracked()
-            };
-            self.0.set(trigger);
-            then(trigger.shown().unwrap_or_default());
-        });
+    fn as_shown(trigger: AnchorWidth) -> Option<Points> {
+        trigger.laid.map(|width| width * trigger.scale)
     }
 }
 
@@ -1026,8 +1003,7 @@ impl TriggerWidth {
 /// and as wide as its content needs up to the room on its side, unless the
 /// app's popup style sets its width; or a sheet at the bottom over a
 /// backdrop, as the frame's `presentation` has it ([`dropdown_is_sheet`]).
-/// It holds what `content` makes (`true` in a sheet), which follows the zoom
-/// in a popup ([`TriggerWidth::follow_zoom`]). The popup comes in
+/// It holds what `content` makes (`true` in a sheet). The popup comes in
 /// and goes with the app's transitions between its look and its states' looks
 /// ([`PopupPresence`]), the sheet with its motion.
 ///
@@ -1251,7 +1227,7 @@ fn presented(
             // The trigger itself: in a TSX app the app's element, whose
             // box is what shows (not the slot's view, which a column
             // stretches).
-            .anchor(&anchor)
+            .sized_anchor(&anchor, width.0)
             .placement(frame.placement)
             .align(frame.align)
             .offset(frame.offset)

@@ -38,10 +38,14 @@ struct TriggerProps {
 }
 
 /// A trigger 160 points wide in a scroll view (`id:page`) at (0, 0), its
-/// popup open until `id:toggle` closes it, and opens it again.
+/// popup open until `id:toggle` closes it, and opens it again. `id:100`,
+/// `id:160` and `id:240` make it as wide, `id:border` gives the list a border
+/// 8 points wide or takes it away.
 #[component]
 fn Zoomed(props: TriggerProps) -> impl IntoElement {
     let shown = signal(true);
+    let wide = signal(px(160.0));
+    let border = signal(false);
     let (least, padding) = (props.least, props.padding);
     let style = move |s: StyleRefinement| {
         let s = s.p(px(padding));
@@ -50,20 +54,27 @@ fn Zoomed(props: TriggerProps) -> impl IntoElement {
             None => s,
         }
     };
-    let trigger = || view().w(px(160.0)).h(px(24.0));
+    let class = move || {
+        border
+            .get()
+            .then(|| nsh_core::element::SharedString::from("border-8"))
+    };
+    let trigger = || view().w(move || wide.get()).h(px(24.0));
     let field: AnyElement = match ALL[props.which as usize] {
         Which::Select => select()
             .items(|| vec![SelectItem::new("a", "A"), SelectItem::new("b", "B")])
             .cover(false)
             .open(move || Some(shown.get()))
+            .popup_class(class)
             .popup_style(style)
             .trigger(trigger())
             .into_element(),
         Which::Combobox => combobox()
             .items(|| vec![SelectItem::new("a", "A"), SelectItem::new("b", "B")])
             .open(move || Some(shown.get()))
+            .popup_class(class)
             .popup_style(style)
-            .w(px(160.0))
+            .w(move || wide.get())
             .h(px(24.0))
             .into_element(),
         Which::DatePicker => date_picker()
@@ -83,6 +94,18 @@ fn Zoomed(props: TriggerProps) -> impl IntoElement {
                 .h(px(20.0))
                 .on_press(move || shown.update(|shown| *shown = !*shown)),
         )
+        .child(
+            view()
+                .test_id("border")
+                .h(px(20.0))
+                .on_press(move || border.update(|border| *border = !*border)),
+        )
+        .children([100u16, 160, 240].map(|w| {
+            view()
+                .test_id(&w.to_string())
+                .h(px(20.0))
+                .on_press(move || wide.set(px(f32::from(w))))
+        }))
 }
 
 fn start<C>(root: C) -> Headless
@@ -267,6 +290,69 @@ fn a_padded_list_is_as_wide_as_its_trigger_shows() {
         }
     }
     no_warning();
+}
+
+/// A popup that stays open follows its trigger's width as it shows, narrower
+/// and wider, before a zoom, in it and after it, also where the app's minimum
+/// is smaller.
+#[test]
+fn an_open_popup_follows_its_triggers_width_through_zooms() {
+    for which in ALL {
+        for (least, padding) in [(None, 0.0), (Some(60.0), 12.0)] {
+            // Only a list makes up for a smaller minimum by what is in it.
+            if which == Which::DatePicker && least.is_some() {
+                continue;
+            }
+            let mut app = open_padded(which, least, padding);
+            zoom(&mut app, 0.01);
+            let own = popup_width(&app);
+            let mut app = open_padded(which, least, padding);
+            for (at, scale) in [1.0, 2.0, 1.0, 0.5, 2.0].into_iter().enumerate() {
+                if at > 0 {
+                    zoom(&mut app, scale);
+                }
+                for wide in [100.0, 240.0, 100.0, 160.0] {
+                    resize(&mut app, wide);
+                    assert_eq!(
+                        popup_width(&app),
+                        (wide * scale).max(own),
+                        "{which:?} min {least:?}, {wide} wide at {scale} ({at})"
+                    );
+                }
+            }
+        }
+    }
+    no_warning();
+}
+
+/// A popup as wide as its trigger stays so when the app gives it a border and
+/// takes it away.
+#[test]
+fn a_popup_as_wide_as_its_trigger_stays_so_with_a_border() {
+    for which in [Which::Select, Which::Combobox] {
+        let mut app = open_padded(which, Some(60.0), 12.0);
+        for scale in [1.0, 2.0] {
+            zoom(&mut app, scale);
+            for border in ["none", "one", "none again"] {
+                assert_eq!(
+                    popup_width(&app),
+                    160.0 * scale,
+                    "{which:?} at {scale}, {border}"
+                );
+                if border != "none again" {
+                    app.press("id:border").unwrap();
+                    app.idle(Duration::from_millis(50)).unwrap();
+                }
+            }
+        }
+    }
+    no_warning();
+}
+
+/// Has the trigger laid out this wide.
+fn resize(app: &mut Headless, wide: f32) {
+    app.press(&format!("id:{wide}")).unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
 }
 
 /// An editor at (20, 20) of the scroll view, scrolled down; `id:read` shows

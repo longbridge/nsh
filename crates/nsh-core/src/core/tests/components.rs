@@ -5203,6 +5203,7 @@ fn a_scale_watch_hears_a_move_with_what_happens_to_where_it_was() {
     const THERE: NodeId = 9_003;
     const INNER: NodeId = 9_004;
     const LOOSE: NodeId = 9_005;
+    const SIZED: NodeId = 9_006;
     type Act = fn(&mut Core<FakeEngine>, NodeId, NodeId, NodeId);
     let acts: [(&str, Act, &[f32], bool); 16] = [
         (
@@ -5361,13 +5362,101 @@ fn a_scale_watch_hears_a_move_with_what_happens_to_where_it_was() {
         core.set_zoom(first, 2.0);
         core.set_zoom(second, 3.0);
         core.set_zoom(INNER, 2.0);
+        // An overlay beside the pages, with the pane as the anchor it sizes by.
+        let width = {
+            let _entered = core.components.runtime.enter();
+            signal(crate::overlay::AnchorWidth {
+                laid: None,
+                scale: 1.0,
+            })
+        };
+        let anchor = crate::overlay::SizedAnchor {
+            node: Some(pane),
+            width,
+        };
+        apply(
+            &mut core,
+            vec![
+                create(SIZED, Tag::Overlay),
+                overlay_prop(SIZED, crate::OverlayProp::SizedAnchor(anchor)),
+            ],
+        );
+        put(&mut core, SIZED, Some(ROOT_ID));
+        let scale = |core: &Core<FakeEngine>| {
+            let _entered = core.components.runtime.enter();
+            width.get_untracked().scale
+        };
         assert_eq!(heard(&mut core), [2.0], "{what}");
+        assert_eq!(scale(&core), 2.0, "{what}");
         act(&mut core, first, second, pane);
         core.settle_scale_moved();
         assert_eq!(scale_target(&core, 0).scale_marked(), look, "{what}");
         assert_eq!(heard(&mut core), told, "{what}");
+        assert_eq!(
+            scale(&core),
+            told.last().copied().unwrap_or(2.0),
+            "the sized overlay: {what}"
+        );
         assert!(core.commit().is_none(), "settles in one batch: {what}");
     }
+}
+
+/// An overlay that sizes by its anchor is told its scale with no watch on it:
+/// as it comes to show, against another anchor, and as that moves.
+#[test]
+fn a_sized_overlay_knows_the_scale_its_anchor_shows_at() {
+    const HERE: NodeId = 9_000;
+    const THERE: NodeId = 9_001;
+    const HOLDER: NodeId = 9_002;
+    const SIZED: NodeId = 9_003;
+    let (mut core, [[first, ..], [second, ..]]) = two_pages();
+    let width = {
+        let _entered = core.components.runtime.enter();
+        signal(crate::overlay::AnchorWidth {
+            laid: None,
+            scale: 1.0,
+        })
+    };
+    let anchored = |node| {
+        let anchor = crate::overlay::SizedAnchor {
+            node: Some(node),
+            width,
+        };
+        overlay_prop(SIZED, crate::OverlayProp::SizedAnchor(anchor))
+    };
+    let settled = |core: &mut Core<FakeEngine>| {
+        let _ = core.commit();
+        let _entered = core.components.runtime.enter();
+        width.get_untracked().scale
+    };
+    core.set_zoom(first, 2.0);
+    core.set_zoom(second, 3.0);
+    let create = |id, tag| Op::Create { id, tag };
+    apply(
+        &mut core,
+        vec![
+            create(HERE, Tag::View),
+            create(THERE, Tag::View),
+            create(HOLDER, Tag::View),
+            create(SIZED, Tag::Overlay),
+            anchored(HERE),
+        ],
+    );
+    put(&mut core, HERE, Some(first));
+    put(&mut core, THERE, Some(second));
+    put(&mut core, SIZED, Some(HOLDER));
+    assert_eq!(settled(&mut core), 1.0, "not shown yet");
+    put(&mut core, HOLDER, Some(ROOT_ID));
+    assert_eq!(settled(&mut core), 2.0, "shown");
+    apply(&mut core, vec![anchored(THERE)]);
+    assert_eq!(settled(&mut core), 3.0, "against another");
+    put(&mut core, THERE, Some(first));
+    assert_eq!(settled(&mut core), 2.0, "which moved");
+    core.set_zoom(first, 4.0);
+    assert_eq!(settled(&mut core), 4.0, "zoomed");
+    put(&mut core, THERE, None);
+    apply(&mut core, vec![Op::Release { id: THERE }]);
+    assert_eq!(settled(&mut core), 4.0, "gone");
 }
 
 #[test]

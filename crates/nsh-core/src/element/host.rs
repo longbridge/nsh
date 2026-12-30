@@ -27,7 +27,7 @@ use crate::{
     },
     geometry::{Bounds, Corners, Percentage, Point, Radians, ScaledPixels},
     js::host::HostProps,
-    overlay::{Align, OverlayAnchor, Placement},
+    overlay::{Align, AnchorWidth, OverlayAnchor, Placement, SizedAnchor},
     style::SvgPaint,
 };
 
@@ -1431,6 +1431,25 @@ impl Overlay {
                 None => OverlayAnchor::None,
             },
             |a| Prop::Overlay(OverlayProp::Anchor(a)),
+        )
+    }
+
+    /// Internal (components): [`Self::anchor`], and keeps the scale in
+    /// `width` the one that element shows at, as the zoom of the scroll views
+    /// around it changes and as it moves, in the batch that changes it.
+    #[doc(hidden)]
+    pub fn sized_anchor(
+        self,
+        anchor: &super::ElementRef,
+        width: super::Signal<AnchorWidth>,
+    ) -> Self {
+        let anchor = *anchor;
+        self.bind_prop(
+            move || SizedAnchor {
+                node: anchor.node(),
+                width,
+            },
+            |a| Prop::Overlay(OverlayProp::SizedAnchor(a)),
         )
     }
 

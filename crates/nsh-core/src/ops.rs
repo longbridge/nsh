@@ -3099,6 +3099,12 @@ pub enum OverlayProp {
     #[doc(hidden)]
     #[prop(reset = OverlayProp::EscapeOnly(false))]
     EscapeOnly(bool),
+    /// Internal (components): [`Self::Anchor`] a view that is told how wide it
+    /// shows ([`crate::overlay::SizedAnchor`]), for a popup at least as wide as
+    /// its trigger.
+    #[doc(hidden)]
+    #[prop(reset = OverlayProp::Anchor(OverlayAnchor::None))]
+    SizedAnchor(crate::overlay::SizedAnchor),
     /// It holds the drag preview of the view it is in (Rust's
     /// `drag_preview`): hidden until that view is dragged, then shown at
     /// the pointer (internal, `core/drag.rs`).

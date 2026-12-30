@@ -1270,16 +1270,15 @@ pub(crate) fn present(
         parts.cover,
         frame,
         presence,
-        Rc::new(move |sheet| content(lb, anchor, width, sheet, parts, hooks.clone())),
+        Rc::new(move |sheet| content(lb, width, sheet, parts, hooks.clone())),
     )
 }
 
 /// What the popup or sheet holds: the app's header, the search field, the
 /// rows, the `empty` slot while no item shows, and the footer. `width` is
-/// that of the trigger, `anchor`.
+/// the trigger's.
 fn content(
     lb: Listbox,
-    anchor: ElementRef,
     width: TriggerWidth,
     sheet: bool,
     parts: Parts,
@@ -1393,7 +1392,7 @@ fn content(
         move || field.is_some() && lb.searchable.get() && crate::terminal::is_terminal(),
         crate::terminal::rule_line,
     );
-    let sizer = fitted.then(|| sizer(lb, anchor, width, inside, parts));
+    let sizer = fitted.then(|| sizer(lb, width, inside, parts));
     let mut content = vec![
         parts.header.place(move |h| match fitted {
             true => h
@@ -1509,25 +1508,15 @@ impl Inside {
 /// It is at least as wide as the trigger (`width`) too. The popup has that
 /// as its minimum already, unless the app's style sets another (`min-w-32`,
 /// meant as one more floor): then this makes up for it, inside the popup's
-/// padding and border, and again for each zoom the trigger (`anchor`) shows
-/// at. `inside` is told how wide the popup's inside is.
+/// padding and border, and again for each zoom the trigger shows at.
+/// `inside` is told how wide the popup's inside is.
 fn sizer(
     lb: Listbox,
-    anchor: ElementRef,
     width: TriggerWidth,
     inside: Signal<Option<Inside>>,
     parts: Parts,
 ) -> AnyElement {
     let floor = signal(Points::ZERO);
-    // A zoom lays nothing out where the app set the popup's minimum. With a
-    // floor the popup is as wide because of it, so its width does not tell.
-    width.follow_zoom(&anchor, move |trigger| {
-        if let Some(inside) = inside.get_untracked()
-            && (floor.get_untracked() > Points::ZERO || inside.is_narrower(trigger))
-        {
-            floor.set((trigger - inside.around).max(Points::ZERO));
-        }
-    });
     let entry = computed(move || {
         lb.items.with(|items| {
             let at = widest(items.iter().map(|i| &*i.title).enumerate())?;
@@ -1562,11 +1551,23 @@ fn sizer(
             };
             inside.set(Some(laid));
             let trigger = width.shown_untracked().unwrap_or_default();
-            if laid.is_narrower(trigger) {
+            // With a floor, also for another padding or border.
+            if floor.get_untracked() > Points::ZERO || laid.is_narrower(trigger) {
                 floor.set(trigger - laid.around);
             }
         })
-        .child(view().w(move || Length::from(floor.get())))
+        .child(view().w(move || {
+            let (floor, trigger) = (floor.get(), width.shown().unwrap_or_default());
+            // A zoom lays nothing out where the app set the popup's minimum.
+            // With a floor the popup is as wide because of it, so its width
+            // does not tell.
+            Length::from(match inside.get_untracked() {
+                Some(inside) if floor > Points::ZERO || inside.is_narrower(trigger) => {
+                    (trigger - inside.around).max(Points::ZERO)
+                }
+                _ => Points::ZERO,
+            })
+        }))
         .child(
             view()
                 .flex_shrink(0.0)

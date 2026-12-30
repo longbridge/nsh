@@ -79,14 +79,20 @@ impl<M: TextEngine> Core<M> {
         let dirty = std::mem::take(&mut watches.borrow_mut().shown_dirty);
         if dirty == 0 {
             #[cfg(test)]
-            self.check_scales_not_marked();
+            {
+                self.check_scales_not_marked();
+                self.check_anchor_scales();
+            }
             return false;
         }
         let directed = dirty & shown_bit::DIRECTION != 0 && self.sync_direction_watches();
         // Until something is zoomed each scale is 1, which every watch knows.
         let scaled = dirty & shown_bit::SCALE != 0
             && self.components.executor.watches.borrow().scales.zoomed
-            && self.sync_scale_watches();
+            && {
+                let watched = self.sync_scale_watches();
+                self.sync_anchor_scales() || watched
+            };
         directed || scaled
     }
 

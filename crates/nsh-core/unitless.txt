@@ -255,6 +255,7 @@ ops::TouchPoint::push_coalesced(pressure)                        # a pressure, 0
 ops::TouchPoint::push_coalesced(tilt_x)                          # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
 ops::TouchPoint::push_coalesced(tilt_y)                          # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
 ops::TouchPoint::push_coalesced(timestamp)                       # time
+overlay::AnchorWidth.scale                                       # a zoom scale factor
 platform::Environment.font_scale                                 # a font scale factor
 platform::Environment.keyboard_duration                          # time
 platform::Environment.pixel_ratio                                # device pixels per point
