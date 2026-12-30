@@ -368,6 +368,8 @@ A list [reuses its rows](./lists.md#how-recycling-works), and a reused row keeps
 
 `ScrollEvent` carries the offset (`offset`, a `Point`; the same in Rust), the content's size, zoomed (`contentSize`, a `Size`; `content_size`), the viewport (`size`) and `zoomScale` (`zoom_scale`). The other events carry the offset: `{ offset }` with a `Point` in TSX, a `Point<Points>` in Rust.
 
+Offsets count from the start of the content. With a `contentInset` before it, a view at its start is at minus that inset, and `scrollTo` there takes the same number.
+
 ```tsx tabs
 const atBottom = signal(false);
 
@@ -700,7 +702,7 @@ with the layout of the update it goes out with. `vertical` places the view along
 default for `horizontal`), which leaves a view in full view, or one covering the viewport, where it is and otherwise
 brings the edge it is past to that edge of the viewport (a view longer than the viewport: its other edge to the
 viewport's other edge). For `"nearest"` the viewport is what the scroll view's `contentInset` leaves of it, so the view
-shows clear of bars that float there (not on Android and the web). `"start"` and `"end"` are physical: top and bottom
+shows clear of bars that float there (not on the web). `"start"` and `"end"` are physical: top and bottom
 along vertical scroll views, left and right along horizontal ones, in left-to-right and right-to-left layouts alike. Each scroll view starts from where the scrolls
 sent to it before put it, reported or not, and stops at its content's ends, past them by its `contentInset`. The view
 is placed from the layout, as `measure()` places it, so transforms (animations included) are not taken into account,
