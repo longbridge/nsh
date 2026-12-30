@@ -4982,8 +4982,31 @@ mod tests {
             ..Page::default()
         };
         let (first, last) = (Some(145.0), Some(495.0));
-        assert_eq!(press_snapping(None, page(390.0, 0.0)), (first, 1));
-        assert_eq!(press_snapping(None, page(740.0, 780.0)), (last, 1));
+        for (page, pressed) in [(page(390.0, 0.0), first), (page(740.0, 780.0), last)] {
+            let start = Instant::now();
+            assert_eq!(press_snapping(None, page), (pressed, 1));
+            // No longer than the page takes: not all the time it may take.
+            assert!(start.elapsed() < SETTLE, "{:?}", start.elapsed());
+        }
+    }
+
+    #[test]
+    fn a_scroll_is_not_waited_for_while_the_clock_is_held() {
+        // Its page turns only once the test moves the clock.
+        let model = page_model();
+        model.clock_held.store(true, Ordering::Release);
+        let page = Page {
+            target: 390.0,
+            mouse: true,
+            ends_after: Some(Duration::from_millis(1)),
+            endless: true,
+            short: Some(390.0),
+            ..Page::default()
+        };
+        let agent = Agent::new(model, Box::new(page));
+        let start = Instant::now();
+        agent.stopped(4, Some(2)).unwrap();
+        assert!(start.elapsed() < SETTLE, "{:?}", start.elapsed());
     }
 
     #[test]

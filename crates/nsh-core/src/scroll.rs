@@ -4747,6 +4747,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_glide_is_in_motion_until_it_stops() {
+        let host = TestHost::new(scroll_state((300.0, 5000.0), false));
+        wheel_begin(&host);
+        wheel(&host, pt(0.0, 60.0));
+        wheel_end(&host, 0.0, 1000.0);
+        let gliding = || matches!(host.state.borrow().live.phase, Phase::Glide { .. });
+        let moving = || host.state.borrow().in_motion();
+        assert!(gliding() && moving());
+        let mut now = 0.0;
+        while gliding() {
+            assert!(moving());
+            now += 16.0;
+            assert!(now < 60_000.0);
+            frame(&host, now);
+        }
+        assert!(!moving());
+    }
+
     /// A finger's, the thumb's or a touchpad's drag that something else ends
     /// is told, once: letting go afterwards adds nothing.
     #[test]
