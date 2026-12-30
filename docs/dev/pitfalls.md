@@ -947,6 +947,12 @@ Things that were found the hard way. Read the section of the area you change bef
   frame though its cards only move, so a box of a card's size is drawn into a picture of its own once
   (`Backdrop.drawKept`), and that picture into each recording, until an invalidation in the box reaches the box
   around it (`Box.onDescendantInvalidated`); a box out of the blur's reach is neither drawn nor looked into (#8020).
+  A card that blurs its own content moves with what is behind it, so its recording stays as it is while only the page
+  scrolls (`Backdrop.carrier`, #9269): everything behind the view has to be in the scroll view's content, over one
+  opaque color (or in an opaque box that covers the view), which is looked at again on every frame, and a change in that
+  content that may show in the view, on screen or not, records anew. Such a recording holds all of the view, also what is
+  off screen, so what a picture cannot draw is looked for there too (`Backdrop.whole`). Over a gradient or an image that
+  does not scroll, what is behind the card does change, and it records on every frame as before.
   A view of no size reports no invalidation, so a view hidden in an empty box, or the box moving, is told by hand
   (`Box.changedEmpty`), and only boxes that show where they are laid out are left out (`Backdrop.placesAsLaidOut`:
   a skew and a shared element's scale are not in `getMatrix()`).
