@@ -1829,15 +1829,6 @@ pub(crate) fn enter(surface: &Surface, id: NodeId) -> Option<InputRoot<'_>> {
     Some(InputRoot { surface, outer })
 }
 
-/// [`enter`] for window `id`, the main one too: the input then goes to
-/// its views wherever it went before. `None` when the window is gone.
-pub(crate) fn enter_any(surface: &Surface, id: NodeId) -> Option<InputRoot<'_>> {
-    if id == ROOT_ID {
-        return Some(enter_main(surface));
-    }
-    enter(surface, id)
-}
-
 /// A synchronous message to the main HWND can interrupt an app window.
 /// Clear its input root for the duration of the main window's handling.
 pub(crate) fn enter_main(surface: &Surface) -> InputRoot<'_> {

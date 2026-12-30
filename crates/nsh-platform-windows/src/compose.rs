@@ -61,7 +61,6 @@ use windows::{
         Foundation::HWND,
         Graphics::{
             Direct2D::{Common::D2D_RECT_F, ID2D1Bitmap1},
-            Direct3D11::ID3D11Resource,
             DirectComposition::{
                 DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionRectangleClip,
                 IDCompositionTarget, IDCompositionVisual, IDCompositionVisual2,
@@ -187,31 +186,6 @@ struct Layer {
     /// verifying re-allocation without depending on COM heap address reuse.
     #[cfg(test)]
     swap_allocs: u64,
-}
-
-impl Layer {
-    /// Moves what was just drawn into a swap chain and a visual that are in
-    /// no tree; the ones it had stay as they were presented last.
-    fn detach(&mut self, gfx: &Gfx, device: &IDCompositionDesktopDevice) -> Result<()> {
-        let Some(old) = &self.swap else {
-            return Ok(());
-        };
-        let swap = composition_swap_chain(gfx, self.size, DXGI_SWAP_CHAIN_FLAG(0))?;
-        // SAFETY: COM calls on live objects of this thread; both back
-        // buffers have the same size and format, and the drawing into the
-        // old one ended (`EndDraw`).
-        unsafe {
-            let drawn: ID3D11Resource = old.GetBuffer(0)?;
-            let copy: ID3D11Resource = swap.GetBuffer(0)?;
-            gfx.d3d.GetImmediateContext()?.CopyResource(&copy, &drawn);
-            let visual: IDCompositionVisual2 = device.CreateVisual()?;
-            visual.SetContent(&swap)?;
-            self.visual = visual;
-        }
-        self.swap = Some(swap);
-        self.target = None;
-        Ok(())
-    }
 }
 
 impl Composition {
@@ -389,44 +363,13 @@ impl Composition {
     }
 
     /// Shows what was drawn into the first `used` layers.
-    ///
-    /// With one web view more or less, what is above it was drawn into
-    /// another layer than before, and swap chains do not present with the
-    /// tree's `Commit`: for a frame it would be in both layers, or in
-    /// none. The layers in the tree then keep what they show, and what was
-    /// drawn goes on screen in visuals of its own, all at once, with
-    /// [`Self::arrange`]. The first layer takes it from the window's own
-    /// swap chain, which presents after it: it goes in here.
-    pub(crate) fn present(&self, gfx: &Gfx, used: usize) -> Result<()> {
-        let mut layers = self.layers.borrow_mut();
-        let mut order = self.order.borrow_mut();
-        let shown = layers
-            .iter()
-            .take_while(|l| order.iter().any(|v| v.as_raw() == l.visual.as_raw()))
-            .count();
-        for (index, layer) in layers.iter_mut().take(used).enumerate() {
-            if shown != used && index < shown {
-                layer.detach(gfx, &self.device)?;
-            }
+    pub(crate) fn present(&self, used: usize) -> Result<()> {
+        for layer in self.layers.borrow().iter().take(used) {
             if let Some(swap) = &layer.swap {
                 // Not synchronized: the window's own swap chain paces the
                 // frames of all of them (`gfx::SwapChain::ready`).
                 // SAFETY: a COM call on a live swap chain.
                 unsafe { swap.Present(0, DXGI_PRESENT(0)).ok()? };
-            }
-        }
-        if shown == 0 && used > 0 {
-            let base = self.base.borrow();
-            for layer in layers.iter().take(used) {
-                let below = order.last().or(base.as_ref()).map(|v| &**v);
-                // SAFETY: a plain call on the live tree, on its thread.
-                unsafe { self.root.AddVisual(&layer.visual, true, below)? };
-                order.push(layer.visual.clone());
-            }
-            // SAFETY: as above; it waits for one composition.
-            unsafe {
-                self.device.Commit()?;
-                self.device.WaitForCommitCompletion()?;
             }
         }
         Ok(())

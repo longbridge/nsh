@@ -2687,7 +2687,7 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
     match drawn {
         Ok(drawn) => {
             if let Some(c) = &composition
-                && let Err(err) = c.present(&gfx, drawn.layers.len())
+                && let Err(err) = c.present(drawn.layers.len())
             {
                 log::warn!("present failed: {err}");
                 drop(swap);
@@ -3232,7 +3232,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
     match drawn {
         Ok(drawn) => {
             if let Some(c) = composition
-                && let Err(err) = c.present(&gfx, drawn.layers.len())
+                && let Err(err) = c.present(drawn.layers.len())
             {
                 log::warn!("present failed: {err}");
                 if is_device_lost(&err) {
