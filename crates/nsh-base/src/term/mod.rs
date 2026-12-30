@@ -895,8 +895,11 @@ fn cursor_view(
     let blink_on = signal(true);
     effect(move || {
         untracked(|| blink_on.set(true));
-        if !focused.get() || !props.cursor_blink.get() || reduce_motion() || cursor.get().is_none()
-        {
+        let Some(cur) = cursor.get() else {
+            return;
+        };
+        let blink = cur.blink.unwrap_or_else(|| props.cursor_blink.get());
+        if !focused.get() || !blink || reduce_motion() {
             return;
         }
         input_rev.get();
