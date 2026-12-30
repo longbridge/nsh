@@ -20,6 +20,11 @@ public final class FocusableTest {
         check("a disabled view is never a stop", !Focusable.stop(1, true, false));
         check("a disabled pressable is not a stop", !Focusable.stop(-1, true, false));
 
+        check("ref.focus() gives a web view's page the keyboard without focusable", Focusable.page(-1, true));
+        check("and with it", Focusable.page(1, true));
+        check("focusable false keeps the keyboard out of the page", !Focusable.page(0, true));
+        check("a disabled web view's page does not take it", !Focusable.page(1, false) && !Focusable.page(-1, false));
+
         // Only an explicit focusable is focusable in touch mode; a default
         // pressable keeps a hardware/Tab focus stop without opting in.
         check("an explicit focusable opts into touch-mode focus", Focusable.touch(1));
