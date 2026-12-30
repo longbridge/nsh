@@ -1626,7 +1626,7 @@ fn draw_view_inner(
         &place,
         transform.as_ref(),
     );
-    let local = transform.map_or(place, |t| t.placed(&place));
+    let local = transform.map_or(place, |t| Mat4::mul(&t, &place));
     let world = Mat4::mul(&local, &parent);
     if !flatten_self && crate::decor::backface_away(&state, &world) {
         drop(state);
@@ -2124,7 +2124,11 @@ pub(super) fn draw_content_inner(
         cx.realize();
     }
     if paint_own {
-        cx.set_transform(world);
+        // `realize` and a hosted item leave another one. Otherwise it is
+        // still set, and setting it again costs all the same.
+        if above || !natives.is_empty() {
+            cx.set_transform(world);
+        }
         crate::scroll::draw_indicator(cx, view, &state);
     }
     if clip {
@@ -9912,6 +9916,75 @@ mod tests {
         );
         assert_eq!(clip.radii, [12.0; 4]);
         assert_eq!(at.radii, [0.0; 4]);
+    }
+
+    /// A border around a composed item is drawn on the layer above the item,
+    /// where its view is and not at the window's corner.
+    #[test]
+    fn a_border_above_a_composed_item_stays_on_its_view() {
+        struct Item;
+        impl Hosted for Item {
+            fn draw(&self, _cx: &mut DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+        }
+
+        let Ok(gfx) = gfx::get() else { return };
+        let app = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (200, 120),
+                transparent: true,
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let composition = app.surface().base.borrow().clone().unwrap();
+        let size = (200, 120);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 120.0);
+        let panel = view(
+            Some(&surface.root),
+            2,
+            ViewKind::View,
+            rect(100.0, 50.0, 60.0, 40.0),
+        );
+        panel.state_mut().style.borders.widths = Edges::all(Points(4.0));
+        panel.state_mut().style.borders.colors = [Color::rgba(255, 0, 0, 255); 4];
+        let host = view(
+            Some(&panel),
+            3,
+            ViewKind::Native,
+            rect(10.0, 10.0, 20.0, 20.0),
+        );
+        host.state_mut().natives.push(crate::view::Native {
+            item: Rc::new(Item),
+            rect: rect(0.0, 0.0, 20.0, 20.0),
+        });
+
+        let back = target(&gfx, size);
+        let drawn = draw_into(
+            &surface,
+            &gfx,
+            &back,
+            1.0,
+            false,
+            Some(&composition),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(drawn.layers.len(), 1);
+        let layer = composition.layer_target(&gfx, 0, size, 1.0).unwrap();
+        let pixels = read(&gfx, &layer, size);
+        let red = |x: usize, y: usize| pixels[(y * 200 + x) * 4 + 2];
+        assert_eq!((red(102, 70), red(2, 20)), (255, 0));
+        app.stop();
+        // SAFETY: the test's own window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 
     /// An embedded item under a scaled ancestor lays out at the scaled

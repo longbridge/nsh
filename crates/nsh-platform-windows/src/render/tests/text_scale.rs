@@ -185,7 +185,6 @@ fn text_scale_reference_preserves_placement_and_translation() {
         card.state_mut().anim_scaling = true;
         let state = card.state();
         let t = state.transform().unwrap();
-        assert_eq!(t.placed(&place), Mat4::mul(&t, &place));
         let world = t.then(&place).then(&parent);
         let origin = text_reference(None, &state, &parent, &place, Some(&t));
         let at = |scale, origin| Upright { scale, origin };
