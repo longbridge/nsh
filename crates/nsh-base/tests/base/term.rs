@@ -307,6 +307,18 @@ fn the_insert_key_reaches_the_program() {
 }
 
 #[test]
+fn a_function_key_with_a_modifier_reaches_the_program() {
+    let mut app = start_options();
+    app.press("id:open").unwrap();
+    app.press("id:focus").unwrap();
+    app.wait_for("text:focused").unwrap();
+    app.press_key("shift+f4").unwrap();
+    app.wait_for("text:Sent [<ESC>[1;2S]").unwrap();
+    app.press_key("ctrl+f5").unwrap();
+    app.wait_for("text:Sent [<ESC>[1;2S<ESC>[15;5~]").unwrap();
+}
+
+#[test]
 fn read_only_cancels_focus_blocks_input_and_keeps_replies_and_selectable_history() {
     let mut app = start_options();
     app.press("id:focus").unwrap();
