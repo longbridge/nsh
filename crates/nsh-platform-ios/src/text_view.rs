@@ -796,18 +796,15 @@ impl TextView {
         // picture keeps the text, and the layer has only what is under it: a
         // layer's picture has 4 bytes a pixel, where the view's of a text in
         // one gray has 1.
+        let scale = self.contentScaleFactor();
         let under = {
             let layout = self.ivars().layout.borrow();
             layout.as_ref().map_or(0.0, |(layout, content)| {
                 layout
                     .downcast::<CoreTextLayout>()
-                    .filter(|l| l.ink_bottom > 0.0)
-                    .map_or(0.0, |l| content.origin.y.0 as CGFloat + l.ink_bottom)
+                    .map_or(0.0, |l| l.drawn_bottom(content.origin.y.0.into(), scale))
             })
         };
-        // To the device pixel its last row of ink is in.
-        let scale = self.contentScaleFactor();
-        let under = (under * scale - 1e-3).ceil() / scale;
         let strip = under - size.height;
         let tall = strip * scale > 0.5;
         let drawn = match reach.filter(|(w, _)| w.ceil() > size.width) {

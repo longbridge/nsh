@@ -384,7 +384,7 @@ pub struct Prepared {
     /// `lineHeight` (`ink::FixedLine::reach_past`; 0: none passes its line). A
     /// line's own typographic bounds do not say: CoreText fits them to the
     /// height.
-    reach: nsh_platform_apple::ink::Reach,
+    reach: CGFloat,
     /// Attachments: placeholder offset (UTF-16) and how far its top is
     /// above the baseline (`TextAttachment::ascent`).
     attachments: Vec<(CFIndex, CGFloat)>,
@@ -775,6 +775,9 @@ pub(crate) struct CoreTextLayout {
     /// a `lineHeight` too short for their font. Its view draws them there
     /// ([`crate::text_view::TextView`]'s overflow layer).
     pub(crate) ink_bottom: CGFloat,
+    /// Its glyphs were looked at: [`Self::ink_bottom`] has them, not only the
+    /// underlines.
+    glyphs_read: bool,
     /// Top left of each attachment's placeholder (y down), if shown.
     attachments: Vec<Option<(f32, f32)>>,
 }
@@ -785,6 +788,23 @@ pub(crate) struct CoreTextLayout {
 unsafe impl Send for CoreTextLayout {}
 // SAFETY: see `Send`.
 unsafe impl Sync for CoreTextLayout {}
+
+impl CoreTextLayout {
+    /// How far below the top of its view it draws, with its box `top` under that:
+    /// to the device pixel (`scale` per point) that its last row of ink is in, or to
+    /// the whole point if its glyphs were taken to stay inside, not looked at.
+    pub(crate) fn drawn_bottom(&self, top: CGFloat, scale: CGFloat) -> CGFloat {
+        if self.ink_bottom <= 0.0 {
+            return 0.0;
+        }
+        let bottom = top + self.ink_bottom;
+        if self.glyphs_read {
+            (bottom * scale - 1e-3).ceil() / scale
+        } else {
+            bottom.ceil()
+        }
+    }
+}
 
 /// [`TextEngine`] backed by CoreText.
 #[derive(Default)]
@@ -1717,7 +1737,7 @@ fn prepare_options(
         let reach = line.reach_past(text, &engine.fonts.inks, font);
         (Some(up), shift, near, reach)
     } else {
-        (None, 0.0, false, Default::default())
+        (None, 0.0, false, 0.0)
     };
     Prepared {
         framesetter,
@@ -2138,11 +2158,10 @@ impl TextEngine for CoreTextEngine {
         // glyphs stay inside needs no overflow layer, whatever its fonts'
         // descents.
         let mut ink_bottom = underline_bottom;
-        if prepared.reach.past > 0.0 {
+        if prepared.reach > 0.0 {
             let over = nsh_platform_apple::ink::ink_overhang(
                 lines.iter().map(|line| (&*line.line, line.origin.y)),
                 prepared.reach,
-                &prepared.string,
                 prepared.line_height,
                 height,
                 self.scale.get(),
@@ -2155,6 +2174,7 @@ impl TextEngine for CoreTextEngine {
         TextLayout(std::sync::Arc::new(CoreTextLayout {
             strikethrough,
             ink_bottom,
+            glyphs_read: prepared.reach > 0.0,
             lines,
             height,
             line_height: prepared.line_height,
@@ -3061,7 +3081,9 @@ mod first_baseline {
             .map_or(0, |y| y + 1 - bottom);
         // As `TextView`'s overflow layer rounds it.
         let over = (laid.ink_bottom - h).max(0.0);
-        let room = (over * scale - 1e-3).ceil().max(0.0) as usize;
+        let room = ((laid.drawn_bottom(0.0, scale) - h) * scale)
+            .round()
+            .max(0.0) as usize;
         (ink, room, over)
     }
 
@@ -3192,7 +3214,7 @@ mod first_baseline {
             bool,
             Option<&'static str>,
         );
-        let cases: [Case; 10] = [
+        let cases: [Case; 11] = [
             // Lines of a fractional height.
             (vec![one("1234 Total", 11.0)], 8.5, None, 2.0, true, None),
             // A baseline shifted between two pixels.
@@ -3270,6 +3292,15 @@ mod first_baseline {
                 true,
                 None,
             ),
+            // The blurred edge of an emoji's picture.
+            (
+                vec![one("한국어", 24.0), one("😀🎉", 24.0)],
+                16.75,
+                Some(114.0),
+                1.0,
+                true,
+                None,
+            ),
             // A line without the deeper font of the first.
             (
                 vec![
@@ -3290,6 +3321,10 @@ mod first_baseline {
             let (ink, room, _) = under(&text, width, scale, up);
             assert!(ink <= room, "{spans:?} in {line_height}: {ink} of {room}");
         }
+        // The ellipsis of a cut text that has nothing else to draw.
+        let blank = [("\n", 39.0, false, 0.0), ("\n", 25.5, false, -1.5)];
+        let (ink, room, _) = under(&tight(&blank, 32.25, 1), Some(113.0), 3.0, true);
+        assert!(ink <= room, "an ellipsis: {ink} of {room}");
     }
 
     /// An underline and the glyphs around it both get their room: the box
@@ -3306,6 +3341,48 @@ mod first_baseline {
         assert!(glyphs > 0 && line > glyphs, "{glyphs} and {line}");
         assert_eq!(room("gjpqy", Some(9.0)), line);
         assert!(room("gjpqy", Some(0.0)) >= glyphs);
+    }
+
+    /// Under a text whose glyphs were not looked at, an underline has its layer end
+    /// at a whole point; under one whose were, at a device pixel.
+    #[test]
+    fn an_underline_alone_has_room_to_the_whole_point() {
+        let mut between = 0;
+        for scale in [1.0, 2.0, 3.0] {
+            let engine = CoreTextEngine::on_screen(DeviceScale::new(scale));
+            for size in [13.0, 16.0, 17.0] {
+                for offset in [6.0, 7.3, 8.6] {
+                    let bottom = |content: &str, line_height: f32, top: CGFloat| {
+                        let mut text = tight(&[(content, size, false, 0.0)], line_height, 0);
+                        text.spans[0].style.decoration.underline = true;
+                        text.spans[0].style.underline_offset = Some(Points(offset));
+                        let prepared = engine.prepare(&text);
+                        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+                        let laid = layout.downcast::<CoreTextLayout>().expect("CoreText");
+                        let bottom = top + laid.ink_bottom;
+                        (laid.glyphs_read, bottom, laid.drawn_bottom(top, scale))
+                    };
+                    for top in [0.0, 1.0 / scale] {
+                        for (content, line_height) in [
+                            ("Home", size),
+                            ("设置中心", (size * 1.6).ceil()),
+                            ("gjpqy", 0.0),
+                        ] {
+                            let (read, bottom, drawn) = bottom(content, line_height, top);
+                            let of = format!("{content} {size}, {offset}, {scale}x: {bottom}");
+                            assert!(!read && bottom > 0.0, "{of}");
+                            assert_eq!(drawn, bottom.ceil(), "{of}");
+                            let pixel = (bottom * scale - 1e-3).ceil() / scale;
+                            between += usize::from(pixel < drawn);
+                        }
+                        let (read, bottom, drawn) = bottom("gjpqy", size, top);
+                        assert!(read && drawn >= bottom - 1e-3, "{drawn} of {bottom}");
+                        assert!(drawn - bottom < 1.0 / scale, "{drawn} of {bottom}");
+                    }
+                }
+            }
+        }
+        assert!(between > 0, "every underline ends at a whole point");
     }
 
     /// Random texts, sizes, line heights and widths: no pixel is drawn under

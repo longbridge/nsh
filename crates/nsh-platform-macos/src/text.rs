@@ -522,7 +522,7 @@ pub(super) struct CorePrepared {
     /// The furthest its glyphs can reach below a baseline, when that may pass
     /// a line of its fixed `lineHeight` (`ink::FixedLine::reach_past`; 0: they stay
     /// inside).
-    reach: nsh_platform_apple::ink::Reach,
+    reach: CGFloat,
 }
 
 #[derive(Default)]
@@ -635,9 +635,7 @@ pub(crate) struct CoreTextLayout {
 /// first sized, from the lines that layer draws.
 struct Overhang {
     /// [`CorePrepared::reach`].
-    reach: nsh_platform_apple::ink::Reach,
-    /// The text, whose lines hold it too.
-    string: CFRetained<CFMutableAttributedString>,
+    reach: CGFloat,
     /// Device pixels per point of the screen it is laid out for.
     scale: CGFloat,
     inks: std::sync::Arc<nsh_platform_apple::ink::InkDescents>,
@@ -661,7 +659,6 @@ impl CoreTextLayout {
             nsh_platform_apple::ink::ink_overhang(
                 self.lines.iter().map(|l| (&*l.line, l.origin.y)),
                 overhang.reach,
-                &overhang.string,
                 self.line_height,
                 self.height,
                 overhang.scale,
@@ -2049,7 +2046,7 @@ fn prepare_core(
         let reach = line.reach_past(text, &engine.fonts.inks, font);
         (Some(up), shift, near, reach)
     } else {
-        (None, 0.0, false, Default::default())
+        (None, 0.0, false, 0.0)
     };
     CorePrepared {
         framesetter,
@@ -2400,9 +2397,8 @@ impl TextEngine for CoreTextEngine {
             tight,
             ascii: None,
             underline_reach: core.underline_reach,
-            overhang: (core.reach.past > 0.0).then(|| Overhang {
+            overhang: (core.reach > 0.0).then(|| Overhang {
                 reach: core.reach,
-                string: core.string.clone(),
                 scale: self.scale.get(),
                 inks: self.fonts.inks.clone(),
                 found: std::sync::OnceLock::new(),
@@ -6682,7 +6678,7 @@ mod tests {
             bool,
             Option<&'static str>,
         );
-        let cases: [Case; 9] = [
+        let cases: [Case; 10] = [
             // Lines of a fractional height.
             (vec![one("1234 Total", 11.0)], 8.5, None, 2.0, true, None),
             // A baseline shifted between two pixels.
@@ -6751,6 +6747,15 @@ mod tests {
                 true,
                 None,
             ),
+            // The blurred edge of an emoji's picture.
+            (
+                vec![one("한국어", 24.0), one("😀🎉", 24.0)],
+                16.75,
+                Some(114.0),
+                1.0,
+                true,
+                None,
+            ),
             // A line without the deeper font of the first.
             (
                 vec![
@@ -6772,6 +6777,10 @@ mod tests {
             assert!(ink <= room, "{spans:?} in {line_height}: {ink} of {room}");
             assert!(ink > 0, "{spans:?} in {line_height}: under the box");
         }
+        // The ellipsis of a cut text that has nothing else to draw.
+        let blank = [("\n", 39.0, false, 0.0), ("\n", 25.5, false, -1.5)];
+        let (ink, room, _) = under(&tight(&blank, 32.25, 1), Some(113.0), 3.0, true);
+        assert!(ink > 0 && ink <= room, "an ellipsis: {ink} of {room}");
     }
 
     /// An underline and the glyphs around it both get their room: the box
@@ -6807,47 +6816,43 @@ mod tests {
                 (24.0, 32.0),
                 (30.0, 36.0),
             ] {
-                let text = tight(
-                    &[("Sign in, 1,234 gjpqy", size, false, 0.0)],
-                    line_height,
-                    0,
-                );
-                let prepared = engine.prepare(&text);
-                assert_eq!(
-                    prepared.as_core().reach.past,
-                    0.0,
-                    "{size}/{line_height} at {scale}x"
-                );
-                let layout = engine.layout(&prepared, engine.measure(&prepared, None));
-                let laid = layout
-                    .downcast::<super::CoreTextLayout>()
-                    .expect("CoreText");
-                assert!(
-                    laid.laid.get().is_none(),
-                    "{size}/{line_height}: laid out early"
-                );
+                for content in ["Sign in, 1,234 gjpqy", "今日，大盘 1,234"] {
+                    let of = format!("{content} at {size}/{line_height}, {scale}x");
+                    // Chinese gets a margin that lines this tight have no room for.
+                    if line_height < size * 1.3 && !content.is_ascii() {
+                        continue;
+                    }
+                    let text = tight(&[(content, size, false, 0.0)], line_height, 0);
+                    let prepared = engine.prepare(&text);
+                    assert_eq!(prepared.as_core().reach, 0.0, "{of}");
+                    let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+                    let laid = layout
+                        .downcast::<super::CoreTextLayout>()
+                        .expect("CoreText");
+                    assert!(laid.laid.get().is_none(), "{of}: laid out early");
+                }
             }
         }
     }
 
-    /// A tight text costs what it did: one whose glyphs stay inside is known
-    /// to before it is typeset, and none is laid out for its room until
-    /// something shows it, whatever sizes its view gets.
+    /// A tight ASCII text whose glyphs stay inside is known to before it is
+    /// typeset, and no text is laid out for its room until something shows it,
+    /// whatever sizes its view gets.
     #[test]
     fn a_tight_text_is_laid_out_only_once_shown() {
         let engine =
             CoreTextEngine::on_screen(nsh_platform_apple::core_text::DeviceScale::new(2.0));
-        for (content, may_pass) in [
-            ("1234 Total", false),
-            ("设置中心", false),
-            ("Home 设置", false),
-            ("Sign in", true),
-            ("设置，", true),
+        for (content, may_pass, passes) in [
+            ("1234 Total", false, false),
+            ("设置中心", true, false),
+            ("Home 设置", true, false),
+            ("Sign in", true, true),
+            ("设置，", true, true),
         ] {
             for size in [16.0, 32.0] {
                 let of = format!("{content} at {size}");
                 let prepared = engine.prepare(&tight(&[(content, size, false, 0.0)], size, 0));
-                assert_eq!(prepared.as_core().reach.past > 0.0, may_pass, "{of}");
+                assert_eq!(prepared.as_core().reach > 0.0, may_pass, "{of}");
                 let layout = engine.layout(&prepared, engine.measure(&prepared, None));
                 let laid = layout
                     .downcast::<super::CoreTextLayout>()
@@ -6855,7 +6860,7 @@ mod tests {
                 assert_eq!(super::overflow_below_drawn(&layout), 0.0, "{of}");
                 assert!(laid.laid.get().is_none(), "{of}: laid out unseen");
                 let below = super::overflow_below(&layout);
-                assert_eq!(below > 0.0, may_pass, "{of}");
+                assert_eq!(below > 0.0, passes, "{of}");
                 assert_eq!(laid.laid.get().is_some(), may_pass, "{of}");
                 assert_eq!(super::overflow_below_drawn(&layout), below, "{of}");
             }
