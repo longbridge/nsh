@@ -51,6 +51,14 @@ export default function BaseEditorEdits() {
           search.set({ query: "x*$", regex: true });
         }}
       />
+      <View
+        testID="transpose"
+        style={{ height: 20 }}
+        onPress={() => {
+          editor.setSelections([caret(1, 1), caret(1, 2)]);
+          editor.run("transposeCharacters");
+        }}
+      />
       <View testID="suffix" style={{ height: 20 }} onPress={() => editor.replace("!")} />
     </View>
   );

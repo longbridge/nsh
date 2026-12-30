@@ -974,7 +974,8 @@ let editor!: EditorRef;
 | `sortLinesAscending`, `sortLinesDescending` | Sort the selected lines (every line with only a caret). |
 | `transformToUppercase`, `transformToLowercase`, `transformToTitleCase` | Change the case of the selections (a caret: its word). |
 | `trimTrailingWhitespace` | Remove the whitespace at the end of every line. |
-| `moveLinesUp`, `moveLinesDown`, `duplicateLinesUp`, `duplicateLinesDown`, `joinLines`, `transposeCharacters` | Rearrange. |
+| `moveLinesUp`, `moveLinesDown`, `duplicateLinesUp`, `duplicateLinesDown`, `joinLines` | Rearrange lines. |
+| `transposeCharacters` | Swap the characters around each caret, or the last two at a line end. The editor works from left to right and swaps each character at most once. |
 | `undo`, `redo` | Undo and redo. |
 | `fold`, `unfold`, `foldAll`, `unfoldAll` | Fold at the caret's line, or everything. |
 | `foldRecursive`, `unfoldRecursive` | Fold the caret's fold and every fold inside it, or unfold them. |
