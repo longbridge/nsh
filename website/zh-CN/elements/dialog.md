@@ -383,7 +383,7 @@ when(open, move || {
 ## 平台说明
 
 - iOS 和 Mac Catalyst：`presentation` 决定形式。`fullScreen` 以透明背景覆盖整个屏幕；`pageSheet` 和 `formSheet` 是带系统背景的系统 sheet，下滑时跟随手指（`closeOnSwipe`）。sheet 停在它的 `detents` 上，设了 `grabber` 时带系统抓手；自定义高度需要 iOS 16，iOS 15 上取 medium 和 large 中较近的一档。
-- Android：dialog 铺满窗口，显示应用的弹出层和背景层。返回键首先交给最上层的 dialog，然后才是导航栈和 `BackHandler` 监听器。
+- Android：dialog 铺满窗口，显示应用的弹出层和背景层。返回键首先交给最上层的 dialog，然后才是导航栈和 `BackHandler` 监听器。dialog 里打开着菜单或弹出框时，先关掉它们。
 - 桌面平台（macOS、Windows、Linux、GPUI）和 Web：dialog 是覆盖整个窗口的透明层，显示应用的弹出层和背景层。Escape 是一次关闭尝试。
 - `detents`、`detent`、`defaultDetent`、`grabber`、`largestUndimmedDetent` 和 `onDetentChange` 属于 iOS：Android、桌面平台和 Web 没有系统 sheet，会忽略它们（请用 [`Sheet`](./sheet.md)）。
 - `supportedOrientations` 属于 iOS，`statusBarTranslucent` 属于 Android。设置 `statusBarTranslucent` 之前，Android dialog 的内容从状态栏下方开始。
