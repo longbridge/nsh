@@ -6662,11 +6662,10 @@ impl<M: TextEngine> State<M> {
                 apply += apply_start.elapsed();
             }
             if let Some(batch) = self.core.commit() {
-                if !self.screen.insets.is_empty() || !self.screen.title_bars.is_empty() {
+                if !self.screen.insets.is_empty() {
                     for item in &batch.items {
                         if let nsh_core::MountItem::Delete { id } = item {
                             self.screen.insets.retain(|r| r.0 != *id);
-                            self.screen.title_bars.retain(|r| r.0 != *id);
                         }
                     }
                 }
@@ -7122,6 +7121,13 @@ fn reapply_insets<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, 
 /// Re-delivers the title bar area each window of the app's own last
 /// reported, converted to the new UI scale `scale`.
 fn reapply_title_bars<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, scale: f32) {
+    // The windows closed since go here, not with each commit's deletions: a
+    // scale change is rare.
+    let core = &state.core;
+    state
+        .screen
+        .title_bars
+        .retain(|&(id, _)| core.window_open(id));
     for &(id, raw) in &state.screen.title_bars {
         let area = raw.map(|e| *e / scale);
         let event = nsh_core::desktop::WindowEvent::TitleBar(area);

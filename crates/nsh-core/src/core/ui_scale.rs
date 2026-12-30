@@ -23,7 +23,7 @@ use super::{Core, Kind};
 use crate::{
     animation::{self, AnimationOp, AnimationProp, MathOp, Operand},
     canvas::{CanvasOp, Drawing, Num},
-    desktop::{DesktopCommand, TitleBarOptions, WindowEvent, WindowRequest},
+    desktop::{DesktopCommand, TitleBarOptions, WindowEvent},
     effects::{BoxShadow, Effects, Filter, Gradient, GradientKind, GradientSize},
     geometry::{AbsoluteLength, Bounds, DefiniteLength, Edges, Points},
     mount::{InputConfig, MountItem, ScreenConfig, ScrollBehavior},
@@ -479,9 +479,10 @@ fn command(command: &mut Command, s: f32) {
 }
 
 /// Converts what a window command measures of the surface: a popup menu's
-/// anchor, the bar the app draws in place of the title bar, the content a
-/// window fits. The window's own frame (its bounds, its smallest and
-/// largest size) is in the screen's points, as the displays are.
+/// anchor, the bar the app draws in place of the title bar. The window's
+/// own frame (its bounds, its smallest and largest size, the size it fits
+/// to its content, [`Core::fit_window`]) is in the screen's points, as the
+/// displays are.
 pub(super) fn desktop_command(command: &mut DesktopCommand, s: f32) {
     let bar = |bar: &mut Option<TitleBarOptions>| {
         if let Some(bar) = bar {
@@ -493,16 +494,6 @@ pub(super) fn desktop_command(command: &mut DesktopCommand, s: f32) {
         DesktopCommand::PopupMenu { at, .. } => *at = at.map(|p| p * s),
         DesktopCommand::OpenWindow(open) => bar(&mut open.options.attributes.title_bar),
         DesktopCommand::SetAttributes(attributes) => bar(&mut attributes.title_bar),
-        DesktopCommand::Request(WindowRequest::SetContentSize { width, height }) => {
-            // Whole points that hold the content; 25 at 1.2, `30.000002` in
-            // `f32`, is 30.
-            let fit = |side: Points| {
-                let drawn = side.0 * s;
-                Points((drawn - drawn * 4.0 * f32::EPSILON).ceil())
-            };
-            *width = width.map(fit);
-            *height = height.map(fit);
-        }
         _ => {}
     }
 }

@@ -414,12 +414,15 @@
 
   A window's frame stays in the screen's points, as the displays are, whatever the scale: `defaultSize`,
   `defaultPosition`, `minSize`, `maxSize`, `setBounds`, `setPlacement`, the bounds in `WindowState` and `displays()`, so
-  a zoom does not move or resize a window. What a window command or report measures of the content is in the app's
-  points: `titleBar`'s `height` and `controlsOffset`, the areas of `titleBar()`, the size `sizeToContent` fits, a popup
-  menu's anchor (`ui_scale::desktop_command`, `EventPayload::unscale`). The core sends the first two and the fitted size
-  again when the scale changes (`Core::resend_window_lengths`), and the engine reports each window's last title bar area
-  again (`reapply_title_bars`), as the platform has nothing new to say: an app that draws its own title bar has the
-  window's buttons where its bar is.
+  a zoom does not move or resize a window. A window that fits its content (`sizeToContent`) is sized to it in the
+  screen's points too: the content's size times the scale, rounded up once to whole points without the error of `f32`
+  (`Core::fit_window`; at 1.0 as it was). What a window command or report measures of the content is in the app's
+  points: `titleBar`'s `height` and `controlsOffset`, the areas of `titleBar()`, a popup menu's anchor
+  (`ui_scale::desktop_command`, on its way to a window backend too, `EventPayload::unscale`). The core sends the bar and
+  the fitted size again when the scale changes (`Core::resend_window_lengths`), and the engine reports each open
+  window's last title bar area again (`reapply_title_bars`, which forgets the windows closed since: nothing of it runs
+  with a commit), as the platform has nothing new to say: an app that draws its own title bar has the window's buttons
+  where its bar is.
 - **The host's own floating UI** (the safe area): a host that draws its own UI over the view (a tab bar floating over
   the content) adds it to the safe area, so the app's content scrolls under that UI and still ends clear of it
   (`safeAreaInsets()`, `env(safe-area-inset-*)`). On iOS that is UIKit's own: the surface reads the view's

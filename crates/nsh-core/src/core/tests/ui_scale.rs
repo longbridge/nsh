@@ -540,31 +540,147 @@ fn events_come_back_in_the_apps_points() {
     ));
 }
 
-/// The size a window fits is whole points that hold the content, without the
-/// error of `f32`: 25 points at 1.2 are 30, not 31.
-#[test]
-fn a_fitted_size_is_whole_points_of_the_content() {
-    use crate::desktop::{DesktopCommand, WindowRequest};
+/// The height a window that fits its content's height asks for, the
+/// content `content` points tall at UI scale `scale` ([`Core::fit_window`]).
+fn fitted_height(content: f32, scale: f32) -> Option<f32> {
+    use StyleValue::{Number, Str};
 
-    let fit = |side: f32, scale: f32| {
-        let mut command = DesktopCommand::Request(WindowRequest::SetContentSize {
-            width: Some(px(side)),
-            height: None,
-        });
-        crate::core::ui_scale::desktop_command(&mut command, scale);
-        match command {
-            DesktopCommand::Request(WindowRequest::SetContentSize {
-                width: Some(width), ..
-            }) => width.0,
-            _ => f32::NAN,
-        }
+    use crate::desktop::{
+        DesktopCommand, OpenWindow, SizeToContent, WindowAttributes, WindowRequest,
     };
-    assert_eq!(25.0f32 * 1.2, 30.000002);
-    assert_eq!(fit(25.0, 1.2), 30.0);
-    assert_eq!(fit(25.1, 1.2), 31.0);
-    assert_eq!(fit(100.0, 1.5), 150.0);
-    assert_eq!(fit(10.25, 2.0), 21.0);
-    assert_eq!(fit(333.0, 1.1), 367.0);
+
+    let mut c = approx();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    if scale != 1.0 {
+        c.set_ui_scale(scale);
+    }
+    let mut open = OpenWindow {
+        implicit: true,
+        ..OpenWindow::default()
+    };
+    open.options.id = "main".into();
+    open.options.default_size = Some(size_pt(600.0, 300.0));
+    open.options.attributes = WindowAttributes {
+        size_to_content: Some(SizeToContent::Height),
+        ..Default::default()
+    };
+    add(&mut c, 2, Tag::Modal, ROOT_ID, &[]);
+    add(
+        &mut c,
+        3,
+        Tag::View,
+        2,
+        &[("width", Str("100%")), ("height", Number(content))],
+    );
+    apply(
+        &mut c,
+        vec![Op::Command {
+            id: 2,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        }],
+    );
+    let batch = c.commit()?;
+    batch.items.iter().find_map(|item| match item {
+        MountItem::Command {
+            id: 2,
+            command: Command::Desktop(command),
+        } => match &**command {
+            DesktopCommand::Request(WindowRequest::SetContentSize { height, .. }) => {
+                height.map(|h| h.0)
+            }
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// A window fits whole points of the screen that hold its content, rounded
+/// once after the scale and without the error of `f32`; at 1.0 as before.
+#[test]
+fn a_fitted_window_is_whole_points_of_its_content_rounded_once() {
+    // Rounded before the scale too, it would be 52.
+    assert_eq!(fitted_height(25.1, 2.0), Some(51.0));
+    // `30.000002` in `f32`.
+    assert_eq!(fitted_height(25.0, 1.2), Some(30.0));
+    assert_eq!(fitted_height(25.1, 1.2), Some(31.0));
+    assert_eq!(fitted_height(100.0, 1.5), Some(150.0));
+    assert_eq!(fitted_height(25.1, 1.0), Some(26.0));
+    assert_eq!(fitted_height(25.0, 1.0), Some(25.0));
+}
+
+/// A window backend (a host's own windows, a test's fake) gets a window's
+/// commands without the batch, which is converted as a whole: they are
+/// converted on their way to it.
+#[test]
+fn a_window_backend_gets_the_bar_in_the_screens_points() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::desktop::{
+        DesktopCommand, OpenWindow, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowBackend,
+    };
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<DesktopCommand>>);
+    impl WindowBackend for Recorder {
+        fn command(&self, _: NodeId, command: &DesktopCommand) {
+            self.0.lock().unwrap().push(command.clone());
+        }
+    }
+
+    let backend = Arc::new(Recorder::default());
+    let mut c = approx();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.set_window_backend(Some(backend.clone()));
+    c.set_ui_scale(1.5);
+    let bar = |height: f32, x: f32, y: f32| TitleBarOptions {
+        style: TitleBarStyle::Hidden,
+        height: Some(px(height)),
+        controls_offset: Some(point(px(x), px(y))),
+        ..Default::default()
+    };
+    let mut open = OpenWindow::default();
+    open.options.id = "panel".into();
+    open.options.default_size = Some(size_pt(400.0, 300.0));
+    open.options.attributes = WindowAttributes {
+        title_bar: Some(bar(40.0, 16.0, 12.0)),
+        ..Default::default()
+    };
+    add(&mut c, 2, Tag::Modal, ROOT_ID, &[]);
+    apply(
+        &mut c,
+        vec![Op::Command {
+            id: 2,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        }],
+    );
+    let _ = c.commit();
+    let opened = backend
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|command| match command {
+            DesktopCommand::OpenWindow(open) => Some(open.options.attributes.title_bar),
+            _ => None,
+        });
+    assert_eq!(opened, Some(Some(bar(60.0, 24.0, 18.0))));
+
+    backend.0.lock().unwrap().clear();
+    c.set_ui_scale(2.0);
+    let _ = c.commit();
+    assert_eq!(
+        *backend.0.lock().unwrap(),
+        [DesktopCommand::SetAttributes(Box::new(WindowAttributes {
+            title_bar: Some(bar(80.0, 32.0, 24.0)),
+            ..Default::default()
+        }))]
+    );
 }
 
 /// A window's frame is in the screen's points at every scale; the bar the
