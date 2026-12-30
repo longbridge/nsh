@@ -913,8 +913,12 @@ fn check(module: &Module, source: &str, has_uniforms: bool) -> Result<(), Shader
     }
     for (handle, global) in module.global_variables.iter() {
         let name = global.name.as_deref().unwrap_or("");
-        let ours = (matches!(name, "nsh" | "uniforms" | "nsh_sampler")
-            || ShaderInput::ALL.iter().any(|i| i.texture() == name))
+        let span = module.global_variables.get_span(handle);
+        let from_builtins = span_of(span).is_some_and(|start| start >= source.len());
+        let ours = from_builtins
+            && (matches!(name, "nsh" | "nsh_sampler")
+                || (has_uniforms && name == "uniforms")
+                || ShaderInput::ALL.iter().any(|i| i.texture() == name))
             && global.binding.is_some();
         if ours || global.space == AddressSpace::Private {
             continue;
@@ -924,7 +928,7 @@ fn check(module: &Module, source: &str, has_uniforms: bool) -> Result<(), Shader
                 "`{name}`: a shader's globals are `var<private>`; its inputs are `nsh` and `uniforms`"
             ),
             source,
-            span_of(module.global_variables.get_span(handle)),
+            span_of(span),
         ));
     }
     let shade = module
@@ -1618,10 +1622,42 @@ fn shade(uv: vec2f) -> vec4f {
         )
         .unwrap_err();
         assert!(error.message.contains("nsh_extra"), "{error:?}");
+        // A shader cannot declare its own `uniforms` resource binding when
+        // NSH did not synthesize one for a `struct Uniforms`.
+        let storage_uniforms = Shader::compile(
+            "@group(1) @binding(0) var<storage> uniforms: array<f32>;\n\
+             fn shade(uv: vec2f) -> vec4f { return vec4f(uniforms[0]); }",
+        )
+        .unwrap_err();
+        assert!(
+            storage_uniforms.message.contains("`uniforms`"),
+            "{storage_uniforms:?}"
+        );
+        assert_eq!(storage_uniforms.line, 1);
+
+        let custom_uniforms = Shader::compile(
+            "@group(1) @binding(0) var<uniform> uniforms: vec4f;\n\
+             fn shade(uv: vec2f) -> vec4f { return uniforms; }",
+        )
+        .unwrap_err();
+        assert!(
+            custom_uniforms.message.contains("`uniforms`"),
+            "{custom_uniforms:?}"
+        );
+        assert_eq!(custom_uniforms.line, 1);
+
         // The pictures' own globals are NSH's.
         assert!(
             Shader::compile(
                 "fn shade(uv: vec2f) -> vec4f { return textureSampleLevel(nsh_content, nsh_sampler, uv, 0.0); }"
+            )
+            .is_ok()
+        );
+        // NSH's synthesized `uniforms` binding for `struct Uniforms` still compiles.
+        assert!(
+            Shader::compile(
+                "struct Uniforms { gain: f32 }\n\
+                 fn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.gain); }"
             )
             .is_ok()
         );
