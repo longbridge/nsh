@@ -1,7 +1,7 @@
 package com.longbridge.nsh;
 
 /**
- * Whether the app hides the navigation bar ({@code SystemBars.hide}). The windows have it as all the apps in the
+ * Whether the app hides the navigation bar (its page or dialog shown sets {@code systemBarsHidden}). The windows have it as all the apps in the
  * activity and its host want it ({@link NavigationBars}). Free of Android types so it is testable on a plain JDK.
  *
  * <p>What the app wants and what the windows show part while a web view's page has the screen, which hides the bars

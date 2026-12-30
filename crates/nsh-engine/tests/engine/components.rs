@@ -3022,24 +3022,53 @@ fn the_page_shown_decides_the_orientations() {
     }
 }
 
-const SYSTEM_BARS: &str = r#"import { mount, View } from "nsh";
-import { SystemBars } from "nsh/mobile";
+const SYSTEM_BARS: &str = r##"import { mount, signal, View } from "nsh";
+import { Dialog, NavPage, NavStack, createNavStack } from "nsh/base";
 
-let hidden = false;
+type Route = { name: string };
+const nav = createNavStack<Route>([{ name: "home" }]);
+const playing = signal(true);
+const dialog = signal<"closed" | "plain" | "bars">("closed");
+const steps = [
+  () => nav.push({ name: "player" }),
+  () => dialog.set("plain"),
+  () => dialog.set("bars"),
+  () => dialog.set("closed"),
+  // As a player does at the end: the bars back and a dialog, in one turn.
+  () => {
+    playing.set(false);
+    dialog.set("plain");
+  },
+  () => {
+    dialog.set("closed");
+    playing.set(true);
+  },
+  () => nav.pop(),
+];
+let step = 0;
+
 mount(() => (
-  <View
-    onPress={() => {
-      hidden = !hidden;
-      if (hidden) SystemBars.hide();
-      else SystemBars.show();
-    }}
-  />
+  <View style={{ flex: 1 }}>
+    <View onPress={() => steps[step++]()} />
+    <NavStack state={nav} style={{ flex: 1 }}>
+      {(route) => (
+        <NavPage title={route.name} systemBarsHidden={route.name === "player" ? playing() : undefined}>
+          <View />
+        </NavPage>
+      )}
+    </NavStack>
+    <Dialog open={dialog() !== "closed"} systemBarsHidden={dialog() === "bars" ? false : undefined}>
+      <View />
+    </Dialog>
+  </View>
 ));
-"#;
+"##;
 
-/// `SystemBars` hides every bar, and gives them back as they were.
+/// `systemBarsHidden` hides every bar while its page or dialog is up: a
+/// dialog that does not set it keeps them hidden, one that sets `false`
+/// shows them, and they come back with the page that hid them.
 #[test]
-fn an_app_that_fills_the_screen_hides_the_system_bars() {
+fn a_page_that_fills_the_screen_hides_the_system_bars() {
     let (engine, rx) = start(SYSTEM_BARS);
     let bars = |item: &MountItem| match item {
         MountItem::Command {
@@ -3059,19 +3088,41 @@ fn an_app_that_fills_the_screen_hides_the_system_bars() {
             _ => None,
         })
         .expect("the trigger");
-    for expected in [(true, true), (false, false)] {
+    for (what, expected) in [
+        ("the player page", Some((true, true))),
+        ("a dialog that does not say", None),
+        ("a dialog that shows them", Some((false, false))),
+        ("that dialog closed", Some((true, true))),
+        (
+            "the page shows them as a dialog opens",
+            Some((false, false)),
+        ),
+        ("the page hides them again", Some((true, true))),
+        ("the page popped", Some((false, false))),
+    ] {
         engine
             .control()
             .dispatch_event(trigger, EventKind::Press, EventPayload::None);
-        let batches = until(&rx, |batch| {
-            batch.items.iter().any(|item| bars(item).is_some())
-        });
-        let sent: Vec<_> = batches
+        let sent: Vec<_> = match expected {
+            Some(_) => until(&rx, |batch| {
+                batch.items.iter().any(|item| bars(item).is_some())
+            })
             .iter()
             .flat_map(|batch| &batch.items)
             .filter_map(bars)
-            .collect();
-        assert_eq!(sent, [expected]);
+            .collect(),
+            None => {
+                let end = std::time::Instant::now() + Duration::from_millis(300);
+                let mut sent = Vec::new();
+                while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
+                    if let Ok(batch) = rx.recv_timeout(left) {
+                        sent.extend(batch.items.iter().filter_map(bars));
+                    }
+                }
+                sent
+            }
+        };
+        assert_eq!(sent, expected.into_iter().collect::<Vec<_>>(), "{what}");
     }
 }
 

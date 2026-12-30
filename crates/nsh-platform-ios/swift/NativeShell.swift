@@ -473,7 +473,7 @@ public final class NshAppView: UIView {
         nsh_status_bar_animation()
     }
 
-    /// Whether a running app hid the system's bars (`SystemBars.hide()`):
+    /// Whether a running app's page or dialog hides the system's bars (`systemBarsHidden`):
     /// return it from the host view controller's
     /// `prefersHomeIndicatorAutoHidden`.
     public static var prefersHomeIndicatorAutoHidden: Bool { nsh_home_indicator_auto_hidden() }

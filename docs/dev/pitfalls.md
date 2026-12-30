@@ -1115,7 +1115,7 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Android, the status bar an app leaves**: it is set on the host activity's window, so an app that stopped left it
   there. `HostStatusBar` keeps the host's own from before the first app that sets one, by window, and gives it back with
   the last. An app that replaces another keeps the old one until its first batch (`Mounter.settleLeft`): given back as
-  the old app stops, it would flash on every reload. The navigation bar an app hides (`SystemBars.hide`) is kept there
+  the old app stops, it would flash on every reload. The navigation bar an app hides (`systemBarsHidden`) is kept there
   too (`NavigationBars`): hidden while any app of the window hides it, and the host's own, read before the first app hid
   it and forgotten once the last gave it back, as the host may change its own meanwhile. What a swipe does is read with
   the rest before an app changes either bar, as hiding one sets it. `tests/host-status-bar/run.py` checks this on a

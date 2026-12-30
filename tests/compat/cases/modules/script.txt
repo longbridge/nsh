@@ -382,12 +382,6 @@ expect Haptics: not called
 tap id:play
 expect Haptics: done, loud refused: TypeError
 covers [nsh/mobile] Haptics
-# mod-system-bars
-tap id:case-mod-system-bars
-expect System bars: not called
-tap id:bars
-expect System bars: done
-covers [nsh/mobile] SystemBars
 # mod-storage
 tap id:case-mod-storage
 # a key set twice keeps its last value, and a missing key reads null.

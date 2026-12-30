@@ -1511,6 +1511,10 @@ impl<M: TextEngine> Core<M> {
             self.set_status_bar(key, setting);
             return Ok(());
         }
+        if let Prop::Screen(ScreenProp::SystemBarsHidden(hidden)) = prop {
+            self.set_system_bars_hidden(key, hidden);
+            return Ok(());
+        }
         if let Prop::Screen(ScreenProp::Orientations(bits)) = prop {
             self.set_page_orientations(key, bits);
             return Ok(());
@@ -2494,7 +2498,9 @@ impl<M: TextEngine> Core<M> {
                             }
                         }
                         // Taken by `set_prop`.
-                        ScreenProp::StatusBar(_) | ScreenProp::Orientations(_) => {}
+                        ScreenProp::StatusBar(_)
+                        | ScreenProp::SystemBarsHidden(_)
+                        | ScreenProp::Orientations(_) => {}
                     }
                     // Header changes move the content.
                     root.laid_out = None;

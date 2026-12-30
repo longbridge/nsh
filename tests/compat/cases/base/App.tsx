@@ -5,6 +5,7 @@
 import { type JSX, View, mount, signal } from "nsh";
 import { Window } from "nsh/desktop";
 import BaseStatusBar from "./base-status-bar";
+import BaseSystemBars from "./base-system-bars";
 import BaseAccordion from "./base-accordion";
 import BaseAlertDialog from "./base-alert-dialog";
 import BaseAvatar from "./base-avatar";
@@ -133,6 +134,7 @@ import BaseDropdownHeader from "./base-dropdown-header";
 
 const cases: Record<string, () => JSX.Element> = {
   "base-status-bar": BaseStatusBar,
+  "base-system-bars": BaseSystemBars,
   "base-accordion": BaseAccordion,
   "base-alert-dialog": BaseAlertDialog,
   "base-avatar": BaseAvatar,

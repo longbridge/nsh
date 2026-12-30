@@ -282,8 +282,6 @@ pub(crate) enum Action {
     SharedSettled(NodeId),
     /// The start of the next display frame resolves the slot.
     Frame(AnswerSlot<Instant>),
-    /// Whether every system bar is hidden, whatever the page shown says.
-    FullScreenBars(bool),
     /// Sets the app's appearance.
     Appearance(crate::platform::Appearance),
     /// Sets the app's design tokens.

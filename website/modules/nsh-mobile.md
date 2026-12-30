@@ -1,6 +1,6 @@
 ---
 title: nsh/mobile
-description: "What iOS and Android have: TabBar, the system's tab bar, Haptics, SystemBars, AppSettings, the app's page in the system's settings, InputAccessoryView on iOS, BackHandler on Android, and isAvailable."
+description: "What iOS and Android have: TabBar, the system's tab bar, Haptics, AppSettings, the app's page in the system's settings, InputAccessoryView on iOS, BackHandler on Android, and isAvailable."
 order: 12.2
 ---
 
@@ -12,7 +12,6 @@ order: 12.2
 |---|---|---|
 | `TabBar` | The system's tab bar | iOS, Android |
 | [`Haptics`](#haptics) | The device's haptic feedback | iOS, Android, macOS |
-| [`SystemBars`](#systembars) | Hides the system's bars around what fills the screen | iOS, Android |
 | [`AppSettings`](#appsettings) | The app's page in the system's settings | iOS, Android |
 | [`InputAccessoryView`](#inputaccessoryview) | A bar over the keyboard | iOS |
 | [`BackHandler`](#backhandler) | The back button | Android |
@@ -26,7 +25,6 @@ import {
   Haptics,
   InputAccessoryView,
   isAvailable,
-  SystemBars,
   TabBar,
 } from "nsh/mobile";
 import type { TabBarItem, TabBarProps } from "nsh/mobile";
@@ -506,43 +504,4 @@ fn save_button() -> impl IntoElement {
 }
 ```
 
-## SystemBars
-
-On iOS and Android; elsewhere its calls do nothing.
-
-```ts
-const SystemBars: {
-  hide(): void;
-  show(): void;
-};
-```
-
-Hides the system's bars around something that fills the screen, a video or a remote screen, until `show()`.
-
-| Member | Rust | Description |
-|---|---|---|
-| `hide()` | `hide_system_bars()` | Android: hides the status and navigation bars; a swipe from the edge shows them for a moment. iOS: hides the status bar, and the home indicator while nothing is touched. The safe area follows what is hidden. In an app [embedded](../docs/ios.md) in a native one, the host's view controller returns `NshAppView.prefersStatusBarHidden` and `NshAppView.prefersHomeIndicatorAutoHidden`. |
-| `show()` | `show_system_bars()` | Shows them again, as the page shown and the app say. |
-
-It needs `"statusBar": true` in the `capabilities` of `nsh.json`, where the app has them. It is the app's, not a component's, and over the `statusBar` of [pages and dialogs](./nsh-base.md#status-bar) from `nsh/base`, which decides the status bar otherwise: undo it in an `onCleanup` where a screen sets it.
-
-```tsx tabs
-import { onCleanup } from "nsh";
-import { SystemBars } from "nsh/mobile";
-
-function Player() {
-  SystemBars.hide();
-  onCleanup(() => SystemBars.show());
-  return <Movie />;
-}
-```
-
-```rust tabs
-use nsh_core::prelude::*;
-
-fn player() -> impl IntoElement {
-    hide_system_bars();
-    on_cleanup(show_system_bars);
-    movie()
-}
-```
+The status bar is set by the `statusBar` of [pages and dialogs](./nsh-base.md#status-bar) from `nsh/base`, on iOS and Android alike.

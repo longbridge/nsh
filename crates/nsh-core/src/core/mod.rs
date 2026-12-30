@@ -345,8 +345,10 @@ struct RootState {
     native_id: Option<Box<str>>,
     /// `statusBar` (screens and modals).
     status_bar: Option<crate::StatusBarSetting>,
-    /// Its entry in the surface's status bars, while the node is in the
-    /// tree ([`Core::sync_status_bars`]).
+    /// `systemBarsHidden` (screens and modals).
+    system_bars_hidden: Option<bool>,
+    /// The entry of both in the surface's status bars, while the node is in
+    /// the tree ([`Core::sync_status_bars`]).
     status_bar_entry: Option<crate::element::status_bar::StatusBarEntry>,
     /// Placement and root view (overlays).
     overlay: Option<Box<overlay::OverlayState>>,

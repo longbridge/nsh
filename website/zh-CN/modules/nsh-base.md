@@ -289,6 +289,7 @@ use nsh_base::{
 | [`Sheet`](../elements/sheet.md) | `sheet()` | 位于屏幕一侧边缘、覆盖在背景层之上的面板。 |
 | [`Toast`、`ToastStack`、`ToastManager`](../elements/toast.md) | `toast()`、`toast_stack()`、`ToastManager` | 无样式的 toast：语义根、层叠的栈、它们的生命周期。 |
 | 页面和对话框的 `statusBar` | `.status_bar(..)` | 页面或对话框显示期间的状态栏。见[状态栏](#status-bar)。 |
+| 页面和对话框的 `systemBarsHidden` | `.system_bars_hidden(..)` | 页面或对话框全屏显示内容时隐藏系统栏。见[系统栏](#system-bars)。 |
 
 在 Rust 中，`theme()` 以设计 token 的形式读取应用的主题（`theme().primary`、`theme().radius`），与 TSX 的[主题类](../docs/tailwind.md#主题-token)使用同样的 token。
 
@@ -614,6 +615,46 @@ nav_page()
   }
 }
 ```
+
+<a id="system-bars"></a>
+
+## 系统栏
+
+全屏显示内容的页面或对话框（视频、远程屏幕）用 `systemBarsHidden` 隐藏系统栏：状态栏（无论它的 `statusBar` 怎么写）、Android 的导航栏和 iOS 的主屏幕指示条。把页面播放所依据的 signal 传给它即可。页面出栈或对话框关闭时，系统栏会自动回来。
+
+```tsx tabs
+import { signal } from "nsh";
+import { NavPage } from "nsh/base";
+
+function Player() {
+  const playing = signal(true);
+  return (
+    <NavPage headerVisible={false} systemBarsHidden={playing()}>
+      …
+    </NavPage>
+  );
+}
+```
+
+```rust tabs
+use nsh_base::nav_page;
+use nsh_core::prelude::*;
+
+fn player(playing: Signal<bool>) -> NavPage {
+    nav_page().header_visible(false).system_bars_hidden(move || playing.get())
+}
+```
+
+它和 `statusBar` 的字段一样生效（[哪个生效](#which-one-applies)）：没有设置它的页面或对话框沿用下面那个的值。全屏页面上的对话框会让系统栏保持隐藏；在对话框上写 `systemBarsHidden={false}`，它打开期间系统栏就会显示：
+
+```tsx
+<NavPage systemBarsHidden={playing()}>…</NavPage>
+
+// 视频播完时盖在上面：对话框打开期间显示系统栏。
+<Dialog open={ended()} systemBarsHidden={false}>…</Dialog>
+```
+
+在 Android 上，状态栏和导航栏隐藏，从屏幕边缘滑动会短暂显示它们。在 iOS 上，状态栏隐藏，主屏幕指示条在一段时间没有触摸后隐藏，触摸时重新显示。安全区域随隐藏的部分变化。嵌入原生应用时，Android 在最后一个应用恢复显示后把宿主自己的系统栏按原样还给宿主；iOS 上宿主的视图控制器要返回 `NshAppView.prefersHomeIndicatorAutoHidden`（[iOS](../docs/ios.md)）。桌面和 Web 上它不起作用。和 `statusBar` 一样，它需要应用在 `nsh.json` 的 `capabilities` 中声明 `"statusBar": true`（[能力](../docs/sandbox-and-capabilities.md#statusbar)）。
 
 <a id="related"></a>
 

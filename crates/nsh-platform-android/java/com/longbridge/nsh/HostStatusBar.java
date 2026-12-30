@@ -74,15 +74,15 @@ final class HostStatusBar {
     }
 
     /**
-     * Whether a dialog of {@code app} is to hide the navigation bar: as the apps and the host want it. Not as the
-     * window tells it in the moment after it changed.
+     * What a dialog of {@code app} is to do with the navigation bar beyond taking the host's
+     * ({@link NavigationBars#forDialog}): as the apps want it, not as the window tells it in the moment after it
+     * changed. Null: the host's, which the dialog has from the activity's window with what a swipe does there.
      */
-    static boolean navigationBarHidden(Mounter app) {
+    static Boolean navigationBarOfDialogs(Mounter app) {
         Window window = window(app);
-        if (window == null) return SystemUi.navigationBarHidden(app.host);
-        HostStatusBar bar = BARS.get(window);
-        if (bar == null) return SystemUi.navigationBarHidden(window.getDecorView());
-        return bar.navigation.hidden(bar.navigation(window, app));
+        HostStatusBar bar = window == null ? null : BARS.get(window);
+        if (bar == null) return null;
+        return bar.navigation.forDialog(bar.navigation(window, app));
     }
 
     /** The navigation bar of {@code window}, for {@link NavigationBars} while a call lasts. */
@@ -104,6 +104,11 @@ final class HostStatusBar {
                 // What a swipe does is the app's own where it owns the bars.
                 if (!app.ownsSystemBars) hid = true;
             }
+
+            @Override
+            public long now() {
+                return android.os.SystemClock.uptimeMillis();
+            }
         };
     }
 
@@ -114,7 +119,8 @@ final class HostStatusBar {
             @Override
             public void onGlobalLayout() {
                 HostStatusBar bar = BARS.get(window);
-                if (bar != null && bar.navigation.told(SystemUi.navigationBarHidden(decor))) return;
+                boolean hidden = SystemUi.navigationBarHidden(decor);
+                if (bar != null && bar.navigation.told(hidden, android.os.SystemClock.uptimeMillis())) return;
                 decor.getViewTreeObserver().removeOnGlobalLayoutListener(this);
                 if (bar != null) release(window, bar);
             }

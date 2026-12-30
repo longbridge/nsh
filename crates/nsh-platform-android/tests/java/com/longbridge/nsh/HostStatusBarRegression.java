@@ -28,7 +28,7 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * The status bar an embedded app asked for goes with the app: the host has its own back once the view is destroyed, or
  * another app that asks for none runs in it, and an app loaded again shows no other bar in between. The navigation bar
- * an app hides ({@code SystemBars.hide}) is hidden while any app hides it, and comes back as the host has it then. Runs
+ * an app hides ({@code systemBarsHidden}) is hidden while any app hides it, and comes back as the host has it then. Runs
  * above and below API 30, where the bars are set in different ways.
  *
  * <pre>
@@ -151,7 +151,7 @@ public final class HostStatusBarRegression extends Instrumentation {
             // The first command of the app hides the navigation bar before the status bar: what a swipe does is the
             // host's again once the app is gone (`check`).
             check("an app that fills the screen", SHOWN, () -> {
-                run(host.app, "none", SHOWN);
+                run(host.app, "player", SHOWN);
                 bars(host.app, "hide");
                 expectNavigation(true);
                 bars(host.app, "show");
@@ -160,7 +160,7 @@ public final class HostStatusBarRegression extends Instrumentation {
                 expect(SHOWN);
             });
             check("a host that hides its navigation bar after the app gave it back", SHOWN, () -> {
-                run(host.app, "none", SHOWN);
+                run(host.app, "player", SHOWN);
                 bars(host.app, "hide");
                 bars(host.app, "show");
                 expectNavigation(false);
@@ -174,8 +174,8 @@ public final class HostStatusBarRegression extends Instrumentation {
                 onMain(() -> ownNavigation(host.getWindow(), false));
             });
             check("two views that hide the navigation bar", SHOWN, () -> {
-                run(host.app, "none", SHOWN);
-                run(host.second, "none", SHOWN);
+                run(host.app, "player", SHOWN);
+                run(host.second, "player", SHOWN);
                 bars(host.app, "hide");
                 bars(host.second, "hide");
                 expectNavigation(true);
@@ -272,7 +272,7 @@ public final class HostStatusBarRegression extends Instrumentation {
         return seen;
     }
 
-    /** {@code view}'s app hides the bars, or shows them. */
+    /** {@code view}'s app, on its {@code player} page, hides the bars, or shows them ({@code systemBarsHidden}). */
     private void bars(NshView view, String bars) {
         onMain(() -> view.send("bars", bars));
     }

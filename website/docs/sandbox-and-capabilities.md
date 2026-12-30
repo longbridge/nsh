@@ -292,8 +292,8 @@ of one the web view may show: list a meeting service's host under `hosts` to emb
 
 `"statusBar": true` lets the app change the status bar (the `statusBar` of pages and dialogs in
 [`nsh/base`](../modules/nsh-base.md#status-bar), and `nsh.json`'s `"statusBar"` default), and hide the system's bars
-around something that fills the screen: the status bar, Android's navigation bar and iOS's home indicator
-([`SystemBars`](../modules/nsh-mobile.md#systembars)).
+while a page or dialog fills the screen (`systemBarsHidden`): the status bar, Android's navigation bar and iOS's home
+indicator ([System bars](../modules/nsh-base.md#system-bars)).
 
 ### `clipboard`
 

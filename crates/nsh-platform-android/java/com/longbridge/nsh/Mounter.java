@@ -102,15 +102,19 @@ final class Mounter {
     private int barStyle = -1;
     private boolean barHidden;
     /**
-     * The navigation bar, hidden too while the app fills the screen ({@code SystemBars.hide}): over the activity's
+     * The navigation bar, hidden too while the page or dialog shown fills the screen ({@code systemBarsHidden}): over the activity's
      * window as all its apps and the host want it ({@link HostStatusBar#navigationBar}), and over the app's dialogs.
      */
     private final NavigationBar navigationBar = new NavigationBar(new NavigationBar.Windows() {
         @Override
         public void hide(boolean hidden) {
             HostStatusBar.navigationBar(Mounter.this, hidden);
-            boolean dialogs = HostStatusBar.navigationBarHidden(Mounter.this);
-            for (ModalHost m : shownModals) m.navigationBar(dialogs);
+            Boolean dialogs = HostStatusBar.navigationBarOfDialogs(Mounter.this);
+            for (ModalHost m : shownModals) {
+                // The host's again: as the activity's window has it, with what a swipe does there.
+                if (dialogs == null) m.matchNavigationBar();
+                else m.navigationBar(dialogs);
+            }
         }
     });
     /**
@@ -3561,8 +3565,11 @@ final class Mounter {
                 shownModals.remove(modal);
                 shownModals.add(modal);
                 modal.statusBar(dialogBarStyle(), dialogBarHidden(), night());
-                // Not as the window tells it: shown or hidden in this batch, it tells so a moment later.
-                modal.navigationBar(HostStatusBar.navigationBarHidden(this));
+                // As the apps want it, not as the window tells it: shown or hidden in this batch, it tells so a
+                // moment later. The host's own bar the dialog took from the window as it opened, with what a swipe
+                // does there.
+                Boolean bar = HostStatusBar.navigationBarOfDialogs(this);
+                if (bar != null) modal.navigationBar(bar);
             } else {
                 modal.dismiss();
                 shownModals.remove(modal);

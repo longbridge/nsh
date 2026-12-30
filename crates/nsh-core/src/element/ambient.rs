@@ -767,23 +767,6 @@ pub fn announce_for_accessibility(message: impl Into<String>) {
     act(super::services::announce(message.into()));
 }
 
-/// Hides the system's bars until [`show_system_bars`] (TS: `SystemBars.hide`
-/// of `nsh/mobile`), over what the page shown says of the status bar
-/// ([`super::NavPage::status_bar`]): for something that fills the screen, a
-/// video or a remote screen. On Android the status and navigation bars, which
-/// a swipe from the edge shows for a moment; on iOS the status bar, and the
-/// home indicator while nothing is touched. The safe area follows what is
-/// hidden. Elsewhere nothing happens.
-pub fn hide_system_bars() {
-    act(super::services::hide_system_bars(true));
-}
-
-/// Shows the system's bars [`hide_system_bars`] hid, as the page shown and
-/// the app say (TS: `SystemBars.show` of `nsh/mobile`).
-pub fn show_system_bars() {
-    act(super::services::hide_system_bars(false));
-}
-
 /// The device plays `haptic` (TS: `Haptics` of `nsh/mobile`): iOS and
 /// Android; elsewhere nothing happens.
 pub fn haptic(haptic: crate::Haptic) {

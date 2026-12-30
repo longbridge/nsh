@@ -291,7 +291,7 @@ final class EmbedController: UIViewController {
     override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation {
         NshAppView.preferredStatusBarUpdateAnimation
     }
-    // `SystemBars.hide()` hides the home indicator too.
+    // A page or dialog with `systemBarsHidden` hides the home indicator too.
     override var prefersHomeIndicatorAutoHidden: Bool { NshAppView.prefersHomeIndicatorAutoHidden }
 
     // Let the page shown decide the orientations (`supportedOrientations`).
@@ -338,7 +338,7 @@ The complete sample, a UIKit app that shows an NSH app below its own native head
 | `handle(_ name: String, _ handler:)` | Handles the app's calls (`host.call`) and posts (`host.post`) of `name` on the main thread: `{ data, reply in … }`, or an `async throws` function `{ data in … }` whose result answers the call. |
 | `removeHandler(_ name: String)` | Removes the handler of `name`: the app's calls of it fail at once. |
 | `static preferredStatusBarStyle`, `prefersStatusBarHidden`, `preferredStatusBarUpdateAnimation` | What the running apps asked for (their pages' and dialogs' `statusBar`, `nsh.json`'s default): return them from the hosting view controller's overrides. |
-| `static prefersHomeIndicatorAutoHidden` | Whether a running app hid the system's bars ([`SystemBars.hide()`](../modules/nsh-mobile.md#systembars)): return it from the hosting view controller's override, or the home indicator stays. |
+| `static prefersHomeIndicatorAutoHidden` | Whether a running app's page or dialog hides the system's bars ([`systemBarsHidden`](../modules/nsh-base.md#system-bars)): return it from the hosting view controller's override, or the home indicator stays. |
 | `static supportedInterfaceOrientations` | The orientations the page shown asked for (`NavPage`'s `supportedOrientations`): return it from the hosting view controller's override, its own when `nil`. |
 
 > [!IMPORTANT]
@@ -588,7 +588,7 @@ updates the app in place, logs appear in the `nsh dev` terminal, and errors show
   The JS engine runs on its own thread; the main thread never waits for it.
 - **Status bar.** The embedded app's pages and dialogs (`statusBar`) change what `NshAppView.preferredStatusBarStyle` and friends return;
   the hosting view controller must forward them, as in the example above. So it must `prefersHomeIndicatorAutoHidden`,
-  for `SystemBars.hide()` to hide the home indicator.
+  for `systemBarsHidden` to hide the home indicator.
 - **Orientations.** A page's `supportedOrientations` changes what `NshAppView.supportedInterfaceOrientations` returns;
   the hosting view controller forwards it, as in the example above, and the screen turns as its controllers allow.
   When the app stops, what its page asked for goes with it, and the controller's own orientations apply again.

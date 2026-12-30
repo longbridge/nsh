@@ -332,7 +332,7 @@ pub fn prefers_status_bar_hidden() -> bool {
     STATUS_BAR.get().hidden
 }
 
-/// Whether the app hid the system's bars ([`nsh_core::element::hide_system_bars`]),
+/// Whether the page or dialog shown hides the system's bars (`systemBarsHidden`),
 /// for `prefersHomeIndicatorAutoHidden`.
 pub fn prefers_home_indicator_auto_hidden() -> bool {
     STATUS_BAR.get().full_screen

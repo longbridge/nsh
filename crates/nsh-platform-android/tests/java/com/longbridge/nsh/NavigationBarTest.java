@@ -25,6 +25,8 @@ public final class NavigationBarTest {
         /** What it hides, and what it tells. */
         boolean hidden, told;
         boolean lags;
+        /** The time (ms). */
+        long clock;
         int swipe = HOST_SWIPE;
         /** What a swipe did when the first app was about to hide the bar. */
         int swipeBefore;
@@ -48,6 +50,11 @@ public final class NavigationBarTest {
             swipeBefore = swipe;
         }
 
+        @Override
+        public long now() {
+            return clock;
+        }
+
         /** The host hides its own bar, or shows it. */
         void host(boolean hidden) {
             this.hidden = told = hidden;
@@ -56,7 +63,7 @@ public final class NavigationBarTest {
         /** The moment passed. */
         void settle() {
             told = hidden;
-            bars.told(told);
+            bars.told(told, clock);
         }
     }
 
@@ -66,6 +73,8 @@ public final class NavigationBarTest {
         final NavigationBar bar = new NavigationBar(this);
         /** Whether its dialog hides the bar; null: none is open. */
         Boolean dialog;
+        /** What a swipe does over its dialog. */
+        int dialogSwipe;
         private boolean shownBefore;
 
         App(Activity activity) {
@@ -76,12 +85,29 @@ public final class NavigationBarTest {
         @Override
         public void hide(boolean hidden) {
             activity.bars.hide(this, hidden, activity);
-            if (dialog != null) dialog = activity.bars.hidden(activity);
+            if (dialog == null) return;
+            Boolean bar = activity.bars.forDialog(activity);
+            if (bar == null) {
+                // {@code ModalHost.matchNavigationBar}.
+                dialog = activity.told;
+                if (activity.told) dialogSwipe = activity.swipe;
+            } else {
+                dialogBar(bar);
+            }
         }
 
-        /** As {@code Mounter} shows a dialog. */
+        /** As {@code ModalHost.present} takes the bar from the activity's window, then {@code Mounter}. */
         void open() {
-            dialog = activity.bars.hidden(activity);
+            dialog = activity.told;
+            dialogSwipe = activity.told ? activity.swipe : 0;
+            Boolean bar = activity.bars.forDialog(activity);
+            if (bar != null) dialogBar(bar);
+        }
+
+        /** {@code ModalHost.navigationBar}. */
+        private void dialogBar(boolean hidden) {
+            dialog = hidden;
+            if (hidden) dialogSwipe = TRANSIENT_SWIPE;
         }
 
         /** As {@code WebBox.enterFullScreen} and {@code SystemUi.hideBars}. */
@@ -164,6 +190,8 @@ public final class NavigationBarTest {
         twoApps();
         swipeBeforeAnyChange();
         dialogInTheSameMoment();
+        dialogKeepsTheHostsSwipe();
+        hostHidesItRightAfter();
         System.out.println("NavigationBarTest: ok");
     }
 
@@ -235,6 +263,39 @@ public final class NavigationBarTest {
         activity.host(true);
         app.open();
         app.check("a bar the host hid itself is hidden under a dialog", true);
+    }
+
+    /** A bar the host hides itself is hidden under a dialog with what a swipe does in the host, apps or not. */
+    private static void dialogKeepsTheHostsSwipe() {
+        Activity activity = new Activity();
+        activity.host(true);
+        App app = new App(activity);
+        app.open();
+        app.check("the host's hidden bar is hidden under a dialog", true);
+        check("with what a swipe does in the host", app.dialogSwipe == HOST_SWIPE);
+        app.bar.apply();
+        check("an app that asks for nothing leaves it so", app.dialogSwipe == HOST_SWIPE);
+    }
+
+    /**
+     * The host hides its bar right after the app gave it back, before its window told it shown: what the window tells
+     * is the host's once it took longer than a window does.
+     */
+    private static void hostHidesItRightAfter() {
+        Activity activity = new Activity();
+        activity.lags = true;
+        App app = new App(activity);
+        app.bar.hide(true);
+        activity.settle();
+        app.bar.hide(false);
+        activity.host(true);
+        activity.clock += NavigationBars.LAG_MS;
+        app.open();
+        app.check("a dialog has the host's hidden bar", true);
+        app.dialog = null;
+        app.bar.hide(true);
+        app.bar.hide(false);
+        app.check("the host's hidden bar stays hidden", true);
     }
 
     private static void check(String what, boolean ok) {
