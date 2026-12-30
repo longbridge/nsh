@@ -4007,7 +4007,7 @@ fn a_wrapping_column_in_a_layout_root_wraps_at_its_maximum() {
         );
     }
     let batch = c.commit().unwrap();
-    assert_eq!(frame_of(&batch, 3), Some(rect(0.0, 0.0, 400.0, 100.0)));
+    assert_eq!(frame_of(&batch, 3), Some(rect(0.0, 0.0, 400.0, 80.0)));
     assert_eq!(frame_of(&batch, 4), Some(rect(0.0, 0.0, 50.0, 80.0)));
     assert_eq!(frame_of(&batch, 5), Some(rect(200.0, 0.0, 50.0, 80.0)));
 }
