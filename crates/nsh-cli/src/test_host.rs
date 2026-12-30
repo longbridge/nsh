@@ -47,9 +47,10 @@ impl Hosts {
             })
             .map_err(|open| {
                 format!(
-                    "{open} apps are open, the most a run has at once on this target: \
-                     an app stays open until the test that opened it ends (a \
-                     `beforeAll`'s, until its block does), so open fewer in each"
+                    "{open} apps are open, the most a run has at once on this target, \
+                     as each is a process with its own memory: an app stays open until \
+                     the test that opened it ends (a `beforeAll`'s, until its block \
+                     does), so split the pages into separate tests"
                 )
             })?;
         Ok(HostPlace(self.0.clone()))
@@ -634,6 +635,7 @@ mod tests {
         let mut open: Vec<HostPlace> = (0..MAX_HOSTS).map(|_| hosts.take().unwrap()).collect();
         let error = hosts.take().err().unwrap();
         assert!(error.starts_with("32 apps are open"), "{error}");
+        assert!(error.ends_with("into separate tests"), "{error}");
         // A refused one took no place.
         open.pop();
         open.push(hosts.take().unwrap());

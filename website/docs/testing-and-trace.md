@@ -763,7 +763,7 @@ own input at the views their selectors name, as Playwright does in a browser:
 
 On the desktops and in the terminal every app a test opens is a process of its own until that test ends (a
 `beforeAll`'s, until its block does). A run has at most 32 of them open: one more makes `open` reject. Open many apps
-in separate tests, not in a loop in one.
+in separate tests, not in a loop in one. The limit is per run: several `nsh test` at once add up.
 
 ```sh
 nsh test --target macos                       # the app's tests in macOS windows
