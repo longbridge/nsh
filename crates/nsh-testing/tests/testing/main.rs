@@ -168,6 +168,30 @@ fn a_test_sees_the_notifications_an_app_closes() {
 }
 
 #[test]
+fn wait_until_looks_once_more_before_it_gives_up() {
+    use std::time::{Duration, Instant, SystemTime};
+
+    use nsh_core::time::Clock;
+    use nsh_engine::{Bundle, EngineConfig};
+    use nsh_testing::Headless;
+
+    for clock in [Clock::default(), Clock::manual(SystemTime::UNIX_EPOCH)] {
+        let bundle = Bundle::source("import 'nsh';".to_owned());
+        let mut config = EngineConfig::new(bundle);
+        config.clock = clock;
+        let mut app = Headless::start(config).unwrap();
+        // What comes to hold while the app draws nothing, after a manual
+        // clock has moved by the whole timeout.
+        let timeout = Duration::from_secs(1);
+        let started = Instant::now();
+        app.wait_until("half the timeout", timeout, |_| {
+            started.elapsed() >= timeout / 2
+        })
+        .unwrap();
+    }
+}
+
+#[test]
 fn headless_runs_play_the_platform_s_part() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],
@@ -620,6 +644,20 @@ fn a_focused_view_is_clear_of_the_content_inset() {
 }
 
 #[test]
+fn an_overlay_after_a_list_follows_its_last_row_in_the_tab_order() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/overlay-after-list");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 4);
+}
+
+#[test]
 fn wrapped_text_scroll_width() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],
@@ -959,7 +997,7 @@ fn the_page_s_host_answers_the_apps_tests_open() {
         assert!(failed.is_empty(), "{file}: {failed:#?}");
         results.len()
     };
-    assert_eq!(run(Some("host.js"), "Host.test.tsx"), 10);
+    assert_eq!(run(Some("host.js"), "Host.test.tsx"), 13);
     assert_eq!(run(None, "NoHost.test.tsx"), 5);
     assert_eq!(run(Some("none.js"), "Broken.test.tsx"), 1);
 }
@@ -1479,6 +1517,7 @@ fn input_targets_report_document_values_and_do_not_edit_covering_fields() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+mod component_order;
 mod controlled_input;
 mod drag;
 mod drag_escape;

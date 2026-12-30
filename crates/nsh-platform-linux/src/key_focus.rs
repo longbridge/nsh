@@ -600,18 +600,17 @@ pub(crate) fn changed(view: &NshView) {
 /// focus there and the keys would act on what the user cannot see.
 /// [`changed`] sees only the view whose own style or props changed.
 pub(crate) fn release_hidden_focus(surface: &Surface) {
-    for root in std::iter::once(surface.root.clone())
-        .chain(crate::window::roots(surface).into_iter().map(|(_, r)| r))
-    {
+    let windows = crate::window::roots(surface);
+    for root in std::iter::once(&surface.root).chain(windows.iter().map(|(_, r)| r)) {
         let Some(window) = root.root() else { continue };
-        let Some(focus) = window.focus().filter(|focus| focus.is_ancestor(&root)) else {
+        let Some(focus) = window.focus().filter(|focus| focus.is_ancestor(root)) else {
             continue;
         };
         // A GTK menu open over a view (an edit menu) has the focus itself,
         // and shows whatever the view does.
         if focus
             .ancestor(gtk::Popover::static_type())
-            .is_some_and(|popover| popover.is_ancestor(&root))
+            .is_some_and(|popover| popover.is_ancestor(root))
         {
             continue;
         }
@@ -621,7 +620,7 @@ pub(crate) fn release_hidden_focus(surface: &Surface) {
             Err(focus) => focus.ancestor(NshView::static_type()).and_downcast(),
         };
         if let Some(view) = view
-            && view != root
+            && view != *root
             && !keeps_focus(&view)
         {
             // A selection the focus is in goes with it: kept, it would show
@@ -1120,6 +1119,11 @@ pub(crate) fn press(
             .filter(|root| crate::keyboard::listens(surface, root))
             .map(|root| (root, true)),
     };
+    // Before any path runs the app's bindings.
+    let offered = event.and_then(|event| crate::keymap::input_method_takes(surface, event));
+    if offered == Some(true) {
+        return true;
+    }
     let Some((view, at_root)) = target else {
         // A native field (or no focus) has no view to notify: the app's
         // bindings first, then the menu's shortcuts, then Tab's traversal.
@@ -1131,7 +1135,11 @@ pub(crate) fn press(
             // preedit off) sends the field no preedit, so nothing knows it
             // is composing, and its Backspace would edit the text (#7330).
             // The field then never sees the key, so the input method is
-            // asked once per press.
+            // asked once per press: not again for a key it left just now,
+            // and not for a letter's shortcut, which is the app's.
+            if offered.is_some() || crate::input::modifiers(modifiers).holds_shortcut() {
+                return false;
+            }
             return focus
                 .as_ref()
                 .is_some_and(|focus| crate::text_input::input_method_takes(focus, event));
@@ -3478,7 +3486,9 @@ mod tests {
         }
         apply(surface, &items);
         view(surface, 8).set_native(&gtk::Entry::new(), frame(0.0, 0.0, 100.0, 30.0));
-        props(surface, 5, |props| props.tab_after = Some(3));
+        props(surface, 5, |props| {
+            props.tab_after = Some(nsh_core::TabAfter::View(3))
+        });
     }
 
     /// The node Tab, or Shift+Tab, moves the focus to.
@@ -3571,7 +3581,9 @@ mod tests {
                     apply(&surface, &[MountItem::Directions(directions)]);
                 }
                 if overlay {
-                    props(&surface, 7, |props| props.tab_after = Some(2));
+                    props(&surface, 7, |props| {
+                        props.tab_after = Some(nsh_core::TabAfter::View(2));
+                    });
                 }
                 let window = show(&surface);
                 let first = view(&surface, 4);

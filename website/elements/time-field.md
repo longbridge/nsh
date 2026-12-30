@@ -85,8 +85,9 @@ bound when the segment completes (a half-typed segment is held when the selectio
 
 One segment is selected; the keys edit it, as `gpui-base`'s time field:
 
-- Up and Down step the segment by one and wrap around (59 to 00) without carrying into the next segment. With
-  `min` / `max`, a step that would go past a bound lands on it instead, and one at the bound does nothing.
+- Up and Down step the segment by one and wrap around (59 to 00) without carrying into the next segment; on a
+  12-hour clock, stepping the hour across 12 crosses AM and PM (11 AM to 12 PM, 11 PM to 12 AM). With `min` / `max`,
+  a step that would go past a bound lands on it instead, and one at the bound does nothing.
 - Digits type into it, two at a time: a digit that cannot start a longer value (a `7` in the hour) completes the
   segment and moves to the next.
 - `a` and `p` set AM and PM.

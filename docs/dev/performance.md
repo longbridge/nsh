@@ -4,6 +4,12 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+DataTable row hashes for custom cells (`nsh-base` `data_table/data.rs`, 2026-12-29, Apple M5, against
+`eb705aec5`). Loading 20,000 objects with a shared `name` and a different field per row into a 580-point
+table with one `renderCell` column took 29.864 ms before and 5.734 ms after indexing the columns once.
+Medians of the load commit in seven alternating pairs of headless debug `nsh test --trace` runs. Both
+emitted 155 ops, 380 mount items and 111 nodes.
+
 Grid lines hashed by their number (`nsh-core` `style.rs`, 2026-12-29, Apple M3, release without LTO, against
 `eae78e111`): Rust styles that differ only in a grid line, as the cells of a `TextView` table do, all hashed alike, so
 each lookup of a cell's lowered style compared it with those of the rows before. "Rust styles hashed by their values"
@@ -17,6 +23,26 @@ headless process per opening and closing):
 | 1,000 | 297 ms | 97.8 ms | 6,108 M | 1,657 M | 51,072 |
 
 As many Markdown paragraphs or TSX buttons take the same instructions as before (within 1%).
+
+RichEditor search offsets (`nsh-base` `rich_editor/extensions/search.rs`, 2026-12-30, Windows, dev profile,
+against `82edd0fc5`). Finding `a` in one paragraph of `"中 " + "a ".repeat(n)` counts UTF-16 units from the
+previous match instead of from the start of the paragraph. The timings cover `editor.run(query)` with the editor
+and `query = setSearchState({ search: "a" })` prepared in advance. Medians of four alternating pairs of
+`nsh test --trace` runs, five calls per size after one warm-up in each run.
+
+| Matches | Before | After |
+|---:|---:|---:|
+| 500 | 3.24 ms | 0.51 ms |
+| 1,000 | 11.61 ms | 1.06 ms |
+| 2,000 | 44.15 ms | 2.27 ms |
+
+With the same 2,000 matches in ASCII alone, 7.58 ms to 2.19 ms. The benchmark app mounted 95 items (90 ops,
+23 nodes) on both builds.
+
+DataTable plain text copies (`nsh-base` `data_table/data.rs`, 2026-12-29, Apple M5, against `eb705aec5`).
+Writing each number directly into the output buffer took the median commit for `copy()` on a selected
+column of 100,000 integers (0 through 99,999) from 19.28 ms to 14.87 ms. Both sent one clipboard command
+(one op, one mount item, 65 nodes). Seven alternating pairs of headless debug `nsh test --trace` runs.
 
 macOS ASCII text shaping/glyph-stamp rasterization, parallel multi-script pre-measurement, paint-only reactive style
 patching, leaf-layer frame caching, `CADisplayLink` frame-pacing grace, IOSurface pool & layout-cache memory bounds,
@@ -84,6 +110,22 @@ scenes (`proc_pid_rusage` `RUSAGE_INFO_V4`, medians of 3 runs per animation scen
 2535 µs, first frame 4130 µs). `python3 examples/bench/jank/jank.py --runs 3`: `OK: within budget` (startup median
 348 ms; animation `frame_p95 = 0.58 ms`, `gap_p95 = 8.33 ms`, `over_pct = 0`; scroll `frame_p95 = 1.69 ms`,
 `gap_p95 = 8.34 ms`, `over_pct = 0`).
+
+RichEditor word steps (`nsh-base` `rich_editor/view/controller.rs`, 2026-12-30, Apple M5, against
+`9d81f1660`). Looking up the next word edge halfway through a 13,000 UTF-16 unit paragraph of mixed text,
+including resolving the position and building the paragraph text, took 143.07 µs before and 53.83 µs after
+stopping at the requested edge (release without LTO, median of 15 alternating pairs). In headless debug
+`nsh test --trace`, 40 alternating Option+Right and Option+Left steps halfway through a 21,000-unit
+paragraph took 138.03 ms before and 102.82 ms after (median of nine alternating pairs, from the first key event
+line to the 41st on the trace reader). The commit after dispatch took 151 µs before and 168 µs after
+(median of 369 keys per build, zero ops, six mount items and 23 nodes each).
+
+RichEditor logical caret steps (`nsh-base` `rich_editor/view/controller.rs`, 2026-12-29, Apple M5, against
+`eb705aec5`). Near the end of 65,520 bytes of repeated `demo 中 👩‍💻 `, a single boundary lookup took
+34.97 µs before and 20.31 µs after keeping the converted UTF-16 position (release, median of 21 paired
+runs of 100 alternating left and right lookups). The headless debug `nsh test --trace` commit following
+a key took 290 µs before and 307 µs after (77 arrows per build at the end of 2,048 repetitions, zero ops,
+six mount items and 23 nodes each). The commit timer excludes the preceding key dispatch.
 
 RichEditor tables with a vertical merge (`nsh-base` `rich_editor/tables/map.rs`, 2026-12-26, Linux x86-64,
 Intel Xeon Platinum 8573C, release, against `9253387c7`). In `bench_table_map_rowspans` one cell spans the first
@@ -495,6 +537,14 @@ min–max across rounds):
 commit 618 µs, first frame 4,685 µs). `rows_content_height_never_measures_widths` and
 `edited_keeps_widest_cached_unless_widest_row_shrinks_or_turns_eager` pin the zero-measure and exact incremental
 invariants.
+
+Editor fold all after folding level 1 (`nsh-base` `editor/state.rs`, 2026-12-30, Apple M5, against
+`9d81f1660`). On 5,000 copies of the state tests' seven-line fixture (10,000 fold regions), installing all
+folds including the display rebuild took 27.63 ms before and 0.23 ms after checking the ordered candidates
+once (release without LTO, median of 15 alternating pairs). The first fold all on 5,000 regions took 357 µs
+before and 336 µs after. In headless debug `nsh test --trace` on 1,000 copies after `foldLevel(1)`, the
+`foldAll` commit took 11.34 ms before and 6.13 ms after (median of nine alternating pairs, one op, zero mount
+items and 763 nodes each). The outer folds already hid the nested ones.
 
 Editor local indentation folding (`nsh-base` `editor/{fold,state,view}.rs`, 2026-12-10, Linux x86_64, AMD Ryzen 9 7950X,
 release, against `79cdf201c`):
@@ -1942,6 +1992,13 @@ size, release CLI, headless): the commit taking 50 006 diagnostics and 50 002 de
 resolving them (before: 145 ms, 53 and 52 ms, four rope lookups per position; the gutter's severities and the
 diagnostics at a point scanned every mark).
 
+DiffView line pairing (`nsh-base` `diff/model.rs`, 2026-12-30, Apple M5, against `9d81f1660`).
+Pairing a 64 by 64 block from `bench_diff_line_pairing` took 364 µs before and 171 µs after sharing
+token IDs within a block and scanning ASCII by byte (release without LTO, median of 15 alternating pairs).
+The 8 by 8 case took 18.50 µs before and 8.38 µs after. In headless debug `nsh test --trace`, changing
+eight 64-line blocks separated by unchanged lines took 105.24 ms before and 95.22 ms after for the update
+commit (median of nine alternating pairs, one op, 6,926 mount items and 2,256 nodes each).
+
 DiffView hunk updates (2026-12-11, macOS arm64, debug, against `39f2c560d`). In
 `nsh test examples/gallery/App.tsx --trace`, set the viewport to 1000 × 720, open DiffView in Split, wait for syntax
 colors, then press `label:Revert change 1`. The press commits 242 → 213 mount items (40 → 11 text items), with
@@ -1976,8 +2033,8 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
 
 - counter, headless (debug): first frame ~0.5–0.65ms (58 ops / 49 mount items), one tap ~0.15ms (12 ops / 8 items).
 - counter, Catalyst (release): first frame ~1.05–1.15ms (of which ~0.7ms is cold CoreText layout of 10 texts), one tap ~0.12ms.
-- Hot reload: ~120ms from saving a file to the device running the new version (file event latency and ~60ms of development
-  bundling included); applying a hot update takes 0.2–0.5ms on the engine thread.
+- Hot reload: ~300ms from saving a file to the device running the new version (file event latency, 200ms for the save's
+  other files (`nsh-cli` `debounce.rs`) and ~60ms of development bundling included); applying a hot update takes 0.2–0.5ms on the engine thread.
 - gallery Photos list (`examples/gallery/Bench.tsx`, debug, headless): first frame 653 ops / 224 nodes, ~2.7ms (list bind
   rounds included).
 - Paced list binds (`Bench.tsx` scrolled 3000 pt, release, headless, three runs): the first commit binds the viewport,
