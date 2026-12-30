@@ -538,6 +538,20 @@ commit 618 µs, first frame 4,685 µs). `rows_content_height_never_measures_widt
 `edited_keeps_widest_cached_unless_widest_row_shrinks_or_turns_eager` pin the zero-measure and exact incremental
 invariants.
 
+Editor subword moves (`nsh-base` `editor/movement.rs`, 2026-12-30, Apple M5, against `7a1b0b2ff`). Starting
+at column zero, run six pairs of `moveSubwordRight` and `moveSubwordLeft`, one more right and a selection
+read in one press. The move scans the rope to the next part without copying the identifier or collecting all
+its boundaries. Median commit times from nine alternating pairs of headless debug `nsh test --trace` runs.
+Each commit kept 14 ops, 28 nodes and the same mount item count. The caret ended at column 3 for `fooBar`
+and 3,072 for the lowercase control.
+
+| Editor text | Before | After | Mount items |
+| --- | ---: | ---: | ---: |
+| `fooBar` | 5.356 ms | 5.045 ms | 6 |
+| `fooBar` × 64 | 235.668 ms | 18.017 ms | 6 |
+| `fooBar` × 512 | 205.541 ms | 4.501 ms | 6 |
+| `foobar` × 512 | 254.009 ms | 148.723 ms | 19 |
+
 Editor fold all after folding level 1 (`nsh-base` `editor/state.rs`, 2026-12-30, Apple M5, against
 `9d81f1660`). On 5,000 copies of the state tests' seven-line fixture (10,000 fold regions), installing all
 folds including the display rebuild took 27.63 ms before and 0.23 ms after checking the ordered candidates

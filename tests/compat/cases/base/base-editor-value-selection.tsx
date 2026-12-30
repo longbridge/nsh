@@ -37,6 +37,16 @@ export default function BaseEditorValueSelection() {
       <View testID="wide" style={{ height: 20 }} onPress={() => value.set("a中a")} />
       <View testID="next" style={{ height: 20 }} onPress={() => editor.run("selectNextOccurrence")} />
       <View
+        testID="subword"
+        style={{ height: 20 }}
+        onPress={() => {
+          value.set("HTTPParser__id");
+          select(0, 5, 5);
+          editor.run("moveSubwordLeft");
+          editor.run("selectSubwordRight");
+        }}
+      />
+      <View
         testID="swap"
         style={{ height: 20 }}
         onPress={async () => editor.setSelections((await editor.selections()).reverse())}
