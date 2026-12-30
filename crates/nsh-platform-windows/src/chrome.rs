@@ -565,9 +565,12 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             choose(surface, hwnd, 0, Some(*role), None);
         }
         // Quits as above, then the runner starts the app again; an
-        // embedding app's window is its own.
+        // embedding app's window is its own. When a session end is pending,
+        // approve it and quit without spawning a replacement process.
         DesktopCommand::Restart => {
-            if crate::app::request_restart() {
+            if crate::quit_request::system_pending(surface) {
+                quit(surface);
+            } else if crate::app::request_restart() {
                 quit(surface);
             }
         }

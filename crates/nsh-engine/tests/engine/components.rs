@@ -4302,6 +4302,139 @@ fn a_local_engine_answers_a_quit_request_within_the_pump_that_takes_it() {
     );
 }
 
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+const UPDATER_QUIT_REQUEST: &str = r#"import { mount, signal, Text } from "nsh";
+import { Application, Window } from "nsh/desktop";
+import { restartToPackage } from "nsh/updater";
+
+const requests = signal(0);
+const resolved = signal(0);
+Application.on("quitRequest", () => {
+  const n = requests() + 1;
+  requests.set(n);
+  if (n === 1) {
+    Application.cancelQuitRequest();
+  } else {
+    Application.quit();
+  }
+});
+
+mount(() => (
+  <Window id="main">
+    <Text onPress={() => { restartToPackage().then(() => resolved.set(resolved() + 1)); }}>
+      {`requests ${requests()} resolved ${resolved()}`}
+    </Text>
+  </Window>
+));
+"#;
+
+/// Desktop updater restarts (`restartToPackage`) honor `Application.on("quitRequest")`:
+/// cancelling keeps the app running and resolves cleanly; approving via
+/// `Application.quit()` restarts the app instead of plain quitting.
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+#[test]
+fn updater_restart_to_package_honors_quit_request_on_desktop() {
+    use nsh_core::desktop::DesktopCommand;
+
+    let data_dir =
+        std::env::temp_dir().join(format!("nsh-updater-quit-request-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let updates_dir = data_dir.join("updates");
+    std::fs::create_dir_all(&updates_dir).unwrap();
+    std::fs::write(updates_dir.join("next.nshpkg"), b"pkg").unwrap();
+
+    let mut cfg = app_config(
+        UPDATER_QUIT_REQUEST,
+        Environment {
+            os: nsh_engine::Os::MacOs,
+            ..Environment::default()
+        },
+        None,
+        None,
+    );
+    cfg.data_dir = Some(data_dir.clone());
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let engine = Engine::start(cfg, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+
+    let app_commands = |batches: &[MountBatch]| -> Vec<DesktopCommand> {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .filter_map(|item| match item {
+                MountItem::Command {
+                    id: ROOT_ID,
+                    command: Command::Desktop(command),
+                } => Some((**command).clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let press_id = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .find_map(|item| match item {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            })
+    };
+
+    let mut boot = until(&rx, |b| {
+        app_commands(std::slice::from_ref(b)).contains(&DesktopCommand::SetQuitOnRequest(false))
+    });
+    if press_id(&boot).is_none() {
+        boot.extend(until(&rx, |b| press_id(std::slice::from_ref(b)).is_some()));
+    }
+    let button = press_id(&boot).expect("pressable trigger mounted");
+
+    // First press: quitRequest cancels -> no Restart/Quit emitted, promise resolves.
+    engine
+        .control()
+        .dispatch_event(button, EventKind::Press, EventPayload::None);
+    let cancelled = until(&rx, |b| {
+        shows(b, "requests 1 resolved 1")
+            || app_commands(std::slice::from_ref(b)).contains(&DesktopCommand::Restart)
+    });
+    assert!(
+        cancelled.iter().any(|b| shows(b, "requests 1 resolved 1")),
+        "quitRequest must run and cancel cleanly: {cancelled:?}"
+    );
+    let cmds = app_commands(&cancelled);
+    assert!(
+        !cmds.contains(&DesktopCommand::Restart) && !cmds.contains(&DesktopCommand::Quit),
+        "cancelling quitRequest must not quit or restart: {cmds:?}"
+    );
+
+    // Second press: quitRequest approves via Application.quit() -> Restart emitted.
+    engine
+        .control()
+        .dispatch_event(button, EventKind::Press, EventPayload::None);
+    let approved = until(&rx, |b| {
+        app_commands(std::slice::from_ref(b)).contains(&DesktopCommand::Restart)
+    });
+    let cmds = app_commands(&approved);
+    assert!(cmds.contains(&DesktopCommand::Restart), "{cmds:?}");
+    assert!(!cmds.contains(&DesktopCommand::Quit), "{cmds:?}");
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
 const WINDOW: &str = r#"import { mount, Text } from "nsh";
 import { Menu, Window, currentWindow } from "nsh/desktop";
 import os from "os";

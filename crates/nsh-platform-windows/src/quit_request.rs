@@ -119,6 +119,11 @@ fn hold(surface: &Surface) {
     });
 }
 
+/// Whether a system session end (`WM_QUERYENDSESSION`) is currently pending.
+pub(crate) fn system_pending(surface: &Surface) -> bool {
+    surface.chrome.quit_requests.pending.get() == Some(true)
+}
+
 /// Clears the pending request, whether one was pending. The app approved
 /// it (`DesktopCommand::Quit`: a session's end it held goes on once the
 /// app has gone), refused it (`DesktopCommand::CancelQuitRequest`: a
@@ -239,8 +244,24 @@ mod tests {
         let view = standalone_view();
         let surface = view.surface();
         assert!(ask(surface, true));
+        assert!(system_pending(surface));
         assert_eq!(pending(surface), Some(true));
         crate::chrome::command(surface, &DesktopCommand::Quit);
+        assert!(!system_pending(surface));
+        assert_eq!(pending(surface), None);
+        close(view);
+    }
+
+    #[test]
+    fn restart_approves_a_pending_session_end() {
+        let view = standalone_view();
+        let surface = view.surface();
+        assert!(ask(surface, false));
+        assert!(!system_pending(surface));
+        assert!(ask(surface, true));
+        assert!(system_pending(surface));
+        crate::chrome::command(surface, &DesktopCommand::Restart);
+        assert!(!system_pending(surface));
         assert_eq!(pending(surface), None);
         close(view);
     }

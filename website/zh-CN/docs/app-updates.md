@@ -88,7 +88,7 @@ if (update?.canInstall) {
 
 `update` 包含 `version`、`notes`、`url` 和 `canInstall`。装在用户可写位置的桌面打包应用，以及清单提供了带 `sha256` 的 APK 且声明了 `REQUEST_INSTALL_PACKAGES` 与 `UpdateApkProvider` 的直发 Android `.apk` 上，`canInstall` 为 true；iOS、Android Play 商店 `.aab` 包（省略这两项声明，且在混合清单中仅选择 `"android"` 下的商店链接）、商店 `--link` 条目以及装在只有系统可写目录的桌面系统包上为 false。开发运行时 `checkForUpdate` 返回 `null`。
 
-桌面上 `installAndRestart` 像 `Application.restart()` 一样重启应用：当前进程像用户退出时那样退出，进程结束后新版本启动。Android 上 `installAndRestart` 会检查「安装未知应用」权限（未授权时打开系统设置供用户开启），然后拉起系统包安装器安装已校验的 APK。失败或取消时应用保持原样。桌面上不想打断用户时改用 `installOnQuit()`：更新现在就校验好，应用退出时替换，下次启动就是新版本。每个函数、它的错误以及 `nsh.json` 的键见 [nsh/updater 参考](../modules/nsh-updater.md)。
+桌面上，如果应用注册了 `Application.on("quitRequest", ...)`，`installAndRestart`（以及 `promptForUpdate()` 中的「Install and Relaunch」）会先暂存并校验更新而不改动磁盘上的应用，等待监听器处理：调用 `Application.quit()` 后在退出时完成替换并启动新版本，调用 `Application.cancelQuitRequest()` 则保持原应用不变。未注册监听器时直接替换并重启，当前进程退出后新版本启动。Android 上 `installAndRestart` 会检查「安装未知应用」权限（未授权时打开系统设置供用户开启），然后拉起系统包安装器安装已校验的 APK。失败或取消时应用保持原样。桌面上不想打断用户时改用 `installOnQuit()`：更新现在就校验好，应用退出时替换，下次启动就是新版本。每个函数、它的错误以及 `nsh.json` 的键见 [nsh/updater 参考](../modules/nsh-updater.md)。
 
 ## 发布新版本
 

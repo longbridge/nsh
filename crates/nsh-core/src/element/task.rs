@@ -341,6 +341,17 @@ pub(crate) enum Action {
     /// Holds what a pointer down at the page position would press inside
     /// the node, with the layout of the last commit; `None`: it is up.
     PressDownAt(NodeId, Option<crate::Point<crate::Points>>),
+    /// Asks the app's `quitRequest` listeners before restarting (`nsh/updater`):
+    /// if no listener is registered, runs `on_approve` and restarts at once;
+    /// otherwise waits for `Quit`/`Restart` (approve) or cancellation.
+    RequestRestart {
+        id: u64,
+        on_approve: Option<Box<dyn FnOnce()>>,
+        answer: AnswerSlot<bool>,
+    },
+    /// Cancels the pending updater restart `id` if it is still active (sent
+    /// when the caller's future drops before approval).
+    CancelPendingRestart(u64),
 }
 
 /// What a sound or a player asks of the core ([`Action::Audio`]).

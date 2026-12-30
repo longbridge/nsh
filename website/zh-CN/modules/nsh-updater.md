@@ -142,7 +142,7 @@ function installAndRestart(): Promise<void>;
 ```
 
 桌面上，NSH 在应用旁解压更新包，检查包内是否只有一个可运行的应用。macOS 还会校验代码签名。新版本可以更改应用 ID 和名称。
-NSH 替换应用后，按 `Application.restart()` 的方式重启。当前进程退出后，新版本才会启动。Promise 仅在失败时结束，原应用保持不变。
+如果应用监听了 [`quitRequest`](./nsh-desktop.md#退出)（`Application.on("quitRequest", ...)`），已安装的应用在磁盘上保持原样，直到监听器同意：调用 `Application.quit()` 会在应用退出时替换并重启到新版本，调用 `Application.cancelQuitRequest()` 则让应用继续运行、不改动已安装的应用并 resolve Promise（`promptForUpdate()` 窗口会回到就绪状态）。没有 `quitRequest` 监听器时，NSH 立即替换应用并按 `Application.restart()` 的方式重启，Promise 仅在失败时结束，原应用保持不变。当前进程退出后，新版本才会启动。
 
 Android 上，NSH 会在应用私有缓存目录中重新校验摘要并写出只读 APK 副本，确认安装包名与当前应用一致后，通过专用的只读 `UpdateApkProvider` 提供 `content:` URI，若尚未授予「安装未知应用」（`REQUEST_INSTALL_PACKAGES`）权限则打开系统设置引导用户开启，随后拉起 Android 系统包安装器。系统安装器打开后 Promise 即 resolve。
 
@@ -210,7 +210,7 @@ function downloadPackage(onProgress?: ((progress: UpdateProgress) => void) | nul
 function restartToPackage(): Promise<void>;
 ```
 
-重启应用并进入下载好的包。本次运行像用户退出应用时那样结束，所以 Promise 仅在失败时结束。在 macOS、Windows 和 Linux 上，应用会像调用 `Application.restart()` 一样重新启动。iOS 和 Android 上的应用无法自己重新启动，新包会在同一个进程和视图中接替本次运行：应用从第一个页面开始，已保存的数据都在，只存在于内存中的内容会丢失。两种情况下，新包的第一次运行都是[试运行](#下次启动时)。
+重启应用并进入下载好的包。本次运行像用户退出应用时那样结束。在 macOS、Windows 和 Linux 上，如果应用监听了 [`quitRequest`](./nsh-desktop.md#退出)，请求会先交给监听器：`Application.quit()` 重启进入新包，`Application.cancelQuitRequest()` 则让应用继续运行并 resolve Promise；没有监听器时像调用 `Application.restart()` 一样重新启动，Promise 仅在失败时结束。iOS 和 Android 上的应用无法自己重新启动，新包会在同一个进程和视图中接替本次运行：应用从第一个页面开始，已保存的数据都在，只存在于内存中的内容会丢失。两种情况下，新包的第一次运行都是[试运行](#下次启动时)。
 在 iOS 和 Android 上，如果同一进程中还有另一个视图在运行该应用（或已加载、尚未显示），调用会以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝，新包会在应用下次启动时运行。
 启用更新功能后，若还没有下载好的包，调用会以 `ERR_NSH_UPDATE_NOT_DOWNLOADED` 拒绝：请先调用 `downloadPackage()`。
 

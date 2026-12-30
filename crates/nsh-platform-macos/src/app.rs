@@ -1261,7 +1261,20 @@ pub(crate) fn close_main_window(key: u64) -> bool {
 /// With an intercepted system quit pending, runs the engine's cleanup
 /// first, then approves AppKit's process termination instead of returning.
 pub fn quit_app() {
-    dispatch2::DispatchQueue::main().exec_async(|| {
+    finish_quit_or_restart(false);
+}
+
+/// Quits the standalone runner as [`quit_app`] does, and starts the app
+/// again once this process has exited ([`nsh_core::restart`]). With no
+/// standalone runner this has no effect. With an intercepted system quit
+/// pending, approves AppKit's termination (letting `applicationWillTerminate:`
+/// run any staged exit install) without spawning a replacement process.
+pub(crate) fn restart_app() {
+    finish_quit_or_restart(true);
+}
+
+fn finish_quit_or_restart(restart: bool) {
+    dispatch2::DispatchQueue::main().exec_async(move || {
         if RUNNING.with(|running| running.borrow().is_some())
             && let Some(mtm) = MainThreadMarker::new()
         {
@@ -1270,28 +1283,17 @@ pub fn quit_app() {
                 RUNNING.with(|running| running.borrow_mut().as_mut().unwrap().quit_requests.take());
             // Stop the engine and flush storage before AppKit can exit
             // the process. Only a system request uses AppKit termination;
-            // ordinary Quit still returns ownership to run_app's caller.
+            // ordinary Quit/Restart still returns ownership to run_app's caller.
             if system {
                 // Keep AppKit's event loop running to finish termination.
                 stop_running();
                 app.replyToApplicationShouldTerminate(true);
             } else {
+                if restart {
+                    RESTART.set(true);
+                }
                 finish_running(&app);
             }
-        }
-    });
-}
-
-/// Quits the standalone runner as [`quit_app`] does, and starts the app
-/// again once this process has exited ([`nsh_core::restart`]). With no
-/// standalone runner this has no effect.
-pub(crate) fn restart_app() {
-    dispatch2::DispatchQueue::main().exec_async(|| {
-        if RUNNING.with(|running| running.borrow().is_some())
-            && let Some(mtm) = MainThreadMarker::new()
-        {
-            RESTART.set(true);
-            finish_running(&NSApplication::sharedApplication(mtm));
         }
     });
 }

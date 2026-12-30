@@ -1478,6 +1478,28 @@ struct SecondInstances {
     next: Option<AnswerSlot<crate::single_instance::SecondInstance>>,
 }
 
+/// An updater restart waiting for the app's `quitRequest` listeners to
+/// approve (`Application.quit()` / `Application.restart()`) or cancel.
+struct PendingRestart {
+    id: u64,
+    on_approve: Option<Box<dyn FnOnce()>>,
+    answer: AnswerSlot<bool>,
+}
+
+impl PendingRestart {
+    fn approve(mut self) {
+        if let Some(work) = self.on_approve.take() {
+            work();
+        }
+        self.answer.borrow_mut().deliver(true);
+    }
+
+    fn cancel(mut self) {
+        drop(self.on_approve.take());
+        self.answer.borrow_mut().deliver(false);
+    }
+}
+
 /// The core's component state.
 pub(super) struct Components {
     pub(super) web_evaluations: super::web_evaluation::Evaluations,
@@ -1729,6 +1751,9 @@ pub(super) struct Components {
     /// was told its quit requests go to the app
     /// ([`crate::desktop::DesktopCommand::SetQuitOnRequest`]).
     asks_quit: bool,
+    /// An updater restart waiting for the app's `quitRequest` listeners to
+    /// approve (`Application.quit()` / `Application.restart()`) or cancel.
+    pending_restart: Option<PendingRestart>,
     /// Functions for the platform's main thread, for the engine
     /// ([`Core::take_main_thread_tasks`]).
     main_thread: Vec<crate::main_thread::MainThreadTask>,
@@ -1945,6 +1970,7 @@ impl Default for Components {
             text_locale: None,
             shaping_locale: Environment::default().locale,
             asks_quit: false,
+            pending_restart: None,
             main_thread: Vec::new(),
             next_url_open: 0,
             app_settings_opens: FxHashMap::default(),
@@ -2847,6 +2873,9 @@ impl<M: TextEngine> Core<M> {
     /// it did.
     pub(super) fn sync_quit_requests(&mut self) -> bool {
         let asks = !self.components.executor.quit_requests.borrow().is_empty();
+        if !asks {
+            self.cancel_pending_restart();
+        }
         if asks == self.components.asks_quit {
             return false;
         }
@@ -2858,6 +2887,28 @@ impl<M: TextEngine> Core<M> {
             )),
         });
         true
+    }
+
+    /// Cancels any updater restart waiting for `quitRequest`, dropping its
+    /// staged install hook unrun and resolving its caller with `false`.
+    pub(super) fn cancel_pending_restart(&mut self) {
+        if let Some(pending) = self.components.pending_restart.take() {
+            pending.cancel();
+        }
+    }
+
+    #[cfg(all(
+        test,
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    ))]
+    pub(crate) fn in_runtime<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _entered = self.components.runtime.enter();
+        f()
     }
 
     /// Whether the work quit listeners started is still running.
@@ -9862,8 +9913,81 @@ impl<M: TextEngine> Core<M> {
 
     fn apply_action(&mut self, action: Action) {
         match action {
-            Action::Command(id, command) => {
+            Action::Command(id, mut command) => {
+                if id == crate::ROOT_ID
+                    && let Command::Desktop(desktop) = &mut command
+                {
+                    match desktop.as_ref() {
+                        crate::desktop::DesktopCommand::Quit
+                            if self.access.allows_application() =>
+                        {
+                            if let Some(pending) = self.components.pending_restart.take() {
+                                pending.approve();
+                                **desktop = crate::desktop::DesktopCommand::Restart;
+                            }
+                        }
+                        crate::desktop::DesktopCommand::Restart
+                            if self.access.allows_application() =>
+                        {
+                            if let Some(pending) = self.components.pending_restart.take() {
+                                pending.approve();
+                            }
+                        }
+                        crate::desktop::DesktopCommand::CancelQuitRequest
+                        | crate::desktop::DesktopCommand::SetQuitRequestOptions(_) => {
+                            self.cancel_pending_restart();
+                        }
+                        _ => {}
+                    }
+                }
                 let _ = self.apply_op(Op::Command { id, command });
+            }
+            Action::RequestRestart {
+                id,
+                on_approve,
+                answer,
+            } => {
+                if !self.access.allows_application() {
+                    drop(on_approve);
+                    let _ = self.apply_op(Op::Command {
+                        id: crate::ROOT_ID,
+                        command: Command::Desktop(Box::new(
+                            crate::desktop::DesktopCommand::Restart,
+                        )),
+                    });
+                    answer.borrow_mut().deliver(true);
+                    return;
+                }
+                if self.components.executor.quit_requests.borrow().is_empty() {
+                    if let Some(work) = on_approve {
+                        work();
+                    }
+                    let _ = self.apply_op(Op::Command {
+                        id: crate::ROOT_ID,
+                        command: Command::Desktop(Box::new(
+                            crate::desktop::DesktopCommand::Restart,
+                        )),
+                    });
+                    answer.borrow_mut().deliver(true);
+                    return;
+                }
+                self.cancel_pending_restart();
+                self.components.pending_restart = Some(PendingRestart {
+                    id,
+                    on_approve,
+                    answer,
+                });
+                self.quit_requested();
+            }
+            Action::CancelPendingRestart(id) => {
+                if self
+                    .components
+                    .pending_restart
+                    .as_ref()
+                    .is_some_and(|pending| pending.id == id)
+                {
+                    self.cancel_pending_restart();
+                }
             }
             Action::Listen {
                 id,
@@ -10961,6 +11085,7 @@ impl<M: TextEngine> Core<M> {
                             self.components.runtime.main_close_pressed(*reason);
                         }
                         crate::desktop::WindowEvent::QuitRequest if id == crate::ROOT_ID => {
+                            self.cancel_pending_restart();
                             self.quit_requested();
                             return true;
                         }

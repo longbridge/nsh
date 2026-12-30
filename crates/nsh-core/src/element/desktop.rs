@@ -1393,6 +1393,79 @@ pub fn restart() {
     super::desktop_command(DesktopCommand::Restart);
 }
 
+/// Whether at least one `quitRequest` listener is registered on the active
+/// engine (`false` outside a reactive runtime).
+#[cfg_attr(
+    not(all(
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn has_quit_request_listeners() -> bool {
+    super::ambient::try_executor()
+        .is_some_and(|executor| !executor.quit_requests.borrow().is_empty())
+}
+
+/// Asks the app's `quitRequest` listeners before restarting (`nsh/updater`):
+/// runs `on_approve` (if any) and emits [`DesktopCommand::Restart`] when the
+/// app approves (`quit()` / `restart()`), or drops `on_approve` unrun and
+/// resolves `false` if cancelled (`cancelQuitRequest()`, removing the last
+/// listener, changing quit-request options, an external quit request, closing
+/// the last window, or dropping the returned future).
+#[cfg_attr(
+    not(all(
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn request_restart(
+    on_approve: Option<Box<dyn FnOnce()>>,
+) -> impl Future<Output = bool> + 'static {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+    struct CancelOnDrop(Option<u64>);
+
+    impl CancelOnDrop {
+        fn disarm(&mut self) {
+            self.0 = None;
+        }
+    }
+
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            if let Some(id) = self.0.take() {
+                super::ambient::act_if_running(super::task::Action::CancelPendingRestart(id));
+            }
+        }
+    }
+
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let (answer, slot) = super::task::Answer::new();
+    super::act(super::task::Action::RequestRestart {
+        id,
+        on_approve,
+        answer: slot,
+    });
+    let mut guard = CancelOnDrop(Some(id));
+    async move {
+        let approved = answer.await;
+        guard.disarm();
+        approved
+    }
+}
+
 /// The first launch of this desktop app (TS: `Application.launch()`), in
 /// the same form as [`super::next_second_instance`]. Empty in embedded
 /// views and on other platforms. Treat arguments as untrusted input.

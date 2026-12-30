@@ -280,6 +280,7 @@ impl<M: TextEngine> Core<M> {
                 self.default_quit_mode
             });
             if mode.quits(self.components.environment.os) {
+                self.cancel_pending_restart();
                 self.commands.push((
                     ROOT_ID,
                     Command::Desktop(Box::new(crate::desktop::DesktopCommand::Quit)),

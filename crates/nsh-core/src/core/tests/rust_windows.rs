@@ -1291,6 +1291,274 @@ fn a_quit_request_answered_at_once_quits_in_the_same_commit() {
 }
 
 #[test]
+fn pending_restart_approves_on_quit_and_cancels_cleanly() {
+    use std::cell::Cell;
+
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.apply(Op::Command {
+        id: crate::ROOT_ID,
+        command: Command::Desktop(Box::new(DesktopCommand::SetQuitMode(
+            crate::desktop::QuitMode::LastWindowClosed,
+        ))),
+    })
+    .unwrap();
+    c.mount_root(&Root::of::<Empty>());
+    let _ = c.commit();
+
+    let pump = |c: &mut Core<FakeEngine>| -> Vec<DesktopCommand> {
+        c.run_component_tasks();
+        c.commit().map(|b| app_commands(&b)).unwrap_or_default()
+    };
+
+    // 1. Without a `quitRequest` listener, `request_restart` runs its hook
+    //    and restarts immediately.
+    let approved_flag = Rc::new(Cell::new(false));
+    let outcome = Rc::new(Cell::new(None));
+    {
+        let _entered = c.components.runtime.enter();
+        let approved_flag = approved_flag.clone();
+        let outcome = outcome.clone();
+        crate::element::spawn(async move {
+            let ok = crate::element::desktop::request_restart(Some(Box::new(move || {
+                approved_flag.set(true);
+            })))
+            .await;
+            outcome.set(Some(ok));
+        });
+    }
+    let cmds = pump(&mut c);
+    assert!(approved_flag.get());
+    assert_eq!(cmds, [DesktopCommand::Restart]);
+    let _ = pump(&mut c);
+    assert_eq!(outcome.get(), Some(true));
+
+    // Register a `quitRequest` listener.
+    let heard = Rc::new(Cell::new(0usize));
+    let (owner, ()) = {
+        let _entered = c.components.runtime.enter();
+        let heard = heard.clone();
+        crate::element::create_root(move || {
+            crate::element::desktop::on_quit_request(move || heard.set(heard.get() + 1));
+        })
+    };
+    let cmds = pump(&mut c);
+    assert_eq!(cmds, [DesktopCommand::SetQuitOnRequest(false)]);
+
+    // Helper to track whether `on_approve` ran or was dropped unrun.
+    struct Track(Rc<Cell<usize>>);
+    impl Drop for Track {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+    let start_restart = |c: &mut Core<FakeEngine>| {
+        let ran = Rc::new(Cell::new(0usize));
+        let dropped = Rc::new(Cell::new(0usize));
+        let outcome = Rc::new(Cell::new(None));
+        let (task_owner, ()) = {
+            let _entered = c.components.runtime.enter();
+            let ran = ran.clone();
+            let dropped = dropped.clone();
+            let outcome = outcome.clone();
+            crate::element::create_root(move || {
+                crate::element::spawn(async move {
+                    let track = Track(dropped);
+                    let ok = crate::element::desktop::request_restart(Some(Box::new(move || {
+                        let _keep = track;
+                        ran.set(ran.get() + 1);
+                    })))
+                    .await;
+                    outcome.set(Some(ok));
+                });
+            })
+        };
+        (task_owner, ran, dropped, outcome)
+    };
+
+    // 2. Listener cancels via `cancel_quit_request`: hook dropped unrun,
+    //    no Quit/Restart emitted, future resolves `false`, and a subsequent
+    //    `quit()` sends plain `Quit` (not `Restart`).
+    let (_t, ran, dropped, outcome) = start_restart(&mut c);
+    let cmds = pump(&mut c);
+    assert_eq!(heard.get(), 1);
+    assert!(cmds.is_empty(), "waits for app decision: {cmds:?}");
+    assert_eq!(ran.get(), 0);
+    assert_eq!(dropped.get(), 0);
+    {
+        let _entered = c.components.runtime.enter();
+        crate::element::desktop::cancel_quit_request();
+    }
+    let cmds = pump(&mut c);
+    assert_eq!(cmds, [DesktopCommand::CancelQuitRequest]);
+    assert_eq!(ran.get(), 0);
+    assert_eq!(dropped.get(), 1);
+    assert_eq!(outcome.get(), Some(false));
+    {
+        let _entered = c.components.runtime.enter();
+        crate::element::desktop::quit();
+    }
+    assert_eq!(pump(&mut c), [DesktopCommand::Quit]);
+
+    // 3. Listener approves asynchronously via `quit()`: hook runs once and
+    //    `Quit` becomes `Restart`.
+    let (_t, ran, dropped, outcome) = start_restart(&mut c);
+    let cmds = pump(&mut c);
+    assert_eq!(heard.get(), 2);
+    assert!(cmds.is_empty());
+    assert_eq!(ran.get(), 0);
+    {
+        let _entered = c.components.runtime.enter();
+        crate::element::desktop::quit();
+    }
+    let cmds = pump(&mut c);
+    assert_eq!(cmds, [DesktopCommand::Restart]);
+    assert_eq!(ran.get(), 1);
+    assert_eq!(dropped.get(), 1);
+    assert_eq!(outcome.get(), Some(true));
+
+    // 4. Direct `Application.restart()` while listening stays programmatic
+    //    (does not re-enter `quitRequest`), and approves a pending updater
+    //    restart if one is active.
+    let heard_before = heard.get();
+    {
+        let _entered = c.components.runtime.enter();
+        crate::element::desktop::restart();
+    }
+    assert_eq!(pump(&mut c), [DesktopCommand::Restart]);
+    assert_eq!(heard.get(), heard_before);
+
+    let (_t, ran, _, outcome) = start_restart(&mut c);
+    let _ = pump(&mut c);
+    {
+        let _entered = c.components.runtime.enter();
+        crate::element::desktop::restart();
+    }
+    assert_eq!(pump(&mut c), [DesktopCommand::Restart]);
+    assert_eq!(ran.get(), 1);
+    assert_eq!(outcome.get(), Some(true));
+
+    // 5. External `WindowEvent::QuitRequest` (e.g. Cmd+Q) supersedes a
+    //    pending updater restart so answering Cmd+Q quits instead of
+    //    restarting.
+    let (_t, ran, dropped, outcome) = start_restart(&mut c);
+    let _ = pump(&mut c);
+    let heard_before = heard.get();
+    c.component_event(
+        crate::ROOT_ID,
+        EventKind::Window,
+        &EventPayload::Window(Box::new(WindowEvent::QuitRequest)),
+    );
+    let cmds = pump(&mut c);
+    assert!(cmds.is_empty());
+    assert_eq!(heard.get(), heard_before + 1);
+    assert_eq!(ran.get(), 0);
+    assert_eq!(dropped.get(), 1);
+    assert_eq!(outcome.get(), Some(false));
+    {
+        let _entered = c.components.runtime.enter();
+        crate::element::desktop::quit();
+    }
+    assert_eq!(pump(&mut c), [DesktopCommand::Quit]);
+
+    // 6. Changing `set_quit_request_options` cancels a pending restart.
+    let (_t, ran, dropped, outcome) = start_restart(&mut c);
+    let _ = pump(&mut c);
+    {
+        let _entered = c.components.runtime.enter();
+        crate::element::desktop::set_quit_request_options(
+            crate::desktop::QuitRequestOptions::default().system(true),
+        );
+    }
+    let _ = pump(&mut c);
+    assert_eq!(ran.get(), 0);
+    assert_eq!(dropped.get(), 1);
+    assert_eq!(outcome.get(), Some(false));
+
+    // 7. Dropping the waiting task (e.g. closing the update prompt window)
+    //    cancels the pending restart.
+    let (task_owner, ran, dropped, _) = start_restart(&mut c);
+    let _ = pump(&mut c);
+    {
+        let _entered = c.components.runtime.enter();
+        task_owner.dispose();
+    }
+    let _ = pump(&mut c);
+    assert_eq!(ran.get(), 0);
+    assert_eq!(dropped.get(), 1);
+    {
+        let _entered = c.components.runtime.enter();
+        crate::element::desktop::quit();
+    }
+    assert_eq!(pump(&mut c), [DesktopCommand::Quit]);
+
+    // 8. Closing the last window under `QuitMode::LastWindowClosed` cancels
+    //    any pending updater restart and sends plain `Quit`.
+    let win = {
+        let _entered = c.components.runtime.enter();
+        crate::element::desktop::open_window(window().id("one").content(view)).unwrap()
+    };
+    let _ = pump(&mut c);
+    let (_t, ran, dropped, outcome) = start_restart(&mut c);
+    let _ = pump(&mut c);
+    {
+        let _entered = c.components.runtime.enter();
+        win.close();
+    }
+    let cmds = pump(&mut c);
+    assert!(cmds.contains(&DesktopCommand::Quit), "{cmds:?}");
+    assert!(!cmds.contains(&DesktopCommand::Restart), "{cmds:?}");
+    assert_eq!(ran.get(), 0);
+    assert_eq!(dropped.get(), 1);
+    c.run_component_tasks();
+    assert_eq!(outcome.get(), Some(false));
+
+    // 9. Removing the last listener without calling `quit()` cancels the
+    //    pending restart.
+    let (_t, ran, dropped, outcome) = start_restart(&mut c);
+    let _ = pump(&mut c);
+    {
+        let _entered = c.components.runtime.enter();
+        owner.dispose();
+    }
+    let cmds = pump(&mut c);
+    assert_eq!(cmds, [DesktopCommand::SetQuitOnRequest(true)]);
+    assert_eq!(ran.get(), 0);
+    assert_eq!(dropped.get(), 1);
+    c.run_component_tasks();
+    assert_eq!(outcome.get(), Some(false));
+
+    // 10. Removing the last listener AND calling `quit()` in the same turn
+    //     still approves the pending restart before `sync_quit_requests`.
+    let (owner2, ()) = {
+        let _entered = c.components.runtime.enter();
+        crate::element::create_root(move || {
+            let own = crate::element::Owner::current();
+            crate::element::desktop::on_quit_request(move || {
+                own.dispose();
+                crate::element::desktop::quit();
+            });
+        })
+    };
+    let _ = pump(&mut c);
+    let (_t, ran, _, outcome) = start_restart(&mut c);
+    let cmds = pump(&mut c);
+    assert!(cmds.contains(&DesktopCommand::Restart), "{cmds:?}");
+    assert!(
+        cmds.contains(&DesktopCommand::SetQuitOnRequest(true)),
+        "{cmds:?}"
+    );
+    assert!(!cmds.contains(&DesktopCommand::Quit), "{cmds:?}");
+    assert_eq!(ran.get(), 1);
+    let _ = pump(&mut c);
+    assert_eq!(outcome.get(), Some(true));
+    let _ = owner2;
+}
+
+#[test]
 fn the_app_hears_reopens_and_its_last_window_closing() {
     use crate::element::desktop::open_window;
     let mut c = core();

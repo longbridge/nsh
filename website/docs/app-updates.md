@@ -100,8 +100,10 @@ iOS, in Android Play Store `.aab` builds (which omit both `REQUEST_INSTALL_PACKA
 only a store `--link` under `"android"`), when the manifest entry is a store `--link`, and on the desktop under a directory
 only the system writes (such as a system package). In a development run `checkForUpdate` resolves `null`.
 
-On the desktop, `installAndRestart` restarts the app as `Application.restart()` does: this run quits as when the user
-quits it, and the new version starts once it has exited. On Android, `installAndRestart` checks the "Install unknown
+On the desktop, `installAndRestart` (including `promptForUpdate()`'s "Install and Relaunch") honors
+`Application.on("quitRequest", ...)` when registered: the update is staged without modifying the installed app until
+the listener approves with `Application.quit()`, and cancelling with `Application.cancelQuitRequest()` leaves the
+installed app unchanged. Without a listener, this run quits and the new version starts once it has exited. On Android, `installAndRestart` checks the "Install unknown
 apps" permission (opening system settings to grant it if needed) and launches Android's package installer for the
 verified APK. If installation fails or the user cancels, the app stays as it was. On the desktop, call `installOnQuit()`
 to install without interrupting the user: the update is checked now and replaces the app when it quits, and the next

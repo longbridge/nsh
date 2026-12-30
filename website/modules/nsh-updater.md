@@ -191,9 +191,13 @@ function installAndRestart(): Promise<void>;
 ```
 
 On the desktop, NSH unpacks the archive next to the app and checks that it contains one runnable app. On macOS it also
-checks the code signature. The app can change its ID and name. NSH replaces the app and restarts it as
-`Application.restart()` does. The new version starts after this process exits. The promise settles only on failure,
-leaving the installed app unchanged.
+checks the code signature. The app can change its ID and name. If the app listens to
+[`quitRequest`](./nsh-desktop.md#quitting) (`Application.on("quitRequest", ...)`), the installed app on disk is left
+unchanged until the listener approves: calling `Application.quit()` swaps the staged update in as the app exits and
+restarts into the new version, while `Application.cancelQuitRequest()` keeps the app running without modifying the
+installed app and resolves the promise (in `promptForUpdate()`, the prompt returns to ready). Without a `quitRequest`
+listener, NSH replaces the app and restarts it as `Application.restart()` does, and the promise settles only on failure,
+leaving the installed app unchanged. The new version always starts after this process exits.
 
 On Android, NSH stages a digest-verified, read-only copy of the downloaded APK into its private cache directory, checks
 that the APK's package name matches the running app, serves it through the dedicated read-only `UpdateApkProvider`,
@@ -294,8 +298,11 @@ leaves nothing behind).
 function restartToPackage(): Promise<void>;
 ```
 
-Restarts the app into the downloaded package. This run ends as when the user quits the app, so the promise settles only
-on failure. On macOS, Windows and Linux the app starts again as `Application.restart()` does. On iOS and Android, where
+Restarts the app into the downloaded package. This run ends as when the user quits the app. On macOS, Windows and Linux,
+if the app listens to [`quitRequest`](./nsh-desktop.md#quitting), the request reaches its listeners first:
+`Application.quit()` restarts into the package, while `Application.cancelQuitRequest()` keeps the app running and
+resolves the promise; without a listener the app starts again as `Application.restart()` does and the promise settles
+only on failure. On iOS and Android, where
 an app cannot start itself, the package takes this run's place in the same process and view: the app begins at its first
 screen, what it stored stays and what it only had in memory is gone. The first run is a [trial](#at-the-next-start)
 either way. While another view of the same process runs the app too, or loaded it and has yet to show it, the call

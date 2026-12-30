@@ -13,7 +13,7 @@ use std::{
 use nsh_core::{
     desktop::QuitRequestOptions,
     element::desktop::{
-        cancel_quit_request, on_quit_request, quit, set_quit_request_options, window,
+        cancel_quit_request, on_quit_request, quit, restart, set_quit_request_options, window,
     },
     prelude::*,
 };
@@ -36,6 +36,8 @@ fn App() -> impl IntoElement {
         on_quit_request(move || {
             if case == "approves" {
                 quit();
+            } else if case == "restarts" {
+                restart();
             } else {
                 cancel_quit_request();
                 set_timeout(Duration::from_millis(300), quit);
@@ -121,6 +123,10 @@ pub(super) fn run() {
         // AppKit ends the process.
         ("approves", true, 0, "at exit\n"),
         ("approves", false, 0, "at exit\nreturned\n"),
+        // Calling restart() during a pending system quit still approves
+        // AppKit's termination (running at-exit work) instead of cancelling
+        // logout or respawning.
+        ("restarts", true, 0, "at exit\n"),
         // The app quits by itself later.
         ("refuses", true, CANCELLED, "at exit\nreturned\n"),
         ("refuses", false, CANCELLED, "at exit\nreturned\n"),

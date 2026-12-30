@@ -134,6 +134,16 @@ fn notes_classes() -> TextViewClasses {
     }
 }
 
+/// Next stage after `prompt.install_and_restart()` settles: `Ok(())` means
+/// the app's `quitRequest` listener cancelled the restart, returning the
+/// prompt to `Stage::Ready`; `Err(e)` reports the failure.
+fn after_relaunch(result: Result<(), String>) -> Stage {
+    match result {
+        Ok(()) => Stage::Ready,
+        Err(e) => Stage::Failed(e),
+    }
+}
+
 fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
     let window = current_window();
     // The footer's branches go as the stage changes, and a task spawned
@@ -256,13 +266,14 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
                 let relaunch = {
                     let prompt = prompt.clone();
                     move || {
+                        if stage.get_untracked() == Stage::Installing {
+                            return;
+                        }
                         stage.set(Stage::Installing);
                         let installed = prompt.install_and_restart();
                         owner.run(|| {
                             spawn(async move {
-                                if let Err(e) = installed.await {
-                                    stage.set(Stage::Failed(e));
-                                }
+                                stage.set(after_relaunch(installed.await));
                             });
                         });
                     }
@@ -271,6 +282,9 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
                     let prompt = prompt.clone();
                     let close = close.clone();
                     move || {
+                        if stage.get_untracked() == Stage::Installing {
+                            return;
+                        }
                         stage.set(Stage::Installing);
                         let installed = prompt.install_on_quit();
                         let close = close.clone();
@@ -450,5 +464,14 @@ mod tests {
             "3.2 MB of 18.4 MB"
         );
         assert_eq!(progress_label(512_000, None), "0.5 MB");
+    }
+
+    #[test]
+    fn cancelled_relaunch_returns_prompt_to_ready() {
+        assert_eq!(after_relaunch(Ok(())), Stage::Ready);
+        assert_eq!(
+            after_relaunch(Err("bad signature".into())),
+            Stage::Failed("bad signature".into())
+        );
     }
 }

@@ -241,8 +241,15 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             crate::quit_request::answer(surface);
         }
         DesktopCommand::PerformMenuRole(role) => choose(surface, 0, Some(*role)),
-        // Quits as above, then the runner starts the app again.
-        DesktopCommand::Restart => crate::app::restart(),
+        // Quits as above, then the runner starts the app again; when a
+        // session end is pending, approve it and quit without respawning.
+        DesktopCommand::Restart => {
+            if crate::quit_request::approve(surface) {
+                crate::app::quit();
+            } else {
+                crate::app::restart();
+            }
+        }
         // Addressed to a dialog root ([`crate::window`]).
         DesktopCommand::OpenWindow(_) => {}
         // GTK's menu bar always shows.

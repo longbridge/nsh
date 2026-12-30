@@ -43,7 +43,9 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    wait or stall timeout, deleting its `.part` files; the next download waits for that transfer to end first.
 5. `installAndRestart`:
    - On desktop, unpacks next to the app (at most 8 GiB, and 1,000,000 parts in the paths of its entries and 64 in one, `install::LIMITS`; permissions kept, but no
-     set-user-ID, set-group-ID or sticky bit; symbolic links are made last, so an archive with an entry behind one is refused), checks the new app, swaps it in (or, on Windows when Restart
+     set-user-ID, set-group-ID or sticky bit; symbolic links are made last, so an archive with an entry behind one is refused) and checks the new app (`Installation::stage`).
+     When the app has a `quitRequest` listener (`Application.on("quitRequest", ...)` / `on_quit_request`), the installed app on disk and any prior `installOnQuit` hook are left untouched while the core delivers `quitRequest`: approving with `Application.quit()` (or `Application.restart()`) registers the staged swap for `run_at_exit` and emits `DesktopCommand::Restart`, whereas cancelling (`Application.cancelQuitRequest()`, removing the last listener, changing quit-request options, an external quit request, closing the last window, or dropping the prompt window) drops the staged update and resolves the promise (returning `promptForUpdate()`'s window to `Ready`).
+     Without a `quitRequest` listener, it swaps the new app in immediately (or, on Windows when Restart
      Manager confirms that only this process holds an open-file lock blocking the swap, finishes the rolled-back stage at `run_at_exit`
      once the app's windows and media engines have closed; locks held by another process or of unknown ownership reject
      immediately with the holding process names when known), then restarts the app as
@@ -144,8 +146,9 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
    stays and the next launch goes back. A trial ends only for its own package: `PackageTrial` leaves a
    `trying.nshpkg` alone that holds another one, put there by another view's launch.
 7. With the updater enabled, `restartToPackage` rejects with `ERR_NSH_UPDATE_NOT_DOWNLOADED` if there is no
-   `next.nshpkg`. With a package ready, it restarts as `Application.restart()` on the desktop. On iOS and Android the
-   platform's view launches again in place (Decisions, **Restarting in place**).
+   `next.nshpkg`. With a package ready, it restarts on the desktop (honoring `quitRequest` when a listener is
+   registered, else as `Application.restart()`). On iOS and Android the platform's view launches again in place
+   (Decisions, **Restarting in place**).
 
 A package runs as the installed app: the shipped app's id (a package of another id is refused), URL schemes,
 trusted paths and update configuration (`Bundle::updater_config`: `nsh/updater` reads the shipped

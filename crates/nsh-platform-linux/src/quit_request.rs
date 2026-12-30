@@ -151,11 +151,13 @@ fn release(surface: &Surface) {
     }
 }
 
-/// The app approved the pending request (`DesktopCommand::Quit`): a
-/// session's end it held goes on as the app quits.
-pub(crate) fn approve(surface: &Surface) {
-    surface.chrome.quit_requests.pending.take();
+/// The app approved the pending request (`DesktopCommand::Quit` or
+/// `DesktopCommand::Restart`): a session's end it held goes on as the app
+/// quits. Returns whether a session end was pending.
+pub(crate) fn approve(surface: &Surface) -> bool {
+    let system = surface.chrome.quit_requests.pending.take() == Some(true);
     release(surface);
+    system
 }
 
 /// Clears the pending request, whether one was pending: the app refused it
@@ -273,9 +275,27 @@ mod tests {
             assert!(ask(&surface, true));
             assert_eq!(pending(&surface), Some(true));
             assert!(held(&surface));
-            approve(&surface);
+            assert!(approve(&surface), "reports the pending session end");
             assert_eq!(pending(&surface), None);
             assert!(!held(&surface), "the session's end goes on");
+            assert!(ask(&surface, false));
+            assert!(!approve(&surface), "user request is not a session end");
+        });
+    }
+
+    #[test]
+    fn restart_approves_a_pending_session_end_and_releases_inhibitor() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            opt_in(&surface, true, true);
+            assert!(ask(&surface, true));
+            assert!(held(&surface));
+            crate::chrome::command(&surface, &DesktopCommand::Restart);
+            assert_eq!(pending(&surface), None);
+            assert!(
+                !held(&surface),
+                "inhibitor released on restart during session end"
+            );
         });
     }
 

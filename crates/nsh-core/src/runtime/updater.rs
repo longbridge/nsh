@@ -472,8 +472,15 @@ impl Updater {
     }
 
     /// Replaces the installed app with the downloaded update and restarts
-    /// it. On the desktop this swaps the app on disk and restarts it as
-    /// `Application.restart()` does (settling only on failure). On Android
+    /// it. On the desktop, if the app listens to `quitRequest`
+    /// (`Application.on("quitRequest", ...)`), the update is unpacked and
+    /// checked first without modifying the installed app, then `quitRequest`
+    /// runs so the app can finish work or ask the user; approving with
+    /// `Application.quit()` swaps the update in as the app exits and
+    /// restarts into the new version, while cancelling (`cancelQuitRequest()`)
+    /// leaves the installed app unchanged and resolves the promise. Without
+    /// a `quitRequest` listener, this swaps the app on disk and restarts it
+    /// as `Application.restart()` does (settling only on failure). On Android
     /// this validates the downloaded APK, prompts for "Install unknown apps"
     /// permission in system settings if needed, and launches the system
     /// package installer, resolving once the installer opens. Rejects with
@@ -576,9 +583,12 @@ impl Updater {
     }
 
     /// Restarts the app into the downloaded package: this run ends as when
-    /// the user quits the app, then the package's starts, so the promise
-    /// settles only on failure. On desktops the app starts again as
-    /// `Application.restart()` does. On iOS and Android, where an app cannot
+    /// the user quits the app, then the package's starts. On desktops, if
+    /// the app listens to `quitRequest`, the request reaches its listeners
+    /// first: `Application.quit()` restarts into the package, while
+    /// `Application.cancelQuitRequest()` keeps the app running and resolves
+    /// the promise; without a listener it restarts as `Application.restart()`
+    /// does and settles only on failure. On iOS and Android, where an app cannot
     /// start itself, the package takes this run's place in the same process
     /// and view: the app's state is gone, what it stored stays, and it
     /// begins at its first screen. While another view of the same process
@@ -2645,13 +2655,35 @@ mod native {
         Ok(())
     }
 
-    /// As `Application.restart()`.
+    /// Asks the app's `quitRequest` listeners before restarting on desktop;
+    /// stays pending when approved (while the app quits to restart), or
+    /// resolves `Ok(())` when cancelled.
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    async fn request_restart_with_approval(
+        on_approve: Option<Box<dyn FnOnce()>>,
+    ) -> Result<(), JsError> {
+        let approved = crate::element::desktop::request_restart(on_approve).await;
+        if approved {
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+
+    /// As `Application.restart()`, honoring `quitRequest` when the app
+    /// listens.
     #[cfg(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
         windows
     ))]
     async fn restart_app() -> Result<(), JsError> {
+        if crate::element::desktop::has_quit_request_listeners() {
+            return request_restart_with_approval(None).await;
+        }
         crate::element::desktop::restart();
         std::future::pending().await
     }
@@ -2811,22 +2843,19 @@ mod native {
         target_os = "macos",
         windows
     ))]
-    async fn prepare_install(sys: System, update: Option<Rc<Pending>>) -> Result<(), JsError> {
+    async fn finish_prepared_install(
+        staged: nsh_updater::install::Staged,
+        version: String,
+        archive: PathBuf,
+    ) -> Result<(), JsError> {
         enum Outcome {
             Installed(PathBuf),
             Deferred(nsh_updater::install::Staged, PathBuf),
         }
 
-        let found = sys.locals.get::<Found>();
-        let _operation = begin(&found, Kind::Update).await?;
-        wound_down(&found).await;
-        let (pending, archive) = downloaded_app(&sys, update)?;
-        let installation = pending.installation.clone();
-        let version = pending.available.version.clone();
         let outcome = blocking({
             let version = version.clone();
             move || {
-                let staged = installation.stage(&archive).map_err(|e| e.to_string())?;
                 // The restart starts the app at the path the user knows: once
                 // the directory or `.app` is swapped, this process' executable
                 // is the old one, moved aside and deleted.
@@ -2863,13 +2892,60 @@ mod native {
         Ok(())
     }
 
+    #[cfg(all(
+        test,
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    ))]
+    #[cfg_attr(not(windows), allow(dead_code))]
+    async fn prepare_install(sys: System, update: Option<Rc<Pending>>) -> Result<(), JsError> {
+        let found = sys.locals.get::<Found>();
+        let _operation = begin(&found, Kind::Update).await?;
+        wound_down(&found).await;
+        let (pending, archive) = downloaded_app(&sys, update)?;
+        let installation = pending.installation.clone();
+        let version = pending.available.version.clone();
+        let staged = blocking({
+            let archive = archive.clone();
+            move || installation.stage(&archive).map_err(|e| e.to_string())
+        })
+        .await?;
+        finish_prepared_install(staged, version, archive).await
+    }
+
     #[cfg(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
         windows
     ))]
     pub(super) async fn install(sys: System, update: Option<Rc<Pending>>) -> Result<(), JsError> {
-        prepare_install(sys, update).await?;
+        let found = sys.locals.get::<Found>();
+        let _operation = begin(&found, Kind::Update).await?;
+        wound_down(&found).await;
+        let (pending, archive) = downloaded_app(&sys, update)?;
+        let installation = pending.installation.clone();
+        let version = pending.available.version.clone();
+        // Stage and verify first without touching the installed app or any
+        // prior `installOnQuit` hook.
+        let staged = blocking({
+            let archive = archive.clone();
+            move || installation.stage(&archive).map_err(|e| e.to_string())
+        })
+        .await?;
+        if crate::element::desktop::has_quit_request_listeners() {
+            // Ask the app via `quitRequest` before mutating disk or
+            // restarting; approving commits the staged swap to `AT_EXIT` and
+            // restarts, while cancelling drops `staged` and leaves disk and
+            // any prior `installOnQuit` hook untouched.
+            return request_restart_with_approval(Some(Box::new(move || {
+                register_exit_install(staged, version, archive);
+            })))
+            .await;
+        }
+        finish_prepared_install(staged, version, archive).await?;
         // As `Application.restart()`: the app quits as the user's quit does
         // (storage written, windows closed), and the new version starts
         // once this process has exited (`crate::restart`).
@@ -3319,6 +3395,239 @@ mod native {
 
             crate::restart::run_at_exit();
             assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn install_and_restart_honors_quit_request_without_mutating_disk_before_approval() {
+            use std::cell::Cell;
+
+            use crate::{
+                ApproxTextEngine, Command, Core, MountBatch, MountItem, ROOT_ID, Size,
+                desktop::DesktopCommand, geometry::px,
+            };
+
+            const SUBPROCESS_ENV: &str = "NSH_TEST_INSTALL_QUIT_REQUEST_SUBPROCESS";
+            if std::env::var_os(SUBPROCESS_ENV).is_none() {
+                let exe = std::env::current_exe().unwrap();
+                let out = std::process::Command::new(exe)
+                    .args([
+                        "--exact",
+                        "runtime::updater::native::tests::install_and_restart_honors_quit_request_without_mutating_disk_before_approval",
+                        "--nocapture",
+                    ])
+                    .env(SUBPROCESS_ENV, "1")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("1 passed"),
+                    "subprocess did not pass test: stdout={stdout} stderr={}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                return;
+            }
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+
+            let dir = TempDir::new("install-quit-request");
+            let root = dir.0.join("app");
+            let exe_name = if cfg!(windows) { "App.exe" } else { "App" };
+            let exe = root.join(exe_name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(&exe, b"1.0.0").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+
+            let archive_v15 = dir.0.join("v15.zip");
+            write_stored_zip(
+                &archive_v15,
+                &[(&format!("app/{exe_name}"), b"1.5.0", 0o100755)],
+            );
+            let archive_v2 = dir.0.join("v2.zip");
+            write_stored_zip(
+                &archive_v2,
+                &[(&format!("app/{exe_name}"), b"2.0.0", 0o100755)],
+            );
+
+            let installation = nsh_updater::install::Installation::directory(&root, &exe).unwrap();
+            let make_pending = |version: &str, archive: PathBuf| {
+                let mut available = Available::default();
+                available.version = version.to_owned();
+                Rc::new(Pending {
+                    host: Arc::new(Channels(Default::default())),
+                    available,
+                    dir: dir.0.clone(),
+                    archive: RefCell::new(Some(archive)),
+                    installation: installation.clone(),
+                })
+            };
+
+            let app_commands = |batch: Option<MountBatch>| -> Vec<DesktopCommand> {
+                batch
+                    .into_iter()
+                    .flat_map(|b| b.items)
+                    .filter_map(|item| match item {
+                        MountItem::Command {
+                            id: ROOT_ID,
+                            command: Command::Desktop(cmd),
+                        } => Some(*cmd),
+                        _ => None,
+                    })
+                    .collect()
+            };
+
+            let mut core = Core::new(ApproxTextEngine, Size::new(px(320.0), px(240.0)));
+            core.set_task_runtime(rt.handle().clone());
+            core.set_environment(crate::element::Environment {
+                os: if cfg!(target_os = "macos") {
+                    crate::platform::Os::MacOs
+                } else if cfg!(windows) {
+                    crate::platform::Os::Windows
+                } else {
+                    crate::platform::Os::Linux
+                },
+                ..Default::default()
+            });
+            let _ = core.commit();
+
+            // Stage an earlier `installOnQuit` (1.5.0) first.
+            let sys = System::default();
+            *sys.locals.get::<Found>().0.borrow_mut() =
+                Some(make_pending("1.5.0", archive_v15.clone()));
+            rt.block_on(install_on_quit(sys.clone(), None)).unwrap();
+
+            // Register a `quitRequest` listener that cancels on request #1
+            // and holds on request #2 until the app explicitly calls `quit()`.
+            let heard = Rc::new(Cell::new(0usize));
+            let _listener = core.in_runtime(|| {
+                let heard = heard.clone();
+                crate::element::create_root(move || {
+                    crate::element::desktop::on_quit_request(move || {
+                        let n = heard.get() + 1;
+                        heard.set(n);
+                        if n == 1 {
+                            crate::element::desktop::cancel_quit_request();
+                        }
+                    });
+                })
+            });
+            let _ = core.commit();
+
+            let count_stages = || {
+                std::fs::read_dir(&dir.0)
+                    .unwrap()
+                    .flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .contains(".nsh-updater-staged-")
+                    })
+                    .count()
+            };
+            assert_eq!(count_stages(), 1, "only 1.5.0 installOnQuit staged");
+
+            // Attempt #1: `install()` with v2.0.0, cancelled by `quitRequest`.
+            *sys.locals.get::<Found>().0.borrow_mut() =
+                Some(make_pending("2.0.0", archive_v2.clone()));
+            let first_result = Rc::new(RefCell::new(None));
+            core.in_runtime(|| {
+                let sys = sys.clone();
+                let first_result = first_result.clone();
+                crate::element::spawn(async move {
+                    *first_result.borrow_mut() = Some(install(sys, None).await);
+                });
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut cmds = Vec::new();
+            while first_result.borrow().is_none() {
+                assert!(std::time::Instant::now() < deadline, "attempt #1 timed out");
+                core.run_component_tasks();
+                cmds.extend(app_commands(core.commit()));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(
+                matches!(*first_result.borrow(), Some(Ok(()))),
+                "cancelled installAndRestart resolves cleanly: {:?}",
+                *first_result.borrow()
+            );
+            assert_eq!(heard.get(), 1);
+            assert!(
+                !cmds.contains(&DesktopCommand::Restart) && !cmds.contains(&DesktopCommand::Quit),
+                "cancelling must not quit or restart: {cmds:?}"
+            );
+            assert_eq!(
+                std::fs::read(&exe).unwrap(),
+                b"1.0.0",
+                "installed app must stay untouched when quitRequest cancels"
+            );
+            assert!(
+                archive_v2.is_file(),
+                "downloaded archive must be kept when quitRequest cancels"
+            );
+            assert_eq!(
+                count_stages(),
+                1,
+                "v2.0.0 stage must be cleaned up while 1.5.0 installOnQuit stays"
+            );
+
+            // Attempt #2: `install()` with v2.0.0, held until app approves via `quit()`.
+            let second_done = Rc::new(Cell::new(false));
+            core.in_runtime(|| {
+                let sys = sys.clone();
+                let second_done = second_done.clone();
+                crate::element::spawn(async move {
+                    let _ = install(sys, None).await;
+                    second_done.set(true);
+                });
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            cmds.clear();
+            while heard.get() < 2 {
+                assert!(std::time::Instant::now() < deadline, "attempt #2 timed out");
+                core.run_component_tasks();
+                cmds.extend(app_commands(core.commit()));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(cmds.is_empty(), "must wait for app approval: {cmds:?}");
+            assert_eq!(
+                std::fs::read(&exe).unwrap(),
+                b"1.0.0",
+                "disk must stay untouched while waiting for quitRequest approval"
+            );
+            assert!(!second_done.get());
+
+            // Now the app approves by calling `quit()`.
+            core.in_runtime(crate::element::desktop::quit);
+            core.run_component_tasks();
+            let cmds = app_commands(core.commit());
+            assert_eq!(cmds, [DesktopCommand::Restart]);
+            core.run_component_tasks();
+            assert!(
+                !second_done.get(),
+                "approved installAndRestart stays pending while the app quits"
+            );
+            assert_eq!(
+                std::fs::read(&exe).unwrap(),
+                b"1.0.0",
+                "swap waits for run_at_exit"
+            );
+
+            crate::restart::run_at_exit();
+            assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
+            assert_eq!(crate::restart::program_path().unwrap(), exe);
+            assert!(!archive_v2.exists());
         }
 
         #[cfg(windows)]
