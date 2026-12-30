@@ -991,7 +991,9 @@ one left under them fails the step as covered rather than being pressed there; o
 `Scene::drag_takers`: responders and pans, whose app would answer, a moment later, whether the scroll view keeps
 the gesture; it lands at the scroll view's middle, and after a gesture that moved nothing (what is there scrolls by
 itself, a text area, or the gesture was undone) a quarter of the way from the edge the finger moves away from, where
-it has the most room, then a quarter of the way from the other; between gestures it waits only for the view to stop
+it has the most room, then a quarter of the way from the other; on a page or a view with snap points that next drag
+by a finger also goes past half a page, short of which the page goes back, and a view it does not show fails the step;
+between gestures it waits only for the view to stop
 moving, `Agent::stopped`, and once it is in view for the app to settle, so a page that is never quiet, a ticking
 timer, costs one settling per step rather than one per gesture), asks the platform where it is (`Native::bounds`, where
 the view is drawn: its transforms included, a thumb centered with `translate(-50%)` pressed on its middle, as the
