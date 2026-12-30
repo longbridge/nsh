@@ -95,8 +95,8 @@ parts! {
     /// The box of the app's hunk actions (`renderHunkActions`), at the top
     /// right of a change.
     hunk_actions => HunkActions,
-    /// Over the selected lines' rows of their side, gutter and text (a
-    /// faint tint of the theme's `primary`).
+    /// Over the selected lines' rows of their side, under the numbers and the
+    /// code (the theme's selection color).
     line_selected => LineSelected,
     /// The box of an annotation (`renderAnnotation`), under its line
     /// across its side.

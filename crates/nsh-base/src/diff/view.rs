@@ -336,8 +336,8 @@ fn gutter(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
     ))
 }
 
-/// The box of row `row`'s lines (its `part`), kept up to date, which
-/// reports the pointer over it.
+/// The place of row `row` in a column (its `part`): its top and height, kept
+/// up to date. It reports the pointer over it.
 fn row_place(dv: &Dv, row: usize, column: Column, part: HoverPart) -> View {
     let (top, height) = (dv.placing(), dv.placing());
     let (hover_in, hover_out) = (dv.clone(), dv.clone());
@@ -351,24 +351,18 @@ fn row_place(dv: &Dv, row: usize, column: Column, part: HoverPart) -> View {
         .on_mouse_leave(move |_: &MouseEvent| hover_out.hover_out(row, part))
 }
 
-/// The tint of a selected line on row `row` of `column`, while it is one:
-/// over the row's background and under its text.
-fn selected_tint(dv: &Dv, row: usize, column: Column) -> impl IntoElement + use<> {
-    let props = dv.props;
-    let selected = computed(dv.row_selected(row, column.side()));
-    dynamic(move || {
-        selected.get().then(|| {
-            part(
-                view()
-                    .absolute()
-                    .inset_0()
-                    .pointer_events(PointerEvents::None)
-                    .bg(theme().selection()),
-                props,
-                DiffViewPart::LineSelected,
-            )
-        })
-    })
+/// The tint of a selected line: over the row's background and under its
+/// text.
+fn selected_tint(props: DiffViewProps) -> View {
+    part(
+        view()
+            .absolute()
+            .inset_0()
+            .pointer_events(PointerEvents::None)
+            .bg(theme().selection()),
+        props,
+        DiffViewPart::LineSelected,
+    )
 }
 
 fn gutter_row(
@@ -393,19 +387,20 @@ fn gutter_row(
             })
         })
     };
-    // A stable view per row: `each` keeps it while the row stays in view,
-    // whatever the row shows.
-    let place = row_place(&dv, row, column, HoverPart::Gutter).bg(move || {
-        gutter_cell
-            .with(|cell| cell.as_ref().map(|((tint, _), _)| *tint))
-            .and_then(|tint| line_tint(props, tint))
-            .unwrap_or(AdaptiveColor::TRANSPARENT)
+    // Stable views per row: `each` keeps them while the row stays in view,
+    // whatever the row shows. The background is on a box of its own, so the
+    // places of a row's numbers and text have equal styles, which the core
+    // shares.
+    let place = row_place(&dv, row, column, HoverPart::Gutter);
+    let line = view().absolute().inset_0().bg(move || {
+        let tint = gutter_cell.with(|cell| cell.as_ref().map(|((tint, _), _)| *tint));
+        row_background(props, tint)
     });
-    let tint_el = selected_tint(&dv, row, column);
-    let press_dv = dv.clone();
-    place.child(tint_el).child(dynamic(move || {
-        let ((tint, number), old_number) = gutter_cell.get()?;
-        let mut el = view().absolute().inset_0();
+    let selected = computed(dv.row_selected(row, column.side()));
+    let numbers = move || {
+        let Some(((tint, number), old_number)) = gutter_cell.get() else {
+            return Vec::new();
+        };
         // A name per line for tests (`diff-line:new:2`): a line number's
         // text is ambiguous when an old and a new line share it.
         let named = match (column, tint) {
@@ -413,9 +408,6 @@ fn gutter_row(
             (Column::Old, _) | (Column::Both, Tint::Deleted) => Some(("old", number)),
             _ => Some(("new", number)),
         };
-        if let Some((side, Some(number))) = named {
-            el = el.test_id(&format!("diff-line:{side}:{number}"));
-        }
         // The numbers and signs beside the first wrapped line.
         let lh = lh.clone();
         let mut first = view()
@@ -426,6 +418,9 @@ fn gutter_row(
             .h(move || Length::from(lh()))
             .flex_row()
             .items_center();
+        if let Some((side, Some(number))) = named {
+            first = first.test_id(&format!("diff-line:{side}:{number}"));
+        }
         if props.line_numbers.get() {
             let numbers: Vec<Option<usize>> = match column {
                 Column::Old | Column::New => vec![number],
@@ -445,7 +440,7 @@ fn gutter_row(
             };
             for (number, side) in numbers.into_iter().zip(sides) {
                 let label = number.map(|n| n.to_string()).unwrap_or_default();
-                let pressed = number.and(side).map(|side| (press_dv.clone(), side));
+                let pressed = number.and(side).map(|side| (dv.clone(), side));
                 let number_width = number_width.clone();
                 let list: &'static [DiffViewPart] = match tint {
                     Tint::Added => &[DiffViewPart::LineNumber, DiffViewPart::LineNumberAdded],
@@ -491,7 +486,7 @@ fn gutter_row(
                 None => sign,
             });
         }
-        el = el.child(first);
+        let mut els = vec![first];
         if props.indicators.get() == DiffIndicators::Bars {
             let which = match tint {
                 Tint::Added => Some((DiffViewPart::IndicatorAdded, ADDED)),
@@ -499,7 +494,7 @@ fn gutter_row(
                 _ => None,
             };
             if let Some((p, color)) = which {
-                el = el.child(part(
+                els.push(part(
                     view()
                         .absolute()
                         .right_0()
@@ -512,8 +507,14 @@ fn gutter_row(
                 ));
             }
         }
-        Some(el)
-    }))
+        els
+    };
+    place.child(
+        line.child(dynamic(move || {
+            selected.get().then(|| selected_tint(props))
+        }))
+        .child(dynamic(numbers)),
+    )
 }
 
 /// The tint of a row's background, `None` for none.
@@ -525,6 +526,13 @@ fn line_tint(props: DiffViewProps, tint: Tint) -> Option<AdaptiveColor> {
         Tint::Deleted if props.background.get() => Some(DELETED.opacity(0.12)),
         _ => None,
     }
+}
+
+/// The background of a row's box, for the appearance now: one color, so a
+/// row whose kind changes takes it without its styles made again.
+fn row_background(props: DiffViewProps, kind: Option<Tint>) -> Hsla {
+    let tint = kind.and_then(|kind| line_tint(props, kind));
+    color(tint.unwrap_or(AdaptiveColor::TRANSPARENT))
 }
 
 /// The text of a side, in a horizontal scroll view (the split sides
@@ -567,6 +575,26 @@ fn content(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
             Some(dv.st.borrow_mut().document(column.side()))
         }
     };
+    // Each row in view, whether it takes presses, and whether its parts have
+    // typed styles. A row's box stays as its line changes and gets the two
+    // only as it is made, so they are in the row's key.
+    let shown = {
+        let dv = dv.clone();
+        move || {
+            let press = props.select_line_on_press.get();
+            if press {
+                dv.rev.get();
+            }
+            let typed = props.styles.with(DiffViewStyles::lines_typed);
+            rows.with(|rows| {
+                let st = dv.st.borrow();
+                let takes = |row| press && st.line_side(row, column.side()).is_some();
+                rows.iter()
+                    .map(|&row| (row, takes(row), typed))
+                    .collect::<Vec<_>>()
+            })
+        }
+    };
     let lh = line_height(&dv);
     let (scrolled, laid_out) = (dv.clone(), dv.clone());
     let mut el = scroll().horizontal().flex_1();
@@ -602,34 +630,37 @@ fn content(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
             DiffViewPart::Content,
         )
         .child(each(
-            rows,
-            |row: &usize| *row,
-            move |row, _| line_row(dv.clone(), row.get_untracked(), column, columns, lh.clone()),
+            shown,
+            |shown: &(usize, bool, bool)| *shown,
+            move |shown, _| {
+                line_row(
+                    dv.clone(),
+                    shown.get_untracked(),
+                    column,
+                    columns,
+                    lh.clone(),
+                )
+            },
         )),
     )
 }
 
 fn line_row(
     dv: Dv,
-    row: usize,
+    (row, pressable, typed): (usize, bool, bool),
     column: Column,
     columns: Memo<Option<usize>>,
     lh: impl Fn() -> Points + Clone + 'static,
 ) -> impl IntoElement {
     let props = dv.props;
     let cell = cell_memo(&dv, row, column);
-    // What is under the text: a change of the text alone leaves it, and the
-    // selected line's tint between the two.
+    // What is under the text: a change of the text alone leaves it.
     let under = computed(move || {
         cell.with(|cell| cell.as_ref().map(|cell| (cell.kind, cell.line.clone())))
     });
     let kind = move || under.with(|under| under.as_ref().map(|(kind, _)| *kind));
-    let place = row_place(&dv, row, column, HoverPart::Text).bg(move || {
-        kind()
-            .and_then(|kind| line_tint(props, kind))
-            .unwrap_or(AdaptiveColor::TRANSPARENT)
-    });
-    let tint_el = selected_tint(&dv, row, column);
+    let place = row_place(&dv, row, column, HoverPart::Text);
+    let selected = computed(dv.row_selected(row, column.side()));
     // The parts of the row now: its box stays as the kind of its line changes.
     let list = move || -> &'static [DiffViewPart] {
         match kind() {
@@ -640,42 +671,48 @@ fn line_row(
             None => &[],
         }
     };
-    let typed = props.styles.with_untracked(DiffViewStyles::lines_typed);
-    state_part_style(
-        place.app_class(move || part_classes(props, list())),
+    // In the row's place, not the place itself: a part's styles may set the
+    // insets, the margins or the size, and must not move the row.
+    let line = view()
+        .absolute()
+        .inset_0()
+        .bg(move || row_background(props, kind()));
+    let line = match pressable {
+        true => line.on_press(move || {
+            let side = dv.st.borrow().line_side(row, column.side());
+            if let Some(side) = side {
+                dv.number_press(row, side);
+            }
+        }),
+        false => line,
+    };
+    let line = state_part_style(
+        line.app_class(move || part_classes(props, list())),
         typed,
         move || part_styles(props, list()),
     )
-    // The app's decorations' look of the row, over its tint and under its
-    // text.
+    // Over the row's background and under its text: the app's decorations'
+    // look of the row, and the tint while it is selected.
     .child(dynamic(move || {
-        let line_look = under.with(|under| under.as_ref().map(|(_, look)| look.clone()))?;
-        (!line_look.is_empty()).then(|| {
-            look(
-                view()
-                    .absolute()
-                    .inset_0()
-                    .pointer_events(PointerEvents::None),
-                line_look,
-            )
-        })
-    }))
-    .child(tint_el)
-    .child(dynamic(move || {
-        let cell = cell.get()?;
-        let tint = cell.kind;
-        let mut el = view().absolute().inset_0();
-        if tint != Tint::Filler && props.select_line_on_press.get() {
-            let dv = dv.clone();
-            let side = column.side().unwrap_or(if tint == Tint::Deleted {
-                DiffSide::Old
-            } else {
-                DiffSide::New
-            });
-            el = el.on_press(move || dv.number_press(row, side));
+        let mut els = Vec::new();
+        let line_look = under.with(|under| under.as_ref().map(|(_, look)| look.clone()));
+        if let Some(line_look) = line_look.filter(|look| !look.is_empty()) {
+            let el = view()
+                .absolute()
+                .inset_0()
+                .pointer_events(PointerEvents::None);
+            els.push(look(el, line_look));
         }
-        Some(el.children(line_texts(props, cell, row, columns.get(), &lh)))
+        if selected.get() {
+            els.push(selected_tint(props));
+        }
+        els
     }))
+    .child(dynamic(move || match cell.get() {
+        Some(cell) => line_texts(props, cell, row, columns.get(), &lh),
+        None => Vec::new(),
+    }));
+    place.child(line)
 }
 
 /// The text of row `row`, a line each `columns` wide (`None`: one line).

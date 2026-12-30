@@ -1022,6 +1022,19 @@ impl State {
         ])
     }
 
+    /// The side whose line row `row` shows on `side` (`None`: the unified
+    /// code, a context line the new text's), `None` for a row without one.
+    pub(crate) fn line_side(&self, row: usize, side: Option<DiffSide>) -> Option<DiffSide> {
+        let &Row::Line { old, new, .. } = self.rows.get(row)? else {
+            return None;
+        };
+        match side {
+            Some(DiffSide::Old) => old.map(|_| DiffSide::Old),
+            Some(DiffSide::New) => new.map(|_| DiffSide::New),
+            None => new.map(|_| DiffSide::New).or(old.map(|_| DiffSide::Old)),
+        }
+    }
+
     /// Every line of code the rows show on one side (the unified code for
     /// `None`), in order, each named by its row: what a selection covers,
     /// as only the rows in view are mounted. Its texts are the ones

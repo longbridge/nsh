@@ -280,9 +280,12 @@ behind its text, over the tint. A change of `decorations` bumps `hl_rev`, so onl
 `highlighting={false}` drops the highlighter's tokens from the cells and stops `load_syntaxes` and
 `schedule_highlight`: the texts are not parsed while it is off.
 
-A row's box (`row_place`) has the tint of the line's kind and the `line` parts. In it, in order: the decorations' look
-of the row, the selected line's tint, the text. Each is a `dynamic` of its own, so new text leaves the two under it, a
-new selection leaves the text, and a line of another kind changes the box in place instead of making the row again.
+A row is a box in the row's place (`row_place`), with the tint of the line's kind, and in the text's column the `line`
+parts. In it are two `dynamic`s: first what is under the text, the decorations' look of the row and over it the selected
+line's tint, then the numbers or the text. So new text leaves what is under it, a new selection leaves the text, and a
+line of another kind changes the box in place instead of making the row again. The box is not the place itself: an app's
+styles may set its insets, which the look and the tint then follow, and the places of a row's numbers and text share
+their styles.
 
 ## Parts and their defaults
 

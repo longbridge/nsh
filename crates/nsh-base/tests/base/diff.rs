@@ -2098,6 +2098,96 @@ fn select_line_on_press_selects_code_lines_and_reports_one_based_patch_numbers()
     see(&mut app, "Selected New 1-1");
 }
 
+/// The box with the `line` styles is the one that takes a code line's press
+/// (an `active:` style follows the presses of its own view); a filler takes
+/// none.
+/// The styles set its insets and not the row's place, and typed ones that
+/// come later reach the rows already made.
+#[test]
+fn the_box_with_the_line_styles_takes_the_press() {
+    use nsh_base::{DiffViewStyles, text_view::PartStyle};
+    use nsh_core::element::StyleRefinement;
+
+    #[component]
+    fn Pressed() -> impl IntoElement {
+        let (styled, press) = (signal(false), signal(false));
+        view()
+            .w(px(700.0))
+            .child(
+                text("Style")
+                    .test_id("style")
+                    .on_press(move || styled.set(true)),
+            )
+            .child(
+                text("Press")
+                    .test_id("press")
+                    .on_press(move || press.update(|p| *p = !*p)),
+            )
+            .child(
+                diff_view()
+                    .layout(DiffLayout::Split)
+                    .old_value("one\n")
+                    .new_value("one\ntwo\n")
+                    .select_line_on_press(move || press.get())
+                    .styles(move || {
+                        let mut styles = DiffViewStyles::default();
+                        if styled.get() {
+                            let line = StyleRefinement::default().bg(rgb(0x0000ff));
+                            styles.line = Some(PartStyle(line.top(px(1.0)).bottom(px(1.0)).into()));
+                        }
+                        styles
+                    })
+                    .h(px(200.0)),
+            )
+    }
+
+    let config = EngineConfig {
+        viewport: Size::new(px(800.0), px(600.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Pressed>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "two");
+    // The boxes with the styles: how many, how many of them take presses,
+    // and where they are down the page.
+    let boxes = |app: &Headless| {
+        let screen = app.screen();
+        let nodes = screen.layout_nodes();
+        let blue: Vec<_> = nodes
+            .iter()
+            .filter(|n| {
+                screen
+                    .view_style(&format!("view:{}", n.id))
+                    .is_ok_and(|s| s.is_some_and(|s| s.background_color == Some(0x0000_ffff)))
+            })
+            .collect();
+        let pressable = blue
+            .iter()
+            .filter(|n| screen.press_target(&format!("view:{}", n.id)) == Ok(Some(n.id)))
+            .count();
+        let mut tops: Vec<_> = blue.iter().map(|n| n.bounds.origin.y.0 as i32).collect();
+        // Rows of 20 points, less the insets.
+        assert!(blue.iter().all(|n| n.bounds.size.height == px(18.0)));
+        tops.sort_unstable();
+        tops.dedup();
+        (blue.len(), pressable, tops.len())
+    };
+    assert_eq!(boxes(&app), (0, 0, 0));
+    app.press("id:style").unwrap();
+    app.settle();
+    assert_eq!(boxes(&app), (4, 0, 2));
+    // The three lines, not the filler beside the added one.
+    app.press("id:press").unwrap();
+    app.settle();
+    assert_eq!(boxes(&app), (4, 3, 2));
+    let screen = app.screen();
+    let target = screen.press_target("text:two").unwrap().expect("a target");
+    let style = screen.view_style(&format!("view:{target}")).unwrap();
+    assert_eq!(style.and_then(|s| s.background_color), Some(0x0000_ffff));
+    app.press("id:press").unwrap();
+    app.settle();
+    assert_eq!(boxes(&app), (4, 0, 2));
+}
+
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn line_number_press_does_not_truncate_large_patch_line_numbers() {
