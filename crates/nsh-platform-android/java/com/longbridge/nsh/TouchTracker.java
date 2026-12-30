@@ -261,6 +261,7 @@ final class TouchTracker {
         if (!(parent instanceof View)) return false;
         View p = (View) parent;
         if (!toRoot(root, p, transform)) return false;
+        if (p instanceof Box) ((Box) p).scaleChild(view, transform);
         transform.preTranslate(view.getLeft() - p.getScrollX(), view.getTop() - p.getScrollY());
         transform.preConcat(Skew.matrix(view));
         return true;

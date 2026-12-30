@@ -1,5 +1,6 @@
 package com.longbridge.nsh;
 
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.Instrumentation;
 import android.content.Intent;
@@ -21,6 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /** A real WebView must keep painting when a sibling samples its backdrop, including after updates. */
 public final class WebBackdropRegression extends Instrumentation {
@@ -102,10 +104,13 @@ public final class WebBackdropRegression extends Instrumentation {
             assertPainted();
             onMain(host::finish);
             waitForIdleSync();
-            longPage(intent, false);
+            longPage(intent, page -> { });
             onMain(host::finish);
             waitForIdleSync();
-            longPage(intent, true);
+            longPage(intent, HostActivity::makeCard);
+            onMain(host::finish);
+            waitForIdleSync();
+            longPage(intent, HostActivity::makeShared);
             result.putString("stream",
                     "WebBackdropRegression: PASS (pixels, blur, shared layer lifetime, long pages)\n");
         } catch (Throwable error) {
@@ -124,18 +129,15 @@ public final class WebBackdropRegression extends Instrumentation {
 
     /**
      * A page longer than the GPU's largest texture, at its full length in a scroll view: wherever it is scrolled to it
-     * is painted, in the window and behind the blur, and the window comes to rest. As a {@code card}, its box clips and
-     * casts a shadow, which puts a box of its own around the web view.
+     * is painted, in the window and behind the blur, and the window comes to rest. So it does in what {@code around}
+     * puts it in.
      */
-    private void longPage(Intent intent, boolean card) throws Exception {
+    private void longPage(Intent intent, Consumer<HostActivity> around) throws Exception {
         intent.putExtra("long", true);
         host = (HostActivity) startActivitySync(intent);
-        if (card) {
-            onMain(host::makeCard);
-            require(host.web.getParent() != host.box, "a box that clips and casts a shadow must wrap its web view");
-        }
         await(() -> host.web.getContentHeight() >= ROWS * ROW && host.web.getHeight() >= ROWS * ROW * host.density - 1);
-        int most = host.web.getHeight() - host.scroller.getHeight();
+        onMain(() -> around.accept(host));
+        int most = Math.round(host.web.getHeight() * host.scale) - host.scroller.getHeight();
         for (int to : new int[] {0, most / 2, most / 2 + host.scroller.getHeight() / 3, most}) {
             onMain(() -> host.scroller.scrollTo(0, to));
             long deadline = SystemClock.uptimeMillis() + 5000;
@@ -161,7 +163,7 @@ public final class WebBackdropRegression extends Instrumentation {
         try {
             int[] at = new int[2];
             onMain(() -> host.web.getLocationOnScreen(at));
-            float row = ROW * host.density;
+            float row = ROW * host.density * host.scale;
             int bottom = image.getHeight() - Math.round(48 * host.density);
             for (int i = (int) ((bottom / 3 - at[1]) / row) + 1; ; i++) {
                 int middle = Math.round(at[1] + (i + 0.5f) * row);
@@ -272,7 +274,7 @@ public final class WebBackdropRegression extends Instrumentation {
         TextView counter;
         ScrollView scroller;
         final AtomicInteger frames = new AtomicInteger();
-        float density;
+        float density, scale = 1;
 
         @Override public void onCreate(Bundle state) {
             super.onCreate(state);
@@ -318,11 +320,28 @@ public final class WebBackdropRegression extends Instrumentation {
             setContentView(root);
         }
 
-        /** {@code overflow: "hidden"} and an outer {@code boxShadow}. */
+        /** {@code overflow: "hidden"} and an outer {@code boxShadow}: a box of its own goes around the web view. */
         void makeCard() {
             box.decor.boxShadows = new float[] {0, 4 * density, 12 * density, 0, 0};
             box.decor.boxShadowColors = new int[] {Color.argb(64, 0, 0, 0)};
             box.setStyleClip(true);
+            require(web.getParent() != box, "a box that clips and casts a shadow must wrap its web view");
+        }
+
+        /** In a shared element that has moved to 3/4 of its size ({@code sharedResize="scale"}), as wide as the window. */
+        void makeShared() {
+            scale = 0.75f;
+            FrameLayout content = (FrameLayout) box.getParent();
+            int shown = box.getWidth(), width = Math.round(shown / scale), height = box.getHeight();
+            content.removeView(box);
+            Box shared = new Box(this, owner.mounter(), 5);
+            content.addView(shared, new FrameLayout.LayoutParams(shown, Math.round(height * scale)));
+            shared.addView(box);
+            Box.Frame frame = Box.frame(box);
+            frame.right = width;
+            frame.bottom = height;
+            Box.place(box);
+            shared.follow(new ValueAnimator(), true, width, height);
         }
 
         /** Rows striped on the left half, each of a color of its own on the right. */
