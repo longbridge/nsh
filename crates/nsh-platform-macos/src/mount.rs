@@ -17,7 +17,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     sight::Sights,
     surface::Surface,
-    view::{Directions, NshView},
+    view::{Directions, Moved, NshView},
 };
 
 /// The views of a surface.
@@ -338,6 +338,14 @@ impl Pace {
         }
         let most = if drawn { BEHIND_DRAWN } else { 1.0 };
         (waiting as f64 * (last / RELEASE_WITHIN).clamp(0.0, most)).ceil() as usize
+    }
+}
+
+/// The batch moves `view`: bars of scroll views in it are placed again once
+/// it is applied ([`crate::scroll::pin_moved_bars`]).
+fn bars_moved(surface: &Surface, view: &NshView) {
+    if view.scroll_count() > 0 {
+        surface.moved_bars.borrow_mut().moved(view.id());
     }
 }
 
@@ -918,6 +926,7 @@ impl Mounter {
                     child.unparent();
                 }
                 child.insert_before(parent, before);
+                bars_moved(surface, child);
                 crate::transition::inserted(surface, child, self.layout_animation.as_ref());
                 if parent.kind() == ViewKind::Stack {
                     crate::navigation::stack_changed(surface, parent, Some(child));
@@ -954,6 +963,9 @@ impl Mounter {
                 crate::file_drop::deleted(surface, *id);
                 crate::input::deleted(surface, *id);
                 if let Some(view) = self.views.remove(id) {
+                    if view.kind() == ViewKind::Scroll {
+                        surface.moved_bars.borrow_mut().deleted(*id);
+                    }
                     crate::access::deleted(&view);
                     crate::text_input::deleted(&view);
                     crate::native::deleted(surface, &view);
@@ -1050,6 +1062,11 @@ impl Mounter {
                     return;
                 }
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
+                if view.scroll_count() > 0
+                    && (carried.is_some() || view.state().moves_bars(target.unwrap_or(old), *frame))
+                {
+                    bars_moved(surface, view);
+                }
                 // Plain views go through `place_shown`, which needs no
                 // answer from anything they contain. Not a view never
                 // placed: left at its parent's origin, what it holds would
@@ -1066,7 +1083,12 @@ impl Mounter {
                     }
                     crate::sight::moved();
                 } else {
-                    view.moved();
+                    let changed = if old.size == frame.size {
+                        Moved::Origin
+                    } else {
+                        Moved::Any
+                    };
+                    view.moved_among(&self.views, changed);
                 }
                 crate::transition::frame_changed(
                     surface,
@@ -1099,6 +1121,9 @@ impl Mounter {
             }
             MountItem::ViewStyle { id, style } => {
                 let Some(view) = self.get(*id) else { return };
+                if view.scroll_count() > 0 && view.state().rests_elsewhere(style) {
+                    bars_moved(surface, view);
+                }
                 let next =
                     (**style != *crate::view::ViewState::default_style()).then(|| style.clone());
                 let (old, has_live, has_natives) = {

@@ -354,6 +354,74 @@ fn a_twelve_hour_clock_switches_am_and_pm() {
     assert_eq!(log(&app), "21:30:00 09:30:00 21:30:00");
 }
 
+#[test]
+fn twelve_hour_hour_steps_cross_am_and_pm_at_twelve() {
+    let mut app = start(HarnessProps {
+        h12: true,
+        ..props()
+    });
+    app.press("text:09").unwrap();
+    see(&mut app, "09^");
+    // 09:30 AM -> 10:30 AM -> 11:30 AM -> 12:30 PM -> 01:30 PM.
+    app.press_key("up").unwrap();
+    app.press_key("up").unwrap();
+    see(&mut app, "11^");
+    see(&mut app, "AM");
+    app.press_key("up").unwrap();
+    see(&mut app, "12^");
+    see(&mut app, "PM");
+    app.press_key("up").unwrap();
+    see(&mut app, "01^");
+    see(&mut app, "PM");
+    // 01:30 PM -> 12:30 PM -> 11:30 AM.
+    app.press_key("down").unwrap();
+    see(&mut app, "12^");
+    see(&mut app, "PM");
+    app.press_key("down").unwrap();
+    see(&mut app, "11^");
+    see(&mut app, "AM");
+    // Switch to 11:30 PM, step up to 12:30 AM, then back down to 11:30 PM.
+    app.press("text:AM").unwrap();
+    app.press_key("p").unwrap();
+    see(&mut app, "PM^");
+    app.press("text:11").unwrap();
+    see(&mut app, "11^");
+    app.press_key("up").unwrap();
+    see(&mut app, "12^");
+    see(&mut app, "AM");
+    app.press_key("down").unwrap();
+    see(&mut app, "11^");
+    see(&mut app, "PM");
+    assert_eq!(
+        log(&app),
+        "10:30:00 11:30:00 12:30:00 13:30:00 12:30:00 11:30:00 23:30:00 00:30:00 23:30:00"
+    );
+}
+
+#[test]
+fn twelve_hour_hour_steps_cross_noon_within_min_and_max() {
+    let mut app = start(HarnessProps {
+        h12: true,
+        min: at(9, 0),
+        max: at(17, 45),
+        ..props()
+    });
+    app.press("text:09").unwrap();
+    see(&mut app, "09^");
+    // 09:30 AM -> 10:30 AM -> 11:30 AM -> 12:30 PM -> 11:30 AM.
+    app.press_key("up").unwrap();
+    app.press_key("up").unwrap();
+    see(&mut app, "11^");
+    see(&mut app, "AM");
+    app.press_key("up").unwrap();
+    see(&mut app, "12^");
+    see(&mut app, "PM");
+    app.press_key("down").unwrap();
+    see(&mut app, "11^");
+    see(&mut app, "AM");
+    assert_eq!(log(&app), "10:30:00 11:30:00 12:30:00 11:30:00");
+}
+
 /// A field at 09:30 with its own labels (no `renderSegment`).
 #[component]
 fn Plain() -> impl IntoElement {
