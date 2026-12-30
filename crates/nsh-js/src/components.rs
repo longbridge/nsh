@@ -2010,8 +2010,8 @@ unsafe extern "C" fn on_native_event(
 // --- Render functions ----------------------------------------------------------------
 
 /// A component's render functions: its props, what they rendered by
-/// (prop, key) (`[holder, root, inline, tracked]`), its host and the owner it
-/// was rendered under (what is rendered sees its context).
+/// (prop, key) (`[holder, root, inline, state, func]`), its host and the owner
+/// it was rendered under (what is rendered sees its context).
 struct Renders {
     props: JsValue,
     renders: JsValue,
@@ -2021,12 +2021,13 @@ struct Renders {
 
 impl Renders {
     /// `{ prop, key, value }`: the app's function renders `value` for
-    /// (prop, key). The first time, into a new holder inserted into the
-    /// host with zero prop-tracking overhead; the second time, clearing the
-    /// first render's children and tracking plain views so a third or later
-    /// render recycles stateless plain views in place. The previous render's
-    /// reactive root is disposed before calling the function so cleanups run
-    /// and no signal or effect leaks across values.
+    /// (prop, key). Render #1 runs untracked for zero first-mount overhead;
+    /// slots whose previous render was `1..=64` plain views arm prop tracking
+    /// on Render #2 and recycle unreferenced stateless plain views in place
+    /// from Render #3 onward, while every other slot disarms onto the
+    /// untracked `main` path. Detached responders terminate only after the new
+    /// content is mounted, and throws from either the render function or
+    /// `onResponderTerminate` route to the enclosing `ErrorBoundary`.
     fn render(&self, ctx: *mut JsContext, data: JsValue) -> Result<(), JsValue> {
         let (Some(prop), Some(key)) = (
             string_arg(ctx, Owned(ctx, get(ctx, data, "prop")).1),
@@ -2056,17 +2057,30 @@ impl Renders {
         let entry = Owned(ctx, get(ctx, self.renders, &slot));
         // SAFETY: a live value.
         if unsafe { qjs::JS_IsObject(entry.1) } {
-            // SAFETY: an entry made below: `[holder, root, inline, tracked]`.
-            let (was_inline, tracked) = unsafe {
+            // SAFETY: an entry made below: `[holder, root, inline, state, func]`.
+            let (was_inline, mut state, same_fn) = unsafe {
                 let prev_inline = Owned(ctx, qjs::JS_GetPropertyUint32(ctx, entry.1, 2));
-                let prev_tracked = Owned(ctx, qjs::JS_GetPropertyUint32(ctx, entry.1, 3));
+                let prev_state = Owned(ctx, qjs::JS_GetPropertyUint32(ctx, entry.1, 3));
+                let prev_fn = Owned(ctx, qjs::JS_GetPropertyUint32(ctx, entry.1, 4));
+                let mut s = 0i32;
+                qjs::JS_ToInt32(ctx, &mut s, prev_state.1);
                 (
                     qjs::JS_ToBool(ctx, prev_inline.1) > 0,
-                    qjs::JS_ToBool(ctx, prev_tracked.1) > 0,
+                    s,
+                    dom::same_object(f.1, prev_fn.1),
                 )
             };
             if was_inline == inline {
-                // SAFETY: reads of `[holder, root, inline, tracked]`.
+                if !same_fn {
+                    if state == dom::SLOT_STATE_DISABLED {
+                        state = dom::SLOT_STATE_UNTESTED;
+                    }
+                    // SAFETY: `entry` is the live slot array.
+                    unsafe {
+                        qjs::JS_SetPropertyUint32(ctx, entry.1, 4, qjs::JS_DupValue(ctx, f.1));
+                    }
+                }
+                // SAFETY: reads of `[holder, root, inline, state, func]`.
                 let (holder, old_root) = unsafe {
                     let h = Owned(ctx, qjs::JS_GetPropertyUint32(ctx, entry.1, 0));
                     let r = Owned(ctx, qjs::JS_GetPropertyUint32(ctx, entry.1, 1));
@@ -2077,8 +2091,7 @@ impl Renders {
                 // Dispose the previous value's reactive root before calling `f`
                 // so cleanups run and no signal or effect leaks across values.
                 // Clear the stored owner slot immediately so an error in
-                // `clear_children` or `begin_recycle` cannot leave a stale
-                // owner id to be disposed again on the next render.
+                // slot preparation cannot leave a stale owner id behind.
                 reactive::dispose_owner(ctx, old_root);
                 // SAFETY: `entry` is the live slot array.
                 unsafe {
@@ -2089,15 +2102,9 @@ impl Renders {
                         qjs::JS_NewFloat64(f64::from(reactive::NONE_OWNER)),
                     );
                 }
-                if !tracked {
-                    // Render #2: clear Render #1's untracked children cleanly
-                    // (leaving externally held elements untouched) and enable
-                    // prop tracking for Render #3+.
-                    dom::clear_children(ctx, holder.1)?;
-                    dom::enter_render_slot(ctx);
-                } else {
-                    dom::begin_recycle(ctx, holder.1)?;
-                }
+                let mut terminated = None;
+                let (pass, mut next_state, old_children) =
+                    dom::prepare_slot_update(ctx, holder.1, state, &mut terminated)?;
                 let (new_root, (root_handle, ran)) = reactive::untracked_with(ctx, || {
                     reactive::with_root_under(ctx, self.owner, || {
                         let handle = reactive::owner_handle(ctx);
@@ -2107,12 +2114,13 @@ impl Renders {
                         (handle, r)
                     })
                 });
-                if !tracked {
-                    dom::leave_render_slot(ctx);
-                }
                 return match ran {
                     Ok(()) => {
-                        // SAFETY: `entry` is the live slot array.
+                        if matches!(pass, dom::SlotPass::Arming) {
+                            next_state = dom::end_arming(ctx, holder.1);
+                        }
+                        // SAFETY: `entry` is the live slot array; update before
+                        // `touch::terminate` so re-entrant reads see live state.
                         unsafe {
                             qjs::JS_SetPropertyUint32(
                                 ctx,
@@ -2120,12 +2128,64 @@ impl Renders {
                                 1,
                                 qjs::JS_NewFloat64(f64::from(new_root)),
                             );
-                            if !tracked {
-                                qjs::JS_SetPropertyUint32(ctx, entry.1, 3, qjs::JS_TRUE);
-                            }
+                            qjs::JS_SetPropertyUint32(
+                                ctx,
+                                entry.1,
+                                3,
+                                qjs::JS_NewFloat64(f64::from(next_state)),
+                            );
                         }
-                        if tracked {
-                            dom::end_recycle(ctx)?;
+                        let post = match pass {
+                            dom::SlotPass::Recycling => {
+                                let (final_state, res) = dom::end_recycle_slot(ctx, holder.1);
+                                if res.is_ok() && final_state != next_state {
+                                    // SAFETY: `entry` is the live slot array.
+                                    unsafe {
+                                        qjs::JS_SetPropertyUint32(
+                                            ctx,
+                                            entry.1,
+                                            3,
+                                            qjs::JS_NewFloat64(f64::from(final_state)),
+                                        );
+                                    }
+                                }
+                                res
+                            }
+                            dom::SlotPass::Untracked | dom::SlotPass::Arming => {
+                                dom::finish_detached_children(ctx, old_children, terminated, Ok(()))
+                            }
+                        };
+                        if post.is_err() {
+                            // `onResponderTerminate` (or deferred reconciliation)
+                            // threw after mounting `new_root`: capture the error
+                            // boundary while `new_root` is still live, dispose the
+                            // slot's new root and children, and route to the boundary.
+                            // SAFETY: take the pending exception so cleanups run cleanly.
+                            let exc = unsafe {
+                                qjs::JS_SetPropertyUint32(
+                                    ctx,
+                                    entry.1,
+                                    1,
+                                    qjs::JS_NewFloat64(f64::from(reactive::NONE_OWNER)),
+                                );
+                                qjs::JS_SetPropertyUint32(
+                                    ctx,
+                                    entry.1,
+                                    3,
+                                    qjs::JS_NewFloat64(f64::from(dom::SLOT_STATE_DISABLED)),
+                                );
+                                qjs::JS_GetException(ctx)
+                            };
+                            let boundary = reactive::boundary_of(ctx, root_handle);
+                            reactive::dispose_owner(ctx, new_root);
+                            dom::discard_children_silent(ctx, holder.1);
+                            // SAFETY: restore the owned exception.
+                            unsafe { qjs::JS_Throw(ctx, exc) };
+                            return if boundary.is_some_and(|b| reactive::catch_pending_in(ctx, b)) {
+                                Ok(())
+                            } else {
+                                Err(qjs::JS_EXCEPTION)
+                            };
                         }
                         let r = reactive::finish_value(ctx, UNDEFINED);
                         // SAFETY: an inline tag check.
@@ -2147,17 +2207,39 @@ impl Renders {
                                 1,
                                 qjs::JS_NewFloat64(f64::from(reactive::NONE_OWNER)),
                             );
+                            qjs::JS_SetPropertyUint32(
+                                ctx,
+                                entry.1,
+                                3,
+                                qjs::JS_NewFloat64(f64::from(next_state)),
+                            );
                             qjs::JS_GetException(ctx)
                         };
                         let boundary = reactive::boundary_of(ctx, root_handle);
                         reactive::dispose_owner(ctx, new_root);
-                        if tracked {
-                            let _ = dom::abort_recycle(ctx);
-                        } else {
-                            let _ = dom::clear_children(ctx, holder.1);
+                        match pass {
+                            dom::SlotPass::Recycling => {
+                                let aborted_term = dom::abort_recycle_deferred(ctx);
+                                if terminated.is_none() {
+                                    terminated = aborted_term;
+                                }
+                            }
+                            dom::SlotPass::Arming => {
+                                dom::abort_arming(ctx, holder.1);
+                            }
+                            dom::SlotPass::Untracked => {
+                                dom::discard_children_silent(ctx, holder.1);
+                            }
                         }
-                        // SAFETY: restore the owned exception.
+                        // SAFETY: restore `exc` before `finish_detached_children`
+                        // so `touch::terminate` preserves `exc` as the primary error.
                         unsafe { qjs::JS_Throw(ctx, exc) };
+                        let _ = dom::finish_detached_children(
+                            ctx,
+                            old_children,
+                            terminated,
+                            Err(qjs::JS_EXCEPTION),
+                        );
                         if boundary.is_some_and(|b| reactive::catch_pending_in(ctx, b)) {
                             Ok(())
                         } else {
@@ -2217,7 +2299,8 @@ impl Renders {
                 V::dup(ctx, holder.1),
                 V::num(f64::from(root)),
                 V::bool(inline),
-                V::bool(false),
+                V::num(f64::from(dom::SLOT_STATE_UNTESTED)),
+                V::dup(ctx, f.1),
             ],
         )
         .map_err(|_| qjs::JS_EXCEPTION)?;

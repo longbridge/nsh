@@ -30,10 +30,12 @@ JavaScript. Each custom cell view has one stable render key (`cell:<n>`), and `K
 for the single spare row or scrolling column slot immediately past the active window (`Slots::is_spare`), dropping it
 as soon as `rowCount`, `columns`, the viewport, or the effective `renderCell` changes (each decoded JS `Renderer`
 carries a monotonic generation so switching `renderCell` invalidates kept slots) so `Unrender` frees excess views.
-Hidden row and cell slots of custom-cell tables set `accessibility_elements_hidden` so assistive trees skip spare
-renders without adding `ViewProps` to native-text tables. When a recycled
-slot claims a new row or column, JS disposes the previous render's reactive root and recycles unreferenced stateless
-plain views in the holder in place from Render #3 onward (`nsh-js` `Renders::render`, `dom::RecyclePool`). A column's
+Hidden row and cell slots of custom-cell tables set `visibility: hidden` (`s.invisible()`) and
+`accessibility_elements_hidden` (matching `Core::set_spare`) so spare slots keep their cached layout frames while
+assistive trees skip them, without adding `ViewProps` to native-text tables. When a recycled
+slot claims a new row or column, JS disposes the previous render's reactive root, recycles bounded (`<= 64`-node)
+unreferenced stateless plain subtrees in the holder in place from Render #3 onward (`nsh-js` `Renders::render`,
+`dom::RecyclePool`), and leaves non-plain or oversized cells on the untracked path. A column's
 renderer comes from column data
 (`Renderer`'s `JsValue`, nsh-core's `Kind::JsData`): JS calls it again for each value, as a prop's function. A
 `columns` value decoded again holds new renderers, so its custom cells render again.

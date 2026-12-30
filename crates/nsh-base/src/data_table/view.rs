@@ -1425,7 +1425,10 @@ fn body_row(
             .when(voice_over(), |v| v.accessible(false))
             .absolute()
             .left_0()
-            .style_when(move || row.get().is_none(), |s| s.hidden())
+            .style_when(
+                move || row.get().is_none(),
+                move |s| if custom { s.invisible() } else { s.hidden() },
+            )
             .when(custom, |v| {
                 v.accessibility_elements_hidden(move || row.get().is_none())
             })
@@ -1746,7 +1749,10 @@ fn cell_content(
             .absolute()
             .top_0()
             .h(move || Length::from(px(height_dt.row_height())))
-            .style_when(move || def.get().is_none(), |s| s.hidden())
+            .style_when(
+                move || def.get().is_none(),
+                move |s| if custom { s.invisible() } else { s.hidden() },
+            )
             .when(custom, |v| {
                 v.accessibility_elements_hidden(move || def.get().is_none())
             })

@@ -122,11 +122,14 @@ pub(crate) struct Dom {
     /// `(...sources) => props` for a [`merge`] with function sources, made
     /// the first time one is merged (owned).
     merge_live: Cell<Option<JsValue>>,
-    /// Nesting depth of active component render slots (Render #2+):
-    /// plain nodes made inside one record their props for slot recycling.
-    render_slot_depth: Cell<u32>,
-    /// Fast flag mirroring `recycle_pool.borrow().is_some()`.
-    has_recycle_pool: Cell<bool>,
+    /// The atoms of [`ELEMENT_PROPS`] (owned).
+    element_atoms: [qjs::JSAtom; ELEMENT_PROPS.len()],
+    /// Active render-slot pass mode (`SLOT_OFF`, `SLOT_ARMING`,
+    /// `SLOT_RECYCLING`, `SLOT_DRAINING`).
+    slot_mode: Cell<u8>,
+    /// True when the active render-slot pass encountered a non-plain node/prop
+    /// or exceeded [`MAX_SLOT_NODES`].
+    slot_disarmed: Cell<bool>,
     /// True while `begin_recycle` frees old children so `node_finalize`
     /// harvests unreferenced plain nodes into `recycle_pool` and leaves
     /// externally referenced nodes intact.
@@ -134,13 +137,13 @@ pub(crate) struct Dom {
     /// True while freeing descendants of a recycled static template root so
     /// their IDs are NOT pushed to `releases` (they stay owned by the pool).
     suppress_releases: Cell<bool>,
-    /// Pool of harvested plain node IDs while a render slot re-renders.
-    recycle_pool: RefCell<Option<RecyclePool>>,
-    /// Side-table metadata for nodes created inside tracked render slots,
+    /// Nodes created/adopted so far in the active render-slot pass.
+    slot_nodes: Cell<u16>,
+    /// Persistent pool reused across render-slot passes.
+    recycle_pool: RefCell<RecyclePool>,
+    /// Side-table metadata for nodes inside tracked plain render slots,
     /// keeping `NodeData` the same size for every view in every app.
     recycle_meta: RefCell<FxHashMap<NodeId, RecycleMeta>>,
-    /// The atoms of [`ELEMENT_PROPS`] (owned).
-    element_atoms: [qjs::JSAtom; ELEMENT_PROPS.len()],
 }
 
 #[derive(Clone, Copy)]
@@ -230,11 +233,37 @@ struct NodeData {
     owner: (u32, u32),
 }
 
-/// Created inside a tracked render slot (Render #2+) as a plain `View`,
-/// `Text`, or raw text node.
+/// Maximum number of nodes inside a render slot (`holder` excluded) eligible
+/// for view recycling. Larger subtrees disarm onto the untracked `main` path.
+pub(crate) const MAX_SLOT_NODES: usize = 64;
+
+/// Render-slot lifecycle states stored on `Renders` entries (`components.rs`).
+pub(crate) const SLOT_STATE_UNTESTED: i32 = 0;
+pub(crate) const SLOT_STATE_RECYCLING: i32 = 1;
+pub(crate) const SLOT_STATE_DISABLED: i32 = 2;
+
+/// Render-slot pass mode on [`Dom::slot_mode`].
+const SLOT_OFF: u8 = 0;
+const SLOT_ARMING: u8 = 1;
+const SLOT_RECYCLING: u8 = 2;
+/// Disarmed mid-recycling: `recycle_pool` stays active to finish reconciling
+/// `core_children` parents at `end_recycle`, while new nodes skip adoption and
+/// tracking.
+const SLOT_DRAINING: u8 = 3;
+
+/// Active render-slot update pass chosen by [`prepare_slot_update`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotPass {
+    Untracked,
+    Arming,
+    Recycling,
+}
+
+/// Created inside a tracked plain render slot (Render #2+) as a plain `View`,
+/// `Text`, raw text node, or recyclable static template root.
 const FLAG_TRACKS: u8 = 1 << 0;
 /// Permanently ineligible for recycling (events, focus, transitions, refs,
-/// imperative methods, component/placeholder nodes, template descendants).
+/// imperative methods, component/placeholder nodes).
 const FLAG_NO_RECYCLE: u8 = 1 << 1;
 /// Has an entry in `Dom::recycle_meta`.
 const FLAG_HAS_META: u8 = 1 << 2;
@@ -244,8 +273,12 @@ const FLAG_ADOPTED: u8 = 1 << 3;
 /// `RecyclePool::templates` (never pushed to `shared.releases` on finalize,
 /// even when QuickJS defers child finalization via `gc_zero_ref_count_list`).
 const FLAG_SUPPRESS_RELEASE: u8 = 1 << 4;
+/// Interior child of an intact recyclable static template: plain for
+/// `check_slot_subtree` while excluded from standalone harvesting.
+const FLAG_TEMPLATE_CHILD: u8 = 1 << 5;
 
-/// Maximum byte length of a primitive string kept in [`PropScalar::Str`].
+/// Maximum byte length of a primitive string kept in [`PropScalar::Str`] or
+/// [`RecycleMeta::Text`].
 const MAX_TRACKED_STR: usize = 256;
 
 /// Pure Rust copy of a short primitive prop value, compared on recycled
@@ -266,7 +299,7 @@ struct TrackedProp {
     scalar: PropScalar,
     written: bool,
     /// True when the current pass skipped re-emitting this prop because its
-    /// scalar matched the previous render (needed if `unadopt_to_fresh` runs).
+    /// scalar matched the previous render (needed if `disqualify_node` runs).
     skipped: bool,
 }
 
@@ -280,7 +313,6 @@ enum RecycleMeta {
 /// Plain element ID harvested from a render slot's previous render.
 struct RecycledElement {
     id: NodeId,
-    tag: Tag,
     tracked: Vec<TrackedProp>,
 }
 
@@ -296,28 +328,104 @@ struct RecycledTemplate {
     template: Rc<nsh_core::Template>,
 }
 
-/// Pure-Rust pool of harvested node IDs (no `JsValue`s) while a render slot
-/// re-renders for a new value (`Renders::render`).
+/// Old core child range `[kids_start..kids_end)` in [`RecyclePool::old_kids_arena`]
+/// and O(1) deduplication flag for [`RecyclePool::touched_parents`].
+#[derive(Clone, Copy)]
+struct CoreParent {
+    kids_start: u32,
+    kids_end: u32,
+    touched: bool,
+}
+
+/// Persistent pure-Rust pool of harvested node IDs (no `JsValue`s) reused
+/// across render-slot recycling passes (`Renders::render`).
 #[derive(Default)]
 struct RecyclePool {
-    /// Length of `shared.ops` at the start of the pass (for `unadopt_to_fresh`).
+    /// Length of `shared.ops` at the start of the pass (for `disqualify_node`).
     ops_start: usize,
-    elements: VecDeque<RecycledElement>,
+    /// Number of nodes/templates harvested during `begin_recycle`.
+    harvested: usize,
+    views: VecDeque<RecycledElement>,
+    text_elems: VecDeque<RecycledElement>,
     texts: VecDeque<RecycledText>,
     templates: VecDeque<RecycledTemplate>,
-    /// NodeIds adopted during this pass (looked up via `d.by_id` at
+    /// Element `NodeId`s adopted during this pass (looked up via `d.by_id` at
     /// `end_recycle` so nodes dropped before return never dangle).
     adopted: Vec<NodeId>,
-    /// NodeIds retired by `unadopt_to_fresh` to release at `end_recycle`.
+    /// `NodeId`s retired by `disqualify_node` to release at `end_recycle`.
     unused_ids: Vec<NodeId>,
-    /// Child `NodeId`s in the core before the pass, for harvested and newly
-    /// created parents in this render slot.
-    core_children: FxHashMap<NodeId, Vec<NodeId>>,
+    /// Contiguous arena storing old child `NodeId` slices for `core_children`.
+    old_kids_arena: Vec<NodeId>,
+    /// Known core parents in this render slot before/during the pass.
+    core_children: FxHashMap<NodeId, CoreParent>,
     /// Old core parent for each child unlinked from a harvested parent.
     core_parent: FxHashMap<NodeId, NodeId>,
     /// `(child_id, old_parent_id)` in deterministic pre-order of harvesting.
     unlinked: Vec<(NodeId, NodeId)>,
     touched_parents: Vec<NodeId>,
+    /// Reusable scratch vectors for child-order reconciliation.
+    scratch_new_kids: Vec<NodeId>,
+    scratch_cur: Vec<NodeId>,
+}
+
+impl RecyclePool {
+    fn clear_for_reuse(&mut self) {
+        const CAP: usize = 128;
+        self.ops_start = 0;
+        self.harvested = 0;
+        self.views.clear();
+        if self.views.capacity() > CAP {
+            self.views.shrink_to_fit();
+        }
+        self.text_elems.clear();
+        if self.text_elems.capacity() > CAP {
+            self.text_elems.shrink_to_fit();
+        }
+        self.texts.clear();
+        if self.texts.capacity() > CAP {
+            self.texts.shrink_to_fit();
+        }
+        self.templates.clear();
+        if self.templates.capacity() > CAP {
+            self.templates.shrink_to_fit();
+        }
+        self.adopted.clear();
+        if self.adopted.capacity() > CAP {
+            self.adopted.shrink_to_fit();
+        }
+        self.unused_ids.clear();
+        if self.unused_ids.capacity() > CAP {
+            self.unused_ids.shrink_to_fit();
+        }
+        self.old_kids_arena.clear();
+        if self.old_kids_arena.capacity() > CAP * 2 {
+            self.old_kids_arena.shrink_to_fit();
+        }
+        self.core_children.clear();
+        if self.core_children.capacity() > CAP * 2 {
+            self.core_children.shrink_to_fit();
+        }
+        self.core_parent.clear();
+        if self.core_parent.capacity() > CAP * 2 {
+            self.core_parent.shrink_to_fit();
+        }
+        self.unlinked.clear();
+        if self.unlinked.capacity() > CAP * 2 {
+            self.unlinked.shrink_to_fit();
+        }
+        self.touched_parents.clear();
+        if self.touched_parents.capacity() > CAP {
+            self.touched_parents.shrink_to_fit();
+        }
+        self.scratch_new_kids.clear();
+        if self.scratch_new_kids.capacity() > CAP {
+            self.scratch_new_kids.shrink_to_fit();
+        }
+        self.scratch_cur.clear();
+        if self.scratch_cur.capacity() > CAP {
+            self.scratch_cur.shrink_to_fit();
+        }
+    }
 }
 
 fn intern_prop_name(name: &str) -> std::borrow::Cow<'static, str> {
@@ -394,6 +502,12 @@ pub(crate) fn declared_windows(cx: *mut JsContext) -> u32 {
 fn node_ptr(cx: *mut JsContext, v: JsValue) -> *mut NodeData {
     // SAFETY: reads the opaque pointer only for objects of the node class.
     unsafe { qjs::JS_GetOpaque(v, dom(cx).classes.node) as *mut NodeData }
+}
+
+/// Whether two values are the same object.
+#[inline]
+pub(crate) fn same_object(a: JsValue, b: JsValue) -> bool {
+    same(a, b)
 }
 
 /// Whether two values are the same object.
@@ -608,16 +722,17 @@ impl Dom {
             declared_windows: Cell::new(0),
             template_nodes: Cell::new(Vec::new()),
             merge_live: Cell::new(None),
-            render_slot_depth: Cell::new(0),
-            has_recycle_pool: Cell::new(false),
-            harvesting: Cell::new(false),
-            suppress_releases: Cell::new(false),
-            recycle_pool: RefCell::new(None),
-            recycle_meta: RefCell::new(FxHashMap::default()),
             // SAFETY: interns static ASCII names; freed in `free_all`.
             element_atoms: ELEMENT_PROPS.map(|name| unsafe {
                 qjs::JS_NewAtomLen(raw, name.as_ptr().cast(), name.len() as _)
             }),
+            slot_mode: Cell::new(SLOT_OFF),
+            slot_disarmed: Cell::new(false),
+            harvesting: Cell::new(false),
+            suppress_releases: Cell::new(false),
+            slot_nodes: Cell::new(0),
+            recycle_pool: RefCell::new(RecyclePool::default()),
+            recycle_meta: RefCell::new(FxHashMap::default()),
         })
     }
 
@@ -640,10 +755,12 @@ impl Dom {
             // SAFETY: values the renderer owned.
             unsafe { qjs::JS_FreeValue(raw, v) };
         }
-        self.has_recycle_pool.set(false);
+        self.slot_mode.set(SLOT_OFF);
+        self.slot_disarmed.set(false);
         self.harvesting.set(false);
         self.suppress_releases.set(false);
-        self.recycle_pool.get_mut().take();
+        self.slot_nodes.set(0);
+        *self.recycle_pool.get_mut() = RecyclePool::default();
         self.recycle_meta.get_mut().clear();
     }
 
@@ -698,15 +815,6 @@ impl Dom {
 
     /// Queues `op`; `Err` (with a thrown error) over the VM's limit.
     fn push(&self, cx: *mut JsContext, op: Op) -> Result<(), JsValue> {
-        if matches!(
-            op,
-            Op::Command {
-                command: nsh_core::Command::LayoutAnimation(_),
-                ..
-            }
-        ) {
-            self.shared.has_layout_animation.set(true);
-        }
         let mut ops = self.shared.ops.borrow_mut();
         if ops.len() >= self.shared.limits.max_op_values {
             drop(ops);
@@ -1085,10 +1193,15 @@ unsafe extern "C" fn node_method(
     let js_cx = unsafe { Ctx::from_raw(std::ptr::NonNull::new_unchecked(cx)) };
     let value = unsafe { Value::from_raw(js_cx, argument) };
     match crate::protocol::decode_command(command, value) {
-        Ok(Some(command)) => dom(cx)
-            .push(cx, Op::Command { id, command })
-            .err()
-            .unwrap_or(UNDEFINED),
+        Ok(Some(command)) => {
+            let d = dom(cx);
+            if matches!(command, nsh_core::Command::LayoutAnimation(_)) {
+                d.shared.has_layout_animation.set(true);
+            }
+            d.push(cx, Op::Command { id, command })
+                .err()
+                .unwrap_or(UNDEFINED)
+        }
         Ok(None) => UNDEFINED,
         Err(rquickjs::Error::Exception) => qjs::JS_EXCEPTION,
         Err(e) => throw_type(cx, &format!("nsh: {name}: {e}")),
@@ -1106,17 +1219,15 @@ pub(crate) fn init(raw: *mut JsContext) -> rquickjs::Result<()> {
     Ok(())
 }
 
-/// A new node object for id `id` (owned), optionally inserting into
-/// `recycle_pool.core_children` when `new_in_core` is true.
-fn new_node_with_flags(
+/// Fast-path node allocation without active render-slot pool tracking.
+fn new_node_plain_with_flags(
     cx: *mut JsContext,
+    d: &Dom,
     id: NodeId,
     text: bool,
     tag: Option<Tag>,
     recycle_flags: u8,
-    new_in_core: bool,
 ) -> JsValue {
-    let d = dom(cx);
     if tag == Some(Tag::Modal) {
         d.dialogs.set(d.dialogs.get() + 1);
     }
@@ -1149,8 +1260,6 @@ fn new_node_with_flags(
     let obj = unsafe {
         let obj = qjs::JS_NewObjectClass(cx, d.classes.node as _);
         if qjs::JS_IsException(obj) {
-            // Out of memory: there is no object to hold the data, so none of
-            // it is kept; the pending exception goes to the caller.
             if tag == Some(Tag::Modal) {
                 d.dialogs.set(d.dialogs.get() - 1);
             }
@@ -1163,14 +1272,7 @@ fn new_node_with_flags(
     };
     let index = (id >> 1) as usize;
     d.nodes.borrow_mut().insert(index, data);
-    if new_in_core
-        && d.has_recycle_pool.get()
-        && let Some(pool) = d.recycle_pool.borrow_mut().as_mut()
-    {
-        pool.core_children.insert(id, Vec::new());
-    }
     if tag == Some(Tag::Screen) && reactive::has_owner(cx) {
-        // A page can stay reachable from JS after its route is disposed.
         let mut id = qjs::JS_NewFloat64(id as f64);
         // SAFETY: one numeric data value, copied into the cleanup.
         let cleanup = unsafe { qjs::JS_NewCFunctionData(cx, Some(screen_gone), 0, 0, 1, &mut id) };
@@ -1179,16 +1281,46 @@ fn new_node_with_flags(
     obj
 }
 
+/// Cold-path node allocation while a render-slot pass is active.
+#[cold]
+fn new_node_in_slot(
+    cx: *mut JsContext,
+    d: &Dom,
+    id: NodeId,
+    text: bool,
+    tag: Option<Tag>,
+) -> JsValue {
+    let is_plain = text || matches!(tag, Some(Tag::View | Tag::Text));
+    let flags = if !is_plain {
+        disarm_active_slot(d);
+        FLAG_NO_RECYCLE
+    } else if matches!(d.slot_mode.get(), SLOT_ARMING | SLOT_RECYCLING) && bump_slot_nodes(d, 1) {
+        FLAG_TRACKS
+    } else {
+        0
+    };
+    let obj = new_node_plain_with_flags(cx, d, id, text, tag, flags);
+    if !unsafe { qjs::JS_IsException(obj) } && d.slot_mode.get() == SLOT_RECYCLING {
+        d.recycle_pool.borrow_mut().core_children.insert(
+            id,
+            CoreParent {
+                kids_start: 0,
+                kids_end: 0,
+                touched: false,
+            },
+        );
+    }
+    obj
+}
+
 /// A new node object for id `id` (owned).
+#[inline]
 fn new_node(cx: *mut JsContext, id: NodeId, text: bool, tag: Option<Tag>) -> JsValue {
     let d = dom(cx);
-    let flags =
-        if d.render_slot_depth.get() > 0 && (text || matches!(tag, Some(Tag::View | Tag::Text))) {
-            FLAG_TRACKS
-        } else {
-            0
-        };
-    new_node_with_flags(cx, id, text, tag, flags, true)
+    if d.slot_mode.get() == SLOT_OFF {
+        return new_node_plain_with_flags(cx, d, id, text, tag, 0);
+    }
+    new_node_in_slot(cx, d, id, text, tag)
 }
 
 unsafe extern "C" fn screen_gone(
@@ -1400,36 +1532,307 @@ pub(crate) fn create_element(cx: *mut JsContext, tag: Tag) -> Result<JsValue, Js
     Ok(new_node(cx, id, false, Some(tag)))
 }
 
-/// Marks the start of a Render #2 component render-slot pass so plain nodes
-/// created inside it record their props for recycling on Render #3+.
-pub(crate) fn enter_render_slot(cx: *mut JsContext) {
-    let d = dom(cx);
-    d.render_slot_depth.set(d.render_slot_depth.get() + 1);
+/// Disarms the active render-slot pass when a non-plain node/prop is seen or
+/// [`MAX_SLOT_NODES`] is exceeded.
+#[inline]
+fn disarm_active_slot(d: &Dom) {
+    match d.slot_mode.get() {
+        SLOT_ARMING => {
+            d.slot_mode.set(SLOT_OFF);
+            d.slot_disarmed.set(true);
+        }
+        SLOT_RECYCLING => {
+            d.slot_mode.set(SLOT_DRAINING);
+            d.slot_disarmed.set(true);
+        }
+        _ => {}
+    }
 }
 
-/// Marks the end of a Render #2 component render-slot pass.
-pub(crate) fn leave_render_slot(cx: *mut JsContext) {
-    let d = dom(cx);
-    d.render_slot_depth
-        .set(d.render_slot_depth.get().saturating_sub(1));
+/// Advances the active render-slot node counter by `add`; disarms and returns
+/// `false` once [`MAX_SLOT_NODES`] is exceeded.
+#[inline]
+fn bump_slot_nodes(d: &Dom, add: usize) -> bool {
+    let next = d.slot_nodes.get().saturating_add(add as u16);
+    d.slot_nodes.set(next);
+    if usize::from(next) > MAX_SLOT_NODES {
+        disarm_active_slot(d);
+        return false;
+    }
+    true
 }
 
-/// Removes all current children of `parent` cleanly (leaving externally
-/// referenced elements untouched).
-pub(crate) fn clear_children(cx: *mut JsContext, parent: JsValue) -> Result<(), JsValue> {
+/// Shrinks `d.recycle_meta` when all tracked slots have disarmed or unmounted,
+/// or after heavy slot churn leaves excess hashbrown capacity.
+fn maybe_shrink_recycle_meta(d: &Dom) {
+    let mut meta = d.recycle_meta.borrow_mut();
+    if meta.is_empty() {
+        if meta.capacity() > 0 {
+            *meta = FxHashMap::default();
+        }
+    } else if meta.capacity() > meta.len().max(64) * 4 {
+        meta.shrink_to_fit();
+    }
+}
+
+/// Result of inspecting a render slot's existing subtree in O(min(N, 65))
+/// with zero heap allocation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotCheck {
+    Empty,
+    Plain(usize),
+    Reject,
+}
+
+#[inline]
+unsafe fn node_is_plain_for_slot(p: *mut NodeData) -> bool {
+    // SAFETY: caller guarantees `p` is live `NodeData`.
+    unsafe {
+        ((*p).recycle_flags & FLAG_NO_RECYCLE == 0)
+            && ((*p).text || matches!((*p).tag, Some(Tag::View | Tag::Text)))
+            && !(*p).places
+            && !(*p).pan_gated
+            && !(*p).context_menu
+            && (*p).functions == 0
+            && (*p).content == DETACHED
+            && (*p).handlers.is_empty()
+            && (*p).touch.is_empty()
+            && (*p).platform_keys.is_empty()
+            && (*p).retained.is_empty()
+    }
+}
+
+/// Walks `hp`'s descendants (excluding `hp` itself) up to [`MAX_SLOT_NODES`]
+/// via intrusive links without allocating.
+fn check_slot_subtree_ptr(hp: *mut NodeData) -> SlotCheck {
+    // SAFETY: `hp` and its linked subtree are live `NodeData`.
+    unsafe {
+        let mut cur = (*hp).first_child;
+        if cur.is_null() {
+            return SlotCheck::Empty;
+        }
+        let mut count = 0usize;
+        while !cur.is_null() {
+            count += 1;
+            if count > MAX_SLOT_NODES || !node_is_plain_for_slot(cur) {
+                return SlotCheck::Reject;
+            }
+            if !(*cur).first_child.is_null() {
+                cur = (*cur).first_child;
+            } else {
+                while cur != hp && (*cur).next_sibling.is_null() {
+                    cur = (*cur).parent_ptr;
+                }
+                if cur == hp || cur.is_null() {
+                    break;
+                }
+                cur = (*cur).next_sibling;
+            }
+        }
+        SlotCheck::Plain(count)
+    }
+}
+
+/// Clears tracking flags and removes `recycle_meta` entries for `root` and all
+/// its descendants without allocating.
+unsafe fn purge_node_subtree_meta(d: &Dom, root: *mut NodeData) {
+    if root.is_null() {
+        return;
+    }
+    let mut removed_any = false;
+    let mut cur = root;
+    // SAFETY: caller guarantees `root` and its descendants are live `NodeData`.
+    unsafe {
+        let stop_parent = (*root).parent_ptr;
+        loop {
+            let flags = (*cur).recycle_flags;
+            if flags & (FLAG_TRACKS | FLAG_HAS_META | FLAG_ADOPTED) != 0 {
+                if flags & FLAG_HAS_META != 0 {
+                    d.recycle_meta.borrow_mut().remove(&(*cur).id);
+                    removed_any = true;
+                }
+                (*cur).recycle_flags &= !(FLAG_TRACKS | FLAG_HAS_META | FLAG_ADOPTED);
+            }
+            if !(*cur).first_child.is_null() {
+                cur = (*cur).first_child;
+            } else {
+                while cur != root && (*cur).next_sibling.is_null() {
+                    cur = (*cur).parent_ptr;
+                }
+                if cur == root || cur == stop_parent || cur.is_null() {
+                    break;
+                }
+                cur = (*cur).next_sibling;
+            }
+        }
+    }
+    if removed_any {
+        maybe_shrink_recycle_meta(d);
+    }
+}
+
+/// Detaches all current children of `parent` via [`take_out`] without calling
+/// `touch::terminate` yet. When an active responder was inside `parent`, keeps
+/// the detached children alive for [`finish_detached_children`] after the
+/// replacement subtree mounts; otherwise frees them immediately so old and new
+/// subtrees do not overlap in memory.
+pub(crate) fn detach_children_deferred(
+    cx: *mut JsContext,
+    parent: JsValue,
+    terminated: &mut Option<Box<crate::touch::Terminated>>,
+) -> Result<Vec<JsValue>, JsValue> {
     let p = node_ptr(cx, parent);
-    if p.is_null() {
-        return Ok(());
+    if p.is_null() || unsafe { (*p).first_child.is_null() } {
+        return Ok(Vec::new());
     }
     let children = dup_children(cx, p);
-    let mut result = Ok(());
     for &child in &children {
-        if result.is_ok() {
-            result = remove_child(cx, parent, child);
+        if let Err(e) = take_out(cx, parent, child, terminated) {
+            free_values(cx, children);
+            return Err(e);
+        }
+    }
+    if terminated.is_none() {
+        free_values(cx, children);
+        return Ok(Vec::new());
+    }
+    Ok(children)
+}
+
+/// Runs deferred `touch::terminate` after the slot's replacement content is
+/// mounted (or after a throw) and releases `old_children`.
+pub(crate) fn finish_detached_children(
+    cx: *mut JsContext,
+    old_children: Vec<JsValue>,
+    terminated: Option<Box<crate::touch::Terminated>>,
+    result: Result<(), JsValue>,
+) -> Result<(), JsValue> {
+    let res = crate::touch::terminate(cx, terminated, result);
+    free_values(cx, old_children);
+    res
+}
+
+/// Silently detaches and releases any partial children inside `parent` during
+/// error cleanup without invoking user JS or clobbering the caller's exception.
+pub(crate) fn discard_children_silent(cx: *mut JsContext, parent: JsValue) {
+    let p = node_ptr(cx, parent);
+    if p.is_null() || unsafe { (*p).first_child.is_null() } {
+        return;
+    }
+    let d = dom(cx);
+    // SAFETY: `p` and its linked subtree are live.
+    unsafe { purge_node_subtree_meta(d, p) };
+    let children = dup_children(cx, p);
+    let mut ignored = None;
+    for &child in &children {
+        let _ = take_out(cx, parent, child, &mut ignored);
+    }
+    // SAFETY: drop any secondary op-limit error so caller restores primary exc.
+    unsafe {
+        if qjs::JS_HasException(cx) {
+            let dropped = qjs::JS_GetException(cx);
+            qjs::JS_FreeValue(cx, dropped);
         }
     }
     free_values(cx, children);
-    result
+}
+
+/// Starts an arming render-slot pass (Render #2 of a bounded plain slot).
+pub(crate) fn begin_arming(cx: *mut JsContext) {
+    let d = dom(cx);
+    d.slot_mode.set(SLOT_ARMING);
+    d.slot_disarmed.set(false);
+    d.slot_nodes.set(0);
+}
+
+/// Finishes an arming render-slot pass and returns the slot's next state.
+pub(crate) fn end_arming(cx: *mut JsContext, holder: JsValue) -> i32 {
+    let d = dom(cx);
+    d.slot_mode.set(SLOT_OFF);
+    let disarmed = d.slot_disarmed.replace(false);
+    d.slot_nodes.set(0);
+    let hp = node_ptr(cx, holder);
+    if hp.is_null() {
+        return SLOT_STATE_DISABLED;
+    }
+    if !disarmed {
+        match check_slot_subtree_ptr(hp) {
+            SlotCheck::Plain(_) => return SLOT_STATE_RECYCLING,
+            SlotCheck::Empty => return SLOT_STATE_UNTESTED,
+            SlotCheck::Reject => {}
+        }
+    }
+    // SAFETY: `hp` is live `NodeData`.
+    unsafe { purge_node_subtree_meta(d, hp) };
+    SLOT_STATE_DISABLED
+}
+
+/// Aborts an arming render-slot pass after the render function threw.
+pub(crate) fn abort_arming(cx: *mut JsContext, holder: JsValue) {
+    let d = dom(cx);
+    d.slot_mode.set(SLOT_OFF);
+    d.slot_disarmed.set(false);
+    d.slot_nodes.set(0);
+    discard_children_silent(cx, holder);
+}
+
+/// Prepares an existing render slot for an update pass, disarming non-plain or
+/// oversized (`> 64`-node) slots onto the untracked path immediately.
+pub(crate) fn prepare_slot_update(
+    cx: *mut JsContext,
+    holder: JsValue,
+    state: i32,
+    terminated: &mut Option<Box<crate::touch::Terminated>>,
+) -> Result<(SlotPass, i32, Vec<JsValue>), JsValue> {
+    if state == SLOT_STATE_DISABLED {
+        let old = detach_children_deferred(cx, holder, terminated)?;
+        return Ok((SlotPass::Untracked, SLOT_STATE_DISABLED, old));
+    }
+    let d = dom(cx);
+    let hp = node_ptr(cx, holder);
+    if hp.is_null() {
+        return Ok((SlotPass::Untracked, SLOT_STATE_DISABLED, Vec::new()));
+    }
+    // SAFETY: `hp` is live `NodeData`.
+    let hp_id = unsafe { (*hp).id };
+    let blocked = d.shared.has_layout_animation.get()
+        || d.slot_mode.get() != SLOT_OFF
+        || crate::touch::has_active_under(cx, hp_id);
+    if blocked {
+        if state == SLOT_STATE_RECYCLING {
+            // SAFETY: `hp` is live `NodeData`.
+            unsafe { purge_node_subtree_meta(d, hp) };
+        }
+        let old = detach_children_deferred(cx, holder, terminated)?;
+        return Ok((SlotPass::Untracked, SLOT_STATE_UNTESTED, old));
+    }
+    match check_slot_subtree_ptr(hp) {
+        SlotCheck::Empty => Ok((SlotPass::Untracked, SLOT_STATE_UNTESTED, Vec::new())),
+        SlotCheck::Reject => {
+            if state == SLOT_STATE_RECYCLING {
+                // SAFETY: `hp` is live `NodeData`.
+                unsafe { purge_node_subtree_meta(d, hp) };
+            }
+            let old = detach_children_deferred(cx, holder, terminated)?;
+            Ok((SlotPass::Untracked, SLOT_STATE_DISABLED, old))
+        }
+        SlotCheck::Plain(_) if state == SLOT_STATE_UNTESTED => {
+            let old = detach_children_deferred(cx, holder, terminated)?;
+            begin_arming(cx);
+            Ok((SlotPass::Arming, SLOT_STATE_RECYCLING, old))
+        }
+        SlotCheck::Plain(_) => {
+            begin_recycle_inner(cx, d, hp, hp_id);
+            Ok((SlotPass::Recycling, SLOT_STATE_RECYCLING, Vec::new()))
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn clear_children(cx: *mut JsContext, parent: JsValue) -> Result<(), JsValue> {
+    let mut terminated = None;
+    let old = detach_children_deferred(cx, parent, &mut terminated)?;
+    finish_detached_children(cx, old, terminated, Ok(()))
 }
 
 /// Whether a Tailwind class string uses interaction states, group/peer
@@ -1661,6 +2064,7 @@ fn template_is_recyclable(template: &nsh_core::Template) -> bool {
 
 /// Clears `RecycleMeta::Template` and marks `p` non-recyclable if a pristine
 /// static template root is mutated.
+#[cold]
 fn taint_template_root(d: &Dom, p: *mut NodeData) {
     // SAFETY: live `NodeData`; short borrows.
     unsafe {
@@ -1672,15 +2076,17 @@ fn taint_template_root(d: &Dom, p: *mut NodeData) {
             );
             if is_tpl {
                 d.recycle_meta.borrow_mut().remove(&id);
-                (*p).recycle_flags &= !FLAG_HAS_META;
+                (*p).recycle_flags &= !(FLAG_HAS_META | FLAG_TRACKS);
                 (*p).recycle_flags |= FLAG_NO_RECYCLE;
+                disarm_active_slot(d);
+                maybe_shrink_recycle_meta(d);
             }
         }
     }
 }
 
 /// Builds a temporary primitive `JsValue` from a tracked [`PropScalar`] so
-/// `unadopt_to_fresh` can replay skipped props onto the replacement node.
+/// `disqualify_node` can replay skipped props onto the replacement node.
 fn scalar_to_js(cx: *mut JsContext, scalar: &PropScalar) -> Option<(JsValue, bool)> {
     match scalar {
         PropScalar::None => None,
@@ -1695,18 +2101,21 @@ fn scalar_to_js(cx: *mut JsContext, scalar: &PropScalar) -> Option<(JsValue, boo
     }
 }
 
-/// Marks `p` permanently ineligible for recycling. If `p` was adopted from the
-/// active `RecyclePool`, swaps it to a fresh `NodeId` and replays props
-/// already written in this render pass so stateful/transitioning/focused
-/// properties never attach to a previous item's native view.
+/// Marks `p` permanently ineligible for recycling and disarms any active
+/// render-slot pass. If `p` was adopted from the active `RecyclePool`, swaps
+/// it to a fresh `NodeId` and replays props already written in this pass so
+/// stateful/transitioning/focused properties never attach to a previous item's
+/// native view.
 fn disqualify_node(cx: *mut JsContext, p: *mut NodeData) -> Result<(), JsValue> {
     let d = dom(cx);
+    disarm_active_slot(d);
     // SAFETY: caller guarantees live `NodeData`.
     let flags = unsafe { (*p).recycle_flags };
     if flags & FLAG_ADOPTED == 0 {
         unsafe {
             if flags & FLAG_HAS_META != 0 {
                 d.recycle_meta.borrow_mut().remove(&(*p).id);
+                maybe_shrink_recycle_meta(d);
             }
             (*p).recycle_flags =
                 ((*p).recycle_flags & !(FLAG_TRACKS | FLAG_HAS_META)) | FLAG_NO_RECYCLE;
@@ -1725,10 +2134,12 @@ fn disqualify_node(cx: *mut JsContext, p: *mut NodeData) -> Result<(), JsValue> 
         )
     };
     let tracked = if flags & FLAG_HAS_META != 0 {
-        match d.recycle_meta.borrow_mut().remove(&old_id) {
+        let removed = match d.recycle_meta.borrow_mut().remove(&old_id) {
             Some(RecycleMeta::Element(v)) => v,
             _ => Vec::new(),
-        }
+        };
+        maybe_shrink_recycle_meta(d);
+        removed
     } else {
         Vec::new()
     };
@@ -1744,27 +2155,32 @@ fn disqualify_node(cx: *mut JsContext, p: *mut NodeData) -> Result<(), JsValue> 
     }
     // SAFETY: `p` is live and now exclusively mapped at `new_id`.
     unsafe { (*p).id = new_id };
-    let ops_start = d
-        .recycle_pool
-        .borrow_mut()
-        .as_mut()
-        .map(|pool| {
-            if let Some(pos) = pool.adopted.iter().position(|&id| id == old_id) {
-                pool.adopted.swap_remove(pos);
-            }
-            pool.unused_ids.push(old_id);
-            pool.core_children.insert(new_id, Vec::new());
-            if has_child && !pool.touched_parents.contains(&new_id) {
-                pool.touched_parents.push(new_id);
-            }
-            if let Some(pid) = parent_id
-                && !pool.touched_parents.contains(&pid)
-            {
-                pool.touched_parents.push(pid);
-            }
-            pool.ops_start
-        })
-        .unwrap_or(0);
+    let ops_start = {
+        let mut pool = d.recycle_pool.borrow_mut();
+        if let Some(pos) = pool.adopted.iter().position(|&id| id == old_id) {
+            pool.adopted.swap_remove(pos);
+        }
+        pool.unused_ids.push(old_id);
+        pool.core_children.insert(
+            new_id,
+            CoreParent {
+                kids_start: 0,
+                kids_end: 0,
+                touched: has_child,
+            },
+        );
+        if has_child {
+            pool.touched_parents.push(new_id);
+        }
+        if let Some(pid) = parent_id
+            && let Some(cp) = pool.core_children.get_mut(&pid)
+            && !cp.touched
+        {
+            cp.touched = true;
+            pool.touched_parents.push(pid);
+        }
+        pool.ops_start
+    };
     d.push(cx, Op::Create { id: new_id, tag })?;
     // Replay scalar props that were skipped earlier in this pass so `new_id`
     // matches before cloning non-skipped ops emitted to `old_id`.
@@ -1813,70 +2229,94 @@ fn disqualify_node(cx: *mut JsContext, p: *mut NodeData) -> Result<(), JsValue> 
     Ok(())
 }
 
-/// Unlinks `holder`'s children and drops `holder`'s ownership while
-/// `harvesting` is enabled so `node_finalize` harvests only unreferenced
-/// stateless plain nodes into `RecyclePool` and leaves externally held JS
-/// elements completely intact.
+/// Unlinks `hp`'s children into the persistent [`RecyclePool`] and drops
+/// `hp`'s ownership while `harvesting` is enabled so `node_finalize` harvests
+/// unreferenced plain nodes and leaves externally held JS elements intact.
+fn begin_recycle_inner(cx: *mut JsContext, d: &Dom, hp: *mut NodeData, hp_id: NodeId) {
+    let mut inline_direct = [(0 as NodeId, UNDEFINED); 8];
+    let mut inline_len = 0usize;
+    let mut spill_direct: Vec<(NodeId, JsValue)> = Vec::new();
+    let ops_start = d.shared.ops.borrow().len();
+    {
+        let mut pool = d.recycle_pool.borrow_mut();
+        pool.clear_for_reuse();
+        pool.ops_start = ops_start;
+        let kids_start = pool.old_kids_arena.len() as u32;
+        // SAFETY: `hp` and its linked children are live `NodeData`.
+        unsafe {
+            while !(*hp).first_child.is_null() {
+                let child = (*hp).first_child;
+                let cid = (*child).id;
+                let cobj = (*child).object;
+                unlink_node(child);
+                pool.old_kids_arena.push(cid);
+                if inline_len < inline_direct.len() {
+                    inline_direct[inline_len] = (cid, cobj);
+                    inline_len += 1;
+                } else {
+                    spill_direct.push((cid, cobj));
+                }
+            }
+        }
+        let kids_end = pool.old_kids_arena.len() as u32;
+        let touched = kids_end > kids_start;
+        pool.core_children.insert(
+            hp_id,
+            CoreParent {
+                kids_start,
+                kids_end,
+                touched,
+            },
+        );
+        if touched {
+            pool.touched_parents.push(hp_id);
+        }
+    }
+    if d.dialogs.get() > 0 {
+        for &(_, cobj) in &inline_direct[..inline_len] {
+            keep_dismissals(cx, cobj);
+        }
+        for &(_, cobj) in &spill_direct {
+            keep_dismissals(cx, cobj);
+        }
+    }
+    d.harvesting.set(true);
+    for &(cid, cobj) in inline_direct[..inline_len]
+        .iter()
+        .chain(spill_direct.iter())
+    {
+        {
+            let mut pool = d.recycle_pool.borrow_mut();
+            pool.core_parent.insert(cid, hp_id);
+            pool.unlinked.push((cid, hp_id));
+        }
+        // SAFETY: parent ownership transferred above; if no other JS reference
+        // exists, `node_finalize` harvests eligible plain nodes.
+        unsafe { qjs::JS_FreeValue(cx, cobj) };
+    }
+    d.harvesting.set(false);
+    d.slot_mode.set(SLOT_RECYCLING);
+    d.slot_disarmed.set(false);
+    d.slot_nodes.set(0);
+}
+
+#[cfg(test)]
 pub(crate) fn begin_recycle(cx: *mut JsContext, holder: JsValue) -> Result<(), JsValue> {
     let d = dom(cx);
     let hp = node_ptr(cx, holder);
     if hp.is_null() {
-        d.render_slot_depth.set(d.render_slot_depth.get() + 1);
         return Ok(());
     }
     // SAFETY: `hp` is live `NodeData`.
     let hp_id = unsafe { (*hp).id };
     if d.shared.has_layout_animation.get()
-        || d.has_recycle_pool.get()
+        || d.slot_mode.get() != SLOT_OFF
         || crate::touch::has_active_under(cx, hp_id)
     {
         clear_children(cx, holder)?;
-        d.render_slot_depth.set(d.render_slot_depth.get() + 1);
         return Ok(());
     }
-    // SAFETY: `hp` and its linked children are live `NodeData`.
-    let (kids, direct) = unsafe {
-        let mut kids = Vec::new();
-        let mut direct = Vec::new();
-        while !(*hp).first_child.is_null() {
-            let child = (*hp).first_child;
-            let cid = (*child).id;
-            let cobj = (*child).object;
-            unlink_node(child);
-            kids.push(cid);
-            direct.push((cid, cobj));
-        }
-        (kids, direct)
-    };
-    if d.dialogs.get() > 0 {
-        for &(_, cobj) in &direct {
-            keep_dismissals(cx, cobj);
-        }
-    }
-    let ops_start = d.shared.ops.borrow().len();
-    let mut pool = RecyclePool {
-        ops_start,
-        ..RecyclePool::default()
-    };
-    let had_kids = !kids.is_empty();
-    pool.core_children.insert(hp_id, kids);
-    if had_kids {
-        pool.touched_parents.push(hp_id);
-    }
-    *d.recycle_pool.borrow_mut() = Some(pool);
-    d.has_recycle_pool.set(true);
-    d.harvesting.set(true);
-    for (cid, cobj) in direct {
-        if let Some(pool) = d.recycle_pool.borrow_mut().as_mut() {
-            pool.core_parent.insert(cid, hp_id);
-            pool.unlinked.push((cid, hp_id));
-        }
-        // SAFETY: parent ownership transferred into `direct`; if no other JS
-        // reference exists, `node_finalize` harvests eligible plain nodes.
-        unsafe { qjs::JS_FreeValue(cx, cobj) };
-    }
-    d.harvesting.set(false);
-    d.render_slot_depth.set(d.render_slot_depth.get() + 1);
+    begin_recycle_inner(cx, d, hp, hp_id);
     Ok(())
 }
 
@@ -1911,39 +2351,47 @@ fn reset_unwritten_props(cx: *mut JsContext, p: *mut NodeData) -> Result<(), JsV
 
 /// Releases all IDs left un-adopted in `pool` into `shared.releases` (emitted
 /// after all ops in `Host::move_ops`).
-fn release_pool_leftovers(d: &Dom, pool: RecyclePool) {
+fn release_pool_leftovers(d: &Dom, pool: &mut RecyclePool) {
     let mut releases = d.shared.releases.borrow_mut();
-    releases.extend(pool.unused_ids);
-    releases.extend(pool.elements.into_iter().map(|e| e.id));
-    releases.extend(pool.texts.into_iter().map(|t| t.id));
-    for tpl in pool.templates {
+    releases.extend(pool.unused_ids.drain(..));
+    releases.extend(pool.views.drain(..).map(|e| e.id));
+    releases.extend(pool.text_elems.drain(..).map(|e| e.id));
+    releases.extend(pool.texts.drain(..).map(|t| t.id));
+    for tpl in pool.templates.drain(..) {
         for i in 0..tpl.template.len() {
             releases.push(tpl.root_id + 2 * i as NodeId);
         }
     }
 }
 
+/// Returns a warmed [`RecyclePool`] back to `d.recycle_pool` for reuse.
+fn return_pool(d: &Dom, mut pool: RecyclePool) {
+    pool.clear_for_reuse();
+    let mut slot = d.recycle_pool.borrow_mut();
+    if slot.core_children.capacity() == 0 {
+        *slot = pool;
+    }
+}
+
 /// Finishes a component render-slot recycling pass: resets omitted props on
 /// adopted elements, removes unused old nodes, reconciles changed child orders,
-/// and releases un-adopted node IDs.
-pub(crate) fn end_recycle(cx: *mut JsContext) -> Result<(), JsValue> {
+/// releases un-adopted node IDs, and returns `(next_slot_state, result)`.
+pub(crate) fn end_recycle_slot(cx: *mut JsContext, holder: JsValue) -> (i32, Result<(), JsValue>) {
     let d = dom(cx);
-    d.has_recycle_pool.set(false);
+    d.slot_mode.set(SLOT_OFF);
     d.harvesting.set(false);
-    d.render_slot_depth
-        .set(d.render_slot_depth.get().saturating_sub(1));
-    let Some(mut pool) = d.recycle_pool.borrow_mut().take() else {
-        return Ok(());
-    };
-    let adopted = std::mem::take(&mut pool.adopted);
-    let core_children = std::mem::take(&mut pool.core_children);
-    let core_parent = std::mem::take(&mut pool.core_parent);
-    let unlinked = std::mem::take(&mut pool.unlinked);
-    let touched_parents = std::mem::take(&mut pool.touched_parents);
+    let disarmed = d.slot_disarmed.replace(false);
+    d.slot_nodes.set(0);
+    let mut pool = std::mem::take(&mut *d.recycle_pool.borrow_mut());
+    if pool.core_children.is_empty() {
+        return_pool(d, pool);
+        return (SLOT_STATE_UNTESTED, Ok(()));
+    }
+    let harvested = pool.harvested;
     // Told once the pass is complete: its handler may read the slot again.
     let mut terminated = None;
     let result = (|| -> Result<(), JsValue> {
-        for id in adopted {
+        for &id in &pool.adopted {
             let p = d.by_id(id);
             if p.is_null() {
                 continue;
@@ -1952,8 +2400,8 @@ pub(crate) fn end_recycle(cx: *mut JsContext) -> Result<(), JsValue> {
             unsafe { (*p).recycle_flags &= !FLAG_ADOPTED };
             reset_unwritten_props(cx, p)?;
         }
-        for (child_id, old_parent_id) in unlinked {
-            if !core_parent.contains_key(&child_id) {
+        for &(child_id, old_parent_id) in &pool.unlinked {
+            if !pool.core_parent.contains_key(&child_id) {
                 continue;
             }
             let cp = d.by_id(child_id);
@@ -1982,39 +2430,41 @@ pub(crate) fn end_recycle(cx: *mut JsContext) -> Result<(), JsValue> {
                 pushed?;
             }
         }
-        for parent_id in touched_parents {
+        for i in 0..pool.touched_parents.len() {
+            let parent_id = pool.touched_parents[i];
             let pp = d.by_id(parent_id);
             if pp.is_null() {
                 continue;
             }
-            let mut new_kids = Vec::new();
+            pool.scratch_new_kids.clear();
             // SAFETY: live node data in the mirror.
             unsafe {
                 let mut cur = (*pp).first_child;
                 while !cur.is_null() {
-                    new_kids.push((*cur).id);
+                    pool.scratch_new_kids.push((*cur).id);
                     cur = (*cur).next_sibling;
                 }
             }
-            let mut cur: Vec<NodeId> = match core_children.get(&parent_id) {
-                Some(old_kids) => old_kids
-                    .iter()
-                    .copied()
-                    .filter(|&cid| {
-                        let cp = d.by_id(cid);
-                        // SAFETY: live node data.
-                        !cp.is_null() && unsafe { (*cp).parent_ptr == pp }
-                    })
-                    .collect(),
-                None => Vec::new(),
-            };
-            if cur == new_kids {
+            pool.scratch_cur.clear();
+            if let Some(cp_meta) = pool.core_children.get(&parent_id) {
+                let slice =
+                    &pool.old_kids_arena[cp_meta.kids_start as usize..cp_meta.kids_end as usize];
+                for &cid in slice {
+                    let cp = d.by_id(cid);
+                    // SAFETY: live node data.
+                    if !cp.is_null() && unsafe { (*cp).parent_ptr == pp } {
+                        pool.scratch_cur.push(cid);
+                    }
+                }
+            }
+            if pool.scratch_cur == pool.scratch_new_kids {
                 continue;
             }
-            let mut cur_end = cur.len();
+            let mut cur_end = pool.scratch_cur.len();
             let mut anchor: Option<NodeId> = None;
-            for &want in new_kids.iter().rev() {
-                if cur_end > 0 && cur[cur_end - 1] == want {
+            for k in (0..pool.scratch_new_kids.len()).rev() {
+                let want = pool.scratch_new_kids[k];
+                if cur_end > 0 && pool.scratch_cur[cur_end - 1] == want {
                     cur_end -= 1;
                     anchor = Some(want);
                     continue;
@@ -2027,43 +2477,78 @@ pub(crate) fn end_recycle(cx: *mut JsContext) -> Result<(), JsValue> {
                         before: anchor,
                     },
                 )?;
-                if let Some(pos) = cur[..cur_end].iter().position(|&x| x == want) {
-                    cur.remove(pos);
+                if let Some(pos) = pool.scratch_cur[..cur_end].iter().position(|&x| x == want) {
+                    pool.scratch_cur.remove(pos);
                     cur_end -= 1;
                 }
-                cur.insert(cur_end, want);
+                pool.scratch_cur.insert(cur_end, want);
                 anchor = Some(want);
             }
         }
         Ok(())
     })();
-    release_pool_leftovers(d, pool);
-    crate::touch::terminate(cx, terminated, result)
+    release_pool_leftovers(d, &mut pool);
+    return_pool(d, pool);
+    let hp = node_ptr(cx, holder);
+    let next_state = if hp.is_null() {
+        SLOT_STATE_DISABLED
+    } else if result.is_ok() && !disarmed && harvested > 0 {
+        match check_slot_subtree_ptr(hp) {
+            SlotCheck::Plain(_) => SLOT_STATE_RECYCLING,
+            SlotCheck::Empty => SLOT_STATE_UNTESTED,
+            SlotCheck::Reject => {
+                // SAFETY: `hp` is live `NodeData`.
+                unsafe { purge_node_subtree_meta(d, hp) };
+                SLOT_STATE_DISABLED
+            }
+        }
+    } else {
+        // SAFETY: `hp` is live `NodeData`.
+        unsafe { purge_node_subtree_meta(d, hp) };
+        if !hp.is_null() && unsafe { (*hp).first_child.is_null() } {
+            SLOT_STATE_UNTESTED
+        } else {
+            SLOT_STATE_DISABLED
+        }
+    };
+    let res = crate::touch::terminate(cx, terminated, result);
+    (
+        if res.is_ok() {
+            next_state
+        } else {
+            SLOT_STATE_DISABLED
+        },
+        res,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn end_recycle(cx: *mut JsContext, holder: JsValue) -> Result<(), JsValue> {
+    end_recycle_slot(cx, holder).1
 }
 
 /// Cleans up an active render-slot recycling pass after the render function
-/// threw: detaches partial mirror links, removes the slot's previous children
-/// from the core, and releases un-adopted IDs.
-pub(crate) fn abort_recycle(cx: *mut JsContext) -> Result<(), JsValue> {
+/// threw, returning any detached responder for [`finish_detached_children`]
+/// once the caller restores its pending exception.
+pub(crate) fn abort_recycle_deferred(cx: *mut JsContext) -> Option<Box<crate::touch::Terminated>> {
     let d = dom(cx);
-    d.has_recycle_pool.set(false);
+    d.slot_mode.set(SLOT_OFF);
     d.harvesting.set(false);
-    d.render_slot_depth
-        .set(d.render_slot_depth.get().saturating_sub(1));
-    let Some(mut pool) = d.recycle_pool.borrow_mut().take() else {
-        return Ok(());
-    };
-    let core_parent = std::mem::take(&mut pool.core_parent);
-    let unlinked = std::mem::take(&mut pool.unlinked);
-    let touched_parents = std::mem::take(&mut pool.touched_parents);
-    for parent_id in touched_parents {
+    d.slot_disarmed.set(false);
+    d.slot_nodes.set(0);
+    let mut pool = std::mem::take(&mut *d.recycle_pool.borrow_mut());
+    if pool.core_children.is_empty() {
+        return_pool(d, pool);
+        return None;
+    }
+    for &parent_id in &pool.touched_parents {
         let pp = d.by_id(parent_id);
         if pp.is_null() {
             continue;
         }
-        // SAFETY: live node data; unlinks each child before freeing its
-        // parent-owned reference (harvesting is off so new/adopted nodes
-        // finalize normally while externally cached nodes stay alive).
+        // SAFETY: live node data; purge meta and unlink each child before
+        // freeing its parent-owned reference (harvesting is off).
+        unsafe { purge_node_subtree_meta(d, pp) };
         let mut kids = Vec::new();
         unsafe {
             while !(*pp).first_child.is_null() {
@@ -2076,12 +2561,11 @@ pub(crate) fn abort_recycle(cx: *mut JsContext) -> Result<(), JsValue> {
         free_values(cx, kids);
     }
     let mut terminated = None;
-    let mut result = Ok(());
-    for (child_id, old_parent_id) in unlinked {
-        if !core_parent.contains_key(&child_id) {
+    for &(child_id, old_parent_id) in &pool.unlinked {
+        if !pool.core_parent.contains_key(&child_id) {
             continue;
         }
-        result = d.push(
+        let pushed = d.push(
             cx,
             Op::Remove {
                 parent: old_parent_id,
@@ -2089,48 +2573,95 @@ pub(crate) fn abort_recycle(cx: *mut JsContext) -> Result<(), JsValue> {
             },
         );
         if crate::touch::following(cx) {
-            let released = crate::touch::on_removed(cx, child_id, result.is_ok(), &mut terminated);
-            result = result.and(released);
+            let _ = crate::touch::on_removed(cx, child_id, pushed.is_ok(), &mut terminated);
         }
-        if result.is_err() {
+        if pushed.is_err() {
             break;
         }
     }
-    release_pool_leftovers(d, pool);
-    crate::touch::terminate(cx, terminated, result)
+    // SAFETY: drop any secondary op-limit exception so caller restores primary exc.
+    unsafe {
+        if qjs::JS_HasException(cx) {
+            let dropped = qjs::JS_GetException(cx);
+            qjs::JS_FreeValue(cx, dropped);
+        }
+    }
+    release_pool_leftovers(d, &mut pool);
+    return_pool(d, pool);
+    terminated
 }
 
-/// Adopts a matching plain host element (`View` or `Text`) from the active
-/// [`RecyclePool`], or creates a new one when none is available.
-fn adopt_or_create_element(cx: *mut JsContext, tag: Tag) -> Result<JsValue, JsValue> {
-    let d = dom(cx);
-    if d.has_recycle_pool.get() && matches!(tag, Tag::View | Tag::Text) {
-        let adopted = d.recycle_pool.borrow_mut().as_mut().and_then(|pool| {
-            let pos = pool.elements.iter().position(|e| e.tag == tag)?;
-            let mut elem = pool.elements.remove(pos)?;
+#[cfg(test)]
+pub(crate) fn abort_recycle(cx: *mut JsContext) -> Result<(), JsValue> {
+    let terminated = abort_recycle_deferred(cx);
+    crate::touch::terminate(cx, terminated, Ok(()))
+}
+
+#[cold]
+fn adopt_element_cold(cx: *mut JsContext, d: &Dom, tag: Tag) -> Result<JsValue, JsValue> {
+    if !matches!(tag, Tag::View | Tag::Text) {
+        disarm_active_slot(d);
+        return create_element(cx, tag);
+    }
+    if !bump_slot_nodes(d, 1) {
+        return create_element(cx, tag);
+    }
+    let adopted = {
+        let mut pool = d.recycle_pool.borrow_mut();
+        let elem = match tag {
+            Tag::View => pool.views.pop_front(),
+            Tag::Text => pool.text_elems.pop_front(),
+            _ => None,
+        };
+        elem.map(|mut elem| {
             for prop in &mut elem.tracked {
                 prop.written = false;
                 prop.skipped = false;
             }
             pool.adopted.push(elem.id);
-            Some(elem)
-        });
-        if let Some(elem) = adopted {
-            let has_meta = !elem.tracked.is_empty();
-            let flags = FLAG_TRACKS | FLAG_ADOPTED | if has_meta { FLAG_HAS_META } else { 0 };
-            let obj = new_node_with_flags(cx, elem.id, false, Some(tag), flags, false);
-            // SAFETY: inline tag check.
-            if unsafe { qjs::JS_IsException(obj) } {
-                d.shared.releases.borrow_mut().push(elem.id);
-                return Err(obj);
-            }
-            if has_meta {
-                d.recycle_meta
-                    .borrow_mut()
-                    .insert(elem.id, RecycleMeta::Element(elem.tracked));
-            }
-            return Ok(obj);
+            elem
+        })
+    };
+    if let Some(elem) = adopted {
+        let has_meta = !elem.tracked.is_empty();
+        let flags = FLAG_TRACKS | FLAG_ADOPTED | if has_meta { FLAG_HAS_META } else { 0 };
+        let obj = new_node_plain_with_flags(cx, d, elem.id, false, Some(tag), flags);
+        // SAFETY: inline tag check.
+        if unsafe { qjs::JS_IsException(obj) } {
+            d.shared.releases.borrow_mut().push(elem.id);
+            return Err(obj);
         }
+        if has_meta {
+            d.recycle_meta
+                .borrow_mut()
+                .insert(elem.id, RecycleMeta::Element(elem.tracked));
+        }
+        return Ok(obj);
+    }
+    // Budget was already accounted for above; allocate fresh tracked element.
+    let id = next_id(cx)?;
+    d.push(cx, Op::Create { id, tag })?;
+    let obj = new_node_plain_with_flags(cx, d, id, false, Some(tag), FLAG_TRACKS);
+    if !unsafe { qjs::JS_IsException(obj) } {
+        d.recycle_pool.borrow_mut().core_children.insert(
+            id,
+            CoreParent {
+                kids_start: 0,
+                kids_end: 0,
+                touched: false,
+            },
+        );
+    }
+    Ok(obj)
+}
+
+/// Adopts a matching plain host element (`View` or `Text`) from the active
+/// [`RecyclePool`], or creates a new one when none is available.
+#[inline]
+fn adopt_or_create_element(cx: *mut JsContext, tag: Tag) -> Result<JsValue, JsValue> {
+    let d = dom(cx);
+    if d.slot_mode.get() == SLOT_RECYCLING {
+        return adopt_element_cold(cx, d, tag);
     }
     create_element(cx, tag)
 }
@@ -2510,7 +3041,9 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
                             nodes.remove(index);
                         }
                     }
-                    if let Some(pool) = d.recycle_pool.borrow_mut().as_mut() {
+                    {
+                        let mut pool = d.recycle_pool.borrow_mut();
+                        pool.harvested += 1;
                         pool.templates.push_back(RecycledTemplate {
                             root_id: data.id,
                             template,
@@ -2543,7 +3076,9 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
                         nodes.remove(index);
                     }
                 }
-                if let Some(pool) = d.recycle_pool.borrow_mut().as_mut() {
+                {
+                    let mut pool = d.recycle_pool.borrow_mut();
+                    pool.harvested += 1;
                     pool.texts.push_back(RecycledText {
                         id: data.id,
                         last_text,
@@ -2570,23 +3105,60 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
                 } else {
                     Vec::new()
                 };
-                let (kids, direct) = unsafe {
-                    if !(*p).parent_ptr.is_null() {
-                        unlink_node(p);
+                let mut inline_objs = [UNDEFINED; 8];
+                let mut inline_len = 0usize;
+                let mut spill_objs: Vec<JsValue> = Vec::new();
+                let data = {
+                    let mut pool = d.recycle_pool.borrow_mut();
+                    let kids_start = pool.old_kids_arena.len() as u32;
+                    unsafe {
+                        if !(*p).parent_ptr.is_null() {
+                            unlink_node(p);
+                        }
+                        while !(*p).first_child.is_null() {
+                            let child = (*p).first_child;
+                            let cid = (*child).id;
+                            let cobj = (*child).object;
+                            unlink_node(child);
+                            pool.old_kids_arena.push(cid);
+                            pool.core_parent.insert(cid, id);
+                            pool.unlinked.push((cid, id));
+                            if inline_len < inline_objs.len() {
+                                inline_objs[inline_len] = cobj;
+                                inline_len += 1;
+                            } else {
+                                spill_objs.push(cobj);
+                            }
+                        }
                     }
-                    let mut kids = Vec::new();
-                    let mut direct = Vec::new();
-                    while !(*p).first_child.is_null() {
-                        let child = (*p).first_child;
-                        let cid = (*child).id;
-                        let cobj = (*child).object;
-                        unlink_node(child);
-                        kids.push(cid);
-                        direct.push((cid, cobj));
+                    let kids_end = pool.old_kids_arena.len() as u32;
+                    let data = unsafe { Box::from_raw(p) };
+                    let touched = kids_end > kids_start;
+                    pool.core_children.insert(
+                        data.id,
+                        CoreParent {
+                            kids_start,
+                            kids_end,
+                            touched,
+                        },
+                    );
+                    if touched {
+                        pool.touched_parents.push(data.id);
                     }
-                    (kids, direct)
+                    pool.harvested += 1;
+                    match tag {
+                        Tag::View => pool.views.push_back(RecycledElement {
+                            id: data.id,
+                            tracked,
+                        }),
+                        Tag::Text => pool.text_elems.push_back(RecycledElement {
+                            id: data.id,
+                            tracked,
+                        }),
+                        _ => unreachable!(),
+                    }
+                    data
                 };
-                let data = unsafe { Box::from_raw(p) };
                 {
                     let mut nodes = d.nodes.borrow_mut();
                     let index = (data.id >> 1) as usize;
@@ -2594,24 +3166,15 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
                         nodes.remove(index);
                     }
                 }
-                if let Some(pool) = d.recycle_pool.borrow_mut().as_mut() {
-                    let had_kids = !kids.is_empty();
-                    pool.core_children.insert(data.id, kids);
-                    if had_kids {
-                        pool.touched_parents.push(data.id);
-                    }
-                    pool.elements.push_back(RecycledElement {
-                        id: data.id,
-                        tag,
-                        tracked,
-                    });
-                }
                 unsafe { qjs::JS_FreeValueRT(rt, data.popped) };
-                for (cid, cobj) in direct {
-                    if let Some(pool) = d.recycle_pool.borrow_mut().as_mut() {
-                        pool.core_parent.insert(cid, id);
-                        pool.unlinked.push((cid, id));
-                    }
+                // QuickJS's `gc_zero_ref_count_list` prepends nested finalizers
+                // at the list head (LIFO); freeing children in reverse sibling
+                // order makes QuickJS finalize them in exact pre-order.
+                for &cobj in spill_objs
+                    .iter()
+                    .rev()
+                    .chain(inline_objs[..inline_len].iter().rev())
+                {
                     // SAFETY: child ownership transferred from `p`; recursively
                     // harvests unreferenced plain children, leaves cached ones intact.
                     unsafe { qjs::JS_FreeValueRT(rt, cobj) };
@@ -2664,6 +3227,7 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
         drop(nodes);
         if data.recycle_flags & FLAG_HAS_META != 0 {
             d.recycle_meta.borrow_mut().remove(&data.id);
+            maybe_shrink_recycle_meta(d);
         }
         if data.id != ROOT
             && !d.suppress_releases.get()
@@ -2917,7 +3481,9 @@ fn insert_before(
     if is_ancestor(cx, child_id, parent_id) {
         return Err(throw_type(cx, "nsh: a node cannot be inserted into itself"));
     }
-    taint_template_root(dom(cx), p);
+    if unsafe { (*p).recycle_flags & FLAG_HAS_META != 0 } {
+        taint_template_root(dom(cx), p);
+    }
     // SAFETY: live node data, read briefly.
     if unsafe { (*c).text && !(*p).places && (*p).tag != Some(Tag::Text) } {
         report_unshown_text(cx, unsafe { (*p).tag });
@@ -2944,21 +3510,8 @@ fn insert_before(
         forget_dismissals(cx, child);
     }
     let d = dom(cx);
-    if d.has_recycle_pool.get() {
-        let deferred = d.recycle_pool.borrow_mut().as_mut().is_some_and(|pool| {
-            if pool.core_children.contains_key(&parent_id) {
-                if !pool.touched_parents.contains(&parent_id) {
-                    pool.touched_parents.push(parent_id);
-                }
-                true
-            } else {
-                pool.core_parent.remove(&child_id);
-                false
-            }
-        });
-        if deferred {
-            return Ok(());
-        }
+    if d.slot_mode.get() >= SLOT_RECYCLING && defer_recycle_insert(d, parent_id, child_id) {
+        return Ok(());
     }
     d.push(
         cx,
@@ -2968,6 +3521,21 @@ fn insert_before(
             before: before_id,
         },
     )
+}
+
+#[cold]
+fn defer_recycle_insert(d: &Dom, parent_id: NodeId, child_id: NodeId) -> bool {
+    let mut pool = d.recycle_pool.borrow_mut();
+    if let Some(cp) = pool.core_children.get_mut(&parent_id) {
+        if !cp.touched {
+            cp.touched = true;
+            pool.touched_parents.push(parent_id);
+        }
+        true
+    } else {
+        pool.core_parent.remove(&child_id);
+        false
+    }
 }
 
 /// Where `parent`'s child `child` lives: the content container of a
@@ -3070,26 +3638,12 @@ fn take_out(
         return Ok(());
     }
     let d = dom(cx);
-    taint_template_root(d, p);
+    if unsafe { (*p).recycle_flags & FLAG_HAS_META != 0 } {
+        taint_template_root(d, p);
+    }
     let (parent_id, child_id, owned) = unsafe { ((*p).id, (*c).id, (*c).object) };
-    if d.has_recycle_pool.get() {
-        let deferred = d.recycle_pool.borrow_mut().as_mut().is_some_and(|pool| {
-            if pool.core_children.contains_key(&parent_id) {
-                // SAFETY: `c` is attached to `p`; unlink and drop `p`'s owned refcount.
-                unsafe { unlink_node(c) };
-                if !pool.touched_parents.contains(&parent_id) {
-                    pool.touched_parents.push(parent_id);
-                }
-                true
-            } else {
-                false
-            }
-        });
-        if deferred {
-            // SAFETY: `p` released its owned reference above; `harvesting` is false.
-            unsafe { qjs::JS_FreeValue(cx, owned) };
-            return Ok(());
-        }
+    if d.slot_mode.get() >= SLOT_RECYCLING && defer_recycle_remove(cx, d, c, parent_id, owned) {
+        return Ok(());
     }
     // SAFETY: the parent still owns the child. Only the visible page can
     // close, and a native dismissal has already taken its pop callback.
@@ -3116,6 +3670,35 @@ fn take_out(
     // Last: this may finalize the child.
     unsafe { qjs::JS_FreeValue(cx, owned) };
     result
+}
+
+#[cold]
+fn defer_recycle_remove(
+    cx: *mut JsContext,
+    d: &Dom,
+    c: *mut NodeData,
+    parent_id: NodeId,
+    owned: JsValue,
+) -> bool {
+    let deferred = {
+        let mut pool = d.recycle_pool.borrow_mut();
+        if let Some(cp) = pool.core_children.get_mut(&parent_id) {
+            // SAFETY: `c` is attached to `p`; unlink and drop `p`'s owned refcount.
+            unsafe { unlink_node(c) };
+            if !cp.touched {
+                cp.touched = true;
+                pool.touched_parents.push(parent_id);
+            }
+            true
+        } else {
+            false
+        }
+    };
+    if deferred {
+        // SAFETY: `p` released its owned reference above; `harvesting` is false.
+        unsafe { qjs::JS_FreeValue(cx, owned) };
+    }
+    deferred
 }
 
 // A native animation can outlive both the JS route and a QuickJS collection.
@@ -3266,54 +3849,89 @@ unsafe extern "C" fn element(
     adopt_or_create_element(cx, tag).unwrap_or_else(|e| e)
 }
 
-/// A new text node showing `text` (or one adopted from an active render-slot pool).
-fn text_node(cx: *mut JsContext, text: String) -> Result<JsValue, JsValue> {
-    let d = dom(cx);
-    if d.has_recycle_pool.get() {
-        let adopted = d
-            .recycle_pool
-            .borrow_mut()
-            .as_mut()
-            .and_then(|pool| pool.texts.pop_front());
-        if let Some(t) = adopted {
+#[cold]
+fn text_node_in_slot(cx: *mut JsContext, d: &Dom, text: String) -> Result<JsValue, JsValue> {
+    let mode = d.slot_mode.get();
+    if matches!(mode, SLOT_ARMING | SLOT_RECYCLING) && bump_slot_nodes(d, 1) {
+        if mode == SLOT_RECYCLING
+            && let Some(t) = d.recycle_pool.borrow_mut().texts.pop_front()
+        {
             let changed = t.last_text.as_deref() != Some(text.as_str());
-            let stored = if changed {
-                Box::<str>::from(text.as_str())
+            let stored = if text.len() > MAX_TRACKED_STR {
+                None
+            } else if changed {
+                Some(Box::<str>::from(text.as_str()))
             } else {
                 t.last_text
-                    .unwrap_or_else(|| Box::<str>::from(text.as_str()))
+                    .or_else(|| Some(Box::<str>::from(text.as_str())))
             };
             if changed && let Err(e) = d.push(cx, Op::SetText { id: t.id, text }) {
                 d.shared.releases.borrow_mut().push(t.id);
                 return Err(e);
             }
-            let obj = new_node_with_flags(cx, t.id, true, None, FLAG_TRACKS | FLAG_HAS_META, false);
+            let flags = FLAG_TRACKS | if stored.is_some() { FLAG_HAS_META } else { 0 };
+            let obj = new_node_plain_with_flags(cx, d, t.id, true, None, flags);
             // SAFETY: inline tag check.
             if unsafe { qjs::JS_IsException(obj) } {
                 d.shared.releases.borrow_mut().push(t.id);
                 return Err(obj);
             }
-            d.recycle_meta
-                .borrow_mut()
-                .insert(t.id, RecycleMeta::Text(stored));
+            if let Some(stored) = stored {
+                d.recycle_meta
+                    .borrow_mut()
+                    .insert(t.id, RecycleMeta::Text(stored));
+            }
             return Ok(obj);
         }
+        let id = next_id(cx)?;
+        let kept = (text.len() <= MAX_TRACKED_STR).then(|| Box::<str>::from(text.as_str()));
+        d.push(cx, Op::CreateText { id, text })?;
+        let flags = FLAG_TRACKS | if kept.is_some() { FLAG_HAS_META } else { 0 };
+        let obj = new_node_plain_with_flags(cx, d, id, true, None, flags);
+        if !unsafe { qjs::JS_IsException(obj) } {
+            if let Some(kept) = kept {
+                d.recycle_meta
+                    .borrow_mut()
+                    .insert(id, RecycleMeta::Text(kept));
+            }
+            if d.slot_mode.get() == SLOT_RECYCLING {
+                d.recycle_pool.borrow_mut().core_children.insert(
+                    id,
+                    CoreParent {
+                        kids_start: 0,
+                        kids_end: 0,
+                        touched: false,
+                    },
+                );
+            }
+        }
+        return Ok(obj);
     }
     let id = next_id(cx)?;
-    let kept = (d.render_slot_depth.get() > 0).then(|| Box::<str>::from(text.as_str()));
     d.push(cx, Op::CreateText { id, text })?;
-    let obj = new_node(cx, id, true, None);
-    if let Some(kept) = kept {
-        let p = node_ptr(cx, obj);
-        if !p.is_null() {
-            // SAFETY: freshly created live node data.
-            unsafe { (*p).recycle_flags |= FLAG_HAS_META };
-            d.recycle_meta
-                .borrow_mut()
-                .insert(id, RecycleMeta::Text(kept));
-        }
+    let obj = new_node_plain_with_flags(cx, d, id, true, None, 0);
+    if !unsafe { qjs::JS_IsException(obj) } && d.slot_mode.get() >= SLOT_RECYCLING {
+        d.recycle_pool.borrow_mut().core_children.insert(
+            id,
+            CoreParent {
+                kids_start: 0,
+                kids_end: 0,
+                touched: false,
+            },
+        );
     }
     Ok(obj)
+}
+
+/// A new text node showing `text` (or one adopted from an active render-slot pool).
+fn text_node(cx: *mut JsContext, text: String) -> Result<JsValue, JsValue> {
+    let d = dom(cx);
+    if d.slot_mode.get() != SLOT_OFF {
+        return text_node_in_slot(cx, d, text);
+    }
+    let id = next_id(cx)?;
+    d.push(cx, Op::CreateText { id, text })?;
+    Ok(new_node_plain_with_flags(cx, d, id, true, None, 0))
 }
 
 /// `text(value)`: a new text node.
@@ -3650,23 +4268,28 @@ fn pack_props(
     Ok(Some(out))
 }
 
-/// A new instance of `template`: one op for the core, and the nodes'
-/// objects linked as `append` links them (owned root).
-fn instantiate(
+#[cold]
+fn instantiate_in_slot(
     cx: *mut JsContext,
+    d: &Dom,
     template: Rc<nsh_core::Template>,
     recyclable: bool,
 ) -> Result<JsValue, JsValue> {
-    let d = dom(cx);
-    let in_render_slot = d.render_slot_depth.get() > 0;
-    if recyclable && d.has_recycle_pool.get() {
-        let adopted = d.recycle_pool.borrow_mut().as_mut().and_then(|pool| {
-            let pos = pool
-                .templates
+    if !recyclable {
+        disarm_active_slot(d);
+    }
+    let mode = d.slot_mode.get();
+    let track_tpl = recyclable
+        && matches!(mode, SLOT_ARMING | SLOT_RECYCLING)
+        && bump_slot_nodes(d, template.len());
+    if track_tpl && mode == SLOT_RECYCLING {
+        let adopted = {
+            let mut pool = d.recycle_pool.borrow_mut();
+            pool.templates
                 .iter()
-                .position(|t| Rc::ptr_eq(&t.template, &template))?;
-            pool.templates.remove(pos)
-        });
+                .position(|t| Rc::ptr_eq(&t.template, &template))
+                .and_then(|pos| pool.templates.remove(pos))
+        };
         if let Some(tpl) = adopted {
             let mut nodes = d.template_nodes.take();
             let mut root = UNDEFINED;
@@ -3675,9 +4298,9 @@ fn instantiate(
                 let flags = if parent.is_none() {
                     FLAG_TRACKS | FLAG_HAS_META
                 } else {
-                    FLAG_NO_RECYCLE
+                    FLAG_TEMPLATE_CHILD
                 };
-                let obj = new_node_with_flags(cx, nid, tag.is_none(), tag, flags, false);
+                let obj = new_node_plain_with_flags(cx, d, nid, tag.is_none(), tag, flags);
                 let p = node_ptr(cx, obj);
                 if p.is_null() {
                     nodes.clear();
@@ -3707,6 +4330,74 @@ fn instantiate(
             return Ok(root);
         }
     }
+    let id = next_id(cx)?;
+    for _ in 1..template.len() {
+        next_id(cx)?;
+    }
+    d.push(
+        cx,
+        Op::CreateTemplate {
+            id,
+            template: template.clone(),
+        },
+    )?;
+    let root_flags = if track_tpl {
+        FLAG_TRACKS | FLAG_HAS_META
+    } else if recyclable {
+        0
+    } else {
+        FLAG_NO_RECYCLE
+    };
+    let child_flags = if recyclable {
+        FLAG_TEMPLATE_CHILD
+    } else {
+        FLAG_NO_RECYCLE
+    };
+    let mut nodes = d.template_nodes.take();
+    let mut root = UNDEFINED;
+    for (i, (parent, tag)) in template.nodes().enumerate() {
+        let flags = if parent.is_none() {
+            root_flags
+        } else {
+            child_flags
+        };
+        let obj = new_node_plain_with_flags(cx, d, id + 2 * i as NodeId, tag.is_none(), tag, flags);
+        let p = node_ptr(cx, obj);
+        if p.is_null() {
+            nodes.clear();
+            d.template_nodes.set(nodes);
+            // SAFETY: `root` is an owned object or undefined.
+            unsafe { qjs::JS_FreeValue(cx, root) };
+            return Err(obj);
+        }
+        match parent {
+            // SAFETY: live, distinct node data; parent owns child ref.
+            Some(parent) => unsafe { link_before(nodes[parent as usize], p, None) },
+            None => root = obj,
+        }
+        nodes.push(p);
+    }
+    if track_tpl {
+        d.recycle_meta
+            .borrow_mut()
+            .insert(id, RecycleMeta::Template(template));
+    }
+    nodes.clear();
+    d.template_nodes.set(nodes);
+    Ok(root)
+}
+
+/// A new instance of `template`: one op for the core, and the nodes'
+/// objects linked as `append` links them (owned root).
+fn instantiate(
+    cx: *mut JsContext,
+    template: Rc<nsh_core::Template>,
+    recyclable: bool,
+) -> Result<JsValue, JsValue> {
+    let d = dom(cx);
+    if d.slot_mode.get() != SLOT_OFF {
+        return instantiate_in_slot(cx, d, template, recyclable);
+    }
     // Ids are handed out two apart, so the instance's are `id + 2 * i`.
     let id = next_id(cx)?;
     for _ in 1..template.len() {
@@ -3719,17 +4410,21 @@ fn instantiate(
             template: template.clone(),
         },
     )?;
+    let root_flags = if recyclable { 0 } else { FLAG_NO_RECYCLE };
+    let child_flags = if recyclable {
+        FLAG_TEMPLATE_CHILD
+    } else {
+        FLAG_NO_RECYCLE
+    };
     let mut nodes = d.template_nodes.take();
     let mut root = UNDEFINED;
     for (i, (parent, tag)) in template.nodes().enumerate() {
-        let flags = if parent.is_some() {
-            FLAG_NO_RECYCLE
-        } else if recyclable && in_render_slot {
-            FLAG_TRACKS | FLAG_HAS_META
+        let flags = if parent.is_none() {
+            root_flags
         } else {
-            FLAG_NO_RECYCLE
+            child_flags
         };
-        let obj = new_node_with_flags(cx, id + 2 * i as NodeId, tag.is_none(), tag, flags, false);
+        let obj = new_node_plain_with_flags(cx, d, id + 2 * i as NodeId, tag.is_none(), tag, flags);
         let p = node_ptr(cx, obj);
         if p.is_null() {
             nodes.clear();
@@ -3746,11 +4441,6 @@ fn instantiate(
             None => root = obj,
         }
         nodes.push(p);
-    }
-    if recyclable && in_render_slot {
-        d.recycle_meta
-            .borrow_mut()
-            .insert(id, RecycleMeta::Template(template));
     }
     nodes.clear();
     d.template_nodes.set(nodes);
@@ -3844,8 +4534,7 @@ fn fill(
 }
 
 /// Tracks and applies prop `name` of node `node` to `value` (all borrowed),
-/// skipping unchanged tracked scalars on recycled render-slot nodes and
-/// disqualifying nodes that gain non-recyclable props.
+/// taking a zero-overhead fast path outside tracked render slots.
 fn apply_prop(
     cx: *mut JsContext,
     node: JsValue,
@@ -3857,18 +4546,34 @@ fn apply_prop(
     if p.is_null() {
         return Err(throw_type(cx, "nsh: not a node"));
     }
-    let d = dom(cx);
-    taint_template_root(d, p);
     // A write of a name a platform prop set: the platform prop sets it again
     // even when unchanged (`platform_props` marks its own writes fresh).
     // SAFETY: live node data.
-    if let Some(entry) = unsafe { &mut (*p).platform_keys }
-        .iter_mut()
-        .find(|(key, _)| **key == *name)
+    let platform_keys = unsafe { &mut (*p).platform_keys };
+    if !platform_keys.is_empty()
+        && let Some(entry) = platform_keys.iter_mut().find(|(key, _)| **key == *name)
     {
         entry.1 = true;
     }
     // SAFETY: live node data.
+    if unsafe { (*p).recycle_flags & (FLAG_TRACKS | FLAG_HAS_META) == 0 } {
+        return set_prop(cx, node, p, name, value, prev).map(|_| ());
+    }
+    apply_tracked_prop(cx, node, p, name, value, prev)
+}
+
+#[cold]
+fn apply_tracked_prop(
+    cx: *mut JsContext,
+    node: JsValue,
+    p: *mut NodeData,
+    name: &str,
+    value: JsValue,
+    prev: JsValue,
+) -> Result<(), JsValue> {
+    let d = dom(cx);
+    taint_template_root(d, p);
+    // SAFETY: live node data (`taint_template_root` may have updated flags).
     let (id, flags) = unsafe { ((*p).id, (*p).recycle_flags) };
     let track = flags & (FLAG_TRACKS | FLAG_NO_RECYCLE) == FLAG_TRACKS
         && !matches!(name, "children" | "ref")
@@ -3981,7 +4686,16 @@ fn set_prop(
             return Ok(false);
         }
         // SAFETY: live node data.
-        "component" | "componentSlot" => unsafe { (*p).places = true },
+        "component" | "componentSlot" => {
+            unsafe {
+                (*p).places = true;
+                (*p).recycle_flags |= FLAG_NO_RECYCLE;
+            }
+            let d = dom(cx);
+            if d.slot_mode.get() != SLOT_OFF {
+                disarm_active_slot(d);
+            }
+        }
         "ios" | "android" | "macos" | "windows" | "desktop" | "web" => {
             return platform_props(cx, node, name, value, prev).map(|()| false);
         }
@@ -5349,10 +6063,15 @@ fn materialize(
         let id = unsafe {
             let id = (*p).id;
             if (*p).recycle_flags & FLAG_TRACKS != 0 {
-                (*p).recycle_flags |= FLAG_HAS_META;
-                d.recycle_meta
-                    .borrow_mut()
-                    .insert(id, RecycleMeta::Text(text.clone().into()));
+                if text.len() <= MAX_TRACKED_STR {
+                    (*p).recycle_flags |= FLAG_HAS_META;
+                    d.recycle_meta
+                        .borrow_mut()
+                        .insert(id, RecycleMeta::Text(text.clone().into()));
+                } else if (*p).recycle_flags & FLAG_HAS_META != 0 {
+                    (*p).recycle_flags &= !FLAG_HAS_META;
+                    d.recycle_meta.borrow_mut().remove(&id);
+                }
             }
             id
         };
@@ -14049,9 +14768,13 @@ mod tests {
 
         // 1. Initial render inside a render slot records tracked props without
         //    retaining plain style objects.
-        host.with_raw(super::enter_render_slot);
+        host.with_raw(super::begin_arming);
         host.eval_script("init.js", "mountFirst()").unwrap();
-        host.with_raw(super::leave_render_slot);
+        host.with_raw(|cx| {
+            let h = global_holder(cx);
+            assert_eq!(super::end_arming(cx, h), super::SLOT_STATE_RECYCLING);
+            unsafe { qjs::JS_FreeValue(cx, h) };
+        });
         let _ = host.take_ops();
 
         host.collect_garbage();
@@ -14071,7 +14794,11 @@ mod tests {
             unsafe { qjs::JS_FreeValue(cx, h) };
         });
         host.eval_script("r1.js", "renderNext('Row 1')").unwrap();
-        host.with_raw(|cx| assert!(super::end_recycle(cx).is_ok()));
+        host.with_raw(|cx| {
+            let h = global_holder(cx);
+            assert!(super::end_recycle(cx, h).is_ok());
+            unsafe { qjs::JS_FreeValue(cx, h) };
+        });
         host.collect_garbage();
         let pass1 = host.take_ops();
         assert!(
@@ -14153,13 +14880,17 @@ mod tests {
             unsafe { qjs::JS_FreeValue(cx, h) };
         });
         host.eval_script("r2.js", "renderNext('Row 1')").unwrap();
-        host.with_raw(|cx| assert!(super::end_recycle(cx).is_ok()));
+        host.with_raw(|cx| {
+            let h = global_holder(cx);
+            assert!(super::end_recycle(cx, h).is_ok());
+            unsafe { qjs::JS_FreeValue(cx, h) };
+        });
         host.collect_garbage();
         let pass2 = host.take_ops();
         assert!(pass2.ops.is_empty(), "expected 0 ops, got {:?}", pass2.ops);
 
-        // 4. `ref`-captured nodes and stateful `<Input>` elements are never
-        //    recycled across slot renders.
+        // 4. `ref`-captured nodes and stateful `<Input>` elements disarm the
+        //    slot and are never recycled across slot renders.
         host.with_raw(|cx| {
             let h = global_holder(cx);
             assert!(super::begin_recycle(cx, h).is_ok());
@@ -14167,7 +14898,14 @@ mod tests {
             unsafe { qjs::JS_FreeValue(cx, h) };
         });
         host.eval_script("r3.js", "renderNonRecyclable()").unwrap();
-        host.with_raw(|cx| assert!(super::end_recycle(cx).is_ok()));
+        host.with_raw(|cx| {
+            let h = global_holder(cx);
+            let (next_state, res) = super::end_recycle_slot(cx, h);
+            assert!(res.is_ok());
+            assert_eq!(next_state, super::SLOT_STATE_DISABLED);
+            assert!(super::dom(cx).recycle_meta.borrow().is_empty());
+            unsafe { qjs::JS_FreeValue(cx, h) };
+        });
         let pass3 = host.take_ops();
         let first_input = pass3
             .ops
@@ -14183,8 +14921,14 @@ mod tests {
 
         host.with_raw(|cx| {
             let h = global_holder(cx);
-            assert!(super::begin_recycle(cx, h).is_ok());
-            // SAFETY: owned property read from `global_holder`.
+            let mut term = None;
+            let (pass, next_state, old) =
+                super::prepare_slot_update(cx, h, super::SLOT_STATE_DISABLED, &mut term)
+                    .ok()
+                    .unwrap();
+            assert_eq!(pass as u8, super::SlotPass::Untracked as u8);
+            assert_eq!(next_state, super::SLOT_STATE_DISABLED);
+            assert!(super::finish_detached_children(cx, old, term, Ok(())).is_ok());
             unsafe { qjs::JS_FreeValue(cx, h) };
         });
         host.eval_script(
@@ -14192,7 +14936,6 @@ mod tests {
             "globalThis.capturedRef = null; renderNonRecyclable()",
         )
         .unwrap();
-        host.with_raw(|cx| assert!(super::end_recycle(cx).is_ok()));
         host.collect_garbage();
         let pass4 = host.take_ops();
         let second_input = pass4
@@ -14223,6 +14966,20 @@ mod tests {
         //    ready for subsequent renders.
         host.with_raw(|cx| {
             let h = global_holder(cx);
+            assert!(super::clear_children(cx, h).is_ok());
+            unsafe { qjs::JS_FreeValue(cx, h) };
+        });
+        host.with_raw(super::begin_arming);
+        host.eval_script("rearm.js", "renderNext('Armed')").unwrap();
+        host.with_raw(|cx| {
+            let h = global_holder(cx);
+            assert_eq!(super::end_arming(cx, h), super::SLOT_STATE_RECYCLING);
+            unsafe { qjs::JS_FreeValue(cx, h) };
+        });
+        let _ = host.take_ops();
+
+        host.with_raw(|cx| {
+            let h = global_holder(cx);
             assert!(super::begin_recycle(cx, h).is_ok());
             // SAFETY: owned property read from `global_holder`.
             unsafe { qjs::JS_FreeValue(cx, h) };
@@ -14236,10 +14993,14 @@ mod tests {
             aborted.ops
         );
 
-        host.with_raw(super::enter_render_slot);
+        host.with_raw(super::begin_arming);
         host.eval_script("recover.js", "renderNext('Recovered')")
             .unwrap();
-        host.with_raw(super::leave_render_slot);
+        host.with_raw(|cx| {
+            let h = global_holder(cx);
+            assert_eq!(super::end_arming(cx, h), super::SLOT_STATE_RECYCLING);
+            unsafe { qjs::JS_FreeValue(cx, h) };
+        });
         let recovered = host.take_ops();
         assert!(
             recovered
@@ -14372,7 +15133,8 @@ mod tests {
         .unwrap();
         let _ = host.take_ops();
 
-        // Each forbidden case must create a fresh NodeId and release the old one.
+        // Each forbidden case must disarm immediately (zero `recycle_meta` kept),
+        // create a fresh NodeId on update, and release the old one.
         for (name, call, tag) in [
             ("onPress", "renderPress()", Tag::View),
             ("focusable", "renderFocusable()", Tag::View),
@@ -14382,9 +15144,21 @@ mod tests {
             ("transition-style", "renderTransitionStyle()", Tag::View),
             ("important-a11y", "renderImportantA11y()", Tag::View),
         ] {
-            host.with_raw(super::enter_render_slot);
+            host.with_raw(super::begin_arming);
             host.eval_script("init.js", call).unwrap();
-            host.with_raw(super::leave_render_slot);
+            host.with_raw(|cx| {
+                let h = global_holder(cx);
+                assert_eq!(
+                    super::end_arming(cx, h),
+                    super::SLOT_STATE_DISABLED,
+                    "{name}: arming must immediately disarm non-plain subtree"
+                );
+                assert!(
+                    super::dom(cx).recycle_meta.borrow().is_empty(),
+                    "{name}: disarmed slot must keep zero recycle_meta"
+                );
+                unsafe { qjs::JS_FreeValue(cx, h) };
+            });
             let first = host.take_ops();
             let first_id = first
                 .ops
@@ -14401,7 +15175,13 @@ mod tests {
                 unsafe { qjs::JS_FreeValue(cx, h) };
             });
             host.eval_script("next.js", call).unwrap();
-            host.with_raw(|cx| assert!(super::end_recycle(cx).is_ok()));
+            host.with_raw(|cx| {
+                let h = global_holder(cx);
+                let (next_state, res) = super::end_recycle_slot(cx, h);
+                assert!(res.is_ok());
+                assert_eq!(next_state, super::SLOT_STATE_DISABLED);
+                unsafe { qjs::JS_FreeValue(cx, h) };
+            });
             host.collect_garbage();
             let second = host.take_ops();
             let second_id = second
@@ -14433,10 +15213,14 @@ mod tests {
         }
 
         // Externally cached element survives `begin_recycle` -> `end_recycle`
-        // untouched with its children intact.
-        host.with_raw(super::enter_render_slot);
+        // untouched with its children intact, and zero harvest disarms tracking.
+        host.with_raw(super::begin_arming);
         host.eval_script("cache0.js", "renderCached()").unwrap();
-        host.with_raw(super::leave_render_slot);
+        host.with_raw(|cx| {
+            let h = global_holder(cx);
+            assert_eq!(super::end_arming(cx, h), super::SLOT_STATE_RECYCLING);
+            unsafe { qjs::JS_FreeValue(cx, h) };
+        });
         let cache0 = host.take_ops();
         let cached_id = cache0
             .ops
@@ -14452,7 +15236,18 @@ mod tests {
             unsafe { qjs::JS_FreeValue(cx, h) };
         });
         host.eval_script("cache1.js", "renderCached()").unwrap();
-        host.with_raw(|cx| assert!(super::end_recycle(cx).is_ok()));
+        host.with_raw(|cx| {
+            let h = global_holder(cx);
+            let (next_state, res) = super::end_recycle_slot(cx, h);
+            assert!(res.is_ok());
+            assert_eq!(
+                next_state,
+                super::SLOT_STATE_DISABLED,
+                "zero-harvest cached element must disarm further tracking"
+            );
+            assert!(super::dom(cx).recycle_meta.borrow().is_empty());
+            unsafe { qjs::JS_FreeValue(cx, h) };
+        });
         host.collect_garbage();
         let cache1 = host.take_ops();
         assert!(
@@ -14474,8 +15269,8 @@ mod tests {
 
         // `disqualify_node`: adopt a plain view with `class="p-1"`, skip `class`
         // on re-render, then add `style={{ transitionProperty: ... }}` — must
-        // swap to a fresh NodeId, replay skipped `class="p-1"` on it, and
-        // release the old NodeId.
+        // swap to a fresh NodeId, replay skipped `class="p-1"` on it, release
+        // the old NodeId, and disarm the slot.
         host.with_raw(|cx| {
             let h = global_holder(cx);
             assert!(super::clear_children(cx, h).is_ok());
@@ -14484,9 +15279,13 @@ mod tests {
         host.collect_garbage();
         let _ = host.take_ops();
 
-        host.with_raw(super::enter_render_slot);
+        host.with_raw(super::begin_arming);
         host.eval_script("dq0.js", "renderPlain('p-1')").unwrap();
-        host.with_raw(super::leave_render_slot);
+        host.with_raw(|cx| {
+            let h = global_holder(cx);
+            assert_eq!(super::end_arming(cx, h), super::SLOT_STATE_RECYCLING);
+            unsafe { qjs::JS_FreeValue(cx, h) };
+        });
         let dq0 = host.take_ops();
         let old_id = dq0
             .ops
@@ -14504,7 +15303,14 @@ mod tests {
         });
         host.eval_script("dq1.js", "renderGainTransition()")
             .unwrap();
-        host.with_raw(|cx| assert!(super::end_recycle(cx).is_ok()));
+        host.with_raw(|cx| {
+            let h = global_holder(cx);
+            let (next_state, res) = super::end_recycle_slot(cx, h);
+            assert!(res.is_ok());
+            assert_eq!(next_state, super::SLOT_STATE_DISABLED);
+            assert!(super::dom(cx).recycle_meta.borrow().is_empty());
+            unsafe { qjs::JS_FreeValue(cx, h) };
+        });
         host.collect_garbage();
         let dq1 = host.take_ops();
         let new_id = dq1
@@ -14540,11 +15346,15 @@ mod tests {
             super::dom(cx).shared.has_layout_animation.set(true);
             let h = global_holder(cx);
             assert!(super::begin_recycle(cx, h).is_ok());
-            assert!(!super::dom(cx).has_recycle_pool.get());
+            assert_eq!(super::dom(cx).slot_mode.get(), super::SLOT_OFF);
             unsafe { qjs::JS_FreeValue(cx, h) };
         });
         host.eval_script("la.js", "renderPlain('p-2')").unwrap();
-        host.with_raw(|cx| assert!(super::end_recycle(cx).is_ok()));
+        host.with_raw(|cx| {
+            let h = global_holder(cx);
+            assert!(super::end_recycle(cx, h).is_ok());
+            unsafe { qjs::JS_FreeValue(cx, h) };
+        });
         let la_ops = host.take_ops();
         assert!(
             la_ops
@@ -14588,12 +15398,16 @@ mod tests {
                 globalThis.log = [];
                 globalThis.mountResp = (label) => {{
                     const resp = element("view");
+                    resp.label = label;
                     spread(resp, {{
                         onStartShouldSetResponder: () => true,
                         onResponderGrant: () => globalThis.log.push("grant:" + label),
                         onResponderRelease: () => globalThis.log.push("release:" + label),
-                        onResponderTerminate: () => globalThis.log.push("terminate:" + label),
+                        onResponderTerminate: () => {{
+                            globalThis.log.push("terminate:" + label + ":mounted=" + globalThis.currentMounted);
+                        }},
                     }});
+                    globalThis.currentMounted = label;
                     if ({nested}) {{
                         const wrap = element("view");
                         append(wrap, resp);
@@ -14607,10 +15421,8 @@ mod tests {
             .unwrap();
             let _ = host.take_ops();
 
-            // Render #2 (tracked) mounts the responder.
-            host.with_raw(super::enter_render_slot);
+            // Render #1 mounts the responder.
             host.eval_script("r0.js", "mountResp('a')").unwrap();
-            host.with_raw(super::leave_render_slot);
             let ops0 = host.take_ops();
             let resp_id = ops0
                 .ops
@@ -14654,22 +15466,303 @@ mod tests {
                 "nested={nested}: expected grant:a"
             );
 
-            // Re-render while finger is down: `begin_recycle` detects the
-            // active responder under `holder` and takes `clear_children`,
-            // firing `onResponderTerminate` before freeing the node.
-            host.with_raw(|cx| {
+            // Re-render while finger is down via `prepare_slot_update` +
+            // `finish_detached_children`: `onResponderTerminate` runs AFTER
+            // the replacement `b` is mounted (`#8754`).
+            let (old_children, terminated) = host.with_raw(|cx| {
                 let h = global_holder(cx);
-                assert!(super::begin_recycle(cx, h).is_ok());
-                assert!(!super::dom(cx).has_recycle_pool.get());
+                let mut term = None;
+                let (pass, _next_state, old) =
+                    super::prepare_slot_update(cx, h, super::SLOT_STATE_UNTESTED, &mut term)
+                        .ok()
+                        .unwrap();
+                assert_eq!(pass as u8, super::SlotPass::Untracked as u8);
+                assert_eq!(super::dom(cx).slot_mode.get(), super::SLOT_OFF);
                 unsafe { qjs::JS_FreeValue(cx, h) };
+                (old, term)
             });
-            host.eval_script("r1.js", "mountResp('b')").unwrap();
-            host.with_raw(|cx| assert!(super::end_recycle(cx).is_ok()));
             assert!(
-                host.eval_script("t.js", "globalThis.log.join('|') === 'grant:a|terminate:a'")
+                host.eval_script("mid.js", "globalThis.log.join('|') === 'grant:a'")
                     .unwrap(),
-                "nested={nested}: expected terminate:a on re-render while held"
+                "nested={nested}: onResponderTerminate must not fire before new content mounts"
+            );
+            host.eval_script("r1.js", "mountResp('b')").unwrap();
+            host.with_raw(|cx| {
+                assert!(
+                    super::finish_detached_children(cx, old_children, terminated, Ok(())).is_ok()
+                )
+            });
+            assert!(
+                host.eval_script(
+                    "t.js",
+                    "globalThis.log.join('|') === 'grant:a|terminate:a:mounted=b'"
+                )
+                .unwrap(),
+                "nested={nested}: expected terminate:a after b mounted"
             );
         }
+    }
+
+    #[test]
+    fn slot_state_machine_disarms_hover_ref_mixed_and_oversized_while_recycling_41_plain_nodes() {
+        use super::{JsContext, JsValue, SlotPass, qjs};
+
+        let global_holder = |cx: *mut JsContext| -> JsValue {
+            // SAFETY: reads `globalThis.holder` on a live context.
+            unsafe {
+                let global = qjs::JS_GetGlobalObject(cx);
+                let holder = qjs::JS_GetPropertyStr(cx, global, c"holder".as_ptr());
+                qjs::JS_FreeValue(cx, global);
+                holder
+            }
+        };
+
+        let run_slot_render = |host: &Host, state: i32, js_call: &str| -> (SlotPass, i32) {
+            let (pass, mut next_state, old_children, terminated) = host.with_raw(|cx| {
+                let h = global_holder(cx);
+                let mut term = None;
+                let (pass, next_state, old) = super::prepare_slot_update(cx, h, state, &mut term)
+                    .ok()
+                    .unwrap();
+                unsafe { qjs::JS_FreeValue(cx, h) };
+                (pass, next_state, old, term)
+            });
+            host.eval_script("slot.js", js_call).unwrap();
+            host.with_raw(|cx| {
+                let h = global_holder(cx);
+                match pass {
+                    SlotPass::Arming => {
+                        next_state = super::end_arming(cx, h);
+                        assert!(
+                            super::finish_detached_children(cx, old_children, terminated, Ok(()))
+                                .is_ok()
+                        );
+                    }
+                    SlotPass::Recycling => {
+                        let (s, res) = super::end_recycle_slot(cx, h);
+                        assert!(res.is_ok());
+                        next_state = s;
+                    }
+                    SlotPass::Untracked => {
+                        assert!(
+                            super::finish_detached_children(cx, old_children, terminated, Ok(()))
+                                .is_ok()
+                        );
+                    }
+                }
+                unsafe { qjs::JS_FreeValue(cx, h) };
+            });
+            (pass, next_state)
+        };
+
+        // 1. Pre-check rejects `<View onPress>`, `let el; <View ref={el}>`,
+        //    component host (`component`), mixed plain+pressable, and > 64-node
+        //    plain subtrees BEFORE Render #2 even starts arming (`0` meta capacity,
+        //    and mixed cells allocate exact 1x NodeIds with zero ID theft).
+        for (name, call, expected_creates) in [
+            ("onPress", "renderPress()", 1usize),
+            ("unassigned-let-ref", "renderLetRef()", 1),
+            ("component-host", "renderComponentHost()", 1),
+            ("mixed-plain-and-press", "renderMixed()", 2),
+            ("oversized-65-plain", "renderManyPlain(65)", 65),
+        ] {
+            let host = Host::new().unwrap();
+            host.eval_source(
+                r#"
+                import { mount } from "nsh";
+                import { append, element, prop, ref as applyRef } from "nsh:rt";
+                const holder = element("view");
+                prop(holder, "componentRender", "renderCell\u001fcell:0");
+                mount(() => holder);
+                globalThis.holder = holder;
+                let refSlot;
+                globalThis.renderPress = () => {
+                    const v = element("view");
+                    prop(v, "onPress", () => {});
+                    append(holder, v);
+                };
+                globalThis.renderLetRef = () => {
+                    refSlot = undefined;
+                    const v = element("view");
+                    applyRef(refSlot, v) || (refSlot = v);
+                    append(holder, v);
+                };
+                globalThis.renderComponentHost = () => {
+                    const v = element("view");
+                    prop(v, "component", "nsh_base::button::Button");
+                    append(holder, v);
+                };
+                globalThis.renderMixed = () => {
+                    const press = element("view");
+                    prop(press, "onPress", () => {});
+                    const plain = element("view");
+                    prop(plain, "class", "px-1");
+                    append(holder, press);
+                    append(holder, plain);
+                };
+                globalThis.renderManyPlain = (n) => {
+                    const root = element("view");
+                    for (let i = 1; i < n; i++) {
+                        append(root, element("view"));
+                    }
+                    append(holder, root);
+                };
+                "#,
+            )
+            .unwrap();
+            let _ = host.take_ops();
+
+            // Render #1 (untracked).
+            host.eval_script("r1.js", call).unwrap();
+            let _ = host.take_ops();
+
+            // Render #2 must reject before arming.
+            let (pass2, state2) = run_slot_render(&host, super::SLOT_STATE_UNTESTED, call);
+            let _ = host.take_ops();
+            assert_eq!(
+                pass2 as u8,
+                SlotPass::Untracked as u8,
+                "{name}: Render #2 must stay Untracked"
+            );
+            assert_eq!(state2, super::SLOT_STATE_DISABLED, "{name}: must disarm");
+            host.with_raw(|cx| {
+                assert_eq!(
+                    super::dom(cx).recycle_meta.borrow().capacity(),
+                    0,
+                    "{name}: recycle_meta must stay unallocated"
+                );
+            });
+
+            // Render #3+ stays Untracked and creates exact `expected_creates` nodes (no ID theft).
+            let (pass3, state3) = run_slot_render(&host, state2, call);
+            assert_eq!(pass3 as u8, SlotPass::Untracked as u8);
+            assert_eq!(state3, super::SLOT_STATE_DISABLED);
+            let ops3 = host.take_ops();
+            let creates = ops3
+                .ops
+                .iter()
+                .filter(|op| matches!(op, Op::Create { .. }))
+                .count();
+            assert_eq!(
+                creates, expected_creates,
+                "{name}: unexpected Create count (ID theft?)"
+            );
+        }
+
+        // 2. Dynamic `hover:` and `transition-colors` abort on the root node
+        //    during Render #2 arming, keep `recycle_meta` at 0 capacity, and
+        //    run Render #3+ completely untracked.
+        for (name, cls) in [
+            ("hover", "hover:bg-zinc-100 px-2"),
+            ("transition", "transition-colors duration-150 bg-zinc-100"),
+        ] {
+            let host = Host::new().unwrap();
+            host.eval_source(&format!(
+                r#"
+                import {{ mount }} from "nsh";
+                import {{ append, element, prop }} from "nsh:rt";
+                const holder = element("view");
+                prop(holder, "componentRender", "renderCell\u001fcell:0");
+                mount(() => holder);
+                globalThis.holder = holder;
+                globalThis.renderStyled = (label) => {{
+                    const v = element("view");
+                    prop(v, "class", {cls:?});
+                    const t = element("text");
+                    append(t, label);
+                    append(v, t);
+                    append(holder, v);
+                }};
+                "#
+            ))
+            .unwrap();
+            let _ = host.take_ops();
+
+            host.eval_script("r1.js", "renderStyled('a')").unwrap();
+            let _ = host.take_ops();
+
+            let (pass2, state2) =
+                run_slot_render(&host, super::SLOT_STATE_UNTESTED, "renderStyled('b')");
+            assert_eq!(pass2 as u8, SlotPass::Arming as u8);
+            assert_eq!(
+                state2,
+                super::SLOT_STATE_DISABLED,
+                "{name}: Render #2 arming must disarm"
+            );
+            host.with_raw(|cx| {
+                assert_eq!(
+                    super::dom(cx).recycle_meta.borrow().capacity(),
+                    0,
+                    "{name}: child <Text> must not allocate recycle_meta after root aborted"
+                );
+            });
+
+            let (pass3, state3) = run_slot_render(&host, state2, "renderStyled('c')");
+            assert_eq!(pass3 as u8, SlotPass::Untracked as u8);
+            assert_eq!(state3, super::SLOT_STATE_DISABLED);
+        }
+
+        // 3. 41 plain views + `<Text>` + raw text (43 <= 64 nodes) arms on
+        //    Render #2 and recycles all 43 nodes with 0 Create/Release on Render #3+.
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { append, element, prop } from "nsh:rt";
+            const holder = element("view");
+            prop(holder, "componentRender", "renderCell\u001fcell:0");
+            mount(() => holder);
+            globalThis.holder = holder;
+            globalThis.render41 = (label) => {
+                const root = element("view");
+                prop(root, "class", "flex-row");
+                for (let i = 0; i < 40; i++) {
+                    const chip = element("view");
+                    prop(chip, "class", "px-1");
+                    append(root, chip);
+                }
+                const t = element("text");
+                append(t, label);
+                append(root, t);
+                append(holder, root);
+            };
+            "#,
+        )
+        .unwrap();
+        let _ = host.take_ops();
+
+        host.eval_script("r1.js", "render41('row-0')").unwrap();
+        let _ = host.take_ops();
+
+        let (pass2, state2) =
+            run_slot_render(&host, super::SLOT_STATE_UNTESTED, "render41('row-1')");
+        assert_eq!(pass2 as u8, SlotPass::Arming as u8);
+        assert_eq!(state2, super::SLOT_STATE_RECYCLING);
+        let _ = host.take_ops();
+
+        let (pass3, state3) = run_slot_render(&host, state2, "render41('row-2')");
+        assert_eq!(pass3 as u8, SlotPass::Recycling as u8);
+        assert_eq!(state3, super::SLOT_STATE_RECYCLING);
+        host.collect_garbage();
+        let ops3 = host.take_ops();
+        assert!(
+            !ops3.ops.iter().any(|op| matches!(
+                op,
+                Op::Create { .. }
+                    | Op::CreateText { .. }
+                    | Op::Insert { .. }
+                    | Op::Remove { .. }
+                    | Op::Release { .. }
+            )),
+            "41-view plain cell should recycle all 43 nodes with 0 churn: {:?}",
+            ops3.ops
+        );
+        assert!(
+            ops3.ops
+                .iter()
+                .any(|op| matches!(op, Op::SetText { text, .. } if text == "row-2")),
+            "expected text update to row-2: {:?}",
+            ops3.ops
+        );
     }
 }

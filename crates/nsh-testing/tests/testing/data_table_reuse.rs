@@ -1040,3 +1040,285 @@ mount(() => (
         );
     }
 }
+
+#[test]
+fn tsx_data_table_throwing_responder_terminate_routes_to_error_boundary_on_render_2_and_3() {
+    for (warm_bumps, nested) in [(0usize, false), (0, true), (2, false), (2, true)] {
+        // 1. Throwing `onResponderTerminate` on Render #2 (`warm_bumps = 0`)
+        //    and Render #3+ (`warm_bumps = 2`) must be caught by `<ErrorBoundary>`
+        //    and render its fallback instead of leaving the cell blank.
+        let throw_source = format!(
+            r##"
+import {{ ErrorBoundary, mount, signal, Text, View }} from "nsh";
+import {{ DataTable }} from "nsh/base";
+
+const rev = signal(0);
+
+mount(() => (
+  <View style={{{{ flex: 1 }}}}>
+    <View testID="bump" onPress={{() => rev.update((n) => n + 1)}}>
+      <Text>Bump</Text>
+    </View>
+    <ErrorBoundary fallback={{(err) => <Text>{{`TermCaught:${{String(err)}}`}}</Text>}}>
+      <DataTable
+        testID="table"
+        style={{{{ width: 320, height: 120 }}}}
+        rowHeight={{40}}
+        rowHeader={{false}}
+        columns={{[{{ key: "name", title: "Name", width: 300 }}]}}
+        data={{[{{ name: `Row-${{rev()}}` }}]}}
+        renderCell={{(c) => {{
+          const inner = (
+            <View
+              testID="resp"
+              onStartShouldSetResponder={{() => true}}
+              onResponderTerminate={{() => {{
+                throw new Error(`term-boom:${{c.text}}`);
+              }}}}
+            >
+              <Text>{{c.text}}</Text>
+            </View>
+          );
+          return {nested} ? <View class="px-1">{{inner}}</View> : inner;
+        }}}}
+      />
+    </ErrorBoundary>
+  </View>
+));
+"##
+        );
+
+        let mut app = start_tsx(&throw_source, Size::new(px(400.0), px(300.0)));
+        app.wait_for("text:Row-0").unwrap();
+        for step in 1..=warm_bumps {
+            app.press("id:bump").unwrap();
+            app.wait_for(&format!("text:Row-{step}")).unwrap();
+        }
+        let held_row = format!("Row-{warm_bumps}");
+        app.touch(&[TouchPointer::new(
+            1,
+            vec![TouchAction::Down {
+                target: "id:resp".into(),
+                position: None,
+            }],
+        )])
+        .unwrap();
+        app.settle();
+
+        app.press("id:bump").unwrap();
+        app.wait_for(&format!("text:TermCaught:Error: term-boom:{held_row}"))
+            .unwrap();
+        app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+            .unwrap();
+        app.settle();
+    }
+
+    // 2. Non-throwing `onResponderTerminate` runs AFTER the replacement cell
+    //    content has been rendered and mounted (`#8754`), on both Render #2 and Render #3.
+    let order_source = r##"
+import { mount, signal, Text, View } from "nsh";
+import { DataTable } from "nsh/base";
+
+const rev = signal(0);
+const log = signal("");
+let latestRendered = "";
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <View testID="bump" onPress={() => rev.update((n) => n + 1)}>
+      <Text>Bump</Text>
+    </View>
+    <Text>{`Order=${log()}`}</Text>
+    <DataTable
+      testID="table"
+      style={{ width: 320, height: 120 }}
+      rowHeight={40}
+      rowHeader={false}
+      columns={[{ key: "name", title: "Name", width: 300 }]}
+      data={[{ name: `Row-${rev()}` }]}
+      renderCell={(c) => {
+        latestRendered = c.text;
+        return (
+          <View
+            testID="resp"
+            onStartShouldSetResponder={() => true}
+            onResponderGrant={() => log.set(`grant:${c.text}`)}
+            onResponderTerminate={() =>
+              log.update((prev) => `${prev}|term:${c.text}:after=${latestRendered}`)
+            }
+          >
+            <Text>{c.text}</Text>
+          </View>
+        );
+      }}
+    />
+  </View>
+));
+"##;
+
+    let mut app = start_tsx(order_source, Size::new(px(400.0), px(300.0)));
+    app.wait_for("text:Row-0").unwrap();
+    // Hold on Render #1 (`Row-0`) and bump to Render #2 (`Row-1`).
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![TouchAction::Down {
+            target: "id:resp".into(),
+            position: None,
+        }],
+    )])
+    .unwrap();
+    app.wait_for("text:Order=grant:Row-0").unwrap();
+    app.press("id:bump").unwrap();
+    app.wait_for("text:Order=grant:Row-0|term:Row-0:after=Row-1")
+        .unwrap();
+    app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+        .unwrap();
+    app.settle();
+
+    // Hold on Render #2 (`Row-1`) and bump to Render #3 (`Row-2`).
+    app.touch(&[TouchPointer::new(
+        2,
+        vec![TouchAction::Down {
+            target: "id:resp".into(),
+            position: None,
+        }],
+    )])
+    .unwrap();
+    app.wait_for("text:Order=grant:Row-1").unwrap();
+    app.press("id:bump").unwrap();
+    app.wait_for("text:Order=grant:Row-1|term:Row-1:after=Row-2")
+        .unwrap();
+    app.touch(&[TouchPointer::new(2, vec![TouchAction::Up])])
+        .unwrap();
+    app.settle();
+}
+
+#[test]
+fn tsx_data_table_forty_one_plain_views_recycle_while_mixed_and_oversized_cells_stay_clean() {
+    // 1. 41 plain views + `<Text>` (43 <= 64 nodes) recycles in place with 0 Create/Delete.
+    let plain41 = r##"
+import { mount, Text, View } from "nsh";
+import { DataTable } from "nsh/base";
+
+const chips = Array.from({ length: 40 }, (_, i) => i);
+const data = Array.from({ length: 120 }, (_, r) => ({ name: `P41-${r}` }));
+
+mount(() => (
+  <DataTable
+    testID="table"
+    style={{ width: 320, height: 180 }}
+    rowHeight={40}
+    rowHeader={false}
+    columns={[{ key: "name", title: "Name", width: 300 }]}
+    data={data}
+    renderCell={(c) => (
+      <View class="flex-row items-center">
+        {chips.map(() => <View class="w-1 h-1" />)}
+        <Text>{c.text}</Text>
+      </View>
+    )}
+  />
+));
+"##;
+    let mut app41 = start_tsx(plain41, Size::new(px(400.0), px(300.0)));
+    app41.wait_for("text:P41-0").unwrap();
+    app41.scroll("id:table", px(1200.0)).unwrap();
+    app41.settle();
+    let seen: Arc<Mutex<Vec<MountItem>>> = Arc::default();
+    let into = seen.clone();
+    app41.observe(move |_, batch| into.lock().unwrap().extend(batch.items.iter().cloned()));
+    app41.scroll("id:table", px(1200.0)).unwrap();
+    app41.settle();
+    let items = seen.lock().unwrap();
+    let creates = items
+        .iter()
+        .filter(|i| matches!(i, MountItem::Create { .. }))
+        .count();
+    let deletes = items
+        .iter()
+        .filter(|i| matches!(i, MountItem::Delete { .. }))
+        .count();
+    assert_eq!(creates, 0, "41-view plain cell created views: {creates}");
+    assert_eq!(deletes, 0, "41-view plain cell deleted views: {deletes}");
+    drop(items);
+
+    // 2. Mixed cell (40 views, every other with `onPress`) and oversized plain
+    //    cell (80 views > 64) disarm onto the untracked path and update cleanly.
+    let mixed_and_oversized = r##"
+import { mount, signal, Text, View } from "nsh";
+import { DataTable } from "nsh/base";
+
+const rev = signal(false);
+const hit = signal("none");
+const forty = Array.from({ length: 40 }, (_, i) => i);
+const eighty = Array.from({ length: 80 }, (_, i) => i);
+const baseRows = Array.from({ length: 40 }, (_, r) => ({
+  mixed: `Mix-${r}`,
+  big: `Big-${r}`,
+}));
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <View testID="flip" onPress={() => rev.update((b) => !b)}>
+      <Text>Flip</Text>
+    </View>
+    <Text>{`Hit=${hit()}`}</Text>
+    <DataTable
+      testID="table"
+      style={{ width: 640, height: 180 }}
+      rowHeight={40}
+      rowHeader={false}
+      columns={[
+        {
+          key: "mixed",
+          title: "Mixed",
+          width: 300,
+          renderCell: (c) => (
+            <View class="flex-row items-center">
+              {forty.map((i) =>
+                i % 2 === 0 ? (
+                  <View
+                    testID={i === 0 ? `m-${c.text}` : undefined}
+                    class="w-2 h-2"
+                    onPress={() => hit.set(`${c.text}:${i}`)}
+                  />
+                ) : (
+                  <View class="w-1 h-1" />
+                )
+              )}
+              <Text>{c.text}</Text>
+            </View>
+          ),
+        },
+        {
+          key: "big",
+          title: "Big",
+          width: 300,
+          renderCell: (c) => (
+            <View class="flex-row items-center">
+              <Text>{c.text}</Text>
+              {eighty.map(() => <View class="w-1 h-1" />)}
+            </View>
+          ),
+        },
+      ]}
+      data={rev() ? [...baseRows].reverse() : baseRows}
+    />
+  </View>
+));
+"##;
+    let mut app_mo = start_tsx(mixed_and_oversized, Size::new(px(700.0), px(300.0)));
+    app_mo.wait_for("text:Mix-0").unwrap();
+    app_mo.wait_for("text:Big-0").unwrap();
+    for expected_first in [39, 0, 39] {
+        app_mo.press("id:flip").unwrap();
+        app_mo
+            .wait_for(&format!("text:Mix-{expected_first}"))
+            .unwrap();
+        app_mo
+            .wait_for(&format!("text:Big-{expected_first}"))
+            .unwrap();
+    }
+    app_mo.press("id:m-Mix-39").unwrap();
+    app_mo.wait_for("text:Hit=Mix-39:0").unwrap();
+}

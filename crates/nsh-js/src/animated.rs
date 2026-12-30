@@ -2395,6 +2395,7 @@ unsafe extern "C" fn configure_next(
             // Native hosts have no layout completion event. Time the last
             // configured phase, including its delay and physical spring.
             if let nsh_core::Command::LayoutAnimation(layout) = &command {
+                dom::shared(cx).has_layout_animation.set(true);
                 timeout = [layout.create, layout.update, layout.delete]
                     .into_iter()
                     .flatten()
