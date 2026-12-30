@@ -928,6 +928,7 @@ nsh-platform-tui = { version = "0.6", default-features = false }
 
 - **先注册，再加载。** 工厂只对注册之后创建的元素生效。请在 `loadBundle` / `loadAssetBundle` / `run` 之前注册所有名称，这样第一帧就能找到它们。
 - **装饰和触摸归容器管。** 背景、边框、圆角、阴影、不透明度、变换以及 `overflow: "hidden"` 都作用于 NSH 绘制的容器。你的视图铺满容器，并接收落在其中的触摸。
+- **Android 上容器会裁剪你的视图。** Android 会把原生组件的视图和普通 Android 子视图一样裁剪到元素边界内，所以 `Canvas.drawColor` 只填充组件自己的区域。需要让视图绘制到边界之外（例如绘制视图自身的阴影或光晕）时，在元素上设置 `overflow: "visible"`（`.overflow_visible()`）。设置 `overflow: "hidden"` 时按元素的圆角形状裁剪。
 - **能力声明不适用。** 注册的组件是宿主应用自己的代码；应用声明的[能力](./sandbox-and-capabilities.md)限制不了它做什么。如果你嵌入的是不受信任的应用，就只注册那些可以放心让它们使用的组件。
 - **接口只传数据。** Props、事件负载和命令参数都以 JSON 文本跨越边界；每次变更时传递标识符和小数据，而不是大块数据。
 - **一个 bundle，两个平台。** 在 iOS 和 Android 上用相同的 props 和事件注册相同的名称，同一个 bundle 就能在两个平台上运行。
