@@ -294,9 +294,14 @@ fn check_long(mtm: MainThreadMarker) {
                 sheet.is_some()
             });
             let sheet = sheet.unwrap();
-            // Under the menu bar and above the Dock of the smallest screens.
-            let height = sheet.frame().size.height;
-            assert!(height <= 640.0, "{script}: {height} pt tall");
+            // Between the menu bar and the Dock, once it is all the way out.
+            let screen = window.screen().unwrap().visibleFrame();
+            pump(0.6);
+            let frame = sheet.frame();
+            assert!(
+                frame.min().y >= screen.min().y && frame.max().y <= screen.max().y,
+                "{script}: {frame:?} on {screen:?}"
+            );
             press(&sheet, OK);
             until("the answer", || heard("closed"));
         });

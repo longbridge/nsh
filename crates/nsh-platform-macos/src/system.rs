@@ -1491,10 +1491,6 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     show(surface, dialog, AnswerTo::App(dialog.id));
 }
 
-/// How tall a page's alert may be, in points: its buttons stay between the
-/// menu bar and the Dock of a small screen.
-const PAGE_ALERT: f64 = 640.0;
-
 /// Shows what the page in web view `id` (in `view`) asks as `dialog`
 /// ([`show`]).
 pub(crate) fn show_web_dialog(
@@ -1585,9 +1581,6 @@ fn show(surface: &Rc<Surface>, dialog: &AlertDialogRequest, to: AnswerTo) {
         }
     }
     follow_text_field(&alert, dialog, &order, &answer);
-    if matches!(answer.to, AnswerTo::Page(..)) {
-        fit(&alert, dialog);
-    }
     // The alert takes the surface's appearance, which the app may force.
     alert
         .window()
@@ -1595,6 +1588,9 @@ fn show(surface: &Rc<Surface>, dialog: &AlertDialogRequest, to: AnswerTo) {
     // The window the user is in (a window of the app's own when it has the
     // keyboard) while they see it; `None`: on its own, the app activated.
     let window = answer.to.window(surface);
+    if let (AnswerTo::Page(..), Some(window)) = (&answer.to, &window) {
+        fit(&alert, dialog, window);
+    }
     let focus_before = focus_before(surface, &answer.to);
     SYSTEM.with(|s| {
         s.borrow_mut().dialogs.push(Shown {
@@ -1628,14 +1624,20 @@ fn show(surface: &Rc<Surface>, dialog: &AlertDialogRequest, to: AnswerTo) {
     }
 }
 
-/// Cuts the message of a page's `dialog` until its `alert` is no taller than
-/// [`PAGE_ALERT`]: some characters are many times as wide or tall as others.
-fn fit(alert: &NSAlert, dialog: &AlertDialogRequest) {
+/// Cuts the message of a page's `dialog` until its `alert`, a sheet of
+/// `window`, fits on the screen under the title bar: some characters are many
+/// times as wide or tall as others. AppKit moves a window that is too low up.
+fn fit(alert: &NSAlert, dialog: &AlertDialogRequest, window: &NSWindow) {
+    let Some(screen) = window.screen() else {
+        return;
+    };
+    let bar = window.frame().size.height - window.contentLayoutRect().size.height;
+    let room = screen.visibleFrame().size.height - bar;
     let mut message = dialog.message.clone().unwrap_or_default();
     loop {
         alert.layout();
         let left = message.chars().count() / 2;
-        if alert.window().frame().size.height <= PAGE_ALERT || left == 0 {
+        if alert.window().frame().size.height <= room || left == 0 {
             return;
         }
         message = message.chars().take(left).chain(['…']).collect();
