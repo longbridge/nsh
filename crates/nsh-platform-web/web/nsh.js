@@ -10671,7 +10671,7 @@ class Player {
     const s = layer.style;
     const unmask = () => {
       if (!el._fadeImage) return;
-      el._fadeImage = el._fadeBox = el._fadePosition = null;
+      el._fadeImage = el._fadeSize = el._fadeBox = el._fadePosition = null;
       for (const k of ["Image", "Size", "Position", "Repeat", "Origin", "Clip"]) s[p + k] = "";
       for (const k of ["left", "top", "width", "height", "borderLeft", "borderTop", "boxSizing", "transformOrigin"]) s[k] = "";
     };
@@ -10720,11 +10720,16 @@ class Player {
     if (el._fadeImage !== image) {
       el._fadeImage = image;
       s[`${p}Image`] = image;
-      s[`${p}Size`] = h ? `${len + 2 * pad}px ${2 * across}px` : `${2 * across}px ${len + 2 * pad}px`;
       s[`${p}Repeat`] = "no-repeat";
       // Placed from the content's origin, over the whole box.
       s[`${p}Origin`] = "padding-box";
       s[`${p}Clip`] = "border-box";
+    }
+    // Apart from the image, which a change across the axis leaves the same.
+    const size = h ? `${len + 2 * pad}px ${2 * across}px` : `${2 * across}px ${len + 2 * pad}px`;
+    if (el._fadeSize !== size) {
+      el._fadeSize = size;
+      s[`${p}Size`] = size;
     }
     const position = h ? `${start - pad}px ${-across}px` : `${-across}px ${start - pad}px`;
     if (el._fadePosition !== position) {
