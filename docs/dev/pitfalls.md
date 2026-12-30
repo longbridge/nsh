@@ -301,6 +301,8 @@ Things that were found the hard way. Read the section of the area you change bef
   glyphs can have less ascent or descent than its Latin ellipsis, even in one style. A measurement that skips
   truncating must bound both the rest of the source line and the marked token. A font containing U+2026 can
   supply the token's metrics without a new line; a missing glyph or a run delegate needs the actual token.
+  A line a frame set to a fixed `lineHeight` can be lower than its own fonts, so what is cut from it is
+  compared with its runs.
   When growth is computed, `truncated_line_growth` reuses `Prepared`'s framesetter for the set line and
   already-resolved run fonts in `line_slot` (unless an unused source font still elevates the line), avoiding
   fresh CoreText variation-fallback framesetters (~300 µs each on intermediate weights and weight 900).
@@ -393,6 +395,12 @@ Things that were found the hard way. Read the section of the area you change bef
   (`reloadInputViews`), which `input.rs` does when one changes, after an IME composition (`keyboard_traits_changed`).
   A sink's spelling underlines and inline predictions (iOS 17) are off: UIKit would draw them at the sink, apart from
   the editor's text.
+- **UIKit answers nobody when it drops a presentation**: over a controller that appears or leaves, or that waits for
+  another presentation (Quick Look loads for about a second first), it writes a line to the log and never runs the
+  completion. Nor does `presentingViewController` say so at once: it is nil until an accepted one starts.
+  `presenting.rs` (`present_settled`) waits for what is in the way, watches whether its controller was taken, and
+  answers when it shows or after ten seconds. A controller over the whole screen takes the root view out of its
+  window: ask for the window before.
 - **UIKit anchors the keyboard's autocorrection prompt to the input's `firstRectForRange:`**: on iOS 26 a highlight over
   the word it will correct (`UIKeyboardImpl`'s `autocorrectPromptRectsForInput:`, drawn in the text effects window). A
   sink's own layout is a point wide, a glyph to a line, so the prompt showed lines above the editor's caret: a sink
@@ -403,11 +411,11 @@ Things that were found the hard way. Read the section of the area you change bef
   `lineHeight`. A text area as tall as its text (`onContentSizeChange`) held a line a point taller than its box, so an
   empty composer's placeholder scrolled and bounced under a quick swipe (8 points on the iOS 18.6 simulator), and a
   `lineHeight` left the lines packed at the top of the box. `Area` gives its text a paragraph style of the core's lines
-  (`AreaLines`: each as tall as the core's first, less the font's leading that TextKit adds below it, rounded up as the
-  text view rounds its content size up) and insets its text container by the core's space around the glyphs. A
-  negative inset lifts the glyphs but counts for nothing in the content size, and spacing between lines also goes
-  under an empty text view's line, so where the core steps later lines further apart than its first (a font with a
-  leading at a `lineHeight`) TextKit's lines stay a little closer instead.
+  (`AreaLines`: each as tall as the core's first, less the font's leading that TextKit adds below it) and insets its
+  text container by the core's space around the glyphs. A negative inset lifts the glyphs but counts for nothing in the
+  content size, and spacing between lines also goes under an empty text view's line, so where the core steps later
+  lines further apart than its first (a font with a leading, such as Hiragino Sans, without a `lineHeight`) TextKit's
+  lines stay closer instead.
 - **A TextKit 2 `UITextView` scrolls back to its first line whenever its text container takes a new width**, focused
   or not (verified on the iOS 26.5 simulator, and by `tests/text_area` on 18.6; a height change keeps the offset, and
   so does TextKit 1, which touching `layoutManager` would switch a text view to for good): a text area that narrows as
@@ -454,6 +462,11 @@ Things that were found the hard way. Read the section of the area you change bef
   page on top, and only then the new page is pushed. Reading that `didShow`, a page an app pushed while it started was
   taken for one the user had popped. A change over a page that was never on screen (`StackDelegate::showed`) is made
   without UIKit's animation, which is applied at once; `tests/navigation/EarlyPush.test.tsx` checks it.
+- **A page an app pops is deleted before UIKit moves it**: a Rust app that takes a page out of its list deletes it in the
+  same batch, what is in it first, and the stack changes only once the batch is applied: the page slid away empty.
+  `Mounter::keep_leaving_pages` looks for such pages before the batch, and what is deleted in one, its header items
+  included, stays until the transition's end (`settle_pages`). JS's `nav.pop()` does not show the fault: check a change
+  here with a Rust app.
 - **A navigation bar shown again by a pop rests too high in a stack below the top of the window**: in a stack whose
   view starts under the status bar (the app pads its root by the safe area), UIKit keeps the bar a few points down
   (10 pt on an iPad). Popping a screen that hid the header slides the bar back in at the stack's very top, with the
@@ -507,6 +520,10 @@ Things that were found the hard way. Read the section of the area you change bef
   there, and a curve without length is a line. The ends of a curve move straight, but its handles, from an end to a
   control point, turn by the shorter way from one direction to the other. One that points back at one end swings out of
   the box on the way, so there it gets no length.
+- **Edges of a path that lie on each other run opposite ways** (macOS too): off the pixel grid Core Animation draws a
+  line between two that run alike under the even-odd rule, and on the grid it leaves specks around curves. The outer and
+  the inner edge of a border lie on each other along a side without width (`outline::ring` in `nsh-platform-apple`).
+  `renderInContext:` draws neither the line nor the specks, so only a picture of the screen shows them.
 - **iOS, a side bar's safe area reaches past the bar**: a strip the device keeps along one side of the screen (a
   foldable's vertical bar) is an inset of the window, and `UINavigationController` passes that inset to the screens it
   shows without asking whether the stack still reaches the bar, so a stack laid out in a column well clear of it gives
@@ -933,7 +950,17 @@ Things that were found the hard way. Read the section of the area you change bef
   ends itself, so a blur over a `<Scroll>` that recorded it into the picture snapped a held drag past the top back
   on every frame (#7323). `ScrollBox`'s scroll views draw into a backdrop's picture without their edge effects
   (`ScrollBox.drawWithoutEdgeEffects`): the blur shows the rows unstretched, and the stretch stays on screen.
-  `tests/scroll-stretch-backdrop/run.py` checks it on a device or emulator (API 31+).
+  `tests/scroll-stretch-backdrop/run.py` checks it on a device or emulator (API 31+). Drawing a scroll view into a
+  backdrop's software picture also invokes `computeScroll()` from `View.draw` once per backdrop layer before the
+  frame's real draw, advancing `OverScroller` multiple times per VSync (and multiplying fling speed or causing
+  large single-frame jumps on OEM scrollers that step per `computeScrollOffset()` call). `ScrollBox`'s `VScroll`,
+  `HScroll` and `ZScroll` return early from `computeScroll()` while `Backdrop.recording` is true
+  (`ScrollBox.deferBackdropScroll`). Only a hardware recording consumes the scroller's invalidation.
+  `ScrollBox.flushDeferredScroll` restores it there so the frame's own draw advances the fling or snap.
+  A software picture leaves `PFLAG_INVALIDATED` alone. Invalidating again would schedule another traversal
+  even for a label change in a resting scroll view, since a descendant invalidation also makes it dirty
+  (#8876, checked in the same stretch test). `ZScroll` flushes in `dispatchDraw` because a `FrameLayout`
+  with no background keeps `PFLAG_SKIP_DRAW` and Android skips `draw(Canvas)`.
 - **Android, covered `StackBox` screens and pop transitions**: HWUI drops the display list of a RenderNode no longer
   drawn, and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible`
   calls `invalidateSelf`. `Decor.setVisible` does not invalidate (#519), and `StackBox` slides both screens as
@@ -985,6 +1012,11 @@ Things that were found the hard way. Read the section of the area you change bef
   it in the pool was a race: 41 redirects to the same server took 2 to 9 connections, each a TCP and TLS handshake over
   HTTPS. `Net.run` reads the redirect's body before it reports the head, up to 64 KB and for at most 100 ms, as long as
   the system waits for one it follows itself. `tests/fetch-redirects/run.py` checks it on a device or emulator.
+- **Android, macOS and iOS, the deadline of a `fetch`**: the read timeout of `HttpURLConnection` and the
+  `timeoutInterval` of `NSURLSession` also end a response that began and is quiet for that long (an event stream), and
+  neither changes once the request started. Both are off, and the network stacks time the response's head themselves
+  (`Net.Call.deadline`, `nsh_platform_apple::head_deadline`), as ureq does elsewhere. `tests/fetch-quiet/run.py` of the
+  Android platform checks it on a device or emulator, in 70 seconds.
 - **Android, opacity animations and outer box shadows**: at alpha < 1 with overlapping rendering (the default) HWUI composites the view into an offscreen buffer clipped to its bounds, cutting the outer box shadows the `Decor` draws outside them: the shadow vanishes for the whole animation and pops back when it ends. Decor-bearing views therefore report `hasOverlappingRendering() == false` while they carry outer shadows (the alpha then applies per draw op and the shadow fades with the content), at the cost of overlapping content inside such a view blending imprecisely while it fades. The alpha then reaches a `TextureView` in it directly, and the system draws an opaque one (the default) without blending, so it fades to black: `VideoBox`, like the shader and GPU views, calls `setOpaque(false)`.
 - **Android, outlines on clipped boxes**: a `Box` that clips its children and has a visible outline but no outer
   shadow leaves `clipToOutline` off and clips its children by path in `drawChildren` (`outlinePathClip`), so `Decor`
@@ -1274,8 +1306,10 @@ Things that were found the hard way. Read the section of the area you change bef
   hidden; a player plays on in the background, so `VideoBox` pauses it as the activity stops (`NshView.stopped`), unless its
   `audioSession` says it is to be heard there; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
 - **Android, native views draw unclipped**: boxes do not clip their children, so a view whose `onDraw` calls
-  `Canvas.drawColor` fills the window, not its own bounds. A `WebView` does until its page first paints: `WebBox.Page` clips
-  its canvas itself.
+  `Canvas.drawColor` fills the window, not its own bounds. A `WebView` does until its page first paints: `WebBox` clips
+  its children. Do not clip a web view's canvas in `onDraw`: where nothing of it shows, HWUI still draws it, and inside a
+  layer (`opacity`, a sliding screen) the GL renderer's RenderThread crashes on the empty clip. A view its parent clips is
+  left out instead.
 - **Android's WebView finishes a page that failed too**: `onPageFinished` comes after `onReceivedError`, for the error page
   it shows. A page refused for its certificate gets no `onReceivedError` at all, only `onReceivedSslError` (which a
   page's images and frames call as well, without saying whose the URL is) and `onPageFinished` with the refused URL over
@@ -1333,6 +1367,9 @@ Things that were found the hard way. Read the section of the area you change bef
   wgpu panics when a texture is asked of a surface whose configuration failed (it has no error sink then), and a
   window abandoned while a frame was on its way refuses its configuration: `FrameTarget::configure_window` checks
   it in error scopes and lets the window go instead (`docs/dev/gpu-views.md`).
+- **Android, `application/octet-stream` has takers that show nothing**: Google Play services take any such `content:` URI
+  for a wallet pass. `SystemUi.openPath` offers a file of no known type as that last, and answers an error where they are
+  the only ones (`ViewTypes`; the manifest's `queries` name the intent, or Android 11+ hides who takes it).
 
 ## Linux, GTK
 
@@ -1887,7 +1924,9 @@ Things that were found the hard way. Read the section of the area you change bef
 - **AppKit's caret is as tall as a line fragment**, and a fragment with a minimum line height holds the extra space above
   the text (15 pt system font, 24 pt lines: `NSTextInsertionIndicator` 24 tall, text 18 tall at the fragment's bottom). A
   fragment of the font's height with `lineSpacing`, and half of it as the container's inset, gives a caret as tall as
-  the text and text in the middle of the same 24 pt lines (`LineBox`).
+  the text and text in the middle of the same 24 pt lines (`LineBox`). TextKit adds the font's line gap below each of
+  them too (7 pt for Hiragino Sans at 14 pt), so under a `lineHeight` such a font is laid out without its leading
+  (`usesFontLeading`). Fonts without a gap keep it: the system font at 16 pt stands a point higher with it off.
 
 ## Testing on simulators and emulators
 

@@ -234,7 +234,10 @@ fn a_js_view_waits_for_its_pan_and_negotiations_get_the_gesture() {
     let batches = until_log(&rx, "grant 25|move 25");
     assert_eq!(
         commands(&batches),
-        [(scrub, Command::SetJsResponder { block: true })]
+        [
+            (scrub, Command::EndPresses),
+            (scrub, Command::SetJsResponder { block: true })
+        ]
     );
     send(TouchPhase::End, scrub, 25.0, 51.0, 48.0, None);
     let batches = until_log(&rx, "|release");

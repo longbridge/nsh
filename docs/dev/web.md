@@ -222,7 +222,7 @@ build to the same file) and takes `nsh.js` from the crate.
   (`appId`: the `nsh.json` id, the page's `app.id`; a Rust app's root carries its own), without `limits`: a published
   app runs on its own, with none (`sandbox.md`); an app whose capabilities restrict `network`
   gets a CSP `connect-src` meta with `'self'` and explicit HTTP / WebSocket scheme, host and port sources
-  (`web::connect_src`, joined in one meta with the `frame-src` of the web views' hosts, `web::page_policy`; GET rules also admit their mapped `ws` / `wss` transport, and a host without a port uses
+  (`web::connect_src`, joined in one meta with the `img-src` / `media-src` of the same hosts, `web::media_src`, and the `frame-src` of the web views' hosts, `web::page_policy`; GET rules also admit their mapped `ws` / `wss` transport, and a host without a port uses
   `host:*`), as the browser follows redirects before NSH could check them. Relative URLs resolve against the page
   (`document.baseURI`, `nsh_set_base_url`) as it starts: the page's script resolves its `app` URLs (and the head's
   requests are keyed the same way), the `Player` its `assets`, `data` and `assetBase` and the app's relative
@@ -243,7 +243,7 @@ build to the same file) and takes `nsh.js` from the crate.
   (`web::publish_modules`), so the realm needs no import map (an inline script) unless the app imports a native
   module whole; the page's styles are a file and the runtime's are constructed sheets, for a strict `style-src`;
   the runtime's own images (`image_bytes`, `svgInColor`, `Clipboard.readImage`) are `blob:` / `data:` URLs, so the
-  policy `nsh package` prints adds `img-src 'self' blob: data:`;
+  policy `nsh package` prints adds `img-src 'self' blob: data:` (with the granted hosts, and a `media-src`, for an app that restricts `network`);
   transitive entry fonts load before startup and dynamic imports prepare the requested chunk's font dependencies.
   The browser loads static dependencies, module cycles and dynamic chunks itself. No bytecode or hardening
   bytecode ships in a browser package. An app with a Rust crate of
@@ -898,6 +898,13 @@ frame (`placeCorners`). A view that clips with such corners is marked `nsh-curve
 backdrop filter `nsh-backdrop` (`op_s`, from its class's rule), and `.nsh-curve-clip:has(.nsh-backdrop)` takes
 circular corners of the radius (`--nsh-round`): Chromium shows no backdrop filter inside a clip with `corner-shape`
 corners (`pitfalls.md`, "Web, browsers").
+
+Under `prefers-reduced-transparency: reduce`, a view with a backdrop filter over a plain color of at least 40% opacity
+gets that color without its transparency as `--nsh-solid` and the `nsh-solid` class (`placeSolid`, updated from
+`op_s` and the media query's `change` listener; skipped while the setting is off), showing the solid color and no
+filter. A fainter color, a gradient, a mask or a filter without a color keeps its blur: made solid, it would hide the
+page or the text on it. A page-wide backdrop of at least 40%, such as `bg-black/50 backdrop-blur-sm` behind a dialog,
+does turn solid.
 
 A view whose styles keep changing (a style animated from JS: a new text each frame) would grow the sheet by a rule a
 frame. After 16 classes defined for one view (`OWN_RULES_AFTER`) its new styles go to rules of its own (`i<id>`,
@@ -1562,6 +1569,8 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   runtime and runs its `createHost(player)` once the player exists, before `run`, and its `host` option forwards to
   what that returns (no callable `call`: the page's "could not be loaded" error). The host module shares the page's
   CSP: an app restricting `network` gets a `connect-src` of `'self'`, the origin of `--asset-url`, its `capabilities.network` and `web.connect`
+  (`img-src` and `media-src` too, unless it declares `webview`: a web view's `srcdoc` inherits them;
+  `media-hosts-browser.test.mjs` checks the packaged app `tests/web/media-hosts` in Chrome)
   (`package::WebConfig::connect`, host patterns checked as `HostPattern`s, which keeps any CSP syntax out:
   `web::page_connect`). `web.connect` is the page's alone: the core checks the app's requests against its
   capabilities before `fetch` sees them, so only the redirect hops CSP guards widen with it. The module is copied as it
@@ -1609,7 +1618,13 @@ again, and Return and Space press it as they press a view (`focusedLinkPress`). 
 (`LINK_SELECTOR`): a plain click presses the link through its text (`linkPress`), a click with a modifier key or the
 middle button is the browser's alone; its context menu is the browser's unless its text listens for `onContextMenu` or
 the text is inside a `ContextMenu`'s trigger, as for a `Link`.
-`text-browser.test.mjs` checks that the `a` sits where the span would.
+A link's elements stay in the page as its text is drawn again (`textLinks`): in place when the runs with links hold the
+same characters (`updateRuns`), else moved into the new runs (`replaceRuns`). The browser looks once for what a press
+lands on, then sends it `pointerover`, where a `hover:` style draws the text again, and `pointerdown`: with no mouse
+move before the press (a link that scrolled under a resting mouse), an element that left the page in between would lose
+it.
+`text-browser.test.mjs` checks that the `a` sits where the span would, `click-browser.test.mjs` that such a press
+reaches the link.
 
 **The page's head.** `nsh/web` is a native module like the platform modules (`nsh_core::js::NATIVE_MODULES`): the
 QuickJS hosts serve `nsh-js`'s `web_page.rs` (`Head` renders nothing), the browser runtime its
