@@ -548,11 +548,13 @@ public class NshView extends FrameLayout {
     }
 
     /**
-     * The fold across the window while the display is partly folded, which the app then reads as a {@code "division"}
-     * among {@code reservedRegions()} where it crosses this view, and none where it does not; {@code null}: flat, or
-     * none. Android tells of it in the Jetpack library WindowManager only ({@code FoldingFeature} while its state is
-     * {@code HALF_OPENED}), which the embedding app brings: NSH reads no fold by itself, and an app it packages has
-     * none. The region follows the view as it moves in the window. Call it on the UI thread.
+     * A fold across the window that divides the display, which the app then reads as a {@code "division"} among
+     * {@code reservedRegions()} where it crosses this view, and none where it does not; {@code null}: none. Android
+     * tells of it in the Jetpack library WindowManager only ({@code FoldingFeature} while it
+     * {@code isSeparating()}: folded part way, or two panels with a hinge between them), which the embedding app
+     * brings: NSH reads no fold by itself, and an app it packages has none. The region follows the view as it moves
+     * in the window. It is the fold as given, without the margin UIKit adds to it: a host may pass a wider rectangle
+     * to keep the app's content further from it. Call it on the UI thread.
      *
      * @param bounds the fold in the window's pixels; a hinge that hides nothing is a line, with no width or no height
      */

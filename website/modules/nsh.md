@@ -460,7 +460,8 @@ renders (`cx.insets()` in Rust), the values of the `safe-area-inset-*` variables
 `reservedRegions()` lists the parts of the surface the device reserves inside the safe area
 (`reserved_regions()` in Rust), as a reactive `readonly ReservedRegion[]`. Each region has a `kind`,
 `"division"` where the display divides (a fold) or `"occlusion"` where something covers it (a camera), and
-`bounds` in the surface's points, including the margin interactive content keeps from it. The list is empty
+`bounds` in the surface's points: on iOS with the margin interactive content keeps from it, on Android the fold as
+the host gives it, without a margin. The list is empty
 where the platform reports none. See
 [Reserved regions](../docs/device-and-environment.md#reserved-regions).
 

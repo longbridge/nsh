@@ -1689,7 +1689,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_resize(
 /// app state (0 resumed, 1 paused, 2 stopped), 24-hour time (1), the
 /// default network's kind (`NetworkState.java`: 0 unknown, 1 none, 2 Wi-Fi,
 /// 3 cellular, 4 wired, 5 other), metered (1), Data Saver on it (1), UI
-/// scale, where the fold of a half-open display crosses the view
+/// scale, where a fold that divides the display crosses the view
 /// (`NshView.setWindowFold`: `x, y, width, height`, or zeros), the size text
 /// of each of `NshView.CURVE_SIZES` is drawn at (0: the font scale times its
 /// size).

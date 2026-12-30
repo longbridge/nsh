@@ -99,7 +99,7 @@ through rows it has only estimated, and every other key lets go of that end (`do
 `Environment::reserved_regions` lists the parts of the surface the device reserves inside the safe area, in the
 surface's points (a fold that divides the display, a camera that shows through it), and is sent again when they
 change: iOS reads UIKit's reserved regions. Android tells of a fold only in Jetpack WindowManager, which the host
-brings: it passes the fold of a half-open display to `NshView.setWindowFold`, which reports the part that crosses the
+brings: it passes a fold that divides the display (`FoldingFeature.isSeparating()`) to `NshView.setWindowFold`, which reports the part that crosses the
 view as a `ReservedRegionKind::Division` (`WindowFold`: none where they do not meet) and reports it again as the view
 moves in the window, with a pre-draw listener while there is a fold. The other platforms leave the list empty until
 they have a source.
