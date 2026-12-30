@@ -113,7 +113,7 @@ final class StackBox extends FrameLayout implements Node {
     private ScreenBox pushUpper, pushLower;
     /** The page transition through a shader playing, if any. */
     private NavTransition navTransition;
-    /** A page change through a shader waiting for its screens' layout, and what ends it at once. */
+    /** A page change through a shader waiting for its screens' layout, if any, and what ends it at once. */
     private android.view.ViewTreeObserver.OnPreDrawListener navPending;
     private Runnable navLanding;
 
@@ -262,6 +262,7 @@ final class StackBox extends FrameLayout implements Node {
                 getViewTreeObserver().removeOnPreDrawListener(this);
                 if (navPending != this) return true;
                 navPending = null;
+                navLanding = null;
                 if (shown.isEmpty() || top() != (push ? upper : lower)) return true;
                 NavTransition t = NavTransition.start(mounter, StackBox.this, id, upper.id, one, both,
                         !push, () -> {
@@ -339,8 +340,10 @@ final class StackBox extends FrameLayout implements Node {
     private void finishNav() {
         if (navPending != null) {
             getViewTreeObserver().removeOnPreDrawListener(navPending);
+            Runnable landing = navLanding;
             navPending = null;
-            navLanding.run();
+            navLanding = null;
+            landing.run();
         }
         NavTransition t = navTransition;
         navTransition = null;
