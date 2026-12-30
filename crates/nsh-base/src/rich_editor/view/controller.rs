@@ -66,6 +66,7 @@ use crate::{
         tables::{CellSelection, cell_around, is_table, table_role},
         transform::{Mapping, Transform, drop_point},
     },
+    sink_place::Scrolling,
     sink_text::{
         COMPOSITION_END_WAIT, HeldPress, SinkEdit, backspace_len, common_prefix, deleted_text,
         exact_deletion, is_replacement, replayed_backspaces, sink_edit, utf16_to_byte,
@@ -901,6 +902,8 @@ pub(crate) struct Rv {
     /// content's origin when the core reveals it.
     pub(crate) reveal_rect: Signal<Bounds<Points>>,
     pub(crate) scroll_y: Signal<Points>,
+    /// Whether it scrolls: the sink waits for it to end.
+    pub(crate) scrolling: Scrolling,
     /// `scroll_y` outside the reactive graph, for the page queries JS
     /// asks (`pageCoordsAtPos`, `posAtPageCoords`).
     pub(crate) scrolled: Rc<Cell<Points>>,
@@ -1037,6 +1040,7 @@ impl Rv {
             reveal_target: element_ref(),
             reveal_rect: signal(Bounds::default()),
             scroll_y: signal(px(0.0)),
+            scrolling: Scrolling::new(Owner::current()),
             scrolled: Rc::default(),
             viewport: signal(Size::default()),
             content_height: signal(px(0.0)),
@@ -5710,6 +5714,10 @@ impl Rv {
     pub(super) fn scroll_reported(&self, event: &ScrollEvent) {
         let top = event.offset.y;
         self.scrolled.set(top);
+        // A report can come without a move (the content's size changed).
+        if self.scroll_y.get_untracked() != top {
+            self.scrolling.moved();
+        }
         self.scroll_y.set(top);
         if let Some(sent) = self.scroll_wait.get().position_scroll {
             let max = (event.content_size.height - event.size.height).max(Points::ZERO);
@@ -5731,6 +5739,7 @@ impl Rv {
     /// may have landed beside its target: it aligns again from there. A
     /// request whose scroll the user took elsewhere is over.
     pub(super) fn scroll_rested(&self, top: Points) {
+        self.scrolling.ended();
         let mut wait = self.scroll_wait.get();
         let Some(mut sent) = wait.position_scroll else {
             return;

@@ -451,6 +451,8 @@ pub(crate) struct Surface {
     /// frame until they are done, each with its deadline ([`Next::At`]; a
     /// new one's is when it was added).
     frame_clients: RefCell<Vec<(FrameClient, Option<f64>)>>,
+    /// The removals that animate.
+    pub(crate) removals: crate::transition::Removals,
     /// Finite deadline added between frames to a client already in
     /// `frame_clients` as drawing-only ([`Surface::note_frame_deadline`]),
     /// cleared once [`Surface::step_frame_clients`] collects fresh returns.
@@ -680,6 +682,7 @@ impl Surface {
             js_frame: Cell::new(false),
             ticker: RefCell::new(None),
             frame_clients: RefCell::default(),
+            removals: Default::default(),
             pending_deadline: Cell::new(None),
             capped_frames: Cell::default(),
             keeper: Cell::new(None),
@@ -1261,6 +1264,7 @@ impl Surface {
         self.js_frame.set(false);
         self.resize_late.set(false);
         self.frame_clients.borrow_mut().clear();
+        self.removals.clear();
         self.pending_deadline.set(None);
         crate::app_window::close_all(self);
         self.window_requests.clear();
