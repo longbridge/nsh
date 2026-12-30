@@ -3191,7 +3191,9 @@ impl<M: TextEngine> Core<M> {
             return None;
         }
         let n = self.held_by(state, 0, around[0]);
-        let e = self.held_by(state, 1, around[1]);
+        let e = (around[1] != NO_ID)
+            .then(|| self.held_by(state, 1, around[1]))
+            .flatten();
         let shift = (n.is_some() || e.is_some()).then(|| {
             let n = n.unwrap_or_default();
             if around[1] == NO_ID {
@@ -3215,9 +3217,6 @@ impl<M: TextEngine> Core<M> {
     /// How far the sticky views and rows around view `id` hold it, for the
     /// overlay of `state`, which keeps those that may in `slot`.
     fn held_by(&self, state: &OverlayState, slot: usize, id: NodeId) -> Option<Point<Points>> {
-        if id == NO_ID {
-            return None;
-        }
         let anchor = self.key(id).ok()?;
         let pins = &mut state.anchor_pins.borrow_mut()[slot];
         if pins.anchor != anchor || pins.epoch != self.anchor_paths_epoch {

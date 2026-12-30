@@ -594,6 +594,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// [`Self::pin_shift`] of the view with sticky range `range` in `view`.
+    #[inline]
     fn range_shift(
         &self,
         view: &Node,
@@ -1309,6 +1310,7 @@ impl<M: TextEngine> Core<M> {
     /// innermost first, from where they are laid out, in their root view;
     /// `None` when there are none. A shift [`Self::pin_shift`] does not know is
     /// left out.
+    #[inline]
     pub(super) fn pinned_shift(&self, may_stick: &[Pin]) -> Option<Point<Points>> {
         if may_stick.is_empty() {
             return None;
@@ -1404,15 +1406,15 @@ impl<M: TextEngine> Core<M> {
         }
         let mut walk = self.nodes.walk.borrow_mut();
         walk.clear();
-        let mut k = key;
+        let (mut k, mut most) = (key, 0);
         while k != NO_KEY {
             if pages.get(k as usize).is_some_and(|p| p.epoch == epoch) {
                 break;
             }
             walk.push(k);
+            most = most.max(k as usize);
             k = self.nodes[k as usize].parent;
         }
-        let most = walk.iter().copied().max().unwrap_or(key) as usize;
         if pages.len() <= most {
             pages.resize(most + 1, PageOrigin::default());
         }
@@ -1458,10 +1460,14 @@ impl<M: TextEngine> Core<M> {
                 ..own
             };
         };
-        let (zoom, (sx, sy)) = match parent_node.scroll.as_deref() {
-            Some(scroll) => (scroll.zoom, self.content_offset(parent_node, scroll)),
-            None => (1.0, (0.0, 0.0)),
+        let Some(scroll) = parent_node.scroll.as_deref() else {
+            return PageOrigin {
+                scale: up.scale,
+                offset: (up.scale * ox + up.offset.0, up.scale * oy + up.offset.1),
+                ..own
+            };
         };
+        let (zoom, (sx, sy)) = (scroll.zoom, self.content_offset(parent_node, scroll));
         PageOrigin {
             scale: up.scale * zoom,
             offset: (
