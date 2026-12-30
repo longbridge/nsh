@@ -1308,6 +1308,27 @@ impl<C> LayoutTree<C> {
         &self.dirty_boundaries
     }
 
+    /// Puts the outermost of the waiting boundaries last, where they are
+    /// taken first: laying one out lays out those inside it, which their own
+    /// turn then takes from their caches. Laid out before it, they would be
+    /// laid out again in the box it gives them.
+    fn order_boundaries(&mut self) {
+        if self.dirty_boundaries.len() < 2 {
+            return;
+        }
+        let mut waiting = std::mem::take(&mut self.dirty_boundaries);
+        waiting.sort_by_cached_key(|node| {
+            let mut depth = 0u32;
+            let mut at = *node;
+            while let Some(parent) = self.nodes[key(at)].parent.get() {
+                depth += 1;
+                at = parent;
+            }
+            std::cmp::Reverse(depth)
+        });
+        self.dirty_boundaries = waiting;
+    }
+
     /// Lays out the boundaries a change inside made dirty, each with what
     /// its parent gave it last time; one whose parent-visible output stands
     /// ([`boundary_output_stands`]: size, baselines, margins, and any
@@ -1324,6 +1345,7 @@ impl<C> LayoutTree<C> {
         if self.dirty_boundaries.is_empty() {
             return relaid;
         }
+        self.order_boundaries();
         let mut view = View {
             tree: self,
             measure,
@@ -4193,6 +4215,81 @@ mod tests {
             let size = tree.unrounded_layout(cell).size;
             assert_eq!((size.width, size.height), (20.0, 20.0));
         }
+    }
+
+    /// A list that grows with the rows in it changed: each row is laid out
+    /// once, whichever of them changed first.
+    #[test]
+    fn a_boundary_inside_another_is_laid_out_once_in_either_order() {
+        let placed = |bottom: LengthPercentageAuto, height: f32| Style {
+            display: Display::Flex,
+            position: taffy::Position::Absolute,
+            inset: Rect {
+                left: LengthPercentageAuto::length(0.0),
+                right: LengthPercentageAuto::length(0.0),
+                top: LengthPercentageAuto::length(0.0),
+                bottom,
+            },
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(height),
+            },
+            ..Style::DEFAULT
+        };
+        let auto = LengthPercentageAuto::auto();
+        let measure = |_: LayoutInput, _, _: Option<&mut ()>, _: &Style, _| {
+            LayoutOutput::from_outer_size(Size {
+                width: 10.0,
+                height: 10.0,
+            })
+        };
+        let computed = |rows_first: bool| {
+            let mut tree = LayoutTree::<()>::with_capacity(0);
+            let root = tree.new_leaf(Style {
+                size: Size {
+                    width: Dimension::length(100.0),
+                    height: Dimension::length(100.0),
+                },
+                ..Style::DEFAULT
+            });
+            let around = tree.new_leaf(placed(auto, 100.0));
+            tree.insert_child_at_index(root, 0, around);
+            let list = tree.new_leaf(placed(auto, 100.0));
+            tree.insert_child_at_index(around, 0, list);
+            let mut texts = Vec::new();
+            for at in 0..4 {
+                let row = tree.new_leaf(placed(auto, 20.0));
+                tree.insert_child_at_index(list, at, row);
+                let text = tree.new_leaf(Style::DEFAULT);
+                tree.insert_child_at_index(row, 0, text);
+                texts.push(text);
+            }
+            let space = Size {
+                width: AvailableSpace::Definite(100.0),
+                height: AvailableSpace::Definite(100.0),
+            };
+            tree.compute_layout_with_measure(root, space, measure);
+            if rows_first {
+                texts.iter().for_each(|&text| tree.mark_dirty(text));
+            }
+            // Wider, so that each row is given another box.
+            let mut wider = placed(auto, 100.0);
+            wider.inset.right = auto;
+            wider.size.width = Dimension::length(200.0);
+            tree.set_style(list, wider);
+            if !rows_first {
+                texts.iter().for_each(|&text| tree.mark_dirty(text));
+            }
+            assert_eq!(tree.dirty_boundaries().len(), 5);
+            let before = tree.computed;
+            tree.relayout_boundaries(measure);
+            let widths: Vec<f32> = texts
+                .iter()
+                .map(|&text| tree.unrounded_layout(text).size.width)
+                .collect();
+            (tree.computed - before, widths)
+        };
+        assert_eq!(computed(true), computed(false));
     }
 
     #[test]
