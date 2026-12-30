@@ -393,13 +393,13 @@
   backdrop blur (API 31+) a `RenderNode` recorded (through a `Picture`, again only after something behind changed) with what lies behind the view (`Backdrop.java`: each
   ancestor's background and the siblings drawn before the next ancestor, never the view itself; in a modal's dialog
   window, first the app and the dialogs under it, drawn into a picture; at the size where the
-  blur's deviation is 4 px, nothing off screen) and blurred by a `RenderEffect`, drawn stretched and clipped under the
+  blur's deviation is 4 px, nothing off screen), blurred and its colors filtered by a `RenderEffect`, drawn stretched and clipped under the
   view's background; box shadows are drawn once into small bitmaps and stretched in slices (`Decor.drawCachedShadow`).
   WebViews sampled by a backdrop share a hardware layer so their functor renders at the page's size, not the smaller
   filter layer's viewport. The layer is released when no backdrop samples the page; ordinary WebViews keep no extra layer.
   Known limits: iOS has no CSS filters on views (only `opacity`, `brightness` ≤ 1 and `drop-shadow`; images take every color filter
   and `blur`, applied while decoding); iOS texts draw no gradients or inset shadows; Android has no backdrop blur, `blur` or
-  `drop-shadow` before API 31; Linux and GPUI draw no backdrop filter, GPUI no `blur()` or `mixBlendMode`; iOS, macOS and Android draw one `drop-shadow()`,
+  `drop-shadow` before API 31; iOS and macOS take only the blur of a `backdropFilter`, Linux and GPUI draw no backdrop filter, GPUI no `blur()` or `mixBlendMode`; iOS, macOS and Android draw one `drop-shadow()`,
   the widest of the chain's (the last of equals; the web, Linux, Windows and GPUI draw every layer a class or
   style gives); a text shadow is one layer everywhere (`text-shadow-*` keep the theme's widest); a text's `color`
   transitions (`transition-colors`) on every backend when the whole text is one color before and after (a text of

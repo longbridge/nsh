@@ -737,7 +737,7 @@ final class Decor extends Drawable {
     /**
      * What `view` draws behind it from `fx`: on API 33 and later the glass
      * material, which blurs by its own deviation in place of
-     * `backdropFilter`'s blur (as on iOS); else `backdropFilter`'s blur.
+     * `backdropFilter` (as on iOS); else `backdropFilter`.
      * {@code night}: the appearance shown is dark, which regular glass follows.
      */
     void setBackdrop(android.view.View view, Effects fx, float density, boolean night) {
@@ -752,7 +752,8 @@ final class Decor extends Drawable {
             glass = null;
             invalidateSelf();
         }
-        setBlur(view, glassy ? Glass.blurRadius(fx.glass, density) : fx.backdrop.blur);
+        if (glassy) setBlur(view, Glass.blurRadius(fx.glass, density));
+        else setBackdropFilters(view, fx.backdrop.blur, fx.backdrop.matrix);
     }
 
     /** Whether the glass reacts to presses (`interactive`): the view clips its content to its shape. */
@@ -762,7 +763,12 @@ final class Decor extends Drawable {
 
     /** Blurs what is behind `view` by `px` (0: no longer), without glass. */
     void setBlur(android.view.View view, float px) {
-        if (px <= 0) {
+        setBackdropFilters(view, px, null);
+    }
+
+    /** Blurs what is behind `view` by `px` and filters its colors by `matrix` (0 and null: no longer), without glass. */
+    private void setBackdropFilters(android.view.View view, float px, float[] matrix) {
+        if (px <= 0 && matrix == null) {
             if (backdrop != null) {
                 backdrop.release();
                 backdrop = null;
@@ -771,15 +777,16 @@ final class Decor extends Drawable {
             return;
         }
         if (backdrop == null) backdrop = new Backdrop(view);
-        backdrop.setBlur(px);
+        backdrop.setFilters(Math.max(0, px), matrix);
     }
 
     /**
      * Whether this draws a plain blurred backdrop and nothing else. Glass is
-     * not: its body and rim differ from the blur behind it.
+     * not: its body and rim differ from the blur behind it. Nor is one that
+     * filters colors: they differ from those behind it.
      */
     boolean onlyBackdrop() {
-        if (backdrop == null || glass != null || Color.alpha(fill) > 0 || gradients.length > 0 || hasBorder()) return false;
+        if (backdrop == null || backdrop.colors() || glass != null || Color.alpha(fill) > 0 || gradients.length > 0 || hasBorder()) return false;
         if (outlineWidth > 0 && Color.alpha(outlineColor) > 0) return false;
         for (int color : boxShadowColors) {
             if (Color.alpha(color) > 0) return false;

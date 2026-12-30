@@ -370,6 +370,7 @@ const angle = createAnimatedValue(0);
 > 平台限制：
 > - iOS 上视图只支持 `opacity()`、不超过 1 的 `brightness()` 和 `drop-shadow()`。`<Image>` 支持所有颜色滤镜和 `blur()`，在解码图片时应用。
 > - iOS 的 `backdropFilter` 模糊使用按比例调整的系统材质，是对精确半径的近似。
+> - `backdropFilter` 的颜色滤镜（如 `saturate()`、`grayscale()`）在 Android、Windows 和 Web 上生效；iOS 和 macOS 应用其中的 `blur()`。
 > - Android 上 `blur()`、`drop-shadow()` 和 `backdropFilter` 需要 API 31；更低版本只应用颜色滤镜。混合模式需要 API 29。
 
 ### 过渡
