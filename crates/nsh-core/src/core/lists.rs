@@ -837,8 +837,8 @@ impl<M: TextEngine> Core<M> {
                 bound_end = bound_end.max(cell_end);
             }
         }
-        let motion = outer.is_none() && self.list_motion.active();
-        if motion {
+        let motion = self.list_motion.active();
+        if motion && outer.is_none() {
             let cells: Vec<Key> = list
                 .slots
                 .iter()
@@ -1033,7 +1033,13 @@ impl<M: TextEngine> Core<M> {
             size_pt(cross, content_len)
         };
         self.note_list_content_size(key, content);
+        self.list_motion.appear(&placed);
         if let Some(o) = &outer {
+            if motion {
+                // Its scrolling is the view's around it: only the cells
+                // that show another row than they did are led here.
+                self.move_list_cells(key, id, horizontal, 0.0, placed);
+            }
             // The view around the list scrolls (the commit sends it at
             // its end; a scroll to an offset after the anchoring, which
             // it supersedes), and the list takes its new length in layout.
