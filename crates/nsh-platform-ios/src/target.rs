@@ -30,9 +30,19 @@ use crate::{
     press::{PressAt, PressRecognizer},
 };
 
+/// What waits for the mounter, in the order UIKit reported it.
+enum Deferred {
+    Call(Box<dyn FnOnce(&mut crate::mount::Mounter) + Send>),
+    Event(NodeId, EventKind, EventPayload),
+}
+
 pub(crate) struct TargetIvars {
     control: EngineControl,
     mounter: SharedMounter,
+    /// What UIKit reported while the mounter applied a batch, and all it
+    /// reported since ([`EventTarget::with_mounter`]). While it holds
+    /// anything, a turn of the main queue is on its way to run it.
+    deferred: std::cell::RefCell<std::collections::VecDeque<Deferred>>,
     /// Scrolls the core asked for that each scroll view applied, reported
     /// with its offsets (`EngineControl::scroll`).
     scrolls_applied: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, u32>>,
@@ -792,6 +802,7 @@ impl EventTarget {
         let this = Self::alloc(mtm).set_ivars(TargetIvars {
             control,
             mounter,
+            deferred: Default::default(),
             scrolls_applied: Default::default(),
             scrolling_to: Default::default(),
             discrete_scroll: Default::default(),
@@ -989,8 +1000,15 @@ impl EventTarget {
         }
     }
 
+    /// Reports `event` of node `id`, after what waits for the mounter.
     pub(crate) fn dispatch(&self, id: NodeId, event: EventKind, payload: EventPayload) {
-        self.ivars().control.dispatch_event(id, event, payload);
+        let mut deferred = self.ivars().deferred.borrow_mut();
+        if deferred.is_empty() {
+            drop(deferred);
+            self.ivars().control.dispatch_event(id, event, payload);
+        } else {
+            deferred.push_back(Deferred::Event(id, event, payload));
+        }
     }
 
     fn pan_should_begin(&self, recognizer: &UIGestureRecognizer) -> bool {
@@ -1285,28 +1303,66 @@ impl EventTarget {
 
     /// Runs `f` on the mounter. UIKit can call back synchronously while the
     /// mounter applies a batch (e.g. setting `contentOffset`); then the call
-    /// is deferred to the next main-queue turn instead of re-entering.
+    /// waits for the mounter instead of re-entering, and what UIKit reports
+    /// after it stays after it: a key typed before the next main-queue turn
+    /// does not overtake a change the batch made.
     pub(crate) fn with_mounter(&self, f: impl FnOnce(&mut crate::mount::Mounter) + Send + 'static) {
-        let mtm = self.mtm();
-        let shared = &self.ivars().mounter;
-        let busy = match shared.get(mtm).try_borrow_mut() {
-            Ok(mut guard) => {
-                if let Some(m) = guard.as_mut() {
-                    f(m);
-                }
-                return;
-            }
-            Err(_) => true,
-        };
-        if busy {
-            let shared = shared.clone();
-            DispatchQueue::main().exec_async(move || {
-                let mtm = MainThreadMarker::new().expect("main queue");
-                if let Some(m) = shared.get(mtm).borrow_mut().as_mut() {
-                    f(m);
-                }
-            });
+        if !self.run_deferred() {
+            return self.defer(Deferred::Call(Box::new(f)));
         }
+        if let Ok(mut guard) = self.ivars().mounter.get(self.mtm()).try_borrow_mut() {
+            if let Some(m) = guard.as_mut() {
+                f(m);
+            }
+            return;
+        }
+        self.defer(Deferred::Call(Box::new(f)));
+    }
+
+    /// Adds `item` to what waits for the mounter, run at the latest on the
+    /// next turn of the main queue.
+    fn defer(&self, item: Deferred) {
+        let mut deferred = self.ivars().deferred.borrow_mut();
+        deferred.push_back(item);
+        if deferred.len() == 1 {
+            self.schedule_deferred();
+        }
+    }
+
+    fn schedule_deferred(&self) {
+        let target = MainThreadBound::new(self.retain(), self.mtm());
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            let target = target.into_inner(mtm);
+            if !target.run_deferred() {
+                target.schedule_deferred();
+            }
+        });
+    }
+
+    /// Runs what waits for the mounter, in order; false while the mounter
+    /// is busy. What these calls make UIKit report joins the end.
+    fn run_deferred(&self) -> bool {
+        let ivars = self.ivars();
+        while !ivars.deferred.borrow().is_empty() {
+            let Ok(mut guard) = ivars.mounter.get(self.mtm()).try_borrow_mut() else {
+                return false;
+            };
+            let Some(item) = ivars.deferred.borrow_mut().pop_front() else {
+                break;
+            };
+            match item {
+                Deferred::Call(f) => {
+                    if let Some(m) = guard.as_mut() {
+                        f(m);
+                    }
+                }
+                Deferred::Event(id, event, payload) => {
+                    ivars.control.dispatch_event(id, event, payload);
+                }
+            }
+        }
+        true
     }
 }
 
@@ -1314,4 +1370,88 @@ fn drop_listener(interaction: &AnyObject) -> Option<Retained<crate::native_view:
     // SAFETY: UIInteraction's `view` (weak: nil once the view is gone).
     let view: Option<Retained<UIView>> = unsafe { msg_send![interaction, view] };
     view?.downcast().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, sync::Arc};
+
+    use super::*;
+
+    /// A call UIKit makes while the mounter applies a batch runs before the
+    /// ones it makes after it, not a main-queue turn later (nsh#9165): the
+    /// app hears "A", then "Ab".
+    #[test]
+    fn what_a_batch_reports_comes_before_what_is_reported_after_it() {
+        use nsh_core::{MountBatch, prelude::*};
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the root, mounter and target are made and used on this
+        // test thread alone, never in a UIWindow.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let mounter = crate::mount::Mounter::new(
+            mtm,
+            UIView::new(mtm),
+            &engine,
+            shared.clone(),
+            None,
+            Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+        *shared.get(mtm).borrow_mut() = Some(mounter);
+        // Never dropped: the turn of the main queue it asks for, which no
+        // test runs, keeps it.
+        let target = std::mem::ManuallyDrop::new(EventTarget::new(
+            mtm,
+            engine.control(),
+            shared.clone(),
+            crate::scroll_watch::SurfaceScrolls::default(),
+        ));
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let report = |name: &'static str| {
+            let order = order.clone();
+            target.with_mounter(move |_| order.lock().unwrap().push(name));
+        };
+        let waiting = || target.ivars().deferred.borrow().len();
+        let event = || target.dispatch(1, EventKind::Focus, EventPayload::None);
+
+        // While nothing waits, an event goes at once, also during a batch.
+        let batch = shared.get(mtm).borrow_mut();
+        event();
+        let at_once = waiting();
+        report("A");
+        report("selection of A");
+        event();
+        let during = waiting();
+        drop(batch);
+        event();
+        let after = waiting();
+        report("Ab");
+        let left = waiting();
+        report("Abc");
+
+        drop(shared.get(mtm).borrow_mut().take());
+        drop(engine);
+
+        assert_eq!((at_once, during, after, left), (0, 3, 4, 0));
+        assert_eq!(*order.lock().unwrap(), ["A", "selection of A", "Ab", "Abc"]);
+    }
 }
