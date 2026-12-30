@@ -1308,25 +1308,34 @@ impl<C> LayoutTree<C> {
         &self.dirty_boundaries
     }
 
-    /// Puts the outermost of the waiting boundaries last, where they are
-    /// taken first: laying one out lays out those inside it, which their own
-    /// turn then takes from their caches. Laid out before it, they would be
-    /// laid out again in the box it gives them.
-    fn order_boundaries(&mut self) {
-        if self.dirty_boundaries.len() < 2 {
-            return;
-        }
-        let mut waiting = std::mem::take(&mut self.dirty_boundaries);
-        waiting.sort_by_cached_key(|node| {
-            let mut depth = 0u32;
-            let mut at = *node;
-            while let Some(parent) = self.nodes[key(at)].parent.get() {
-                depth += 1;
-                at = parent;
+    /// The waiting boundary around `node` whose layout reaches it: no node
+    /// between the two has a layout cached, which would answer in its place,
+    /// and none is `fixed`, which the root lays out.
+    fn laid_out_by(&self, node: NodeId) -> Option<NodeId> {
+        let mut n = &self.nodes[key(node)];
+        while let Some(parent) = n.parent.get() {
+            let around = &self.nodes[key(parent)];
+            if !around.queued && !around.cache.is_empty() || n.style.position == Position::Fixed {
+                return None;
             }
-            std::cmp::Reverse(depth)
-        });
-        self.dirty_boundaries = waiting;
+            if around.queued {
+                return Some(parent);
+            }
+            n = around;
+        }
+        None
+    }
+
+    /// Whether `node` is inside `around`.
+    fn is_inside(&self, node: NodeId, around: NodeId) -> bool {
+        let mut at = self.nodes[key(node)].parent.get();
+        while let Some(node) = at {
+            if node == around {
+                return true;
+            }
+            at = self.nodes[key(node)].parent.get();
+        }
+        false
     }
 
     /// Lays out the boundaries a change inside made dirty, each with what
@@ -1345,7 +1354,9 @@ impl<C> LayoutTree<C> {
         if self.dirty_boundaries.is_empty() {
             return relaid;
         }
-        self.order_boundaries();
+        // Boundaries that those inside them dirtied, each inside the one
+        // before it, and those that one around them is going to lay out.
+        let (mut dirtied, mut covered) = (Vec::new(), Vec::new());
         let mut view = View {
             tree: self,
             measure,
@@ -1353,7 +1364,37 @@ impl<C> LayoutTree<C> {
             nest: 0,
             flexed: None,
         };
-        while let Some(node) = view.tree.dirty_boundaries.pop() {
+        loop {
+            // The last one queued, but one that was dirtied from inside only
+            // once the next is not in it as well: that could dirty it again.
+            let next = view.tree.dirty_boundaries.last();
+            let node = match dirtied.last() {
+                Some(&around) if !next.is_some_and(|&n| view.tree.is_inside(n, around)) => {
+                    dirtied.pop()
+                }
+                _ => view.tree.dirty_boundaries.pop(),
+            };
+            let Some(node) = node else {
+                if covered.is_empty() {
+                    break;
+                }
+                view.tree.dirty_boundaries.append(&mut covered);
+                continue;
+            };
+            // Laid out now, it would be again in the box the one around it
+            // then gives it. After that one, its cache answers. One around
+            // it that was only dirtied from inside gives it the same box.
+            if view.tree.nodes[key(node)].last.is_some()
+                && let Some(around) = view.tree.laid_out_by(node)
+                && !dirtied.contains(&around)
+            {
+                if view.tree.is_boundary(node) {
+                    covered.push(node);
+                } else {
+                    view.tree.nodes[key(node)].queued = false;
+                }
+                continue;
+            }
             let n = &mut view.tree.nodes[key(node)];
             n.queued = false;
             // Hidden since, with what is around it, by a layout after the
@@ -1387,7 +1428,10 @@ impl<C> LayoutTree<C> {
                 }
                 relaid.extend(view.tree.nodes[key(node)].tag);
             } else if let Some(parent) = parent {
+                let waiting = view.tree.dirty_boundaries.len();
                 view.tree.mark_dirty(parent);
+                // At most one, unless it waits already.
+                dirtied.extend(view.tree.dirty_boundaries.drain(waiting..));
             }
         }
         relaid
@@ -2582,19 +2626,22 @@ where
     }
 
     /// [`Self::nest`] while `node` is laid out, `around` being what it is
-    /// while its parent is.
-    fn nest_in(&self, node: NodeId, around: u8) -> u8 {
+    /// while its parent is: asked only where it counts.
+    fn nest_in(&self, node: NodeId, around: impl FnOnce() -> u8) -> u8 {
         let style = &self.node(node).style;
+        if is_length(style.size.width.into_raw()) {
+            return 0;
+        }
         let (around, hugs) = match self.tree.layout_parent(node) {
             Some(parent) => {
                 let parent = &self.node(parent).style;
                 // Laid out as if nothing was around it.
-                let around = if fixed(style, parent) { 0 } else { around };
+                let around = if fixed(style, parent) { 0 } else { around() };
                 (around, hugs(style, parent))
             }
-            None => (around, false),
+            None => (around(), false),
         };
-        if around == 0 && !hugs || is_length(style.size.width.into_raw()) {
+        if around == 0 && !hugs {
             return 0;
         }
         (around.max(1) + u8::from(self.widths_in(node).own())).min(WIDTHS_IN + 2)
@@ -2603,7 +2650,9 @@ where
     /// [`Self::nest`] while the parent of `node` is laid out.
     fn nest_around(&self, node: NodeId) -> u8 {
         let parent = self.tree.layout_parent(node);
-        parent.map_or(0, |parent| self.nest_in(parent, self.nest_around(parent)))
+        parent.map_or(0, |parent| {
+            self.nest_in(parent, || self.nest_around(parent))
+        })
     }
 
     /// The part of [`Self::nest`] that `node`'s layouts are cached by: it
@@ -2830,7 +2879,7 @@ where
                 };
             }
             let around = view.nest;
-            view.nest = view.nest_in(node, around);
+            view.nest = view.nest_in(node, || around);
             let display = view.node(node).style.display;
             let has_children = !view.node(node).children.is_empty();
             let mut output = match (display, has_children) {
@@ -4256,12 +4305,13 @@ mod tests {
             tree.insert_child_at_index(root, 0, around);
             let list = tree.new_leaf(placed(auto, 100.0));
             tree.insert_child_at_index(around, 0, list);
-            let mut texts = Vec::new();
+            let (mut rows, mut texts) = (Vec::new(), Vec::new());
             for at in 0..4 {
                 let row = tree.new_leaf(placed(auto, 20.0));
                 tree.insert_child_at_index(list, at, row);
                 let text = tree.new_leaf(Style::DEFAULT);
                 tree.insert_child_at_index(row, 0, text);
+                rows.push(row);
                 texts.push(text);
             }
             let space = Size {
@@ -4283,13 +4333,88 @@ mod tests {
             assert_eq!(tree.dirty_boundaries().len(), 5);
             let before = tree.computed;
             tree.relayout_boundaries(measure);
-            let widths: Vec<f32> = texts
+            let widths: Vec<f32> = rows
                 .iter()
-                .map(|&text| tree.unrounded_layout(text).size.width)
+                .map(|&row| tree.unrounded_layout(row).size.width)
                 .collect();
-            (tree.computed - before, widths)
+            assert_eq!(widths, [200.0; 4]);
+            tree.computed - before
         };
-        assert_eq!(computed(true), computed(false));
+        // What is around the list, the list, and four for each row and its
+        // text. Four more if the rows were laid out before the list as well.
+        assert_eq!([computed(true), computed(false)], [18; 2]);
+    }
+
+    /// Cells whose texts grow out of them, in rows as tall as their cells:
+    /// the list around them is laid out once for all of them. When it
+    /// changed as well it is the first or the last to wait, and as the last
+    /// it is laid out before the cells, whose rows still answer from their
+    /// caches, and again after them.
+    #[test]
+    fn a_boundary_that_several_inside_it_dirty_is_laid_out_once() {
+        let sized = |width: f32, height: f32| Style {
+            display: Display::Flex,
+            position: taffy::Position::Relative,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(width),
+                height: Dimension::length(height),
+            },
+            ..Style::DEFAULT
+        };
+        let measure = |input: LayoutInput, _, _: Option<&mut ()>, _: &Style, _| {
+            LayoutOutput::from_outer_size(input.known_dimensions.map(|known| known.unwrap_or(10.0)))
+        };
+        let computed = |rows: usize, list_first: Option<bool>| {
+            let mut tree = LayoutTree::<()>::with_capacity(0);
+            let root = tree.new_leaf(sized(100.0, 100.0));
+            let list = tree.new_leaf(Style {
+                flex_direction: FlexDirection::Column,
+                ..sized(100.0, 100.0)
+            });
+            tree.insert_child_at_index(root, 0, list);
+            let mut texts = Vec::new();
+            for at in 0..rows {
+                let row = tree.new_leaf(Style {
+                    display: Display::Flex,
+                    position: taffy::Position::Relative,
+                    ..Style::DEFAULT
+                });
+                tree.insert_child_at_index(list, at, row);
+                let cell = tree.new_leaf(sized(20.0, 10.0));
+                tree.insert_child_at_index(row, 0, cell);
+                let text = tree.new_leaf(sized(10.0, 10.0));
+                tree.insert_child_at_index(cell, 0, text);
+                texts.push(text);
+            }
+            let space = Size {
+                width: AvailableSpace::Definite(100.0),
+                height: AvailableSpace::Definite(100.0),
+            };
+            tree.compute_layout_with_measure(root, space, measure);
+            if list_first == Some(true) {
+                tree.mark_dirty(list);
+            }
+            for &text in &texts {
+                tree.set_style(text, sized(40.0, 10.0));
+            }
+            if list_first == Some(false) {
+                tree.mark_dirty(list);
+            }
+            let waiting = rows + usize::from(list_first.is_some());
+            assert_eq!(tree.dirty_boundaries().len(), waiting);
+            let before = tree.computed;
+            tree.relayout_boundaries(measure);
+            for &text in &texts {
+                assert_eq!(tree.unrounded_layout(text).size.width, 40.0);
+            }
+            tree.computed - before
+        };
+        for rows in [1, 4, 12] {
+            let once = 7 * rows as u64 + 1;
+            let counts = [None, Some(true), Some(false)].map(|list| computed(rows, list));
+            assert_eq!(counts, [once, once, once + 1]);
+        }
     }
 
     #[test]
