@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use nsh_base::collapsible;
+use nsh_base::{accordion, accordion_item, accordion_panel, collapsible};
 use nsh_core::{LayoutCurve, MountItem, NodeId, Size, element::Spring, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
@@ -431,6 +431,180 @@ fn without_reveal_the_content_comes_and_goes_at_once() {
     let closed = app.toggle();
     assert!(!app.app.shows("Details"), "out at once");
     assert!(!any_layout_animation(&closed));
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct ListedProps {
+    /// In an accordion's panel rather than a collapsible, with its content
+    /// kept in the tree while closed when true.
+    panel: Option<bool>,
+}
+
+/// Rows of 10 points in a reveal, one more at their top for each press on
+/// `prepend` (by either button, before or after the reveal), and a view
+/// after it.
+#[component]
+fn Listed(props: ListedProps) -> impl IntoElement {
+    let open = signal(true);
+    let rows = signal(vec![1u32, 2, 3]);
+    let add = move || rows.update(|r| r.insert(0, r.len() as u32 + 1));
+    let list = move || {
+        view().test_id("list").child(each(
+            move || rows.get(),
+            |n| *n,
+            |n, _| {
+                view()
+                    .test_id(&format!("row-{}", n.get_untracked()))
+                    .h(px(10.0))
+            },
+        ))
+    };
+    view()
+        .child(
+            view()
+                .test_id("trigger")
+                .h(px(20.0))
+                .on_press(move || open.update(|o| *o = !*o))
+                .child(text("Summary")),
+        )
+        .child(
+            view()
+                .test_id("prepend")
+                .h(px(20.0))
+                .on_press(add)
+                .child(text("Prepend")),
+        )
+        .child(
+            view()
+                .test_id("both")
+                .h(px(20.0))
+                .on_press(move || {
+                    add();
+                    open.update(|o| *o = !*o);
+                })
+                .child(text("Both")),
+        )
+        .child(match props.panel {
+            None => collapsible()
+                .open(open)
+                .reveal(true)
+                .content(list())
+                .into_element(),
+            Some(keep) => accordion()
+                .value(move || match open.get() {
+                    true => vec![SharedString::from("rows")],
+                    false => Vec::new(),
+                })
+                .child(
+                    accordion_item().value("rows").child(
+                        accordion_panel()
+                            .reveal(true)
+                            .keep_mounted(keep)
+                            .child(list()),
+                    ),
+                )
+                .into_element(),
+        })
+        .child(view().test_id("after").h(px(20.0)))
+}
+
+fn start_listed(panel: Option<bool>) -> App {
+    let config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Listed>(move || {
+            ListedProps { panel }
+        }))
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    let seen: Seen = Arc::default();
+    let into = seen.clone();
+    app.observe(move |step, batch| {
+        into.lock()
+            .unwrap()
+            .push((step.to_owned(), batch.items.clone()));
+    });
+    app.first_render().unwrap();
+    app.wait_for("Summary").unwrap();
+    App { app, seen }
+}
+
+/// #8703: rows added while the content is out of the tree moved the others
+/// before it shows again, so they are at their places as it opens; what
+/// follows the region still moves along with it.
+#[test]
+fn content_changed_while_closed_opens_at_its_new_places() {
+    for panel in [None, Some(false), Some(true)] {
+        // The row is added while closed, or by the press that opens.
+        for at_once in [false, true] {
+            // Kept in the tree, the rows move with the press that adds one.
+            if at_once && panel == Some(true) {
+                continue;
+            }
+            let case = format!("panel {panel:?}, at once {at_once}");
+            let mut app = start_listed(panel);
+            let first = app.items();
+            let after = app.id(&first, "after");
+            app.toggle();
+            app.app
+                .run_for(std::time::Duration::from_millis(400))
+                .unwrap();
+            app.seen.lock().unwrap().clear();
+            if at_once {
+                app.app.press("id:both").unwrap();
+            } else {
+                app.app.press("id:prepend").unwrap();
+                app.app.press("id:trigger").unwrap();
+            }
+            let batches: Vec<_> = (app.seen.lock().unwrap().iter())
+                .map(|(_, items)| items.clone())
+                .collect();
+            let made = [first, batches.concat()].concat();
+            for (n, y) in [(1, 10.0), (2, 20.0), (3, 30.0), (4, 0.0)] {
+                // A panel makes its content again: the last view it made.
+                let row = made
+                    .iter()
+                    .rev()
+                    .find_map(|i| match i {
+                        MountItem::ViewProps { id, props }
+                            if props.test_id.as_deref() == Some(&format!("row-{n}")) =>
+                        {
+                            Some(*id)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(frame(&made, row), Some((y, 10.0)), "{case}: row {n}");
+                assert_eq!(
+                    frame_motion(&batches, row),
+                    Some(false),
+                    "{case}: row {n} at once: {batches:#?}"
+                );
+            }
+            assert_eq!(frame_motion(&batches, after), Some(true), "{case}: after");
+        }
+    }
+}
+
+/// Content still in the tree, its region closing, goes on from where it
+/// shows: its rows slide.
+#[test]
+fn content_changed_as_a_closing_reveal_opens_again_still_animates() {
+    let mut app = start_listed(None);
+    let first = app.items();
+    app.toggle();
+    app.app
+        .run_for(std::time::Duration::from_millis(100))
+        .unwrap();
+    app.seen.lock().unwrap().clear();
+    app.app.press("id:both").unwrap();
+    let batches: Vec<_> = (app.seen.lock().unwrap().iter())
+        .map(|(_, items)| items.clone())
+        .collect();
+    for n in 1..=3 {
+        let row = app.id(&first, &format!("row-{n}"));
+        assert_eq!(frame_motion(&batches, row), Some(true), "row {n}");
+    }
 }
 
 #[derive(Clone, PartialEq, Props)]

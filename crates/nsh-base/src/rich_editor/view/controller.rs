@@ -60,6 +60,7 @@ use crate::{
         tables::{CellSelection, cell_around, is_table, table_role},
         transform::{Mapping, drop_point},
     },
+    sink_place::Scrolling,
     sink_text::{
         COMPOSITION_END_WAIT, HeldPress, SinkEdit, backspace_len, common_prefix, composed_beyond,
         deleted_text, exact_deletion, is_replacement, replayed_backspaces, sink_edit,
@@ -604,6 +605,8 @@ pub(crate) struct Rv {
     /// content's origin when the core reveals it.
     pub(crate) reveal_rect: Signal<Bounds<Points>>,
     pub(crate) scroll_y: Signal<Points>,
+    /// Whether it scrolls: the sink waits for it to end.
+    pub(crate) scrolling: Scrolling,
     /// `scroll_y` outside the reactive graph, for the page queries JS
     /// asks (`pageCoordsAtPos`, `posAtPageCoords`).
     pub(crate) scrolled: Rc<Cell<Points>>,
@@ -732,6 +735,7 @@ impl Rv {
             reveal_target: element_ref(),
             reveal_rect: signal(Bounds::default()),
             scroll_y: signal(px(0.0)),
+            scrolling: Scrolling::new(Owner::current()),
             scrolled: Rc::default(),
             viewport: signal(Size::default()),
             content_height: signal(px(0.0)),
@@ -2872,13 +2876,7 @@ impl Rv {
         let start = p.start(p.depth);
         let text = inline_text(p.parent());
         let off = head - start;
-        let words = word_bounds(&text);
-        let found = if dir > 0 {
-            words.iter().map(|w| w.1).find(|end| *end > off)
-        } else {
-            words.iter().rev().map(|w| w.0).find(|s| *s < off)
-        };
-        match found {
+        match word_edge(&text, off, dir) {
             Some(o) => Some(self.past_concealed(start + o, -dir)),
             None => self
                 .char_step(doc, &TextSelection::new(p.clone(), p).into(), dir)
@@ -4549,6 +4547,10 @@ impl Rv {
     pub(super) fn scroll_reported(&self, event: &ScrollEvent) {
         let top = event.offset.y;
         self.scrolled.set(top);
+        // A report can come without a move (the content's size changed).
+        if self.scroll_y.get_untracked() != top {
+            self.scrolling.moved();
+        }
         self.scroll_y.set(top);
         if let Some(sent) = self.scroll_wait.get().position_scroll {
             let max = (event.content_size.height - event.size.height).max(Points::ZERO);
@@ -4570,6 +4572,7 @@ impl Rv {
     /// may have landed beside its target: it aligns again from there. A
     /// request whose scroll the user took elsewhere is over.
     pub(super) fn scroll_rested(&self, top: Points) {
+        self.scrolling.ended();
         let mut wait = self.scroll_wait.get();
         let Some(mut sent) = wait.position_scroll else {
             return;
@@ -5933,18 +5936,29 @@ fn backspace_code_point(text: &str, off: usize) -> Option<usize> {
     (taken.len() < cluster.len()).then(|| utf16_len(taken))
 }
 
-/// The words of `text` (UTF-16 ranges).
-fn word_bounds(text: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+/// The first word end after `off` or the last word start before it (UTF-16).
+/// Segment in document order in both directions so a word containing the
+/// caret keeps its full context. Only the last start is needed going back.
+fn word_edge(text: &str, off: usize, dir: i32) -> Option<usize> {
     let mut at = 0;
-    for w in text.split_word_bounds() {
-        let len = w.encode_utf16().count();
-        if w.chars().any(|c| c.is_alphanumeric()) {
-            out.push((at, at + len));
+    let mut previous = None;
+    for word in text.split_word_bounds() {
+        let start = at;
+        at += utf16_len(word);
+        if dir > 0 {
+            if at > off && word.chars().any(char::is_alphanumeric) {
+                return Some(at);
+            }
+        } else {
+            if start < off && word.chars().any(char::is_alphanumeric) {
+                previous = Some(start);
+            }
+            if at >= off {
+                break;
+            }
         }
-        at += len;
     }
-    out
+    previous
 }
 
 /// The platform's dictionary word (UTF-16 range) at UTF-16 offset `off` of
@@ -6590,8 +6604,45 @@ mod tests {
     }
 
     #[test]
-    fn words_skip_punctuation() {
-        assert_eq!(word_bounds("hi, you"), [(0, 2), (4, 7)]);
+    fn word_steps_skip_punctuation_and_use_strict_edges() {
+        let text = "hi, you!";
+        assert_eq!(word_edge(text, 2, 1), Some(7));
+        assert_eq!(word_edge(text, 4, -1), Some(0));
+        assert_eq!(word_edge(text, 5, -1), Some(4));
+        assert_eq!(word_edge(text, 7, 1), None);
+        assert_eq!(word_edge(text, 0, -1), None);
+    }
+
+    #[test]
+    fn word_steps_match_the_full_word_list_at_every_utf16_offset() {
+        for text in [
+            "",
+            "...",
+            "a.b don't 3.14",
+            "中日 é 👩‍💻 hello",
+            "אבג\u{fffc}𐐀x",
+            "one\r\ntwo",
+        ] {
+            let mut at = 0;
+            let mut words = Vec::new();
+            for word in text.split_word_bounds() {
+                let start = at;
+                at += word.encode_utf16().count();
+                if word.chars().any(char::is_alphanumeric) {
+                    words.push(start..at);
+                }
+            }
+            for off in 0..=at + 1 {
+                let next = words.iter().map(|w| w.end).find(|&end| end > off);
+                let prev = words
+                    .iter()
+                    .rev()
+                    .map(|w| w.start)
+                    .find(|&start| start < off);
+                assert_eq!(word_edge(text, off, 1), next, "{text:?} at {off}");
+                assert_eq!(word_edge(text, off, -1), prev, "{text:?} at {off}");
+            }
+        }
     }
 
     #[test]

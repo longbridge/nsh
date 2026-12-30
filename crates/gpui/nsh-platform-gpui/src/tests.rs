@@ -3252,6 +3252,25 @@ mount(App);
         texts[0].as_str().unwrap_or_default().to_owned()
     }
 
+    /// Runs the window until the app says `name` was pressed last. A step
+    /// waits for the app itself; a click made without one does not.
+    #[track_caller]
+    fn wait_for_pressed(agent: &Arc<Agent>, cx: &mut VisualTestContext, name: &str) {
+        let expected = format!("pressed {name}");
+        let start = Instant::now();
+        loop {
+            let now = pressed(agent, cx);
+            if now == expected {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the app says {now:?}, not {expected:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn place(agent: &Arc<Agent>, cx: &mut VisualTestContext, id: &str) -> (f32, f32, f32, f32) {
         let selector = format!("id:{id}");
         let layout = value(agent, cx, TestStep::Layout { selector });
@@ -3293,7 +3312,7 @@ mount(App);
             gpui::point(px(LEFT + 150.0), px(TOP + 65.0)),
             gpui::Modifiers::default(),
         );
-        assert_eq!(pressed(&agent, cx), "pressed two");
+        wait_for_pressed(&agent, cx, "two");
         // Scrolled into sight first, in the view's area and not the window's.
         value(&agent, cx, press("d"));
         assert_eq!(pressed(&agent, cx), "pressed d");

@@ -282,6 +282,8 @@ task.cancel();
 const response = await fetch(url, { signal: AbortSignal.timeout(10_000) });
 ```
 
+不传时，连接服务器或等待响应开始的时间超过约一分钟，请求就会失败。响应一旦开始，就可以持续任意长的时间，中间没有数据也不会中断（例如事件流两次事件之间），即使服务器已经消失而没有关闭连接。如果应用需要在这种情况下放弃，请传入 signal，在 Rust 中则取消任务。在 Web 上，以浏览器自身的限制为准。在 Apple 平台上，对于 `text/plain` 或没有 `Content-Type` 的响应，系统会等收到约 512 字节、检查完类型后才交出响应，超过这一分钟请求就会失败；流式返回这类内容的服务器应发送 `X-Content-Type-Options: nosniff`。
+
 加载数据的组件应该在销毁时取消请求：Rust 任务会自动取消，TSX 在 [`cleanup`](./reactivity.md) 中中止：
 
 ```tsx tabs
