@@ -1337,6 +1337,68 @@ fn a_placement_watch_is_not_asked_about_a_group_that_goes_and_comes_whole() {
     AWAY.with(|a| assert_eq!(*a.borrow(), [vec![false; 2]]));
 }
 
+/// Once told that the whole group is out, the watch waits for the group: a
+/// view that comes or goes elsewhere is not a reason to look at its items.
+#[test]
+fn a_placement_watch_told_its_group_is_out_looks_again_only_once_it_is_back() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedGroup>(|| ()));
+    c.commit().unwrap();
+    let looks = || AWAY.with(|a| std::mem::take(&mut *a.borrow_mut()));
+    let set_open = |c: &mut Core<_>, open| {
+        let _entered = c.components.runtime.enter();
+        OPEN.with(Cell::get).unwrap().set(open);
+    };
+    let group = c.components.executor.watches.borrow().orders[0]
+        .container
+        .unwrap();
+    let item = c.nodes[c.nodes[c.key(group).unwrap() as usize].children[0] as usize].id;
+    looks();
+    set_open(&mut c, false);
+    c.commit().unwrap();
+    assert!(looks().is_empty(), "nothing was asked of it");
+    c.note_reached(item);
+    c.commit();
+    assert_eq!(looks(), [vec![true; 2]]);
+
+    let id = 90_001;
+    c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+    for _ in 0..3 {
+        c.apply(Op::Insert {
+            parent: ROOT_ID,
+            child: id,
+            before: None,
+        })
+        .unwrap();
+        c.commit().unwrap();
+        c.apply(Op::Remove {
+            parent: ROOT_ID,
+            child: id,
+        })
+        .unwrap();
+        c.commit().unwrap();
+    }
+    assert!(looks().is_empty(), "the group is still out");
+
+    // Its container goes into a view that is out too, then in with it.
+    c.apply(Op::Insert {
+        parent: id,
+        child: group,
+        before: None,
+    })
+    .unwrap();
+    c.commit();
+    looks();
+    c.apply(Op::Insert {
+        parent: ROOT_ID,
+        child: id,
+        before: None,
+    })
+    .unwrap();
+    c.commit().unwrap();
+    assert_eq!(looks(), [vec![false; 2]]);
+}
+
 #[test]
 fn a_placement_watch_hears_items_return_after_their_container_is_released() {
     let mut c = core();

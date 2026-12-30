@@ -371,7 +371,8 @@ impl<M: TextEngine> Core<M> {
                 found.peek().is_some()
                     && found.all(|&id| self.key(id).is_ok_and(|key| self.is_ancestor(at, key)))
             });
-            let paths = if shared.is_some_and(|at| !self.in_tree(at)) {
+            let left = shared.filter(|&at| !self.in_tree(at));
+            let paths = if left.is_some() {
                 vec![None; nodes.len()]
             } else {
                 self.tree_paths(shared.unwrap_or(self.root), &nodes)
@@ -381,11 +382,15 @@ impl<M: TextEngine> Core<M> {
                 .zip(&paths)
                 .map(|(node, path)| node.is_some() && path.is_none())
                 .collect();
-            // One away may come back anywhere, beside a lone element left too.
             let away = placement && out.contains(&true);
-            let container = (!away)
-                .then(|| self.common_ancestor(shared.unwrap_or(self.root), &paths))
-                .flatten();
+            let container = match left {
+                _ if !away => self.common_ancestor(shared.unwrap_or(self.root), &paths),
+                Some(at) => Some(self.nodes[at as usize].id),
+                None if paths.iter().all(Option::is_none) => self.container_away(&nodes),
+                // One away may come back anywhere, beside a lone element
+                // left too.
+                None => None,
+            };
             watches.borrow_mut().place_order(id, away, container);
             if placement && let Some(key) = container.and_then(|id| self.key(id).ok()) {
                 self.nodes[key as usize].positional |= Positional::PLACEMENT;
@@ -438,7 +443,8 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Marks those of `orders` whose container is one of `parents` or above
-    /// one, or all of them.
+    /// one, or all of them; and those whose elements left together and are
+    /// back with their container, wherever what holds it went.
     fn dirty_orders_above<'a>(
         &self,
         watches: &Watches,
@@ -465,11 +471,26 @@ impl<M: TextEngine> Core<M> {
                 || order
                     .container
                     .and_then(|id| self.key(id).ok())
-                    .is_none_or(|key| above.contains(&key));
+                    .is_none_or(|key| above.contains(&key) || order.away && self.in_tree(key));
             if reached {
                 watches.dirty_order(order);
             }
         }
+    }
+
+    /// The nearest common ancestor of `nodes`, none of which is in the tree:
+    /// none has to be looked at before it is back. `None` when they left
+    /// apart.
+    fn container_away(&self, nodes: &[Option<NodeId>]) -> Option<NodeId> {
+        let mut found = nodes.iter().flatten();
+        let mut top = self.key(*found.next()?).ok()?;
+        while self.nodes[top as usize].parent != NO_KEY {
+            top = self.nodes[top as usize].parent;
+        }
+        if !found.all(|&id| self.key(id).is_ok_and(|key| self.is_ancestor(top, key))) {
+            return None;
+        }
+        self.common_ancestor(top, &self.tree_paths(top, nodes))
     }
 
     /// The node the paths ([`Self::tree_paths`]) of elements below `top` all

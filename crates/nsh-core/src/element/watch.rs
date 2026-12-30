@@ -84,9 +84,10 @@ pub(crate) struct Order {
     /// Whether the core looks at the end of the round ([`Watches::pending`]).
     pub(crate) dirty: Rc<Cell<bool>>,
     /// The nearest common ancestor of the elements when the core last
-    /// looked: only a move inside it can reorder them. `None` before the
-    /// first look, while none of them is in the tree and while one whose
-    /// placement it follows is away (any move makes the core look again).
+    /// looked: only a move inside it can reorder them. Kept while they are
+    /// all out of the tree with it, so the core looks again once it is back.
+    /// `None` before the first look and while they are apart, one of them
+    /// away (any move makes the core look again).
     pub(crate) container: Option<NodeId>,
 }
 
