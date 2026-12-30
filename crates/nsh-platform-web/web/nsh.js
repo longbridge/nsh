@@ -11693,6 +11693,15 @@ class Player {
     });
     field.addEventListener("focus", () => {
       if (field._refocusing) return;
+      if (this.keysOff(el)) {
+        field._refocusing = true;
+        try {
+          field.blur();
+        } finally {
+          field._refocusing = false;
+        }
+        return;
+      }
       this.setState(el, FOCUSED, true);
       this.event(el._id, "onFocus");
       if (el._config?.selectTextOnFocus && !field._shiftPress) {
@@ -14279,6 +14288,10 @@ class Player {
         }
         if (field.readOnly) {
           console.warn("insertText: the input is read-only; nothing inserted");
+          break;
+        }
+        if (this.keysOff(el)) {
+          console.warn("insertText: the input is disabled; nothing inserted");
           break;
         }
         if (document.activeElement !== field) field.focus();
@@ -18378,11 +18391,22 @@ class Player {
       e.preventDefault();
       return;
     }
+    const targetView = this.viewOf(e.target);
+    if (targetView?._field && this.keysOff(targetView)) {
+      e.preventDefault();
+      const focus = document.activeElement;
+      if (e.button === 0 && focus?.classList?.contains("nsh-field") && this.viewOf(focus)
+          && !this.ancestors(targetView).some((v) => v._props?.focusable === false)) {
+        focus.blur();
+      }
+      if (!document.hasFocus()) window.focus();
+      return;
+    }
     if (this.editable(e.target)) return;
     // A press on an input around its field (its padding) is the field's,
     // as on Linux and Windows: it takes the focus there, from a click as it
     // goes down and from a tap as the finger lifts, as on the field itself.
-    const field = this.viewOf(e.target)?._field;
+    const field = targetView?._field;
     if (field && e.button === 0) {
       e.preventDefault();
       if (!document.hasFocus()) window.focus();
@@ -18871,6 +18895,7 @@ class Player {
     }
     // A press anywhere on an input (its field or the padding around it).
     const field = target._field ?? null;
+    const focusField = field && !this.keysOff(target) ? field : null;
     const chain = this.ancestors(target);
     // Its positions are in the coordinates of the root view it went down on.
     const layer = this.windowLayer(e.target);
@@ -18904,7 +18929,7 @@ class Player {
       ...penButtons(e),
       touchPath: chain.filter((v) => v._events.has("onTouch")).map((v) => v._id),
       ...press,
-      field,
+      field: focusField,
       // What presses report: the modifier keys at the press and its clicks.
       modifiers: { control: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, platform: e.metaKey },
       clicks: e.pointerType === "touch" ? this.tapCount(press.press, x, y, now) : this.clickCount(x, y, now),
@@ -18935,7 +18960,7 @@ class Player {
     // A field in a draggable view still takes focus: preventing the default
     // would keep the browser from focusing it (and, around the field, keep
     // the mouse events that do from coming).
-    if ((p.scroll || p.pans.length) && !field) e.preventDefault();
+    if ((p.scroll || p.pans.length) && !focusField) e.preventDefault();
   }
 
   /** The press of the views in `chain` (innermost first): `{ press,
