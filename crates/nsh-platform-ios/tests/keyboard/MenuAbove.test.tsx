@@ -1,7 +1,6 @@
 // iOS takes the keyboard's suggestion bar away under an open menu and brings
 // it back after: a menu button above the keyboard stays by its menu (#9195).
-// A simulator with a hardware keyboard attached shows no software keyboard:
-// then the test has nothing to see and passes either way.
+// It needs the software keyboard: turn the simulator's hardware keyboard off.
 import { expect, open, test } from "nsh/test";
 
 test("a menu button above the keyboard stays by its open menu", async () => {
@@ -9,6 +8,7 @@ test("a menu button above the keyboard stays by its open menu", async () => {
   await app.drag("id:field", { x: 0, y: 0 });
   await app.wait(1200);
   const heard = () => app.texts().find((text) => text.startsWith("heights:"));
+  expect(heard()).toMatch(/ [1-9]\d*$/);
   const before = { heard: heard(), y: app.layout("id:add")!.y };
   await app.press("id:add");
   await app.wait(1000);
