@@ -1125,10 +1125,11 @@ pub(crate) fn unpack_verified_package(
     let bundle = Bundle::from_package(&package).map_err(UnpackError::Bundle)?;
     let dir = assets_root.join(&package.app.id).join(&package.sha256);
     let _unpacked = UNPACKED.lock().unwrap_or_else(|e| e.into_inner());
-    for dir in dir.parent().into_iter().chain([dir.as_path()]) {
-        package_assets::unlink(dir).map_err(UnpackError::Write)?;
+    if let Some(app) = dir.parent() {
+        package_assets::unlink(app).map_err(UnpackError::Write)?;
     }
     if !package_assets::intact(&dir, &["assets"], &package) {
+        package_assets::unlink(&dir).map_err(UnpackError::Write)?;
         package_assets::write(&dir, &package).map_err(UnpackError::Write)?;
     }
     Ok(LoadedPackage {

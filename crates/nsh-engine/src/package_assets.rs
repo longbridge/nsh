@@ -22,17 +22,14 @@ use crate::COMPLETE;
 /// Whether `dir` is marked [`COMPLETE`] and its directory `at` (a path, by
 /// segment) holds the assets of `package` and nothing else.
 pub(crate) fn intact(dir: &Path, at: &[&str], package: &VerifiedPackage) -> bool {
-    let is = |path: &Path, kind: fn(&fs::FileType) -> bool| {
-        fs::symlink_metadata(path).is_ok_and(|meta| kind(&meta.file_type()))
-    };
     let done = dir.join(COMPLETE);
-    if !is(&done, fs::FileType::is_file) {
+    let Some(mark) = marked(&done) else {
         return false;
-    }
+    };
     // Each directory NSH makes is one, `root` by its [`stamp`].
     let mut root = dir.to_owned();
     for segment in at {
-        if !is(&root, fs::FileType::is_dir) {
+        if !fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_dir()) {
             return false;
         }
         root.push(segment);
@@ -41,7 +38,7 @@ pub(crate) fn intact(dir: &Path, at: &[&str], package: &VerifiedPackage) -> bool
     let Some(stamp) = stamp(&root, package) else {
         return false;
     };
-    if marked(&done).is_some_and(|mark| mark == stamp) {
+    if mark == stamp.as_bytes() {
         return true;
     }
     let intact = placed(&root, package).is_some_and(|files| all_hold(&files));
@@ -52,11 +49,23 @@ pub(crate) fn intact(dir: &Path, at: &[&str], package: &VerifiedPackage) -> bool
     intact
 }
 
-/// What the mark at `done` says, if it is no longer than a [`stamp`].
-fn marked(done: &Path) -> Option<String> {
-    let mut mark = String::new();
-    let file = fs::File::open(done).ok()?;
-    file.take(256).read_to_string(&mut mark).ok()?;
+/// What the mark at `done` says, unless it is a link or a directory.
+fn marked(done: &Path) -> Option<Vec<u8>> {
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if !fs::symlink_metadata(done).is_ok_and(|meta| meta.is_file()) {
+        return None;
+    }
+    // Longer than a [`stamp`]: one that is cut is none.
+    let mut mark = vec![0; 65];
+    let read = options.open(done).ok()?.read(&mut mark).ok()?;
+    mark.truncate(read);
     Some(mark)
 }
 
@@ -65,59 +74,69 @@ fn marked(done: &Path) -> Option<String> {
 /// added to a directory or removed. Only for a `root` with no directory more,
 /// which nothing would be said of. `None` when one is missing or a link.
 pub(crate) fn stamp(root: &Path, package: &VerifiedPackage) -> Option<String> {
+    stamp_and_length(root, package).map(|(stamp, _)| stamp)
+}
+
+/// The [`stamp`], and how long all files are together.
+fn stamp_and_length(root: &Path, package: &VerifiedPackage) -> Option<(String, u64)> {
     /// Fewer are asked about faster than threads start.
-    const PER_THREAD: usize = 128;
+    const PER_THREAD: usize = 64;
     const THREADS: usize = 4;
 
-    let mut dirs = HashSet::from([""]);
+    let mut dirs = vec![""];
+    let mut last = "";
     for (path, _) in &package.assets {
         let mut path = path.as_str();
-        while let Some((dir, _)) = path.rsplit_once('/')
-            && dirs.insert(dir)
+        // Files of one directory mostly follow each other.
+        if let Some((dir, _)) = path.rsplit_once('/')
+            && dir != std::mem::replace(&mut last, dir)
         {
-            path = dir;
+            while let Some((dir, _)) = path.rsplit_once('/') {
+                dirs.push(dir);
+                path = dir;
+            }
         }
     }
-    let mut dirs: Vec<_> = dirs.into_iter().collect();
     dirs.sort_unstable();
+    dirs.dedup();
     // Apple's say it of a whole directory at once, which is worth opening one
     // with many files.
     #[cfg(target_vendor = "apple")]
     if package.assets.len() / dirs.len() >= 64
-        && let Some(said) = listing::of(root)
+        && let Some((said, length)) = listing::of(root)
     {
-        return Some(sealed(package, &said));
+        return Some((sealed(package, &said), length));
     }
     let files = package.assets.iter().map(|(path, _)| path.as_str());
     let count = dirs.len();
     let paths: Vec<_> = dirs.into_iter().chain(files).collect();
     // In the order of the package, which its hash is of: names add nothing.
-    let facts = |from: usize, paths: &[&str]| -> Option<Vec<u8>> {
+    let disk = Disk::of(root);
+    let facts = |from: usize, paths: &[&str]| -> Option<(Vec<u8>, u64)> {
+        let mut disk = disk.clone();
         let mut said = Vec::with_capacity(paths.len() * 48);
+        let mut length = 0;
         for (at, path) in paths.iter().enumerate() {
-            // Joined with nothing it would end in `/`, which follows a link.
-            let meta = if path.is_empty() {
-                fs::symlink_metadata(root)
-            } else {
-                fs::symlink_metadata(root.join(path))
-            };
-            let meta = meta.ok()?;
+            let meta = disk.ask(path)?;
             let kind = if from + at < count {
-                meta.is_dir()
+                meta.dir
             } else {
-                meta.is_file()
+                meta.file
             };
             if !kind {
                 return None;
             }
-            for fact in facts(&meta) {
+            if meta.file {
+                length += meta.facts[0];
+            }
+            for fact in meta.facts {
                 said.extend(fact.to_le_bytes());
             }
         }
-        Some(said)
+        Some((said, length))
     };
     let part = paths.len().div_ceil(THREADS).max(PER_THREAD);
-    let said = std::thread::scope(|scope| {
+    let (said, length) = std::thread::scope(|scope| {
         let facts = &facts;
         let mut parts = paths.chunks(part).enumerate();
         let first = parts.next();
@@ -127,16 +146,19 @@ pub(crate) fn stamp(root: &Path, package: &VerifiedPackage) -> Option<String> {
                 (work, std::thread::Builder::new().spawn_scoped(scope, work))
             })
             .collect();
-        let mut said = first.map_or(Some(Vec::new()), |(_, paths)| facts(0, paths))?;
+        let (mut said, mut length) =
+            first.map_or(Some((Vec::new(), 0)), |(_, paths)| facts(0, paths))?;
         for (work, thread) in others {
-            said.extend(match thread {
+            let (more, longer) = match thread {
                 Ok(thread) => thread.join().ok()??,
                 Err(_) => work()?,
-            });
+            };
+            said.extend(more);
+            length += longer;
         }
-        Some(said)
+        Some((said, length))
     })?;
-    Some(sealed(package, &said))
+    Some((sealed(package, &said), length))
 }
 
 /// The hash of what is `said` of `package`'s files.
@@ -180,10 +202,12 @@ mod listing {
     const FILE: u32 = 1;
     const DIRECTORY: u32 = 2;
 
-    /// The name and facts of everything under `root`, in an order of its own.
+    /// The name and facts of everything under `root`, in an order of its own,
+    /// and how long all files are together.
     /// `None` when there is a link or the disk cannot say.
-    pub(super) fn of(root: &Path) -> Option<Vec<u8>> {
+    pub(super) fn of(root: &Path) -> Option<(Vec<u8>, u64)> {
         let mut said = Vec::new();
+        let mut length = 0;
         let mut buffer = vec![0u64; 16 * 1024];
         let mut pending = vec![root.to_owned()];
         while let Some(dir) = pending.pop() {
@@ -195,13 +219,16 @@ mod listing {
                 said.extend(&name);
                 said.push(kind as u8);
                 match kind {
-                    FILE => said.extend(facts),
+                    FILE => {
+                        length += u64::from_ne_bytes(*facts.last_chunk()?);
+                        said.extend(facts);
+                    }
                     DIRECTORY => pending.push(dir.join(OsStr::from_bytes(&name))),
                     _ => return None,
                 }
             }
         }
-        Some(said)
+        Some((said, length))
     }
 
     /// The name, type and facts of an entry.
@@ -274,30 +301,97 @@ mod listing {
 }
 
 /// What a write to a file changes, and what tells it from another in its
-/// place. The time of its last change of any kind cannot be set back.
-#[cfg(unix)]
-fn facts(meta: &fs::Metadata) -> [u64; 6] {
-    use std::os::unix::fs::MetadataExt as _;
-    [
-        meta.len(),
-        meta.ino(),
-        meta.mtime() as u64,
-        meta.mtime_nsec() as u64,
-        meta.ctime() as u64,
-        meta.ctime_nsec() as u64,
-    ]
+/// place. Where the disk says it, the time of its last change of any kind is
+/// among them: it cannot be set back.
+struct Said {
+    dir: bool,
+    file: bool,
+    #[cfg(unix)]
+    facts: [u64; 6],
+    #[cfg(not(unix))]
+    facts: [u64; 3],
 }
 
-/// What a write to a file changes, and what tells it from another in its
-/// place.
+/// Asks the disk about what is under a directory, never following a link in
+/// the last place. One name is used for all.
+#[cfg(unix)]
+#[derive(Clone)]
+struct Disk {
+    name: Vec<u8>,
+    root: usize,
+}
+
+#[cfg(unix)]
+impl Disk {
+    fn of(root: &Path) -> Disk {
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut name = Vec::with_capacity(512);
+        name.extend(root.as_os_str().as_bytes());
+        let root = name.len();
+        Disk { name, root }
+    }
+
+    fn ask(&mut self, path: &str) -> Option<Said> {
+        self.name.truncate(self.root);
+        if !path.is_empty() {
+            self.name.push(b'/');
+            self.name.extend(path.as_bytes());
+        }
+        let name = std::ffi::CString::new(std::mem::take(&mut self.name)).ok()?;
+        let mut meta = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `name` ends in NUL, and `meta` is written when the call says so.
+        let meta = unsafe {
+            (libc::lstat(name.as_ptr(), meta.as_mut_ptr()) == 0).then(|| meta.assume_init())
+        };
+        self.name = name.into_bytes();
+        let meta = meta?;
+        let kind = meta.st_mode & libc::S_IFMT;
+        Some(Said {
+            dir: kind == libc::S_IFDIR,
+            file: kind == libc::S_IFREG,
+            facts: [
+                meta.st_size as u64,
+                meta.st_ino as u64,
+                meta.st_mtime as u64,
+                meta.st_mtime_nsec as u64,
+                meta.st_ctime as u64,
+                meta.st_ctime_nsec as u64,
+            ],
+        })
+    }
+}
+
+/// Asks the disk about what is under a directory, never following a link in
+/// the last place.
 #[cfg(not(unix))]
-fn facts(meta: &fs::Metadata) -> [u64; 3] {
-    let time = |time: io::Result<std::time::SystemTime>| {
-        time.ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |time| time.as_nanos() as u64)
-    };
-    [meta.len(), time(meta.modified()), time(meta.created())]
+#[derive(Clone)]
+struct Disk(PathBuf);
+
+#[cfg(not(unix))]
+impl Disk {
+    fn of(root: &Path) -> Disk {
+        Disk(root.to_owned())
+    }
+
+    fn ask(&mut self, path: &str) -> Option<Said> {
+        // Joined with nothing it would end in `/`, which follows a link.
+        let meta = if path.is_empty() {
+            fs::symlink_metadata(&self.0)
+        } else {
+            fs::symlink_metadata(self.0.join(path))
+        };
+        let meta = meta.ok()?;
+        let time = |time: io::Result<std::time::SystemTime>| {
+            time.ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |time| time.as_nanos() as u64)
+        };
+        Some(Said {
+            dir: meta.is_dir(),
+            file: meta.is_file(),
+            facts: [meta.len(), time(meta.modified()), time(meta.created())],
+        })
+    }
 }
 
 /// The files under `root` with the data `package` has for each, or `None`
@@ -397,8 +491,6 @@ pub(crate) fn write(dir: &Path, package: &VerifiedPackage) -> Result<(), String>
     }
 }
 
-/// All assets are written here first when there are none yet.
-const NEW: &str = ".new";
 /// Changed assets are put here to be deleted.
 const OLD: &str = ".old";
 
@@ -406,8 +498,12 @@ fn write_once(dir: &Path, package: &VerifiedPackage) -> Result<(), String> {
     let done = dir.join(COMPLETE);
     let assets = dir.join("assets");
     let old = dir.join(OLD);
-    // All written before, and changed since: nobody is still writing it.
-    if fs::symlink_metadata(&done).is_ok_and(|meta| !meta.is_dir()) {
+    let mark = fs::symlink_metadata(&done).ok();
+    if mark.as_ref().is_some_and(|meta| meta.is_dir()) {
+        // No mark of NSH's, and in the way of one.
+        remove(&done)?;
+    } else if mark.is_some() {
+        // All written before, and changed since: nobody is still writing it.
         // Another process may have found the same change, and written them
         // again and begun to use them by now.
         if intact(dir, &["assets"], package) {
@@ -424,7 +520,7 @@ fn write_once(dir: &Path, package: &VerifiedPackage) -> Result<(), String> {
     unlink(&assets)?;
     // Without a stamp the files are read at the next use.
     if write_new(dir, &assets, package) {
-        let stamp = stamp(&assets, package).unwrap_or_default();
+        let stamp = whole_stamp(&assets, package).unwrap_or_default();
         // Half a mark says nothing of the files either.
         let mut options = fs::OpenOptions::new();
         let mark = options.write(true).create_new(true).open(&done);
@@ -440,40 +536,45 @@ fn write_once(dir: &Path, package: &VerifiedPackage) -> Result<(), String> {
             .and_then(|_| stamp(&assets, package))
             .unwrap_or_default();
         replace(dir, &done, stamp.as_bytes())?;
-        // What a process that ended early left, or one writing now: with
-        // `assets` there it cannot be renamed any more, and that process goes
-        // on without.
-        let _ = remove(&dir.join(NEW));
     }
     let _ = remove(&old);
     Ok(())
 }
 
-/// Writes the assets of `package` to a directory of this call's own in `dir`
-/// and renames it to `assets`: much faster than one by one. `false` when
-/// there are some already, another process does the same or anything fails.
+/// The [`stamp`] of files that were written in place, unless one is not
+/// written to its end. Another process may have moved `assets` away meanwhile
+/// and be writing its own there.
+fn whole_stamp(assets: &Path, package: &VerifiedPackage) -> Option<String> {
+    let whole: u64 = package
+        .assets
+        .iter()
+        .map(|(_, data)| data.len() as u64)
+        .sum();
+    let (stamp, length) = stamp_and_length(assets, package)?;
+    (length == whole).then_some(stamp)
+}
+
+/// Writes the assets of `package` straight to `assets` when nothing is there:
+/// much faster than one by one. Each file is made by this call or not written,
+/// so that one another process has put there meanwhile is not touched.
+/// `false` when there is something already or anything fails.
 fn write_new(dir: &Path, assets: &Path, package: &VerifiedPackage) -> bool {
-    let new = dir.join(NEW);
-    if fs::symlink_metadata(assets).is_ok()
-        || fs::create_dir_all(dir).is_err()
-        || fs::create_dir(&new).is_err()
-    {
+    if fs::create_dir_all(dir).is_err() || fs::create_dir(assets).is_err() {
         return false;
     }
     let mut made = HashSet::from([""]);
     // Paths were checked (relative, no `..`) when the package was read.
-    let written = package.assets.iter().try_for_each(|(path, data)| {
-        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
-        if made.insert(parent) {
-            fs::create_dir_all(new.join(parent))?;
-        }
-        fs::write(new.join(path), data)
-    });
-    let placed = written.and_then(|()| fs::rename(&new, assets)).is_ok();
-    if !placed {
-        let _ = remove(&new);
-    }
-    placed
+    package
+        .assets
+        .iter()
+        .try_for_each(|(path, data)| {
+            let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+            if made.insert(parent) {
+                fs::create_dir_all(assets.join(parent))?;
+            }
+            fs::File::create_new(assets.join(path))?.write_all(data)
+        })
+        .is_ok()
 }
 
 /// Writes the assets of `package` to `assets`, where there may be others or
@@ -652,6 +753,10 @@ mod tests {
     use super::*;
 
     fn package() -> VerifiedPackage {
+        package_of(40)
+    }
+
+    fn package_of(files: usize) -> VerifiedPackage {
         let root = SecretKey::generate().unwrap();
         let release = SecretKey::generate().unwrap();
         let cert = certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
@@ -663,8 +768,8 @@ mod tests {
             version: "1.0.0".into(),
             build: 1,
         };
-        let contents = (0..40).fold(Contents::new(app, "0;"), |contents, i| {
-            contents.asset(format!("d{}/f{i}", i % 4), vec![i; 100])
+        let contents = (0..files).fold(Contents::new(app, "0;"), |contents, i| {
+            contents.asset(format!("d{}/f{i}", i % 4), vec![i as u8; 100])
         });
         let bytes = build(&contents, &release, &cert).unwrap();
         trust.verify(&bytes, "v").unwrap()
@@ -698,9 +803,8 @@ mod tests {
         for left in [
             &["assets"][..],
             &["assets/d0"],
-            &[NEW],
             &[OLD],
-            &["assets/d0", ".new/d0", ".old/d0"],
+            &["assets/d0", ".old/d0"],
         ] {
             for left in left {
                 let left = dir.join(left);
@@ -711,6 +815,34 @@ mod tests {
             whole(&dir, &package);
             fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    /// Neither by asking about each file nor by listing directories.
+    #[test]
+    fn a_file_not_written_to_its_end_is_not_stamped() {
+        for package in [package(), package_of(400)] {
+            let dir = directory("cut");
+            write(&dir, &package).unwrap();
+            let assets = dir.join("assets");
+            assert!(whole_stamp(&assets, &package).is_some());
+            let (path, data) = package.assets.last().unwrap();
+            fs::write(assets.join(path), &data[..data.len() - 1]).unwrap();
+            assert!(whole_stamp(&assets, &package).is_none());
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_directory_in_the_place_of_the_mark_is_replaced() {
+        let package = package();
+        let dir = directory("mark");
+        write(&dir, &package).unwrap();
+        fs::remove_file(dir.join(COMPLETE)).unwrap();
+        fs::create_dir_all(dir.join(COMPLETE).join("in")).unwrap();
+        assert!(!intact(&dir, &["assets"], &package));
+        write(&dir, &package).unwrap();
+        whole(&dir, &package);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// As processes do, which no lock keeps apart: together for the first
