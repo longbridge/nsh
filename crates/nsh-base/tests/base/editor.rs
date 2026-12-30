@@ -6114,3 +6114,224 @@ fn a_value_with_a_line_added_above_keeps_the_selection_on_its_text() {
     app.press("id:above").unwrap();
     see(&mut app, "Selected 1:0-1:2");
 }
+
+/// Minimal `chws` stub for the 4 test samples below: CJK punctuation is 13.0 pt
+/// between Han/Latin characters, but compresses to 8.32 pt when adjacent to
+/// another CJK punctuation mark (so `，` × 64 averages ~8.39 pt, while `中，中`
+/// × 64 averages 13.0 pt per `，`).
+#[derive(Clone, Default)]
+struct ChwsTextEngine;
+
+impl ChwsTextEngine {
+    fn is_cjk_punct(c: char) -> bool {
+        matches!(c, '，' | '？' | '。' | '（' | '）')
+    }
+
+    fn line_width(text: &str) -> f32 {
+        let chars: Vec<char> = text.chars().collect();
+        let mut w = 0.0f32;
+        for (i, &c) in chars.iter().enumerate() {
+            if c.is_ascii() {
+                w += 8.0625;
+            } else if Self::is_cjk_punct(c) {
+                let prev_punct = i > 0 && Self::is_cjk_punct(chars[i - 1]);
+                let next_punct = i + 1 < chars.len() && Self::is_cjk_punct(chars[i + 1]);
+                let compressed = if c == '（' {
+                    prev_punct && chars[i - 1] == '（'
+                } else {
+                    next_punct
+                };
+                w += if compressed { 8.32 } else { 13.0 };
+            } else {
+                w += 13.0;
+            }
+        }
+        w
+    }
+}
+
+impl nsh_core::TextEngine for ChwsTextEngine {
+    type Prepared = String;
+
+    fn prepare(&self, text: &nsh_core::AttributedText) -> String {
+        text.text.clone()
+    }
+
+    fn measure(&self, prepared: &String, _max_width: Option<Points>) -> Size<Points> {
+        let first = prepared.split('\n').next().unwrap_or("");
+        Size::new(px(Self::line_width(first).ceil()), px(20.0))
+    }
+
+    fn measure_advance(&self, prepared: &String) -> Points {
+        let first = prepared.split('\n').next().unwrap_or("");
+        px(Self::line_width(first))
+    }
+
+    fn layout(&self, _prepared: &String, _size: Size<Points>) -> nsh_core::TextLayout {
+        nsh_core::TextLayout(Arc::new(()))
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct CaretTextProps {
+    text: String,
+}
+
+#[component]
+fn CaretTextHarness(props: CaretTextProps) -> impl IntoElement {
+    view().test_id("editor").w(px(600.0)).h(px(120.0)).child(
+        editor()
+            .default_value(props.text)
+            .line_numbers(false)
+            .size_full(),
+    )
+}
+
+#[test]
+fn editor_caret_matches_drawn_width_with_cjk_punctuation_chws() {
+    for sample in ["继续，注意", "a，b？c。d", "继续，，注意", "（（测试））。"]
+    {
+        let sample_owned = sample.to_owned();
+        let mut config = EngineConfig {
+            viewport: Size::new(px(800.0), px(300.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<CaretTextHarness>(
+                move || CaretTextProps {
+                    text: sample_owned.clone(),
+                },
+            ))
+        };
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start_with_text_engine(config, || ChwsTextEngine).unwrap();
+        app.first_render().unwrap();
+        focus(&mut app);
+
+        let caret_x = |app: &Headless| {
+            let caret = app
+                .screen()
+                .layout_nodes()
+                .into_iter()
+                .find(|n| {
+                    (n.bounds.size.width.0 - 2.0).abs() < 0.01 && n.bounds.size.height.0 >= 10.0
+                })
+                .expect("a visible 2pt caret bar");
+            caret.bounds.origin.x.0 + caret.bounds.size.width.0 / 2.0
+        };
+
+        // Start of line (column 0).
+        keys(&mut app, &["cmd+left"]);
+        let start_x = caret_x(&app);
+
+        // Step through every character with Right arrow and verify end-of-line
+        // matches the full drawn width; for `继续，，注意`, also verify the
+        // caret between the two commas lands at the compressed boundary.
+        let char_count = sample.chars().count();
+        for step in 1..=char_count {
+            keys(&mut app, &["right"]);
+            let advance = caret_x(&app) - start_x;
+            if sample == "继续，，注意" && step == 3 {
+                // `继`(13) + `续`(13) + compressed `，`(8.32) = 34.32
+                assert!(
+                    (advance - 34.32).abs() <= 0.5,
+                    "caret between commas in {sample:?}: {advance} != 34.32"
+                );
+            }
+        }
+        let caret_advance = caret_x(&app) - start_x;
+        let drawn_width = ChwsTextEngine::line_width(sample);
+        assert!(
+            (caret_advance - drawn_width).abs() <= 0.5,
+            "sample {sample:?}: caret advance {caret_advance} != drawn width {drawn_width}"
+        );
+    }
+}
+
+/// Stub engine whose `measure_advance` rounds up to a whole point (like Linux
+/// Pango and web canvas), catching any single-copy curly-quote probe that would
+/// accumulate up to +1 pt per quote.
+#[derive(Clone, Default)]
+struct RoundingTextEngine;
+
+impl RoundingTextEngine {
+    fn exact_width(text: &str) -> f32 {
+        text.chars()
+            .map(|c| {
+                if c.is_ascii() {
+                    8.1
+                } else if matches!(c, '‘' | '’' | '“' | '”') {
+                    5.25
+                } else {
+                    13.2
+                }
+            })
+            .sum()
+    }
+}
+
+impl nsh_core::TextEngine for RoundingTextEngine {
+    type Prepared = String;
+
+    fn prepare(&self, text: &nsh_core::AttributedText) -> String {
+        text.text.clone()
+    }
+
+    fn measure(&self, prepared: &String, _max_width: Option<Points>) -> Size<Points> {
+        let first = prepared.split('\n').next().unwrap_or("");
+        Size::new(px(Self::exact_width(first).ceil()), px(20.0))
+    }
+
+    fn measure_advance(&self, prepared: &String) -> Points {
+        let first = prepared.split('\n').next().unwrap_or("");
+        px(Self::exact_width(first).ceil())
+    }
+
+    fn layout(&self, _prepared: &String, _size: Size<Points>) -> nsh_core::TextLayout {
+        nsh_core::TextLayout(Arc::new(()))
+    }
+}
+
+#[test]
+fn editor_caret_curly_quotes_do_not_drift_with_rounding_engine() {
+    for sample in [
+        "“a” “b” “c” “d” “e” “f” “g” “h”",
+        "don’t say it’s done, we’re here, that’s all",
+        "他说“是”，又说“不”，再说“好”。",
+    ] {
+        let sample_owned = sample.to_owned();
+        let mut config = EngineConfig {
+            viewport: Size::new(px(800.0), px(300.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<CaretTextHarness>(
+                move || CaretTextProps {
+                    text: sample_owned.clone(),
+                },
+            ))
+        };
+        config.environment.os = Os::Linux;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start_with_text_engine(config, || RoundingTextEngine).unwrap();
+        app.first_render().unwrap();
+        focus(&mut app);
+
+        let caret_x = |app: &Headless| {
+            let caret = app
+                .screen()
+                .layout_nodes()
+                .into_iter()
+                .find(|n| {
+                    (n.bounds.size.width.0 - 2.0).abs() < 0.01 && n.bounds.size.height.0 >= 10.0
+                })
+                .expect("a visible 2pt caret bar");
+            caret.bounds.origin.x.0 + caret.bounds.size.width.0 / 2.0
+        };
+
+        keys(&mut app, &["home"]);
+        let start_x = caret_x(&app);
+        keys(&mut app, &["end"]);
+        let caret_advance = caret_x(&app) - start_x;
+        let exact = RoundingTextEngine::exact_width(sample);
+        assert!(
+            (caret_advance - exact).abs() <= 1.0,
+            "sample {sample:?}: caret advance {caret_advance} drifted from exact {exact}"
+        );
+    }
+}

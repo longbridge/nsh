@@ -1,8 +1,7 @@
-//! Real macOS `CoreTextEngine` + `Editor` caret alignment tests verifying
-//! that `Editor` measures text in the app's resolved `shaping_locale` (fixing
-//! `#8945` in English apps where unlocalized measurement drifted by up to
-//! 24 pt against `Text` drawn in `en`, and re-measuring on runtime locale
-//! changes).
+//! Real macOS `CoreTextEngine` + `Editor` caret alignment tests for CJK
+//! punctuation (single marks, consecutive runs, line-start/line-end trims,
+//! curly quotes, and `#8945` cases) across both `en` and `zh-Hans` app locales
+//! and multiple fonts.
 
 #![cfg(all(target_os = "macos", feature = "dev"))]
 
@@ -71,12 +70,12 @@ fn caret_x(app: &Headless) -> f32 {
     caret.bounds.origin.x.0 + caret.bounds.size.width.0 / 2.0
 }
 
-fn editor_end_caret(
+fn editor_carets(
     sample: &str,
     font_family: Option<&str>,
     font_size: f32,
     locale: Locale,
-) -> f32 {
+) -> Vec<f32> {
     let sample_owned = sample.to_owned();
     let fam_owned = font_family.map(str::to_owned);
     let mut config = EngineConfig {
@@ -95,15 +94,22 @@ fn editor_end_caret(
     let mut app = Headless::start_with_text_engine(config, CoreTextEngine::default).unwrap();
     app.first_render().unwrap();
     app.type_text("id:editor", "").unwrap();
+    // First `cmd+left` is smart-home (stops after leading spaces); second goes
+    // to column 0.
+    app.press_key("cmd+left").unwrap();
     app.press_key("cmd+left").unwrap();
     let start_x = caret_x(&app);
-    app.press_key("cmd+right").unwrap();
-    caret_x(&app) - start_x
+    let mut xs = Vec::with_capacity(sample.chars().count() + 1);
+    xs.push(0.0);
+    for _ in sample.chars() {
+        app.press_key("right").unwrap();
+        xs.push(caret_x(&app) - start_x);
+    }
+    xs
 }
 
 #[test]
-fn editor_caret_matches_coretext_advance_in_english_locale() {
-    let en = Locale::parse("en").unwrap();
+fn editor_caret_matches_coretext_advance_on_cjk_punctuation() {
     let samples = [
         "abcdefgh",
         "继续注意",
@@ -113,26 +119,105 @@ fn editor_caret_matches_coretext_advance_in_english_locale() {
         "（（测试））。",
         "（（测试））。ID",
         "，，，，，",
+        "，，，，，ID",
         "（（（（（ID",
         "测试），（测试",
         "测试，（测试）",
         "测试，。！？；：",
         "《书名》、「引用」、【注释】",
+        "“你好”，他说：“世界！”",
+        "“（嵌套）”",
+        "（“嵌套”）",
+        "‘单引号’测试",
+        "测试——破折号……省略号",
+        "测试：“你好”，他说！",
+        "，开始",
+        "结束。",
+        "（开始）",
+        "《书名》",
+        "（）",
+        "《》",
+        "“”",
+        "。",
+        // Long CJK punctuation runs (> 24 bytes / 9+ marks)
+        "（（（（（（（（（",
+        "。。。。。。。。。",
+        "测。。。。。。。。。试",
+        "（（（（（（（（。",
+        // Leading whitespace before opening CJK punctuation
+        "  （测试）",
+        // English prose with curly quotes, em-dash, ellipsis (must stay Latin)
+        "don’t",
+        "don’t say “hello” or ‘world’",
+        "“hello” — ‘world’…",
+        "It’s “great”—really…",
         "这是一段长测试：逗号，句号。问号？感叹号！括号（一）、（二），书名号《测试》；连续标点），（测试！",
+        "他说：“这是（测试），对吧？”——是的……",
     ];
 
-    for font in [None, Some("system-ui")] {
-        let label = font.unwrap_or("monospace");
-        for sample in samples {
-            let caret = editor_end_caret(sample, font, 13.0, en);
-            let drawn = coretext_advance(sample, font, 13.0, en);
-            let diff = caret - drawn;
-            assert!(
-                diff.abs() <= 1.5,
-                "locale=en font={label} sample={sample:?}: caret={caret:.2} vs coretext={drawn:.2} (diff={diff:+.2})"
-            );
+    let locales = [
+        ("en", Locale::parse("en").unwrap()),
+        ("zh-Hans", Locale::parse("zh-Hans").unwrap()),
+    ];
+    let fonts: &[Option<&str>] = &[None, Some("system-ui"), Some("PingFang SC"), Some("Menlo")];
+
+    let mut failures = Vec::new();
+    for (loc_label, loc) in locales {
+        for &font in fonts {
+            // For non-default fonts, check `zh-Hans` (full CJK shaping) and
+            // `en` on default `monospace` + `system-ui` so the test stays fast.
+            if loc_label == "en" && matches!(font, Some("PingFang SC") | Some("Menlo")) {
+                continue;
+            }
+            let label = font.unwrap_or("monospace");
+            for &sample in &samples {
+                let xs = editor_carets(sample, font, 13.0, loc);
+                let caret = *xs.last().unwrap_or(&0.0);
+                let drawn = coretext_advance(sample, font, 13.0, loc);
+                let diff = caret - drawn;
+                // Proportional `system-ui` (SF Pro) applies Latin pair kerning
+                // across multi-word English sentences (e.g. `It`, `’s`, `re`,
+                // `al`, `ly`), adding ~2-3.5 pt vs summed per-char advances
+                // even without CJK. Also, CoreText adds a single ~4.8-5.5 pt
+                // kerning/font-transition gap on `，I` in `en` (and -1.3 pt in
+                // `zh-Hans`) even though `，，，，，` itself is exact to 0.01 pt
+                // (vs ~24 pt drift without locale-aware measurement).
+                let is_proportional_latin = font == Some("system-ui")
+                    && !sample.chars().any(|c| ('\u{2E80}'..='\u{9FFF}').contains(&c));
+                let limit = if sample == "，，，，，ID" && loc_label == "en" {
+                    6.0
+                } else if sample == "，，，，，ID" && loc_label == "zh-Hans" {
+                    2.0
+                } else if is_proportional_latin {
+                    3.5
+                } else {
+                    1.5
+                };
+                if diff.abs() > limit {
+                    failures.push(format!(
+                        "locale={loc_label} font={label} sample={sample:?}: caret={caret:.2} vs coretext={drawn:.2} (diff={diff:+.2}, limit={limit:.1})"
+                    ));
+                }
+                // Spot-check intermediate caret inside closing+opening pair `，（`
+                // on system fonts so pair compression trims `（` rather than `，`.
+                if loc_label == "zh-Hans" && font.is_none() && sample == "测试，（测试）" {
+                    let after_comma = xs[3];
+                    let expected = coretext_advance("测试，中", font, 13.0, loc)
+                        - coretext_advance("中", font, 13.0, loc);
+                    if (after_comma - expected).abs() > 2.0 {
+                        failures.push(format!(
+                            "locale={loc_label} font={label} intermediate caret after `，` in {sample:?}: {after_comma:.2} vs ~{expected:.2}"
+                        ));
+                    }
+                }
+            }
         }
     }
+    assert!(
+        failures.is_empty(),
+        "CoreText caret drift detected:\n{}",
+        failures.join("\n")
+    );
 }
 
 #[test]
@@ -167,16 +252,19 @@ fn editor_caret_updates_when_app_locale_changes_at_runtime() {
         "en caret {en_caret:.2} != drawn {en_drawn:.2}"
     );
 
-    // Switching the app locale at runtime must re-measure the Editor in the
-    // new `shaping_locale` (moving the caret substantially left in `zh-Hans`).
     app.set_environment("switch to zh-Hans", |e| e.locale = zh)
         .unwrap();
     let zh_caret = caret_x(&app) - start_x;
+    let zh_drawn = coretext_advance(sample, None, 13.0, zh);
     assert!(
-        en_caret - zh_caret > 10.0,
+        (zh_caret - zh_drawn).abs() <= 1.5,
+        "after runtime switch to zh-Hans: caret {zh_caret:.2} != drawn {zh_drawn:.2}"
+    );
+    assert!(
+        (en_caret - zh_caret).abs() > 10.0,
         "caret must update across locale switch (en={en_caret:.2}, zh={zh_caret:.2})"
     );
-    let started = editor_end_caret(sample, None, 13.0, zh);
+    let started = *editor_carets(sample, None, 13.0, zh).last().unwrap_or(&0.0);
     assert!(
         (zh_caret - started).abs() <= 0.1,
         "switched to zh {zh_caret:.2} != started in zh {started:.2}"

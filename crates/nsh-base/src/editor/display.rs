@@ -92,7 +92,7 @@ pub(crate) struct PlacedBlock {
 
 /// One display row: a line, or the part of a soft-wrapped line one row
 /// shows, or a fold's first line.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct Row {
     /// The line the row shows (a fold's row: the fold's first line).
     pub(crate) line: usize,
@@ -101,10 +101,27 @@ pub(crate) struct Row {
     /// Whether the row starts its line (false for a wrapped line's
     /// continuation rows).
     pub(crate) first: bool,
+    /// Whether this row needs contextual CJK punctuation spacing (`Some(true)`
+    /// / `Some(false)` when determined during wrapping, or `None` when
+    /// unwrapped/folded). Uses 1 byte of existing alignment padding and is a
+    /// cache hint excluded from `PartialEq`.
+    cjk_punct: Option<bool>,
     /// Where the row's text starts: a continuation row starts at its
     /// line's indentation, other rows at zero.
     pub(crate) indent: Points,
 }
+
+impl PartialEq for Row {
+    fn eq(&self, other: &Self) -> bool {
+        self.line == other.line
+            && self.range == other.range
+            && self.first == other.first
+            && self.indent == other.indent
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Row>() == 32);
 
 /// Texts of more rows than this measure their rows' widths as the rows
 /// show ([`DisplayMap::measure_rows`]), never all at once: measuring every
@@ -138,6 +155,33 @@ struct LongRow {
     starts: Vec<(usize, f32)>,
 }
 
+/// Maximum number of rows held in [`DisplayMap::cjk_row_cache`]. Bounded so
+/// interactive views and multi-row queries stay cached while long documents
+/// pay 0 heap bytes during wrapping and editing.
+const CJK_ROW_CACHE_CAP: usize = 1024;
+
+/// Sparse per-row contextual CJK width adjustments `(rel_byte_offset, delta)`
+/// for units starting before `upto`, where the row is `x` wide: a query walks
+/// no further than it asks, and a later query further right walks again.
+struct RowCjkDeltas {
+    deltas: Box<[(u16, f32)]>,
+    upto: usize,
+    x: f32,
+}
+
+/// Outcome of hit-testing a row: `Ok(buffer_offset)` if `target` landed on a
+/// unit, or `Err(last_unit_rel_offset)` if `target` is past the row's end.
+type RowHit = Result<usize, Option<usize>>;
+
+/// Small on-demand cache of per-row contextual CJK width deltas
+/// `(rel_byte_offset, delta)` populated on first `offset_at` / `x_in_row`
+/// query for a row with `cjk_punct != Some(false)`. Empty (0 heap bytes) until
+/// queried, and cleared whenever rows, fonts, or wrap width change.
+#[derive(Default)]
+struct CjkRowCache {
+    entries: FxHashMap<usize, RowCjkDeltas>,
+}
+
 /// The text laid out in display rows.
 pub(crate) struct DisplayMap {
     fonts: Fonts,
@@ -159,6 +203,9 @@ pub(crate) struct DisplayMap {
     line_rows: Vec<usize>,
     /// Each row's width, indent included; NaN until measured.
     widths: RefCell<Vec<f32>>,
+    /// Small on-demand cache of per-row contextual CJK width deltas populated
+    /// lazily by `offset_at` / `x_in_row` and cleared when rows or fonts change.
+    cjk_row_cache: RefCell<CjkRowCache>,
     /// The widest row, until the rows change.
     widest: Cell<Option<f32>>,
     /// The text the rows were laid out from, for measuring rows lazily (a
@@ -202,10 +249,12 @@ impl DisplayMap {
                 line: 0,
                 range: 0..0,
                 first: true,
+                cjk_punct: Some(false),
                 indent: Points::ZERO,
             }],
             line_rows: vec![0],
             widths: RefCell::new(vec![0.0]),
+            cjk_row_cache: RefCell::default(),
             widest: Cell::new(Some(0.0)),
             rope: Rope::new(),
             long_row: RefCell::default(),
@@ -231,6 +280,7 @@ impl DisplayMap {
     pub(crate) fn set_measure(&mut self, measure: Rc<dyn Fn(&str) -> Points>) {
         let tab_size = self.fonts.base.tab_size;
         self.fonts.base = Metrics::new(measure, tab_size);
+        self.cjk_row_cache.get_mut().entries.clear();
         self.dirty = true;
     }
 
@@ -244,6 +294,7 @@ impl DisplayMap {
             } = &face.metrics;
             face.metrics = Metrics::new(measure.clone(), *tab_size);
         }
+        self.cjk_row_cache.get_mut().entries.clear();
         self.dirty = true;
     }
 
@@ -629,6 +680,7 @@ impl DisplayMap {
         laid.widths.shrink_to_fit();
         self.rows = laid.rows;
         *self.widths.get_mut() = laid.widths;
+        self.cjk_row_cache.get_mut().entries.clear();
         self.line_rows = laid.line_rows;
         self.widest.set(None);
         self.long_row.get_mut().starts.clear();
@@ -738,6 +790,65 @@ impl DisplayMap {
         self.update_tops(r0, r1 - r0, new_rows);
     }
 
+    /// Returns whether `row` (`drawn` range) is eligible for the on-demand CJK
+    /// delta cache (no font runs, no replaced ranges, <= 64 KB, `chws` active,
+    /// and `mid == width`).
+    #[inline]
+    fn can_cache_cjk_row(&self, drawn: &Range<usize>) -> bool {
+        self.fonts.runs.is_empty()
+            && self.fonts.replaced.is_empty()
+            && drawn.len() <= u16::MAX as usize
+            && self.fonts.has_cjk_chws()
+            && !self.fonts.base.cjk_table().isolated_differs.get()
+    }
+
+    /// The unit of row `index` (drawn as `text`) at `target`, by its cached
+    /// widths, which it computes up to `target` on a miss; `None` when the
+    /// row is not eligible for the cache (e.g. contains a tab, font runs, or
+    /// replaced ranges).
+    fn cached_cjk_hit(
+        &self,
+        index: usize,
+        drawn: &Range<usize>,
+        text: &str,
+        row_start: usize,
+        target: f32,
+    ) -> Option<RowHit> {
+        if !self.can_cache_cjk_row(drawn) {
+            return None;
+        }
+        let base = &self.fonts.base;
+        if let Some(known) = self.cjk_row_cache.borrow().entries.get(&index)
+            && (known.upto == text.len() || target < known.x)
+        {
+            let hit = base.hit_in_row_with_deltas(
+                &text[..known.upto],
+                row_start,
+                target,
+                self.cells,
+                &known.deltas,
+            );
+            if hit.is_ok() || known.upto == text.len() {
+                return Some(hit);
+            }
+        }
+        let (deltas, hit) =
+            base.compute_row_cjk_deltas_and_hit(text, row_start, target, self.cells)?;
+        if !base.cjk_table().isolated_differs.get() {
+            self.insert_cjk_row_cache(index, deltas);
+        }
+        Some(hit)
+    }
+
+    #[inline]
+    fn insert_cjk_row_cache(&self, row: usize, deltas: RowCjkDeltas) {
+        let mut cache = self.cjk_row_cache.borrow_mut();
+        if cache.entries.len() >= CJK_ROW_CACHE_CAP {
+            cache.entries.clear();
+        }
+        cache.entries.insert(row, deltas);
+    }
+
     /// Wraps a very long line again around an edit in it (`changes`): the
     /// rows laid out again, which take the place of the rows returned (some
     /// of the line's `rows`), and how far the text after them moved. The rows
@@ -843,6 +954,7 @@ impl DisplayMap {
         new_widths: Vec<f32>,
     ) {
         self.long_row.get_mut().starts.clear();
+        self.cjk_row_cache.get_mut().entries.clear();
         let new_rows = new_widths.len();
         let prev_widest = self.widest.get();
         let old_eager = old_rows <= EAGER_ROWS;
@@ -1205,52 +1317,121 @@ impl DisplayMap {
     pub(crate) fn row_text(&self, buffer: &Buffer, row: usize) -> RowText {
         let range = self.drawn(buffer, row);
         let source = slice_text(buffer.rope(), range.clone());
-        let mut text = String::with_capacity(source.len());
-        let mut swaps = Vec::new();
-        let mut labels = Vec::new();
-        let mut faced = self.fonts.from(range.start);
-        let mut x = 0.0;
-        let include_end = range.end == self.row(row).range.end && self.row_is_last_of_line(row);
-        for (at, unit, label) in units(&source, range.start, &self.fonts.replaced, include_end) {
-            let buffer_range = range.start + at..range.start + at + unit.len();
-            if let Some(label) = label {
-                if !buffer_range.is_empty() {
-                    let display = text.len();
-                    swaps.push(Swap {
-                        buffer: buffer_range.clone(),
-                        display: display..display,
-                    });
-                }
-                labels.push((buffer_range, label.item));
-                x += label.width;
-                continue;
-            }
-            let metrics = faced.at(buffer_range.start);
-            let width = metrics.advance(unit, x);
-            if unit == "\t" {
-                // Spaces in the tab's font: the row's text draws them.
-                let space = metrics.space();
-                let spaces = if space > 0.0 {
-                    (width / space).round().max(1.0) as usize
-                } else {
-                    metrics.tab_size.max(1) as usize
+        let row_info = self.row(row);
+        let include_end = range.end == row_info.range.end && self.row_is_last_of_line(row);
+        if !source.contains('\t') {
+            // Without tabs, `x` is never used: skip all width measurement.
+            let first = self.fonts.replaced.partition_point(|m| {
+                m.range.end < range.start || (m.range.end == range.start && !m.range.is_empty())
+            });
+            let has_replaced = self.fonts.replaced.get(first).is_some_and(|m| {
+                m.range.start < range.end
+                    || (include_end && m.range.start == range.end && m.range.is_empty())
+            });
+            if !has_replaced {
+                return RowText {
+                    text: source,
+                    range,
+                    swaps: Vec::new(),
+                    labels: Vec::new(),
                 };
-                let display = text.len();
-                text.extend(std::iter::repeat_n(' ', spaces));
-                swaps.push(Swap {
-                    buffer: buffer_range,
-                    display: display..text.len(),
-                });
-            } else {
-                text.push_str(unit);
             }
-            x += width;
+            let mut text = String::with_capacity(source.len());
+            let mut swaps = Vec::new();
+            let mut labels = Vec::new();
+            for (at, unit, label) in units(&source, range.start, &self.fonts.replaced, include_end)
+            {
+                let buffer_range = range.start + at..range.start + at + unit.len();
+                if let Some(label) = label {
+                    if !buffer_range.is_empty() {
+                        let display = text.len();
+                        swaps.push(Swap {
+                            buffer: buffer_range.clone(),
+                            display: display..display,
+                        });
+                    }
+                    labels.push((buffer_range, label.item));
+                } else {
+                    text.push_str(unit);
+                }
+            }
+            return RowText {
+                text,
+                range,
+                swaps,
+                labels,
+            };
         }
-        RowText {
-            text,
-            range,
-            swaps,
-            labels,
+        fn build_row_text<'a, W: WidthWalker<'a>>(
+            fonts: &'a Fonts,
+            source: &str,
+            range: Range<usize>,
+            include_end: bool,
+            mut walker: W,
+        ) -> RowText {
+            let mut text = String::with_capacity(source.len());
+            let mut swaps = Vec::new();
+            let mut labels = Vec::new();
+            let mut x = 0.0;
+            for (at, unit, label) in units(source, range.start, &fonts.replaced, include_end) {
+                let buffer_range = range.start + at..range.start + at + unit.len();
+                if let Some(label) = label {
+                    walker.break_run();
+                    if !buffer_range.is_empty() {
+                        let display = text.len();
+                        swaps.push(Swap {
+                            buffer: buffer_range.clone(),
+                            display: display..display,
+                        });
+                    }
+                    labels.push((buffer_range, label.item));
+                    x += label.width;
+                    continue;
+                }
+                let width = walker.advance(buffer_range.start, unit, x);
+                if unit == "\t" {
+                    // Spaces in the tab's font: the row's text draws them.
+                    let metrics = walker.metrics_at(buffer_range.start);
+                    let space = metrics.space();
+                    let spaces = if space > 0.0 {
+                        (width / space).round().max(1.0) as usize
+                    } else {
+                        metrics.tab_size.max(1) as usize
+                    };
+                    let display = text.len();
+                    text.extend(std::iter::repeat_n(' ', spaces));
+                    swaps.push(Swap {
+                        buffer: buffer_range,
+                        display: display..text.len(),
+                    });
+                } else {
+                    text.push_str(unit);
+                }
+                x += width;
+            }
+            RowText {
+                text,
+                range,
+                swaps,
+                labels,
+            }
+        }
+        if self.fonts.needs_cjk_spacing(row_info.cjk_punct, &source) {
+            build_row_text(
+                &self.fonts,
+                &source,
+                range.clone(),
+                include_end,
+                CjkFaced::new(&self.fonts, range.start, &source),
+            )
+        } else {
+            build_row_text(
+                &self.fonts,
+                &source,
+                range.clone(),
+                include_end,
+                self.fonts.from(range.start),
+            )
         }
     }
 
@@ -1299,23 +1480,74 @@ impl DisplayMap {
         let drawn = self.drawn(buffer, index);
         let text = slice_text(buffer.rope(), drawn.clone());
         let target = x.0 - row.indent.0;
-        let mut faced = self.fonts.from(row.range.start);
-        let mut cx = 0.0;
-        let mut last = None;
         let include_end = drawn.end == row.range.end && self.row_is_last_of_line(index);
         // A label is one unit: a press is before or after it.
-        for (at, unit, label) in units(&text, row.range.start, &self.fonts.replaced, include_end) {
-            let width = match label {
-                Some(label) => label.width,
-                None => faced.advance(row.range.start + at, unit, cx),
-            };
-            let edge = if self.cells { width } else { width / 2.0 };
-            if target < cx + edge {
-                return row.range.start + at;
+        fn hit_in_row<'a, W: WidthWalker<'a>>(
+            fonts: &'a Fonts,
+            text: &str,
+            row_start: usize,
+            include_end: bool,
+            target: f32,
+            cells: bool,
+            mut walker: W,
+        ) -> Result<usize, Option<usize>> {
+            let mut cx = 0.0;
+            let mut last = None;
+            for (at, unit, label) in units(text, row_start, &fonts.replaced, include_end) {
+                let width = match label {
+                    Some(label) => {
+                        walker.break_run();
+                        label.width
+                    }
+                    None => walker.advance(row_start + at, unit, cx),
+                };
+                let edge = if cells { width } else { width / 2.0 };
+                if target < cx + edge {
+                    return Ok(row_start + at);
+                }
+                cx += width;
+                last = Some(at);
             }
-            cx += width;
-            last = Some(at);
+            Err(last)
         }
+        let hit = if row.cjk_punct == Some(false) {
+            hit_in_row(
+                &self.fonts,
+                &text,
+                row.range.start,
+                include_end,
+                target,
+                self.cells,
+                self.fonts.from(row.range.start),
+            )
+        } else if let Some(hit) = self.cached_cjk_hit(index, &drawn, &text, row.range.start, target)
+        {
+            hit
+        } else if self.fonts.needs_cjk_spacing(row.cjk_punct, &text) {
+            hit_in_row(
+                &self.fonts,
+                &text,
+                row.range.start,
+                include_end,
+                target,
+                self.cells,
+                CjkFaced::new(&self.fonts, row.range.start, &text),
+            )
+        } else {
+            hit_in_row(
+                &self.fonts,
+                &text,
+                row.range.start,
+                include_end,
+                target,
+                self.cells,
+                self.fonts.from(row.range.start),
+            )
+        };
+        let last = match hit {
+            Ok(offset) => return offset,
+            Err(last) => last,
+        };
         // The end of a soft-wrapped row is where the next row starts: the
         // caret stays on this row before its last grapheme.
         let wraps = self
@@ -1472,12 +1704,104 @@ impl DisplayMap {
         let end = end.min(rope.len_bytes());
         let start = row.range.start.min(end);
         if end - start > LONG_ROW
-            && let Some(x) = self.x_in_long_row(rope, index, drawn, end)
+            && let Some(x) = self.x_in_long_row(rope, index, drawn.clone(), end)
         {
             return Points(row.indent.0 + x);
         }
-        let text = slice_text(rope, start..end);
-        Points(row.indent.0 + self.fonts.run_width(start, &text))
+        if row.cjk_punct != Some(false) && self.can_cache_cjk_row(&drawn) {
+            let prefix_len = end - start;
+            if let Some(known) = self.cjk_row_cache.borrow().entries.get(&index)
+                && prefix_len <= known.upto
+            {
+                let text = slice_text(rope, start..end);
+                let mut x = self.fonts.base.run_width_plain(&text);
+                for &(off, delta) in known.deltas.iter() {
+                    if (off as usize) < prefix_len {
+                        x += delta;
+                    } else {
+                        break;
+                    }
+                }
+                return Points(row.indent.0 + x.max(0.0));
+            }
+            // Slice only up to `end` plus minimal trailing context on long
+            // unwrapped rows so a miss near the start never copies the whole
+            // row.
+            let mut probe = slice_text(rope, start..end);
+            if end < drawn.end {
+                if drawn.end - end <= 64 {
+                    for chunk in rope.byte_slice(end..drawn.end).chunks() {
+                        probe.push_str(chunk);
+                    }
+                } else {
+                    let mut quotes = 0usize;
+                    let mut trailing = 0usize;
+                    for c in rope.byte_slice(end..drawn.end).chars() {
+                        if trailing == 0 && is_ambiguous_quote(c) {
+                            if quotes < 2 {
+                                probe.push(c);
+                                quotes += 1;
+                            }
+                        } else {
+                            probe.push(c);
+                            trailing += 1;
+                            if trailing == 2 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((deltas, x)) = self
+                .fonts
+                .base
+                .compute_row_cjk_deltas_and_x(&probe, prefix_len)
+            {
+                if !self.fonts.base.cjk_table().isolated_differs.get() {
+                    self.insert_cjk_row_cache(index, deltas);
+                }
+                return Points(row.indent.0 + x);
+            }
+        }
+        let mut text = slice_text(rope, start..end);
+        let prefix_len = text.len();
+        // If the prefix ends on a CJK punctuation mark or curly quote, include
+        // trailing context on the same row so pair compression and quote-run
+        // context match `offset_at` and `row_text`.
+        if row.cjk_punct != Some(false)
+            && end < drawn.end
+            && let Some(last) = text.chars().next_back()
+            && is_cjk_punctuation_or_quote(last)
+            && self.fonts.has_cjk_chws()
+        {
+            if is_cjk_punctuation(last) {
+                for c in rope.byte_slice(end..drawn.end).chars().take(2) {
+                    text.push(c);
+                }
+            } else {
+                // Push at most 2 quotes (for `next_cjk_punct` + combining mark),
+                // skip any remaining contiguous quotes without allocating, then
+                // push up to 2 trailing non-quote scalars so `quote_in_cjk_context`
+                // matches `offset_at` in O(1) memory even on `“` × 5000.
+                let mut quotes = 0usize;
+                let mut trailing = 0usize;
+                for c in rope.byte_slice(end..drawn.end).chars() {
+                    if trailing == 0 && is_ambiguous_quote(c) {
+                        if quotes < 2 {
+                            text.push(c);
+                            quotes += 1;
+                        }
+                    } else {
+                        text.push(c);
+                        trailing += 1;
+                        if trailing == 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Points(row.indent.0 + self.fonts.prefix_width(start, &text, prefix_len, row.cjk_punct))
     }
 
     /// The x of `offset` in row `row` (its indent left out), whose `drawn`
@@ -1496,16 +1820,44 @@ impl DisplayMap {
             long.row = row;
             long.starts.clear();
             let text = slice_text(rope, drawn.clone());
-            let mut faced = self.fonts.from(drawn.start);
-            let mut x = 0.0;
-            for (at, unit, label) in units(&text, drawn.start, &self.fonts.replaced, false) {
-                let at = drawn.start + at;
-                long.starts.push((at, x));
-                x += match label {
-                    Some(label) => label.width,
-                    None => faced.advance(at, unit, x),
-                };
+            fn fill_long_row<'a, W: WidthWalker<'a>>(
+                fonts: &'a Fonts,
+                text: &str,
+                drawn_start: usize,
+                starts: &mut Vec<(usize, f32)>,
+                mut walker: W,
+            ) -> f32 {
+                let mut x = 0.0;
+                for (at, unit, label) in units(text, drawn_start, &fonts.replaced, false) {
+                    let buf_at = drawn_start + at;
+                    starts.push((buf_at, x));
+                    x += match label {
+                        Some(label) => {
+                            walker.break_run();
+                            label.width
+                        }
+                        None => walker.advance(buf_at, unit, x),
+                    };
+                }
+                x
             }
+            let x = if self.fonts.needs_cjk_spacing(self.rows[row].cjk_punct, &text) {
+                fill_long_row(
+                    &self.fonts,
+                    &text,
+                    drawn.start,
+                    &mut long.starts,
+                    CjkFaced::new(&self.fonts, drawn.start, &text),
+                )
+            } else {
+                fill_long_row(
+                    &self.fonts,
+                    &text,
+                    drawn.start,
+                    &mut long.starts,
+                    self.fonts.from(drawn.start),
+                )
+            };
             long.starts.push((drawn.end, x));
         }
         let starts = &long.starts;
@@ -1523,48 +1875,74 @@ impl DisplayMap {
         let info = self.row(row);
         let drawn = self.drawn(buffer, row);
         let text = slice_text(buffer.rope(), drawn.clone());
-        let mut out: Vec<Whitespace> = Vec::new();
-        let mut x = 0.0;
-        // The previous grapheme was a space: a space extends its run.
-        let mut after_space = false;
-        let mut faced = self.fonts.from(info.range.start);
         let include_end = drawn.end == info.range.end && self.row_is_last_of_line(row);
-        for (at, unit, label) in units(&text, info.range.start, &self.fonts.replaced, include_end) {
-            if let Some(label) = label {
-                after_space = false;
-                x += label.width;
-                continue;
-            }
-            let grapheme = unit;
-            let start = info.range.start + at;
-            let width = faced.advance(start, grapheme, x);
-            match grapheme {
-                " " => match out.last_mut() {
-                    Some(run) if after_space => {
-                        run.width = Points(run.width.0 + width);
-                        run.count += 1;
-                    }
-                    _ => out.push(Whitespace {
+        fn collect_whitespace<'a, W: WidthWalker<'a>>(
+            fonts: &'a Fonts,
+            text: &str,
+            info: &Row,
+            include_end: bool,
+            mut walker: W,
+        ) -> Vec<Whitespace> {
+            let mut out: Vec<Whitespace> = Vec::new();
+            let mut x = 0.0;
+            // The previous grapheme was a space: a space extends its run.
+            let mut after_space = false;
+            for (at, unit, label) in
+                units(text, info.range.start, &fonts.replaced, include_end)
+            {
+                if let Some(label) = label {
+                    walker.break_run();
+                    after_space = false;
+                    x += label.width;
+                    continue;
+                }
+                let start = info.range.start + at;
+                let width = walker.advance(start, unit, x);
+                match unit {
+                    " " => match out.last_mut() {
+                        Some(run) if after_space => {
+                            run.width = Points(run.width.0 + width);
+                            run.count += 1;
+                        }
+                        _ => out.push(Whitespace {
+                            start,
+                            x: Points(info.indent.0 + x),
+                            width: Points(width),
+                            count: 1,
+                            tab: false,
+                        }),
+                    },
+                    "\t" => out.push(Whitespace {
                         start,
                         x: Points(info.indent.0 + x),
                         width: Points(width),
                         count: 1,
-                        tab: false,
+                        tab: true,
                     }),
-                },
-                "\t" => out.push(Whitespace {
-                    start,
-                    x: Points(info.indent.0 + x),
-                    width: Points(width),
-                    count: 1,
-                    tab: true,
-                }),
-                _ => {}
+                    _ => {}
+                }
+                after_space = unit == " ";
+                x += width;
             }
-            after_space = grapheme == " ";
-            x += width;
+            out
         }
-        out
+        if self.fonts.needs_cjk_spacing(info.cjk_punct, &text) {
+            collect_whitespace(
+                &self.fonts,
+                &text,
+                info,
+                include_end,
+                CjkFaced::new(&self.fonts, info.range.start, &text),
+            )
+        } else {
+            collect_whitespace(
+                &self.fonts,
+                &text,
+                info,
+                include_end,
+                self.fonts.from(info.range.start),
+            )
+        }
     }
 }
 
@@ -1718,6 +2096,7 @@ fn layout_lines(
                 line,
                 range,
                 first: true,
+                cjk_punct: None,
                 indent: Points::ZERO,
             });
             out.widths.push(f32::NAN);
@@ -1737,6 +2116,7 @@ fn layout_lines(
                     line,
                     range,
                     first: true,
+                    cjk_punct: None,
                     indent: Points::ZERO,
                 });
                 out.widths.push(f32::NAN);
@@ -1930,17 +2310,20 @@ fn wrap_line(
     out: &mut Laid,
 ) {
     if text.is_ascii() {
-        wrap::<true>(fonts, width, line, start, text, from, stop, out);
+        wrap::<true, false>(fonts, width, line, start, text, from, stop, out);
+    } else if fonts.should_wrap_cjk(&text[from..]) {
+        wrap::<false, true>(fonts, width, line, start, text, from, stop, out);
     } else {
-        wrap::<false>(fonts, width, line, start, text, from, stop, out);
+        wrap::<false, false>(fonts, width, line, start, text, from, stop, out);
     }
 }
 
-/// [`wrap_line`] for an ASCII line (`ASCII`) or another: a copy each, so
-/// the loop over an ASCII line's graphemes carries nothing of the search
-/// other lines need.
+/// [`wrap_line`] for an ASCII line (`ASCII`), a non-ASCII line without CJK
+/// punctuation (`!ASCII && !CJK`), or one with CJK punctuation (`CJK`): each
+/// copy is specialized so lines without CJK punctuation run the exact fast
+/// loop with no contextual-spacing overhead.
 #[allow(clippy::too_many_arguments)]
-fn wrap<const ASCII: bool>(
+fn wrap<const ASCII: bool, const CJK: bool>(
     fonts: &Fonts,
     width: Points,
     line: usize,
@@ -1954,15 +2337,21 @@ fn wrap<const ASCII: bool>(
     let lead = leading_blanks(text);
     let lead_width = fonts.run_width(start, &text[..lead]);
     let mut faced = fonts.from(start + from);
+    let mut cjk_faced = if CJK {
+        Some(CjkFaced::new(fonts, start + from, &text[from..]))
+    } else {
+        None
+    };
     let indent = if lead_width > width / 2.0 {
         0.0
     } else {
         lead_width
     };
-    let mut push = |range: Range<usize>, row_indent: f32, row_width: f32| {
+    let mut push = |range: Range<usize>, row_indent: f32, row_width: f32, row_cjk: bool| {
         out.rows.push(Row {
             line,
             first: range.start == 0,
+            cjk_punct: Some(row_cjk),
             range: start + range.start..start + range.end,
             indent: Points(row_indent),
         });
@@ -1988,8 +2377,20 @@ fn wrap<const ASCII: bool>(
         }
         // Asked of a unit past the edge, and of each in an ASCII line.
         let blank = || label.is_none() && unit.chars().all(char::is_whitespace);
-        let advance = match label {
-            Some(label) => label.width,
+        let mut advance = match label {
+            Some(label) => {
+                if CJK {
+                    cjk_faced
+                        .as_mut()
+                        .expect("CJK wrap constructs CjkFaced")
+                        .break_run();
+                }
+                label.width
+            }
+            None if CJK && may_be_cjk_punct(unit) => cjk_faced
+                .as_mut()
+                .expect("CJK wrap constructs CjkFaced")
+                .advance_wrap(start + at, unit, x),
             None => faced.advance(start + at, unit, x),
         };
         // `at < text.len()` keeps end-of-line empty-range labels on the last
@@ -1999,20 +2400,91 @@ fn wrap<const ASCII: bool>(
             let found = if ascii {
                 break_at.filter(|&(offset, _)| offset > row_start)
             } else {
-                overflow_break(fonts, start, text, row_start, lead, at, at_start_x)
+                overflow_break::<CJK>(fonts, start, text, row_start, lead, at, at_start_x)
             };
             let (end, end_x) = found.unwrap_or((at, at_start_x));
-            push(row_start..end, row_indent, end_x);
-            if stop(end) {
-                return;
-            }
-            // The new row starts at `end`: what lies before `at` moves
-            // along, and a tab among it advances from the new start.
             let moved = &text[end..at];
-            let moved_x = if moved.contains('\t') {
-                moved_width(fonts, start + end, moved)
+            let moved_x = if CJK {
+                let end_cjk_punct = text[row_start..end]
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_cjk_punctuation_or_quote);
+                let start_cjk_punct = text[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_cjk_punctuation_or_quote);
+                // When `found` is `Some` and `end_cjk_punct` is true,
+                // `x_before::<true>` already adjusted `end_x` for the new row end.
+                let pushed_x = if end_cjk_punct && found.is_none() {
+                    x_before::<true>(fonts, start, text, row_start, at, at, at_start_x)
+                } else {
+                    end_x
+                };
+                let cf = cjk_faced.as_mut().expect("CJK wrap constructs CjkFaced");
+                let prev_adjusted = cf.adjusted;
+                push(row_start..end, row_indent, pushed_x, prev_adjusted || end_cjk_punct);
+                if stop(end) {
+                    return;
+                }
+                let unit_is_cjk_punct = label.is_none() && is_cjk_punct_grapheme(unit);
+                let moved_ends_cjk = moved
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_cjk_punctuation_or_quote);
+                if moved.is_empty() && !unit_is_cjk_punct {
+                    // Common case: row broke right before a non-mark `unit`
+                    // (e.g. Han or ASCII). Its advance is unchanged; only
+                    // reset row-local state in O(1).
+                    cf.reset_row(start + end, &text[end..]);
+                    if label.is_some() || x > at_start_x || !blank() {
+                        cf.seen_non_blank = true;
+                    }
+                    0.0
+                } else if end_cjk_punct || start_cjk_punct || moved_ends_cjk || unit_is_cjk_punct {
+                    cf.reset_row(start + end, &text[end..]);
+                    let mut mx = 0.0;
+                    for (rel, u, lbl) in units(moved, start + end, &fonts.replaced, false) {
+                        mx += match lbl {
+                            Some(l) => {
+                                cf.break_run();
+                                l.width
+                            }
+                            None => cf.advance_wrap(start + end + rel, u, mx),
+                        };
+                    }
+                    if x > at_start_x {
+                        // An empty-range inline label at `at` already moved to
+                        // this row before `unit`, so `unit` is not at row start.
+                        cf.break_run();
+                    }
+                    if label.is_none() {
+                        advance = cf.advance_wrap(start + at, unit, mx + (x - at_start_x));
+                    } else {
+                        cf.break_run();
+                    }
+                    mx
+                } else {
+                    cf.base = start + end;
+                    cf.text = &text[end..];
+                    cf.adjusted = prev_adjusted;
+                    if moved.contains('\t') {
+                        moved_width(fonts, start + end, moved)
+                    } else {
+                        at_start_x - end_x
+                    }
+                }
             } else {
-                at_start_x - end_x
+                push(row_start..end, row_indent, end_x, false);
+                if stop(end) {
+                    return;
+                }
+                // The new row starts at `end`: what lies before `at` moves
+                // along, and a tab among it advances from the new start.
+                if moved.contains('\t') {
+                    moved_width(fonts, start + end, moved)
+                } else {
+                    at_start_x - end_x
+                }
             };
             // Empty-range labels already accumulated at `at` move with `at`.
             x = moved_x + (x - at_start_x);
@@ -2028,7 +2500,8 @@ fn wrap<const ASCII: bool>(
             break_at = Some((at + unit.len(), x));
         }
     }
-    push(row_start..text.len(), row_indent, x);
+    let final_cjk = cjk_faced.as_ref().is_some_and(|cf| cf.adjusted);
+    push(row_start..text.len(), row_indent, x, final_cjk);
 }
 
 /// The width of `text` (at byte `start` of the text) moved to a new row
@@ -2044,7 +2517,7 @@ fn moved_width(fonts: &Fonts, start: usize, text: &str) -> f32 {
 /// [`wrap_line`]'s loop: it runs once per row, the loop once per grapheme.
 #[cold]
 #[inline(never)]
-fn overflow_break(
+fn overflow_break<const CJK: bool>(
     fonts: &Fonts,
     start: usize,
     text: &str,
@@ -2056,7 +2529,7 @@ fn overflow_break(
     last_break(text, start, &fonts.replaced, row_start, lead, at).map(|offset| {
         (
             offset,
-            x_before(fonts, start, text, row_start, offset, at, x),
+            x_before::<CJK>(fonts, start, text, row_start, offset, at, x),
         )
     })
 }
@@ -2270,7 +2743,7 @@ fn breaks_after_label(text: &str, label: Range<usize>) -> bool {
 /// back from `x` by the units between, each in its font (a label as wide
 /// as it is), or, as a tab's advance depends on where it starts, along the
 /// row.
-fn x_before(
+fn x_before<const CJK: bool>(
     fonts: &Fonts,
     start: usize,
     text: &str,
@@ -2283,6 +2756,54 @@ fn x_before(
     if between.contains('\t') {
         return fonts.run_width(start + row_start, &text[row_start..offset]);
     }
+    if CJK {
+        let last_before = text[row_start..offset].chars().next_back();
+        let last_before_mark = last_before.filter(|&c| is_cjk_punctuation_or_quote(c));
+        let between_has_mark = !between.is_ascii()
+            && between
+                .as_bytes()
+                .iter()
+                .any(|&b| b == 0xE2 || b == 0xE3 || b == 0xEF);
+        if !between_has_mark && last_before_mark.is_none() {
+            // Fast path: no CJK marks in `between` or at `offset`.
+        } else if fonts.runs.is_empty()
+            && fonts.replaced.is_empty()
+            && !last_before_mark.is_some_and(is_ambiguous_quote)
+            && !between.chars().any(is_ambiguous_quote)
+            && !text[row_start..offset]
+                .bytes()
+                .all(|b| b == b' ' || b == b'\t')
+        {
+            // O(|between|) backward adjustment matching `CjkFaced::advance_wrap`
+            // (zero-lookahead: each adjacent pair delta was subtracted on the
+            // second mark). Subtract `between` and apply `edge_end` to
+            // `last_before`.
+            let table = fonts.base.cjk_table();
+            let mut adj = x;
+            let mut prev = last_before_mark.and_then(cjk_punct_index);
+            for (_, unit) in graphemes(between) {
+                if let Some(idx) = cjk_punct_grapheme_index(unit) {
+                    let mut w = fonts.base.cjk_mid_width_idx(table, idx);
+                    if let Some(ip) = prev {
+                        w -= fonts.base.cjk_pair_delta_idx(table, ip, idx);
+                    }
+                    adj -= w.max(0.0);
+                    prev = Some(idx);
+                } else {
+                    adj -= fonts.base.width(unit);
+                    prev = None;
+                }
+            }
+            if let Some(c) = last_before_mark
+                && let Some(idx) = cjk_punct_index(c)
+            {
+                adj -= fonts.base.cjk_edge_trim_idx(table, idx).1;
+            }
+            return adj.max(0.0);
+        } else {
+            return fonts.run_width(start + row_start, &text[row_start..offset]);
+        }
+    }
     let mut faced = fonts.from(start + offset);
     x - units(between, start + offset, &fonts.replaced, false)
         .map(|(i, unit, label)| match label {
@@ -2290,6 +2811,365 @@ fn x_before(
             None => faced.at(start + offset + i).width(unit),
         })
         .sum::<f32>()
+}
+
+/// Whether `c` is an unambiguous CJK punctuation mark whose advance can
+/// change next to another CJK punctuation mark or at a line edge under
+/// contextual half-width spacing (`chws` / `halt`).
+pub(crate) fn is_cjk_punctuation(c: char) -> bool {
+    matches!(
+        c,
+        '—' | '…'
+            | '\u{3001}'..='\u{303F}'
+            | '\u{FE10}'..='\u{FE1F}'
+            | '\u{FE30}'..='\u{FE4F}'
+            | '\u{FF01}'..='\u{FF0F}'
+            | '\u{FF1A}'..='\u{FF20}'
+            | '\u{FF3B}'..='\u{FF40}'
+            | '\u{FF5B}'..='\u{FF65}'
+    )
+}
+
+/// Curly quotes that are Latin in English prose (`don’t`, `“hello”`) but use
+/// CJK contextual spacing when adjacent to CJK characters (`“你好”`, `：“`).
+fn is_ambiguous_quote(c: char) -> bool {
+    matches!(c, '‘' | '’' | '“' | '”')
+}
+
+/// Whether `c` is either unambiguous CJK punctuation or a curly quote that
+/// participates in CJK punctuation runs when in CJK context.
+pub(crate) fn is_cjk_punctuation_or_quote(c: char) -> bool {
+    is_cjk_punctuation(c) || is_ambiguous_quote(c)
+}
+
+/// Whether `c` is a CJK script character (Han, Kana, Hangul, or full-width
+/// form, excluding punctuation already checked by [`is_cjk_punctuation`]).
+#[inline]
+fn is_cjk_script_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2E80}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FE10}'..='\u{FE6F}'
+            | '\u{FF00}'..='\u{FFEF}'
+            | '\u{20000}'..='\u{3FFFF}'
+    )
+}
+
+/// Whether `c` establishes CJK script context for an adjacent curly quote
+/// (Han ideographs, Kana, Hangul, full-width forms, or CJK punctuation).
+#[inline]
+fn is_cjk_context_char(c: char) -> bool {
+    is_cjk_punctuation(c) || is_cjk_script_char(c)
+}
+
+#[cfg(test)]
+fn is_opening_cjk_punctuation(c: char) -> bool {
+    cjk_punct_index(c).is_some_and(|i| IS_OPENING[i as usize])
+}
+
+/// Fast per-line check: whether `text` contains any CJK punctuation (or a
+/// curly quote together with CJK characters) that needs contextual spacing.
+/// Scans UTF-8 byte triples in 64-byte chunks without per-character branching
+/// so pure Han/Latin vectorizes while long lines with marks (e.g. a 60k line
+/// during `rewrap`) exit in the first chunk.
+#[inline]
+fn has_cjk_punctuation(text: &str) -> bool {
+    let b = text.as_bytes();
+    if b.len() < 3 || text.is_ascii() {
+        return false;
+    }
+    let (mut quote, mut cjk) = (0u8, 0u8);
+    let mut i = 0;
+    while i + 2 < b.len() {
+        let end = (i + 64).min(b.len() - 2);
+        let mut mark = 0u8;
+        for ((&x, &y), &z) in b[i..end]
+            .iter()
+            .zip(&b[i + 1..end + 1])
+            .zip(&b[i + 2..end + 2])
+        {
+            let e2 = (x == 0xE2) & (y == 0x80);
+            // U+FE10.. and U+FF01.. (0xEF), U+3001..=U+303F (0xE3 0x80), and
+            // em-dash U+2014 / ellipsis U+2026 (0xE2 0x80 0x94|0xA6).
+            mark |= u8::from(
+                (x == 0xEF) | ((x == 0xE3) & (y == 0x80)) | (e2 & ((z == 0x94) | (z == 0xA6))),
+            );
+            quote |= u8::from(e2 & (z.wrapping_sub(0x98) <= 5));
+            cjk |= u8::from(x >= 0xE2 && !(x == 0xE2 && y < 0xBA));
+        }
+        if mark != 0 || (quote != 0 && cjk != 0) {
+            return find_cjk_punctuation(text);
+        }
+        i = end;
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+fn find_cjk_punctuation(text: &str) -> bool {
+    let mut has_quote = false;
+    let mut has_cjk_ctx = false;
+    for c in text.chars() {
+        if c < '\u{2014}' {
+            continue;
+        }
+        if is_cjk_punctuation(c) {
+            return true;
+        }
+        if is_ambiguous_quote(c) {
+            has_quote = true;
+        } else if !has_cjk_ctx && is_cjk_script_char(c) {
+            has_cjk_ctx = true;
+        }
+        if has_quote && has_cjk_ctx {
+            return true;
+        }
+    }
+    false
+}
+
+/// Number of scalars matched by [`is_cjk_punctuation_or_quote`].
+const CJK_PUNCT_COUNT: usize = 156;
+
+/// Sentinel for `prev_idx` when no adjacent CJK punctuation precedes the
+/// current grapheme.
+const NO_PUNCT: u8 = u8::MAX;
+
+/// Compact `0..CJK_PUNCT_COUNT` index for any CJK punctuation or curly quote,
+/// enabling direct array lookup in [`CjkTable`] instead of hashing.
+#[inline]
+const fn cjk_punct_index_u32(u: u32) -> Option<u8> {
+    if u < 0x2014 {
+        return None;
+    }
+    Some(match u {
+        0x2014 => 0,
+        0x2018 => 1,
+        0x2019 => 2,
+        0x201C => 3,
+        0x201D => 4,
+        0x2026 => 5,
+        0x3001..=0x303F => (6 + (u - 0x3001)) as u8,
+        0xFE10..=0xFE1F => (69 + (u - 0xFE10)) as u8,
+        0xFE30..=0xFE4F => (85 + (u - 0xFE30)) as u8,
+        0xFF01..=0xFF0F => (117 + (u - 0xFF01)) as u8,
+        0xFF1A..=0xFF20 => (132 + (u - 0xFF1A)) as u8,
+        0xFF3B..=0xFF40 => (139 + (u - 0xFF3B)) as u8,
+        0xFF5B..=0xFF65 => (145 + (u - 0xFF5B)) as u8,
+        _ => return None,
+    })
+}
+
+#[inline]
+fn cjk_punct_index(c: char) -> Option<u8> {
+    cjk_punct_index_u32(c as u32)
+}
+
+/// Direct 3-byte UTF-8 decode into `0..CJK_PUNCT_COUNT` without `str::chars`.
+#[inline]
+fn cjk_punct_index_3bytes(b0: u8, b1: u8, b2: u8) -> Option<u8> {
+    let u = (((b0 & 0x0F) as u32) << 12) | (((b1 & 0x3F) as u32) << 6) | ((b2 & 0x3F) as u32);
+    cjk_punct_index_u32(u)
+}
+
+#[inline]
+fn cjk_punct_grapheme_index(grapheme: &str) -> Option<u8> {
+    let b = grapheme.as_bytes();
+    if b.len() != 3 || (b[0] != 0xE2 && b[0] != 0xE3 && b[0] != 0xEF) {
+        return None;
+    }
+    cjk_punct_index_3bytes(b[0], b[1], b[2])
+}
+
+/// Whether `grapheme` can be a CJK mark or curly quote by its UTF-8 bytes:
+/// ASCII, accented Latin, Han, Kana, and Hangul skip `advance_wrap` directly.
+#[inline(always)]
+fn may_be_cjk_punct(grapheme: &str) -> bool {
+    let b = grapheme.as_bytes();
+    b.len() == 3 && (b[0] == 0xEF || (b[1] == 0x80 && (b[0] == 0xE2 || b[0] == 0xE3)))
+}
+
+#[inline]
+fn is_cjk_punct_grapheme(grapheme: &str) -> bool {
+    cjk_punct_grapheme_index(grapheme).is_some()
+}
+
+/// Whether `idx` is one of the 4 ambiguous curly quotes (`‘’“”`, indices 1..=4).
+#[inline]
+const fn is_ambiguous_quote_idx(idx: u8) -> bool {
+    idx.wrapping_sub(1) < 4
+}
+
+/// Reverse lookup from compact `0..CJK_PUNCT_COUNT` index to `char` (used only
+/// on cold cache-miss paths).
+const CJK_PUNCT_CHARS: [char; CJK_PUNCT_COUNT] = {
+    let mut table = ['\0'; CJK_PUNCT_COUNT];
+    let mut u = 0x2014u32;
+    while u <= 0xFF65 {
+        if let Some(idx) = cjk_punct_index_u32(u)
+            && let Some(c) = char::from_u32(u)
+        {
+            table[idx as usize] = c;
+        }
+        u += 1;
+    }
+    table
+};
+
+/// Direct 1-byte lookup for whether a CJK punctuation/quote mark is an
+/// opening bracket/quote whose leading space (rather than trailing space) is
+/// trimmed when following another mark or at row start.
+const IS_OPENING: [bool; CJK_PUNCT_COUNT] = {
+    let mut table = [false; CJK_PUNCT_COUNT];
+    let mut i = 0;
+    while i < CJK_PUNCT_COUNT {
+        table[i] = matches!(
+            CJK_PUNCT_CHARS[i],
+            '‘' | '“'
+                | '（'
+                | '［'
+                | '｛'
+                | '｟'
+                | '〈'
+                | '《'
+                | '「'
+                | '『'
+                | '【'
+                | '〔'
+                | '〖'
+                | '〘'
+                | '〚'
+                | '〝'
+        );
+        i += 1;
+    }
+    table
+};
+
+/// O(1) amortized check for whether a curly quote at `text_offset` sits in
+/// CJK context: caches `(run_end_in_text, has_cjk)` so a long run of quotes
+/// (e.g. `“` × 5000 + `a中`) scans the run at most once.
+#[inline]
+fn quote_in_cjk_context(
+    text: &str,
+    text_offset: usize,
+    text_limit: usize,
+    prev_is_cjk_punct: bool,
+    next: Option<u8>,
+    cache: &mut Option<(usize, bool)>,
+) -> bool {
+    if prev_is_cjk_punct || next.is_some_and(|n| !is_ambiguous_quote_idx(n)) {
+        return true;
+    }
+    if let Some((end, has_cjk)) = *cache
+        && text_offset < end
+    {
+        return has_cjk;
+    }
+    let before_cjk = text[..text_offset]
+        .chars()
+        .next_back()
+        .is_some_and(is_cjk_context_char);
+    let tail = &text[text_offset..];
+    let mut rel_end = text_limit.saturating_sub(text_offset).min(tail.len());
+    let mut after_cjk = false;
+    for (rel, ch) in tail.char_indices() {
+        if text_offset + rel >= text_limit {
+            rel_end = rel;
+            break;
+        }
+        if !is_ambiguous_quote(ch) {
+            rel_end = rel;
+            after_cjk = is_cjk_context_char(ch);
+            break;
+        }
+    }
+    let has_cjk = before_cjk || after_cjk;
+    *cache = Some((text_offset + rel_end, has_cjk));
+    has_cjk
+}
+
+/// Compact index of the single bare CJK punctuation/quote char immediately
+/// starting at `after` within `text[..limit]`, or `None` if `after + 3 >
+/// limit`, the first byte cannot start a CJK mark, or the next grapheme is a
+/// multi-scalar cluster (e.g. `。🏻`). Returns `None` in 2 instructions when
+/// followed by Han or ASCII.
+#[inline]
+fn next_cjk_punct_idx(text: &str, after: usize, limit: usize) -> Option<u8> {
+    if after + 3 > limit {
+        return None;
+    }
+    let b = text.as_bytes();
+    let b0 = b[after];
+    if b0 != 0xE2 && b0 != 0xE3 && b0 != 0xEF {
+        return None;
+    }
+    let idx = cjk_punct_index_3bytes(b0, b[after + 1], b[after + 2])?;
+    let next_after = after + 3;
+    if next_after >= text.len() {
+        return Some(idx);
+    }
+    let nb = b[next_after];
+    // ASCII or Han/Hangul (0xE4..=0xED) never combine with a preceding CJK mark.
+    if nb < 0x80 || (0xE4..=0xED).contains(&nb) {
+        return Some(idx);
+    }
+    // Another bare CJK punctuation mark also starts a new grapheme.
+    if next_after + 3 <= text.len()
+        && (nb == 0xE2 || nb == 0xE3 || nb == 0xEF)
+        && cjk_punct_index_3bytes(nb, b[next_after + 1], b[next_after + 2]).is_some()
+    {
+        return Some(idx);
+    }
+    next_cjk_punct_idx_slow(text, after, limit, idx)
+}
+
+#[cold]
+#[inline(never)]
+fn next_cjk_punct_idx_slow(text: &str, after: usize, limit: usize, idx: u8) -> Option<u8> {
+    let (_, next) = graphemes(&text[after..]).next()?;
+    (next.len() == 3 && after + 3 <= limit).then_some(idx)
+}
+
+/// Direct-mapped pair cache size (512 × 8 B = 4 KB, lazily allocated inside
+/// `Box<CjkTable>` only for `chws`-enabled fonts). High 32 bits store
+/// `key + 1` (0 = empty), low 32 bits store `delta.to_bits()`.
+const CJK_PAIR_CACHE_LEN: usize = 512;
+
+/// Compact lazily-allocated table of CJK punctuation widths, line-edge trims,
+/// and adjacent pair deltas. Indexed directly by [`cjk_punct_index`] (`0..156`)
+/// so hot-path lookups avoid hashing and `RefCell` borrows.
+struct CjkTable {
+    /// Mid-line width in CJK context, NaN until measured.
+    mid: [Cell<f32>; CJK_PUNCT_COUNT],
+    /// Row-start half-width trim, NaN until measured.
+    edge_start: [Cell<f32>; CJK_PUNCT_COUNT],
+    /// Row-end half-width trim, NaN until measured.
+    edge_end: [Cell<f32>; CJK_PUNCT_COUNT],
+    /// Lock-free direct-mapped front cache for adjacent pair deltas.
+    pair_cache: [Cell<u64>; CJK_PAIR_CACHE_LEN],
+    /// Overflow map for pair deltas keyed by packed `((idx0 as u16) << 8) | idx1`.
+    pairs: RefCell<FxHashMap<u16, f32>>,
+    /// True if any unambiguous CJK mark's `mid` width differs from
+    /// `Metrics::width` (never true in production `controller::text_width`,
+    /// only in synthetic test measurers where single-char probes differ).
+    isolated_differs: Cell<bool>,
+}
+
+impl CjkTable {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            mid: std::array::from_fn(|_| Cell::new(f32::NAN)),
+            edge_start: std::array::from_fn(|_| Cell::new(f32::NAN)),
+            edge_end: std::array::from_fn(|_| Cell::new(f32::NAN)),
+            pair_cache: std::array::from_fn(|_| Cell::new(0)),
+            pairs: RefCell::default(),
+            isolated_differs: Cell::new(false),
+        })
+    }
 }
 
 /// Widths in the editor's font, measured once per char (or grapheme of
@@ -2302,6 +3182,12 @@ struct Metrics {
     ascii: [Cell<f32>; 128],
     chars: RefCell<FxHashMap<char, f32>>,
     clusters: RefCell<FxHashMap<Box<str>, f32>>,
+    /// Lazily probed flag for whether this font applies contextual CJK
+    /// punctuation spacing (`None` until first CJK punctuation is seen).
+    cjk_chws: Cell<Option<bool>>,
+    /// Lazily allocated compact table for CJK punctuation metrics (zero
+    /// allocation when a font never measures CJK punctuation).
+    cjk: std::cell::OnceCell<Box<CjkTable>>,
 }
 
 impl Metrics {
@@ -2312,7 +3198,62 @@ impl Metrics {
             ascii: std::array::from_fn(|_| Cell::new(f32::NAN)),
             chars: RefCell::default(),
             clusters: RefCell::default(),
+            cjk_chws: Cell::new(None),
+            cjk: std::cell::OnceCell::new(),
         }
+    }
+
+    /// Whether this font applies contextual half-width spacing (`chws` /
+    /// `halt`) or CJK quote widening. Probed once on first CJK punctuation;
+    /// fonts without it (e.g. Linux Pango) skip the contextual walker.
+    #[inline]
+    fn has_cjk_chws(&self) -> bool {
+        if let Some(has) = self.cjk_chws.get() {
+            return has;
+        }
+        self.probe_cjk_chws()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn probe_cjk_chws(&self) -> bool {
+        let table = self.cjk_table();
+        let i_comma = cjk_punct_index('，').expect("， is CJK punct");
+        let i_open = cjk_punct_index('（').expect("（ is CJK punct");
+        let i_quote = cjk_punct_index('“').expect("“ is curly quote");
+        let has = self.cjk_pair_delta_idx(table, i_comma, i_comma) > 0.5
+            || self.cjk_pair_delta_idx(table, i_open, i_open) > 0.5
+            || self.cjk_edge_trim_idx(table, i_open).0 > 1.0
+            || self.cjk_edge_trim_idx(table, i_comma).1 > 1.0
+            || (self.cjk_mid_width_idx(table, i_quote) - self.width("“")).abs() > 0.5;
+        self.cjk_chws.set(Some(has));
+        has
+    }
+
+    /// Measures `text` inside Han context (`中`) averaged over 64 copies so
+    /// engines that round `measure_advance` up to whole points (Pango, web)
+    /// introduce at most 1/64 pt error.
+    fn measure_cjk_repeated(&self, text: &str) -> f32 {
+        const COPIES: usize = 64;
+        let mut separated =
+            String::with_capacity(("中".len() + text.len()) * COPIES + "中".len());
+        for _ in 0..COPIES {
+            separated.push('中');
+            separated.push_str(text);
+        }
+        separated.push('中');
+        let separators = "中".repeat(COPIES + 1);
+        (((self.measure)(&separated).0 - (self.measure)(&separators).0) / COPIES as f32).max(0.0)
+    }
+
+    #[inline]
+    fn cjk_table(&self) -> &CjkTable {
+        self.cjk.get_or_init(CjkTable::new)
+    }
+
+    #[cfg(test)]
+    fn cjk_pair_count(&self) -> usize {
+        self.cjk.get().map_or(0, |t| t.pairs.borrow().len())
     }
 
     /// The width of one grapheme (not a tab).
@@ -2347,6 +3288,164 @@ impl Metrics {
         width
     }
 
+    /// Contextual half-width trim `(start_trim, end_trim)` applied by the
+    /// font/shaper when `idx` sits at the start or end of a visual row.
+    #[inline]
+    fn cjk_edge_trim_idx(&self, table: &CjkTable, idx: u8) -> (f32, f32) {
+        let i = idx as usize;
+        let st = table.edge_start[i].get();
+        if !st.is_nan() {
+            return (st, table.edge_end[i].get());
+        }
+        self.measure_cjk_edge_trim(idx, table)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn measure_cjk_edge_trim(&self, idx: u8, table: &CjkTable) -> (f32, f32) {
+        let c = CJK_PUNCT_CHARS[idx as usize];
+        let mid_plus_sep = self.cjk_mid_width_idx(table, idx) + self.width("中");
+        let at_start = (self.measure)(&format!("{c}中")).0;
+        let at_end = (self.measure)(&format!("中{c}")).0;
+        // Real `halt` edge trims are ~0.5 em (~3-7 pt); under engines that
+        // round single-string measurements up to whole points, `mid + sep -
+        // ceil(mid + sep) <= 0`. Clamping below 0.5 pt ignores rounding noise
+        // without distorting fractional CoreText advances.
+        let clean = |raw: f32| if raw > 0.5 { raw } else { 0.0 };
+        let start_trim = clean(mid_plus_sep - at_start);
+        let end_trim = clean(mid_plus_sep - at_end);
+        table.edge_start[idx as usize].set(start_trim);
+        table.edge_end[idx as usize].set(end_trim);
+        (start_trim, end_trim)
+    }
+
+    /// Mid-line width of a single CJK punctuation mark or curly quote in CJK
+    /// context. Indexed directly in `CjkTable::mid` for zero-hash lookup.
+    #[inline]
+    fn cjk_mid_width_idx(&self, table: &CjkTable, idx: u8) -> f32 {
+        let w = table.mid[idx as usize].get();
+        if !w.is_nan() {
+            return w;
+        }
+        self.measure_cjk_mid_width(idx, table)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn measure_cjk_mid_width(&self, idx: u8, table: &CjkTable) -> f32 {
+        let c = CJK_PUNCT_CHARS[idx as usize];
+        let mut buf = [0u8; 4];
+        let s = c.encode_utf8(&mut buf);
+        let w = self.measure_cjk_repeated(s);
+        if !is_ambiguous_quote_idx(idx) && (w - self.width(s)).abs() > 1e-3 {
+            table.isolated_differs.set(true);
+        }
+        table.mid[idx as usize].set(w);
+        w
+    }
+
+    /// Contextual half-width compression delta for an adjacent pair
+    /// `(idx0, idx1)` of CJK punctuation/quotes in mid-line context.
+    #[inline]
+    fn cjk_pair_delta_idx(&self, table: &CjkTable, idx0: u8, idx1: u8) -> f32 {
+        let key = ((idx0 as u16) << 8) | (idx1 as u16);
+        let slot = ((key as usize).wrapping_mul(0x9E37_79B9) >> 23) & (CJK_PAIR_CACHE_LEN - 1);
+        let entry = table.pair_cache[slot].get();
+        let tag = (key as u32) + 1;
+        if (entry >> 32) as u32 == tag {
+            return f32::from_bits(entry as u32);
+        }
+        self.cjk_pair_delta_slow(idx0, idx1, key, slot, tag, table)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cjk_pair_delta_slow(
+        &self,
+        idx0: u8,
+        idx1: u8,
+        key: u16,
+        slot: usize,
+        tag: u32,
+        table: &CjkTable,
+    ) -> f32 {
+        if let Some(&delta) = table.pairs.borrow().get(&key) {
+            table.pair_cache[slot].set(((tag as u64) << 32) | (delta.to_bits() as u64));
+            return delta;
+        }
+        let c0 = CJK_PUNCT_CHARS[idx0 as usize];
+        let c1 = CJK_PUNCT_CHARS[idx1 as usize];
+        let base0 = self.cjk_mid_width_idx(table, idx0);
+        let base1 = self.cjk_mid_width_idx(table, idx1);
+        let mut pair = [0u8; 8];
+        let n0 = c0.encode_utf8(&mut pair).len();
+        let n1 = c1.encode_utf8(&mut pair[n0..]).len();
+        let pair_str = std::str::from_utf8(&pair[..n0 + n1]).unwrap_or("");
+        let pair_w = self.measure_cjk_repeated(pair_str);
+        let raw = base0 + base1 - pair_w;
+        let has_quote = is_ambiguous_quote_idx(idx0) || is_ambiguous_quote_idx(idx1);
+        let delta = if has_quote && raw < -1.0 {
+            raw
+        } else {
+            raw.max(0.0)
+        };
+        table.pairs.borrow_mut().insert(key, delta);
+        table.pair_cache[slot].set(((tag as u64) << 32) | (delta.to_bits() as u64));
+        delta
+    }
+
+    /// Pair-based advance of a single CJK punctuation/quote `idx`, returning
+    /// `(width, adjusted)` where `adjusted` is `true` iff the width may differ
+    /// from `Metrics::width`.
+    #[inline]
+    fn cjk_char_advance_idx(
+        &self,
+        table: &CjkTable,
+        at_row_start: bool,
+        at_row_end: bool,
+        idx: u8,
+        prev: Option<u8>,
+        next: Option<u8>,
+    ) -> (f32, bool) {
+        let mut w = self.cjk_mid_width_idx(table, idx);
+        let mut adjusted = table.isolated_differs.get() || is_ambiguous_quote_idx(idx);
+        if prev.is_none() && at_row_start {
+            let trim = self.cjk_edge_trim_idx(table, idx).0;
+            if trim != 0.0 {
+                w -= trim;
+                adjusted = true;
+            }
+        }
+        if next.is_none() && at_row_end {
+            let trim = self.cjk_edge_trim_idx(table, idx).1;
+            if trim != 0.0 {
+                w -= trim;
+                adjusted = true;
+            }
+        }
+        let open = IS_OPENING[idx as usize];
+        if let Some(ip) = prev
+            && (IS_OPENING[ip as usize] || open)
+        {
+            let d = self.cjk_pair_delta_idx(table, ip, idx);
+            if d != 0.0 {
+                w -= d;
+                adjusted = true;
+            }
+        }
+        if let Some(in_) = next
+            && !open
+            && !IS_OPENING[in_ as usize]
+        {
+            let d = self.cjk_pair_delta_idx(table, idx, in_);
+            if d != 0.0 {
+                w -= d;
+                adjusted = true;
+            }
+        }
+        (w.max(0.0), adjusted)
+    }
+
     fn space(&self) -> f32 {
         self.width(" ")
     }
@@ -2367,11 +3466,301 @@ impl Metrics {
 
     /// The width of `text` from x 0.
     fn run_width(&self, text: &str) -> f32 {
+        if has_cjk_punctuation(text) && self.has_cjk_chws() {
+            self.run_width_cjk(text, text.len())
+        } else {
+            self.run_width_plain(text)
+        }
+    }
+
+    /// The width of `text` containing no CJK punctuation, from x 0.
+    fn run_width_plain(&self, text: &str) -> f32 {
         let mut x = 0.0;
         for (_, grapheme) in graphemes(text) {
             x += self.advance(grapheme, x);
         }
         x
+    }
+
+    /// O(n) zero-lookahead pair-based width of `&text[..prefix_end]` using
+    /// `&text[prefix_end..]` as trailing context for pair compression and quote
+    /// runs. Adjacent pair deltas are subtracted on the second mark so the hot
+    /// loop never calls `next_cjk_punct_idx`; only the final mark (if any)
+    /// checks trailing context once after the loop.
+    fn run_width_cjk(&self, text: &str, prefix_end: usize) -> f32 {
+        let table = self.cjk_table();
+        let mut x = 0.0;
+        let mut prev_idx: u8 = NO_PUNCT;
+        let mut quote_run_cjk: Option<(usize, bool)> = None;
+        let mut seen_non_blank = false;
+        let limit = text.len();
+        for (at, grapheme) in graphemes(&text[..prefix_end]) {
+            let bytes = grapheme.as_bytes();
+            let b0 = bytes[0];
+            if bytes.len() == 3
+                && (b0 == 0xE2 || b0 == 0xE3 || b0 == 0xEF)
+                && let Some(idx) = cjk_punct_index_3bytes(b0, bytes[1], bytes[2])
+            {
+                if is_ambiguous_quote_idx(idx) {
+                    x += self.run_width_cjk_quote(
+                        table,
+                        text,
+                        at,
+                        limit,
+                        grapheme,
+                        idx,
+                        &mut prev_idx,
+                        &mut seen_non_blank,
+                        &mut quote_run_cjk,
+                    );
+                } else {
+                    let mut w = self.cjk_mid_width_idx(table, idx);
+                    if !seen_non_blank {
+                        w -= self.cjk_edge_trim_idx(table, idx).0;
+                    }
+                    if prev_idx != NO_PUNCT {
+                        w -= self.cjk_pair_delta_idx(table, prev_idx, idx);
+                    }
+                    x += w.max(0.0);
+                    seen_non_blank = true;
+                    prev_idx = idx;
+                }
+                continue;
+            }
+            if b0 != b' ' && b0 != b'\t' {
+                seen_non_blank = true;
+            }
+            prev_idx = NO_PUNCT;
+            x += self.advance(grapheme, x);
+        }
+        if prev_idx != NO_PUNCT {
+            if prefix_end == limit {
+                x = (x - self.cjk_edge_trim_idx(table, prev_idx).1).max(0.0);
+            } else if !IS_OPENING[prev_idx as usize]
+                && let Some(next_idx) = next_cjk_punct_idx(text, prefix_end, limit)
+                && !IS_OPENING[next_idx as usize]
+            {
+                x = (x - self.cjk_pair_delta_idx(table, prev_idx, next_idx)).max(0.0);
+            }
+        }
+        x
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn run_width_cjk_quote(
+        &self,
+        table: &CjkTable,
+        text: &str,
+        at: usize,
+        limit: usize,
+        grapheme: &str,
+        idx: u8,
+        prev_idx: &mut u8,
+        seen_non_blank: &mut bool,
+        quote_run_cjk: &mut Option<(usize, bool)>,
+    ) -> f32 {
+        let next = next_cjk_punct_idx(text, at + 3, limit);
+        if !quote_in_cjk_context(
+            text,
+            at,
+            limit,
+            *prev_idx != NO_PUNCT,
+            next,
+            quote_run_cjk,
+        ) {
+            *seen_non_blank = true;
+            *prev_idx = NO_PUNCT;
+            return self.width(grapheme);
+        }
+        let mut w = self.cjk_mid_width_idx(table, idx);
+        if !*seen_non_blank {
+            w -= self.cjk_edge_trim_idx(table, idx).0;
+        }
+        if *prev_idx != NO_PUNCT {
+            w -= self.cjk_pair_delta_idx(table, *prev_idx, idx);
+        }
+        *seen_non_blank = true;
+        *prev_idx = idx;
+        w.max(0.0)
+    }
+
+    /// Single-pass contextual walk over `text` (without font runs or replaced
+    /// ranges) that stops at `prefix_end`, computes the sparse per-row deltas
+    /// up to that point, and returns `None` if a tab is encountered.
+    fn compute_row_cjk_deltas_and_x(
+        &self,
+        text: &str,
+        prefix_end: usize,
+    ) -> Option<(RowCjkDeltas, f32)> {
+        let mut x = 0.0f32;
+        let deltas = self.walk_row_cjk_deltas(text, |at, w| {
+            if at < prefix_end {
+                x += w;
+            }
+            at < prefix_end
+        })?;
+        Some((deltas, x.max(0.0)))
+    }
+
+    /// Single-pass contextual walk over `text` (without font runs or replaced
+    /// ranges) that stops once `target` is hit, computes the sparse per-row
+    /// deltas up to that point, and returns `None` if a tab is encountered.
+    fn compute_row_cjk_deltas_and_hit(
+        &self,
+        text: &str,
+        row_start: usize,
+        target: f32,
+        cells: bool,
+    ) -> Option<(RowCjkDeltas, RowHit)> {
+        let mut cx = 0.0f32;
+        let mut hit = None;
+        let mut last = None;
+        let deltas = self.walk_row_cjk_deltas(text, |at, w| {
+            if hit.is_none() {
+                let edge = if cells { w } else { w / 2.0 };
+                if target < cx + edge {
+                    hit = Some(row_start + at);
+                }
+            }
+            cx += w;
+            last = Some(at);
+            hit.is_none()
+        })?;
+        Some((deltas, hit.ok_or(last)))
+    }
+
+    /// Walks `text` once until `on_unit(byte_offset, advance)` returns `false`
+    /// or `text` ends, collecting sparse `(rel_byte_offset, delta)` entries
+    /// and returning `None` if a tab is encountered.
+    fn walk_row_cjk_deltas(
+        &self,
+        text: &str,
+        mut on_unit: impl FnMut(usize, f32) -> bool,
+    ) -> Option<RowCjkDeltas> {
+        let table = self.cjk_table();
+        let limit = text.len();
+        let mut out: Vec<(u16, f32)> = Vec::new();
+        let mut prev_idx: u8 = NO_PUNCT;
+        let mut quote_run_cjk: Option<(usize, bool)> = None;
+        let mut seen_non_blank = false;
+        let (mut upto, mut x) = (limit, 0.0);
+        for (at, grapheme) in graphemes(text) {
+            let bytes = grapheme.as_bytes();
+            let b0 = bytes[0];
+            if bytes.len() == 3
+                && (b0 == 0xE2 || b0 == 0xE3 || b0 == 0xEF)
+                && let Some(idx) = cjk_punct_index_3bytes(b0, bytes[1], bytes[2])
+            {
+                let after = at + 3;
+                let prev = (prev_idx != NO_PUNCT).then_some(prev_idx);
+                let quote = is_ambiguous_quote_idx(idx);
+                let next = if !IS_OPENING[idx as usize] || quote {
+                    next_cjk_punct_idx(text, after, limit)
+                } else {
+                    None
+                };
+                if quote
+                    && !quote_in_cjk_context(
+                        text,
+                        at,
+                        limit,
+                        prev.is_some(),
+                        next,
+                        &mut quote_run_cjk,
+                    )
+                {
+                    seen_non_blank = true;
+                    prev_idx = NO_PUNCT;
+                    let w = self.width(grapheme);
+                    x += w;
+                    if !on_unit(at, w) {
+                        upto = after;
+                        break;
+                    }
+                    continue;
+                }
+                let (w, adj) = self.cjk_char_advance_idx(
+                    table,
+                    !seen_non_blank,
+                    after == limit,
+                    idx,
+                    prev,
+                    next,
+                );
+                if adj {
+                    let base = if quote {
+                        self.width(grapheme)
+                    } else {
+                        self.cjk_mid_width_idx(table, idx)
+                    };
+                    let delta = w - base;
+                    if delta != 0.0 {
+                        out.push((at as u16, delta));
+                    }
+                }
+                x += w;
+                if !on_unit(at, w) {
+                    upto = after;
+                    break;
+                }
+                seen_non_blank = true;
+                prev_idx = idx;
+                continue;
+            }
+            if b0 != b' ' && b0 != b'\t' {
+                seen_non_blank = true;
+            }
+            prev_idx = NO_PUNCT;
+            if b0 == b'\t' {
+                // Tab advance depends on `x`; fall back to `CjkFaced`.
+                return None;
+            }
+            let w = self.width(grapheme);
+            x += w;
+            if !on_unit(at, w) {
+                upto = at + grapheme.len();
+                break;
+            }
+        }
+        Some(RowCjkDeltas {
+            deltas: out.into_boxed_slice(),
+            upto,
+            x,
+        })
+    }
+
+    /// Fast hit test for `DisplayMap::offset_at` using per-row CJK width
+    /// deltas: runs the exact plain `advance` loop with a single
+    /// `at == next_at` check per grapheme.
+    fn hit_in_row_with_deltas(
+        &self,
+        text: &str,
+        row_start: usize,
+        target: f32,
+        cells: bool,
+        deltas: &[(u16, f32)],
+    ) -> Result<usize, Option<usize>> {
+        let mut cx = 0.0f32;
+        let mut last = None;
+        let mut di = 0usize;
+        let mut next_at = deltas.first().map_or(usize::MAX, |d| d.0 as usize);
+        for (at, unit) in graphemes(text) {
+            let mut width = self.advance(unit, cx);
+            if at == next_at {
+                width = (width + deltas[di].1).max(0.0);
+                di += 1;
+                next_at = deltas.get(di).map_or(usize::MAX, |d| d.0 as usize);
+            }
+            let edge = if cells { width } else { width / 2.0 };
+            if target < cx + edge {
+                return Ok(row_start + at);
+            }
+            cx += width;
+            last = Some(at);
+        }
+        Err(last)
     }
 }
 
@@ -2404,7 +3793,7 @@ impl Face {
 }
 
 impl Fonts {
-    /// The fonts of the text from byte `at` on, asked in order.
+    /// The fonts from byte `at` on, asked in order.
     fn from(&self, at: usize) -> Faced<'_> {
         let run = if self.runs.is_empty() {
             0
@@ -2418,24 +3807,133 @@ impl Fonts {
     /// replaced ranges as wide as their labels (excluding empty-range labels
     /// at `start + text.len()`).
     fn run_width(&self, start: usize, text: &str) -> f32 {
-        self.row_width(start, text, false)
+        self.measure_slice(start, text, text.len(), false, None)
+    }
+
+    /// The width of `&text[..prefix_end]`, at byte `start` of the text, from
+    /// x 0, using `&text[prefix_end..]` as context for any CJK punctuation
+    /// pair that straddles `prefix_end`.
+    fn prefix_width(
+        &self,
+        start: usize,
+        text: &str,
+        prefix_end: usize,
+        cjk_punct: Option<bool>,
+    ) -> f32 {
+        self.measure_slice(start, text, prefix_end, false, cjk_punct)
     }
 
     /// The width of `text`, at byte `start` of the text, from x 0,
     /// optionally including empty-range labels at `start + text.len()`.
     fn row_width(&self, start: usize, text: &str, include_end: bool) -> f32 {
-        if self.runs.is_empty() && self.replaced.is_empty() {
-            return self.base.run_width(text);
+        self.measure_slice(start, text, text.len(), include_end, None)
+    }
+
+    /// Whether any font in this set applies contextual CJK punctuation spacing.
+    #[inline]
+    fn has_cjk_chws(&self) -> bool {
+        self.base.has_cjk_chws() || self.faces.iter().any(|f| f.metrics.has_cjk_chws())
+    }
+
+    /// Whether `wrap_line` should use the CJK contextual wrapper for a
+    /// non-ASCII slice `tail`. Avoids pre-scanning `tail` once the font's
+    /// `chws` capability is already known:
+    /// - Known `false` (Linux Pango): skips `has_cjk_punctuation` immediately.
+    /// - Known `true` (Apple CoreText / `chws` font) without font runs: goes
+    ///   straight into `wrap::<false, true>`, which skips `has_cjk_punctuation`
+    ///   (eliminating the extra scan on 60k lines and pure Han) while still
+    ///   tagging each row's `cjk_punct` accurately.
+    #[inline]
+    fn should_wrap_cjk(&self, tail: &str) -> bool {
+        if self.faces.is_empty() {
+            match self.base.cjk_chws.get() {
+                Some(true) => return true,
+                Some(false) => return false,
+                None => {
+                    // Single byte scan: skip `has_cjk_punctuation` for accented
+                    // Latin (all bytes < 0xE2), probe the font once at the
+                    // first CJK/3-byte-plus scalar (>= 0xE3), and only scan for
+                    // `0xE2` marks (em-dash / ellipsis / curly quotes).
+                    let mut has_e2 = false;
+                    for &b in tail.as_bytes() {
+                        if b >= 0xE3 {
+                            return self.has_cjk_chws();
+                        }
+                        if b == 0xE2 {
+                            has_e2 = true;
+                        }
+                    }
+                    return has_e2 && has_cjk_punctuation(tail) && self.has_cjk_chws();
+                }
+            }
+        } else if self.base.cjk_chws.get() == Some(false)
+            && self.faces.iter().all(|f| f.metrics.cjk_chws.get() == Some(false))
+        {
+            return false;
         }
-        let mut faced = self.from(start);
-        let mut x = 0.0;
-        for (at, unit, label) in units(text, start, &self.replaced, include_end) {
-            x += match label {
-                Some(label) => label.width,
-                None => faced.advance(start + at, unit, x),
+        has_cjk_punctuation(tail) && self.has_cjk_chws()
+    }
+
+    /// Whether `text` may need contextual CJK punctuation spacing.
+    #[inline]
+    fn needs_cjk_spacing(&self, cjk_punct: Option<bool>, text: &str) -> bool {
+        match cjk_punct {
+            Some(false) => false,
+            Some(true) => self.has_cjk_chws(),
+            None => {
+                !(self.faces.is_empty() && self.base.cjk_chws.get() == Some(false))
+                    && has_cjk_punctuation(text)
+                    && self.has_cjk_chws()
+            }
+        }
+    }
+
+    fn measure_slice(
+        &self,
+        start: usize,
+        text: &str,
+        prefix_end: usize,
+        include_end: bool,
+        cjk_punct: Option<bool>,
+    ) -> f32 {
+        let has_cjk = self.needs_cjk_spacing(cjk_punct, text);
+        if self.runs.is_empty() && self.replaced.is_empty() {
+            return if has_cjk {
+                self.base.run_width_cjk(text, prefix_end)
+            } else {
+                self.base.run_width_plain(&text[..prefix_end])
             };
         }
-        x
+        fn walk_slice<'a, W: WidthWalker<'a>>(
+            fonts: &'a Fonts,
+            text: &str,
+            start: usize,
+            include_end: bool,
+            mut walker: W,
+        ) -> f32 {
+            let mut x = 0.0;
+            for (at, unit, label) in units(text, start, &fonts.replaced, include_end) {
+                x += match label {
+                    Some(label) => {
+                        walker.break_run();
+                        label.width
+                    }
+                    None => walker.advance(start + at, unit, x),
+                };
+            }
+            x
+        }
+        if has_cjk {
+            walk_slice(
+                self,
+                &text[..prefix_end],
+                start,
+                include_end,
+                CjkFaced::new(self, start, text),
+            )
+        } else {
+            walk_slice(self, &text[..prefix_end], start, include_end, self.from(start))
+        }
     }
 
     /// The height of `row`: the tallest of its fonts', at least a line
@@ -2469,7 +3967,8 @@ impl Fonts {
     }
 }
 
-/// The fonts along a text ([`Fonts::from`]).
+/// The fonts along a text ([`Fonts::from`]): kept minimal (2 fields, no Drop
+/// glue) so lines without CJK punctuation run the exact zero-overhead path.
 struct Faced<'a> {
     fonts: &'a Fonts,
     /// The first run not ended at the last byte asked.
@@ -2490,8 +3989,327 @@ impl<'a> Faced<'a> {
     }
 
     /// How far `grapheme` at byte `at` and `x` advances.
+    #[inline]
     fn advance(&mut self, at: usize, grapheme: &str, x: f32) -> f32 {
         self.at(at).advance(grapheme, x)
+    }
+}
+
+/// Monomorphized unit-width walker implemented by [`Faced`] (zero-overhead
+/// plain path) and [`CjkFaced`] (contextual CJK punctuation path) so callers
+/// write each `units(...)` loop once.
+trait WidthWalker<'a> {
+    fn metrics_at(&mut self, at: usize) -> &'a Metrics;
+    fn advance(&mut self, at: usize, grapheme: &str, x: f32) -> f32;
+    fn break_run(&mut self) {}
+}
+
+impl<'a> WidthWalker<'a> for Faced<'a> {
+    #[inline]
+    fn metrics_at(&mut self, at: usize) -> &'a Metrics {
+        self.at(at)
+    }
+
+    #[inline]
+    fn advance(&mut self, at: usize, grapheme: &str, x: f32) -> f32 {
+        Faced::advance(self, at, grapheme, x)
+    }
+}
+
+/// Pair-based CJK punctuation walker used only for rows/lines where
+/// [`Fonts::needs_cjk_spacing`] is true.
+struct CjkFaced<'a> {
+    faced: Faced<'a>,
+    /// Cached reference to `fonts.base.cjk_table()` so the hot loop skips
+    /// `OnceCell` checks on the base font.
+    base_table: &'a CjkTable,
+    /// Buffer byte offset where `text` begins.
+    base: usize,
+    /// Full row/line slice for 1-grapheme CJK lookahead and row-edge checks.
+    text: &'a str,
+    /// Buffer byte end of the immediately preceding CJK punctuation mark.
+    prev_end: usize,
+    /// Font span tag of the immediately preceding CJK punctuation mark.
+    prev_span: u32,
+    /// Compact `0..CJK_PUNCT_COUNT` index of the immediately preceding CJK
+    /// punctuation mark, or [`NO_PUNCT`] when none.
+    prev_idx: u8,
+    /// Whether any non-blank unit (anything other than `" "` / `"\t"`) has
+    /// appeared earlier on this row, so row-start detection is O(1).
+    seen_non_blank: bool,
+    /// Whether any grapheme on the current row received a contextual width
+    /// different from `Metrics::width` (used by `wrap` to mark rows with only
+    /// isolated mid-line marks as `cjk_punct: Some(false)`).
+    adjusted: bool,
+    /// Cached `(end_offset_in_text, has_cjk)` for the current contiguous run
+    /// of ambiguous curly quotes so long runs (`“` × 5000 + `a中`) stay O(n).
+    quote_run_cjk: Option<(usize, bool)>,
+}
+
+impl<'a> CjkFaced<'a> {
+    fn new(fonts: &'a Fonts, base: usize, text: &'a str) -> Self {
+        Self {
+            faced: fonts.from(base),
+            base_table: fonts.base.cjk_table(),
+            base,
+            text,
+            prev_end: 0,
+            prev_span: 0,
+            prev_idx: NO_PUNCT,
+            seen_non_blank: false,
+            adjusted: false,
+            quote_run_cjk: None,
+        }
+    }
+
+    /// Resets row-local state for a new wrapped row starting at `base` without
+    /// rebuilding `Faced` or re-checking `OnceCell`.
+    #[inline]
+    fn reset_row(&mut self, base: usize, text: &'a str) {
+        self.faced = self.faced.fonts.from(base);
+        self.base = base;
+        self.text = text;
+        self.prev_idx = NO_PUNCT;
+        self.seen_non_blank = false;
+        self.adjusted = false;
+        self.quote_run_cjk = None;
+    }
+
+    /// Resets the adjacent punctuation run across an inline/replaced label.
+    #[inline]
+    fn break_run(&mut self) {
+        self.prev_idx = NO_PUNCT;
+        self.quote_run_cjk = None;
+        self.seen_non_blank = true;
+    }
+
+    /// Distinct span tag for `at`: `run_idx + 1` if `at` lies inside
+    /// `fonts.runs[run_idx]`, or `0` if `at` is in the base font.
+    #[inline]
+    fn span_tag(&self, at: usize) -> u32 {
+        if self
+            .faced
+            .fonts
+            .runs
+            .get(self.faced.run)
+            .is_some_and(|run| run.range.start <= at)
+        {
+            (self.faced.run as u32) + 1
+        } else {
+            0
+        }
+    }
+
+    /// The buffer byte offset where the current font run (or gap between
+    /// font runs) at `at` ends.
+    fn font_limit(&self, at: usize) -> usize {
+        match self.faced.fonts.runs.get(self.faced.run) {
+            Some(run) if run.range.start <= at => run.range.end,
+            Some(run) => run.range.start,
+            None => usize::MAX,
+        }
+    }
+
+    /// Zero-lookahead advance for `wrap::<false, true>`: keeps the non-mark
+    /// fast path tiny (zero register spills) and subtracts adjacent pair deltas
+    /// on the second mark without calling `next_cjk_punct_idx`.
+    #[inline]
+    fn advance_wrap(&mut self, at: usize, grapheme: &str, x: f32) -> f32 {
+        let bytes = grapheme.as_bytes();
+        let b0 = bytes[0];
+        if bytes.len() == 3 && (b0 == 0xE2 || b0 == 0xE3 || b0 == 0xEF) {
+            return self.advance_wrap_mark(at, grapheme, b0, bytes[1], bytes[2]);
+        }
+        if b0 != b' ' && b0 != b'\t' {
+            self.seen_non_blank = true;
+        }
+        self.prev_idx = NO_PUNCT;
+        self.faced.advance(at, grapheme, x)
+    }
+
+    #[inline(never)]
+    fn advance_wrap_mark(&mut self, at: usize, grapheme: &str, b0: u8, b1: u8, b2: u8) -> f32 {
+        let Some(idx) = cjk_punct_index_3bytes(b0, b1, b2) else {
+            self.seen_non_blank = true;
+            self.prev_idx = NO_PUNCT;
+            return self.faced.at(at).width(grapheme);
+        };
+        // `wrap` calls `advance_wrap` only for candidate marks, so derive
+        // adjacency and row-start blankness directly from `prev_end` and text.
+        if self.prev_end != at {
+            self.prev_idx = NO_PUNCT;
+        }
+        self.seen_non_blank = self.seen_non_blank
+            || !self.text.as_bytes()[..at - self.base]
+                .iter()
+                .all(|b| matches!(b, b' ' | b'\t'));
+        let fonts = self.faced.fonts;
+        if !fonts.runs.is_empty() || !fonts.replaced.is_empty() {
+            return self.advance_mark(at, grapheme, idx);
+        }
+        let metrics = &fonts.base;
+        let table = self.base_table;
+        let text_offset = at - self.base;
+        let after = text_offset + 3;
+        let quote = is_ambiguous_quote_idx(idx);
+        if quote {
+            let next = next_cjk_punct_idx(self.text, after, self.text.len());
+            if !quote_in_cjk_context(
+                self.text,
+                text_offset,
+                self.text.len(),
+                self.prev_idx != NO_PUNCT,
+                next,
+                &mut self.quote_run_cjk,
+            ) {
+                self.seen_non_blank = true;
+                self.prev_idx = NO_PUNCT;
+                return metrics.width(grapheme);
+            }
+        }
+        let mut w = metrics.cjk_mid_width_idx(table, idx);
+        let mut adj = table.isolated_differs.get() || quote;
+        if !self.seen_non_blank {
+            let trim = metrics.cjk_edge_trim_idx(table, idx).0;
+            if trim != 0.0 {
+                w -= trim;
+                adj = true;
+            }
+        }
+        if self.prev_idx != NO_PUNCT {
+            let d = metrics.cjk_pair_delta_idx(table, self.prev_idx, idx);
+            if d != 0.0 {
+                w -= d;
+                adj = true;
+            }
+        }
+        if after == self.text.len() {
+            let trim = metrics.cjk_edge_trim_idx(table, idx).1;
+            if trim != 0.0 {
+                w -= trim;
+                adj = true;
+            }
+        }
+        self.adjusted |= adj;
+        self.seen_non_blank = true;
+        self.prev_end = at + 3;
+        self.prev_span = 0;
+        self.prev_idx = idx;
+        w.max(0.0)
+    }
+
+    /// How far `grapheme` at buffer byte `at` and `x` advances, applying O(1)
+    /// pair-based `chws` compression and row-edge `halt` trims.
+    #[inline]
+    fn advance(&mut self, at: usize, grapheme: &str, x: f32) -> f32 {
+        let bytes = grapheme.as_bytes();
+        let b0 = bytes[0];
+        if b0 < 0x80 {
+            if b0 != b' ' && b0 != b'\t' {
+                self.seen_non_blank = true;
+            }
+            self.prev_idx = NO_PUNCT;
+            return self.faced.advance(at, grapheme, x);
+        }
+        if bytes.len() != 3 || (b0 != 0xE2 && b0 != 0xE3 && b0 != 0xEF) {
+            self.seen_non_blank = true;
+            self.prev_idx = NO_PUNCT;
+            return self.faced.at(at).width(grapheme);
+        }
+        let Some(idx) = cjk_punct_index_3bytes(b0, bytes[1], bytes[2]) else {
+            self.seen_non_blank = true;
+            self.prev_idx = NO_PUNCT;
+            return self.faced.at(at).width(grapheme);
+        };
+        self.advance_mark(at, grapheme, idx)
+    }
+
+    #[inline(never)]
+    fn advance_mark(&mut self, at: usize, grapheme: &str, idx: u8) -> f32 {
+        let fonts = self.faced.fonts;
+        let simple = fonts.runs.is_empty() && fonts.replaced.is_empty();
+        let (metrics, table, span_tag, text_limit) = if simple {
+            (&fonts.base, self.base_table, 0u32, self.text.len())
+        } else {
+            let m = self.faced.at(at);
+            let t = if std::ptr::eq(m, &fonts.base) {
+                self.base_table
+            } else {
+                m.cjk_table()
+            };
+            let tag = self.span_tag(at);
+            let next_buf = at + 3;
+            let mut buf_limit = self.font_limit(at);
+            if !fonts.replaced.is_empty() {
+                let r = fonts
+                    .replaced
+                    .partition_point(|m| m.range.start < next_buf);
+                if let Some(m) = fonts.replaced.get(r) {
+                    buf_limit = buf_limit.min(m.range.start);
+                }
+            }
+            (m, t, tag, buf_limit.saturating_sub(self.base).min(self.text.len()))
+        };
+        let prev = if self.prev_idx != NO_PUNCT
+            && (simple || (self.prev_end == at && self.prev_span == span_tag))
+        {
+            Some(self.prev_idx)
+        } else {
+            None
+        };
+        let text_offset = at - self.base;
+        let after = text_offset + 3;
+        let quote = is_ambiguous_quote_idx(idx);
+        let next = if !IS_OPENING[idx as usize] || quote {
+            next_cjk_punct_idx(self.text, after, text_limit)
+        } else {
+            None
+        };
+        if quote
+            && !quote_in_cjk_context(
+                self.text,
+                text_offset,
+                text_limit,
+                prev.is_some(),
+                next,
+                &mut self.quote_run_cjk,
+            )
+        {
+            self.seen_non_blank = true;
+            self.prev_idx = NO_PUNCT;
+            return metrics.width(grapheme);
+        }
+        let (width, adj) = metrics.cjk_char_advance_idx(
+            table,
+            !self.seen_non_blank,
+            after == self.text.len(),
+            idx,
+            prev,
+            next,
+        );
+        self.adjusted |= adj;
+        self.seen_non_blank = true;
+        self.prev_end = at + 3;
+        self.prev_span = span_tag;
+        self.prev_idx = idx;
+        width
+    }
+}
+
+impl<'a> WidthWalker<'a> for CjkFaced<'a> {
+    #[inline]
+    fn metrics_at(&mut self, at: usize) -> &'a Metrics {
+        self.faced.at(at)
+    }
+
+    #[inline]
+    fn advance(&mut self, at: usize, grapheme: &str, x: f32) -> f32 {
+        CjkFaced::advance(self, at, grapheme, x)
+    }
+
+    #[inline]
+    fn break_run(&mut self) {
+        CjkFaced::break_run(self);
     }
 }
 
@@ -4616,6 +6434,391 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn cjk_punctuation_runs_use_contextual_width_for_caret_and_hits() {
+        // Models Apple CoreText's contextual half-width spacing (`chws`):
+        // - ASCII = 8.0 pt
+        // - Han = 13.0 pt
+        // - Single CJK punctuation = 13.0 pt
+        // - Adjacent CJK punctuation compresses each pair by 4.68 pt (so
+        //   `，，` = 21.32, `），。` = 29.64, `（（` = 21.32).
+        let chws = |text: &str| -> Points {
+            let chars: Vec<char> = text.chars().collect();
+            let mut w = 0.0f32;
+            for (i, &c) in chars.iter().enumerate() {
+                if c.is_ascii() {
+                    w += 8.0;
+                } else if is_cjk_punctuation(c) {
+                    let prev_punct = i > 0 && is_cjk_punctuation(chars[i - 1]);
+                    let next_punct = i + 1 < chars.len() && is_cjk_punctuation(chars[i + 1]);
+                    let compressed = if is_opening_cjk_punctuation(c) {
+                        prev_punct && is_opening_cjk_punctuation(chars[i - 1])
+                    } else {
+                        next_punct
+                    };
+                    w += if compressed { 8.32 } else { 13.0 };
+                } else {
+                    w += 13.0;
+                }
+            }
+            px(w)
+        };
+
+        let make = |text: &str| {
+            let buffer = Buffer::new(text);
+            let mut map = DisplayMap::new(Rc::new(chws), 4);
+            map.rebuild(&buffer);
+            (buffer, map)
+        };
+
+        // Single marks between Han or Latin characters stay full-width.
+        let (buf, map) = make("继续，注意");
+        assert!((map.x_of(&buf, "继续，注意".len()).0 - 65.0).abs() < 1e-3);
+        assert!((map.widest_row().0 - 65.0).abs() < 1e-3);
+        map.assert_widths_measured(&buf);
+
+        let (buf, map) = make("a，b？c。d");
+        assert!((map.x_of(&buf, "a，b？c。d".len()).0 - (4.0 * 8.0 + 3.0 * 13.0)).abs() < 1e-3);
+        assert!((map.widest_row().0 - (4.0 * 8.0 + 3.0 * 13.0)).abs() < 1e-3);
+        map.assert_widths_measured(&buf);
+
+        // Two closing marks in a row (`，，`): first is 8.32, second is 13.0.
+        let (buf, map) = make("继续，，注意");
+        let after_han = "继续".len();
+        let after_first_comma = "继续，".len();
+        let after_second_comma = "继续，，".len();
+        let end = "继续，，注意".len();
+        assert!((map.x_of(&buf, after_han).0 - 26.0).abs() < 1e-3);
+        assert!((map.x_of(&buf, after_first_comma).0 - 34.32).abs() < 1e-3);
+        assert!((map.x_of(&buf, after_second_comma).0 - 47.32).abs() < 1e-3);
+        assert!((map.x_of(&buf, end).0 - 73.32).abs() < 1e-3);
+        assert!((map.widest_row().0 - 73.32).abs() < 1e-3);
+        map.assert_widths_measured(&buf);
+
+        // Hit-testing inside and around the compressed pair matches `x_of`.
+        assert_eq!(map.offset_at(&buf, 0, px(30.0)), after_han);
+        assert_eq!(map.offset_at(&buf, 0, px(31.0)), after_first_comma);
+        assert_eq!(map.offset_at(&buf, 0, px(40.0)), after_first_comma);
+        assert_eq!(map.offset_at(&buf, 0, px(42.0)), after_second_comma);
+
+        // Two opening brackets (`（（`): first is 13.0, second is 8.32.
+        let (buf, map) = make("（（测试））。");
+        assert!((map.x_of(&buf, "（".len()).0 - 13.0).abs() < 1e-3);
+        assert!((map.x_of(&buf, "（（".len()).0 - 21.32).abs() < 1e-3);
+        assert!((map.x_of(&buf, "（（测试".len()).0 - 47.32).abs() < 1e-3);
+        assert!((map.x_of(&buf, "（（测试）".len()).0 - 55.64).abs() < 1e-3);
+        assert!((map.x_of(&buf, "（（测试））".len()).0 - 63.96).abs() < 1e-3);
+        assert!((map.x_of(&buf, "（（测试））。".len()).0 - 76.96).abs() < 1e-3);
+        assert!((map.widest_row().0 - 76.96).abs() < 1e-3);
+        map.assert_widths_measured(&buf);
+
+        // Long row (`> LONG_ROW`) agrees with `x_of` at every boundary around `，，`.
+        let prefix = "a".repeat(LONG_ROW + 16);
+        let long_text = format!("{prefix}继续，，注意");
+        let (buf, map) = make(&long_text);
+        let base_x = (LONG_ROW + 16) as f32 * 8.0;
+        assert!((map.x_of(&buf, prefix.len() + "继续，".len()).0 - (base_x + 34.32)).abs() < 1e-2);
+        assert!(
+            (map.x_of(&buf, prefix.len() + "继续，，".len()).0 - (base_x + 47.32)).abs() < 1e-2
+        );
+        assert!((map.x_of(&buf, long_text.len()).0 - (base_x + 73.32)).abs() < 1e-2);
+
+        // Soft-wrapping around and across CJK punctuation runs keeps every
+        // row's cached width equal to its measured width (never negative or
+        // stale after a split).
+        for (sample, wrap_width) in [
+            ("a（（（（b", 40.0),
+            ("测（（（", 26.0),
+            ("测（（（", 35.0),
+            ("测，，，", 26.0),
+            ("测，，，", 35.0),
+            ("继续，，注意（（测试））。", 40.0),
+        ] {
+            let buf = Buffer::new(sample);
+            let mut map = DisplayMap::new(Rc::new(chws), 4);
+            map.set_wrap_width(Some(px(wrap_width)));
+            map.rebuild(&buf);
+            map.widest_row();
+            map.assert_widths_measured(&buf);
+            assert_row_widths(&map, sample);
+        }
+
+        // Combining marks attached to a following CJK punctuation scalar
+        // (`，。🏻`, `，。\u{0301}`) never falsely compress the preceding mark.
+        for sample in ["，。🏻", "，。\u{0301}"] {
+            let (buf, map) = make(sample);
+            let after_comma = "，".len();
+            assert!((map.x_of(&buf, after_comma).0 - 13.0).abs() < 1e-3);
+            assert_eq!(map.offset_at(&buf, 0, px(12.0)), after_comma);
+        }
+    }
+
+    #[test]
+    fn cjk_edge_trim_and_tab_wrap_stay_consistent() {
+        // Models both adjacent `chws` and Apple CoreText line-edge `halt`:
+        // - opening brackets at index 0 lose 4.5 pt
+        // - closing marks at the last index lose 6.5 pt
+        let edge_chws = |text: &str| -> Points {
+            let chars: Vec<char> = text.chars().collect();
+            let mut w = 0.0f32;
+            for (i, &c) in chars.iter().enumerate() {
+                if c.is_ascii() {
+                    w += 8.0;
+                } else if is_cjk_punctuation(c) {
+                    let mut cw = 13.0f32;
+                    let prev_punct = i > 0 && is_cjk_punctuation(chars[i - 1]);
+                    let next_punct = i + 1 < chars.len() && is_cjk_punctuation(chars[i + 1]);
+                    if is_opening_cjk_punctuation(c) {
+                        if i == 0 || prev_punct {
+                            cw -= 4.5;
+                        }
+                    } else if i + 1 == chars.len() {
+                        cw -= 6.5;
+                    } else if next_punct && !is_opening_cjk_punctuation(chars[i + 1]) {
+                        cw -= 4.68;
+                    }
+                    w += cw;
+                } else {
+                    w += 13.0;
+                }
+            }
+            px(w)
+        };
+
+        // Wrap `edge_chws` the same way `controller::text_width` does: pure CJK
+        // punctuation slices are measured in mid-line (`中...中`) context,
+        // while strings carrying explicit context (`中。`, `（中`) are measured
+        // directly.
+        let measure = move |s: &str| -> Points {
+            if !s.is_empty() && s.chars().all(is_cjk_punctuation) {
+                px((edge_chws(&format!("中{s}中")).0 - edge_chws("中中").0).max(0.0))
+            } else {
+                edge_chws(s)
+            }
+        };
+
+        // Row-start `（` (8.5) + `测` (13) + `试` (13) + row-end `）` (6.5) = 41.0.
+        let buf = Buffer::new("（测试）");
+        let mut map = DisplayMap::new(Rc::new(measure), 4);
+        map.rebuild(&buf);
+        assert!((map.x_of(&buf, "（".len()).0 - 8.5).abs() < 1e-3);
+        assert!((map.x_of(&buf, "（测试".len()).0 - 34.5).abs() < 1e-3);
+        assert!((map.x_of(&buf, "（测试）".len()).0 - 41.0).abs() < 1e-3);
+        assert!((map.widest_row().0 - 41.0).abs() < 1e-3);
+        map.assert_widths_measured(&buf);
+
+        // Soft-wrapping when `moved` contains a tab and ends with CJK
+        // punctuation must never apply a false `end_trim` to the moved slice.
+        for (sample, wrap_width) in [
+            ("测试 \ta，b", 52.0),
+            ("测试 \ta，，", 52.0),
+            ("测试 \t（测试）", 52.0),
+            ("测，试。测（试）", 30.0),
+        ] {
+            let buf = Buffer::new(sample);
+            let mut map = DisplayMap::new(Rc::new(measure), 4);
+            map.set_wrap_width(Some(px(wrap_width)));
+            map.rebuild(&buf);
+            map.widest_row();
+            map.assert_widths_measured(&buf);
+            assert_row_widths(&map, sample);
+        }
+
+        // Long runs of repeated CJK punctuation (`。` × 5000, `＝` × 20000)
+        // stay O(n) in time and O(1) in pair-cache size under soft wrap and
+        // repeated edits.
+        for (mark, count) in [('。', 5_000usize), ('＝', 20_000usize)] {
+            let line: String = std::iter::repeat_n(mark, count).collect();
+            let mut buf = Buffer::new(&line);
+            let mut map = DisplayMap::new(Rc::new(measure), 4);
+            map.set_wrap_width(Some(px(520.0)));
+            map.rebuild(&buf);
+            assert!(
+                map.fonts.base.cjk_pair_count() <= 2,
+                "pair cache must stay O(1) for {count} repeated marks"
+            );
+            // Simulate typing 10 characters into the long run.
+            let selections = Selections::default();
+            for _ in 0..10 {
+                let changes = buf.edit(
+                    vec![(0..0, mark.to_string())],
+                    &selections,
+                    &selections,
+                    EditKind::Other,
+                );
+                map.edited(&buf, buf.last_line_span().expect("a span"), &changes);
+            }
+            assert!(
+                map.fonts.base.cjk_pair_count() <= 2,
+                "pair cache must stay O(1) after edits"
+            );
+        }
+
+        // Long run of curly quotes not in CJK context (`“` × 5000 + `a中`)
+        // must stay O(n) rather than re-scanning to the end of the quote run
+        // on every quote.
+        let mut quote_line = "“".repeat(5_000);
+        quote_line.push_str("a中");
+        let mut buf = Buffer::new(&quote_line);
+        let mut map = DisplayMap::new(Rc::new(measure), 4);
+        map.set_wrap_width(Some(px(520.0)));
+        map.rebuild(&buf);
+        let selections = Selections::default();
+        let changes = buf.edit(
+            vec![(0..0, "“".to_string())],
+            &selections,
+            &selections,
+            EditKind::Other,
+        );
+        map.edited(&buf, buf.last_line_span().expect("a span"), &changes);
+        map.assert_widths_measured(&buf);
+
+        // Multi-quote runs followed by CJK punctuation (`’“’“，`) must place
+        // `x_in` and `offset_at` consistently at every quote boundary.
+        let quote_measure = |s: &str| -> Points {
+            let chars: Vec<char> = s.chars().collect();
+            let mut w = 0.0f32;
+            for (i, &c) in chars.iter().enumerate() {
+                if c.is_ascii() {
+                    w += 8.0;
+                } else if is_ambiguous_quote(c) {
+                    // Wider in CJK context (13.0) than Latin (5.0).
+                    let mut l = i;
+                    while l > 0 && is_ambiguous_quote(chars[l - 1]) {
+                        l -= 1;
+                    }
+                    let mut r = i + 1;
+                    while r < chars.len() && is_ambiguous_quote(chars[r]) {
+                        r += 1;
+                    }
+                    let cjk_ctx = (l > 0 && is_cjk_context_char(chars[l - 1]))
+                        || (r < chars.len() && is_cjk_context_char(chars[r]));
+                    w += if cjk_ctx { 13.0 } else { 5.0 };
+                } else {
+                    w += 13.0;
+                }
+            }
+            px(w)
+        };
+        for sample in ["’“’“，", "“”‘’。", "don’t “say” it’s", "中“”‘’a"] {
+            let buf = Buffer::new(sample);
+            let mut map = DisplayMap::new(Rc::new(quote_measure), 4);
+            map.rebuild(&buf);
+            for (off, _) in sample.char_indices() {
+                let x = map.x_in(&buf, 0, off);
+                let hit = map.offset_at(&buf, 0, x);
+                assert_eq!(
+                    hit, off,
+                    "sample {sample:?} at byte {off}: x_in={x:?} hit={hit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cjk_recorded_row_deltas_match_contextual_walker_across_wraps_and_edits() {
+        let chws_measure: Rc<dyn Fn(&str) -> Points> = Rc::new(|s: &str| {
+            let chars: Vec<char> = s.chars().collect();
+            let n = chars.len();
+            let is_open = |c: char| matches!(c, '（' | '「' | '《' | '“' | '‘');
+            let is_close = |c: char| matches!(c, '，' | '。' | '）' | '」' | '》' | '”' | '’');
+            let is_mark = |c: char| is_open(c) || is_close(c);
+            let is_quote = |c: char| matches!(c, '‘' | '’' | '“' | '”');
+            if n == 1 && is_mark(chars[0]) {
+                return px(if is_quote(chars[0]) { 5.0 } else { 13.0 });
+            }
+            let mut w = 0.0f32;
+            for i in 0..n {
+                let c = chars[i];
+                if c.is_ascii() {
+                    w += 8.0;
+                } else if is_mark(c) {
+                    if is_quote(c) {
+                        let prev_cjk = i > 0 && !chars[i - 1].is_ascii();
+                        let next_cjk = i + 1 < n && !chars[i + 1].is_ascii();
+                        if !prev_cjk && !next_cjk {
+                            w += 5.0;
+                            continue;
+                        }
+                    }
+                    let mut adv = 13.0f32;
+                    if is_open(c) {
+                        if i == 0 || is_mark(chars[i - 1]) {
+                            adv = 6.5;
+                        }
+                    } else if i + 1 == n || is_close(chars[i + 1]) {
+                        adv = 6.5;
+                    }
+                    w += adv;
+                } else {
+                    w += 13.0;
+                }
+            }
+            px(w)
+        });
+
+        let sample = "（测试），「继续」。测试（（嵌套）），\n他说“是”，又说“不”。\n（含\t制表符），。测试\n纯汉字无标点的一行文字测试";
+        let mut buf = Buffer::new(sample);
+        let mut map = DisplayMap::new(chws_measure.clone(), 4);
+        map.set_wrap_width(Some(px(95.0)));
+        map.rebuild(&buf);
+        assert!(
+            map.cjk_row_cache.borrow().entries.is_empty(),
+            "on-demand row cache must stay empty until queried"
+        );
+
+        let verify_matches_engine = |map: &DisplayMap, buf: &Buffer| {
+            for r in 0..map.row_count() {
+                let rr = map.row(r).range.clone();
+                let row_str = slice_text(buf.rope(), rr.clone());
+                for (rel, _) in row_str.char_indices() {
+                    let off = rr.start + rel;
+                    let x = map.x_in(buf, r, off);
+                    let hit = map.offset_at(buf, r, x);
+                    assert_eq!(
+                        hit, off,
+                        "row {r} ({row_str:?}) off {rel}: x={x:?} hit={hit}"
+                    );
+                }
+                let end_x = map.x_in(buf, r, rr.end);
+                if !row_str.contains('\t') {
+                    let drawn = chws_measure(&row_str);
+                    assert!(
+                        (end_x.0 - drawn.0).abs() < 1e-3,
+                        "row {r} ({row_str:?}) end: x={end_x:?} != drawn={drawn:?}"
+                    );
+                }
+            }
+        };
+
+        verify_matches_engine(&map, &buf);
+        assert!(
+            !map.cjk_row_cache.borrow().entries.is_empty(),
+            "querying CJK rows should populate the on-demand cache"
+        );
+        // Edit inside a CJK punctuation line and verify cache invalidation + consistency.
+        edit(&mut buf, &mut map, 0..0, "前");
+        assert!(
+            map.cjk_row_cache.borrow().entries.is_empty(),
+            "editing must clear the on-demand row cache"
+        );
+        verify_matches_engine(&map, &buf);
+        let mid = buf.clip(buf.len() / 2);
+        edit(&mut buf, &mut map, mid..mid, "（新），");
+        verify_matches_engine(&map, &buf);
+
+        // Regression cases from Round 3: rows breaking right before a trailing
+        // closing mark (`moved` empty) must match drawn row-end widths exactly.
+        for (line, wrap_w) in [("b」），」", 30.0), ("（“」，。），", 42.0)] {
+            let b = Buffer::new(line);
+            let mut m = DisplayMap::new(chws_measure.clone(), 4);
+            m.set_wrap_width(Some(px(wrap_w)));
+            m.rebuild(&b);
+            assert!(m.row_count() >= 2, "{line:?} should wrap at {wrap_w}");
+            verify_matches_engine(&m, &b);
         }
     }
 }

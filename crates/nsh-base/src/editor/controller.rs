@@ -2415,6 +2415,11 @@ fn measurer(font: &Font) -> Rc<dyn Fn(&str) -> Points> {
 /// How many copies of a short text are measured at once.
 const COPIES: usize = 64;
 
+/// A CJK ideograph that does not trigger contextual half-width spacing
+/// (`chws`) with adjacent CJK punctuation, used to separate copies when
+/// measuring a CJK punctuation mark or run multiple times.
+const CJK_SEPARATOR: &str = "中";
+
 /// The width of `text` in `css` (a CSS `font`), exact enough to sum: text
 /// engines round a measured width up to a whole point, so a char measured
 /// alone is up to a point wider than it draws, and a row of them drifts
@@ -2424,12 +2429,48 @@ const COPIES: usize = 64;
 /// Reads the language untracked: the font effect measures again when it
 /// changes. An effect that happens to measure a char for the first time, as
 /// the one setting the app's decorations does, must not run again for it.
+///
+/// When `text` contains CJK punctuation or curly quotes, repeating it directly
+/// places marks adjacent across copy boundaries and triggers contextual
+/// half-width compression (`chws`) or kerning. Separating copies with a neutral
+/// character (`CJK_SEPARATOR` for CJK punctuation, `"x"` for bare curly quotes)
+/// preserves spacing within `text` while still averaging over `COPIES` copies.
 pub(crate) fn text_width(css: &str, text: &str) -> Points {
     let measure = |text: &str| untracked(|| nsh_core::element::measure_text_in_locale(css, text));
     if text.is_empty() || text.len() > 8 {
         return measure(text);
     }
-    measure(&text.repeat(COPIES)) / COPIES as f32
+    let mut has_cjk_or_quote = false;
+    let mut all_cjk_or_quote = true;
+    let mut has_cjk = false;
+    for c in text.chars() {
+        let cjk = super::display::is_cjk_punctuation(c);
+        let mark = cjk || super::display::is_cjk_punctuation_or_quote(c);
+        has_cjk |= cjk;
+        has_cjk_or_quote |= mark;
+        all_cjk_or_quote &= mark;
+    }
+    if !has_cjk_or_quote {
+        return measure(&text.repeat(COPIES)) / COPIES as f32;
+    }
+    if !all_cjk_or_quote {
+        return measure(text);
+    }
+    if !has_cjk {
+        // Bare curly quotes (`‘’“”`): engines returning fractional advances
+        // (CoreText, DirectWrite) are already exact from one copy without
+        // Latin neighbor kerning; whole-point-rounding engines (Pango, web)
+        // return integers and average 64 `"x"`-separated copies instead.
+        let single = measure(text);
+        if single.0.fract() != 0.0 {
+            return single;
+        }
+    }
+    let sep = if has_cjk { CJK_SEPARATOR } else { "x" };
+    let mut separated = format!("{sep}{text}").repeat(COPIES);
+    separated.push_str(sep);
+    let separators = sep.repeat(COPIES + 1);
+    ((measure(&separated) - measure(&separators)) / COPIES as f32).max(Points::ZERO)
 }
 
 /// The app's fold range as the editor's lines.
