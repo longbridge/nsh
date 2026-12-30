@@ -143,5 +143,8 @@ fn a_workspace_that_links_two_nsh_is_stopped_before_it_compiles() {
     );
     gauge("nsh-core = { path = \"../core\" }\n");
     assert_eq!(links_twice(&app), None);
+    // The lock there now has one: an nshm added since is still seen.
+    gauge("nsh-core = { path = \"../old-core\", version = \"0.0.1\" }\n");
+    assert!(links_twice(&app).is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1392,14 +1392,10 @@ pub(super) fn linked_twice(workspace: &Path, triple: Option<&str>) -> Option<Str
 }
 
 /// [`linked_twice`] before the build, for a workspace just written: Cargo
-/// resolves it when its lock is missing, or holds two `nsh-core` that a
-/// corrected dependency may have made one. `None` too when Cargo cannot
-/// resolve it, which the build reports.
+/// brings its lock up to date first, as the one there may be from before a
+/// dependency was added or corrected. `None` too when Cargo cannot resolve
+/// it, which the build reports.
 pub(super) fn links_twice(workspace: &Path) -> Option<String> {
-    let lock = fs::read_to_string(workspace.join("Cargo.lock")).unwrap_or_default();
-    if nsh_core_versions(&lock).len() == 1 {
-        return None;
-    }
     let output = cargo_command()
         .args(["metadata", "--format-version", "1", "--manifest-path"])
         .arg(workspace.join("Cargo.toml"))
