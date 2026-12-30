@@ -2435,8 +2435,19 @@ struct Hit {
 }
 
 /// Finds the nearest mounted destination, bounded by the native modal root.
-pub(crate) fn file_drop_target(surface: &Surface, x: f32, y: f32) -> Option<NshView> {
-    let mut view = pick(&surface.input_root(), x, y, false)?.view;
+pub(crate) fn file_drop_target(
+    surface: &Surface,
+    window: NodeId,
+    x: f32,
+    y: f32,
+) -> Option<NshView> {
+    // Drawn alerts and action sheets are hosted items, skipped by this pick.
+    // OLE can call back during another window's dispatch, so use the
+    // destination's own window for both the modal check and the hit test.
+    if crate::system::dialog_shown_in(surface, window) {
+        return None;
+    }
+    let mut view = pick(&root_view(surface, window)?, x, y, false)?.view;
     loop {
         if view.state().events.contains(EventKind::FileDrop) {
             return Some(view);

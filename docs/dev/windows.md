@@ -953,6 +953,12 @@ window. The embedding UI thread must initialize OLE, as for other embedded COM
 features (`OleInitialize`); the standalone runner already does so. Registration
 ends when the last destination disappears or the surface stops.
 
+The OLE destination uses its own window's root even during a nested input
+dispatch. A drawn alert or action sheet ends the hover in that window and
+blocks drops there until dismissal. The offer stays live so the next
+`DragOver` can enter again. If the source opens a dialog or the destination
+goes away during `GetData`, the drop is rejected.
+
 `DragEnter` reads and retains the `CF_HDROP` filename list (not file contents)
 for `onFileDragEnter`, keeping `QueryGetData` eligibility when `CF_HDROP` fails
 to render at entry and reporting no URL while `CF_HDROP` is offered (unless
