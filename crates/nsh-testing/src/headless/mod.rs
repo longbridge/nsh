@@ -464,6 +464,10 @@ pub struct Headless {
     failing_images: Vec<stub::Url>,
     /// The URLs that fail to open ([`Headless::fail_open_urls`]).
     failing_url_opens: Vec<stub::Url>,
+    /// The back target a press was made with, until the press comes back
+    /// untaken (a listener returned false or nothing) and it is gone back
+    /// to ([`Headless::go_back`]).
+    back_after_press: Option<Back>,
     /// The stand-ins the app's sets give headless runs, by name, installed
     /// when the app started ([`Headless::call_fake`]).
     fakes: Vec<(&'static str, Arc<dyn nsh_core::fake::Fake>)>,
@@ -772,6 +776,7 @@ impl Headless {
             save_path: None,
             failing_images: Vec::new(),
             failing_url_opens: Vec::new(),
+            back_after_press: None,
             fakes,
             audio,
             step: "open".to_owned(),
@@ -1808,7 +1813,20 @@ impl Headless {
             );
         }
         if let Some(window) = self.screen.take_back_asked() {
-            self.go_back_to(self.screen.back_target_in(window));
+            match self.back_after_press.take() {
+                // A press the runner made came back untaken (a listener
+                // returned false or nothing, #9242): go back with the
+                // target it was made with, as the platform's pop does at
+                // once.
+                Some(target) => {
+                    self.go_back_to(target);
+                }
+                // The app asked for a back of its own (its `Navigation`'s
+                // `go_back`): it names the window to go back in.
+                None => {
+                    self.go_back_to(self.screen.back_target_in(window));
+                }
+            }
         }
         // A page's history follows its pages, dialogs and address.
         self.sync_history();
@@ -2608,6 +2626,11 @@ impl Headless {
         if !matches!(target, Back::Close { .. }) && self.screen.hears(ROOT_ID, EventKind::BackPress)
         {
             control.dispatch_event(ROOT_ID, EventKind::BackPress, EventPayload::None);
+            // The untaken press's own target: when it comes back (a listener
+            // returned false or nothing, #9242), go back with it, as the
+            // platform's pop does at once — not with a target recomputed
+            // after the listener ran.
+            self.back_after_press = Some(target);
             return true;
         }
         self.go_back_to(target)

@@ -10,7 +10,9 @@ function App() {
   const dialogOpen = signal(false);
   const dialogPopoverOpen = signal(false);
   const backHits = signal(0);
+  const fallHits = signal(0);
   let offBack: (() => void) | null = null;
+  let offFallBack: (() => void) | null = null;
 
   const armBack = () => {
     offBack?.();
@@ -22,6 +24,19 @@ function App() {
   const disarmBack = () => {
     offBack?.();
     offBack = null;
+  };
+  // A listener that never takes the press: the default back (the top stack
+  // pops) should still run after it (#9242).
+  const armFallBack = () => {
+    offFallBack?.();
+    offFallBack = BackHandler.on("press", () => {
+      fallHits.update((n) => n + 1);
+      return false;
+    });
+  };
+  const disarmFallBack = () => {
+    offFallBack?.();
+    offFallBack = null;
   };
 
   function Home() {
@@ -77,6 +92,12 @@ function App() {
           <View testID="disarm-back" style={{ width: 120, height: 30 }} onPress={disarmBack}>
             <Text>Disarm back</Text>
           </View>
+          <View testID="arm-fall-back" style={{ width: 120, height: 30 }} onPress={armFallBack}>
+            <Text>Arm fall-through back</Text>
+          </View>
+          <View testID="disarm-fall-back" style={{ width: 120, height: 30 }} onPress={disarmFallBack}>
+            <Text>Disarm fall-through back</Text>
+          </View>
           <Popover
             open={popoverOpen()}
             onOpenChange={(e) => popoverOpen.set(e.open)}
@@ -112,6 +133,7 @@ function App() {
   return (
     <View style={{ flex: 1 }}>
       <Text>{`Back hits: ${backHits()}`}</Text>
+      <Text>{`Fall hits: ${fallHits()}`}</Text>
       <NavStack state={nav} style={{ flex: 1 }}>
         {(route) => (route.name === "home" ? <Home /> : <Detail />)}
       </NavStack>
