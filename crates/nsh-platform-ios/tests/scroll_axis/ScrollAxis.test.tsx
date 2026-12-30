@@ -19,3 +19,17 @@ test("a scroll view keeps its place across its axis", async () => {
   expect(at(app, "strip", "cards")).toEqual([-80, 16]);
   expect(at(app, "list", "row 5")).toEqual([24, 0]);
 });
+
+test("a scroll view follows the inset beside its content", async () => {
+  const app = await open("./App.tsx");
+  await app.waitFor("text:Row 0");
+  await app.press("Grow");
+  await app.wait(300);
+  expect(at(app, "strip", "cards")).toEqual([24, 26]);
+  expect(at(app, "list", "row 0")).toEqual([34, 16]);
+  await app.press("Go");
+  await app.waitFor("text:Row 5");
+  await app.wait(300);
+  expect(at(app, "strip", "cards")).toEqual([-80, 26]);
+  expect(at(app, "list", "row 5")).toEqual([34, 0]);
+});
