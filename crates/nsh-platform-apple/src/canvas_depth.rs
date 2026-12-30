@@ -1080,6 +1080,42 @@ mod tests {
         assert_eq!(mapped(&spare), 0);
     }
 
+    /// Nothing here takes an image of the float bitmap itself. One that does
+    /// must not see the next bitmap painted in the same memory.
+    #[test]
+    fn an_image_of_the_floats_keeps_its_pixels_when_their_memory_is_used_again() {
+        let spare = SpareFloats::empty();
+        // Read before its memory is used again, and only after.
+        for read_first in [true, false] {
+            let mut taken = None;
+            let paint = |cx: &CGContext| {
+                middle(cx);
+                taken = CGBitmapContextCreateImage(Some(cx));
+            };
+            spare.rasterized(Depth::Float, 64, 64, paint).unwrap();
+            let taken = taken.unwrap();
+            let mut want = None;
+            spare
+                .rasterized(Depth::Float, 64, 64, |cx| {
+                    middle(cx);
+                    want = CGBitmapContextCreateImage(Some(cx)).map(|image| pixels(&image));
+                })
+                .unwrap();
+            let want = want.unwrap();
+            assert!(want.iter().any(|&b| b != 0));
+            if read_first {
+                assert!(pixels(&taken) == want);
+            }
+            for round in 0..4 {
+                let color = 0x0f0f_0f0f_u32.wrapping_mul(round * 2 + 1) | 0x80;
+                spare
+                    .rasterized(Depth::Float, 64, 64, untidy(color))
+                    .unwrap();
+                assert!(pixels(&taken) == want, "read first {read_first}, {round}");
+            }
+        }
+    }
+
     #[test]
     fn trimming_clears_the_floats_of_every_canvas() {
         let canvases = [SpareFloats::new(), SpareFloats::new()];

@@ -1968,6 +1968,19 @@ pub(super) mod tests {
         let done = run_at_once(jobs);
         assert!(done.iter().all(|d| d.image.is_some()));
         assert!(floats.upgrade().is_none());
+
+        // As with a drawing that is not tiled, such as an empty one: a
+        // canvas's drawing is only ever replaced.
+        let mut canvas = CanvasState::default();
+        canvas.set_drawing(blended(2000, Composite::Multiply));
+        canvas.set_args(&args(0.0, 0.0, 1.0), None);
+        for done in run_at_once(canvas.tile_frame(VIEW, SCALE, now).unwrap().jobs) {
+            canvas.tile_done(done);
+        }
+        let floats = Arc::downgrade(&canvas.tiled.as_deref().unwrap().floats);
+        assert!(!floats.upgrade().unwrap().is_empty());
+        canvas.set_drawing(Arc::default());
+        assert!(floats.upgrade().is_none());
     }
 
     #[test]
