@@ -2249,22 +2249,29 @@ mod tests {
             let mut decor = Decor::default();
             decor.apply(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
 
-            // Shut, then open again from where it is halfway.
-            for (key, height, old) in [
-                (ns_string!("bounds.size"), f64::from(line), 160.0),
-                (
-                    ns_string!("bounds.size-2"),
-                    160.0,
-                    80.0 + f64::from(line) / 2.0,
-                ),
+            // Shut, then open again from about halfway: the box goes on
+            // shutting for as long as a busy machine takes to get there.
+            let mut shutting = None;
+            for (key, height) in [
+                (ns_string!("bounds.size"), f64::from(line)),
+                (ns_string!("bounds.size-2"), 160.0),
             ] {
+                let old = |now: f64| match shutting {
+                    None => 160.0,
+                    Some(begin) => 160.0 + (f64::from(line) - 160.0) * (now - begin) / 100.0,
+                };
+                let earliest = CACurrentMediaTime();
                 view.setBounds(size(height));
                 let resize =
                     CABasicAnimation::animationWithKeyPath(Some(ns_string!("bounds.size")));
                 resize.setDuration(100.0);
-                resize.setBeginTime(CACurrentMediaTime() - 50.0);
+                let begin = CACurrentMediaTime() - 50.0;
+                resize.setBeginTime(begin);
                 view.layer().addAnimation_forKey(&resize, Some(key));
                 decor.apply_along(&view, Kind::View, &style.view, Color::TRANSPARENT, mtm);
+                // It only shrinks until then.
+                let old = old(CACurrentMediaTime()) - 1.0..=old(earliest) + 1.0;
+                shutting = Some(begin);
 
                 // SAFETY: a plain getter.
                 let layers = unsafe { view.layer().sublayers() }
@@ -2287,7 +2294,7 @@ mod tests {
                     // The mask's path is the area around the box.
                     if i > 0 {
                         let start = size_of(&from, key).height;
-                        assert!((start - old).abs() < 5.0, "{key} starts at {start}");
+                        assert!(old.contains(&start), "{key} starts at {start}, not {old:?}");
                         assert_eq!(size_of(&to, key).height, height, "{key}");
                     }
                     // Outlines with every segment are the same once more.
