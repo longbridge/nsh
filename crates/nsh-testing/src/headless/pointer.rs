@@ -43,8 +43,9 @@ enum Mode {
     Free,
     /// A pan of the view.
     Pan(NodeId),
-    /// The scroll view, dragged from its offset then and the finger there.
-    Scroll(NodeId, Points, Point<Points>),
+    /// The scroll view, dragged from its offset then and the finger there,
+    /// and the offset the drag last gave it.
+    Scroll(NodeId, Points, Point<Points>, Points),
     /// The mouse selects in the selectable view.
     Select(NodeId),
 }
@@ -159,6 +160,13 @@ impl Headless {
             finger.time += still.as_secs_f64() * 1000.0;
         }
         self.finger_lifted(finger);
+    }
+
+    /// Whether the finger [`Self::drag_and_hold`] left down scrolls `view`.
+    pub(super) fn held_scroll(&self, view: NodeId) -> bool {
+        self.finger
+            .as_ref()
+            .is_some_and(|finger| matches!(finger.mode, Mode::Scroll(id, ..) if id == view))
     }
 
     fn drag_from(
@@ -389,7 +397,7 @@ impl Headless {
                     finger.gate = None;
                     let from = self.scroll_offset(view);
                     self.send(view, EventKind::ScrollDragStart, self.scroll_payload(view));
-                    finger.mode = Mode::Scroll(view, from, at);
+                    finger.mode = Mode::Scroll(view, from, at, from);
                 }
                 None => {}
             }
@@ -401,13 +409,17 @@ impl Headless {
             Mode::Pan(view) => self
                 .animator
                 .pan_moved(view, point(tx, ty), &mut self.screen),
-            Mode::Scroll(view, from, origin) => {
+            Mode::Scroll(view, from, origin, set) => {
                 let along = if self.scroll_horizontal(view) {
                     origin.x - at.x
                 } else {
                     origin.y - at.y
                 };
+                // What moved the offset meanwhile (a `contentInset`, the
+                // app's `scrollTo`) moves the drag with it, as in `scroll`.
+                let from = from + self.scroll_offset(view) - set;
                 self.scroll_dragged(view, from + along);
+                finger.mode = Mode::Scroll(view, from, origin, self.scroll_offset(view));
             }
             Mode::Idle | Mode::Free | Mode::Select(_) => {}
         }

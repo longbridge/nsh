@@ -1,9 +1,10 @@
-//! Content that shrinks while its scroll view still moves leaves the view
-//! at the content's new end once the motion is over, not past it, where
-//! nothing shows: a flick's glide that runs out by itself, and a spring
-//! back from past the old end. The view hides its scroll indicator, whose
-//! fade would run the frames that take the offset back. The window is
-//! ordered in without activating the app, and the momentum goes to the
+//! Content that shrinks while its scroll view still moves takes the view to
+//! the content's new end at once, not once the motion is over: past the end
+//! nothing shows. A flick's glide springs back from the new end, a spring
+//! back from past the old end goes on at the new one, and fingers still on
+//! the trackpad stretch the content from there. The view hides its scroll
+//! indicator, whose fade would run the frames that take the offset back.
+//! The window is ordered in without activating the app, and the momentum goes to the
 //! surface's view directly, so the check takes the focus from no one. The
 //! display's frames run the motion: the screen must be unlocked.
 use std::{
@@ -32,6 +33,10 @@ static SCROLL_ENDS: AtomicUsize = AtomicUsize::new(0);
 const VIEWPORT: f64 = 240.0;
 const TALL: f64 = 8000.0;
 const SHORT: f64 = 1000.0;
+
+/// How far past the end (points) a view may show while it springs back: a
+/// glide of these flicks' 10 points per ms goes 91 past the edge it meets.
+const SPRING: f64 = 100.0;
 
 /// Where the events land, in the window's content (AppKit's, y up).
 const AT: (f64, f64) = (200.0, 120.0);
@@ -108,10 +113,28 @@ fn find(view: &NSView, id: &str) -> Option<Retained<NSView>> {
     view.subviews().iter().find_map(|child| find(&child, id))
 }
 
-/// Scrolls down by `drags` moves of 80 points and lets go, with the
-/// system's momentum after it when `momentum`, and shrinks the content
-/// while the view still moves: the offset it rests at.
-fn check(name: &str, drags: usize, momentum: bool) -> f64 {
+/// What moves the view while its content shrinks.
+#[derive(Clone, Copy, PartialEq)]
+enum Moves {
+    /// The fingers let go, and the system's momentum follows.
+    Glide,
+    /// The fingers let go past the end.
+    Spring,
+    /// The fingers stay on the trackpad.
+    Fingers,
+}
+
+/// The offset `container` shows: its bounds', and what its layer moves its
+/// sublayers by until the bounds follow.
+fn shown(container: &NSView) -> f64 {
+    let moved = container.layer().map_or(0.0, |l| l.sublayerTransform().m42);
+    container.bounds().origin.y - moved
+}
+
+/// Scrolls down by `drags` moves of 80 points and shrinks the content while
+/// the view still moves as `moves` says: the offset it rests at.
+fn check(name: &str, drags: usize, moves: Moves) -> f64 {
+    let momentum = moves == Moves::Glide;
     SHRINK.store(false, Ordering::SeqCst);
     SCROLL_ENDS.store(0, Ordering::SeqCst);
     let mtm = MainThreadMarker::new().unwrap();
@@ -164,7 +187,9 @@ fn check(name: &str, drags: usize, momentum: bool) -> f64 {
     for _ in 0..drags {
         send(wheel(&window, 80, 2, 0));
     }
-    send(wheel(&window, 0, 4, 0));
+    if moves != Moves::Fingers {
+        send(wheel(&window, 0, 4, 0));
+    }
     if momentum {
         send(wheel(&window, 40, 0, 1));
     }
@@ -179,6 +204,33 @@ fn check(name: &str, drags: usize, momentum: bool) -> f64 {
         0,
         "{name}: the content must shrink while the view still moves"
     );
+    let container = list
+        .subviews()
+        .iter()
+        .find(|v| v.class().name().to_str() != Ok("NshScrollOverlay"))
+        .expect("the list's container");
+    // The next frames take it back, whatever still moves it.
+    pump(100);
+    let last = SHORT - VIEWPORT;
+    if moves == Moves::Fingers {
+        let at = shown(&container);
+        println!("shrunk scroll {name}: shows at {at} under the fingers");
+        assert!(
+            (at - last).abs() < 0.5,
+            "{name}: resting fingers leave the view at the new end, {last}, not at {at}"
+        );
+        // A move further out stretches it from the new end, by a twentieth.
+        send(wheel(&window, 80, 2, 0));
+        pump(100);
+        let at = shown(&container);
+        println!("shrunk scroll {name}: shows at {at} after a move of 80");
+        assert!(
+            (at - last - 4.0).abs() < 0.5,
+            "{name}: a move of 80 stretches the view 4 past the new end, {last}, not to {at}"
+        );
+        send(wheel(&window, 0, 4, 0));
+    }
+    let mut farthest = shown(&container);
     // The system's momentum goes on past the glide, which ends by itself.
     while SCROLL_ENDS.load(Ordering::SeqCst) == 0 {
         assert!(Instant::now() < end, "{name}: the motion must end");
@@ -187,17 +239,16 @@ fn check(name: &str, drags: usize, momentum: bool) -> f64 {
         } else {
             pump(8);
         }
+        farthest = farthest.max(shown(&container));
     }
+    println!("shrunk scroll {name}: showed at most {farthest}");
+    assert!(
+        farthest < last + SPRING,
+        "{name}: the view must not show past the new end, {last}, but went to {farthest}"
+    );
     // Past the bounds commit's rest wait: AppKit's bounds hold the offset.
     pump(600);
-    let rest = list
-        .subviews()
-        .iter()
-        .find(|v| v.class().name().to_str() != Ok("NshScrollOverlay"))
-        .expect("the list's container")
-        .bounds()
-        .origin
-        .y;
+    let rest = container.bounds().origin.y;
     println!("shrunk scroll {name}: rests at {rest}");
     surface.stop();
     window.close();
@@ -208,9 +259,14 @@ pub(super) fn run() {
     let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     app.finishLaunching();
-    // 3,200 points down, then a glide; and past the end, then a spring back.
-    let rests = [("glide", 40, true), ("spring", 110, false)]
-        .map(|(name, drags, momentum)| (name, check(name, drags, momentum)));
+    // 3,200 points down, then a glide or fingers that stay; and past the
+    // end, then a spring back.
+    let rests = [
+        ("glide", 40, Moves::Glide),
+        ("spring", 110, Moves::Spring),
+        ("fingers", 40, Moves::Fingers),
+    ]
+    .map(|(name, drags, moves)| (name, check(name, drags, moves)));
     for (name, rest) in rests {
         assert!(
             (rest - (SHORT - VIEWPORT)).abs() < 0.5,

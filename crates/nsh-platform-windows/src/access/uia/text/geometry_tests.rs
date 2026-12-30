@@ -1,5 +1,5 @@
-//! Exercise the COM providers against a mounted, windowless RichEdit.
-//! The test surface has no HWND, so client (0, 0) is screen (0, 0).
+//! Exercise the COM providers against a windowless RichEdit. Except for
+//! AppView tests, the surface has no HWND and client (0, 0) is screen (0, 0).
 
 use std::rc::Rc;
 
@@ -62,19 +62,23 @@ impl Field {
     }
 
     fn visible(&self) -> Vec<String> {
-        // SAFETY: the provider returns an owned VT_UNKNOWN array of text
-        // ranges. GetElement gives us one reference to release per element.
-        unsafe {
-            let array = self.provider.GetVisibleRanges().unwrap();
-            let mut result = Vec::new();
-            for i in 0..=SafeArrayGetUBound(array, 1).unwrap() {
-                let mut item: Option<ITextRangeProvider> = None;
-                SafeArrayGetElement(array, &i, (&raw mut item).cast()).unwrap();
-                result.push(item.unwrap().GetText(-1).unwrap().to_string());
-            }
-            SafeArrayDestroy(array).unwrap();
-            result
+        visible(&self.provider)
+    }
+}
+
+fn visible(provider: &ITextProvider2) -> Vec<String> {
+    // SAFETY: the provider returns an owned VT_UNKNOWN array of text
+    // ranges. GetElement gives us one reference to release per element.
+    unsafe {
+        let array = provider.GetVisibleRanges().unwrap();
+        let mut result = Vec::new();
+        for i in 0..=SafeArrayGetUBound(array, 1).unwrap() {
+            let mut item: Option<ITextRangeProvider> = None;
+            SafeArrayGetElement(array, &i, (&raw mut item).cast()).unwrap();
+            result.push(item.unwrap().GetText(-1).unwrap().to_string());
         }
+        SafeArrayDestroy(array).unwrap();
+        result
     }
 }
 
@@ -91,6 +95,346 @@ fn rectangles(span: &ITextRangeProvider) -> Vec<[f64; 4]> {
         SafeArrayDestroy(array).unwrap();
         rows
     }
+}
+
+fn alert_input(
+    surface: &Rc<Surface>,
+    window: nsh_core::NodeId,
+    value: &str,
+) -> (u64, ITextProvider2) {
+    show_alert_input(surface, window, value, true)
+}
+
+fn show_alert_input(
+    surface: &Rc<Surface>,
+    window: nsh_core::NodeId,
+    value: &str,
+    reduce_motion: bool,
+) -> (u64, ITextProvider2) {
+    use nsh_core::{AlertDialogRequest, DialogButton, DialogButtonStyle, DialogInput};
+    let mut env = surface.environment.get();
+    env.reduce_motion = reduce_motion;
+    surface.environment.set(env);
+    crate::system::show_dialog(
+        surface,
+        window,
+        &AlertDialogRequest {
+            id: 9,
+            title: Some("Rename item".into()),
+            message: Some("Enter a new name.".into()),
+            buttons: vec![DialogButton {
+                text: "Rename".into(),
+                style: DialogButtonStyle::Default,
+            }],
+            cancelable: true,
+            sheet: false,
+            input: Some(DialogInput::new(value)),
+        },
+    );
+    let serial = crate::system::active_dialog(surface, window)
+        .unwrap()
+        .serial;
+    let field = dialog_input_provider(surface.key(), serial);
+    // SAFETY: the active dialog owns this field on the test thread.
+    let provider = unsafe {
+        field
+            .GetPatternProvider(UIA_TextPattern2Id)
+            .unwrap()
+            .cast()
+            .unwrap()
+    };
+    (serial, provider)
+}
+
+#[test]
+fn alert_input_geometry_follows_the_text_and_not_the_selection() {
+    let app = crate::app::AppView::new(None, Default::default()).unwrap();
+    let surface = app.surface();
+    surface.resized((640, 480), 1.);
+    surface.root.state_mut().frame = rect(0., 0., 640., 480.);
+    let (serial, provider) = alert_input(surface, nsh_core::ROOT_ID, "Quarterly Report");
+    let span = |a, b| range(surface.key(), Source::DialogInput(serial), a, b);
+    let first = span(0, 9);
+    let last = span(10, 16);
+    let [x, y, w, h] = rectangles(&last)[0];
+    let [left, _, width, _] = rectangles(&first)[0];
+    assert!(left + width <= x + 1., "{left} + {width} > {x}");
+    assert!(rectangles(&span(4, 4)).is_empty());
+    // SAFETY: all ranges belong to the live dialog on this thread.
+    unsafe {
+        first.Select().unwrap();
+        let hit = provider
+            .RangeFromPoint(UiaPoint {
+                x: x + w * 0.5,
+                y: y + h * 0.5,
+            })
+            .unwrap();
+        let at = hit
+            .CompareEndpoints(
+                TextPatternRangeEndpoint_Start,
+                &last,
+                TextPatternRangeEndpoint_Start,
+            )
+            .unwrap();
+        assert!((1..6).contains(&at), "{at}");
+        assert_eq!(visible(&provider), ["Quarterly Report"]);
+        let input = crate::system::dialog_access(surface, serial)
+            .unwrap()
+            .input
+            .unwrap();
+        assert_eq!(input.selection, (0, 9));
+        crate::system::clear(surface);
+        assert_eq!(
+            last.GetBoundingRectangles().unwrap_err().code(),
+            not_available().code()
+        );
+    }
+}
+
+#[test]
+fn alert_input_tracks_the_opening_card() {
+    let app = crate::app::AppView::new(None, Default::default()).unwrap();
+    let surface = app.surface();
+    surface.resized((640, 480), 1.);
+    surface.root.state_mut().frame = rect(0., 0., 640., 480.);
+    let (serial, provider) =
+        show_alert_input(surface, nsh_core::ROOT_ID, "Quarterly Report", false);
+    surface.step_frame_clients_at(1.);
+    surface.step_frame_clients_at(1.025);
+    let first = range(surface.key(), Source::DialogInput(serial), 0, 9);
+    let [x, y, w, h] = rectangles(&first)[0];
+    // SAFETY: the opening alert is still mounted on this thread.
+    unsafe {
+        let hit = provider
+            .RangeFromPoint(UiaPoint { x, y: y + h / 2. })
+            .unwrap();
+        assert!(
+            hit.Compare(&range(surface.key(), Source::DialogInput(serial), 0, 0))
+                .unwrap()
+                .as_bool()
+        );
+    }
+    surface.step_frame_clients_at(2.);
+    let settled = rectangles(&first)[0];
+    assert!(x < settled[0] && w > settled[2], "{x}, {w} vs {settled:?}");
+    crate::system::clear(surface);
+}
+
+#[test]
+fn alert_input_geometry_tracks_edits_and_preserves_utf16_offsets() {
+    let app = crate::app::AppView::new(None, Default::default()).unwrap();
+    let surface = app.surface();
+    surface.resized((960, 720), 1.5);
+    surface.root.state_mut().frame = rect(0., 0., 640., 480.);
+    let (serial, provider) = alert_input(surface, nsh_core::ROOT_ID, "");
+    // SAFETY: a retained provider for the active field on this thread.
+    unsafe {
+        assert!(rectangles(&provider.DocumentRange().unwrap()).is_empty());
+        assert_eq!(visible(&provider), [""]);
+        assert!(crate::system::set_dialog_input_value(
+            surface,
+            serial,
+            "ab😀xyz"
+        ));
+        let span = |a, b| range(surface.key(), Source::DialogInput(serial), a, b);
+        let tail = span(4, 7);
+        let [x, y, _, h] = rectangles(&tail)[0];
+        let hit = provider
+            .RangeFromPoint(UiaPoint { x, y: y + h / 2. })
+            .unwrap();
+        assert!(hit.Compare(&span(4, 4)).unwrap().as_bool());
+        assert_eq!(visible(&provider), ["ab😀xyz"]);
+        assert!(crate::system::set_dialog_input_value(surface, serial, "ab"));
+        assert!(rectangles(&tail).is_empty());
+    }
+    crate::system::clear(surface);
+}
+
+#[test]
+fn alert_input_geometry_tracks_horizontal_scroll_in_a_secondary_window() {
+    let app = crate::app::AppView::new(None, Default::default()).unwrap();
+    let surface = app.surface();
+    let hwnd = crate::app_window::tests::open_test_window(surface, 7, None);
+    surface.view(7).unwrap().state_mut().frame = rect(0., 0., 640., 480.);
+    let text = "0123456789".repeat(20);
+    let (serial, provider) = alert_input(surface, 7, &text);
+    let span = |a, b| range(surface.key(), Source::DialogInput(serial), a, b);
+    let head = span(0, 5);
+    let tail = span(195, 200);
+    let before = crate::system::dialog_access(surface, serial).unwrap();
+    scroll_range(&head, true);
+    assert!(rectangles(&tail).is_empty());
+    let shown = visible(&provider).concat();
+    assert!(
+        shown.starts_with("01234") && shown.len() < text.len(),
+        "{shown}"
+    );
+    let [x, y, _, h] = rectangles(&head)[0];
+    let (ox, oy) = super::super::client_origin(hwnd);
+    let scale = f64::from(crate::window::dpi(hwnd)) / 96.;
+    let bounds = before.input.as_ref().unwrap().rect.unwrap();
+    assert!(x > ox + f64::from(bounds.origin.x.0) * scale);
+    assert!(y >= oy + f64::from(bounds.origin.y.0) * scale);
+    // SAFETY: the provider and ranges belong to the same live secondary window.
+    unsafe {
+        let hit = provider
+            .RangeFromPoint(UiaPoint { x, y: y + h / 2. })
+            .unwrap();
+        assert!(hit.Compare(&span(0, 0)).unwrap().as_bool());
+    }
+    scroll_range(&tail, false);
+    assert!(rectangles(&head).is_empty());
+    assert!(!rectangles(&tail).is_empty());
+    assert!(visible(&provider).concat().ends_with("56789"));
+    let after = crate::system::dialog_access(surface, serial).unwrap();
+    assert_eq!(
+        after.input.unwrap().selection,
+        before.input.unwrap().selection
+    );
+    assert_eq!(after.focus, before.focus);
+    crate::system::clear(surface);
+    crate::app_window::close_all(surface);
+}
+
+#[test]
+fn single_line_bounds_follow_the_focused_field_and_its_text_direction() {
+    let field = Field::new("Quarterly Report", 270., 40., false);
+    field.view.state_mut().frame = rect(190., 90., 278., 52.);
+    text_input::focus(&field.view);
+    let [x, y, _, h] = rectangles(&field.span(10, 16))[0];
+    // SAFETY: these providers address the same mounted field.
+    unsafe {
+        assert!(
+            field
+                .at(x, y + h / 2.)
+                .Compare(&field.span(10, 10))
+                .unwrap()
+                .as_bool()
+        );
+    }
+    for text in ["שלום", "سلام", "abc שלום", "שלום 123", "A😀B"] {
+        text_input::value(&field.view, text, 0);
+        assert_eq!(field.visible(), [text], "{text}");
+        let rows = rectangles(&field.document());
+        assert_eq!(rows.len(), 1, "{text}");
+        assert!(rows[0][0] >= 194. && rows[0][2] > 0., "{text}: {rows:?}");
+    }
+}
+
+fn check_bidi(provider: &ITextProvider2, span: impl Fn(u32, u32) -> ITextRangeProvider) {
+    let mut boxes = Vec::new();
+    for i in [0, 1, 3, 2, 4, 5] {
+        let rows = rectangles(&span(i, i + 1));
+        assert_eq!(rows.len(), 1, "{i}");
+        let [x, y, w, h] = rows[0];
+        // SAFETY: read insertion points in this thread's active field.
+        unsafe {
+            let hit = provider
+                .RangeFromPoint(UiaPoint {
+                    x: x + w * 0.5,
+                    y: y + h * 0.5,
+                })
+                .unwrap();
+            let at = hit
+                .CompareEndpoints(
+                    TextPatternRangeEndpoint_Start,
+                    &span(0, 0),
+                    TextPatternRangeEndpoint_Start,
+                )
+                .unwrap();
+            boxes.push((i, x, w, at));
+        }
+    }
+    for &(i, _, _, at) in &boxes {
+        assert!((i as i32..=i as i32 + 1).contains(&at), "{boxes:?}");
+    }
+    assert!(
+        boxes
+            .windows(2)
+            .all(|pair| (pair[0].1 + pair[0].2 - pair[1].1).abs() <= 1.),
+        "{boxes:?}"
+    );
+    assert_eq!(rectangles(&span(1, 3)).len(), 2);
+    assert_eq!(visible(provider), ["abאבcd"]);
+}
+
+#[test]
+fn bidi_edges_in_alert() {
+    let app = crate::app::AppView::new(None, Default::default()).unwrap();
+    let surface = app.surface();
+    surface.resized((640, 480), 1.);
+    surface.root.state_mut().frame = rect(0., 0., 640., 480.);
+    let (serial, provider) = alert_input(surface, nsh_core::ROOT_ID, "abאבcd");
+    check_bidi(&provider, |a, b| {
+        range(surface.key(), Source::DialogInput(serial), a, b)
+    });
+    crate::system::clear(surface);
+}
+
+#[test]
+fn bidi_edges_in_input() {
+    let field = Field::new("abאבcd", 270., 40., false);
+    text_input::focus(&field.view);
+    check_bidi(&field.provider, |a, b| field.span(a, b));
+}
+
+#[test]
+fn arabic_digits_with_a_neutral_separator_keep_their_own_bounds() {
+    let text = "١٢ ٣٤";
+    let check = |provider: &ITextProvider2, span: &dyn Fn(u32, u32) -> ITextRangeProvider| {
+        assert_eq!(visible(provider), [text]);
+        let first = rectangles(&span(0, 2))[0];
+        let last = rectangles(&span(3, 5))[0];
+        assert!(first[0] + first[2] <= last[0] || last[0] + last[2] <= first[0]);
+    };
+    let field = Field::new(text, 120., 40., false);
+    check(&field.provider, &|a, b| field.span(a, b));
+    let app = crate::app::AppView::new(None, Default::default()).unwrap();
+    let surface = app.surface();
+    surface.resized((640, 480), 1.);
+    surface.root.state_mut().frame = rect(0., 0., 640., 480.);
+    let (serial, provider) = alert_input(surface, nsh_core::ROOT_ID, text);
+    check(&provider, &|a, b| {
+        range(surface.key(), Source::DialogInput(serial), a, b)
+    });
+    crate::system::clear(surface);
+}
+
+#[test]
+fn clipped_bidi_text_exposes_disjoint_logical_ranges() {
+    // In visual order the left edge is abג and the right edge is אcd.
+    let text = format!("abא{}גcd", "ב".repeat(80));
+    let check = |provider: &ITextProvider2, span: &dyn Fn(u32, u32) -> ITextRangeProvider| {
+        scroll_range(&span(0, 2), true);
+        let left = visible(provider);
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert_eq!(left[0], "ab");
+        assert!(left[1].ends_with('ג') && !left[1].contains('א'), "{left:?}");
+        assert!(rectangles(&span(2, 3)).is_empty());
+        scroll_range(&span(2, 3), false);
+        assert!(!rectangles(&span(2, 3)).is_empty());
+        assert!(visible(provider).concat().contains('א'));
+        scroll_range(&span(84, 86), false);
+        let right = visible(provider);
+        assert_eq!(right.len(), 2, "{right:?}");
+        assert!(
+            right[0].starts_with('א') && !right[0].contains('ג'),
+            "{right:?}"
+        );
+        assert_eq!(right[1], "cd");
+        assert!(rectangles(&span(83, 84)).is_empty());
+    };
+    let field = Field::new(&text, 120., 40., false);
+    check(&field.provider, &|a, b| field.span(a, b));
+    let app = crate::app::AppView::new(None, Default::default()).unwrap();
+    let surface = app.surface();
+    surface.resized((640, 480), 1.);
+    surface.root.state_mut().frame = rect(0., 0., 640., 480.);
+    let (serial, provider) = alert_input(surface, nsh_core::ROOT_ID, &text);
+    check(&provider, &|a, b| {
+        range(surface.key(), Source::DialogInput(serial), a, b)
+    });
+    crate::system::clear(surface);
 }
 
 #[test]
