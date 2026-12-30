@@ -135,6 +135,10 @@ pub(crate) struct CanvasState {
     dirty_tiles: RefCell<DirtyTiles>,
     /// Out of sight with something to draw ([`reveal`]).
     hidden: Cell<bool>,
+    /// Last sub-pixel offset applied to multi-tile rendering ([`reveal`]).
+    tile_offset: Cell<(f32, f32)>,
+    /// Whether this canvas is registered in [`TILED`].
+    tiled_tracked: Cell<bool>,
     /// Finds what animated slots paint, and the slots that changed (reused).
     scan: DamageScan,
     changed: Vec<u16>,
@@ -156,6 +160,8 @@ impl Default for CanvasState {
             dirty: Cell::new(Damage::All),
             dirty_tiles: RefCell::default(),
             hidden: Cell::new(false),
+            tile_offset: Cell::new((0.0, 0.0)),
+            tiled_tracked: Cell::new(false),
             scan: DamageScan::default(),
             changed: Vec::new(),
         }
@@ -180,10 +186,22 @@ struct Raster {
 thread_local! {
     /// Canvases out of sight with something to draw ([`reveal`]).
     static HIDDEN: RefCell<Vec<glib::WeakRef<NshView>>> = RefCell::default();
+    /// Multi-tile canvases whose device-pixel alignment must stay current when
+    /// an ancestor moves without redrawing the canvas ([`reveal`]).
+    static TILED: RefCell<Vec<glib::WeakRef<NshView>>> = RefCell::default();
 }
 
-/// Draws the canvases that came into sight (called every frame, after
-/// layout): those still out of sight wait.
+/// Registers `view` in [`TILED`] so [`reveal`] updates its tile alignment if
+/// an ancestor moves without redrawing the canvas.
+fn track_tiled(view: &NshView, canvas: &CanvasState) {
+    if canvas.tiled_tracked.replace(true) {
+        return;
+    }
+    TILED.with(|t| t.borrow_mut().push(view.downgrade()));
+}
+
+/// Draws the canvases that came into sight and re-aligns multi-tile canvases
+/// whose ancestor moved (called every frame, after layout).
 pub(crate) fn reveal() {
     let shown: Vec<NshView> = HIDDEN.with(|h| {
         let mut shown = Vec::new();
@@ -205,6 +223,49 @@ pub(crate) fn reveal() {
             c.hidden.set(false);
         }
         view.changed();
+    }
+
+    let moved: Vec<NshView> = TILED.with(|t| {
+        let mut moved = Vec::new();
+        t.borrow_mut().retain(|weak| {
+            let Some(view) = weak.upgrade() else {
+                return false;
+            };
+            let state = view.state();
+            let Some(c) = state.canvas.as_ref() else {
+                return false;
+            };
+            let scale = c
+                .raster
+                .borrow()
+                .as_ref()
+                .filter(|r| r.tiles.len() > 1)
+                .map(|r| r.scale as f32)
+                .or_else(|| {
+                    c.panned
+                        .borrow()
+                        .as_ref()
+                        .filter(|p| p.tiles.len() > 1)
+                        .map(|p| p.scale as f32)
+                });
+            let Some(scale) = scale else {
+                c.tiled_tracked.set(false);
+                return false;
+            };
+            if !view.is_mapped() {
+                return true;
+            }
+            let next = tile_origin_offset(&view, scale);
+            if next != c.tile_offset.get() {
+                c.tile_offset.set(next);
+                moved.push(view.clone());
+            }
+            true
+        });
+        moved
+    });
+    for view in moved {
+        view.queue_draw();
     }
 }
 
@@ -554,7 +615,8 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState, 
         (h as f64 * scale).ceil() as i32,
     );
     if let Some(pan) = canvas.pan {
-        if !in_sight(view) {
+        let (visible, offset) = in_sight_with_offset(view, scale as f32);
+        if !visible {
             hide(view, canvas);
             return;
         }
@@ -568,6 +630,7 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState, 
             (w, h),
             (pw, ph),
             scale,
+            offset,
         );
         if let Some(started) = started {
             crate::fps::rasterized(started.elapsed());
@@ -586,11 +649,7 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState, 
         // What it showed until now stays: a canvas misjudged out of sight
         // for a frame shows its last pixels, not nothing, until revealed.
         if let Some(raster) = &*raster {
-            append_tiles(
-                snapshot,
-                raster,
-                tile_origin_offset(view, raster.scale as f32),
-            );
+            append_raster(snapshot, view, canvas, raster);
         }
         return;
     }
@@ -622,18 +681,105 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState, 
         }
     }
     if let Some(raster) = &*raster {
-        append_tiles(
-            snapshot,
-            raster,
-            tile_origin_offset(view, raster.scale as f32),
-        );
+        append_raster(snapshot, view, canvas, raster);
     }
 }
 
+/// Appends `raster` to `snapshot`. Single-tile canvases skip tree walks and
+/// extra transform nodes completely; multi-tile canvases align to whole device
+/// pixels in the native surface and register in [`TILED`] so parent moves keep
+/// the alignment current.
+fn append_raster(snapshot: &gtk::Snapshot, view: &NshView, canvas: &CanvasState, raster: &Raster) {
+    if raster.tiles.len() <= 1 {
+        canvas.tile_offset.set((0.0, 0.0));
+        if let Some(texture) = raster.tiles.first().and_then(Option::as_ref) {
+            let s = raster.scale as f32;
+            snapshot.append_texture(
+                texture,
+                &graphene::Rect::new(
+                    0.0,
+                    0.0,
+                    raster.surface.width() as f32 / s,
+                    raster.surface.height() as f32 / s,
+                ),
+            );
+        }
+        return;
+    }
+    track_tiled(view, canvas);
+    let offset = tile_origin_offset(view, raster.scale as f32);
+    canvas.tile_offset.set(offset);
+    append_tiles(snapshot, raster, offset);
+}
+
+/// Checks visibility and computes the device-pixel alignment offset in one
+/// walk up the widget tree (used by panned canvases to avoid walking twice).
+fn in_sight_with_offset(view: &NshView, scale: f32) -> (bool, (f32, f32)) {
+    let mut b = graphene::Rect::new(0.0, 0.0, view.width() as f32, view.height() as f32);
+    let mut at: gtk::Widget = view.clone().upcast();
+    let mut ox = 0.0_f32;
+    let mut oy = 0.0_f32;
+    let mut pure_translate = true;
+    while let Some(ancestor) = at.parent() {
+        let Some(m) = at.compute_transform(&ancestor) else {
+            return (true, (0.0, 0.0));
+        };
+        if pure_translate {
+            pure_translate = m.is_2d()
+                && m.value(0, 0) == 1.0
+                && m.value(1, 1) == 1.0
+                && m.value(0, 1) == 0.0
+                && m.value(1, 0) == 0.0;
+            if pure_translate {
+                ox += m.value(3, 0);
+                oy += m.value(3, 1);
+            }
+        }
+        b = m.transform_bounds(&b);
+        let below = std::mem::replace(&mut at, ancestor);
+        if let Some(a) = at.downcast_ref::<NshView>() {
+            let (clips, content_scale) = {
+                let s = a.state();
+                (s.clips(), s.content_scale())
+            };
+            if let Some((k, o)) = content_scale {
+                pure_translate = false;
+                b = graphene::Rect::new(
+                    o.x.0 + k * b.x(),
+                    o.y.0 + k * b.y(),
+                    k * b.width(),
+                    k * b.height(),
+                );
+            }
+            let root = at.parent().is_none_or(|p| !p.is::<NshView>());
+            if root || clips {
+                let (w, h) = (a.width() as f32, a.height() as f32);
+                if b.x() >= w || b.y() >= h || b.x() + b.width() <= 0.0 || b.y() + b.height() <= 0.0
+                {
+                    let visible = root && crate::popup::any_open() && crate::popup::shows(&below);
+                    return (visible, (0.0, 0.0));
+                }
+            }
+        }
+        if at.is::<gtk::Native>() {
+            if pure_translate {
+                let (tx, ty) = at
+                    .downcast_ref::<gtk::Native>()
+                    .unwrap()
+                    .surface_transform();
+                return (true, snap_offset((ox + tx as f32, oy + ty as f32), scale));
+            }
+            return (true, (0.0, 0.0));
+        }
+    }
+    (true, (0.0, 0.0))
+}
+
 /// Sub-pixel offset (in points) that aligns `view`'s origin to the nearest
-/// device pixel in its native surface so adjacent 256 px canvas tiles abut on
-/// whole device pixels and do not leave Porter-Duff antialiasing seams at
-/// fractional scales or fractional widget origins (such as `exact_damage`).
+/// device pixel in its native surface (including `native.surface_transform()`,
+/// the room GTK reserves for CSD window shadows) so adjacent 256 px canvas
+/// tiles abut on whole device pixels and do not leave Porter-Duff antialiasing
+/// seams at fractional scales or fractional widget origins.
 fn tile_origin_offset(view: &NshView, scale: f32) -> (f32, f32) {
     let Some(native) = view.native() else {
         return (0.0, 0.0);
@@ -649,12 +795,21 @@ fn tile_origin_offset(view: &NshView, scale: f32) -> (f32, f32) {
     if !pure_translate {
         return (0.0, 0.0);
     }
-    snap_offset((m.value(3, 0), m.value(3, 1)), scale)
+    let (tx, ty) = native.surface_transform();
+    snap_offset(
+        (m.value(3, 0) + tx as f32, m.value(3, 1) + ty as f32),
+        scale,
+    )
 }
 
 fn snap_offset((ox, oy): (f32, f32), scale: f32) -> (f32, f32) {
     let s = scale.max(1.0);
-    ((ox * s).round() / s - ox, (oy * s).round() / s - oy)
+    let dx = (ox * s).round() / s - ox;
+    let dy = (oy * s).round() / s - oy;
+    (
+        if dx.abs() < 1e-4 { 0.0 } else { dx },
+        if dy.abs() < 1e-4 { 0.0 } else { dy },
+    )
 }
 
 /// Appends `raster`'s tiles at the size it was drawn at, aligned to whole
@@ -662,11 +817,21 @@ fn snap_offset((ox, oy): (f32, f32), scale: f32) -> (f32, f32) {
 fn append_tiles(snapshot: &gtk::Snapshot, raster: &Raster, (dx, dy): (f32, f32)) {
     let s = raster.scale as f32;
     let size = (raster.surface.width(), raster.surface.height());
+    if dx == 0.0 && dy == 0.0 && s == 1.0 {
+        for (texture, area) in raster.tiles.iter().zip(tiles(size)) {
+            let Some(texture) = texture else { continue };
+            let [x, y, w, h] = area.map(|v| v as f32);
+            snapshot.append_texture(texture, &graphene::Rect::new(x, y, w, h));
+        }
+        return;
+    }
     snapshot.save();
     if dx != 0.0 || dy != 0.0 {
         snapshot.translate(&graphene::Point::new(dx, dy));
     }
-    snapshot.scale(1.0 / s, 1.0 / s);
+    if s != 1.0 {
+        snapshot.scale(1.0 / s, 1.0 / s);
+    }
     for (texture, area) in raster.tiles.iter().zip(tiles(size)) {
         let Some(texture) = texture else { continue };
         let [x, y, w, h] = area.map(|v| v as f32);
@@ -902,6 +1067,7 @@ fn draw_panned(
     (w, h): (f32, f32),
     (pw, ph): (i32, i32),
     scale: f64,
+    (dx, dy): (f32, f32),
 ) -> Result<(), String> {
     let CanvasOp::Translate(x, y) = drawing.ops[pan] else {
         return Err("a pan that is not a translate".into());
@@ -1075,14 +1241,24 @@ fn draw_panned(
             .collect();
     }
     let s = scale as f32;
-    let (dx, dy) = tile_origin_offset(widget, s);
+    if p.tiles.len() > 1 {
+        track_tiled(widget, canvas);
+        canvas.tile_offset.set((dx, dy));
+    } else {
+        canvas.tile_offset.set((0.0, 0.0));
+    }
     let (ox, oy) = ((shift.0 - m) as f32, (shift.1 - m) as f32);
     snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, w, h));
-    snapshot.save();
-    if dx != 0.0 || dy != 0.0 {
-        snapshot.translate(&graphene::Point::new(dx, dy));
+    let transformed = dx != 0.0 || dy != 0.0 || s != 1.0;
+    if transformed {
+        snapshot.save();
+        if dx != 0.0 || dy != 0.0 {
+            snapshot.translate(&graphene::Point::new(dx, dy));
+        }
+        if s != 1.0 {
+            snapshot.scale(1.0 / s, 1.0 / s);
+        }
     }
-    snapshot.scale(1.0 / s, 1.0 / s);
     for (texture, area) in p.tiles.iter().zip(tiles((sw, sh))) {
         let [x, y, tw, th] = area.map(|v| v as f32);
         let (x, y) = (x + ox, y + oy);
@@ -1091,7 +1267,9 @@ fn draw_panned(
         }
         snapshot.append_texture(texture, &graphene::Rect::new(x, y, tw, th));
     }
-    snapshot.restore();
+    if transformed {
+        snapshot.restore();
+    }
     snapshot.pop();
     Ok(())
 }
@@ -3382,6 +3560,132 @@ mod tests {
                 eprintln!("SEAM: {f}");
             }
             assert!(failures.is_empty(), "{} seam failure(s)", failures.len());
+        });
+    }
+
+    #[test]
+    fn moving_parent_updates_tile_alignment_without_seams() {
+        use gtk4::gsk;
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            surface.root.state_mut().frame = crate::gtk_test::frame(0.0, 0.0, 440.0, 440.0);
+            let parent_id = 9101;
+            let canvas_id = 9102;
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: parent_id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: parent_id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: parent_id,
+                        frame: crate::gtk_test::frame(0.0, 0.0, 360.0, 360.0),
+                    },
+                    MountItem::Create {
+                        id: canvas_id,
+                        kind: ViewKind::Canvas,
+                    },
+                    MountItem::Insert {
+                        parent: parent_id,
+                        child: canvas_id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: canvas_id,
+                        frame: crate::gtk_test::frame(0.0, 0.0, 360.0, 360.0),
+                    },
+                ],
+            );
+            let parent = crate::gtk_test::view(&surface, parent_id);
+            let view = crate::gtk_test::view(&surface, canvas_id);
+            let window = crate::gtk_test::show(&surface);
+            assert!(crate::gtk_test::wait_until(
+                || view.is_mapped() && view.width() > 0
+            ));
+
+            let c = Num::Const;
+            let white = Arc::new(Drawing {
+                ops: vec![
+                    CanvasOp::FillStyle(Paint::Color(Color(0xffffffff))),
+                    CanvasOp::FillRect([c(0.0), c(0.0), c(360.0), c(360.0)]),
+                ],
+                ..Drawing::default()
+            });
+            crate::canvas::set(&surface, &view, white);
+
+            let gdk_surface = window.surface().unwrap();
+            let scale = gdk_surface.scale() as f32;
+            let cairo = gsk::CairoRenderer::new().upcast::<gsk::Renderer>();
+            cairo.realize(Some(&gdk_surface)).expect("cairo renderer");
+
+            let check_no_seam = |label: &str, px_pt: f32, py_pt: f32| {
+                // Move ONLY the parent view via a fractional transform (as a
+                // page slide does), then run `reveal()` as the frame clock does
+                // after layout.
+                let t = gsk::Transform::new().translate(&graphene::Point::new(px_pt, py_pt));
+                parent.allocate(360, 360, -1, Some(t));
+                reveal();
+
+                let (tx, ty) = window.surface_transform();
+                let snapshot = gtk::Snapshot::new();
+                let bw = ((440.0 + tx as f32) * scale).ceil();
+                let bh = ((440.0 + ty as f32) * scale).ceil();
+                snapshot.append_color(
+                    &gdk::RGBA::new(0.0, 0.0, 0.0, 1.0),
+                    &graphene::Rect::new(0.0, 0.0, bw, bh),
+                );
+                snapshot.scale(scale, scale);
+                snapshot.translate(&graphene::Point::new(tx as f32, ty as f32));
+                snapshot.translate(&graphene::Point::new(px_pt, py_pt));
+                draw(&snapshot, &view, &view.state(), scale as f64);
+
+                let tex = cairo.render_texture(
+                    snapshot.to_node().unwrap(),
+                    Some(&graphene::Rect::new(0.0, 0.0, bw, bh)),
+                );
+                let mut dl = gdk::TextureDownloader::new(&tex);
+                dl.set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
+                let (bytes, stride) = dl.download_bytes();
+
+                let ox = ((tx as f32 + px_pt + 4.0) * scale).ceil() as usize;
+                let oy = ((ty as f32 + py_pt + 4.0) * scale).ceil() as usize;
+                let ex = ((tx as f32 + px_pt + 356.0) * scale).floor() as usize;
+                let ey = ((ty as f32 + py_pt + 356.0) * scale).floor() as usize;
+                let mut min_val = 255_u8;
+                let mut worst = (0, 0);
+                for y in oy..ey {
+                    for x in ox..ex {
+                        let i = y * stride + x * 4;
+                        let v = bytes[i].min(bytes[i + 1]).min(bytes[i + 2]);
+                        if v < min_val {
+                            min_val = v;
+                            worst = (x, y);
+                        }
+                    }
+                }
+                assert!(
+                    min_val >= 253,
+                    "{label}: seam pixel {min_val} at {worst:?} (scale={scale}, surface_transform=({tx},{ty}))"
+                );
+            };
+
+            // 1. Drawn mid-slide at a fractional position.
+            check_no_seam("mid-slide fractional", 7.3, 4.7);
+            // 2. Parent slides to rest at a whole pixel (previously left stale offset).
+            check_no_seam("slid to whole pixel", 10.0, 10.0);
+            // 3. Parent moves from rest to a new fractional position.
+            check_no_seam("moved to fractional", 13.3, 7.7);
+
+            cairo.unrealize();
+            window.destroy();
         });
     }
 }
