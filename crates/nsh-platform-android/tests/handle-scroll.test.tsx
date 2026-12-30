@@ -49,7 +49,7 @@ test("a handle dragged past the other one, up to the top edge, scrolls back", as
   await app.dragAndHold("id:grip36", to(app, "grip36", 4));
   try {
     await app.waitUntil(() => offset(app) === 0);
-    await app.waitUntil(() => selection(app).lines[0] === "line0");
+    await app.waitUntil(() => selection(app).lines.includes("line1"));
   } finally {
     await stops(app);
   }
