@@ -134,8 +134,9 @@ the loader's MSVC library. With the prebuilt runner the app must also be one tha
 A Rust app's runners register `nsh/base`'s core part alone (`rust_app.rs` `rust_sets`), since the app makes each
 component by type, in development as in a package. The sets of its crates and of the nshms they use come without the
 components their `#[native_module]` functions register directly (`registry.register::<C>()`; modules, files and setups
-stay), so such a component library adds only the components the app uses. A function that does more than call the
-registry's own methods, or that the macro does not split, keeps its whole set, and so does every set of an app that turns the platform crate's `js`
+stay), so such a component library adds only the components the app uses, and those the function registers under an
+attribute (`#[cfg]`). A function that does more than call the registry's own methods, or that the macro
+does not split, keeps its whole set, and so does every set of an app that turns the platform crate's `js`
 feature on to show TSX screens (`RUNS_JS`). The Linux, macOS and Windows runners add `text_view` when the app's
 code spells `prompt_for_update` (`rust_code_use`): that part's setup installs the prompt's window, and without it the
 core asks in the system's alert, as it always does on iOS and Android.

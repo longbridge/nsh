@@ -1771,8 +1771,8 @@ opt-level = \"s\"
 
     /// [`Self::app_sets`] for a Rust app's native runner on `platform` (its
     /// crate): each crate's [`RUST_ENTRY`]. The app's code makes each
-    /// component by type, so a component library adds only the components
-    /// the app uses. An app that turns the platform's feature `js` on to
+    /// component by type, so a component library's set comes without the
+    /// ones it registers directly. An app that turns the platform's feature `js` on to
     /// show TSX screens looks them up by name, so it gets the whole sets.
     pub(super) fn rust_app_sets(&self, cfg: &str, platform: &str) -> String {
         set_fns(cfg, &self.crates.iter().collect::<Vec<_>>(), Some(platform))
