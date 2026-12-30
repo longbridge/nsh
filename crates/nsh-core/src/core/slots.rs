@@ -843,10 +843,21 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.leave_slot_target(holder);
+        self.follow_slot_target(holder, host, [old, new], inst);
+    }
+
+    /// The component's part of slot `holder`, which left node `old`, goes on
+    /// `new`, and its handlers with it.
+    fn follow_slot_target(
+        &mut self,
+        holder: NodeId,
+        host: NodeId,
+        [old, new]: [NodeId; 2],
+        inst: Option<&mut Instance>,
+    ) {
         if new != holder || !self.holder_waits(holder) {
             self.join_slot_target(holder, new);
         }
-        // Its handlers follow it.
         let handlers = match inst {
             Some(inst) => Some(inst),
             None => self.components.instances.get_mut(&host).map(|i| &mut **i),
@@ -984,21 +995,33 @@ impl<M: TextEngine> Core<M> {
     /// id ([`Core::base_of`]). A slot whose props the host took by its old
     /// id (its view was made after the slot was placed, as a fill's is)
     /// moves to the new one, so the component's handlers there are found
-    /// by it and its view's attributes combine with the slot's.
+    /// by it and its view's attributes combine with the slot's. Both ids are
+    /// of the one node: the parts of a slot passed on all leave it before any
+    /// is back, as one still there would be taken for the app's own.
     pub(super) fn follow_base(&mut self, host: NodeId, was: Option<NodeId>) {
         if self.components.adopted.is_empty() {
             return;
         }
-        let holders = [Some(host), was]
+        let adopted = [Some(host), was]
             .into_iter()
             .flatten()
-            .find_map(|id| self.components.adopted.get(&id))
-            .map(|on| (on.inner, on.outer.clone()));
-        let Some((inner, outer)) = holders else {
+            .find_map(|id| Some((id, self.components.adopted.get(&id)?)))
+            .map(|(id, on)| (id, on.inner, on.outer.clone()));
+        let Some((old, inner, outer)) = adopted else {
             return;
         };
-        for holder in std::iter::once(inner).chain(outer) {
-            self.retarget_one(holder, None);
+        let new = self.slot_target_of(inner);
+        if new == old {
+            return;
+        }
+        let holders = || std::iter::once(inner).chain(outer.iter().copied());
+        for holder in holders() {
+            self.leave_slot_target(holder);
+        }
+        for holder in holders() {
+            if let Some(slot_host) = self.slot_host(&holder) {
+                self.follow_slot_target(holder, slot_host, [old, new], None);
+            }
         }
     }
 
