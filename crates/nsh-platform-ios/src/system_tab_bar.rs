@@ -323,7 +323,13 @@ fn parse_items(items: &[JsonValue]) -> Vec<Tab> {
 
 /// Fits the SVG into a 24-point icon slot and lets UIKit tint its alpha mask.
 fn svg_image(svg: &str, scale: f64) -> Option<Retained<UIImage>> {
-    let pixels = (24.0 * scale).round() as u32;
+    svg_icon(svg, 24.0, scale)
+}
+
+/// The SVG with its longest side `side` points long, drawn at `scale`
+/// pixels per point, as a template: UIKit tints its alpha mask.
+pub(crate) fn svg_icon(svg: &str, side: f64, scale: f64) -> Option<Retained<UIImage>> {
+    let pixels = (side * scale).round() as u32;
     let raster = nsh_core::svg::rasterize(svg.as_bytes(), pixels).ok()?;
     let image = crate::image::rgba_image(&raster)?;
     Some(

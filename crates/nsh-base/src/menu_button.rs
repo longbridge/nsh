@@ -48,10 +48,9 @@ pub struct MenuButtonItem {
     /// show none.
     #[prop(skip_none)]
     pub icon: Option<SharedString>,
-    /// Its icon as an SVG document, on Android, which has no symbol set of
-    /// its own: drawn as a template (only its alpha counts) in the item's
-    /// text color, before the label. iOS draws `icon` and ignores it; the
-    /// desktops show neither.
+    /// Its icon as an SVG document, on Android, and on iOS for an item
+    /// without an `icon`: drawn as a template (only its alpha counts) in the
+    /// item's text color. The desktops show neither.
     #[prop(skip_none)]
     pub svg: Option<SharedString>,
     /// A check mark: `Some` makes it a checkable item, checked or not; the
