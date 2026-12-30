@@ -816,6 +816,40 @@ impl NativeComponent for ImageView {
 }
 ```
 
+Fingers reach `pointer` too, each with its own `id`, so a component tells the contacts of a pinch apart; `touch` is a
+finger rather than the mouse or a pen (whose `id`s are their own too).
+
+A cursor the system has no name for (the pointer a remote screen sends, a brush) is a handle the component makes
+(`CreateIconIndirect`) and sets with `ComponentContext::set_cursor`: it shows wherever the component hits, in place of
+what `cursor` names, at once even under a mouse that does not move, until the component sets another one or `None`.
+The component keeps the handle alive until then, or until it is dropped. It works from any thread:
+
+```rust
+use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{DestroyCursor, HCURSOR};
+
+impl RemoteScreen {
+    /// The remote side sent a new pointer image.
+    fn pointer_image(&mut self, cursor: Option<HCURSOR>) {
+        self.context.set_cursor(cursor);
+        // The one shown before goes once it is not set anymore.
+        if let Some(old) = std::mem::replace(&mut self.cursor, cursor) {
+            // SAFETY: made by this component, no longer set.
+            unsafe { let _ = DestroyCursor(old); }
+        }
+    }
+}
+```
+
+A component with a window of its own that takes the keyboard (a terminal, a remote screen) gets the keys the window it
+is in never hears. Before it uses a key down, it asks the app's shortcuts (`nsh`'s `keymap`) with
+`ComponentContext::shortcut(vk, repeat)`, on the UI thread: `true` when one took the key, which the component then
+leaves alone. To the bindings' `when` the key is typed into a focused text input. The application menu's shortcuts are
+not among them: they hear the window's own keys.
+
+A composed component places its visual with `Placement::matrix`, a `windows_numerics::Matrix3x2` for
+`SetTransformMatrix`. `nsh_platform_windows::windows_numerics` is that crate, so the component needs no dependency of
+its own on the version `windows` uses.
+
 ## Registering on Android (Rust)
 
 On Android the component is a `View` made over JNI, registered on the `Components` of

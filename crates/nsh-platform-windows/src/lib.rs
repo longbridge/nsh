@@ -94,6 +94,9 @@ pub use nsh_engine::{
     App, Bundle, ByteSize, CacheLocation, CacheOptions, CachePolicy, Limits, Root,
 };
 pub use windows;
+/// The matrices and vectors of [`Placement`] and of `windows`' Direct2D and
+/// DirectComposition calls.
+pub use windows_numerics;
 
 #[cfg(feature = "js")]
 pub use crate::app::host_profile;

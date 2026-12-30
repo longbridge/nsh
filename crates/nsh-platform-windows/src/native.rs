@@ -76,7 +76,10 @@ mod web_scheme;
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicIsize, Ordering},
+    },
 };
 
 use nsh_core::{
@@ -106,7 +109,7 @@ use windows::{
             Input::KeyboardAndMouse::{GetFocus, SetFocus},
             WindowsAndMessaging::{
                 CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
-                GWL_STYLE, GetWindowLongPtrW, HWND_TOP, IsChild, SW_HIDE, SWP_NOACTIVATE,
+                GWL_STYLE, GetWindowLongPtrW, HCURSOR, HWND_TOP, IsChild, SW_HIDE, SWP_NOACTIVATE,
                 SWP_NOZORDER, SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos,
                 ShowWindow, WS_CHILD, WS_CLIPSIBLINGS, WS_POPUP,
             },
@@ -306,7 +309,8 @@ pub trait NativeComponent {
     }
 
     /// The cursor over `(x, y)` where it hits; `None` (or
-    /// [`Cursor::Auto`]) for its view's.
+    /// [`Cursor::Auto`]) for its view's. A cursor of the component's own
+    /// that the system has no name for is [`ComponentContext::set_cursor`]'s.
     fn cursor(&self, x: f32, y: f32) -> Option<Cursor> {
         let _ = (x, y);
         None
@@ -370,6 +374,10 @@ pub struct Pointer {
     pub ctrl: bool,
     /// Alt held.
     pub alt: bool,
+    /// The contact: fingers down at the same time have ids of their own.
+    pub id: u32,
+    /// A finger rather than the mouse or a pen.
+    pub touch: bool,
 }
 
 impl Pointer {
@@ -394,6 +402,8 @@ impl Pointer {
             shift: event.modifiers.shift,
             ctrl: event.modifiers.ctrl,
             alt: event.modifiers.alt,
+            id: event.pointer,
+            touch: event.touch,
         }
     }
 }
@@ -437,6 +447,8 @@ pub struct ComponentContext {
     /// from any thread.
     surface: u64,
     ui: crate::window::UiThread,
+    /// [`Self::set_cursor`]'s handle (0: none), which its view reads.
+    cursor: Arc<AtomicIsize>,
 }
 
 impl std::fmt::Debug for ComponentContext {
@@ -493,6 +505,43 @@ impl ComponentContext {
                 let window = crate::app_window::window_of(&surface, &view);
                 let _root = crate::app_window::enter(&surface, window);
                 crate::input::tab_from(&surface, Some(&view), back);
+            }
+        });
+    }
+
+    /// Whether one of the app's shortcuts (`nsh`'s `keymap`) takes the key
+    /// down the component's own window got (virtual key `vk`, an
+    /// auto-repeat with `repeat`), with the modifiers held now. The window
+    /// the component is in never hears those keys, so a component that
+    /// takes the keyboard asks before it uses one. It counts as a focused
+    /// text input (`when`). On the UI thread only: false elsewhere.
+    pub fn shortcut(&self, vk: u16, repeat: bool) -> bool {
+        let Some(surface) = Surface::by_key(self.surface) else {
+            return false;
+        };
+        let Some(view) = surface.view(self.id) else {
+            return false;
+        };
+        let window = crate::app_window::window_of(&surface, &view);
+        crate::keymap::component_key(&surface, window, vk, repeat)
+    }
+
+    /// Shows `cursor` where the component hits, in place of
+    /// [`NativeComponent::cursor`]'s, until another one or `None` (its
+    /// cursors again): a handle of its own (`CreateIconIndirect`) for a shape
+    /// the system has no name for, as the pointer of a remote screen. The
+    /// component keeps the handle alive until it sets another one, `None`,
+    /// or it is dropped. The window shows it at once, under a mouse that
+    /// rests too (from any thread).
+    pub fn set_cursor(&self, cursor: Option<HCURSOR>) {
+        let handle = cursor
+            .filter(|c| !c.is_invalid())
+            .map_or(0, |c| c.0 as isize);
+        self.cursor.store(handle, Ordering::Release);
+        let key = self.surface;
+        self.ui.invoke(move || {
+            if let Some(surface) = Surface::by_key(key) {
+                crate::window::refresh_cursor(&surface);
             }
         });
     }
@@ -925,12 +974,16 @@ pub(crate) fn component(surface: &Rc<Surface>, view: &NshView, name: &Arc<str>) 
         Some(Host::Component(item)) => item.clone(),
         _ => return,
     };
+    // The one it replaces may have set a cursor of its own, which goes with
+    // it.
+    item.cursor.store(0, Ordering::Release);
     // Made with no borrow held: the app's code may reach the surface.
     let made = factory(ComponentContext {
         id: view.id(),
         control,
         surface: surface.key(),
         ui: surface.ui_thread(),
+        cursor: item.cursor.clone(),
     });
     if item.closed.get() {
         return;
@@ -1199,6 +1252,8 @@ struct ComponentItem {
     component: RefCell<Option<Box<dyn NativeComponent>>>,
     /// The component's own window.
     window: Cell<Option<HWND>>,
+    /// The cursor the component set ([`ComponentContext::set_cursor`]).
+    cursor: Arc<AtomicIsize>,
     focus_watch: Cell<Option<crate::keyboard::FocusWatch>>,
     /// The window it is a child of: the one its view shows in.
     parent: Cell<Option<HWND>>,
@@ -1239,6 +1294,7 @@ impl ComponentItem {
             view: view.downgrade(),
             component: RefCell::new(None),
             window: Cell::new(None),
+            cursor: Arc::default(),
             focus_watch: Cell::new(None),
             parent: Cell::new(None),
             placement: Placement::default(),
@@ -1499,6 +1555,8 @@ impl ComponentItem {
         if self.closed.replace(true) {
             return;
         }
+        // The component destroys its cursor with it.
+        self.cursor.store(0, Ordering::Release);
         self.clear_binding();
         if let Some(surface) = self.surface.upgrade() {
             surface.note_host_closed();
@@ -1585,6 +1643,10 @@ impl Hosted for ComponentItem {
     }
 
     fn cursor(&self, x: f32, y: f32) -> Option<crate::input::Cursor> {
+        let handle = self.cursor.load(Ordering::Acquire);
+        if handle != 0 {
+            return Some(crate::input::Cursor::Native(handle));
+        }
         let cursor = self.with_component(|c| c.cursor(x, y))??;
         crate::input::css_cursor(cursor)
     }
@@ -2687,6 +2749,7 @@ mod tests {
             view: NshView::new(1, nsh_core::ViewKind::Native).downgrade(),
             component: RefCell::new(component),
             window: Cell::new(None),
+            cursor: Arc::default(),
             focus_watch: Cell::new(None),
             parent: Cell::new(None),
             placement: Placement::default(),
@@ -2842,6 +2905,138 @@ mod tests {
         middle.kind = K::Down;
         middle.touch = true;
         assert_eq!(Pointer::new(&middle).button, None);
+    }
+
+    /// Fingers down at once are told apart, and from the mouse and a pen.
+    #[test]
+    fn a_pointer_tells_its_contact() {
+        use crate::input::PointerKind as K;
+        let mouse = Pointer::new(&event(K::Down, 12.0));
+        assert_eq!((mouse.id, mouse.touch), (1, false));
+        let finger = |id: u32| {
+            let mut e = event(K::Down, 12.0);
+            (e.pointer, e.touch) = (id, true);
+            Pointer::new(&e)
+        };
+        assert_eq!((finger(7).id, finger(7).touch), (7, true));
+        assert_ne!(finger(7).id, finger(8).id);
+        let mut pen = event(K::Down, 12.0);
+        (pen.pointer, pen.pen) = (3, true);
+        assert_eq!(
+            (Pointer::new(&pen).id, Pointer::new(&pen).touch),
+            (3, false)
+        );
+    }
+
+    /// A cursor the component set wins wherever it hits over the ones it
+    /// names, and goes with the component.
+    #[test]
+    fn a_cursor_the_component_set_wins_where_it_hits() {
+        use crate::input::Cursor as Shown;
+        struct Edit;
+        impl NativeComponent for Edit {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+            fn cursor(&self, x: f32, _y: f32) -> Option<Cursor> {
+                (x < 80.0).then_some(Cursor::Text)
+            }
+        }
+        let it = item(Some(Box::new(Edit)));
+        assert_eq!(it.cursor(10.0, 5.0), Some(Shown::Text));
+        assert_eq!(it.cursor(90.0, 5.0), None);
+        it.cursor.store(0x51, Ordering::Release);
+        assert_eq!(it.cursor(10.0, 5.0), Some(Shown::Native(0x51)));
+        assert_eq!(it.cursor(90.0, 5.0), Some(Shown::Native(0x51)));
+        it.close();
+        assert_eq!(it.cursor(10.0, 5.0), None);
+    }
+
+    /// `ComponentContext::set_cursor` from the component, an invalid handle
+    /// as none, and another component in the view starting without it.
+    #[test]
+    fn a_component_shows_the_cursor_it_sets_until_it_is_replaced() {
+        use nsh_core::{MountBatch, MountItem, ViewKind};
+        use windows::Win32::UI::WindowsAndMessaging::{IDC_CROSS, LoadCursorW};
+
+        use crate::input::Cursor as Shown;
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        struct Edit;
+        impl NativeComponent for Edit {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+            fn cursor(&self, _x: f32, _y: f32) -> Option<Cursor> {
+                Some(Cursor::Text)
+            }
+        }
+        let app = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (300, 200),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let made: Rc<RefCell<Vec<ComponentContext>>> = Rc::default();
+        for name in ["test/cursor-a", "test/cursor-b"] {
+            let made = made.clone();
+            app.register_component(
+                name,
+                Rc::new(move |cx| {
+                    made.borrow_mut().push(cx);
+                    Box::new(Edit)
+                }),
+            );
+        }
+        let surface = app.surface();
+        surface.start(nsh_engine::EngineConfig::new(nsh_engine::App::Rust(
+            nsh_core::element::Root::new::<EmptyHost>(|| ()),
+        )));
+        let component = |name: &str| MountItem::Component {
+            id: 90,
+            name: name.into(),
+        };
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 90,
+                    kind: ViewKind::Native,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: 90,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 90,
+                    frame: crate::geom::rect(0.0, 0.0, 120.0, 80.0),
+                },
+                component("test/cursor-a"),
+            ],
+        });
+        let item = component_item(surface, 90).unwrap();
+        assert_eq!(item.cursor(10.0, 10.0), Some(Shown::Text));
+        // SAFETY: a system cursor, shared and never destroyed.
+        let cross = unsafe { LoadCursorW(None, IDC_CROSS) }.unwrap();
+        let first = made.borrow()[0].clone();
+        first.set_cursor(Some(cross));
+        assert_eq!(
+            item.cursor(10.0, 10.0),
+            Some(Shown::Native(cross.0 as isize))
+        );
+        first.set_cursor(Some(HCURSOR::default()));
+        assert_eq!(item.cursor(10.0, 10.0), Some(Shown::Text));
+        first.set_cursor(Some(cross));
+        first.set_cursor(None);
+        assert_eq!(item.cursor(10.0, 10.0), Some(Shown::Text));
+        first.set_cursor(Some(cross));
+        surface.apply(&MountBatch {
+            items: vec![component("test/cursor-b")],
+        });
+        assert_eq!(made.borrow().len(), 2);
+        let item = component_item(surface, 90).unwrap();
+        assert_eq!(item.cursor(10.0, 10.0), Some(Shown::Text));
     }
 
     #[test]

@@ -754,6 +754,30 @@ impl NativeComponent for ImageView {
 }
 ```
 
+手指也会送给 `pointer`，每个触点有自己的 `id`，组件因此能分清捏合手势里的各个手指；`touch` 表示这是手指，而不是鼠标或触控笔（它们也有各自的 `id`）。
+
+系统没有名字的光标（远程屏幕发来的指针、画笔）由组件自己创建句柄（`CreateIconIndirect`），再用 `ComponentContext::set_cursor` 设置：在组件命中的地方显示它，取代 `cursor` 给出的光标名；即使鼠标停着不动也会立即显示，直到组件设置另一个句柄或 `None`。组件要让句柄一直有效，直到那时或组件被销毁。可在任意线程调用：
+
+```rust
+use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{DestroyCursor, HCURSOR};
+
+impl RemoteScreen {
+    /// 远程端发来了新的指针图像。
+    fn pointer_image(&mut self, cursor: Option<HCURSOR>) {
+        self.context.set_cursor(cursor);
+        // 之前显示的句柄不再被设置后再销毁。
+        if let Some(old) = std::mem::replace(&mut self.cursor, cursor) {
+            // SAFETY: 由本组件创建，且已不再被设置。
+            unsafe { let _ = DestroyCursor(old); }
+        }
+    }
+}
+```
+
+自带窗口并接管键盘的组件（终端、远程屏幕）会收到它所在窗口永远听不到的按键。使用某个按下的键之前，它在 UI 线程上用 `ComponentContext::shortcut(vk, repeat)` 询问应用的快捷键（`nsh` 的 `keymap`）：返回 `true` 表示某个快捷键接走了这个键，组件就不要再处理它。对绑定的 `when` 条件而言，这个键算作输入到获得焦点的文本框。应用菜单的快捷键不在其中：它们只听窗口自己的按键。
+
+合成型组件用 `Placement::matrix` 放置自己的 visual，它是传给 `SetTransformMatrix` 的 `windows_numerics::Matrix3x2`。`nsh_platform_windows::windows_numerics` 就是这个 crate，组件无需自己再依赖与 `windows` 相同版本的它。
+
 ## 在 Android 上注册（Rust）
 
 在 Android 上，组件是通过 JNI 创建的 `View`，注册到[应用 crate](#从应用的-crate-注册) 的 `Components` 上。组件若要在自己里面运行
