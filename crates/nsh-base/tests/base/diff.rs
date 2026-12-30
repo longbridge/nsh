@@ -4366,6 +4366,87 @@ fn a_culled_diff_numbers_every_line_it_scrolls_to() {
     );
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct StopsProps {
+    patch: Option<SharedString>,
+}
+
+/// A diff of one change (or `patch`) before a view that says when it has the
+/// focus.
+#[component]
+fn Stops(props: StopsProps) -> impl IntoElement {
+    let past = signal(false);
+    let old = numbered(20);
+    let mut new = old.clone();
+    new[9] = "line ten".into();
+    let mut diff = diff_view().w(px(800.0)).h(px(600.0));
+    diff = match &props.patch {
+        Some(patch) => diff.patch(patch.clone()),
+        None => diff.old_value(old.join("\n")).new_value(new.join("\n")),
+    };
+    view()
+        .child(view().test_id("diff").child(diff))
+        .child(
+            view()
+                .focusable(true)
+                .on_focus(move || past.set(true))
+                .size(px(20.0)),
+        )
+        .child(text(move || format!("past:{}", past.get())))
+}
+
+/// The presses of Tab from the top until the view after the diff has the
+/// focus, and the labels of the diff's buttons.
+fn tab_stops(props: StopsProps, shown: &str) -> (usize, Vec<String>) {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(900.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Stops>(move || {
+            props.clone()
+        }))
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, shown);
+    let nodes = app.screen().accessibility(Some("id:diff")).unwrap();
+    let buttons = nodes
+        .expect("the diff")
+        .children
+        .into_iter()
+        .filter(|n| n.role == Some(AccessibilityRole::Button))
+        .map(|n| n.label.unwrap_or_default())
+        .collect();
+    for presses in 1..10 {
+        app.press_key("tab").unwrap();
+        app.wait(Duration::from_millis(50)).unwrap();
+        if app.shows("past:true") {
+            return (presses, buttons);
+        }
+    }
+    panic!("Tab never left the diff");
+}
+
+/// On a desktop only the marks of hidden lines are stops of Tab, buttons that
+/// say what they show; the line numbers, which the mouse presses, are none
+/// (#8659).
+#[test]
+fn the_marks_of_hidden_lines_are_the_only_stops_and_have_names() {
+    let (presses, buttons) = tab_stops(StopsProps::default(), "line ten");
+    assert_eq!(buttons, ["Show 6 hidden lines", "Show 7 hidden lines"]);
+    assert_eq!(presses, 3, "the two marks, then the view after the diff");
+}
+
+/// A patch does not have the lines its hunk headers stand for: they are no
+/// buttons and no stops.
+#[test]
+fn a_patchs_hunk_headers_are_no_stops() {
+    let patch = "--- a/a\n+++ b/a\n@@ -10,2 +10,2 @@ fn main() {\n a\n-b\n+c\n";
+    let patch = Some(patch.into());
+    let (presses, buttons) = tab_stops(StopsProps { patch }, "fn main() {");
+    assert!(buttons.is_empty(), "{buttons:?}");
+    assert_eq!(presses, 1);
+}
+
 #[test]
 fn patch_updates_reuse_unchanged_headers_and_separators() {
     use nsh_core::element::{EventKind, EventPayload};

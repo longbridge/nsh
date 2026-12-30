@@ -57,6 +57,10 @@ last down only, and a gap that would hide a single line, or none, shows in full.
 (other texts, a hunk reverted) clears the expansions. Rows are made only for what shows: a gap costs its shown lines
 and one separator, so a big text with few changes lays out in time proportional to its rows.
 
+A separator that expands is a stop of Tab, a button named `Show 17 hidden lines`; a patch's hunk header has nothing to
+expand and takes no press. On a desktop the gutter is the mouse's alone and no stop (`focusable(false)`,
+`accessible(false)`); on touch screens it takes a tap.
+
 ## Patches
 
 `patch.rs` reads the files of a unified diff: `git diff` and `git format-patch` (renames, copies, modes, new,

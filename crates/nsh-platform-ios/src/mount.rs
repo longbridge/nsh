@@ -6,6 +6,7 @@ use std::{
     ptr::NonNull,
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 use block2::RcBlock;
@@ -943,6 +944,8 @@ pub(crate) struct Mounter {
     /// what reads its height) may still come: the content moves once it
     /// came ([`Mounter::keyboard_settled`]).
     keyboard_pending: bool,
+    /// Where the keyboard is, for the pages of web views.
+    web_keyboard: Rc<crate::web::KeyboardEdge>,
     /// Animates the frames, insertions and removals of the current batch.
     layout_animation: Option<LayoutAnimation>,
     /// How the content of a view follows its next frame
@@ -1192,6 +1195,7 @@ impl Mounter {
             avoiding: None,
             panned: None,
             keyboard_pending: false,
+            web_keyboard: Rc::default(),
             layout_animation: None,
             frame_content: None,
             carried: Vec::new(),
@@ -1861,6 +1865,7 @@ impl Mounter {
                         id,
                         self.control.clone(),
                         self.access.clone(),
+                        self.web_keyboard.clone(),
                         self.spare_web.clone(),
                     ))),
                     ViewKind::Native => Native::Component(Box::new(
@@ -2983,6 +2988,8 @@ impl Mounter {
             (Command::Blur, Native::Input(input)) => {
                 input.editor_view().resignFirstResponder();
             }
+            (Command::Focus, Native::Web(web)) => web.focus(),
+            (Command::Blur, Native::Web(web)) => web.blur(),
             // `ref.focus()` / `ref.blur()` on a view that is not an input:
             // the keyboard focus moves to it as Tab does, if it is a stop.
             (Command::Focus | Command::FocusInPlace, native) if id != nsh_core::ROOT_ID => {
@@ -3556,6 +3563,7 @@ impl Mounter {
             // Hiding: what moved up comes back down with the keyboard.
             self.avoid_keyboard(&motion);
             self.pan_for_keyboard(&motion);
+            self.scroll_pages(&motion);
         } else {
             // Showing: the app may make room for the keyboard itself, in
             // the batch it answers with ([`Mounter::keyboard_settled`]). A
@@ -3577,7 +3585,28 @@ impl Mounter {
             let motion = self.keyboard_motion.clone();
             self.avoid_keyboard(&motion);
             self.pan_for_keyboard(&motion);
+            self.scroll_pages(&motion);
         }
+    }
+
+    /// The pages of web views that the keyboard covers, which do not scroll
+    /// for the user, show their focused field.
+    fn scroll_pages(&self, motion: &KeyboardMotion) {
+        let top = (self.keyboard > 0.0).then(|| self.keyboard_top()).flatten();
+        self.web_keyboard.settled(top, |page, to| {
+            let target = page.retain();
+            let block = block2::RcBlock::new(move || target.setContentOffset(to));
+            motion.aligned(page, || {
+                UIView::animateWithDuration_delay_options_animations_completion(
+                    motion.duration,
+                    0.0,
+                    motion.options(),
+                    &block,
+                    None,
+                    self.mtm,
+                )
+            });
+        });
     }
 
     /// Where the keyboard's top is, in window coordinates.
@@ -4383,16 +4412,22 @@ impl Mounter {
     /// An interaction state of `id` changed: tells the core if it reads it
     /// (the focus always: `nsh_core::input::reported_states`).
     fn report_state(&mut self, id: NodeId, bit: u16, on: bool) {
-        let Some(s) = self.slot_mut(id) else { return };
+        if let Some(states) = self.change_state(id, bit, on) {
+            self.control.set_states(id, states);
+        }
+    }
+
+    /// Notes an interaction state of `id`: the states to tell the core, if
+    /// it changed one it reads.
+    fn change_state(&mut self, id: NodeId, bit: u16, on: bool) -> Option<u16> {
+        let s = self.slot_mut(id)?;
         let states = if on { s.states | bit } else { s.states & !bit };
         if states == s.states {
-            return;
+            return None;
         }
         s.states = states;
         let reported = nsh_core::input::reported_states(s.tracked);
-        if reported & bit != 0 {
-            self.control.set_states(id, states & reported);
-        }
+        (reported & bit != 0).then_some(states & reported)
     }
 
     /// A pointer (an iPad's, a Mac's mouse) entered (`Began`), moved over
@@ -7171,9 +7206,21 @@ impl Mounter {
         }
     }
 
-    /// A finger went down on (or left) a pressable view.
-    pub(crate) fn press_changed(&mut self, id: NodeId, pressed: bool, at: PressAt) {
-        self.report_state(id, nsh_core::tailwind::state::PRESSED, pressed);
+    /// A finger went down on (or left) a pressable view, whose pressed look
+    /// stays for `hold` more.
+    pub(crate) fn press_changed(
+        &mut self,
+        id: NodeId,
+        pressed: bool,
+        hold: Option<Duration>,
+        at: PressAt,
+    ) {
+        let states = self.change_state(id, nsh_core::tailwind::state::PRESSED, pressed);
+        match (states, hold) {
+            (Some(states), Some(hold)) => self.control.release_states_after(id, states, hold),
+            (Some(states), None) => self.control.set_states(id, states),
+            (None, _) => {}
+        }
         let Some(s) = self.slot(id) else { return };
         let event = if pressed {
             EventKind::PressDown
@@ -9420,6 +9467,9 @@ fn apply_dynamic(slot: &mut Slot, animator: &Animator, force: bool) -> (bool, bo
                 bg
             };
             slot.decor.set_background(view, box_bg);
+            if let Native::Web(web) = &slot.native {
+                web.set_background(bg);
+            }
             changed = true;
         }
     }
