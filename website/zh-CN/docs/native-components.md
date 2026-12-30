@@ -756,19 +756,28 @@ impl NativeComponent for ImageView {
 
 手指也会送给 `pointer`，每个触点有自己的 `id`，组件因此能分清捏合手势里的各个手指；`touch` 表示这是手指，而不是鼠标或触控笔（它们也有各自的 `id`）。
 
-系统没有名字的光标（远程屏幕发来的指针、画笔）由组件自己创建句柄（`CreateIconIndirect`），再用 `ComponentContext::set_cursor` 设置：在组件命中的地方显示它，取代 `cursor` 给出的光标名；即使鼠标停着不动也会立即显示，直到组件设置另一个句柄或 `None`。组件要让句柄一直有效，直到那时或组件被销毁。可在任意线程调用；组件被替换或其视图移除后，它保留的 context 不再设置任何光标：
+系统没有名字的光标（远程屏幕发来的指针、画笔）由组件自己创建句柄（`CreateIconIndirect`），再用 `ComponentContext::set_cursor` 设置：在组件命中的地方显示它，取代 `cursor` 给出的光标名；即使鼠标停着不动也会立即显示，直到组件设置另一个句柄或 `None`。组件要让句柄一直有效，直到那时或组件被销毁。在 UI 线程上调用时，`set_cursor` 返回后被它替换的句柄已不再显示，组件可以随即销毁它；最后一个句柄在组件的 `Drop` 里销毁，那时已没有地方显示它。在其他线程上调用时，窗口稍后才在 UI 线程上换上新句柄，此前仍显示旧句柄：组件要在 UI 线程上销毁旧句柄（在 `Drop` 里，或在 UI 线程上设置了另一个句柄之后）。组件被替换或其视图移除后，它保留的 context 不再设置任何光标：
 
 ```rust
 use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{DestroyCursor, HCURSOR};
 
 impl RemoteScreen {
-    /// 远程端发来了新的指针图像。
+    /// 远程端发来了新的指针图像（在 UI 线程上）。
     fn pointer_image(&mut self, cursor: Option<HCURSOR>) {
         self.context.set_cursor(cursor);
-        // 之前显示的句柄不再被设置后再销毁。
+        // `set_cursor` 在 UI 线程上返回后，旧句柄已不再显示。
         if let Some(old) = std::mem::replace(&mut self.cursor, cursor) {
-            // SAFETY: 由本组件创建，且已不再被设置。
+            // SAFETY: 由本组件创建，已不再被设置，也不再显示。
             unsafe { let _ = DestroyCursor(old); }
+        }
+    }
+}
+
+impl Drop for RemoteScreen {
+    fn drop(&mut self) {
+        if let Some(cursor) = self.cursor.take() {
+            // SAFETY: 由本组件创建；组件被销毁前它已不再显示。
+            unsafe { let _ = DestroyCursor(cursor); }
         }
     }
 }

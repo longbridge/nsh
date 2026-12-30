@@ -530,17 +530,30 @@ impl ComponentContext {
     /// [`NativeComponent::cursor`]'s, until another one or `None` (its
     /// cursors again): a handle of its own (`CreateIconIndirect`) for a shape
     /// the system has no name for, as the pointer of a remote screen. The
-    /// component keeps the handle alive until it sets another one, `None`,
-    /// or it is dropped. The window shows it at once, under a mouse that
-    /// rests too (from any thread). Once the component is replaced or its
-    /// view goes, a context it kept sets nothing: the next component starts
-    /// with no cursor of its own.
+    /// window shows it at once, under a mouse that rests too. Once the
+    /// component is replaced or its view goes, a context it kept sets
+    /// nothing: the next component starts with no cursor of its own.
+    ///
+    /// The component keeps the handle alive until it sets another one,
+    /// `None`, or it is dropped. Called on the UI thread, the one it had is
+    /// no longer shown when this returns: it may `DestroyCursor` it then,
+    /// and in its `Drop`. From another thread, the window takes the new one
+    /// on the UI thread a moment later, and shows the old one until then:
+    /// destroy that one on the UI thread (in `Drop`, or after setting
+    /// another one there).
     pub fn set_cursor(&self, cursor: Option<HCURSOR>) {
         let handle = cursor
             .filter(|c| !c.is_invalid())
             .map_or(0, |c| c.0 as isize);
-        self.cursor.store(handle, Ordering::Release);
+        let old = self.cursor.swap(handle, Ordering::AcqRel);
         let key = self.surface;
+        if self.ui.is_current() {
+            if let Some(surface) = Surface::by_key(key) {
+                crate::window::cursor_set_now(&surface);
+            }
+            crate::window::release_cursor(old, handle);
+            return;
+        }
         self.ui.invoke(move || {
             if let Some(surface) = Surface::by_key(key) {
                 crate::window::refresh_cursor(&surface);
@@ -977,9 +990,11 @@ pub(crate) fn component(surface: &Rc<Surface>, view: &NshView, name: &Arc<str>) 
         _ => return,
     };
     // The one it replaces may have set a cursor of its own, which goes with
-    // it, and a context it kept (on another thread) sets this one's no more.
+    // it (shown no more before it is dropped below), and a context it kept
+    // (on another thread) sets this one's no more.
     let cursor = Arc::<AtomicIsize>::default();
-    *item.cursor.borrow_mut() = cursor.clone();
+    let old = std::mem::replace(&mut *item.cursor.borrow_mut(), cursor.clone());
+    item.cursor_gone(old.load(Ordering::Acquire));
     // Made with no borrow held: the app's code may reach the surface.
     let made = factory(ComponentContext {
         id: view.id(),
@@ -1332,6 +1347,20 @@ impl ComponentItem {
     /// Takes the component out while `f` runs so re-entrant callbacks cannot
     /// double-borrow `self.component`; drops it on return if [`Self::close`]
     /// ran meanwhile.
+    /// The cursor of its own a component had (`old`, 0: none) goes with the
+    /// component, which may destroy it as it is dropped: it is shown no more
+    /// before ([`crate::window::release_cursor`]), and the window shows what
+    /// is under the mouse.
+    fn cursor_gone(&self, old: isize) {
+        if old == 0 {
+            return;
+        }
+        if let Some(surface) = self.surface.upgrade() {
+            crate::window::cursor_set_now(&surface);
+        }
+        crate::window::release_cursor(old, 0);
+    }
+
     fn with_component<R>(&self, f: impl FnOnce(&mut dyn NativeComponent) -> R) -> Option<R> {
         let mut slot = self.component.try_borrow_mut().ok()?;
         let mut component = slot.take()?;
@@ -1561,7 +1590,8 @@ impl ComponentItem {
         }
         // The component destroys its cursor with it, and a context it kept
         // sets none here.
-        *self.cursor.borrow_mut() = Arc::default();
+        let old = std::mem::take(&mut *self.cursor.borrow_mut());
+        self.cursor_gone(old.load(Ordering::Acquire));
         self.clear_binding();
         if let Some(surface) = self.surface.upgrade() {
             surface.note_host_closed();
@@ -3050,6 +3080,217 @@ mod tests {
         // sets nothing on the one after it.
         first.set_cursor(Some(cross));
         assert_eq!(item.cursor(10.0, 10.0), Some(Shown::Text));
+    }
+
+    /// A hidden app whose view 90 shows a component of the first of
+    /// `names`, each registered with a factory that keeps the contexts it
+    /// is given.
+    fn component_app(
+        names: &[&'static str],
+    ) -> (Rc<crate::app::AppView>, Rc<RefCell<Vec<ComponentContext>>>) {
+        use nsh_core::{MountBatch, MountItem, ViewKind};
+
+        struct Plain;
+        impl NativeComponent for Plain {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+        }
+        let app = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (300, 200),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let made: Rc<RefCell<Vec<ComponentContext>>> = Rc::default();
+        for &name in names {
+            let made = made.clone();
+            app.register_component(
+                name,
+                Rc::new(move |cx| {
+                    made.borrow_mut().push(cx);
+                    Box::new(Plain)
+                }),
+            );
+        }
+        let surface = app.surface();
+        surface.start(nsh_engine::EngineConfig::new(nsh_engine::App::Rust(
+            nsh_core::element::Root::new::<EmptyHost>(|| ()),
+        )));
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 90,
+                    kind: ViewKind::Native,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: 90,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 90,
+                    frame: crate::geom::rect(0.0, 0.0, 120.0, 80.0),
+                },
+                MountItem::Component {
+                    id: 90,
+                    name: names[0].into(),
+                },
+            ],
+        });
+        (app, made)
+    }
+
+    /// A cursor of the component's own that it replaces on the UI thread is
+    /// shown no more when `set_cursor` returns, nor one it had as it is
+    /// replaced or its view goes: the component may destroy it then
+    /// (`DestroyCursor` fails on the cursor shown, and the system would go
+    /// on showing a destroyed handle).
+    #[test]
+    fn a_cursor_the_component_replaces_can_be_destroyed_at_once() {
+        use nsh_core::{MountBatch, MountItem};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CopyIcon, DestroyCursor, DestroyWindow, GetCursor, HICON, IDC_CROSS, IDC_HAND,
+            LoadCursorW, SetCursor,
+        };
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let (app, made) = component_app(&["test/own-cursor-a", "test/own-cursor-b"]);
+        let surface = app.surface();
+        // Handles of its own, as `CreateIconIndirect` makes them: copies of
+        // system cursors, which can be destroyed.
+        let own = |shape| -> HCURSOR {
+            // SAFETY: a copy of a shared system cursor, destroyed below.
+            unsafe {
+                HCURSOR(
+                    CopyIcon(HICON(LoadCursorW(None, shape).unwrap().0))
+                        .unwrap()
+                        .0,
+                )
+            }
+        };
+        // SAFETY: plain calls on this thread's cursor.
+        let shown = || unsafe { GetCursor() };
+        // As the window shows it over the component, under the mouse.
+        // SAFETY: a live handle the component keeps.
+        let show = |cursor: HCURSOR| unsafe {
+            SetCursor(Some(cursor));
+        };
+        let saved = shown();
+
+        let first = made.borrow()[0].clone();
+        let (old, new) = (own(IDC_CROSS), own(IDC_HAND));
+        first.set_cursor(Some(old));
+        show(old);
+        assert_eq!(shown(), old);
+        first.set_cursor(Some(new));
+        assert_eq!(shown(), new, "the new one shows in its place");
+        // SAFETY: made above, no longer set.
+        assert!(
+            unsafe { DestroyCursor(old) }.is_ok(),
+            "the old one goes at once"
+        );
+
+        // Another component in the view: the one before goes with its cursor.
+        show(new);
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Component {
+                id: 90,
+                name: "test/own-cursor-b".into(),
+            }],
+        });
+        assert_ne!(shown(), new);
+        // SAFETY: made above; its component went.
+        assert!(unsafe { DestroyCursor(new) }.is_ok());
+
+        // The view goes: the component closes.
+        let second = made.borrow()[1].clone();
+        let last = own(IDC_CROSS);
+        second.set_cursor(Some(last));
+        show(last);
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Remove { id: 90 }, MountItem::Delete { id: 90 }],
+        });
+        assert_ne!(shown(), last);
+        // SAFETY: made above; its component closed.
+        assert!(unsafe { DestroyCursor(last) }.is_ok());
+
+        // SAFETY: the cursor this thread showed before; the test's window.
+        unsafe {
+            SetCursor((!saved.is_invalid()).then_some(saved));
+        }
+        app.stop();
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    /// `ComponentContext::shortcut` offers a key down the component's own
+    /// window got to the app's shortcuts as a key typed into a focused text
+    /// input: one that takes it fires and has it; a key none binds, or one
+    /// a binding leaves to text inputs, stays the component's; another
+    /// thread asks nothing.
+    #[test]
+    fn a_component_asks_the_apps_shortcuts() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            EventKind, PayloadValue, ROOT_ID,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        const F5: u16 = 0x74;
+        const F6: u16 = 0x75;
+        const F7: u16 = 0x76;
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let (app, made) = component_app(&["test/shortcut"]);
+        let surface = app.surface();
+        surface.record_events();
+        let key = |text| Keystroke::parse(text, Os::Windows).unwrap();
+        crate::keymap::set(
+            surface,
+            Arc::new(Keymap::new(vec![
+                KeyBinding::new(7, key("f5"), When::Always, false),
+                KeyBinding::new(8, key("f6"), When::NotEditing, false),
+            ])),
+        );
+        let cx = made.borrow()[0].clone();
+        let _ = surface.take_events();
+
+        assert!(cx.shortcut(F5, false), "a shortcut takes it");
+        assert_eq!(
+            surface.take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(7.0)),
+            )]
+        );
+        assert!(!cx.shortcut(F7, false), "no shortcut binds it");
+        assert!(
+            !cx.shortcut(F6, false),
+            "the component types: a binding for when nothing is edited leaves it"
+        );
+        assert!(surface.take_events().is_empty());
+        // Off the UI thread: false, and nothing fires.
+        let other = cx.clone();
+        assert!(
+            !std::thread::spawn(move || other.shortcut(F5, false))
+                .join()
+                .unwrap()
+        );
+        assert!(surface.take_events().is_empty());
+
+        app.stop();
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
 
     #[test]

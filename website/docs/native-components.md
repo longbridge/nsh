@@ -822,20 +822,32 @@ finger rather than the mouse or a pen (whose `id`s are their own too).
 A cursor the system has no name for (the pointer a remote screen sends, a brush) is a handle the component makes
 (`CreateIconIndirect`) and sets with `ComponentContext::set_cursor`: it shows wherever the component hits, in place of
 what `cursor` names, at once even under a mouse that does not move, until the component sets another one or `None`.
-The component keeps the handle alive until then, or until it is dropped. It works from any thread; once the component
-is replaced or its view goes, a context it kept sets nothing:
+The component keeps the handle alive until then, or until it is dropped. Called on the UI thread, `set_cursor` leaves
+the handle it replaces shown nowhere when it returns, so the component may destroy that one right after; its last one
+it destroys in its `Drop`, as nothing shows it by then. From another thread the window takes the new handle on the UI
+thread a moment later and shows the old one until then: the component destroys that one on the UI thread, in `Drop`
+or after it sets another one there. Once the component is replaced or its view goes, a context it kept sets nothing:
 
 ```rust
 use nsh_platform_windows::windows::Win32::UI::WindowsAndMessaging::{DestroyCursor, HCURSOR};
 
 impl RemoteScreen {
-    /// The remote side sent a new pointer image.
+    /// The remote side sent a new pointer image (on the UI thread).
     fn pointer_image(&mut self, cursor: Option<HCURSOR>) {
         self.context.set_cursor(cursor);
-        // The one shown before goes once it is not set anymore.
+        // Shown no more now that `set_cursor` returned on the UI thread.
         if let Some(old) = std::mem::replace(&mut self.cursor, cursor) {
-            // SAFETY: made by this component, no longer set.
+            // SAFETY: made by this component, no longer set nor shown.
             unsafe { let _ = DestroyCursor(old); }
+        }
+    }
+}
+
+impl Drop for RemoteScreen {
+    fn drop(&mut self) {
+        if let Some(cursor) = self.cursor.take() {
+            // SAFETY: made by this component; it went before it is dropped.
+            unsafe { let _ = DestroyCursor(cursor); }
         }
     }
 }
