@@ -1159,7 +1159,6 @@ impl<M: TextEngine> Core<M> {
                 return false;
             }
         }
-        let cx = self.text_cx(l);
         if had == width && !last.is_nan() {
             return false;
         }
