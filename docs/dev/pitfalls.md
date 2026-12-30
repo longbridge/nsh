@@ -393,6 +393,12 @@ Things that were found the hard way. Read the section of the area you change bef
   (`reloadInputViews`), which `input.rs` does when one changes, after an IME composition (`keyboard_traits_changed`).
   A sink's spelling underlines and inline predictions (iOS 17) are off: UIKit would draw them at the sink, apart from
   the editor's text.
+- **UIKit answers nobody when it drops a presentation**: over a controller that appears or leaves, or that waits for
+  another presentation (Quick Look loads for about a second first), it writes a line to the log and never runs the
+  completion. Nor does `presentingViewController` say so at once: it is nil until an accepted one starts.
+  `presenting.rs` (`present_settled`) waits for what is in the way, watches whether its controller was taken, and
+  answers when it shows or after ten seconds. A controller over the whole screen takes the root view out of its
+  window: ask for the window before.
 - **UIKit anchors the keyboard's autocorrection prompt to the input's `firstRectForRange:`**: on iOS 26 a highlight over
   the word it will correct (`UIKeyboardImpl`'s `autocorrectPromptRectsForInput:`, drawn in the text effects window). A
   sink's own layout is a point wide, a glyph to a line, so the prompt showed lines above the editor's caret: a sink
@@ -454,6 +460,11 @@ Things that were found the hard way. Read the section of the area you change bef
   page on top, and only then the new page is pushed. Reading that `didShow`, a page an app pushed while it started was
   taken for one the user had popped. A change over a page that was never on screen (`StackDelegate::showed`) is made
   without UIKit's animation, which is applied at once; `tests/navigation/EarlyPush.test.tsx` checks it.
+- **A page an app pops is deleted before UIKit moves it**: a Rust app that takes a page out of its list deletes it in the
+  same batch, what is in it first, and the stack changes only once the batch is applied: the page slid away empty.
+  `Mounter::keep_leaving_pages` looks for such pages before the batch, and what is deleted in one, its header items
+  included, stays until the transition's end (`settle_pages`). JS's `nav.pop()` does not show the fault: check a change
+  here with a Rust app.
 - **A navigation bar shown again by a pop rests too high in a stack below the top of the window**: in a stack whose
   view starts under the status bar (the app pads its root by the safe area), UIKit keeps the bar a few points down
   (10 pt on an iPad). Popping a screen that hid the header slides the bar back in at the stack's very top, with the
@@ -464,6 +475,14 @@ Things that were found the hard way. Read the section of the area you change bef
   delegate when the stack is created can be overwritten. Bind the current recognizer in `didShow`, after UIKit has
   configured the screen, so hidden headers use NSH's mounted `popOnSwipe` / `popOnBack` policy too. Verify the gesture
   with real system edge input; the in-process test agent does not start UIKit's interactive pop.
+- **A page is smaller than its controller's view for a moment**: UIKit gives that view its size at once (a stack that
+  grows as the keyboard goes away), the core gives the page its own at the next layout. The strip between shows the
+  controller's background, so an opaque `backgroundColor` of the page is that view's too (`ScreenHost::set_background`).
+- **The edge swipe back and a horizontal pan inside the page start on the same movement**: the pan's
+  `activeOffsetX` can be shorter than UIKit's own slop, so whichever recognizes first wins. `StackDelegate` makes the
+  pan wait for the edge recognizer (`gestureRecognizer:shouldBeRequiredToFailByGestureRecognizer:`), and `PanGate`
+  holds back a pan that starts on the edge the page pops from (`edge_swipe_goes_first`). The swipe from the middle of
+  the page (iOS 26) is the other way round: it waits for the pan.
 - **`UIAlertController` asserts when its presentation controller's delegate is set**; a popover action sheet (iPad, Mac) hides
   its cancel action and runs it on a tap outside, so sheets without one get a hidden, untitled cancel answering "dismissed" (`null`).
 - **Catalyst: a mouse drag does not scroll a UIScrollView** (Mac behavior); test scrolling with trackpad-style scroll wheel
@@ -531,6 +550,8 @@ Things that were found the hard way. Read the section of the area you change bef
   the modals the app still shows that went along. A dismissal still waiting for another transition to end counts as
   leaving too. A modal also leaves with the subtree it is in, not only when its own node is removed, and reports its
   close (`onClose`) once gone, also when its node was released in the same batch (as JS does when the app closes it).
+  That batch deletes its content before UIKit starts to move it, so `Mounter::keep_leaving_modals` keeps the views until
+  the modal is gone; without it an empty sheet slides down. `tests/sheet/Leaving.test.tsx` checks it (`nsh test --target ios`).
 
 - **iOS, presses near the top of the window**: UIKit attaches tap recognizers to the window that skip `UIControl`s, and a
   press is a gesture recognizer, not a control. On iOS 26+ the window's `_UIDoubleTapInteraction` (a single-tap
@@ -861,7 +882,9 @@ Things that were found the hard way. Read the section of the area you change bef
   (`Box.childDrawsIn`, what the corners' test already asks), and a box records again when a child it left out
   comes to draw there (`Box.recheckPieces`, and `drawsInCulledCorner` for the corners it left unclipped, where it
   used to record again on any change inside), and after any layout under it, since a change there can come from a
-  view whose invalidation reports nothing.
+  view whose invalidation reports nothing. For the same reason moving an empty box draws no frame
+  (`View.setFrame` invalidates its own bounds): `Box.changedEmpty` invalidates the parent of one that has children, or
+  a drag preview whose content lies outside its 0 × 0 overlay stood still under the finger.
 - **Android, a canvas's curves on every frame**: Skia's GPU backend fills a curve, and strokes most paths, from a
   coverage mask it rasterizes on the CPU (on the hwuiTask threads) and uploads as a texture, and keeps that mask only
   for the path it was made from: the key is the path's generation (`fAllowPathMaskCaching`; Android ignores the
@@ -1066,6 +1089,11 @@ Things that were found the hard way. Read the section of the area you change bef
   brought back the ones a host had hidden. The dialog hides the navigation bar where the app's window does
   (`SystemUi.matchNavigationBar`), and the status bar too until the app sets its own (`Mounter.dialogBarHidden`).
   `tests/dialog-bars/run.py` checks both on a device or emulator.
+- **Android, the status bar an app leaves**: it is set on the host activity's window, so an app that stopped left it
+  there. `HostStatusBar` keeps the host's own from before the first app that sets one, by window, and gives it back with
+  the last. An app that replaces another keeps the old one until its first batch (`Mounter.settleLeft`): given back as
+  the old app stops, it would flash on every reload. `tests/host-status-bar/run.py` checks this on a device or emulator,
+  above and below API 30.
 - **Android, inputs**: `EditText` reconfiguration (input type, filters, single line) sets the same text again and fires
   `afterTextChanged`: only text that differs from the last known one counts as an edit, or JS values are rejected as stale.
   Soft keyboards edit through the input connection (`KeyConnection`: composing text, commits, deletes), hardware keys arrive
@@ -1084,6 +1112,34 @@ Things that were found the hard way. Read the section of the area you change bef
   layouts of Gboard delete with `deleteSurroundingText`, and the input runs empty: with `setText`, the held Delete
   stopped at each 128 bytes and at the start of each textblock. Others send `KEYCODE_DEL`, which the engine takes, and
   the input still holds the text deleted: with `setText`, it stopped after one character.
+- **Android, multiline input `lineHeight`**: `EditText` does not take `lineHeight` on its own, and bare
+  `setLineSpacing` / `setLineHeight` put all extra space below each line (no top half-leading, no space on the last
+  line, and no shrinking below the font's height). Conversely, a single `LineHeightSpan` across the whole `Editable`
+  reflows every paragraph on every keystroke (`WrapTogetherSpan`), while per-paragraph spans cause O(P) span-watcher
+  callbacks and quadratic pastes. `AndroidTextEngine::round_input_line_height` therefore snaps a multiline input's
+  explicit `lineHeight` to whole device pixels (in both `Core::input_text` measurement and `MountItem::Input`,
+  re-rounded on `fonts_changed` / `remount` when density or `ui_scale` changes), and `InputBox` rounds its paint text
+  size to whole pixels like `TextLayouts` (`AbsoluteSizeSpan`) so natural metrics and baselines agree across all
+  densities (such as `2.625`, where `15 * 2.625 = 39.375` otherwise gives 47 px vs `TextLayouts`'s 46 px). `InputBox`
+  then picks the cheapest exact path:
+  - **API 35+ loose (`lineHeight >= natural`)**: `TextView.setMinimumFontMetrics` (invalidating any existing
+    `DynamicLayout` via `setBreakStrategy`, since `setMinimumFontMetrics` only calls `requestLayout()`). Needs zero
+    `LineHeightSpan`s and reaches empty fields, placeholders, and trailing `\n` lines natively at `main` speed.
+  - **API 28–34, and tight (`lineHeight < natural`) on API 35+**: `TextView.setLineSpacing(extra, 1f)` with constant
+    vertical padding `(extra / 2, extra - extra / 2)`. For a tight height both are negative: the padding takes away
+    what the first line has too much above it and the last one, which gets no spacing, below it. Needs zero spans,
+    puts every line's baseline and total height (`pad + layout`) on the exact `TextLayouts` grid, keeps the empty
+    caret, placeholder, and trailing `\n` caret aligned with zero jump, and matches `main` speed (AOSP API 28+
+    excludes `spacingAdd` from drawn carets and selection highlights; `reportCaret` subtracts `lineSpacingExtra` on
+    non-last lines), so a caret in tight lines is as tall as the font. Trade-off of a loose height on API 28–34 only:
+    `TextView.onDraw` clips scrolled content by `extra / 2` top/bottom and `getOffsetForPosition` line boundaries sit
+    `extra / 2` below visual midpoints.
+  - **API 26–27 and direct fractional callers**: chunked `LineHeightSpan`s (~8 paragraphs / 1,024 chars per chunk,
+    splitting past 16 paragraphs / 2,048 chars, coalescing short typed zones into the preceding chunk so typing 400
+    lines stays ~51 spans, clamping off-grid reflows back toward the fractional grid, pre-attaching interior chunks in
+    `LineHeightPasteFilter`, and stripping external `LineHeightSpan`s whenever `lineHeight > 0`). Single-line fields
+    keep natural metrics (`#480`, `#1929`). On API 26–27 a trailing `\n` or an empty field still keeps the font's
+    natural height on its 0-character line (`tests/input-line-height/run.py`).
 - **Android, input selection after attachment**: a navigation screen can be measured while detached. `TextView` then
   caches disabled cursor controllers because its root has no window parameters; attachment alone does not refresh
   them, and another `requestLayout` may reuse the text layout. `InputBox` reapplies the current break strategy on
@@ -1094,8 +1150,11 @@ Things that were found the hard way. Read the section of the area you change bef
   `lineHeight` and height updated by `onContentSizeChange` ([reproduction](https://github.com/longbridge/nsh/issues/409));
   hot reload can hide the failure. Also check removal/reattachment, editing and the native selection menu.
 - **Android, keyboard avoidance**: the keyboard's height becomes bottom padding of the scroll around the focused input, and
-  `ScrollBox.reveal` scrolls it into view; `requestRectangleOnScreen` cannot, as ScrollView ignores its padding when it decides
-  whether a rectangle is visible. `NshView` is a scroll container (`setScrollContainer(true)`) so that windows without a soft
+  `ScrollBox.reveal` scrolls it into view (its caret, where the input is taller than what the keyboard leaves). ScrollView
+  ignores its padding when it decides whether a rectangle is visible, so `requestRectangleOnScreen`, with which TextView
+  shows its caret as it moves, would leave it under the keyboard: `VScroll` overrides
+  `computeScrollDeltaToGetChildRectOnScreen` to count the padding. TextView asks as the text changes, before the app makes
+  a growing input taller, so `InputBox` asks again at the new size. `NshView` is a scroll container (`setScrollContainer(true)`) so that windows without a soft
   input mode resize instead of panning: the system picks the mode at the first layout, before the app's content is mounted,
   and a mode set from code afterwards is overridden. Windows that ask for `adjustPan` are left to the system.
 - **Android, the keyboard's height below Android 11**: the system has no inset of the keyboard's own there. The bottom
@@ -1176,6 +1235,15 @@ Things that were found the hard way. Read the section of the area you change bef
   `safeAreaInsets`), so embedded views below a toolbar get no top inset. Overlays use the same overlap (`topInset()`).
   A parent can move the view without laying it out again (a pager), which reports nothing: a view out of its window is
   measured at the nearest place inside it (`WindowGaps`), where a page comes to rest, not where it is.
+- **Android, a floating keyboard has an inset**: a keyboard dragged off the bottom edge (Gboard's floating mode) stays
+  visible to `WindowInsets.isVisible(ime())`, and `getInsets(ime())` keeps the height of the navigation bar its own
+  window has at the bottom. Taken as a keyboard, it hid what the app hides for one and padded pages by the bar again.
+  `SafeInsets.keyboard` counts only an inset past the system bars, so its height is 0, as an undocked keyboard's is on
+  iPadOS, where the keyboard's bar is no taller than the system's: Android 15 tablets, and phones with three buttons.
+  **Still open**: on an Android 15 phone with gesture navigation the keyboard's bar is 48 dp and the system's 24 dp, so
+  a floating keyboard still reports 48 dp there and lifts a composer. The public insets do not say whose bar it is or
+  that the keyboard floats, and a fixed limit would hide a docked keyboard's toolbar of that height. Android 16 gives
+  a floating keyboard no inset on the same phone.
 - **Android, dev assets come over plain HTTP**, which apps block by default (API 28+): the dev host APK allows cleartext
   only to `127.0.0.1` via `android:networkSecurityConfig` (`res/xml/nsh_dev_network_security.xml`) unless `nsh.json` sets
   `android.usesCleartextTraffic` to `true`, which emits `android:usesCleartextTraffic="true"` instead; `nsh-dev.aar` sets
@@ -1229,6 +1297,11 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Android, native views draw unclipped**: boxes do not clip their children, so a view whose `onDraw` calls
   `Canvas.drawColor` fills the window, not its own bounds. A `WebView` does until its page first paints: `WebBox.Page` clips
   its canvas itself.
+- **Android's WebView finishes a page that failed too**: `onPageFinished` comes after `onReceivedError`, for the error page
+  it shows. A page refused for its certificate gets no `onReceivedError` at all, only `onReceivedSslError` (which a
+  page's images and frames call as well, without saying whose the URL is) and `onPageFinished` with the refused URL over
+  an empty page. `WebBox` reports `onError` for both and no `onLoad`; `tests/webview-load-failure/run.py` checks it on a
+  device or emulator.
 - **A web view answers every frame of a page**: script message handlers and Android's JavaScript interfaces reach
   `<iframe>`s too, also where the script using them is injected into the page only. Check `WKFrameInfo.isMainFrame`
   (`nsh-platform-apple`'s `web_frame.rs`), or have the page's script use a secret no page can read (`bridge`: the
@@ -1475,6 +1548,12 @@ Things that were found the hard way. Read the section of the area you change bef
   `focus()`), the second counts 2 and an `NSTextView` takes it without the focus, so typing goes to the other view. A
   text view NSH hosts takes the focus itself in `mouseDown:` (`text_input::focus_pressed`); an `NSTextField` does so on
   its own. `tests/host/RepeatPress.test.tsx` checks both.
+
+- **AppKit offers a window's root the keyboard focus on every press, before the press reaches a view**: `hitTest:`
+  answers with the root and the root accepts it (a hidden title bar's drag region needs that), so the focused control
+  lost the focus to a press on itself. The root refuses it while a press on a control is on its way
+  (`input::press_keeps_focus`), and only then: the press stays `NSApp.currentEvent` afterwards, when AppKit asks again
+  to work out the drag region. `tests/host/PressFocus.test.tsx` checks it.
 
 - **From macOS 27 AppKit decides whether a menu item shows its image, and typically hides it**: `setImage:` alone
   shows nothing, SF Symbols included. `NSMenuItem.preferredImageVisibility` `.visible` asks for it (the SDK's

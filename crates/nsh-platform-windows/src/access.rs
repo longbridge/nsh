@@ -30,7 +30,9 @@
 //! press handlers, `Image` for labelled images, `Group` for other labelled
 //! views), its `testID` as the automation id, its `accessibilityHint` as
 //! help text, its `accessibilityDescription` as its full description
-//! (ARIA's `aria-description`, as browsers expose it), and the patterns
+//! (ARIA's `aria-description`, as browsers expose it), its
+//! `accessibilityControls` and `accessibilityDescribedBy` as UIA relation
+//! properties, and the patterns
 //! its role and state call for: Invoke
 //! (presses; [`activate`] sends the press as a tap would, or the
 //! `activate` action), Toggle (`accessibilityState.checked`),
@@ -59,7 +61,7 @@ use nsh_core::{
     EventKind, EventMask, LiveRegion, MountBatch, MountItem, NodeId, ROOT_ID, ViewKind, ViewStyle,
     desktop::WindowControl,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
 use crate::{
@@ -216,6 +218,9 @@ pub(crate) enum Control {
     /// A pane read as "tab panel" (ARIA's `tabpanel`, a pane in browsers
     /// and AccessKit).
     TabPanel,
+    /// `UIA_ThumbControlTypeId` read as "splitter" (W3C Core-AAM 1.2 for
+    /// focusable ARIA `separator`).
+    Splitter,
 }
 
 impl Control {
@@ -253,7 +258,11 @@ impl Control {
     fn is_range(self) -> bool {
         matches!(
             self,
-            Control::Slider | Control::ProgressBar | Control::Spinner | Control::ScrollBar
+            Control::Slider
+                | Control::ProgressBar
+                | Control::Spinner
+                | Control::ScrollBar
+                | Control::Splitter
         )
     }
 
@@ -266,6 +275,7 @@ impl Control {
                 | Control::Edit
                 | Control::SearchBox
                 | Control::Slider
+                | Control::Splitter
                 | Control::CheckBox
                 | Control::ComboBox
                 | Control::MenuItem
@@ -292,6 +302,7 @@ impl Control {
             Control::Dialog => "dialog",
             Control::AlertDialog => "alert dialog",
             Control::TabPanel => "tab panel",
+            Control::Splitter => "splitter",
             _ => return None,
         })
     }
@@ -330,6 +341,12 @@ struct Spec {
     range: Option<(f64, f64, f64)>,
     /// Controlled elements (`accessibilityControls`).
     controls: Vec<NodeId>,
+    /// Describing element (`accessibilityDescribedBy`).
+    described_by: Option<NodeId>,
+    /// The describing element the app names, exposed or not.
+    named_described_by: Option<NodeId>,
+    /// True when the element folds its content into its name.
+    groups: bool,
     live: LiveRegion,
 }
 
@@ -395,6 +412,7 @@ pub(crate) fn control_for(a: &Accessibility, kind: ViewKind, pressable: bool) ->
         Role::Dialog => Control::Dialog,
         Role::AlertDialog => Control::AlertDialog,
         Role::TabPanel => Control::TabPanel,
+        Role::Splitter => Control::Splitter,
     })
 }
 
@@ -675,6 +693,9 @@ fn spec_of(s: &ViewState) -> Spec {
         level: a.level,
         range: control.and_then(|c| range_of(a, c)),
         controls: a.controls.clone(),
+        described_by: a.described_by,
+        named_described_by: a.described_by,
+        groups: control.is_some_and(|c| groups(s, c)),
         live: live_of(a),
     }
 }
@@ -800,6 +821,14 @@ struct Pending {
     listening: bool,
     /// Views came, went or moved.
     structure: bool,
+    /// Described-by targets need re-checking when the batch finishes
+    /// (for example when `Command::CloseDialog` uncovers a window while
+    /// `mounter` is borrowed).
+    sync_described_by: bool,
+    /// Most recently seeded surface key (fast path before `seeded_more`).
+    seeded_key: Option<u64>,
+    /// Additional surface keys seeded since clients started listening.
+    seeded_more: FxHashSet<u64>,
     /// Views whose exposed state may have changed.
     dirty: Vec<NshView>,
     /// Texts announced directly in this batch (`Command::Announce`).
@@ -808,10 +837,37 @@ struct Pending {
     gone: Vec<String>,
 }
 
+impl Pending {
+    fn is_seeded(&self, key: u64) -> bool {
+        self.seeded_key == Some(key) || self.seeded_more.contains(&key)
+    }
+
+    /// Marks `key` as seeded, returning `true` when it was already seeded.
+    fn mark_seeded(&mut self, key: u64) -> bool {
+        if self.is_seeded(key) {
+            return true;
+        }
+        if let Some(prev) = self.seeded_key
+            && Surface::by_key(prev).is_some()
+        {
+            self.seeded_more.insert(prev);
+        }
+        self.seeded_more.retain(|&k| Surface::by_key(k).is_some());
+        self.seeded_key = Some(key);
+        false
+    }
+
+    fn clear_seeded(&mut self) {
+        self.seeded_key = None;
+        self.seeded_more.clear();
+    }
+}
+
 /// Notifications collected while comparing a batch's dirty views.
 #[derive(Default)]
 struct BatchEvents {
     structure: bool,
+    sync_described_by: bool,
     alerts: Vec<NshView>,
     live: Vec<(NshView, Option<NshView>, String, bool)>,
 }
@@ -854,19 +910,28 @@ thread_local! {
     /// marks inside the control with the keyboard is not on record here, though
     /// its event names it ([`focus`]).
     static REPORTED_FOCUS: RefCell<FxHashMap<(u64, NodeId), NodeId>> = RefCell::default();
+    /// Views that currently have `accessibilityDescribedBy` set (or last
+    /// exposed one while a UIA client listened), by surface key, so target
+    /// visibility, role, or tree changes still notify referrers whose own
+    /// props did not change. Cleared when no client listens.
+    static DESCRIBED_BY: RefCell<FxHashMap<u64, FxHashSet<NodeId>>> = RefCell::default();
 }
 
 #[cfg(test)]
 thread_local! {
-    /// A test acts as if a client listened, on a machine without one.
-    static LISTENING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Overrides `UiaClientsAreListening` in tests (`Some(true)` / `Some(false)`).
+    static LISTENING: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Number of [`sync_described_by`] passes executed on this thread.
+    static DESCRIBED_BY_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Number of [`resolved_described_by`] target lookups executed on this thread.
+    static DESCRIBED_BY_RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// True when an assistive technology listens to UIA events.
 fn clients_listening() -> bool {
     #[cfg(test)]
-    if LISTENING.get() {
-        return true;
+    if let Some(listening) = LISTENING.get() {
+        return listening;
     }
     // SAFETY: plain call.
     unsafe { windows::Win32::UI::Accessibility::UiaClientsAreListening() }.as_bool()
@@ -898,10 +963,13 @@ pub(crate) fn prepare(batch: &MountBatch) {
         p.listening = listening;
         p.structure |= structure;
         if !listening {
+            p.sync_described_by = false;
+            p.clear_seeded();
             p.dirty.clear();
             p.said.clear();
             p.gone.clear();
             REPORTED_FOCUS.with_borrow_mut(FxHashMap::clear);
+            DESCRIBED_BY.with_borrow_mut(FxHashMap::clear);
         }
     });
 }
@@ -982,28 +1050,36 @@ fn resolve_alerts(
 /// A batch was applied: raises the events for what it changed.
 pub(crate) fn batch_applied(surface: &Rc<Surface>) {
     uia::clear_sibling_cache();
-    let (structure, mut dirty, said, gone) = PENDING.with_borrow_mut(|p| {
-        if !p.listening {
-            return (false, Vec::new(), Vec::new(), Vec::new());
-        }
-        (
-            std::mem::take(&mut p.structure),
-            std::mem::take(&mut p.dirty),
-            std::mem::take(&mut p.said),
-            std::mem::take(&mut p.gone),
-        )
-    });
-    if dirty.is_empty() && !structure {
+    let key = surface.key();
+    let (structure, sync_described_by, seeded, mut dirty, said, gone) =
+        PENDING.with_borrow_mut(|p| {
+            if !p.listening {
+                return (false, false, true, Vec::new(), Vec::new(), Vec::new());
+            }
+            (
+                std::mem::take(&mut p.structure),
+                std::mem::take(&mut p.sync_described_by),
+                p.is_seeded(key),
+                std::mem::take(&mut p.dirty),
+                std::mem::take(&mut p.said),
+                std::mem::take(&mut p.gone),
+            )
+        });
+    if dirty.is_empty() && !structure && !sync_described_by {
         return;
     }
     dirty.sort_by_key(|v| v.try_state().map_or(0, |s| s.id));
     dirty.dedup();
     let mut events = BatchEvents {
         structure,
+        sync_described_by,
         ..Default::default()
     };
     for view in &dirty {
         update(Some(surface), view, &mut events);
+    }
+    if events.structure || events.sync_described_by || !seeded {
+        self::sync_described_by(surface);
     }
     for (alert, text, assertive) in resolve_alerts(&events.alerts, &said, &gone) {
         uia::live_region_changed(surface, &alert);
@@ -1023,13 +1099,223 @@ pub(crate) fn batch_applied(surface: &Rc<Surface>) {
     }
 }
 
+/// The exposed UIA element currently referenced by `view`'s
+/// `accessibilityDescribedBy`, if any.
+fn resolved_described_by(surface: &Surface, view: &NshView) -> Option<NodeId> {
+    let id = view.try_state()?.props.accessibility.described_by?;
+    #[cfg(test)]
+    DESCRIBED_BY_RESOLVES.set(DESCRIBED_BY_RESOLVES.get() + 1);
+    uia::has_target(surface.key(), id).then_some(id)
+}
+
+/// Records or removes `id` in [`DESCRIBED_BY`] for surface `key`.
+fn track_described_by(key: u64, id: NodeId, track: bool) {
+    DESCRIBED_BY.with_borrow_mut(|map| {
+        if track {
+            map.entry(key).or_default().insert(id);
+        } else if let Some(ids) = map.get_mut(&key) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                map.remove(&key);
+            }
+        }
+    });
+}
+
+/// Collects mounted views under `view` that declare `accessibilityDescribedBy`
+/// or retain a recorded one from an earlier listener session.
+fn collect_described_by_views(view: &NshView, out: &mut Vec<NshView>) {
+    if view.try_state().is_some_and(|s| {
+        s.props.accessibility.described_by.is_some()
+            || s.access
+                .spec
+                .as_deref()
+                .is_some_and(|old| old.named_described_by.is_some() || old.described_by.is_some())
+    }) {
+        out.push(view.clone());
+    }
+    view.with_children(|kids| {
+        for child in kids {
+            collect_described_by_views(child, out);
+        }
+    });
+}
+
+/// Seeds [`DESCRIBED_BY`] once per surface after clients start listening, so
+/// referrers mounted while no client listened are tracked for later target
+/// visibility, role, or tree changes.
+fn seed_described_by(surface: &Surface) {
+    let key = surface.key();
+    if PENDING.with_borrow_mut(|p| p.mark_seeded(key)) {
+        return;
+    }
+    let mut found = Vec::new();
+    collect_described_by_views(&surface.root, &mut found);
+    for id in crate::app_window::ids(surface) {
+        if let Some(root) = crate::app_window::root_view(surface, id) {
+            collect_described_by_views(&root, &mut found);
+        }
+    }
+    for view in found {
+        let id = view.id();
+        let already_tracked =
+            DESCRIBED_BY.with_borrow(|map| map.get(&key).is_some_and(|ids| ids.contains(&id)));
+        if already_tracked {
+            continue;
+        }
+        let window = crate::app_window::window_of(surface, &view);
+        let mut keep = true;
+        if !crate::system::dialog_shown_in(surface, window) {
+            let now = resolved_described_by(surface, &view);
+            if let Some(mut s) = view.try_state_mut() {
+                let named = s.props.accessibility.described_by;
+                match s.access.spec.as_deref_mut() {
+                    Some(spec) => {
+                        spec.named_described_by = named;
+                        spec.described_by = now;
+                    }
+                    None => {
+                        let mut spec = spec_of(&s);
+                        spec.described_by = now;
+                        s.access.spec = Some(Box::new(spec));
+                    }
+                }
+                keep = named.is_some() || now.is_some();
+            }
+        }
+        if keep {
+            track_described_by(key, id, true);
+        }
+    }
+}
+
+/// Re-checks tracked `accessibilityDescribedBy` referrers on `surface` and
+/// raises `UIA_DescribedByPropertyId` when a target's UIA exposure changed
+/// without the referrer's own props changing.
+fn sync_described_by(surface: &Rc<Surface>) {
+    #[cfg(test)]
+    DESCRIBED_BY_SYNCS.set(DESCRIBED_BY_SYNCS.get() + 1);
+    seed_described_by(surface);
+    let key = surface.key();
+    let ids: Vec<NodeId> = DESCRIBED_BY.with_borrow_mut(|map| {
+        if map.is_empty() {
+            return Vec::new();
+        }
+        map.retain(|&k, set| !set.is_empty() && Surface::by_key(k).is_some());
+        map.get(&key)
+            .map(|set| {
+                let mut ids: Vec<NodeId> = set.iter().copied().collect();
+                ids.sort_unstable();
+                ids
+            })
+            .unwrap_or_default()
+    });
+    for id in ids {
+        let Some(view) = surface.try_view(id) else {
+            track_described_by(key, id, false);
+            continue;
+        };
+        let window = crate::app_window::window_of(surface, &view);
+        if crate::system::dialog_shown_in(surface, window) {
+            continue;
+        }
+        let now = resolved_described_by(surface, &view);
+        let (notify, keep) = {
+            let Some(mut s) = view.try_state_mut() else {
+                continue;
+            };
+            let named = s.props.accessibility.described_by;
+            let notify = match s.access.spec.as_deref_mut() {
+                Some(spec) => {
+                    spec.named_described_by = named;
+                    if spec.described_by != now {
+                        spec.described_by = now;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => {
+                    let mut spec = spec_of(&s);
+                    spec.described_by = now;
+                    s.access.spec = Some(Box::new(spec));
+                    false
+                }
+            };
+            (notify, named.is_some() || now.is_some())
+        };
+        if !keep {
+            track_described_by(key, id, false);
+        }
+        if notify && matches!(exposed(&view), Ok(Some(ref e)) if *e == view) {
+            uia::described_by_changed(surface, &view, now);
+        }
+    }
+}
+
+#[cfg(test)]
+fn reset_tracking_for_test() {
+    PENDING.with_borrow_mut(|p| {
+        p.listening = false;
+        p.structure = false;
+        p.sync_described_by = false;
+        p.clear_seeded();
+        p.dirty.clear();
+        p.said.clear();
+        p.gone.clear();
+    });
+    REPORTED_FOCUS.with_borrow_mut(FxHashMap::clear);
+    DESCRIBED_BY.with_borrow_mut(FxHashMap::clear);
+    DESCRIBED_BY_SYNCS.set(0);
+    DESCRIBED_BY_RESOLVES.set(0);
+}
+
+#[cfg(test)]
+fn tracked_described_by_count(key: u64) -> usize {
+    DESCRIBED_BY.with_borrow(|map| map.get(&key).map_or(0, FxHashSet::len))
+}
+
+#[cfg(test)]
+fn take_described_by_sync_count() -> usize {
+    DESCRIBED_BY_SYNCS.replace(0)
+}
+
+#[cfg(test)]
+fn take_described_by_resolve_count() -> usize {
+    DESCRIBED_BY_RESOLVES.replace(0)
+}
+
 /// Compares what `view` exposes with what it exposed last, raises immediate
 /// UIA property changes when `surface` is given, and records batch-level
 /// structure, alert, and live-region events in `out`.
 fn update(surface: Option<&Rc<Surface>>, view: &NshView, out: &mut BatchEvents) {
-    let (editor, rest) = {
-        let mut s = view.state_mut();
-        let s = &mut *s;
+    let (editor, relation, track_desc, sync_desc, rest) = {
+        let mut s_guard = view.state_mut();
+        // Only a view that names another element than before looks it up:
+        // [`sync_described_by`] follows what happens to the element itself.
+        let named = s_guard.props.accessibility.described_by;
+        let (was_named, was_described_by) =
+            s_guard.access.spec.as_deref().map_or((None, None), |old| {
+                (old.named_described_by, old.described_by)
+            });
+        let relation = named != was_named;
+        let described_by = if relation && let Some(surface) = surface {
+            drop(s_guard);
+            let dialog_shown = crate::system::dialog_shown_in(
+                surface,
+                crate::app_window::window_of(surface, view),
+            );
+            let described_by = if dialog_shown {
+                was_described_by
+            } else {
+                resolved_described_by(surface, view)
+            };
+            s_guard = view.state_mut();
+            described_by
+        } else {
+            was_described_by
+        };
+        let s = &mut *s_guard;
         let doc = editor_raw_text(s).map(|(text, (a, b))| {
             let len = match &s.access.editor {
                 Some((was, was_len, _)) if Arc::ptr_eq(was, &text) => *was_len,
@@ -1050,7 +1336,14 @@ fn update(surface: Option<&Rc<Surface>>, view: &NshView, out: &mut BatchEvents) 
             _ => None,
         };
         s.access.editor = doc;
-        let spec = spec_of(s);
+        let mut spec = spec_of(s);
+        spec.described_by = described_by;
+        let track_desc = named.is_some() || described_by.is_some();
+        let sync_desc = s
+            .access
+            .spec
+            .as_deref()
+            .is_none_or(|old| old.part != spec.part || old.groups != spec.groups);
         if spec.part != Part::Element(Control::Alert) {
             s.access.alert_said = None;
         }
@@ -1119,11 +1412,14 @@ fn update(surface: Option<&Rc<Surface>>, view: &NshView, out: &mut BatchEvents) 
         let spans_changed = span_structure_changed || !span_name_changes.is_empty();
         s.access.spans = now_spans;
         if !spec_changed && !text_changed && !text_appeared && !spans_changed {
-            (editor, None)
+            (editor, relation, track_desc, sync_desc, None)
         } else {
             let old = s.access.spec.replace(Box::new(spec.clone()));
             (
                 editor,
+                relation,
+                track_desc,
+                sync_desc,
                 Some((
                     spec,
                     old,
@@ -1136,6 +1432,10 @@ fn update(surface: Option<&Rc<Surface>>, view: &NshView, out: &mut BatchEvents) 
             )
         }
     };
+    out.sync_described_by |= sync_desc;
+    if relation && let Some(surface) = surface {
+        track_described_by(surface.key(), view.id(), track_desc);
+    }
     // An editor's document or selection moved: the sink's Text pattern
     // reads them, so it reports the change (the sink's own edits do not).
     if let Some(surface) = surface
@@ -1170,38 +1470,46 @@ fn update(surface: Option<&Rc<Surface>>, view: &NshView, out: &mut BatchEvents) 
         }
         return;
     };
+    let old_part = old.part;
+    let new_part = spec.part;
+    let label_changed = old.name != spec.name;
+    out.structure |= old_part != new_part || span_structure_changed;
     let Ok(element) = exposed(view) else {
-        out.structure |= old.part != spec.part || span_structure_changed;
         return;
     };
-    out.structure |= old.part != spec.part || span_structure_changed;
-    if let Some(surface) = surface {
+    let spec_name = if let Some(surface) = surface {
         match element {
             Some(e) if e == *view => {
-                uia::changed(surface, view, &exposed_of(&old), &exposed_of(&spec));
+                let new = exposed_of(spec);
+                uia::changed(surface, view, &exposed_of(*old), &new);
                 if !span_structure_changed {
                     for (span_id, old_name, new_name) in span_name_changes {
                         uia::span_name_changed(surface, view, span_id, &old_name, &new_name);
                     }
                 }
-                if (old.name != spec.name || text_changed)
+                if (label_changed || text_changed)
                     && let Some(parent) = parent_element(view)
                     && part_of(&parent) == Part::Element(Control::ColumnHeader)
                     && parent.try_state().is_some_and(|ps| !has_own_name(&ps))
                 {
                     uia::name_changed(surface, &parent);
                 }
+                new.name
             }
             // Folded into an element: its name follows this one's text.
-            Some(e) if old.name != spec.name || text_changed => uia::name_changed(surface, &e),
-            _ => {}
+            Some(e) if label_changed || text_changed => {
+                uia::name_changed(surface, &e);
+                spec.name
+            }
+            _ => spec.name,
         }
-    }
-    let label_changed = old.name != spec.name;
+    } else {
+        spec.name
+    };
     // An alert that appears or changes content is read whole after the
     // batch finishes, using its label or aggregated child text. Labelled
     // alerts keep per-child live updates for descendant text or label changes.
-    if spec.part == Part::Element(Control::Alert) && old.part != Part::Element(Control::Alert) {
+    if new_part == Part::Element(Control::Alert) && old_part != Part::Element(Control::Alert) {
         out.alerts.push(view.clone());
     } else if label_changed || text_changed {
         if let Some(alert) = alert_for(view) {
@@ -1209,7 +1517,7 @@ fn update(surface: Option<&Rc<Surface>>, view: &NshView, out: &mut BatchEvents) 
         } else {
             let live = live_region(view);
             if live != LiveRegion::None {
-                let said = text.or_else(|| spec.name.as_deref().map(str::to_owned));
+                let said = text.or_else(|| spec_name.as_deref().map(str::to_owned));
                 if let Some(said) = said.filter(|s| !s.is_empty()) {
                     // UIA's own live region event, which Narrator and NVDA
                     // read from the element, and the notification for clients
@@ -1257,17 +1565,19 @@ pub(crate) struct Exposed {
     pub(crate) range: Option<(f64, f64, f64)>,
     /// Controlled elements (`accessibilityControls`).
     pub(crate) controls: Vec<NodeId>,
+    /// Describing element (`accessibilityDescribedBy`).
+    pub(crate) described_by: Option<NodeId>,
 }
 
-fn exposed_of(s: &Spec) -> Exposed {
+fn exposed_of(s: Spec) -> Exposed {
     Exposed {
         control: match s.part {
             Part::Element(c) => Some(c),
             _ => None,
         },
-        name: s.name.clone(),
-        help: s.help.clone(),
-        description: s.description.clone(),
+        name: s.name,
+        help: s.help,
+        description: s.description,
         enabled: !s.disabled,
         selected: s.selected,
         checked: s.checked,
@@ -1277,7 +1587,8 @@ fn exposed_of(s: &Spec) -> Exposed {
         current: s.current,
         level: s.level,
         range: s.range,
-        controls: s.controls.clone(),
+        controls: s.controls,
+        described_by: s.described_by,
     }
 }
 
@@ -1753,6 +2064,15 @@ pub(crate) fn system_dialog_closed(surface: &Rc<Surface>, window: NodeId) {
         return;
     }
     uia::structure_changed(surface);
+    if !crate::system::dialog_shown_in(surface, window) {
+        if surface.mounter.try_borrow().is_err() {
+            // Closed by `Command::CloseDialog` while a batch is being applied
+            // and `mounter` is borrowed: defer target lookup to `batch_applied`.
+            PENDING.with_borrow_mut(|p| p.sync_described_by |= p.listening);
+        } else {
+            sync_described_by(surface);
+        }
+    }
     if let Some(next) = crate::system::active_dialog(surface, window) {
         uia::system_dialog_focus_changed(surface, next.serial, next.focus);
     } else if let Some(item) = focused_item_in(surface, window) {
@@ -1774,6 +2094,11 @@ pub(crate) fn system_dialog_cleared(surface: &Surface) {
     }
     if let Some(surface) = Surface::by_key(surface.key()) {
         uia::structure_changed(&surface);
+        if surface.mounter.try_borrow().is_err() {
+            PENDING.with_borrow_mut(|p| p.sync_described_by |= p.listening);
+        } else {
+            sync_described_by(&surface);
+        }
     }
 }
 
@@ -2299,6 +2624,32 @@ mod tests {
         assert_eq!(ids(&element_children(&root, true)), [8, 10, 4, 6]);
     }
 
+    /// A horizontal scroll view laid out right to left
+    /// (`ViewProps::right_to_left`) is read from its right.
+    #[test]
+    fn a_right_to_left_scroll_view_is_read_from_its_right() {
+        let root = view(0, ViewKind::View, Accessibility::default());
+        root.set_invalidate(Rc::new(|_| {}));
+        let row = view(2, ViewKind::Scroll, Accessibility::default());
+        row.state_mut().scroll.as_mut().unwrap().horizontal = true;
+        row.insert_before(&root, None);
+        // The first two are one above the other: their right edges are the
+        // same but for rounding.
+        for (id, x, y, width) in [
+            (4, 220.33333, 0.0, 79.66668),
+            (6, 200.66667, 40.0, 99.333336),
+            (8, 100.0, 0.0, 60.0),
+            (10, 80.0, 40.0, 40.0),
+        ] {
+            let cell = pressable(id, Accessibility::default());
+            cell.state_mut().frame = crate::geom::rect(x, y, width, 40.0);
+            cell.insert_before(&row, None);
+        }
+        assert_eq!(ids(&element_children(&row, false)), [10, 8, 6, 4]);
+        row.state_mut().props.right_to_left = true;
+        assert_eq!(ids(&element_children(&row, false)), [4, 6, 8, 10]);
+    }
+
     #[test]
     fn names() {
         let (_root, all) = tree();
@@ -2466,12 +2817,16 @@ mod tests {
             (Role::Dialog, Control::Dialog),
             (Role::AlertDialog, Control::AlertDialog),
             (Role::TabPanel, Control::TabPanel),
+            (Role::Splitter, Control::Splitter),
         ] {
             assert_eq!(
                 control_for(&with_role(role), ViewKind::View, false),
                 Some(control)
             );
         }
+        assert!(Control::Splitter.is_range());
+        assert!(Control::Splitter.focusable());
+        assert_eq!(Control::Splitter.localized(), Some("splitter"));
         let toggle = Accessibility {
             role: Role::Button,
             state: AccessibilityState {
@@ -2943,6 +3298,23 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a.range, Some((0.0, 100.0, 50.0)));
         assert_eq!(b.range, Some((10.0, 200.0, 50.0)));
+
+        let field = view(
+            8,
+            ViewKind::Input,
+            Accessibility {
+                description: Some("Enter email".into()),
+                described_by: Some(10),
+                ..Default::default()
+            },
+        );
+        let a = spec_of(&field.state());
+        field.state_mut().props.accessibility.described_by = Some(12);
+        let b = spec_of(&field.state());
+        assert_ne!(a, b);
+        assert_eq!(a.described_by, Some(10));
+        assert_eq!(b.described_by, Some(12));
+        assert_eq!(b.description.as_deref(), Some("Enter email"));
     }
 
     fn set_linked_text(v: &NshView, s: &str, links: Vec<nsh_core::TextLink>) {

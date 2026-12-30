@@ -240,7 +240,7 @@ pub(crate) fn package(
             ui::warn(format!("could not add the runner's linker: {e:#}"));
         }
         fs::create_dir_all(options.out)?;
-        let linked = options.out.join("nsh-windows-app.linked.exe");
+        let linked = crate::runner_link::output(options.out, "nsh-windows-app.linked.exe")?;
         let step = ui::Step::start("linking the runner with the parts the app imports");
         match crate::runner_link::link(crate::runner_link::Os::Windows, &kit, &gates, &linked) {
             Ok(left_out) => {
@@ -270,10 +270,7 @@ pub(crate) fn package(
     let dir = &paths.dir;
     let exe = &paths.exe;
     let step = ui::Step::start(format!("packaging {}", ui::path(dir)));
-    if dir.exists() {
-        fs::remove_dir_all(dir)
-            .with_context(|| format!("remove {} (is the app still running?)", ui::path(dir)))?;
-    }
+    crate::output_dir::remove(options.out, dir)?;
     let resources = dir.join("nsh");
     fs::create_dir_all(&resources)?;
     fs::copy(&runner, exe).with_context(|| format!("copy {}", runner.display()))?;
@@ -332,7 +329,7 @@ pub(crate) fn package(
     set_resources(exe, &embedded)
         .with_context(|| format!("embed the icon and version in {}", exe.display()))?;
     let archive = &paths.zip;
-    zip_dir(dir, &paths.zip_root, archive)
+    zip_dir(dir, &paths.zip_root, options.out, archive)
         .with_context(|| format!("create {}", archive.display()))?;
     crate::updater::copy_archive(config, name, &update_platform(), archive, options.out)?;
     step.done(format!(
@@ -429,8 +426,8 @@ fn installer(
         removes: uninstall_removes(config, id),
         schemes: config.app_links().schemes().to_vec(),
         file_types: config.file_types(),
-    });
-    fs::write(script_path, script).with_context(|| format!("write {}", script_path.display()))?;
+    })?;
+    crate::output_dir::write(out, script_path, script)?;
     let Some(iscc) = find_iscc() else {
         ui::warn(format!(
             "wrote {} but not the installer: install Inno Setup 6 (https://jrsoftware.org/isinfo.php, or `winget install JRSoftware.InnoSetup`) and package again, or run ISCC.exe on it",
@@ -439,6 +436,7 @@ fn installer(
         return Ok(());
     };
     let setup = &paths.installer;
+    crate::output_dir::check(out, setup)?;
     let step = ui::Step::start(format!("compiling {}", ui::path(setup)));
     let output = Command::new(&iscc)
         .arg("/Q")
@@ -580,8 +578,28 @@ fn registry_name(id: &str) -> String {
         .collect()
 }
 
-/// The Inno Setup script of `app`.
-fn inno_script(app: &InnoApp<'_>) -> String {
+/// The Inno Setup script of `app`. Its values are each part of one line, so
+/// one with a control character is an error.
+fn inno_script(app: &InnoApp<'_>) -> anyhow::Result<String> {
+    use crate::package::check_one_line;
+    for (key, value) in [
+        ("the app's name", app.name),
+        ("the app's publisher", app.publisher),
+        ("the app's id", app.id),
+        ("the app's version", app.version),
+        ("the package directory", app.source),
+        ("the executable's name", app.exe),
+        ("the installer's name", app.setup),
+        ("the icon's path", app.icon.as_deref().unwrap_or_default()),
+    ] {
+        check_one_line(key, value)?;
+    }
+    for path in &app.removes {
+        check_one_line(
+            "a path of nsh.json windows.removeOnUninstall in the app's dataDir",
+            path,
+        )?;
+    }
     let name = esc(app.name);
     let dir_name = esc(&crate::package::output_stem(app.name));
     let id = esc(app.id);
@@ -621,17 +639,17 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     }
     s.push_str("\n[Tasks]\n");
     s.push_str("Name: \"desktopicon\"; Description: \"{cm:CreateDesktopIcon}\"; GroupDescription: \"{cm:AdditionalIcons}\"; Flags: unchecked\n");
-    s.push_str("\n[InstallDelete]\n");
-    // The bundle and assets of the previous version go: a file it had and
-    // this one has not must not stay.
-    s.push_str("Type: filesandordirs; Name: \"{app}\\nsh\"\n");
-    // The optional DirectX Shader Compiler and WebView2 loader live next to
-    // the executable, outside `{app}\nsh`; remove any copies from a previous
-    // version so an upgrade that drops shader or web views does not leave
-    // them behind.
+    // What a version has besides its executable: the bundle and assets, and
+    // next to the executable the optional DirectX Shader Compiler and
+    // WebView2 loader.
+    let mut version = String::from("Type: filesandordirs; Name: \"{app}\\nsh\"\n");
     for file in DXC_FILES.iter().chain(&WEBVIEW2_LOADER_FILES) {
-        s.push_str(&format!("Type: files; Name: \"{{app}}\\{file}\"\n"));
+        version.push_str(&format!("Type: files; Name: \"{{app}}\\{file}\"\n"));
     }
+    // The previous version's go: a file it had and this one has not must not
+    // stay.
+    s.push_str("\n[InstallDelete]\n");
+    s.push_str(&version);
     s.push_str("\n[Files]\n");
     s.push_str(&format!(
         "Source: \"{}\\*\"; DestDir: \"{{app}}\"; Flags: ignoreversion recursesubdirs createallsubdirs\n",
@@ -644,11 +662,14 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     s.push_str(&format!(
         "Name: \"{{autodesktop}}\\{dir_name}\"; Filename: \"{{app}}\\{exe}\"; AppUserModelID: \"{id}\"; Tasks: desktopicon\n"
     ));
-    if !app.removes.is_empty() {
-        s.push_str("\n[UninstallDelete]\n");
-        for path in &app.removes {
-            s.push_str(&format!("Type: filesandordirs; Name: \"{path}\"\n"));
-        }
+    // The uninstaller removes by itself only what an installer put there. An
+    // update (`nsh-updater`) can bring more, and may leave what it replaced,
+    // in use until the app quit, for the next start.
+    s.push_str("\n[UninstallDelete]\n");
+    s.push_str(&version);
+    s.push_str("Type: filesandordirs; Name: \"{app}\\.nsh-updater-*\"\n");
+    for path in &app.removes {
+        s.push_str(&format!("Type: filesandordirs; Name: \"{path}\"\n"));
     }
     s.push_str("\n[Run]\n");
     s.push_str(&format!(
@@ -685,6 +706,28 @@ fn inno_script(app: &InnoApp<'_>) -> String {
         "  SetLength(Buffer, Size);\n",
         "  if NshExpandEnvironmentStrings(Value, Buffer, Size) > 0 then\n",
         "    Result := Copy(Buffer, 1, Size - 1);\n",
+        "end;\n\n",
+    ));
+    // An app may put a folder with a program it comes with on the user's
+    // `PATH`. Once the installation is gone, its folders lead nowhere.
+    s.push_str(concat!(
+        "procedure NshForgetPath(const App: String);\n",
+        "var\n  Path, Kept, Folder: String;\n  Start, Size: Integer;\nbegin\n",
+        "  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Path) then\n    Exit;\n",
+        "  Kept := Path + ';';\n",
+        "  Start := 1;\n",
+        "  while Start <= Length(Kept) do\n  begin\n",
+        "    Size := Pos(';', Copy(Kept, Start, Length(Kept)));\n",
+        "    Folder := RemoveQuotes(NshExpand(Copy(Kept, Start, Size - 1)));\n",
+        // A variable may stand for several folders: never the app's alone.
+        "    if (CompareText(Copy(AddBackslash(Folder), 1, Length(App)), App) = 0) and (Pos(';', Folder) = 0)\n",
+        "      and not DirExists(Folder) then\n",
+        "      Delete(Kept, Start, Size)\n",
+        "    else\n      Start := Start + Size;\n",
+        "  end;\n",
+        "  Delete(Kept, Length(Kept), 1);\n",
+        "  if Kept <> Path then\n",
+        "    RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Kept);\n",
         "end;\n\n",
     ));
     s.push_str(concat!(
@@ -765,6 +808,7 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     }
     s.push_str("procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);\n");
     s.push_str("var\n  Command, Exe: String;\nbegin\n");
+    s.push_str("  if CurUninstallStep = usPostUninstall then\n    NshForgetPath(AddBackslash(ExpandConstant('{app}')));\n");
     s.push_str("  if CurUninstallStep <> usUninstall then\n    Exit;\n");
     s.push_str(&format!(
         "  Exe := ExpandConstant('{{app}}') + '\\{exe}';\n"
@@ -796,12 +840,24 @@ fn inno_script(app: &InnoApp<'_>) -> String {
         }
     }
     // Schemes and extensions are checked: no `'` in them.
+    let class = registry_name(app.id);
     for scheme in &app.schemes {
+        if nsh_core::url_scheme::is_shared_scheme(scheme) {
+            // The app's own ProgID, and the app among the default apps.
+            s.push_str(&format!(
+                concat!(
+                    "  if NshForget('{class}.{scheme}', '\\shell\\open\\command', Exe) then\n",
+                    "    RegDeleteValue(HKEY_CURRENT_USER, 'Software\\RegisteredApplications', '{class}');\n",
+                ),
+                class = class,
+                scheme = scheme,
+            ));
+            continue;
+        }
         s.push_str(&format!(
             "  NshForget('{scheme}', '\\shell\\open\\command', Exe);\n"
         ));
     }
-    let class = registry_name(app.id);
     for (n, file_type) in app.file_types.iter().enumerate() {
         let prog_id = format!("{class}.{}", n + 1);
         let forget = format!("NshForget('{prog_id}', '\\shell\\open\\command', Exe)");
@@ -837,7 +893,11 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     s.push_str(&format!(
         "    RegDeleteValue(HKEY_CURRENT_USER, '{run}', '{id}');\nend;\n"
     ));
-    s
+    // Inno Setup's preprocessor runs what is between `{#` and `}` anywhere
+    // in a line, `{{#` and strings included, before the compiler reads it.
+    // The script has no such expression of its own: one of a value is
+    // written as an expression that gives its `{`.
+    Ok(s.replace("{#", "{#\"{\"}#"))
 }
 
 /// The development host's arguments for the app `entry`: its name
@@ -1235,12 +1295,16 @@ fn resource_types(bytes: &[u8]) -> Option<Vec<u16>> {
         .collect()
 }
 
-/// Zips `dir` into `archive`, its entries under `<root>/`.
-fn zip_dir(dir: &Path, root: &str, archive: &Path) -> anyhow::Result<()> {
+/// Zips `dir` into `archive` in the output directory `out`, its entries
+/// under `<root>/`.
+fn zip_dir(dir: &Path, root: &str, out: &Path, archive: &Path) -> anyhow::Result<()> {
+    crate::output_dir::write_with(out, archive, |file| zip_into(dir, root, file))
+}
+
+fn zip_into(dir: &Path, root: &str, archive: &mut fs::File) -> anyhow::Result<()> {
     use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-    let _ = fs::remove_file(archive);
-    let mut zip = ZipWriter::new(fs::File::create(archive)?);
+    let mut zip = ZipWriter::new(archive);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut pending = vec![(dir.to_path_buf(), root.to_owned())];
     while let Some((dir, prefix)) = pending.pop() {
@@ -1471,7 +1535,8 @@ mod tests {
             removes: Vec::new(),
             schemes: Vec::new(),
             file_types: Vec::new(),
-        });
+        })
+        .unwrap();
         assert!(script.contains("AppId=com.example.hopper\n"));
         assert!(script.contains("AppName=Hopper {{Lab}\n"));
         assert!(script.contains("AppPublisher=\"Example \"Lab\" {{Inc}\"\n"));
@@ -1483,6 +1548,139 @@ mod tests {
         assert!(script.contains("{cm:LaunchProgram,Hopper %7bLab%7d}"));
         assert!(script.contains("ArchitecturesAllowed=x64compatible\n"));
         assert!(!script.contains("SetupIconFile"));
+    }
+
+    #[test]
+    fn installer_scripts_take_values_of_one_line() {
+        let app = || InnoApp {
+            name: "Hopper",
+            publisher: "Example",
+            id: "com.example.hopper",
+            version: "1.0.0",
+            source: "Hopper",
+            exe: "Hopper.exe",
+            setup: "Hopper-setup",
+            icon: Some(r"Hopper\nsh\icon.ico".into()),
+            arch: "x64",
+            removes: vec![r"{userappdata}\com.example.hopper\cache".into()],
+            schemes: Vec::new(),
+            file_types: Vec::new(),
+        };
+        inno_script(&app()).unwrap();
+        for end in ["\n", "\r", "\r\n", "\0"] {
+            let value = format!("x{end}[Run]");
+            let value = value.as_str();
+            let edits: [(&str, InnoApp<'_>); 9] = [
+                (
+                    "name",
+                    InnoApp {
+                        name: value,
+                        ..app()
+                    },
+                ),
+                (
+                    "publisher",
+                    InnoApp {
+                        publisher: value,
+                        ..app()
+                    },
+                ),
+                ("id", InnoApp { id: value, ..app() }),
+                (
+                    "version",
+                    InnoApp {
+                        version: value,
+                        ..app()
+                    },
+                ),
+                (
+                    "directory",
+                    InnoApp {
+                        source: value,
+                        ..app()
+                    },
+                ),
+                (
+                    "executable",
+                    InnoApp {
+                        exe: value,
+                        ..app()
+                    },
+                ),
+                (
+                    "installer",
+                    InnoApp {
+                        setup: value,
+                        ..app()
+                    },
+                ),
+                (
+                    "icon",
+                    InnoApp {
+                        icon: Some(value.into()),
+                        ..app()
+                    },
+                ),
+                (
+                    "removeOnUninstall",
+                    InnoApp {
+                        removes: vec![value.into()],
+                        ..app()
+                    },
+                ),
+            ];
+            for (key, app) in edits {
+                let error = inno_script(&app).expect_err(key).to_string();
+                assert!(
+                    error.contains(key) && error.contains("line break"),
+                    "{key}: {error}"
+                );
+            }
+        }
+    }
+
+    /// Reads `script` as Inno Setup's preprocessor does, for expressions
+    /// that are one string.
+    fn preprocessed(script: &str) -> String {
+        let mut out = String::new();
+        let mut rest = script;
+        while let Some((before, after)) = rest.split_once("{#") {
+            let (expression, after) = after.split_once('}').expect("the expression's end");
+            let text = expression
+                .strip_prefix('"')
+                .and_then(|e| e.strip_suffix('"'))
+                .unwrap_or_else(|| panic!("the preprocessor would run `{expression}`"));
+            out.push_str(before);
+            out.push_str(text);
+            rest = after;
+        }
+        out + rest
+    }
+
+    #[test]
+    fn installer_scripts_keep_preprocessor_expressions_as_text() {
+        let script = inno_script(&InnoApp {
+            name: "Hopper {#Lab}",
+            publisher: "Example {#Lab}",
+            id: "com.example.{#hopper}",
+            version: "1.0{#Ver}",
+            source: "Hopper {#Lab}",
+            exe: "Hopper {#Lab}.exe",
+            setup: "Hopper {#Lab}-setup",
+            icon: None,
+            arch: "x64",
+            removes: Vec::new(),
+            schemes: Vec::new(),
+            file_types: Vec::new(),
+        })
+        .unwrap();
+        let read = preprocessed(&script);
+        assert!(read.contains("\nAppName=Hopper {{#Lab}\n"), "{read}");
+        let publisher = "\nAppPublisher=\"Example {{#Lab}\"\n";
+        assert!(read.contains(publisher), "{read}");
+        assert!(read.contains("\nAppId=com.example.{{#hopper}\n"), "{read}");
+        assert!(read.contains("\nAppVersion=1.0{{#Ver}\n"), "{read}");
+        assert!(read.contains(r"+ '\Hopper {#Lab}.exe';"), "{read}");
     }
 
     #[test]
@@ -1500,7 +1698,8 @@ mod tests {
             removes: Vec::new(),
             schemes: Vec::new(),
             file_types: Vec::new(),
-        });
+        })
+        .unwrap();
         assert!(script.contains("ArchitecturesAllowed=arm64\n"));
         assert!(script.contains("ArchitecturesInstallIn64BitMode=arm64\n"));
         assert!(script.contains("MinVersion=10.0.17763\n"));
@@ -1521,7 +1720,8 @@ mod tests {
             removes: Vec::new(),
             schemes: Vec::new(),
             file_types: Vec::new(),
-        });
+        })
+        .unwrap();
         assert!(script.contains("AppName=My?App\n"));
         assert!(script.contains("UninstallDisplayName=My?App\n"));
         assert!(script.contains("DefaultGroupName=MyApp\n"));
@@ -1565,7 +1765,7 @@ mod tests {
     }
 
     #[test]
-    fn installer_scripts_delete_stale_optional_files_before_installing() {
+    fn installer_scripts_delete_the_files_of_other_versions() {
         let script = inno_script(&InnoApp {
             name: "Hopper",
             publisher: "Example",
@@ -1579,7 +1779,8 @@ mod tests {
             removes: Vec::new(),
             schemes: Vec::new(),
             file_types: Vec::new(),
-        });
+        })
+        .unwrap();
         let install_delete_start = script
             .find("\n[InstallDelete]\n")
             .expect("an [InstallDelete] section");
@@ -1597,6 +1798,12 @@ mod tests {
                 "missing `{expected}` in [InstallDelete]\n{script}"
             );
         }
+        // Uninstalling deletes the same, which an update may have brought, and
+        // what the update replaced.
+        let uninstall_delete = format!(
+            "\n[UninstallDelete]\n{install_delete}Type: filesandordirs; Name: \"{{app}}\\.nsh-updater-*\"\n"
+        );
+        assert!(script.contains(&uninstall_delete), "{script}");
     }
 
     fn removes(config: serde_json::Value) -> Vec<String> {
@@ -1665,8 +1872,9 @@ mod tests {
             removes: vec![r"{userappdata}\com.example.hopper\engine".into()],
             schemes: Vec::new(),
             file_types: Vec::new(),
-        });
-        assert!(script.contains("\n[UninstallDelete]\nType: filesandordirs; Name: \"{userappdata}\\com.example.hopper\\engine\"\n"), "{script}");
+        })
+        .unwrap();
+        assert!(script.contains("\nType: filesandordirs; Name: \"{userappdata}\\com.example.hopper\\engine\"\n\n[Run]\n"), "{script}");
     }
 
     #[test]
@@ -1684,7 +1892,8 @@ mod tests {
             removes: Vec::new(),
             schemes: Vec::new(),
             file_types: Vec::new(),
-        });
+        })
+        .unwrap();
         let code = &script[script.find("\n[Code]\n").expect("a [Code] section")..];
         let class = nsh_core::notifications::windows_registry::class_key("com.example.o'hare");
         for key in [
@@ -1704,6 +1913,7 @@ mod tests {
     fn uninstalling_removes_the_links_and_file_types_of_this_installation() {
         let app = |file_types, schemes: &[&str]| InnoApp {
             name: "Links",
+            publisher: "Example",
             id: "com.example.o'hare app",
             version: "1.0.0",
             source: "Links",
@@ -1720,8 +1930,9 @@ mod tests {
                 { "name": "Note", "extensions": ["nshnote", "tar.gz"] },
                 { "name": "Folder", "contentTypes": ["public.folder"] },
             ]),
-            &["nsh-links", "links2"],
-        ));
+            &["nsh-links", "links2", "mailto"],
+        ))
+        .unwrap();
         let step = &script[script
             .find("procedure CurUninstallStepChanged")
             .expect("the uninstall step")..];
@@ -1730,6 +1941,8 @@ mod tests {
         let removes = [
             r"  NshForget('nsh-links', '\shell\open\command', Exe);",
             r"  NshForget('links2', '\shell\open\command', Exe);",
+            r"  if NshForget('com.example.o_hare_app.mailto', '\shell\open\command', Exe) then",
+            r"    RegDeleteValue(HKEY_CURRENT_USER, 'Software\RegisteredApplications', 'com.example.o_hare_app');",
             r"  if NshForget('com.example.o_hare_app.1', '\shell\open\command', Exe) then",
             "  begin",
             "    NshForgetExtension('.nshnote', 'com.example.o_hare_app.1');",
@@ -1755,8 +1968,11 @@ mod tests {
         assert!(script.contains("and (CompareText(NshProgram(Command), Exe) = 0);\n  if Result then\n    RegDeleteKeyIncludingSubkeys("));
         assert!(script.contains("RegDeleteKeyIfEmpty(HKEY_CURRENT_USER, Key);"));
 
-        let script = inno_script(&app(serde_json::json!([]), &[]));
-        assert!(!script.contains("NshForget"));
+        let script = inno_script(&app(serde_json::json!([]), &[])).unwrap();
+        // `NshForgetPath` is there for every app.
+        for forget in ["NshForget(", "NshForgetExtension("] {
+            assert!(!script.contains(forget), "{forget}\n{script}");
+        }
     }
 
     #[test]
@@ -1770,6 +1986,7 @@ mod tests {
     fn uninstalling_closes_the_app_before_it_removes_anything() {
         let script = inno_script(&InnoApp {
             name: "O'Hare",
+            publisher: "Example",
             id: "com.example.ohare",
             version: "1.0.0",
             source: "O'Hare",
@@ -1780,7 +1997,8 @@ mod tests {
             removes: Vec::new(),
             schemes: Vec::new(),
             file_types: Vec::new(),
-        });
+        })
+        .unwrap();
         let step = &script[script
             .find("procedure CurUninstallStepChanged")
             .expect("the uninstall step")..];
@@ -1819,7 +2037,8 @@ mod tests {
             removes: Vec::new(),
             schemes: Vec::new(),
             file_types: Vec::new(),
-        });
+        })
+        .unwrap();
         let code = &script[script.find("\n[Code]\n").expect("a [Code] section")..];
         let run = r"Software\Microsoft\Windows\CurrentVersion\Run";
         assert!(code.contains("CurUninstallStep <> usUninstall"));
@@ -1850,6 +2069,10 @@ mod tests {
         assert!(code.contains(&format!(
             "RegDeleteValue(HKEY_CURRENT_USER, '{run}', 'com.example.o''hare');"
         )));
+        // Its folders leave the user's `PATH` once they are gone, with a login
+        // item or without.
+        assert!(code.contains("  if CurUninstallStep = usPostUninstall then\n    NshForgetPath(AddBackslash(ExpandConstant('{app}')));\n  if CurUninstallStep <> usUninstall then\n    Exit;\n"));
+        assert!(code.contains("and not DirExists(Folder) then\n      Delete(Kept, Start, Size)\n"));
     }
 
     #[test]
@@ -1994,7 +2217,7 @@ mod tests {
         fs::write(app.join("Demo.exe"), b"binary").unwrap();
         fs::write(app.join("nsh/bundle.nshc"), b"code").unwrap();
         let archive = dir.join("Demo.zip");
-        zip_dir(&app, "Demo", &archive).unwrap();
+        zip_dir(&app, "Demo", &dir, &archive).unwrap();
         let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
         let mut names: Vec<String> = zip
             .file_names()

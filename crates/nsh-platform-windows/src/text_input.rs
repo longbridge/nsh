@@ -79,7 +79,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use nsh_core::{
@@ -122,18 +122,17 @@ use windows::{
             Controls::RichEdit::{
                 CFE_ITALIC, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_LCID, CFM_SIZE,
                 CFM_SPACING, CFM_WEIGHT, CHARFORMAT2W, EM_CANREDO, EM_EXSETSEL, EM_GETLANGOPTIONS,
-                EM_GETSCROLLPOS, EM_GETTEXTLENGTHEX, EM_REDO, EM_SETCHARFORMAT, EM_SETEDITSTYLE,
-                EM_SETEDITSTYLEEX, EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS,
-                EM_SETTEXTMODE, EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE,
-                ENM_ENDCOMPOSITION, ENM_SELCHANGE, ENM_STARTCOMPOSITION, GETTEXTLENGTHEX,
-                GTL_DEFAULT, IMF_DUALFONT, IMF_IMEALWAYSSENDNOTIFY, IMF_SPELLCHECKING,
-                IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT, PFM_ALIGNMENT,
-                PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT, SES_EX_NOACETATESELECTION,
-                SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO, TM_RICHTEXT,
-                TO_ADVANCEDTYPOGRAPHY, TXTBIT_CHARFORMATCHANGE, TXTBIT_CLIENTRECTCHANGE,
-                TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE, TXTBIT_HIDESELECTION,
-                TXTBIT_MULTILINE, TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY, TXTBIT_RICHTEXT,
-                TXTBIT_SCROLLBARCHANGE, TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
+                EM_GETSCROLLPOS, EM_REDO, EM_SETCHARFORMAT, EM_SETEDITSTYLE, EM_SETEDITSTYLEEX,
+                EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS, EM_SETTEXTMODE,
+                EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE, ENM_ENDCOMPOSITION,
+                ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_DUALFONT, IMF_IMEALWAYSSENDNOTIFY,
+                IMF_SPELLCHECKING, IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT,
+                PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT,
+                SES_EX_NOACETATESELECTION, SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO,
+                TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_CHARFORMATCHANGE,
+                TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE,
+                TXTBIT_HIDESELECTION, TXTBIT_MULTILINE, TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY,
+                TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE, TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
             },
             Input::{
                 Ime::{
@@ -273,19 +272,81 @@ impl NativeLine {
     }
 }
 
-/// The native side of an input view ([`crate::view::ViewState::input`]),
-/// and the RichEdit control it hosts.
+/// A UI Automation document snapshot. Only character navigation needs the
+/// cluster boundaries. Keep them with the text, shared across ranges, so a
+/// reader stepping through a document only segments each revision once.
+#[derive(Default)]
+pub(crate) struct AccessibleText {
+    units: Vec<u16>,
+    continuations: OnceLock<Vec<u64>>,
+}
+
+impl AccessibleText {
+    pub(crate) fn new(units: Vec<u16>) -> Self {
+        Self {
+            units,
+            ..Self::default()
+        }
+    }
+
+    /// Set a bit at each UTF-16 offset inside a cluster. ASCII fields
+    /// need neither a conversion nor a bitmap.
+    pub(crate) fn starts_character(&self, at: usize) -> bool {
+        let bits = self.continuations.get_or_init(|| {
+            let mut bits = Vec::new();
+            if self.units.iter().all(|&u| u < 128) {
+                return bits;
+            }
+            // A lone surrogate becomes one replacement character, so even
+            // malformed UTF-16 retains its original offsets.
+            let text = String::from_utf16_lossy(&self.units);
+            let (mut byte, mut offset) = (0, 0);
+            while byte < text.len() {
+                let next = nsh_core::text_edit::next_cluster(&text, byte);
+                let end = offset + nsh_core::text_edit::utf16_len(&text[byte..next]);
+                if end > offset + 1 {
+                    bits.resize(end.div_ceil(64), 0);
+                    for i in offset + 1..end {
+                        bits[i / 64] |= 1u64 << (i % 64);
+                    }
+                }
+                byte = next;
+                offset = end;
+            }
+            bits
+        });
+        bits.get(at / 64)
+            .is_none_or(|word| word & (1u64 << (at % 64)) == 0)
+    }
+}
+
+impl std::ops::Deref for AccessibleText {
+    type Target = [u16];
+
+    fn deref(&self) -> &[u16] {
+        &self.units
+    }
+}
+
 /// Cached UTF-16 text for UI Automation (`ITextProvider` / `ITextRangeProvider`).
 #[derive(Default)]
 enum AccessibleUtf16Cache {
     #[default]
     Empty,
     /// Cached from an editor keyboard sink's `Arc<str>` document.
-    Editor { utf8: Arc<str>, utf16: Arc<[u16]> },
+    Editor {
+        utf8: Arc<str>,
+        utf16: Arc<AccessibleText>,
+    },
     /// Cached from RichEdit's own text at `Editor::text_revision()`.
-    Plain { revision: u64, utf16: Arc<[u16]> },
+    Plain {
+        revision: u64,
+        utf16: Arc<AccessibleText>,
+    },
 }
 
+/// The native side of an input view ([`crate::view::ViewState::input`]),
+/// and the RichEdit control it hosts.
 pub(crate) struct InputState {
     /// The surface's key ([`Surface::by_key`]): `focus()` and `blur()`
     /// come with the view only.
@@ -414,21 +475,39 @@ pub(crate) fn configure_editor(e: &Editor) {
     // Without `IMF_IMEALWAYSSENDNOTIFY`, RichEdit suppresses `EN_CHANGE`
     // and `EN_SELCHANGE` while an IME composes undetermined text, leaving
     // `onCompositionChange` (and a rich editor's inline preedit) empty
-    // until commit. Clear `IMF_DUALFONT` (while keeping `IMF_AUTOFONT`
-    // so CJK fallback still binds its charset) so RichEdit does not split
-    // typed ASCII digits and letters into a separate Latin face/size.
-    let (lang, _) = e.send(EM_GETLANGOPTIONS, 0, 0);
-    e.send(
-        EM_SETLANGOPTIONS,
-        0,
-        ((lang.0 as u32 | IMF_IMEALWAYSSENDNOTIFY) & !IMF_DUALFONT) as isize,
-    );
+    // until commit.
+    set_lang_options(e, IMF_IMEALWAYSSENDNOTIFY, IMF_DUALFONT);
     e.send(
         EM_SETTYPOGRAPHYOPTIONS,
         TO_ADVANCEDTYPOGRAPHY as usize,
         TO_ADVANCEDTYPOGRAPHY as isize,
     );
     e.take_notes();
+}
+
+/// Turns RichEdit's language options `on` and `off`, leaving the others.
+pub(crate) fn set_lang_options(e: &Editor, on: u32, off: u32) {
+    let (options, _) = e.send(EM_GETLANGOPTIONS, 0, 0);
+    let options = options.0 as u32;
+    let want = (options | on) & !off;
+    if want != options {
+        e.send(EM_SETLANGOPTIONS, 0, want as isize);
+    }
+}
+
+/// The language option that keeps the Latin text an input method inserts
+/// through the Text Services Framework (Microsoft Pinyin's composition, or the
+/// letters it commits as they are) in `family`, a field's font: `IMF_DUALFONT`
+/// or none.
+///
+/// `IMF_AUTOFONT` binds such text to the keyboard's language: letters in a
+/// Consolas field became Microsoft YaHei, and so did those typed after them
+/// without the input method (#3956). With `IMF_DUALFONT` ASCII keeps the Latin
+/// face, and Chinese still gets a font with its glyphs. A face with CJK glyphs
+/// of its own is the East Asian one of the two fonts instead, and RichEdit can
+/// take Calibri for its Latin (#6323): it goes without the option.
+pub(crate) fn latin_font_option(family: &crate::text::ResolvedFamily) -> u32 {
+    if family.has_cjk() { 0 } else { IMF_DUALFONT }
 }
 
 /// Creates and configures a windowless RichEdit control with `bits`.
@@ -596,15 +675,7 @@ impl InputState {
 
     /// The text's length in UTF-16 units, without reading the text.
     fn text_len(&self) -> usize {
-        // UTF-16, a line break one unit.
-        let query = GETTEXTLENGTHEX {
-            flags: GTL_DEFAULT,
-            codepage: 1200,
-        };
-        self.send(EM_GETTEXTLENGTHEX, &query as *const _ as usize, 0)
-            .0
-            .0
-            .max(0) as usize
+        self.with_editor(Editor::text_len).flatten().unwrap_or(0)
     }
 
     fn text(&self) -> String {
@@ -629,6 +700,17 @@ impl InputState {
 
     fn selection(&self) -> (u32, u32) {
         self.with_editor(Editor::selection).unwrap_or((0, 0))
+    }
+
+    /// Copy routing and menu enablement need only offsets, even when a
+    /// rich-text selection includes the implicit final paragraph mark.
+    fn selection_and_len(&self) -> ((u32, u32), u32) {
+        let len = self.text_len();
+        let selection = self
+            .with_editor(|e| e.try_selection(len))
+            .flatten()
+            .unwrap_or_default();
+        (selection, len as u32)
     }
 
     fn mark_undone_spelling(&self) {
@@ -1478,16 +1560,12 @@ impl InputState {
             self.applied_lcid.set(target_lcid);
             self.pending_inserted.set(None);
         }
-        let (options, _) = e.send(EM_GETLANGOPTIONS, 0, 0);
-        let flags = IMF_SPELLCHECKING | IMF_TKBPREDICTION;
-        let want = if spell {
-            options.0 as u32 | flags
-        } else {
-            options.0 as u32 & !flags
-        };
-        if want != options.0 as u32 {
-            e.send(EM_SETLANGOPTIONS, 0, want as isize);
+        let mut options = latin_font_option(resolved);
+        if spell {
+            options |= IMF_SPELLCHECKING | IMF_TKBPREDICTION;
         }
+        let managed = IMF_SPELLCHECKING | IMF_TKBPREDICTION | IMF_DUALFONT;
+        set_lang_options(e, options, managed & !options);
         self.update_client_on(e);
         // The default format may have reset every run's face.
         let had_fallback = !self.fallback_faces.borrow().is_empty();
@@ -2315,18 +2393,36 @@ pub(crate) fn accessible_value(view: &NshView) -> Option<crate::access::FieldVal
     })
 }
 
+/// Only a plain, non-secure field owns the document UI Automation reads.
+/// An editor's keyboard sink lays out an unrelated slice of the document.
+fn accessible_plain_input(view: &NshView) -> Option<Rc<InputState>> {
+    let state = view.try_state()?;
+    let input = state.input.as_ref()?;
+    if input.config.try_borrow().ok()?.secure || crate::access::is_editor_sink(&state) {
+        return None;
+    }
+    Some(input.clone())
+}
+
+pub(crate) fn supports_caret_range(view: &NshView) -> bool {
+    accessible_plain_input(view).is_some()
+}
+
+/// The insertion point and keyboard activation, independent of the blink phase.
+pub(crate) fn accessible_caret(view: &NshView) -> Option<(u32, bool)> {
+    let input = accessible_plain_input(view)?;
+    let editor = input.editor.try_borrow().ok()?;
+    let at = editor.as_ref()?.caret_offset()?;
+    Some((at, input.focused.get() && input.active.get()))
+}
+
 /// Layout of a plain input for UI Automation. Keep the editor borrowed
 /// only while querying it: a change of font can replace it between calls.
-/// An editor's keyboard sink lays out an unrelated slice of the document.
 pub(crate) fn with_accessible_layout<R>(
     view: &NshView,
     read: impl FnOnce(&Editor, Bounds<Points>, (i32, i32), f32) -> R,
 ) -> Option<R> {
-    let input = input_of(view)?;
-    if input.config.try_borrow().ok()?.secure || crate::access::is_editor_sink(&*view.try_state()?)
-    {
-        return None;
-    }
+    let input = accessible_plain_input(view)?;
     let editor = input.editor.try_borrow().ok()?;
     let content = content_rect(view, &input);
     Some(read(
@@ -2397,7 +2493,7 @@ pub(crate) fn scroll_accessible(
 /// Value patterns (`crate::access::uia`), avoiding a full document clone
 /// and UTF-8 → UTF-16 re-encode on every `ITextRangeProvider` call.
 /// Cached UTF-16 code units and clamped `(start, end)` selection for UIA.
-pub(crate) type AccessibleUtf16 = (Arc<[u16]>, (u32, u32));
+pub(crate) type AccessibleUtf16 = (Arc<AccessibleText>, (u32, u32));
 
 #[allow(dead_code)] // For `crate::access::uia`.
 pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
@@ -2411,7 +2507,7 @@ pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
                     Arc::clone(utf16)
                 }
                 _ => {
-                    let utf16: Arc<[u16]> = doc.encode_utf16().collect::<Vec<u16>>().into();
+                    let utf16 = Arc::new(AccessibleText::new(doc.encode_utf16().collect()));
                     *cache = AccessibleUtf16Cache::Editor {
                         utf8: doc,
                         utf16: Arc::clone(&utf16),
@@ -2424,7 +2520,7 @@ pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
         return Some((units, (a.min(len), b.min(len))));
     }
     if input.config.borrow().secure {
-        return Some((Arc::from([]), (0, 0)));
+        return Some((Arc::default(), (0, 0)));
     }
     let revision = input.with_editor(Editor::text_revision);
     let units = {
@@ -2438,7 +2534,7 @@ pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
                 Some(rev),
             ) if *cached == rev => Arc::clone(utf16),
             _ => {
-                let utf16: Arc<[u16]> = input.units().into();
+                let utf16 = Arc::new(AccessibleText::new(input.units()));
                 if let Some(rev) = revision {
                     *cache = AccessibleUtf16Cache::Plain {
                         revision: rev,
@@ -2452,7 +2548,12 @@ pub(crate) fn accessible_utf16(view: &NshView) -> Option<AccessibleUtf16> {
         }
     };
     let len = units.len() as u32;
-    let (a, b) = input.selection();
+    // RichEdit needs the document length to omit its implicit final mark.
+    // Reuse the snapshot instead of fetching the full text for each step.
+    let (a, b) = input
+        .with_editor(|e| e.try_selection(units.len()))
+        .flatten()
+        .unwrap_or_default();
     Some((units, (a.min(len), b.min(len))))
 }
 
@@ -2583,7 +2684,7 @@ pub(crate) fn secure_focused_in(surface: &Surface, window: NodeId) -> bool {
 
 /// Flushes pending RichEdit notifications (`NOTES_LATER`) on the focused field
 /// in `window` so deferred text, selection, or composition updates are emitted
-/// before a subsequent `KeyCommand`.
+/// before a subsequent `KeyCommand` or `ContextMenu`.
 pub(crate) fn flush_focused_in(surface: &Surface, window: NodeId) {
     if let Some(view) = focused_in(surface, window)
         && let Some(input) = input_of(&view)
@@ -4945,8 +5046,7 @@ fn context_menu_items(
         let c = input.config.borrow();
         (c.editable, c.secure)
     };
-    let (start, end) = input.selection();
-    let len = input.units().len() as u32;
+    let ((start, end), len) = input.selection_and_len();
     let selected = start != end;
     let can_undo = input.send(EM_CANUNDO, 0, 0).0.0 != 0;
     let target = view.clone();
@@ -5122,7 +5222,7 @@ fn send_key(input: &InputState, vk: u16, modifiers: Modifiers) {
 /// field: it selects nothing itself, and a text or a selectable view of the
 /// surface selects something.
 fn copy_is_elsewhere(surface: &Surface, input: &InputState) -> bool {
-    let (start, end) = input.selection();
+    let ((start, end), _) = input.selection_and_len();
     start == end
         && (crate::text::has_selection(surface) || crate::selectable_view::has_selection(surface))
 }
@@ -5180,19 +5280,7 @@ pub(crate) fn props_changed(
         }
     };
     if window == nsh_core::ROOT_ID {
-        struct MainRoot<'a> {
-            surface: &'a Surface,
-            outer: Option<NshView>,
-        }
-        impl Drop for MainRoot<'_> {
-            fn drop(&mut self) {
-                *self.surface.input_root.borrow_mut() = self.outer.take();
-            }
-        }
-        let _main = MainRoot {
-            surface,
-            outer: surface.input_root.replace(None),
-        };
+        let _main = crate::app_window::enter_main(surface);
         clear_in_scope();
     } else if let Some(_window) = crate::app_window::enter(surface, window) {
         clear_in_scope();
@@ -5416,16 +5504,7 @@ fn selected_text(input: &InputState) -> Option<String> {
     if input.config.borrow().secure {
         return None;
     }
-    let (a, b) = input.selection();
-    let start = a.min(b) as usize;
-    let end = a.max(b) as usize;
-    if start >= end {
-        return None;
-    }
-    let units = input.units();
-    let start = start.min(units.len());
-    let end = end.min(units.len());
-    (start < end).then(|| String::from_utf16_lossy(&units[start..end]))
+    input.with_editor(Editor::selected_text).flatten()
 }
 
 fn write_clipboard_text(owner: HWND, text: &str) -> bool {
@@ -9296,6 +9375,153 @@ mod tests {
         let _ = unsafe { ActivateKeyboardLayout(before, ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0)) };
     }
 
+    /// Text an input method inserts through the Text Services Framework, as
+    /// Microsoft Pinyin does, on this thread's focused field.
+    #[windows::core::implement(windows::Win32::UI::TextServices::ITfEditSession)]
+    struct InsertText {
+        context: windows::Win32::UI::TextServices::ITfContext,
+        text: Vec<u16>,
+    }
+
+    impl windows::Win32::UI::TextServices::ITfEditSession_Impl for InsertText_Impl {
+        fn DoEditSession(&self, cookie: u32) -> windows::core::Result<()> {
+            use windows::{
+                Win32::UI::TextServices::{
+                    INSERT_TEXT_AT_SELECTION_FLAGS, ITfInsertAtSelection, TF_ANCHOR_END,
+                    TF_SELECTION,
+                },
+                core::Interface,
+            };
+            let insert: ITfInsertAtSelection = self.context.cast()?;
+            // SAFETY: COM calls in the edit session of `cookie`; the range the
+            // selection holds is released once, after its use.
+            unsafe {
+                let range = insert.InsertTextAtSelection(
+                    cookie,
+                    INSERT_TEXT_AT_SELECTION_FLAGS(0),
+                    &self.text,
+                )?;
+                range.Collapse(cookie, TF_ANCHOR_END)?;
+                let mut selection = [TF_SELECTION {
+                    range: std::mem::ManuallyDrop::new(Some(range)),
+                    style: Default::default(),
+                }];
+                let set = self.context.SetSelection(cookie, &selection);
+                std::mem::ManuallyDrop::drop(&mut selection[0].range);
+                set
+            }
+        }
+    }
+
+    fn insert_as_input_method(text: &str) {
+        use windows::Win32::{
+            System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+            UI::TextServices::{
+                CLSID_TF_ThreadMgr, ITfEditSession, ITfThreadMgr, TF_ES_READWRITE, TF_ES_SYNC,
+            },
+        };
+        // SAFETY: COM calls on this thread's live objects.
+        unsafe {
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)
+                    .expect("text services");
+            let client = manager.Activate().expect("a text services client");
+            let context = manager
+                .GetFocus()
+                .and_then(|document| document.GetTop())
+                .expect("the focused field's text services document");
+            let session: ITfEditSession = InsertText {
+                context: context.clone(),
+                text: text.encode_utf16().collect(),
+            }
+            .into();
+            context
+                .RequestEditSession(client, &session, TF_ES_READWRITE | TF_ES_SYNC)
+                .and_then(|session| session.ok())
+                .expect("the text is inserted");
+            manager.Deactivate().expect("Deactivate");
+        }
+    }
+
+    /// #3956, #6323: under a Chinese keyboard RichEdit gave letters inserted by
+    /// the input method, and the letters typed after them, Microsoft YaHei in a
+    /// Latin field. `WM_CHAR` alone does not show it. A process of its own: the
+    /// keyboard and the focused text services document belong to the thread.
+    #[test]
+    fn latin_from_an_input_method_keeps_the_face() {
+        use windows::{
+            Win32::UI::Input::KeyboardAndMouse::{KLF_ACTIVATE, LoadKeyboardLayoutW},
+            core::w,
+        };
+        if run_in_own_process(
+            "NSH_INPUT_METHOD_FACE_ALONE",
+            "text_input::tests::latin_from_an_input_method_keeps_the_face",
+        ) {
+            return;
+        }
+        // SAFETY: this process runs this test alone.
+        unsafe { LoadKeyboardLayoutW(w!("00000804"), KLF_ACTIVATE) }
+            .expect("Chinese (PRC) keyboard layout");
+        // A real window: text services follow a window's focus.
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let mut id = 6323;
+        for family in [
+            "Consolas",
+            "Cascadia Mono",
+            "Segoe UI",
+            "Microsoft YaHei UI",
+        ] {
+            let resolved = crate::text::resolve_family(Some(family), 400, false);
+            if resolved.gdi_name != family {
+                eprintln!("{family} is not installed: skipped");
+                continue;
+            }
+            let latin = family != "Microsoft YaHei UI";
+            assert_eq!(resolved.has_cjk(), !latin, "{family}");
+            let chinese: Vec<u16> = "你好".encode_utf16().collect();
+            let has_fallback =
+                !crate::text::fallback_faces(&chinese, &resolved, 400, false, "").is_empty();
+            for start in ["", "ab", "测试 12"] {
+                if !latin && start != "测试 12" {
+                    // A run without Chinese still moves to Microsoft YaHei.
+                    continue;
+                }
+                id += 1;
+                let (view, input, _) = make_input_with_family(&surface, id, family, start);
+                view.insert_before(&surface.root, None);
+                set_focus(&surface, Some(&view));
+                let mut text = start.to_owned();
+                for (typed, by_input_method) in
+                    [("iimm", true), ("34", false), ("你好", true), ("ok", true)]
+                {
+                    // Reading a face below selects its character.
+                    let end = text.encode_utf16().count();
+                    input.send(EM_SETSEL, end, end as isize);
+                    if by_input_method {
+                        insert_as_input_method(typed);
+                        process(&surface, &view, &input);
+                    } else {
+                        char_input(&surface, typed);
+                    }
+                    text.push_str(typed);
+                    assert_eq!(input.text(), text);
+                    // After every step: Chinese in the field resets the faces.
+                    for (at, c) in text.chars().enumerate() {
+                        let face = selection_face_at(&input, at);
+                        if c.is_ascii() || !latin {
+                            assert_eq!(face, family, "{c:?} at {at} of {text:?}");
+                        } else if has_fallback {
+                            assert_ne!(face, family, "{c:?} at {at} of {text:?}");
+                        }
+                    }
+                }
+                set_focus(&surface, None);
+            }
+        }
+        destroyed(&surface);
+    }
+
     #[test]
     fn single_line_caret_stays_inside_a_compact_field_when_masking_changes() {
         let surface = Surface::new(Default::default());
@@ -9629,6 +9855,57 @@ mod tests {
         stopped(&surface);
     }
 
+    fn assert_selection_before_context_menu(open: impl FnOnce(&Rc<Surface>, &NshView) -> bool) {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let view = NshView::new(41, nsh_core::ViewKind::Input);
+        let frame = crate::geom::rect(0.0, 0.0, 200.0, 40.0);
+        surface.root.state_mut().frame = frame;
+        {
+            let mut state = view.state_mut();
+            state.frame = frame;
+            state.events.set(EventKind::SelectionChange, true);
+            state.events.set(EventKind::ContextMenu, true);
+        }
+        view.insert_before(&surface.root, None);
+        create(&surface, &view);
+        config(&surface, &view, &InputConfig::default());
+        focus(&view);
+        let input = input_of(&view).unwrap();
+        replace_selection(&input, "abc");
+        process(&surface, &view, &input);
+        surface.take_events();
+
+        input.send(EM_SETSEL, 0, 2);
+        assert!(input.with_editor(Editor::has_notes).unwrap());
+        assert!(open(&surface, &view));
+        let mut events = surface.take_events();
+        events.retain(|(id, _, _)| *id == view.id());
+        stopped(&surface);
+
+        let [
+            (_, EventKind::SelectionChange, EventPayload::Map(range)),
+            (_, EventKind::ContextMenu, _),
+        ] = events.as_slice()
+        else {
+            panic!("expected SelectionChange before ContextMenu, got {events:?}");
+        };
+        assert!(range.contains(&("start", PayloadValue::Number(0.0))));
+        assert!(range.contains(&("end", PayloadValue::Number(2.0))));
+    }
+
+    #[test]
+    fn selection_change_precedes_mouse_context_menu() {
+        assert_selection_before_context_menu(|surface, _| {
+            crate::input::context_menu(surface, 10.0, 10.0, Default::default())
+        });
+    }
+
+    #[test]
+    fn selection_change_precedes_keyboard_context_menu() {
+        assert_selection_before_context_menu(crate::input::show_context_menu);
+    }
+
     /// RichEdit notifications raised outside a window message (such as a TSF
     /// commit) wait on `NOTES_LATER`. Dispatching a keymap shortcut before
     /// that timer fires must flush the pending text and composition events
@@ -9880,6 +10157,23 @@ mod tests {
         blur(&view);
     }
     #[test]
+    fn accessible_characters_span_bitmap_words_and_keep_utf16_offsets() {
+        let mut units = vec![b'a' as u16; 63];
+        units.extend("👩🏽‍💻e\u{301}".encode_utf16());
+        units.extend([0xd800, b'z' as u16]);
+        let text = AccessibleText::new(units);
+        assert!(text.starts_character(63));
+        for at in 64..70 {
+            assert!(!text.starts_character(at));
+        }
+        assert!(text.starts_character(70));
+        assert!(!text.starts_character(71));
+        assert!(text.starts_character(72));
+        assert!(text.starts_character(73));
+        assert!(text.starts_character(74));
+    }
+
+    #[test]
     fn accessible_utf16_caches_and_invalidates() {
         let surface = Surface::new(Default::default());
         let view = NshView::new(7100, nsh_core::ViewKind::Input);
@@ -9894,7 +10188,14 @@ mod tests {
         value(&view, "hello\nworld", 0);
 
         let (u1, _) = accessible_utf16(&view).expect("plain utf16");
+        assert!(u1.continuations.get().is_none());
+        assert!(u1.starts_character(3));
+        let input = input_of(&view).unwrap();
+        input.with_editor(Editor::fail_next_get_text);
         let (u2, _) = accessible_utf16(&view).expect("cached plain utf16");
+        // Even reading the selection must leave the failure armed.
+        assert_eq!(input.with_editor(Editor::try_text_units), Some(None));
+        assert!(u2.continuations.get().unwrap().is_empty());
         assert!(Arc::ptr_eq(&u1, &u2));
         assert_eq!(String::from_utf16_lossy(&u1), "hello\nworld");
 
@@ -9902,6 +10203,7 @@ mod tests {
         value(&view, "updated", 0);
         let (u3, _) = accessible_utf16(&view).expect("updated plain utf16");
         assert!(!Arc::ptr_eq(&u1, &u3));
+        assert!(u3.continuations.get().is_none());
         assert_eq!(String::from_utf16_lossy(&u3), "updated");
 
         // Editor keyboard sink caches by Arc<str> pointer identity and ignores
@@ -10989,6 +11291,56 @@ mod tests {
         fn drop(&mut self) {
             TEST_CLIPBOARD.with(|slot| *slot.borrow_mut() = None);
         }
+    }
+
+    #[test]
+    fn copying_a_short_selection_does_not_read_the_document() {
+        let clip = TestClipboard::install();
+        let surface = Surface::new(Default::default());
+        let view = NshView::new(99, nsh_core::ViewKind::Input);
+        view.insert_before(&surface.root, None);
+        create(&surface, &view);
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                multiline: true,
+                ..Default::default()
+            },
+        );
+        set_focus(&surface, Some(&view));
+        let input = input_of(&view).unwrap();
+        let prefix = "abcdefghijklmnopqrs\r".repeat(3500);
+        let start = prefix.len() as u32;
+        input.with_editor(|e| {
+            assert!(e.try_set_text(&format!("{prefix}A😀\rBtail")));
+            assert!(e.set_selection_towards(start, start + 5, Some(true)));
+            e.fail_next_get_text();
+        });
+        let ctrl_c = KeyEvent {
+            vk: 0x43,
+            down: true,
+            repeat: false,
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        assert!(key(&surface, &ctrl_c));
+        assert_eq!(clip.text().as_deref(), Some("A😀\nB"));
+        let _ = context_menu_items(&surface, &view, &input);
+        assert!(
+            matches!(input.with_editor(Editor::try_text_units), Some(None)),
+            "Copy and its menu must leave the full-text read failure armed"
+        );
+        assert_eq!(input.selection(), (start, start + 5));
+        assert_eq!(input.with_editor(Editor::selects_backward), Some(true));
+        destroyed(&surface);
     }
 
     /// Regression for Windows windowless RichEdit OLE clipboard crashes:

@@ -1061,7 +1061,8 @@ pub(crate) fn save_dialog(
 /// Opens the local file or folder at `path` (absolute) in its default app
 /// (GPUI's `open_with_system`), to await in a task or drop: `Ok` once it
 /// opened, the error when it did not (no app for it, a relative path, a
-/// platform that opens no local paths). [`open_url`] opens no `file:`
+/// platform that opens no local paths). iOS shows a file in Quick Look, over
+/// the app, and answers once it is there. [`open_url`] opens no `file:`
 /// URLs; this is their way.
 pub fn open_path(path: impl Into<PathBuf>) -> Answer<Result<(), String>> {
     file_request(
@@ -2461,7 +2462,7 @@ fn add_order_watch(
     let owner = Owner::current();
     let handler = Rc::new(move |order: &[usize], away: &[bool]| owner.run(|| handler(order, away)));
     let watches = executor().watches.clone();
-    let (id, dirty) = watches
+    let (id, watch) = watches
         .borrow_mut()
         .add_order(Rc::new(elements), handler, placement);
     let weak = Rc::downgrade(&watches);
@@ -2471,7 +2472,7 @@ fn add_order_watch(
             drop(removed);
         }
     });
-    super::OrderWatch::new(dirty)
+    watch
 }
 
 /// Watches where the element `target` names is while the current owner

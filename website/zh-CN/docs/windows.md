@@ -49,6 +49,8 @@ dist\nsh\runtime\windows\nsh-windows-host --bundle build\bundle.nshc --window-si
 
 `--window-size` 是窗口的尺寸，单位为点（`<宽>x<高>`；TSX 应用）。
 
+`nsh test --target windows` 在 Win32 窗口中运行 TSX 应用的测试，有副显示器时窗口开在副显示器上（主屏留给你用；`--display <n>` 可以另选，其中 `1` 是主显示器）：测试打开的每个应用都有自己的窗口，尺寸就是测试要求的尺寸，显示器比窗口小时也一样；步骤用系统的输入在选择器指向的视图上点击、输入和滚动（[测试](./testing-and-trace.md#在真实平台上运行)）。应用在后台运行：窗口照常显示，键盘留在你正在输入的应用里（`--foreground` 让它们成为当前活跃的应用）。直接启动 `nsh-windows-host` 时，`--display <n|secondary>` 和 `--keep-window-size` 提供同样的显示器放置和尺寸保持行为。
+
 ### 性能监视器
 
 `--fps`（`nsh run App.tsx --target windows --fps`、`nsh test --target windows --fps`、宿主的 `--fps`、Rust 应用在
@@ -83,10 +85,10 @@ nsh package App.tsx --target windows [--run]   # TSX 应用
 可执行文件会在自身旁边找到 `nsh\`；把整个目录复制到（或把 `.zip` 解压到）应用要放的位置即可，也可以分发安装程序。`nsh package` 还会写出
 `.nsh\out\<Name>.iss`，一个 [Inno Setup](https://jrsoftware.org/isinfo.php) 脚本；装有 Inno Setup 6 时（`winget install
 JRSoftware.InnoSetup`）会把它编译成 `.nsh\out\<Name>-setup.exe`。安装程序不需要管理员权限：它为当前用户安装到
-`%LOCALAPPDATA%\Programs\<Name>`，添加开始菜单快捷方式（带应用 id，任务栏和通知都用它），并在“已安装的应用”中添加可卸载它的条目。
+`%LOCALAPPDATA%\Programs\<Name>`，添加开始菜单快捷方式（带应用 id，任务栏和通知都用它），并在“已安装的应用”中添加可卸载它的条目，条目显示已安装的版本，[应用更新](./app-updates.md)后也会随之改变。
 它的 AppId 就是应用 id，所以新版本的安装程序会先关闭应用，再原地升级已安装的版本；升级和卸载都会保留应用的数据，只有 `nsh.json` `windows.removeOnUninstall` 列出的除外：它们是应用数据目录
 （`%APPDATA%\<id>`，或 `"dataDir"`）里的路径，卸载程序会删掉，比如应用解压或缓存在那里的文件
-（`"windows": { "removeOnUninstall": ["engine"] }`）。卸载程序会删除
+（`"windows": { "removeOnUninstall": ["engine"] }`）。卸载程序会把被卸载的这个副本的目录从用户的 `PATH` 中去掉，并删除
 应用的[登录项](../modules/nsh-desktop.md#登录时打开)，前提是它启动的正是被卸载的这个副本。卸载程序还会删除应用的通知注册（AppUserModelID，以及点通知时启动应用的类），设置里不再列出应用，点旧通知也不会去启动已删除的
 可执行文件；`nsh.json` 里用被卸载的这个副本打开的[链接](../modules/nsh.md#urlscheme)和文件类型（`schemes`、`fileTypes`）也会删除。应用正在运行时，卸载程序会像升级那样先关闭它：应用不能拖延或拒绝，所以要在进入后台（`lifecycle()`）或退出（`Application.on("quit")`）时保存好内容。
 用其他安装器（Velopack、MSIX 工具或自己的安装器）时，在卸载步骤里先关闭应用，再用 `--nsh-unregister` 运行它：它会删除通知注册、链接和文件类型，然后退出，不打开窗口。`nsh.json`
@@ -242,6 +244,10 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 
 ### 键盘
 
+Windows 输入工具可以通过 `WM_UNICHAR` 向当前聚焦的输入框或监听 `onTextInput` 的视图发送一个 Unicode 字符。
+先发送 `UNICODE_NOCHAR` 可以检查窗口是否支持该消息，不会插入文本。使用 `WM_CHAR` 输入 😀 这类字符时，
+两条消息必须发给同一窗口中的同一个输入目标。
+
 | 按键 | 作用 |
 |---|---|
 | Return | 在 `Input` 中按 `submitBehavior` 行事：提交（`onSubmit`）、提交并离开输入框，或换行（多行输入框） |
@@ -273,6 +279,10 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 - **文本输入**：手指点按 `Input` 或 `Editor` 会打开 Windows 的触摸键盘，是否打开由“设置 > 时间和语言 > 输入 > 触摸键盘”
   决定（默认是没有连接键盘时）；`focus()` 不会打开它。键盘类型和自动填充不适用；Tab 在文本框之间切换。右键打开编辑菜单
   （撤销、剪切、复制、粘贴、删除、全选），可选中的文本右键也有菜单（复制、全选）。
+  屏幕阅读器通过 UI Automation 在 `Input` 中逐字移动时，会将字母和附加的重音符、由多个符号连成的表情分别视为一个字符。
+  在多行 `Input` 中，使用 UI Automation 的屏幕阅读器可以按屏幕上显示的行移动，包括自动折行。
+  按段落移动时仍以文本中的换行符为界。
+  对于非密码 `Input` 和提醒对话框中的文本框，屏幕阅读器还可以查询光标位于选区的哪一端，以及文本框是否拥有键盘焦点。
 - **输入辅助视图**和**状态栏**（桌面上没有对应物）。
 
 ## 另见
