@@ -1796,6 +1796,9 @@ struct TextContext<P> {
     /// be with more room: one that is not later may be cut by a width that came
     /// from them ([`Core::update_attachments`]).
     attachments_fit: bool,
+    /// The width from which on its attachments are as they are laid out now
+    /// ([`LaidOut::needs`]): they need not be fitted to one that is no less.
+    attachments_need: f32,
     /// New test metadata must be mounted even when the glyphs are unchanged.
     metadata_changed: bool,
     /// `text-pretty`: a short last line takes words from the lines above
@@ -1961,6 +1964,7 @@ impl<P> TextContext<P> {
             attachment_width: f32::NAN,
             attached_width: f32::NAN,
             attachments_fit: false,
+            attachments_need: f32::INFINITY,
             metadata_changed: false,
             pretty: None,
         }
@@ -1993,6 +1997,7 @@ impl<P> TextContext<P> {
             attachment_width: self.attachment_width,
             attached_width: self.attached_width,
             attachments_fit: self.attachments_fit,
+            attachments_need: self.attachments_need,
             metadata_changed: false,
             pretty: self.pretty.as_ref().map(|_| Box::new(Pretty::new())),
         }
