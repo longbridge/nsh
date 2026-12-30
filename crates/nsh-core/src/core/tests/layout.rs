@@ -3973,3 +3973,41 @@ fn a_percentage_maximum_in_a_layout_root_is_of_its_height() {
         assert_eq!(frames(roots, S("85%")), expected);
     }
 }
+
+/// A column in a dialog wraps at its maximum height.
+#[test]
+fn a_wrapping_column_in_a_layout_root_wraps_at_its_maximum() {
+    use StyleValue::{Number as N, Str as S};
+    let mut c = core();
+    c.set_viewport(size_pt(400.0, 800.0));
+    let item = [("width", N(50.0)), ("height", N(80.0))];
+    let nodes: [(NodeId, NodeId, Tag, &[(&str, StyleValue)]); 4] = [
+        (2, ROOT_ID, Tag::Modal, &[]),
+        (
+            3,
+            2,
+            Tag::View,
+            &[("maxHeight", N(100.0)), ("flexWrap", S("wrap"))],
+        ),
+        (4, 3, Tag::View, &item),
+        (5, 3, Tag::View, &item),
+    ];
+    for (id, parent, tag, style) in nodes {
+        apply(
+            &mut c,
+            vec![
+                Op::Create { id, tag },
+                style_op(id, style),
+                Op::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ],
+        );
+    }
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 3), Some(rect(0.0, 0.0, 400.0, 100.0)));
+    assert_eq!(frame_of(&batch, 4), Some(rect(0.0, 0.0, 50.0, 80.0)));
+    assert_eq!(frame_of(&batch, 5), Some(rect(200.0, 0.0, 50.0, 80.0)));
+}

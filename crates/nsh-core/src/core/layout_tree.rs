@@ -1983,8 +1983,8 @@ fn resolve_percentages(style: &mut Style, width: f32) {
 /// does not shrink, so a container with either is left as it was.
 ///
 /// A container whose own style gives its main size, as a dialog's or a page's
-/// does, does not take that step for a maximum: its items' percentages are of
-/// that size (#9274).
+/// does, is that size whatever its items are, and their percentages are of it
+/// (#9274): Taffy lays it out as it is.
 ///
 /// `around` is [`View::nest`] while `node`'s parent is laid out.
 fn compute_flex_layout<C, M>(
@@ -2087,10 +2087,21 @@ where
     } else {
         (inputs.known_dimensions.width, inputs.available_space.width)
     };
+    // Measuring its content, Taffy leaves the container's own size out.
+    let sized = || {
+        let (own, parent) = if vertical {
+            (n.style.size.height, inputs.parent_size.height)
+        } else {
+            (n.style.size.width, inputs.parent_size.width)
+        };
+        inputs.sizing_mode == SizingMode::InherentSize
+            && is_definite_dim(own.into_raw(), parent.is_some())
+    };
     let (mut grows, mut limited, mut understated) = (false, false, false);
     if known.is_none()
         && matches!(available, AvailableSpace::Definite(_))
         && n.style.flex_wrap == FlexWrap::NoWrap
+        && !sized()
     {
         for child in view.child_ids(node) {
             let style = &view.node(child).style;
@@ -2118,15 +2129,7 @@ where
                         .any(|m| !m.is_auto() && *m != LengthPercentageAuto::length(0.0));
             }
         }
-        let (own, parent) = if vertical {
-            (n.style.size.height, inputs.parent_size.height)
-        } else {
-            (n.style.size.width, inputs.parent_size.width)
-        };
-        // Measuring its content, Taffy leaves the container's own size out.
-        let sized = inputs.sizing_mode == SizingMode::InherentSize
-            && is_definite_dim(own.into_raw(), parent.is_some());
-        limited &= !understated && !sized;
+        limited &= !understated;
     }
     if let AvailableSpace::Definite(space) = available
         && (grows || limited)
