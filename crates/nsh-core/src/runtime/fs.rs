@@ -549,8 +549,9 @@ fn unlinked(path: &Path) -> PathBuf {
     real.unwrap_or_else(|_| lexical(path))
 }
 
-/// The places of a data directory's [`UPDATES`]: itself, and where it leads
-/// when it is a link. Each by its components, as they are and [`folded`].
+/// The places of a data directory's [`UPDATES`]: itself, and when a link is on
+/// the way to it or in its place, every such link and where they lead. Each by
+/// its components, as they are and [`folded`].
 #[cfg(not(target_arch = "wasm32"))]
 struct Updates(Vec<Vec<(std::ffi::OsString, String)>>);
 
@@ -563,14 +564,15 @@ impl Updates {
         let updates = resolved(data)
             .unwrap_or_else(|_| lexical(data))
             .join(UPDATES);
-        let link = std::fs::symlink_metadata(&updates).is_ok_and(|meta| meta.is_symlink());
-        let target = link.then(|| resolved(&updates).ok()).flatten();
+        let target = resolved(&updates).ok().filter(|target| *target != updates);
         let parts = |path: PathBuf| {
             path.components()
                 .map(|part| (part.as_os_str().to_owned(), folded(part)))
                 .collect()
         };
-        Self([updates].into_iter().chain(target).map(parts).collect())
+        let links = links_on(&data.join(UPDATES));
+        let places = [updates].into_iter().chain(target).chain(links);
+        Self(places.map(parts).collect())
     }
 
     /// Those of the app of `sys`, found once while it runs, as its [`Roots`]
@@ -598,6 +600,41 @@ impl Updates {
             true
         })
     }
+}
+
+/// The links that are followed from the root to `path`, which is absolute, each
+/// in the resolved directory it is in.
+#[cfg(not(target_arch = "wasm32"))]
+fn links_on(path: &Path) -> Vec<PathBuf> {
+    use std::path::Component;
+    let reversed = |path: &Path| -> Vec<PathBuf> {
+        let parts = path.components().rev();
+        parts.map(|part| part.as_os_str().into()).collect()
+    };
+    let mut links = Vec::new();
+    let mut current = PathBuf::new();
+    let mut rest = reversed(path);
+    while let Some(part) = rest.pop() {
+        match part.components().next() {
+            None | Some(Component::CurDir) => {}
+            Some(Component::ParentDir) => {
+                current.pop();
+            }
+            // From its start again when it is a root.
+            Some(Component::Prefix(_) | Component::RootDir) => current.push(part),
+            Some(Component::Normal(_)) => {
+                let next = current.join(&part);
+                match std::fs::read_link(&next) {
+                    Ok(target) if links.len() < MAX_LINK_HOPS => {
+                        rest.extend(reversed(&target));
+                        links.push(resolved(&current).unwrap_or(current.clone()).join(part));
+                    }
+                    _ => current = next,
+                }
+            }
+        }
+    }
+    links
 }
 
 /// [`Updates::kept`] of one VM.
@@ -2453,6 +2490,51 @@ pub(crate) mod tests {
         for to in ["updates", "Updates", "", "../data"] {
             refused(run(Box::pin(of("found", true).rename(of(to, true)))));
         }
+
+        // A link on the way there is as much a part of it.
+        std::fs::rename(&updates, root.join("last")).unwrap();
+        std::fs::create_dir(root.join("way")).unwrap();
+        for (link, to) in [
+            (updates.clone(), "../step"),
+            (root.join("step"), "way/on/last"),
+            (root.join("way/on"), ".."),
+        ] {
+            std::os::unix::fs::symlink(to, link).unwrap();
+        }
+        assert!(updates.join("assets/a.txt").exists());
+        relaunch();
+        for name in ["../step", "../way/on"] {
+            refused(run(Box::pin(of(name, true).unlink())));
+            refused(run(Box::pin(of(name, true).rename(of("mine-2", true)))));
+            refused(run(Box::pin(of("found", true).rename(of(name, true)))));
+        }
+        refused(run(Box::pin(
+            of("../way", true).rename(of("../way-2", true)),
+        )));
+        refused(run(Box::pin(
+            of("../last/assets/a.txt", true).write(b"b".to_vec()),
+        )));
+        std::fs::remove_file(&updates).unwrap();
+        std::fs::rename(root.join("last"), &updates).unwrap();
+        relaunch();
+
+        // Before there is a data directory, neither a directory nor a link to
+        // one takes its place.
+        let away = root.join("away");
+        std::fs::rename(&data, &away).unwrap();
+        std::fs::create_dir_all(root.join("plain/updates")).unwrap();
+        std::os::unix::fs::symlink(root.join("plain"), root.join("linked")).unwrap();
+        for launched in [false, true] {
+            if launched {
+                relaunch();
+            }
+            for from in ["../plain", "../linked"] {
+                refused(run(Box::pin(of(from, true).rename(of("", true)))));
+                assert!(std::fs::symlink_metadata(&data).is_err(), "{from}");
+            }
+        }
+        std::fs::rename(&away, &data).unwrap();
+        relaunch();
 
         // Nor make the directory where there is none yet.
         std::fs::remove_dir_all(&updates).unwrap();
