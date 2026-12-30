@@ -150,13 +150,18 @@ bundle otherwise. Several saves before you reload make one prompt with the lates
 form while you, or an agent, edit the code. A build error still shows the [error overlay](#the-error-overlay) at once, and
 the app keeps running the last build that worked.
 
+NSH builds once your files stop changing, so a branch switch, a formatter or an agent that writes many files makes one
+build rather than one per file. It waits for 200 ms without a change to TSX, assets and configuration, and for 1 second
+without any change when Rust code changed too; files that never stop changing are built after 2 and 10 seconds. What changes while the
+Rust code builds beside the running app is built once more when that build ends.
+
 Test sessions apply each build at once: `nsh test` runs its own, and a host `nsh test --attach` drives applies the build
 that waits before each step. The desktop hosts (macOS, Linux, Windows and the GPUI backend) ask first; iOS, Android, the web and the terminal
 host still apply each build as it comes.
 
 To have the desktop hosts apply each build as it comes too, run with `--auto-reload` (or set `NSH_AUTO_RELOAD=1`):
 `nsh run --auto-reload`, `nsh dev --auto-reload`. There is no prompt then, and a change to the app's Rust code restarts
-the app at once. It is off by default; use it for quick layout iteration, or as a way out when the prompt cannot be
+the app by itself. It is off by default; use it for quick layout iteration, or as a way out when the prompt cannot be
 reached.
 
 ## Rust edits
@@ -165,7 +170,7 @@ Rust is compiled: a change to an app's crate, or to a crate it depends on by pat
 that asks before reloading is connected, `nsh run` builds the new code while the running app stays open and usable, then
 the host shows the same **Update ready · Reload** prompt; reloading starts the app again with the new code. A build
 error is printed in the terminal and shown in the app, which keeps running; the next save that compiles offers the
-reload. Without such a host, `nsh run` restarts the app as soon as the code changed. The app's state starts afresh
+reload. Without such a host, `nsh run` restarts the app once the code stops changing. The app's state starts afresh
 after a restart; keep what must survive one in [storage](../modules/nsh.md#storage). In an app with TSX and Rust, TSX
 edits stay hot updates (below).
 
@@ -173,7 +178,8 @@ edits stay hot updates (below).
 
 TSX development builds keep one module per source file. When you save, NSH rebuilds, compares the modules with the last
 good build and sends a **patch** with only the modules that changed. The host applies it in place in well under a
-millisecond; from saving a file to seeing the change takes roughly 120 ms.
+millisecond; from saving a file to seeing the change takes roughly 300 ms, 200 ms of it
+waiting for the save's other files.
 
 What happens to your app:
 
@@ -301,15 +307,16 @@ exceptions and unhandled rejections. This works on macOS, iOS, Windows, Linux an
 
 #### Log files and levels on the desktop
 
-A packaged macOS, Windows or Linux app also writes its log lines to a file in its data directory, `logs/app.log`,
-beside the platform's log. An app can choose another directory for the files with `nsh.json` `logDir`
-([Project structure](./project-structure.md)); the table is the default:
+A packaged macOS, Windows or Linux app also writes its log lines to a file, `logs/app.log`, beside the platform's log.
+The file is in the app's data directory, and on Linux in its state directory, so a backup of the app's data takes no new
+logs with it. An app can choose another directory for the files with `nsh.json` `logDir`, and one that sets `dataDir` has them
+in `logs` there on every system ([Project structure](./project-structure.md)); the table is the default:
 
 | Platform | Log file |
 |---|---|
 | macOS | `~/Library/Application Support/<app id>/logs/app.log` |
 | Windows | `%APPDATA%\<app id>\logs\app.log` |
-| Linux | `$XDG_DATA_HOME/<app id>/logs/app.log` (`~/.local/share/<app id>/logs/app.log`) |
+| Linux | `$XDG_STATE_HOME/<app id>/logs/app.log` (`~/.local/state/<app id>/logs/app.log`) |
 
 Each line has the time in UTC, the level, the target and the message:
 `2026-11-12T08:30:05.123Z INFO  js: signed in`. At 5 MB the file becomes `app.1.log` and a new `app.log` starts; the
@@ -317,7 +324,10 @@ three files before it are kept (`app.1.log` to `app.3.log`). The app runs on as 
 
 `log_file()` in Rust and `process.logFile` in TSX give the file's path, so the app can attach it to a diagnostics
 report or offer to open its folder; it is `None` (`null`) where the lines go to the platform's log only (development
-hosts, embedding apps, mobile, the web).
+hosts, embedding apps, mobile, the web). A TSX app that reads the file with `fs`, or opens or
+reveals it, needs its directory in the `fs.read` [capability](../modules/standard-modules.md). `${dataDir}` does not
+cover the default on Linux; `${homeDir}/.local/state/<app id>/logs` does, except where `XDG_STATE_HOME` names another
+directory, as it does in a Flatpak.
 
 ```tsx tabs
 import process from "process";

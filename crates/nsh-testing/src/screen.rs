@@ -437,7 +437,7 @@ struct View {
     focusable: Option<bool>,
     /// A shown overlay's place in the Tab order
     /// ([`nsh_core::ViewProps::tab_after`]).
-    tab_after: Option<NodeId>,
+    tab_after: Option<nsh_core::TabAfter>,
     /// The keys it captures for itself and what it holds (`capture_keys`):
     /// a press one of them matches is the platform's, so it types nothing
     /// and runs no default.

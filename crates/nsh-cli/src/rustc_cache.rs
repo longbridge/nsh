@@ -13,15 +13,20 @@
 //! hardlink cached `.rlib`/`.rmeta`/proc-macro artifacts into the current
 //! `--out-dir` in milliseconds while preserving normal `<app>/target` behavior.
 //!
+//! Every version of NSH and every edit of a library crate adds to the cache.
+//! After a build that did, [`trim`] deletes what was used longest ago.
+//!
 //! Opt out with `NSH_RUSTC_CACHE=0`; never overrides a user's `RUSTC_WRAPPER`.
 
 use std::{
+    collections::HashMap,
     env,
     ffi::{OsStr, OsString},
     fs,
     io::Write as _,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
+    time::SystemTime,
 };
 
 use serde::{Deserialize, Serialize};
@@ -33,9 +38,74 @@ pub(crate) const ACTIVE_ENV: &str = "NSH_RUSTC_CACHE_ACTIVE";
 
 const FORMAT_VERSION: &str = "nsh-rustc-cache-v1";
 
+/// What the cached outputs may take on the disk, sccache's default.
+pub(crate) const LIMIT: u64 = 10 << 30;
+
+/// In the cache from a [`trim`] to when an entry is stored next.
+const TRIMMED: &str = "trimmed";
+
 /// Default cache root under NSH's home (`~/.nsh/cache/rustc`).
 pub(crate) fn cache_dir() -> Option<PathBuf> {
     Some(nsh_bundler::nshm::home()?.join("cache").join("rustc"))
+}
+
+/// Once the outputs take more than `limit`, deletes the entries used longest
+/// ago and the outputs only they name, down to three quarters of it. Adds up
+/// their sizes only if something was stored since the last time.
+///
+/// Another `nsh` may build at the same time: it compiles what it misses.
+pub(crate) fn trim(cache_root: &Path, limit: u64) {
+    let trimmed = cache_root.join(TRIMMED);
+    if trimmed.exists() {
+        return;
+    }
+    // First, so that what another `nsh` stores from here on counts next time.
+    // It may fail on a full disk, which needs the rest the most.
+    let _ = fs::write(trimmed, "");
+    let list = |dir: PathBuf| fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut unnamed: HashMap<String, (PathBuf, u64)> = list(cache_root.join("blobs"))
+        .flat_map(|dir| list(dir.path()))
+        .filter_map(|blob| {
+            let size = blob.metadata().ok()?.len();
+            Some((blob.file_name().into_string().ok()?, (blob.path(), size)))
+        })
+        .collect();
+    if unnamed.values().map(|(_, size)| size).sum::<u64>() <= limit {
+        return;
+    }
+
+    let mut entries: Vec<(SystemTime, PathBuf)> = list(cache_root.join("entries"))
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    entries.sort_unstable();
+    let mut newest_first = entries.into_iter().rev();
+    let mut room = limit / 4 * 3;
+    for (_, path) in newest_first.by_ref() {
+        let outputs = read_entry(&path)
+            .map(|entry| entry.outputs)
+            .unwrap_or_default();
+        let size: u64 = outputs
+            .iter()
+            .filter_map(|(_, sha)| Some(unnamed.get(sha)?.1))
+            .sum();
+        let Some(left) = room.checked_sub(size) else {
+            let _ = fs::remove_file(path);
+            break;
+        };
+        room = left;
+        for (_, sha) in &outputs {
+            unnamed.remove(sha);
+        }
+    }
+    for (_, path) in newest_first {
+        let _ = fs::remove_file(path);
+    }
+    for (path, _) in unnamed.values() {
+        let _ = fs::remove_file(path);
+    }
+    // Those of files that are gone would stay for good. Without any, the next
+    // build hashes its sources once more.
+    let _ = fs::remove_dir_all(cache_root.join("stamps"));
 }
 
 /// Entry point when `nsh` is invoked as Cargo's `RUSTC_WRAPPER`.
@@ -252,6 +322,11 @@ fn try_cached(cache_root: &Path, rustc: &OsStr, args: &[OsString]) -> Option<Exi
         && restore_entry(cache_root, &parsed.out_dir, &entry)
     {
         log_event("HIT", &parsed.crate_name, &primary_key);
+        // [`trim`] goes by the time an entry was last used.
+        let _ = fs::File::options()
+            .append(true)
+            .open(&entry_path)
+            .and_then(|entry| entry.set_modified(SystemTime::now()));
         let out_str = parsed.out_dir.to_string_lossy();
         let stderr = entry.stderr.replace("$OUT_DIR", &out_str);
         let _ = std::io::stderr().write_all(stderr.as_bytes());
@@ -512,6 +587,9 @@ fn store_entry(
         })
         .collect();
 
+    // Before the first copy, since one that fails halfway takes room, too, and
+    // again after the last: another `nsh` may [`trim`] in between.
+    let _ = fs::remove_file(cache_root.join(TRIMMED));
     let mut outputs = Vec::with_capacity(artifact_paths.len());
     for artifact in artifact_paths {
         let filename = artifact.file_name()?.to_str()?.to_owned();
@@ -519,10 +597,13 @@ fn store_entry(
         let sha = hex(&Sha256::digest(&bytes));
         let dst = blob_path(cache_root, &sha);
         if !dst.is_file() {
-            write_atomic(&dst, &bytes).ok()?;
+            // Where the file system can, as on APFS, a copy takes no room
+            // beside the file in `target`: it shares the blocks.
+            place_atomic(&dst, |tmp| fs::copy(&artifact, tmp).map(drop)).ok()?;
         }
         outputs.push((filename, sha));
     }
+    let _ = fs::remove_file(cache_root.join(TRIMMED));
 
     let dep_info_name = dep_info_path.file_name()?.to_str()?.to_owned();
     let mut dep_info_content = dep_info_raw.replace(&*out_str, "$OUT_DIR");
@@ -665,6 +746,15 @@ fn blob_path(cache_root: &Path, sha: &str) -> PathBuf {
 }
 
 fn write_atomic(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    place_atomic(dst, |tmp| fs::write(tmp, bytes))
+}
+
+/// Has `write` make a file beside `dst` and moves it there: other processes
+/// see all of it or nothing.
+fn place_atomic(
+    dst: &Path,
+    write: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -674,7 +764,7 @@ fn write_atomic(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::process::id(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    fs::write(&tmp, bytes)?;
+    write(&tmp)?;
     match fs::rename(&tmp, dst) {
         Ok(()) => Ok(()),
         Err(err) => {
@@ -701,6 +791,8 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -804,6 +896,15 @@ mod tests {
         assert!(out1.join("libnsh_cache_test-deadbeef.rlib").is_file());
         assert!(out1.join("libnsh_cache_test-deadbeef.rmeta").is_file());
         assert!(out1.join("nsh_cache_test-deadbeef.d").is_file());
+        let entry = fs::read_dir(cache.join("entries"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        set_used(&entry, 0);
+        let trimmed = cache.join(TRIMMED);
+        trim(&cache, LIMIT);
 
         // Run 2 (hit in a brand-new out2): restores artifacts and rewrites .d!
         assert_eq!(
@@ -820,6 +921,9 @@ mod tests {
             !dep2.contains(out1.to_str().unwrap()),
             "restored .d must not leak out1: {dep2}"
         );
+        let used = fs::metadata(&entry).unwrap().modified().unwrap();
+        assert!(used > SystemTime::UNIX_EPOCH, "a hit counts as a use");
+        assert!(trimmed.exists(), "a hit stores nothing");
 
         // Editing source inside the racy window must invalidate and recompile.
         fs::write(&src, "pub fn answer() -> u32 { 99 }\n").unwrap();
@@ -830,7 +934,93 @@ mod tests {
         );
         let after_entries = fs::read_dir(cache.join("entries")).unwrap().count();
         assert_eq!(after_entries, before_entries + 1);
+        assert!(!trimmed.exists(), "what was stored is to be checked");
 
+        // A store that fails leaves the build alone and asks for a check, too.
+        trim(&cache, LIMIT);
+        fs::remove_dir_all(cache.join("blobs")).unwrap();
+        fs::write(cache.join("blobs"), "").unwrap();
+        fs::write(&src, "pub fn answer() -> u32 { 7 }\n").unwrap();
+        assert_eq!(
+            try_cached(&cache, OsStr::new("rustc"), &make_args(&out2)),
+            Some(ExitCode::SUCCESS)
+        );
+        assert!(!trimmed.exists(), "a failed store may take room");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn set_used(entry: &Path, seconds: u64) {
+        fs::File::options()
+            .append(true)
+            .open(entry)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    }
+
+    #[test]
+    fn trims_what_was_used_longest_ago() {
+        let dir = env::temp_dir().join(format!("nsh-rustc-trim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let blob = |sha: &str| write_atomic(&blob_path(&dir, sha), &[0; 100]).unwrap();
+        let store = |name: &str, used: u64, shas: &[&str]| {
+            shas.iter().for_each(|sha| blob(sha));
+            let entry = CacheEntry {
+                deps: Vec::new(),
+                env_deps: Vec::new(),
+                outputs: shas
+                    .iter()
+                    .map(|sha| (format!("lib{sha}.rlib"), (*sha).to_owned()))
+                    .collect(),
+                dep_info_name: String::new(),
+                dep_info_content: String::new(),
+                stderr: String::new(),
+            };
+            let path = dir.join("entries").join(name);
+            write_atomic(&path, &serde_json::to_vec(&entry).unwrap()).unwrap();
+            set_used(&path, used);
+        };
+        let left = || {
+            let mut names: Vec<String> =
+                ["entries", "blobs/aa", "blobs/bb", "blobs/cc", "blobs/dd"]
+                    .iter()
+                    .filter_map(|sub| fs::read_dir(dir.join(sub)).ok())
+                    .flatten()
+                    .map(|file| file.unwrap().file_name().into_string().unwrap())
+                    .collect();
+            names.sort();
+            names
+        };
+
+        store("oldest", 1, &["aa", "bb"]);
+        store("newest", 3, &["bb"]);
+        store("middle", 2, &["cc"]);
+        blob("dd");
+        let all = ["aa", "bb", "cc", "dd", "middle", "newest", "oldest"];
+        assert_eq!(left(), all);
+        trim(&dir, 400);
+        assert_eq!(left(), all, "400 bytes are within the limit");
+        trim(&dir, 0);
+        assert_eq!(left(), all, "nothing was stored since");
+
+        // Room for two of the outputs. `bb` is the newest entry's, too, and
+        // no entry names `dd`.
+        fs::remove_file(dir.join(TRIMMED)).unwrap();
+        trim(&dir, 300);
+        assert_eq!(left(), ["bb", "cc", "middle", "newest"]);
+
+        // Nor does it take the file: a full disk may have no room for one.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let allow = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            fs::remove_file(dir.join(TRIMMED)).unwrap();
+            allow(0o555);
+            trim(&dir, 0);
+            allow(0o755);
+            assert!(left().is_empty());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

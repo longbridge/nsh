@@ -11,6 +11,7 @@
 //! of a type itself.
 
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     rc::Rc,
     sync::Arc,
@@ -2138,11 +2139,8 @@ fn inline_of(
 fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoElement {
     let id = item.get_untracked().id;
     let inline_rv = rv.clone();
-    // A code block's code and its tokens, once highlighted off the engine
-    // thread, and the code being highlighted there.
-    let highlighted: Signal<Option<(String, Tokens)>> = signal(None);
-    let pending: Rc<RefCell<Option<String>>> = Rc::default();
-    let detected: Detected = Rc::default();
+    let late = LateColors::new();
+    let detected = Detected::default();
     let content = computed(move || {
         inline_rv.deco_rev.get();
         let it = item.get();
@@ -2167,7 +2165,7 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
             start,
             &decorations,
             head.zip(composition.as_deref()),
-            &code_tokens(&inline_rv, &it.node, highlighted, &pending, &detected),
+            &code_tokens(&inline_rv, &it.node, &late, &detected),
             |n| inline_rv.leaf_text(n),
         );
         if let Some(geo) = inline_rv.geo.borrow_mut().texts.get_mut(&id) {
@@ -2233,21 +2231,85 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
 
 /// A code block's code when it last named no language, and the language
 /// the app's `detect_language` gave for it.
-type Detected = Rc<RefCell<Option<(String, Option<String>)>>>;
+type Detected = RefCell<Option<(String, Option<String>)>>;
 
-/// The tokens coloring code block `node`'s text, as offsets in its
-/// content, when the editor highlights code blocks (`codeBlockHighlight`)
-/// and the block has a language (its own, else the extension's
-/// `detect_language` or `default_language`): those that cost little now
-/// (as `TextView`'s code blocks), the rest set in `highlighted` from off
-/// the engine thread.
-fn code_tokens(
+/// Code and the language it is highlighted as.
+#[derive(PartialEq)]
+struct CodeIn {
+    language: String,
+    code: String,
+}
+
+impl CodeIn {
+    fn is(&self, language: &str, code: &str) -> bool {
+        self.language == language && self.code == code
+    }
+}
+
+/// The colors of a code block that are made off the engine thread.
+struct LateColors {
+    /// The block's owner. The tasks are its own, not of the computation that
+    /// asks for the colors: that runs again while they are made, with other
+    /// text or the same.
+    block: Owner,
+    /// The code last highlighted, and its tokens.
+    done: Signal<Option<(CodeIn, Tokens)>>,
+    /// The code being highlighted, and the task that waits for it.
+    asked: RefCell<Option<(CodeIn, Spawned<()>)>>,
+}
+
+impl LateColors {
+    /// Of the block being made.
+    fn new() -> Rc<Self> {
+        Rc::new(Self {
+            block: Owner::current(),
+            done: signal(None),
+            asked: RefCell::default(),
+        })
+    }
+
+    fn is_asked(&self, language: &str, code: &str) -> bool {
+        let asked = self.asked.borrow();
+        asked
+            .as_ref()
+            .is_some_and(|(asked, _)| asked.is(language, code))
+    }
+
+    /// Waits for `tokens`, those of `code`, in place of what was asked
+    /// before.
+    fn ask(self: &Rc<Self>, code: CodeIn, tokens: impl Future<Output = Option<Tokens>> + 'static) {
+        self.stop();
+        let late = self.clone();
+        let task = self.block.run(|| {
+            spawn(async move {
+                let tokens = tokens.await;
+                // This task's own: asking for other code ends it.
+                let asked = late.asked.take();
+                if let (Some(tokens), Some((code, _))) = (tokens, asked) {
+                    late.done.set(Some((code, tokens)));
+                }
+            })
+        });
+        *self.asked.borrow_mut() = Some((code, task));
+    }
+
+    /// The colors asked for are of no use any more.
+    fn stop(&self) {
+        let asked = self.asked.take();
+        if let Some((_, task)) = asked {
+            task.cancel();
+        }
+    }
+}
+
+/// The language of code block `node`, when the editor highlights code blocks
+/// (`codeBlockHighlight`): its own, else the extension's `detect_language` or
+/// `default_language`. With its code.
+fn code_language<'a>(
     rv: &Rv,
-    node: &Node,
-    highlighted: Signal<Option<(String, Tokens)>>,
-    pending: &Rc<RefCell<Option<String>>>,
+    node: &'a Node,
     detected: &Detected,
-) -> Vec<(usize, usize, Token)> {
+) -> Option<(Cow<'a, str>, String)> {
     use crate::rich_editor::extensions::code_block::{
         code_block_highlight_options, highlights_code_blocks,
     };
@@ -2255,7 +2317,7 @@ fn code_tokens(
         || !node.content().iter().all(Node::is_text)
         || !highlights_code_blocks(&rv.st.borrow())
     {
-        return Vec::new();
+        return None;
     }
     let code = node.text_content();
     let own = node
@@ -2263,66 +2325,77 @@ fn code_tokens(
         .get("language")
         .and_then(Value::as_str)
         .filter(|l| !l.is_empty());
-    let fallback;
-    let language = match own {
-        Some(language) => language,
-        None => {
-            let Some(options) = code_block_highlight_options(&rv.st.borrow()) else {
-                return Vec::new();
-            };
-            // The app's guess is asked once per change of the code, not
-            // each time the block is drawn again.
-            let guess = options.detect_language.as_ref().and_then(|detect| {
-                let mut last = detected.borrow_mut();
-                match &*last {
-                    Some((done, guess)) if *done == code => guess.clone(),
-                    _ => {
-                        let guess = detect(&code).filter(|l| !l.is_empty());
-                        *last = Some((code.clone(), guess.clone()));
-                        guess
-                    }
-                }
-            });
-            fallback = guess.or_else(|| options.default_language.clone());
-            match fallback.as_deref() {
-                Some(language) => language,
-                None => return Vec::new(),
+    if let Some(language) = own {
+        return Some((language.into(), code));
+    }
+    let options = code_block_highlight_options(&rv.st.borrow())?;
+    // The app's guess is asked once per change of the code, not each time
+    // the block is drawn again.
+    let guess = options.detect_language.as_ref().and_then(|detect| {
+        let mut last = detected.borrow_mut();
+        match &*last {
+            Some((done, guess)) if *done == code => guess.clone(),
+            _ => {
+                let guess = detect(&code).filter(|l| !l.is_empty());
+                *last = Some((code.clone(), guess.clone()));
+                guess
             }
         }
+    });
+    let language = guess.or_else(|| options.default_language.clone())?;
+    Some((language.into(), code))
+}
+
+/// The tokens coloring code block `node`'s text, as offsets in its
+/// content, when it has a language ([`code_language`]): those that cost
+/// little now (as `TextView`'s code blocks), the rest from off the engine
+/// thread (`late`).
+fn code_tokens(
+    rv: &Rv,
+    node: &Node,
+    late: &Rc<LateColors>,
+    detected: &Detected,
+) -> Vec<(usize, usize, Token)> {
+    use crate::text_view::highlight::{tokens_later, tokens_now};
+    let now = code_language(rv, node, detected)
+        .and_then(|(language, code)| Some((tokens_now(&language, &code)?, language, code)));
+    let Some((now, language, code)) = now else {
+        late.stop();
+        return Vec::new();
     };
-    let tokens = match crate::text_view::highlight::tokens_now(language, &code) {
-        None => return Vec::new(),
-        Some(Ok(tokens)) => tokens,
-        Some(Err(partial)) => {
-            let known = highlighted.with(|h| match h {
-                Some((done, tokens)) if *done == code => Some(tokens.clone()),
+    let language = &*language;
+    let tokens = match now {
+        Ok(tokens) => {
+            late.stop();
+            tokens
+        }
+        Err(partial) => {
+            let known = late.done.with(|done| match done {
+                Some((done, tokens)) if done.is(language, &code) => Some(tokens.clone()),
                 _ => None,
             });
             if let Some(tokens) = known {
+                late.stop();
                 tokens
             } else {
-                if pending.borrow().as_deref() != Some(code.as_str()) {
-                    *pending.borrow_mut() = Some(code.clone());
-                    let (language, code, pending) =
-                        (language.to_owned(), code.clone(), pending.clone());
-                    spawn(async move {
-                        let tokens =
-                            crate::text_view::highlight::tokens_later(language, code.clone()).await;
-                        if pending.borrow().as_deref() == Some(code.as_str()) {
-                            *pending.borrow_mut() = None;
-                        }
-                        if let Some(tokens) = tokens {
-                            highlighted.set(Some((code, tokens)));
-                        }
-                    });
+                if !late.is_asked(language, &code) {
+                    let ask = CodeIn {
+                        language: language.to_owned(),
+                        code: code.clone(),
+                    };
+                    late.ask(ask, tokens_later(language.to_owned(), code.clone()));
                 }
                 // Until the new ones come, the last tokens of this block
                 // before what changed (typing does not flash it plain).
-                let stale = highlighted.with_untracked(|h| {
-                    let Some((old, tokens)) = h else {
+                let stale = late.done.with_untracked(|done| {
+                    // Another language's say nothing of these.
+                    let Some((old, tokens)) =
+                        done.as_ref().filter(|(old, _)| old.language == language)
+                    else {
                         return Tokens::new();
                     };
                     let same = old
+                        .code
                         .bytes()
                         .zip(code.bytes())
                         .take_while(|(a, b)| a == b)
@@ -3216,10 +3289,23 @@ fn sink_anchor(rv: &Rv) -> Point<Points> {
 /// caret (where the input method's candidates open), invisible. It lies
 /// over the scroll view, not in it: the platforms scroll a focused field
 /// into view, which the editor does itself for its caret.
+/// While the text scrolls it stays where it is ([`Scrolling`]).
+///
+/// [`Scrolling`]: crate::sink_place::Scrolling
 fn sink(rv: Rv) -> impl IntoElement {
     let at = {
+        let held_rv = rv.clone();
+        let held = move || {
+            let key = (
+                held_rv.sel_rev.get(),
+                held_rv.layout_rev.get(),
+                held_rv.viewport.get(),
+            );
+            held_rv.composition.with(Option::is_none).then_some(key)
+        };
+        let scrolling = rv.scrolling.clone();
         let rv = rv.clone();
-        computed(move || {
+        scrolling.hold(held, move || {
             rv.sel_rev.get();
             rv.layout_rev.get();
             let anchor = sink_anchor(&rv);
@@ -3566,6 +3652,127 @@ mod tests {
 
     use super::*;
     use crate::rich_editor::extensions::starter;
+
+    /// What a press of [`Late`] does, given whether the block is shown.
+    type Act = Box<dyn FnOnce(Signal<bool>)>;
+
+    thread_local! {
+        /// [`Late`]'s colors, and how often what reads them ran.
+        static LATE: RefCell<Option<Rc<LateColors>>> = const { RefCell::new(None) };
+        static READ: Cell<usize> = const { Cell::new(0) };
+        static PRESSED: RefCell<Option<Act>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn Late() -> impl IntoElement {
+        let shown = signal(true);
+        view()
+            .on_press(move || {
+                if let Some(act) = PRESSED.take() {
+                    act(shown);
+                }
+            })
+            .child(when(
+                move || shown.get(),
+                || {
+                    let late = LateColors::new();
+                    LATE.set(Some(late.clone()));
+                    effect(move || {
+                        late.done.with(|_| READ.set(READ.get() + 1));
+                    });
+                    view()
+                },
+            ))
+    }
+
+    /// Tokens that come when [`Self::come`] is called.
+    #[derive(Clone, Default)]
+    struct Coming(Rc<RefCell<(bool, Option<std::task::Waker>)>>);
+
+    impl Coming {
+        async fn tokens(self) -> Option<Tokens> {
+            std::future::poll_fn(|cx| {
+                let mut state = self.0.borrow_mut();
+                state.1 = Some(cx.waker().clone());
+                if state.0 {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+            Some(Tokens::new())
+        }
+
+        fn come(&self) {
+            let mut state = self.0.borrow_mut();
+            state.0 = true;
+            if let Some(waker) = state.1.take() {
+                waker.wake();
+            }
+        }
+
+        /// Whether a task still waits for them.
+        fn awaited(&self) -> bool {
+            Rc::strong_count(&self.0) > 1
+        }
+    }
+
+    /// Typing in long code asks for its colors at each change: those of the
+    /// code before are waited for no more, and make nothing run again.
+    #[test]
+    fn colors_of_code_that_changed_are_waited_for_no_more() {
+        let mut core = nsh_core::Core::new(
+            nsh_core::ApproxTextEngine,
+            nsh_core::Size::new(px(100.0), px(100.0)),
+        );
+        core.mount_root(&nsh_core::element::Root::of::<Late>());
+        let batch = core.commit().expect("the first batch");
+        let button = batch.items.iter().find_map(|item| match item {
+            nsh_core::MountItem::Events { id, .. } => Some(*id),
+            _ => None,
+        });
+        let button = button.expect("the button");
+        type Core = nsh_core::Core<nsh_core::ApproxTextEngine>;
+        let press = |core: &mut Core, act: Act| {
+            PRESSED.set(Some(act));
+            core.component_event(button, EventKind::Press, &EventPayload::None);
+            core.run_component_tasks();
+            core.commit();
+        };
+        let code = |code: &str| CodeIn {
+            language: "rust".into(),
+            code: code.into(),
+        };
+        let late = LATE.take().expect("the block is made");
+        let ask = |core: &mut Core, text: &str| {
+            let (coming, late, code) = (Coming::default(), late.clone(), code(text));
+            let tokens = coming.clone().tokens();
+            press(core, Box::new(move |_| late.ask(code, tokens)));
+            coming
+        };
+        let run = |core: &mut Core| {
+            core.run_component_tasks();
+            core.commit();
+            READ.get()
+        };
+        let before = run(&mut core);
+        let typed = ["a", "ab", "abc"].map(|text| ask(&mut core, text));
+        assert_eq!(typed.each_ref().map(Coming::awaited), [false, false, true]);
+        assert!(late.is_asked("rust", "abc"));
+        for coming in &typed[..2] {
+            coming.come();
+        }
+        assert_eq!(run(&mut core), before);
+        typed[2].come();
+        assert_eq!(run(&mut core), before + 1);
+        assert!(!late.is_asked("rust", "abc"));
+        // Nor once the block is gone.
+        let coming = ask(&mut core, "abcd");
+        assert!(coming.awaited());
+        press(&mut core, Box::new(|shown| shown.set(false)));
+        assert!(!coming.awaited());
+    }
 
     #[test]
     fn a_shared_block_boundary_uses_the_side_of_the_scroll_target() {

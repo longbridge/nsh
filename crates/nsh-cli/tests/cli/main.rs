@@ -4,6 +4,8 @@ mod check;
 #[cfg(unix)]
 mod check_json;
 #[cfg(unix)]
+mod git_hook;
+#[cfg(unix)]
 mod nshm;
 #[cfg(unix)]
 mod open_files;

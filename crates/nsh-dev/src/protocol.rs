@@ -1287,6 +1287,11 @@ pub enum SceneQuery {
         /// The view.
         id: u32,
     },
+    /// Whether a gesture on this scroll view settles on a page or a snap point.
+    ScrollSnaps {
+        /// The scroll view.
+        id: u32,
+    },
     /// The views inside scroll view `id` that take a finger's drag
     /// themselves (responders, pans), where a step's scrolling does not
     /// land.
