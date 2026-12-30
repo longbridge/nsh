@@ -1224,9 +1224,15 @@ fn props_json(p: &ViewProps) -> String {
         s.push_str(",\"continuesText\":true");
     }
     // A shown overlay's place in the Tab order: after this view
-    // (`overlayTab`).
-    if let Some(after) = p.tab_after {
-        let _ = write!(s, ",\"tabAfter\":{after}");
+    // (`overlayTab`), a list with all in it.
+    match p.tab_after {
+        Some(nsh_core::TabAfter::View(id)) => {
+            let _ = write!(s, ",\"tabAfter\":{id}");
+        }
+        Some(nsh_core::TabAfter::List(id)) => {
+            let _ = write!(s, ",\"tabAfter\":{id},\"tabAfterList\":true");
+        }
+        None => {}
     }
     // A list in its parent's viewport: its cells are read in screen order.
     match p.screen_order {
@@ -3054,8 +3060,11 @@ mod tests {
     fn a_shown_overlays_place_in_the_tab_order_reaches_the_player() {
         let mut props = ViewProps::default();
         assert!(!props_json(&props).contains("tabAfter"));
-        props.tab_after = Some(6);
-        assert!(props_json(&props).contains(r#","tabAfter":6"#));
+        props.tab_after = Some(nsh_core::TabAfter::View(6));
+        let json = props_json(&props);
+        assert!(json.contains(r#","tabAfter":6"#) && !json.contains("tabAfterList"));
+        props.tab_after = Some(nsh_core::TabAfter::List(6));
+        assert!(props_json(&props).contains(r#","tabAfter":6,"tabAfterList":true"#));
     }
 
     #[test]
