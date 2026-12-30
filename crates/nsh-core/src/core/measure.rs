@@ -1199,7 +1199,11 @@ impl<M: TextEngine> Core<M> {
     /// items a native header places. A screen's drawn `header` slot (no
     /// native header, as on desktop) is a view in its screen.
     fn own_root_view(&self, key: Key) -> bool {
-        let n = &self.nodes[key as usize];
+        self.is_own_root_view(&self.nodes[key as usize])
+    }
+
+    /// [`Self::own_root_view`] of node `n`.
+    fn is_own_root_view(&self, n: &Node) -> bool {
         match n.kind {
             Kind::Modal | Kind::InputAccessory => true,
             Kind::HeaderItem => {
@@ -1412,30 +1416,35 @@ impl<M: TextEngine> Core<M> {
         if pages.len() <= most {
             pages.resize(most + 1, PageOrigin::default());
         }
+        // Each step hands its node and page origin down to the next.
+        let mut up = (k != NO_KEY).then(|| (&self.nodes[k as usize], pages[k as usize]));
         for &k in walk.iter().rev() {
-            let page = self.page_origin_from_parent(k, &pages);
-            pages[k as usize] = PageOrigin { epoch, ..page };
+            let node = &self.nodes[k as usize];
+            let page = PageOrigin {
+                epoch,
+                ..self.page_origin_in(k, node, up)
+            };
+            pages[k as usize] = page;
+            up = Some((node, page));
         }
-        pages[key as usize]
+        up.map(|(_, page)| page).unwrap_or_default()
     }
 
-    /// `key`'s [`PageOrigin`] from its parent's, which `pages` holds
-    /// for this epoch. The step [`Self::measure`] takes up from `key`:
-    /// a root view of its own (a modal, a view UIKit places) starts the
-    /// page; otherwise its frame origin is added (spans and raw text have
+    /// The [`PageOrigin`] of `key`, node `n`, from its parent and that one's
+    /// (`up`, `None` without a parent). The step [`Self::measure`] takes up
+    /// from `key`: a root view of its own (a modal, a view UIKit places)
+    /// starts the page; otherwise its frame origin is added (spans and raw text have
     /// no view; text attachments are placed in their text block), an
     /// overlay is placed in its root view, and content in a scroll view is
     /// where it shows with this batch ([`Self::content_offset`]).
-    fn page_origin_from_parent(&self, key: Key, pages: &[PageOrigin]) -> PageOrigin {
-        let n = &self.nodes[key as usize];
-        let parent = n.parent;
-        let in_tree = key == self.root || (parent != NO_KEY && pages[parent as usize].in_tree);
+    fn page_origin_in(&self, key: Key, n: &Node, up: Option<(&Node, PageOrigin)>) -> PageOrigin {
+        let in_tree = key == self.root || up.is_some_and(|(_, up)| up.in_tree);
         let own = PageOrigin {
             scale: 1.0,
             in_tree,
             ..PageOrigin::default()
         };
-        if self.own_root_view(key) {
+        if self.is_own_root_view(n) {
             return own;
         }
         let (ox, oy) = if n.layout.is_some() && valid(&n.frame) {
@@ -1443,18 +1452,16 @@ impl<M: TextEngine> Core<M> {
         } else {
             (0.0, 0.0)
         };
-        if n.is_overlay() || parent == NO_KEY {
+        let Some((parent_node, up)) = up.filter(|_| !n.is_overlay()) else {
             return PageOrigin {
                 offset: (ox, oy),
                 ..own
             };
-        }
-        let parent_node = &self.nodes[parent as usize];
+        };
         let (zoom, (sx, sy)) = match parent_node.scroll.as_deref() {
             Some(scroll) => (scroll.zoom, self.content_offset(parent_node, scroll)),
             None => (1.0, (0.0, 0.0)),
         };
-        let up = pages[parent as usize];
         PageOrigin {
             scale: up.scale * zoom,
             offset: (
