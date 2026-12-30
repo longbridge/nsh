@@ -1562,6 +1562,20 @@ impl Mounter {
         self.resizing = Some(Box::new(KeyboardMotion::now(duration)));
     }
 
+    /// Whether a new frame of view `id` moves along with the surface's
+    /// resize. A batch with layout animations of its own says that for each
+    /// frame itself. What is laid out in a scroll view is in place at once:
+    /// a list moves its cells and its offset together, and UIKit would
+    /// animate only the cells.
+    fn follows_resize(&self, id: NodeId) -> bool {
+        self.resizing.is_some()
+            && self.layout_animation.is_none()
+            && !self
+                .slot(id)
+                .and_then(|s| self.slot(s.parent?))
+                .is_some_and(|parent| matches!(parent.native, Native::Scroll(_)))
+    }
+
     pub(crate) fn resized(&mut self, viewport: Size<Points>) {
         self.mounted_viewport = viewport;
         self.follow_background();
@@ -2214,9 +2228,7 @@ impl Mounter {
                 // A shared element's move clips its children, and may scale
                 // them, until it ends; any other frame ends that.
                 let mut update = self.layout_animation.and_then(|a| a.update);
-                // A batch with layout animations of its own says for each
-                // frame whether it moves.
-                let resizing = self.layout_animation.is_none() && self.resizing.is_some();
+                let resizing = self.follows_resize(id);
                 if resizing && let Some(motion) = &self.resizing {
                     // `LayoutCurve::Keyboard` follows the motion it is given,
                     // from its start.
@@ -10945,15 +10957,12 @@ mod tests {
             std::sync::Arc::new(nsh_engine::Access::default()),
             crate::component::Components::default(),
         );
-        let (old, new) = (10, 12);
-        let made = |id| {
+        let (old, new, list, cell) = (10, 12, 14, 16);
+        let made = |id, kind, parent| {
             [
-                MountItem::Create {
-                    id,
-                    kind: ViewKind::View,
-                },
+                MountItem::Create { id, kind },
                 MountItem::Insert {
-                    parent: nsh_core::ROOT_ID,
+                    parent,
                     child: id,
                     before: None,
                 },
@@ -10964,24 +10973,26 @@ mod tests {
             frame: Bounds::new(point(px(x), px(0.0)), size(px(100.0), px(50.0))),
         };
         let x = |mounter: &Mounter, id| mounter.ui_view(id).expect("mounted").frame().origin.x;
-        let mut items = made(old).to_vec();
-        items.push(frame(old, 0.0));
+        let mut items = made(old, ViewKind::View, nsh_core::ROOT_ID).to_vec();
+        items.extend(made(list, ViewKind::Scroll, nsh_core::ROOT_ID));
+        items.extend(made(cell, ViewKind::View, list));
+        items.extend([frame(old, 0.0), frame(list, 0.0), frame(cell, 0.0)]);
         mounter.apply(MountBatch { items });
-        assert!(mounter.resizing.is_none());
+        let before = mounter.follows_resize(old);
 
         // Longer than any busy machine takes to get here.
         mounter.resizes(100.0);
-        let mut items = made(new).to_vec();
+        let mut items = made(new, ViewKind::View, nsh_core::ROOT_ID).to_vec();
         items.extend([frame(old, 300.0), frame(new, 300.0)]);
         mounter.apply(MountBatch { items });
-        let followed = mounter.resizing.is_some();
+        let follows = [old, list, cell].map(|id| mounter.follows_resize(id));
         let during = (x(&mounter, old), x(&mounter, new));
 
         mounter.resizes(0.0);
         mounter.apply(MountBatch {
             items: vec![frame(old, 0.0)],
         });
-        let ended = mounter.resizing.is_none();
+        let ended = !mounter.follows_resize(old);
         let after = x(&mounter, old);
 
         // Taken apart before the checks: a `MainThreadBound` dropped off the
@@ -10992,7 +11003,8 @@ mod tests {
             let _ = bound.into_inner(mtm);
         }
 
-        assert!(followed, "a batch in the middle does not end it");
+        assert!(!before, "nothing resizes the surface yet");
+        assert_eq!(follows, [true, true, false], "a list's cells do not");
         assert_eq!(during, (300.0, 300.0));
         assert!(ended, "the first batch after its time does");
         assert_eq!(after, 0.0);
