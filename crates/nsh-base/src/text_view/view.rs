@@ -1620,29 +1620,18 @@ impl Cx {
                     .chrome(text(marker))
                     .map(|marker| {
                         if holds_line {
-                            marker.flex_shrink_0()
+                            marker.self_end()
                         } else {
-                            marker.absolute().top(px(0.0)).end(relative(1.0))
+                            marker.absolute().top(px(0.0))
                         }
                     })
+                    .end(relative(1.0))
                     .w(px(marker_box))
                     .pe(px(MARKER_GAP))
                     .text_end()
                     .pointer_events(PointerEvents::None)
                     .text_color(move || theme().muted_foreground);
-                let marker = self.part(marker, Part::ListMarker);
-                if holds_line {
-                    // Without a width, its end where the content starts: the
-                    // marker reaches into the indent as the others do.
-                    view()
-                        .flex_row()
-                        .w(px(0.0))
-                        .justify_end()
-                        .child(marker)
-                        .into_element()
-                } else {
-                    marker.into_element()
-                }
+                self.part(marker, Part::ListMarker).into_element()
             }
         };
         let task = item.checked.is_some();
