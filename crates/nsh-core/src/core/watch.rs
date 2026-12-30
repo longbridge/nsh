@@ -286,11 +286,19 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Notes that a node of no parent came into `parent`: what an order
-    /// watch knows to be out of the tree may be back.
+    /// Notes that `child`, of no parent, came into `parent`: what an order
+    /// watch knows to be out of the tree may be back. A group that left
+    /// whole comes with what holds it, or is taken out of that first
+    /// ([`Self::note_departure`]).
     #[inline]
-    pub(super) fn note_arrival(&mut self, parent: Key) {
-        if self.components.placement_counts.away.get() > 0 {
+    pub(super) fn note_arrival(&mut self, parent: Key, child: Key) {
+        let counts = &self.components.placement_counts;
+        if counts.whole.get() > 0
+            && (counts.stale.get() || counts.is_top(self.nodes[child as usize].id))
+        {
+            counts.stale.set(true);
+            self.note_relinked(parent);
+        } else if counts.apart.get() > 0 {
             self.note_relinked(parent);
         }
     }
@@ -394,6 +402,9 @@ impl<M: TextEngine> Core<M> {
             watches.borrow_mut().place_order(id, away, container);
             if placement && let Some(key) = container.and_then(|id| self.key(id).ok()) {
                 self.nodes[key as usize].positional |= Positional::PLACEMENT;
+                if away {
+                    self.is_back(key);
+                }
             }
             let mut order: Vec<usize> = (0..nodes.len()).collect();
             // Stable: what is not in the tree keeps its place among itself.
@@ -432,8 +443,9 @@ impl<M: TextEngine> Core<M> {
     /// elements' placement, of the parents nodes left or came to. One
     /// released since is skipped: as it went, the parent it left was noted.
     /// Elements that leave with what holds them all (a page with its groups,
-    /// a popup's items) are not noticed, nor is their return, so a page or a
-    /// panel that comes and goes costs its groups nothing. Nothing in them
+    /// a popup's items) are not noticed, nor is their return, unless the watch
+    /// looked meanwhile. So a page or a panel that comes and goes costs its
+    /// groups nothing. Nothing in them
     /// has changed by then: their order is the same, and the core blurs a
     /// focus among them (`blur_detached_focus`). The watch looks again when
     /// one of them is asked for ([`Self::note_reached`]).
@@ -463,6 +475,17 @@ impl<M: TextEngine> Core<M> {
                 key = self.nodes[key as usize].parent;
             }
         }
+        // What moved out of the tree may have taken a group from what held
+        // it: where each is now is found again.
+        let counts = &watches.counts;
+        let stirred = counts.whole.get() > 0
+            && (counts.stale.replace(false)
+                || parents
+                    .iter()
+                    .any(|&id| self.key(id).is_ok_and(|key| !self.in_tree(key))));
+        if stirred {
+            counts.tops.borrow_mut().clear();
+        }
         for order in orders {
             if order.dirty.get() {
                 continue;
@@ -471,11 +494,27 @@ impl<M: TextEngine> Core<M> {
                 || order
                     .container
                     .and_then(|id| self.key(id).ok())
-                    .is_none_or(|key| above.contains(&key) || order.away && self.in_tree(key));
+                    .is_none_or(|key| {
+                        above.contains(&key) || stirred && order.away && self.is_back(key)
+                    });
             if reached {
                 watches.dirty_order(order);
             }
         }
+    }
+
+    /// Whether the container `key` of a group that left whole is in the
+    /// tree; if not, what holds it is noted (`PlacementCounts::tops`).
+    fn is_back(&self, mut key: Key) -> bool {
+        while self.nodes[key as usize].parent != NO_KEY {
+            key = self.nodes[key as usize].parent;
+        }
+        if key == self.root {
+            return true;
+        }
+        let top = self.nodes[key as usize].id;
+        self.components.placement_counts.add_top(top);
+        false
     }
 
     /// The nearest common ancestor of `nodes`, none of which is in the tree:

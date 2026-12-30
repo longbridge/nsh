@@ -39,7 +39,10 @@
 //! Such a watch costs a walk up its element's ancestors at the end of each
 //! commit round.
 
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use crate::{
     Measurement, NodeId,
@@ -135,13 +138,48 @@ pub(crate) struct DirectionWatch {
 #[derive(Default)]
 pub(crate) struct PlacementCounts {
     pub(crate) watches: Cell<usize>,
-    /// Those with an element away: it may return even on a first insertion.
-    pub(crate) away: Cell<usize>,
+    /// Those with an element away that share no container: it may return even
+    /// on a first insertion.
+    pub(crate) apart: Cell<usize>,
+    /// Those whose elements are all away with their container.
+    pub(crate) whole: Cell<usize>,
+    /// The nodes with no parent that hold those containers, each once: a
+    /// container is back only once one of these is put somewhere, or a node
+    /// is taken out of one.
+    pub(crate) tops: RefCell<Vec<NodeId>>,
+    /// Whether one of `tops` was put somewhere or released since they were
+    /// found.
+    pub(crate) stale: Cell<bool>,
 }
 
 impl PlacementCounts {
     fn change(count: &Cell<usize>, before: bool, after: bool) {
         count.set(count.get() + usize::from(after) - usize::from(before));
+    }
+
+    /// Counts an order that was away or not, with a container or not, as
+    /// what it is now.
+    fn place(&self, before: (bool, bool), after: (bool, bool)) {
+        let apart = |(away, contained): (bool, bool)| away && !contained;
+        let whole = |(away, contained): (bool, bool)| away && contained;
+        Self::change(&self.apart, apart(before), apart(after));
+        Self::change(&self.whole, whole(before), whole(after));
+        if whole(before) && self.whole.get() == 0 {
+            self.tops.borrow_mut().clear();
+            self.stale.set(false);
+        }
+    }
+
+    /// Whether `node`, which has no parent, holds a group that is away.
+    pub(crate) fn is_top(&self, node: NodeId) -> bool {
+        self.whole.get() > 0 && self.tops.borrow().contains(&node)
+    }
+
+    pub(crate) fn add_top(&self, node: NodeId) {
+        let mut tops = self.tops.borrow_mut();
+        if !tops.contains(&node) {
+            tops.push(node);
+        }
     }
 }
 
@@ -224,7 +262,8 @@ impl Watches {
     pub(crate) fn remove_order(&mut self, id: u32) -> Option<Order> {
         let i = self.order_at(id)?;
         let order = self.orders.remove(i);
-        PlacementCounts::change(&self.counts.away, order.away, false);
+        self.counts
+            .place((order.away, order.container.is_some()), (false, false));
         PlacementCounts::change(&self.counts.watches, order.placement, false);
         if order.placement
             && let Some(container) = order.container
@@ -256,7 +295,10 @@ impl Watches {
             return;
         };
         let order = &mut self.orders[i];
-        PlacementCounts::change(&self.counts.away, order.away, away);
+        self.counts.place(
+            (order.away, order.container.is_some()),
+            (away, container.is_some()),
+        );
         order.away = away;
         let before = std::mem::replace(&mut order.container, container);
         if order.placement && before != container {

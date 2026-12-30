@@ -325,7 +325,7 @@ impl<M: TextEngine> Core<M> {
         self.selected_texts_changed(parent);
         self.nodes[parent as usize].children[pos] = new_key;
         self.nodes[new_key as usize].parent = parent;
-        self.note_arrival(parent);
+        self.note_arrival(parent, new_key);
         // The placeholder's key is freed below: what the parent settled of
         // its children's positions names the row now.
         self.child_replaced_in_place(parent, old_key, new_key);
@@ -565,7 +565,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.nodes[child as usize].parent = parent;
         if from == NO_KEY {
-            self.note_arrival(parent);
+            self.note_arrival(parent, child);
         }
         self.group_readers_linked(child, true);
         if child_kind == Kind::Overlay {
@@ -1289,6 +1289,9 @@ impl<M: TextEngine> Core<M> {
                 .watches
                 .borrow()
                 .dirty_contained(id);
+        }
+        if self.components.placement_counts.is_top(id) {
+            self.components.placement_counts.stale.set(true);
         }
         // Children are released by their own ops (the whole subtree became
         // unreachable in JS); orphan them so they never point at a dead key.
