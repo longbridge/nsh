@@ -3443,8 +3443,12 @@ fn rem(points: f32) -> Rems {
 }
 
 /// `points` at the default base font size as they are at the theme's, for
-/// what is worked out in points (reading it subscribes).
+/// what is worked out in points (reading it subscribes). A terminal takes
+/// no base font size.
 fn scaled(points: f32) -> f32 {
+    if is_terminal() {
+        return points;
+    }
     points * (theme().font_size / REM_SIZE)
 }
 

@@ -3225,6 +3225,17 @@ pub enum StyleDecl {
     CurrentColor(StyleKey),
 }
 
+impl PropertyValue {
+    /// Whether the value is `currentColor` or writes it inside.
+    pub(crate) fn reads_current_color(&self) -> bool {
+        match self {
+            PropertyValue::CurrentColor | PropertyValue::Deferred(..) => true,
+            PropertyValue::Rem(_, value) => value.reads_current_color(),
+            _ => false,
+        }
+    }
+}
+
 impl StyleDecl {
     /// [`StyleDecl::apply`] at a base font size `rem_scale` times the
     /// default: lengths in `rem` are that many times as long.
@@ -3469,7 +3480,7 @@ impl StylePatch {
         self.decls.iter().any(|d| match d {
             StyleDecl::CurrentColor(k) => !set(*k),
             // `currentColor` written out, or inside a value.
-            StyleDecl::Set(_, PropertyValue::CurrentColor | PropertyValue::Deferred(..)) => true,
+            StyleDecl::Set(_, value) => value.reads_current_color(),
             _ => false,
         })
     }
@@ -4108,9 +4119,7 @@ impl StyleKey {
     pub(crate) fn parse_kept(self, value: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
         let parsed = self.parse_value(value)?;
         Ok(match value {
-            StyleValue::Str(s)
-                if css::mentions_rem(s) && !matches!(parsed, PropertyValue::Deferred(..)) =>
-            {
+            StyleValue::Str(s) if css::mentions_rem(s) => {
                 PropertyValue::Rem(s.into(), Box::new(parsed))
             }
             _ => parsed,
@@ -4119,7 +4128,7 @@ impl StyleKey {
 
     /// [`PropertyValue::Rem`]'s `text` at the base font size `rem`.
     pub(crate) fn parse_at(self, text: &str, rem: Points) -> Result<PropertyValue, StyleError> {
-        self.parse_inner(StyleValue::Str(&crate::tailwind::rem_lengths(text, rem.0)))
+        self.parse_value(StyleValue::Str(&crate::tailwind::rem_lengths(text, rem.0)))
     }
 
     /// `n` as this property's value, as a number in a TSX style is

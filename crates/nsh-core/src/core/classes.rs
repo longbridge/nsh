@@ -1683,7 +1683,7 @@ impl<M: TextEngine> Core<M> {
             })
             .collect();
         for key in keys {
-            self.restyle(key);
+            self.restyle_painted(key);
         }
         for (key, part) in parts {
             self.part_changed(key, part);

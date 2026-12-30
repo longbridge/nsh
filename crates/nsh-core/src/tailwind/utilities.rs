@@ -404,6 +404,11 @@ impl Decl {
                 PropertyValue::Deferred(..) | PropertyValue::CurrentColor,
             )) => deps::CURRENT_COLOR,
             Decl::Ch(..) => deps::CH,
+            Decl::Style(StyleDecl::Set(_, PropertyValue::Rem(_, value)))
+                if value.reads_current_color() =>
+            {
+                deps::REM | deps::CURRENT_COLOR
+            }
             Decl::Rem(..) | Decl::Style(StyleDecl::Set(_, PropertyValue::Rem(..))) => deps::REM,
             _ => 0,
         }
@@ -1687,7 +1692,9 @@ pub(crate) fn rem_lengths(value: &str, rem: f32) -> String {
             {
                 at += 1;
             }
-            if value[at..].starts_with("rem")
+            if bytes[at..]
+                .get(..3)
+                .is_some_and(|unit| unit.eq_ignore_ascii_case(b"rem"))
                 && !bytes.get(at + 3).is_some_and(u8::is_ascii_alphabetic)
                 && let Some(n) = css::number(&value[start..at])
             {

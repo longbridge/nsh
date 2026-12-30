@@ -2,11 +2,11 @@
 //! `rem`. Text at the default size and lengths in `rem` follow it, lengths
 //! in points do not, as `Theme::font_size` does in GPUI Kit.
 
-use super::*;
+use super::{views::root_host, *};
 use crate::{
     element::{Root, Tokens, rems},
     geometry::px,
-    prelude::{IntoElement, ParentElement, Styled, component, text, view},
+    prelude::*,
 };
 
 /// [`crate::element::tokens::sample`] at the base font size `size`.
@@ -135,6 +135,65 @@ fn rust_styles_in_rem_follow_and_those_in_points_stay() {
     c.set_tokens(sized(16.0));
     c.commit().unwrap();
     assert!(has(&c, (32.0, 24.0)) && fonts(&c, 14.0) && fonts(&c, 13.0));
+}
+
+/// A view with a height in `rem` and bound paint, which a press changes.
+#[component]
+fn Painted() -> impl IntoElement {
+    let on = signal(false);
+    view()
+        .on_press(move |_: &()| on.set(true))
+        .w(px(40.0))
+        .h(rems(1.0))
+        .bg(move || rgb(if on.get() { 0xff0000 } else { 0x0000ff }))
+        .opacity(move || if on.get() { 0.5 } else { 1.0 })
+        .translate_x(move || px(if on.get() { 6.0 } else { 2.0 }))
+}
+
+#[test]
+fn what_a_binding_painted_stays_when_the_size_changes() {
+    let mut c = core();
+    c.mount_root(&Root::of::<Painted>());
+    let host = root_host(&c.commit().unwrap());
+    let paint = |c: &Core<FakeEngine>| {
+        let view = &c.nodes[c.key(host).unwrap() as usize].view_style;
+        (view.background_color, view.opacity, view.transform)
+    };
+    let before = paint(&c);
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    c.commit().unwrap();
+    let painted = paint(&c);
+    assert_eq!((painted.0, painted.1), (Color(0xff00_00ff), 0.5));
+    assert_ne!(painted.2, before.2);
+    for size in [20.0, 16.0] {
+        c.set_tokens(sized(size));
+        c.commit().unwrap();
+        assert_eq!(size_of(&c, host), (40.0, size));
+        assert_eq!(paint(&c), painted, "at {size}");
+    }
+}
+
+#[test]
+fn inline_rem_follows_beside_a_current_color_and_in_capitals() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    views(&mut c, &[(2, ROOT_ID, ""), (3, ROOT_ID, "")]);
+    let rem = Str("0 1rem 2rem currentColor");
+    let points = Str("0 20px 40px currentColor");
+    apply(
+        &mut c,
+        vec![
+            style_op(2, &[("width", Str("2REM")), ("boxShadow", rem)]),
+            style_op(3, &[("width", Number(40.0)), ("boxShadow", points)]),
+        ],
+    );
+    c.commit().unwrap();
+    assert_eq!(size_of(&c, 2).0, 32.0);
+    c.set_tokens(sized(20.0));
+    c.commit().unwrap();
+    assert_eq!(size_of(&c, 2).0, 40.0);
+    let [a, b] = [2, 3].map(|id| c.nodes[c.key(id).unwrap() as usize].view_style.clone());
+    assert_eq!(a, b);
 }
 
 #[test]

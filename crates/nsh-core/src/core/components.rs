@@ -5434,6 +5434,25 @@ impl<M: TextEngine> Core<M> {
         Some(patch)
     }
 
+    /// [`Core::restyle`] for a node whose classes may be older than what a
+    /// binding painted on it ([`Self::apply_paint_patch`]), which stays.
+    pub(super) fn restyle_painted(&mut self, key: Key) {
+        let node = &self.nodes[key as usize];
+        let id = node.id;
+        let painted = self.components.paint_patched.contains(&id).then(|| {
+            let view = &node.view_style;
+            crate::element::PaintPatch {
+                background_color: Some(view.background_color),
+                opacity: Some(view.opacity),
+                transform: Some(view.transform),
+            }
+        });
+        self.restyle(key);
+        if let Some(patch) = painted {
+            self.apply_paint_patch(key, id, patch);
+        }
+    }
+
     /// Applies `patch` directly to `key`'s `ViewStyle` and marks the minimal
     /// dirty bits without lowering or layout-diffing.
     fn apply_paint_patch(&mut self, key: Key, id: NodeId, patch: crate::element::PaintPatch) {
