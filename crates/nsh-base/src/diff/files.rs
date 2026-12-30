@@ -713,6 +713,29 @@ impl Files {
         Some((self.id(index)?, gap - self.sections[index].header_at))
     }
 
+    /// One change either way (or the same one with `by` zero), skipping
+    /// collapsed files. A hidden starting point no longer anchors navigation.
+    pub(super) fn step_hunk(&self, at: usize, by: isize, count: usize) -> Option<usize> {
+        let hidden = |h| {
+            self.section_of_hunk(h as u32)
+                .filter(|f| self.collapsed.contains(f.file.path.as_str()))
+        };
+        if at >= count || hidden(at).is_some() {
+            return None;
+        }
+        let step = |i: usize| (i as isize + by).rem_euclid(count as isize) as usize;
+        let mut next = step(at);
+        while let Some(f) = hidden(next) {
+            let first = f.file.first_hunk as usize;
+            next = if by < 0 {
+                step(first)
+            } else {
+                step(first + f.file.hunks as usize - 1)
+            };
+        }
+        Some(next)
+    }
+
     /// The path of the collapsed file hunk `index` belongs to.
     pub(crate) fn collapsed_file_of_hunk(&self, index: usize) -> Option<String> {
         let f = self.section_of_hunk(index as u32)?;
@@ -1183,6 +1206,9 @@ rename to e
         assert!(a.collapsed);
         assert_eq!(files.set_collapsed("a.rs", Some(true)), None);
         assert_eq!(files.collapsed_file_of_hunk(1).as_deref(), Some("a.rs"));
+        assert_eq!(files.step_hunk(1, 0, 3), None);
+        assert_eq!(files.step_hunk(2, 1, 3), Some(2));
+        assert_eq!(files.step_hunk(2, -1, 3), Some(2));
         assert_eq!(files.collapsed_file_of_hunk(2), None);
         let rows = files.rows(&joined.old, &joined.new, Layout::Unified, false);
         assert_eq!(&rows[..2], &[Row::File { file: 0 }, Row::File { file: 1 }]);
