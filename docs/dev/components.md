@@ -1454,7 +1454,9 @@ changes no state otherwise. `TimeField`'s `renderSegment` likewise gets a
 `TimeField` (`time_field.rs`) is `gpui-base`'s `SegmentEditor` over one
 transparent native text field, as `OtpInput`'s (its `diff` / `echoed`): what the field gains or loses goes to the
 selected segment, then the field holds the time again; a value the app sets is shown unless it is the user's change
-coming back.
+coming back. An edit the app refuses goes once it answered (`settle`): at once after a step or AM / PM, as in a
+`NumberInput`, and when the field is left or disabled after typing. A `DatePicker`'s time is a draft of its own, which
+the field keeps showing.
 
 `Sheet` wraps its two overlays in a dialog's modal root (`nsh_base::dialog()`, named by `accessibilityLabel`) with no
 platform animation, closing or swipe of its own, reaching under Android's status bar as the root view does, on every
