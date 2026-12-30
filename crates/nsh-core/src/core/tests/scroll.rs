@@ -2829,6 +2829,30 @@ fn a_resize_does_not_anchor_virtual_spacers_or_offscreen_rows() {
     );
 }
 
+#[test]
+fn a_scroll_view_keeps_its_place_when_the_modal_resizes() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    add(&mut c, 3, Tag::Modal, ROOT_ID, &[]);
+    add(&mut c, 2, Tag::Scroll, 3, &[("flex", Number(1.0))]);
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        2,
+        &[("width", Str("100%")), ("aspectRatio", Number(1.0))],
+    );
+    apply(&mut c, child_view(5, 2, 150.0, &[]));
+    c.set_root_size(3, size_pt(100.0, 100.0), Default::default());
+    c.commit().unwrap();
+    c.set_scroll_offset(2, point(px(0.0), px(100.0)), 0);
+
+    c.set_root_size(3, size_pt(140.0, 100.0), Default::default());
+    assert_eq!(scrolled_from(&c.commit().unwrap(), 100.0), 140.0);
+    c.set_root_size(3, size_pt(140.0, 300.0), Default::default());
+    assert_eq!(scrolled_from(&c.commit().unwrap(), 140.0), 0.0);
+}
+
 /// Text above the viewport wrapping onto more lines moves what shows: the
 /// scroll view keeps it in place through the drag and the commit after it.
 #[test]

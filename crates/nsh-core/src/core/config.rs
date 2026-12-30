@@ -389,6 +389,7 @@ impl<M: TextEngine> Core<M> {
         {
             root.reported = Some(size);
             root.insets = insets;
+            self.resize_settling = true;
             self.needs_layout = true;
         }
     }
