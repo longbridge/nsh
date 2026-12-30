@@ -441,7 +441,8 @@ reports `onRowPress`; a press elsewhere in the cell selects as usual. Such a vie
 pressed styles.
 
 `fontFamily` and `fontSize` (default `14`) set the font of the cells, which the table also measures texts in to fit
-columns.
+columns. Where a column's `cellClass`, `positiveClass`, `negativeClass` or the `cellClasses` change how the text looks
+(`tabular-nums`, `font-bold`), it is measured that way; `fitPadding` makes room for the paddings of those classes.
 
 ## The ref
 
