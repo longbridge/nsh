@@ -511,11 +511,6 @@ pub(crate) struct Grant {
     within: Vec<(PathBuf, PathBuf)>,
     /// A write creates its root when it does not exist yet.
     write: bool,
-    /// Its root is opened to look names up in, never to list: the folder
-    /// of a file the user pasted or dropped, which the platform may keep
-    /// from the app (on macOS, a screenshot's floating thumbnail is written
-    /// to a folder no app may list, and the drag grants the file alone).
-    search: bool,
     name: String,
     /// The path as the call gave it (an error's `path`).
     path: String,
@@ -812,7 +807,6 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
                 return Ok(Grant {
                     within: vec![(folder, name.clone())],
                     write,
-                    search: true,
                     name: name.display().to_string(),
                     path: path.to_owned(),
                 });
@@ -820,9 +814,7 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
         }
     }
     // A file the user pasted or dropped: read at its exact path, still
-    // within the host's grant when the host narrows the app's. Before the
-    // declared roots: a root that holds it would open every folder on the
-    // way for reading, and the user granted the file, not its folders.
+    // within the host's grant when the host narrows the app's.
     #[cfg(not(target_arch = "wasm32"))]
     if !write && available {
         let data = sys.data_dir.clone().unwrap_or_default();
@@ -842,7 +834,6 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
                 return Ok(Grant {
                     within: vec![(folder, name.clone())],
                     write,
-                    search: true,
                     name: name.display().to_string(),
                     path: path.to_owned(),
                 });
@@ -880,7 +871,6 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
                 return Ok(Grant {
                     within: vec![(folder, relative)],
                     write,
-                    search: false,
                     name,
                     path: path.to_owned(),
                 });
@@ -951,7 +941,6 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
             return Ok(Grant {
                 within,
                 write,
-                search: false,
                 name,
                 path: path.to_owned(),
             });
@@ -1361,19 +1350,14 @@ impl Grant {
     ) -> std::io::Result<(cap_std::fs::Dir, PathBuf)> {
         let mut failed = None;
         for (root, relative) in &self.within {
-            let opened = if self.search {
-                confined::open_folder(root)
-            } else {
-                confined::open_root(root)
-            };
-            match opened {
+            match confined::open_root(root) {
                 Ok(dir) => {
                     let relative = if follow_dangling {
                         through_links(root, relative, follow)
                     } else {
                         through_links_without_dangling(root, relative, follow)
                     }?;
-                    return Ok((dir, relative));
+                    return Ok(confined::enter(dir, relative));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
@@ -1877,13 +1861,16 @@ impl VirtualGrant {
 /// Opening granted roots and the files in them.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod confined {
-    use std::{io, path::Path};
+    use std::{
+        io,
+        path::{Path, PathBuf},
+    };
 
     use cap_std::fs::{Dir, File, Metadata, OpenOptions};
 
-    /// How a root's ancestors are opened: for search only where the OS has
-    /// such a mode (`O_PATH` on Linux and Android, `O_SEARCH` on Apple's),
-    /// else for reading.
+    /// How a folder is opened to look names up in: for search only where the
+    /// OS has such a mode (`O_PATH` on Linux and Android, `O_SEARCH` on
+    /// Apple's), else for reading.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const SEARCH: libc::c_int = libc::O_PATH;
     #[cfg(target_vendor = "apple")]
@@ -1894,58 +1881,67 @@ pub(crate) mod confined {
     ))]
     const SEARCH: libc::c_int = libc::O_RDONLY;
 
-    /// Opens a canonical root. On Unix every component is opened with
-    /// `O_NOFOLLOW` from `/`, so a symlink swapped in after the grant check
-    /// cannot redirect the root.
+    /// Opens a canonical root to look names up in. On Unix every component is
+    /// opened with `O_NOFOLLOW` from `/`, so a symlink swapped in after the
+    /// grant check cannot redirect the root, and for search only: the
+    /// platform may let an app open files under a folder it may not list
+    /// (`/` and most of what is above the app's own folders on a phone, the
+    /// folder of a screenshot's floating thumbnail on macOS). Listing the
+    /// root opens it for reading then.
     #[cfg(unix)]
     pub(crate) fn open_root(path: &Path) -> io::Result<Dir> {
-        open_root_as(path, false)
-    }
+        use std::{os::fd::AsRawFd, path::Component};
 
-    /// Opens a canonical folder as [`open_root`] does, but only to look
-    /// names up in (search, `O_SEARCH` on Apple's), never to list it: the
-    /// folder of one granted file, which the platform may let the app open
-    /// files in but not read (macOS's `com.apple.macl`).
-    #[cfg(unix)]
-    pub(crate) fn open_folder(path: &Path) -> io::Result<Dir> {
-        open_root_as(path, true)
-    }
-
-    #[cfg(unix)]
-    fn open_root_as(path: &Path, search_only: bool) -> io::Result<Dir> {
-        use std::{
-            ffi::CString,
-            os::{fd::AsRawFd, unix::ffi::OsStrExt},
-            path::Component,
-        };
-
-        let mut parts = path.components().peekable();
+        let mut parts = path.components();
         if parts.next() != Some(Component::RootDir) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        // A sandbox may permit traversing / without permitting its contents to be listed.
-        let mut current = open_dir_at(libc::AT_FDCWD, c"/", search_only || parts.peek().is_some())?;
-        while let Some(part) = parts.next() {
+        let mut current = open_dir_at(libc::AT_FDCWD, c"/")?;
+        for part in parts {
             let Component::Normal(name) = part else {
                 return Err(io::ErrorKind::InvalidInput.into());
             };
-            let name = CString::new(name.as_bytes())
-                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-            current = open_dir_at(
-                current.as_raw_fd(),
-                &name,
-                search_only || parts.peek().is_some(),
-            )?;
+            current = open_dir_at(current.as_raw_fd(), &c_name(name)?)?;
         }
         Ok(Dir::from_std_file(current))
     }
 
+    /// The folder below `dir` that holds `path`'s last component, opened as
+    /// the root is, and the rest of `path` in it: without an `O_PATH`, cap-std
+    /// opens the folders it goes through for reading. It takes over at one
+    /// that does not open (a missing folder, a link).
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn enter(mut dir: Dir, path: PathBuf) -> (Dir, PathBuf) {
+        use std::{os::fd::AsRawFd, path::Component};
+
+        let mut rest = path.as_path();
+        let mut parts = path.components();
+        while let Some(Component::Normal(name)) = parts.next()
+            && !parts.as_path().as_os_str().is_empty()
+            && let Ok(next) = c_name(name).and_then(|name| open_dir_at(dir.as_raw_fd(), &name))
+        {
+            dir = Dir::from_std_file(next);
+            rest = parts.as_path();
+        }
+        let rest = rest.to_path_buf();
+        (dir, rest)
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    pub(crate) fn enter(dir: Dir, path: PathBuf) -> (Dir, PathBuf) {
+        (dir, path)
+    }
+
     #[cfg(unix)]
-    fn open_dir_at(
-        parent: std::os::fd::RawFd,
-        name: &std::ffi::CStr,
-        through: bool,
-    ) -> io::Result<std::fs::File> {
+    fn c_name(name: &std::ffi::OsStr) -> io::Result<std::ffi::CString> {
+        use std::os::unix::ffi::OsStrExt;
+
+        std::ffi::CString::new(name.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput.into())
+    }
+
+    /// Opens folder `name` in `parent` to look names up in.
+    #[cfg(unix)]
+    fn open_dir_at(parent: std::os::fd::RawFd, name: &std::ffi::CStr) -> io::Result<std::fs::File> {
         use std::os::fd::FromRawFd;
 
         let open = |access| {
@@ -1959,8 +1955,8 @@ pub(crate) mod confined {
                 )
             }
         };
-        let mut fd = open(if through { SEARCH } else { libc::O_RDONLY });
-        if fd < 0 && through && SEARCH != libc::O_RDONLY {
+        let mut fd = open(SEARCH);
+        if fd < 0 && SEARCH != libc::O_RDONLY {
             // Some older kernels do not support the search-only mode.
             fd = open(libc::O_RDONLY);
         }
@@ -1977,13 +1973,6 @@ pub(crate) mod confined {
     #[cfg(not(unix))]
     pub(crate) fn open_root(path: &Path) -> io::Result<Dir> {
         Dir::open_ambient_dir(path, cap_std::ambient_authority())
-    }
-
-    /// [`open_root`]: other platforms have no folder that opens its files
-    /// but not its listing.
-    #[cfg(not(unix))]
-    pub(crate) fn open_folder(path: &Path) -> io::Result<Dir> {
-        open_root(path)
     }
 
     /// Opens a regular file to read or to write (created when missing). On
@@ -2485,16 +2474,16 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
-    /// A pasted or dropped file in a folder the app may search but not list
-    /// (mode `--x` here; on macOS, the folder of a screenshot's floating
-    /// thumbnail, whose `com.apple.macl` lets no app list it) is read: its
-    /// folder is opened for search only. A declared root that also holds
-    /// the file does not take over: it would open each folder on the way
-    /// for reading where the platform has no `O_PATH` (macOS).
+    /// A file in a folder the app may search but not list (mode `--x` here;
+    /// `/` and most of what is above the app's own folders on a phone; on
+    /// macOS, the folder of a screenshot's floating thumbnail, whose
+    /// `com.apple.macl` lets no app list it) is read when the user pasted or
+    /// dropped it, in a declared root that is that folder, and in one above
+    /// it. The folder is still not listed.
     #[cfg(unix)]
     #[test]
-    fn a_pasted_file_in_an_unlistable_folder_is_read() {
-        use std::{os::unix::fs::PermissionsExt, sync::Arc};
+    fn a_file_in_an_unlistable_folder_is_read() {
+        use std::{io::ErrorKind, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
 
         use crate::{
             access::{Access, Capabilities, TrustedPaths},
@@ -2510,14 +2499,13 @@ mod tests {
         let shot = base.join("shot");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&shot).unwrap();
-        std::fs::write(shot.join("Screenshot.png"), "picture").unwrap();
-        std::fs::set_permissions(&shot, std::fs::Permissions::from_mode(0o111)).unwrap();
         let file = shot.join("Screenshot.png");
-        let file = file.to_str().unwrap();
-        let app = |roots: Vec<String>| {
+        std::fs::write(&file, "picture").unwrap();
+        std::fs::set_permissions(&shot, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let app = |root: &Path| {
             let mut declared = Capabilities::default();
-            declared.fs.read = roots;
-            let app = System::new(
+            declared.fs.read = vec![root.to_str().unwrap().into()];
+            System::new(
                 Arc::new(Access {
                     declared,
                     granted: None,
@@ -2525,25 +2513,25 @@ mod tests {
                 Some(data.clone()),
                 TrustedPaths::default(),
                 Quotas::default(),
-            );
-            super::grant_user_files(&app.locals, &[crate::platform::clipboard::file_url(file)]);
-            app
+            )
         };
-        let read = |app: &System| {
-            let grant = super::grant(app, file, false).unwrap();
-            assert!(grant.search, "the pasted file's own grant");
-            let (dir, relative) = grant.open(true).unwrap();
+        let open = |app: &System, path: &Path| {
+            let grant = super::grant(app, path.to_str().unwrap(), false).unwrap();
+            grant.open(true).unwrap()
+        };
+        let pasted = app(&data);
+        let url = crate::platform::clipboard::file_url(file.to_str().unwrap());
+        super::grant_user_files(&pasted.locals, &[url]);
+        for app in [pasted, app(&shot), app(&base)] {
+            let (dir, relative) = open(&app, &file);
             assert_eq!(dir.metadata(&relative).unwrap().len(), 7);
-            dir.read_to_string(&relative).unwrap()
-        };
-        assert_eq!(read(&app(vec!["${dataDir}".into()])), "picture");
-        assert_eq!(
-            read(&app(vec![
-                "${dataDir}".into(),
-                base.to_str().unwrap().into()
-            ])),
-            "picture"
-        );
+            assert_eq!(dir.read_to_string(&relative).unwrap(), "picture");
+        }
+        for root in [&shot, &base] {
+            let (dir, relative) = open(&app(root), &shot);
+            let listed = dir.read_dir(relative).map(drop);
+            assert_eq!(listed.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        }
         std::fs::set_permissions(&shot, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(&base).unwrap();
     }

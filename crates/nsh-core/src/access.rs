@@ -564,6 +564,8 @@ impl MediaFiles {
     /// platform allows): the caller opens the path itself.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn open(&self, path: &Path) -> Option<std::io::Result<std::fs::File>> {
+        use crate::runtime::fs::confined;
+
         if self.declared.is_empty() {
             return None;
         }
@@ -593,9 +595,9 @@ impl MediaFiles {
             return Some(Err(refused()));
         };
         Some((|| {
-            let dir = crate::runtime::fs::confined::open_root(canonical)?;
-            let file = crate::runtime::fs::confined::open_file(&dir, &relative, false)?;
-            Ok(file.into_std())
+            let dir = confined::open_root(canonical)?;
+            let (dir, relative) = confined::enter(dir, relative);
+            Ok(confined::open_file(&dir, &relative, false)?.into_std())
         })())
     }
 
