@@ -56,7 +56,7 @@
 //! so is the one a text cut by its line limit shows all of itself in
 //! (`cut_text.rs`).
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 
 use rustc_hash::FxHashMap;
 use taffy::NodeId as LayoutId;
@@ -122,7 +122,18 @@ pub(super) struct PlatformPlaced {
     origin: Point<Points>,
     /// The side of the anchor it went on.
     placement: Placement,
+    /// The room it had for it beside that anchor on an axis where that was
+    /// less than its size (a list taller than the screen beside its trigger),
+    /// [`ANY_ROOM`] on others: laid out in it, and told it, while that anchor
+    /// holds.
+    room: Size<Points>,
 }
+
+/// No less room than an overlay takes.
+const ANY_ROOM: Size<Points> = Size {
+    width: Points(f32::INFINITY),
+    height: Points(f32::INFINITY),
+};
 
 /// The gap between an element and its `tooltip`, and the distance the
 /// tooltip keeps from the safe area's edges.
@@ -172,35 +183,91 @@ pub(super) fn escape_binding(window: NodeId) -> u32 {
 /// No view, where an overlay's anchor has none.
 const NO_ID: NodeId = 0;
 
-/// The views and rows around one anchor view, or itself, that may stick, kept
-/// until [`Core::anchor_paths_epoch`] moves on.
+/// The views and rows around what an overlay is placed against, or itself,
+/// that may stick, and how far they hold it.
 #[derive(Debug)]
-struct AnchorPins {
-    anchor: Key,
-    epoch: u64,
-    may_stick: Vec<Pin>,
+struct Held {
+    /// Those around its anchor, then those around a `Beside` edge view.
+    may_stick: Pins,
+    /// Where the edge view's start in `may_stick`.
+    edges: u32,
+    /// How far they held it when that was last worked out: what a layout goes
+    /// by, whose own sticky ranges come after it ([`Core::place_overlays`]).
+    shift: Point<Points>,
 }
 
-/// What an overlay by an anchor was placed for, besides that anchor and
-/// its config: with these the same, so is its place.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// At least one [`Pin`], mostly just that: only more take a list.
+#[derive(Debug)]
+enum Pins {
+    One(Pin),
+    More(Vec<Pin>),
+}
+
+impl Pins {
+    fn with(self, pin: Pin) -> Self {
+        Self::More(match self {
+            Self::One(first) => vec![first, pin],
+            Self::More(mut pins) => {
+                pins.push(pin);
+                pins
+            }
+        })
+    }
+
+    fn as_slice(&self) -> &[Pin] {
+        match self {
+            Self::One(pin) => std::slice::from_ref(pin),
+            Self::More(pins) => pins,
+        }
+    }
+}
+
+impl Held {
+    /// Those around its anchor, and those around a `Beside` edge view.
+    fn pins(&self) -> (&[Pin], &[Pin]) {
+        self.may_stick.as_slice().split_at(self.edges as usize)
+    }
+}
+
+/// What may hold an overlay's anchor: `None` for most, which have nothing.
+#[derive(Default)]
+struct AnchorHeld(Cell<Option<Box<Held>>>);
+
+impl AnchorHeld {
+    fn with<R>(&self, f: impl FnOnce(Option<&Held>) -> R) -> R {
+        let held = self.0.take();
+        let result = f(held.as_deref());
+        self.0.set(held);
+        result
+    }
+}
+
+impl std::fmt::Debug for AnchorHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.with(|held| held.fmt(f))
+    }
+}
+
+/// What an overlay by an anchor was placed for, besides that anchor, its own
+/// size and its config: with these the same, so is its place.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct PlacedFor {
-    size: Size<Points>,
     area: Bounds<Points>,
-    rtl: bool,
     ratio: f32,
     /// Its own rows around its content ([`Core::rows_beside`]).
     rows: (f32, f32),
+    rtl: bool,
 }
 
-impl Default for AnchorPins {
-    fn default() -> Self {
-        Self {
-            anchor: NO_KEY,
-            epoch: 0,
-            may_stick: Vec::new(),
-        }
-    }
+/// Where an overlay's `cover` view is in it.
+#[derive(Debug)]
+pub(super) struct Covered {
+    /// The view's frame in the overlay.
+    at: Bounds<Points>,
+    /// The overlay's size then.
+    size: Size<Points>,
+    /// The view's frame in its parent then.
+    place: Bounds<Points>,
 }
 
 /// An overlay's own state.
@@ -213,20 +280,16 @@ pub(super) struct OverlayState {
     pub(super) drag_shown: bool,
     /// How it is placed.
     pub(super) config: OverlayConfig,
-    /// The pins around the anchor, and those around a `Beside` edge view.
-    anchor_pins: RefCell<[AnchorPins; 2]>,
     /// The views it was placed against and the [`Core::anchor_paths_epoch`]
-    /// in which none of them had a pin: checked first, as most anchors have none.
-    not_held: Cell<([NodeId; 2], u64)>,
-    /// How far the pins around its anchor held that when last worked out,
-    /// `None` when it had none: what a layout goes by, whose own sticky
-    /// ranges come after it ([`Core::place_overlays`]).
-    last_shift: Cell<Option<Point<Points>>>,
-    /// The area it was last placed in by a held anchor, and its direction then.
-    placed_in: (Bounds<Points>, bool),
-    /// What `placed` is for, while its anchor stays in place and nothing
-    /// else has a say in it.
-    placed_for: Option<PlacedFor>,
+    /// in which `anchor_held` was looked up for them.
+    looked_up: Cell<([NodeId; 2], u64)>,
+    /// What may hold those in place.
+    anchor_held: AnchorHeld,
+    /// What it was last placed for.
+    placed_for: PlacedFor,
+    /// `placed` is its place while `placed_for` and its anchor stay the same:
+    /// nothing else has a say in it.
+    keeps_place: bool,
     /// A layout node the size of the root view, holding the overlay's as
     /// an absolutely placed child: what its insets and percentages are
     /// against.
@@ -236,8 +299,8 @@ pub(super) struct OverlayState {
     /// Its logical ancestors are in the view, whether or not a hint's
     /// `open` state shows it yet.
     pub(super) in_view: bool,
-    /// Where it was placed last, as `onPosition` reported it.
-    pub(super) placed: Option<(Placed, Bounds<Points>)>,
+    /// Where it was placed last, as `onPosition` reported it, and its size.
+    pub(super) placed: Option<(Placed, Size<Points>)>,
     pub(super) native_anchor: Option<crate::overlay::PlacedAnchor>,
     /// The platform shows it beyond its root view
     /// ([`crate::ViewProps::beyond_root`]): it is anchored and placed in the
@@ -246,12 +309,7 @@ pub(super) struct OverlayState {
     /// Where the platform placed it, when it places its root view's
     /// overlays itself ([`Core::set_overlay_placed`]): taken while its
     /// anchor and size are those it was placed for.
-    pub(super) platform_placed: Option<PlatformPlaced>,
-    /// The room the platform that places it had for it beside the anchor
-    /// it was placed against, when that was less than its size (a list
-    /// taller than the screen beside its trigger): laid out in it, and
-    /// told it, while that anchor holds ([`Core::set_overlay_placed`]).
-    pub(super) platform_room: Option<(Bounds<Points>, Size<Points>)>,
+    pub(super) platform_placed: Option<Box<PlatformPlaced>>,
     /// The view it follows in the Tab order while it is shown
     /// ([`crate::ViewProps::tab_after`], [`Core::order_overlays_for_tab`]).
     pub(super) tab_after: Option<NodeId>,
@@ -286,9 +344,8 @@ pub(super) struct OverlayState {
     /// where the pointer came over it, in its root view's coordinates,
     /// what it is placed against ([`Core::resolved_anchor`]).
     pub(super) pointer: Option<Point<Points>>,
-    /// Its `cover` view's frame in it, once that was laid out, with the
-    /// overlay's size and the view's frame in its parent then.
-    pub(super) covered: Option<(Bounds<Points>, Size<Points>, Bounds<Points>)>,
+    /// Where its `cover` view is, once that was laid out.
+    pub(super) covered: Option<Box<Covered>>,
     /// The room `onPosition` last told it (`available`), kept while it is
     /// hidden: an overlay whose max size along its side is still that room
     /// when shown again follows it ([`Core::natural_extent`]).
@@ -304,12 +361,12 @@ pub(super) struct OverlayState {
     /// `Core::overlays` z-order across O(1) swap-removals and slab key reuse.
     pub(super) order: u64,
     /// Slot in [`Core::overlays`] for O(1) swap-removal on release.
-    pub(super) overlay_slot: usize,
+    pub(super) overlay_slot: u32,
     /// Slot in [`Overlays::near`] while `in_view` is true, for O(1) removal.
-    pub(super) near_slot: Option<usize>,
+    pub(super) near_slot: Option<u32>,
     /// Slot in [`Overlays::active_hints`] while this hint is hovered, waiting,
     /// or focused, for O(1) removal.
-    pub(super) active_hint_slot: Option<usize>,
+    pub(super) active_hint_slot: Option<u32>,
     /// Explicit anchor node id registered in [`Overlays::explicit_anchors`].
     pub(super) explicit_anchor: Option<NodeId>,
     /// Explicit trigger node id registered in [`Overlays::explicit_anchors`].
@@ -320,8 +377,10 @@ pub(super) struct OverlayState {
 impl OverlayState {
     /// The views and rows kept as those that may hold its anchor.
     pub(super) fn kept_around_anchor(&self) -> Vec<Key> {
-        let pins = &self.anchor_pins.borrow()[0];
-        pins.may_stick.iter().map(|pin| pin.key).collect()
+        self.anchor_held.with(|held| {
+            let pins = held.map_or(&[][..], |held| held.pins().0);
+            pins.iter().map(|pin| pin.key).collect()
+        })
     }
 }
 
@@ -443,7 +502,7 @@ impl<M: TextEngine> Core<M> {
                 ..Default::default()
             },
         );
-        let overlay_slot = self.overlays.len();
+        let overlay_slot = self.overlays.len() as u32;
         let order = self.overlay_state.next_order;
         self.overlay_state.next_order += 1;
         if let Some(root) = self.nodes[key as usize].root.as_mut() {
@@ -451,11 +510,10 @@ impl<M: TextEngine> Core<M> {
                 drag_preview: false,
                 drag_shown: false,
                 config: OverlayConfig::default(),
-                anchor_pins: Default::default(),
-                not_held: Default::default(),
-                last_shift: Default::default(),
-                placed_in: Default::default(),
-                placed_for: None,
+                looked_up: Default::default(),
+                anchor_held: Default::default(),
+                placed_for: Default::default(),
+                keeps_place: false,
                 wrapper,
                 host: None,
                 in_view: false,
@@ -463,7 +521,6 @@ impl<M: TextEngine> Core<M> {
                 native_anchor: None,
                 beyond_root: false,
                 platform_placed: None,
-                platform_room: None,
                 tab_after: None,
                 trigger: None,
                 pass_secondary_press: false,
@@ -589,13 +646,13 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         let active = state.is_active_hint();
-        let slot = state.active_hint_slot;
+        let slot = state.active_hint_slot.map(|slot| slot as usize);
         match (slot, active) {
             (None, true) => {
                 let i = self.overlay_state.active_hints.len();
                 self.overlay_state.active_hints.push(key);
                 if let Some(state) = self.overlay_mut(key) {
-                    state.active_hint_slot = Some(i);
+                    state.active_hint_slot = Some(i as u32);
                 }
             }
             (Some(i), false) => {
@@ -603,7 +660,7 @@ impl<M: TextEngine> Core<M> {
                 if let Some(&moved) = self.overlay_state.active_hints.get(i)
                     && let Some(ms) = self.overlay_mut(moved)
                 {
-                    ms.active_hint_slot = Some(i);
+                    ms.active_hint_slot = Some(i as u32);
                 }
                 if let Some(state) = self.overlay_mut(key) {
                     state.active_hint_slot = None;
@@ -615,7 +672,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Swaps `key` to the end of [`Core::overlays`] in O(1) when opened.
     fn move_overlay_to_top(&mut self, key: Key) {
-        let Some(slot) = self.overlay(key).map(|s| s.overlay_slot) else {
+        let Some(slot) = self.overlay(key).map(|s| s.overlay_slot as usize) else {
             return;
         };
         let last = self.overlays.len().saturating_sub(1);
@@ -625,10 +682,10 @@ impl<M: TextEngine> Core<M> {
         self.overlays.swap(slot, last);
         let displaced = self.overlays[slot];
         if let Some(s) = self.overlay_mut(displaced) {
-            s.overlay_slot = slot;
+            s.overlay_slot = slot as u32;
         }
         if let Some(s) = self.overlay_mut(key) {
-            s.overlay_slot = last;
+            s.overlay_slot = last as u32;
         }
     }
 
@@ -789,16 +846,16 @@ impl<M: TextEngine> Core<M> {
             self.overlay_state.shown_overlays.retain(|&k| k != key);
             self.dirty_overlay_watch();
         }
-        let slot = state.overlay_slot;
+        let slot = state.overlay_slot as usize;
         if slot < self.overlays.len() && self.overlays[slot] == key {
             self.overlays.swap_remove(slot);
             if let Some(&moved) = self.overlays.get(slot)
                 && let Some(ms) = self.overlay_mut(moved)
             {
-                ms.overlay_slot = slot;
+                ms.overlay_slot = slot as u32;
             }
         }
-        if let Some(near_slot) = state.near_slot {
+        if let Some(near_slot) = state.near_slot.map(|slot| slot as usize) {
             if near_slot < self.overlay_state.near.len()
                 && self.overlay_state.near[near_slot] == key
             {
@@ -806,14 +863,14 @@ impl<M: TextEngine> Core<M> {
                 if let Some(&moved) = self.overlay_state.near.get(near_slot)
                     && let Some(ms) = self.overlay_mut(moved)
                 {
-                    ms.near_slot = Some(near_slot);
+                    ms.near_slot = Some(near_slot as u32);
                 }
             }
             if state.config.hint.is_some() {
                 self.dirty_overlay_hints();
             }
         }
-        if let Some(active_slot) = state.active_hint_slot
+        if let Some(active_slot) = state.active_hint_slot.map(|slot| slot as usize)
             && active_slot < self.overlay_state.active_hints.len()
             && self.overlay_state.active_hints[active_slot] == key
         {
@@ -821,7 +878,7 @@ impl<M: TextEngine> Core<M> {
             if let Some(&moved) = self.overlay_state.active_hints.get(active_slot)
                 && let Some(ms) = self.overlay_mut(moved)
             {
-                ms.active_hint_slot = Some(active_slot);
+                ms.active_hint_slot = Some(active_slot as u32);
             }
         }
         if let Some(id) = state.explicit_anchor {
@@ -1344,7 +1401,6 @@ impl<M: TextEngine> Core<M> {
             state.host = target_id;
             state.placed = None;
             state.platform_placed = None;
-            state.platform_room = None;
             if let Some(host) = target_id {
                 self.ensure_created(key);
                 self.mount.push(MountItem::Insert {
@@ -1376,13 +1432,13 @@ impl<M: TextEngine> Core<M> {
         if in_view_changed {
             let old_slot = self.overlay_mut(key).and_then(|s| {
                 s.in_view = in_view;
-                s.near_slot.take()
+                s.near_slot.take().map(|slot| slot as usize)
             });
             if in_view {
                 let slot = self.overlay_state.near.len();
                 self.overlay_state.near.push(key);
                 if let Some(state) = self.overlay_mut(key) {
-                    state.near_slot = Some(slot);
+                    state.near_slot = Some(slot as u32);
                 }
             } else if let Some(slot) = old_slot
                 && slot < self.overlay_state.near.len()
@@ -1392,7 +1448,7 @@ impl<M: TextEngine> Core<M> {
                 if let Some(&moved) = self.overlay_state.near.get(slot)
                     && let Some(ms) = self.overlay_mut(moved)
                 {
-                    ms.near_slot = Some(slot);
+                    ms.near_slot = Some(slot as u32);
                 }
             }
             if is_hint {
@@ -3010,7 +3066,7 @@ impl<M: TextEngine> Core<M> {
         let Some(state) = self.overlay(key) else {
             return;
         };
-        let (Some(host), Some(anchor), Some((_, bounds))) =
+        let (Some(host), Some(anchor), Some((_, laid))) =
             (state.host, state.native_anchor, state.placed)
         else {
             return;
@@ -3021,44 +3077,28 @@ impl<M: TextEngine> Core<M> {
         ) {
             return;
         }
-        let placed = Some(PlatformPlaced {
-            anchor: anchor.bounds,
-            size: bounds.size,
-            origin,
-            placement,
-        });
         // Less room than its size on an axis: that axis's room, for as
         // long as the anchor holds (it never grows back there: the
         // platform shows a smaller overlay whole).
         let short = |shown: Points, laid: Points| shown.0 < laid.0 - 0.5;
-        let room = match state.platform_room {
-            Some((a, room)) if a == anchor.bounds => Some(room),
-            _ => None,
+        let mut room = (state.platform_placed.as_deref())
+            .filter(|last| last.anchor == anchor.bounds)
+            .map_or(ANY_ROOM, |last| last.room);
+        if short(size.width, laid.width) {
+            room.width = Points(room.width.0.min(size.width.0));
+        }
+        if short(size.height, laid.height) {
+            room.height = Points(room.height.0.min(size.height.0));
+        }
+        let placed = PlatformPlaced {
+            anchor: anchor.bounds,
+            size: laid,
+            origin,
+            placement,
+            room,
         };
-        let room = if short(size.width, bounds.size.width) || short(size.height, bounds.size.height)
-        {
-            let base = room.unwrap_or(Size {
-                width: Points(f32::INFINITY),
-                height: Points(f32::INFINITY),
-            });
-            Some(Size {
-                width: match short(size.width, bounds.size.width) {
-                    true => Points(base.width.0.min(size.width.0)),
-                    false => base.width,
-                },
-                height: match short(size.height, bounds.size.height) {
-                    true => Points(base.height.0.min(size.height.0)),
-                    false => base.height,
-                },
-            })
-        } else {
-            room
-        };
-        let platform_room = room.map(|r| (anchor.bounds, r));
-        let state = self.overlay_mut(key).expect("overlay");
-        if state.platform_placed != placed || state.platform_room != platform_room {
-            state.platform_placed = placed;
-            state.platform_room = platform_room;
+        if state.platform_placed.as_deref() != Some(&placed) {
+            self.overlay_mut(key).expect("overlay").platform_placed = Some(Box::new(placed));
             self.needs_layout = true;
         }
     }
@@ -3104,10 +3144,10 @@ impl<M: TextEngine> Core<M> {
                 // Less beside the anchor the platform placed it against.
                 let state = self.overlay(key)?;
                 let anchor = anchor.or(state.native_anchor.map(|a| a.bounds));
-                Some(match state.platform_room {
-                    Some((at, less)) if Some(at) == anchor => Size {
-                        width: Points(room.width.0.min(less.width.0)),
-                        height: Points(room.height.0.min(less.height.0)),
+                Some(match state.platform_placed.as_deref() {
+                    Some(last) if Some(last.anchor) == anchor => Size {
+                        width: Points(room.width.0.min(last.room.width.0)),
+                        height: Points(room.height.0.min(last.room.height.0)),
                     },
                     _ => room,
                 })
@@ -3185,51 +3225,63 @@ impl<M: TextEngine> Core<M> {
         around: [NodeId; 2],
         placement: Placement,
     ) -> Option<Point<Points>> {
+        let mut held = state.anchor_held.0.take();
         let looked_up = (around, self.anchor_paths_epoch);
-        if state.not_held.get() == looked_up {
-            state.last_shift.set(None);
-            return None;
+        if state.looked_up.get() != looked_up {
+            state.looked_up.set(looked_up);
+            held = self.look_up_held(held, around);
         }
-        let n = self.held_by(state, 0, around[0]);
-        let e = (around[1] != NO_ID)
-            .then(|| self.held_by(state, 1, around[1]))
-            .flatten();
-        let shift = (n.is_some() || e.is_some()).then(|| {
-            let n = n.unwrap_or_default();
-            if around[1] == NO_ID {
-                return n;
-            }
+        let mut held = held?;
+        let (n, e) = held.pins();
+        let n = self.pinned_shift(n).unwrap_or_default();
+        let shift = if around[1] == NO_ID {
+            n
+        } else {
             // Between two views, as the anchor's bounds take a side from each.
-            let e = e.unwrap_or_default();
+            let e = self.pinned_shift(e).unwrap_or_default();
             if placement.is_horizontal() {
                 point(e.x, n.y)
             } else {
                 point(n.x, e.y)
             }
-        });
-        state.last_shift.set(shift);
-        if shift.is_none() {
-            state.not_held.set(looked_up);
-        }
-        shift
+        };
+        held.shift = shift;
+        state.anchor_held.0.set(Some(held));
+        Some(shift)
     }
 
-    /// How far the sticky views and rows around view `id` hold it, for the
-    /// overlay of `state`, which keeps those that may in `slot`.
-    fn held_by(&self, state: &OverlayState, slot: usize, id: NodeId) -> Option<Point<Points>> {
-        let anchor = self.key(id).ok()?;
-        let pins = &mut state.anchor_pins.borrow_mut()[slot];
-        if pins.anchor != anchor || pins.epoch != self.anchor_paths_epoch {
-            pins.anchor = anchor;
-            pins.epoch = self.anchor_paths_epoch;
-            pins.may_stick.clear();
-            let mut paths = self.anchor_paths.borrow_mut();
-            self.anchor_path(anchor, |key, pin| {
-                paths.insert(key);
-                pins.may_stick.extend(pin);
-            });
+    /// Looks up the views and rows that may hold the views `around` an
+    /// overlay, into the box of the last ones `held`.
+    fn look_up_held(&self, held: Option<Box<Held>>, around: [NodeId; 2]) -> Option<Box<Held>> {
+        let mut may_stick: Option<Pins> = None;
+        let mut edges = 0;
+        let mut paths = self.anchor_paths.borrow_mut();
+        for (id, first) in around.into_iter().zip([true, false]) {
+            if let Ok(anchor) = self.key(id) {
+                self.anchor_path(anchor, |key, pin| {
+                    paths.insert(key);
+                    if let Some(pin) = pin {
+                        edges += u32::from(first);
+                        may_stick = Some(match may_stick.take() {
+                            Some(pins) => pins.with(pin),
+                            None => Pins::One(pin),
+                        });
+                    }
+                });
+            }
         }
-        self.pinned_shift(&pins.may_stick)
+        let found = Held {
+            may_stick: may_stick?,
+            edges,
+            shift: Point::default(),
+        };
+        Some(match held {
+            Some(mut held) => {
+                *held = found;
+                held
+            }
+            None => Box::new(found),
+        })
     }
 
     /// Checks what overlay `key`, just placed, kept around its anchors against
@@ -3246,16 +3298,16 @@ impl<M: TextEngine> Core<M> {
             });
             now
         };
-        for pins in state.anchor_pins.borrow().iter() {
-            if pins.anchor != NO_KEY && pins.epoch == self.anchor_paths_epoch {
-                assert_eq!(pins.may_stick, fresh(pins.anchor), "a change was missed");
-            }
-        }
-        let (around, epoch) = state.not_held.get();
-        for anchor in around.into_iter().filter_map(|id| self.key(id).ok()) {
-            if epoch == self.anchor_paths_epoch {
-                assert_eq!(fresh(anchor), [], "a change was missed");
-            }
+        let (around, epoch) = state.looked_up.get();
+        if epoch == self.anchor_paths_epoch {
+            state.anchor_held.with(|held| {
+                let (n, e) = held.map_or((&[][..], &[][..]), Held::pins);
+                for (id, kept) in around.into_iter().zip([n, e]) {
+                    if let Ok(anchor) = self.key(id) {
+                        assert_eq!(kept, fresh(anchor), "a change was missed");
+                    }
+                }
+            });
         }
         let pins = |node: &super::Node| {
             (node.scroll.as_ref())
@@ -3357,7 +3409,7 @@ impl<M: TextEngine> Core<M> {
             && around[0] != NO_ID
             && let Some(bounds) = &mut anchor
         {
-            let last = state.last_shift.get();
+            let last = state.anchor_held.with(|held| held.map(|held| held.shift));
             let shift = match last.filter(|_| during_layout && state.placed.is_some()) {
                 // The sticky ranges of this layout come after it, and it is
                 // placed against them then ([`Self::place_overlays`]). Until
@@ -3374,8 +3426,8 @@ impl<M: TextEngine> Core<M> {
                         && node.created
                         && node.frame.size == frame.size
                         && state.native_anchor.is_some_and(|at| stays(at.bounds))
-                        && state.placed_in.1 == node.rtl
-                        && self.overlay_area(key, host) == Some(state.placed_in.0)
+                        && state.placed_for.rtl == node.rtl
+                        && self.overlay_area(key, host) == Some(state.placed_for.area)
                     {
                         return node.frame.origin;
                     }
@@ -3387,8 +3439,8 @@ impl<M: TextEngine> Core<M> {
                 bounds.origin += shift;
                 held = true;
             }
-        } else {
-            state.last_shift.set(None);
+        } else if state.anchor_held.0.take().is_some() {
+            state.looked_up.take();
         }
         let anchor = match resolved_anchor {
             OverlayAnchor::None => None,
@@ -3425,27 +3477,28 @@ impl<M: TextEngine> Core<M> {
         // placed again: one a sticky view holds, and most at the end of a
         // commit that laid it out. What it was placed for is not kept as an
         // anchor moves, which the next step mostly moves again.
-        let mut placed_for = None;
+        let placed_for = PlacedFor {
+            area,
+            ratio: self.pixel_ratio(),
+            rows,
+            rtl: self.nodes[key as usize].rtl,
+        };
+        let mut keeps_place = false;
         if !closing
             && self.overlay_bounds.is_empty()
             && let Some(state) = self.overlay(key)
-            && let same_anchor = (state.native_anchor)
-                .is_some_and(|at| at.bounds == anchor && at.node == anchor_node)
-            && (same_anchor || during_layout && !held)
         {
-            placed_for = Some(PlacedFor {
-                size: frame.size,
-                area,
-                rtl: self.nodes[key as usize].rtl,
-                ratio: self.pixel_ratio(),
-                rows,
-            });
+            let same_anchor = (state.native_anchor)
+                .is_some_and(|at| at.bounds == anchor && at.node == anchor_node);
             if same_anchor
+                && state.keeps_place
                 && state.placed_for == placed_for
-                && let Some((placed, _)) = state.placed
+                && let Some((placed, size)) = state.placed
+                && size == frame.size
             {
                 return placed.origin;
             }
+            keeps_place = same_anchor || during_layout && !held;
         }
         // A terminal frames a popup's box one Cell outside it (a rounded
         // line, `nsh-platform-tui`): it is placed with that frame, which
@@ -3584,7 +3637,7 @@ impl<M: TextEngine> Core<M> {
                     .unwrap_or(placed.available);
                 let reported = self
                     .overlay(key)
-                    .and_then(|s| s.platform_placed)
+                    .and_then(|s| s.platform_placed.as_deref().copied())
                     .filter(|p| p.anchor == anchor && p.size == frame.size);
                 Placed {
                     origin: reported.map_or(placed.origin, |p| p.origin),
@@ -3594,39 +3647,37 @@ impl<M: TextEngine> Core<M> {
             }
             _ => placed,
         };
-        let bounds = Bounds {
-            origin: placed.origin,
-            size: frame.size,
-        };
         let node = &self.nodes[key as usize];
-        let (id, rtl) = (node.id, node.rtl);
+        let id = node.id;
         let listens = node.events.contains(EventKind::Position);
         // What else it goes by: a terminal's frame, a view it covers, and the
         // side and the room it was told.
-        let placed_for = placed_for
-            .filter(|_| self.layout.grid().is_none() && config.cover.is_none() && !listens);
+        let keeps_place =
+            keeps_place && self.layout.grid().is_none() && config.cover.is_none() && !listens;
         let state = self.overlay_mut(key).expect("overlay");
-        let placed_for = placed_for.filter(|_| state.told.is_none());
+        let keeps_place = keeps_place && state.told.is_none();
         // The sticky ranges are updated after the layout, and the overlay is
         // placed again then: it is told of that place alone. This one is kept
         // for when the anchor turns out to be where it was.
         if during_layout && held {
-            state.placed_for = placed_for.filter(|_| {
-                (state.native_anchor).is_some_and(|at| at.placement == placed.placement)
-            });
-            if state.placed_for.is_some() {
-                state.placed = Some((placed, bounds));
+            state.keeps_place = keeps_place
+                && (state.native_anchor).is_some_and(|at| at.placement == placed.placement);
+            if state.keeps_place {
+                state.placed_for = placed_for;
+                state.placed = Some((placed, frame.size));
             }
             return placed.origin;
         }
-        if held {
-            state.placed_in = (area, rtl);
-        }
         state.placed_for = placed_for;
-        if state.placed != Some((placed, bounds)) {
-            state.placed = Some((placed, bounds));
+        state.keeps_place = keeps_place;
+        if state.placed != Some((placed, frame.size)) {
+            state.placed = Some((placed, frame.size));
             if listens {
                 state.told = Some(placed.available);
+                let bounds = Bounds {
+                    origin: placed.origin,
+                    size: frame.size,
+                };
                 self.events.push(crate::element::JsEvent::Event(
                     id,
                     EventKind::Position,
@@ -4024,11 +4075,11 @@ impl<M: TextEngine> Core<M> {
         state.beyond_root = beyond_root;
         // The room the platform had beside another anchor is not this
         // one's: laid out in the whole room again until it says.
-        if state
-            .platform_room
-            .is_some_and(|(at, _)| anchor.is_none_or(|a| a.bounds != at))
+        if let Some(last) = state.platform_placed.as_deref_mut()
+            && last.room != ANY_ROOM
+            && anchor.is_none_or(|a| a.bounds != last.anchor)
         {
-            state.platform_room = None;
+            last.room = ANY_ROOM;
             self.needs_layout = true;
         }
         let node = &self.nodes[key as usize];
@@ -4060,11 +4111,11 @@ impl<M: TextEngine> Core<M> {
         // former one (its frame comes out after), and the end of the
         // commit, which places the overlay again, must not keep that.
         let place = self.nodes[inner as usize].frame;
-        if let Some((at, kept, was)) = self.overlay(key)?.covered
-            && kept == size
-            && was == place
+        if let Some(covered) = self.overlay(key)?.covered.as_deref()
+            && covered.size == size
+            && covered.place == place
         {
-            return Some(at);
+            return Some(covered.at);
         }
         let (outer, _) = self.shown(key)?;
         let at = Bounds {
@@ -4074,7 +4125,7 @@ impl<M: TextEngine> Core<M> {
             ),
             size: shown.size,
         };
-        self.overlay_mut(key)?.covered = Some((at, size, place));
+        self.overlay_mut(key)?.covered = Some(Box::new(Covered { at, size, place }));
         Some(at)
     }
 
