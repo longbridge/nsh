@@ -26,6 +26,7 @@ use objc2::rc::Retained;
 use objc2_app_kit::{NSAppearanceCustomization, NSColor, NSView, NSWindow};
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGMutablePath, CGPath};
+use objc2_foundation::ns_string;
 use objc2_quartz_core::{CAShapeLayer, CATransaction};
 
 use crate::{
@@ -350,20 +351,13 @@ pub(crate) fn settle(
     made
 }
 
-/// A Core Animation transaction around the ones within, until it drops.
-struct Changes;
-
-impl Changes {
-    fn begin() -> Self {
-        CATransaction::begin();
-        Self
-    }
-}
-
-impl Drop for Changes {
-    fn drop(&mut self) {
-        CATransaction::commit();
-    }
+/// Has the changes to layers from here on go to the screen with the run
+/// loop's own commit, once: outside a batch and with nothing else changed
+/// yet, each [`crate::surface::quiet`] would send one of its own.
+fn commit_with_the_run_loop() {
+    // Any value starts the transaction that the run loop commits.
+    // SAFETY: a key of ours, which Core Animation keeps and does not read.
+    unsafe { CATransaction::setValue_forKey(None, ns_string!("nshLinkFocus")) };
 }
 
 /// Moves the keyboard focus of `window` to `stop` of `view`; whether it did.
@@ -385,8 +379,7 @@ pub(crate) fn move_to(window: &NSWindow, view: &NSView, stop: Stop) -> bool {
             }
         });
     }
-    // One commit for all of it: outside a batch each `quiet` sends its own.
-    let _changes = Changes::begin();
+    commit_with_the_run_loop();
     if !crate::input::has_key_focus(&text) {
         // First: it takes the focus for a link alone, and says for which as
         // it becomes the first responder.

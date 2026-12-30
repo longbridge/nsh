@@ -282,11 +282,11 @@ fn Overlay() -> impl IntoElement {
             popover()
                 .default_open(true)
                 .trigger(
-                    view()
-                        .child(row("one"))
-                        .child(view().gap(px(6.0)).children(["two", "three"].map(|id| {
-                            text("See ").child(link(id, id))
-                        }))),
+                    view().child(row("one")).child(
+                        view()
+                            .gap(px(6.0))
+                            .children(["two", "three"].map(|id| text("See ").child(link(id, id)))),
+                    ),
                 )
                 .child(stop("inside").w(px(60.0))),
         )
