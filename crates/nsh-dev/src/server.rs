@@ -2,7 +2,7 @@ use std::{
     io,
     net::SocketAddr,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -114,9 +114,7 @@ pub struct AppInfo {
 
 struct Bundle {
     version: u64,
-    bytecode: axum::body::Bytes,
-    source: axum::body::Bytes,
-    source_map: Option<axum::body::Bytes>,
+    files: Arc<BundleFiles>,
     capabilities: Option<String>,
     app_id: Option<String>,
     url_schemes: Vec<String>,
@@ -125,6 +123,34 @@ struct Bundle {
     extensions: Vec<crate::protocol::DevExtension>,
     /// The UI sets it imports.
     ui_sets: Arc<[String]>,
+}
+
+/// What a host loads of a bundle.
+#[derive(PartialEq)]
+struct BundleFiles {
+    bytecode: axum::body::Bytes,
+    source: axum::body::Bytes,
+    source_map: Option<axum::body::Bytes>,
+}
+
+impl BundleFiles {
+    /// `files`, or the same ones another test session of this process still
+    /// serves: each app a test opens has a server of its own, and a test
+    /// opening one entry many times would keep a copy for each.
+    fn shared(files: Arc<BundleFiles>) -> Arc<BundleFiles> {
+        static SERVED: Mutex<Vec<Weak<BundleFiles>>> = Mutex::new(Vec::new());
+        let mut served = SERVED.lock().expect("served bundles lock");
+        served.retain(|other| other.strong_count() > 0);
+        if let Some(same) = served
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|other| **other == *files)
+        {
+            return same;
+        }
+        served.push(Arc::downgrade(&files));
+        files
+    }
 }
 
 struct Patch {
@@ -543,7 +569,7 @@ impl DevServer {
             },
         )?;
         *self.compiled.lock().expect("compiled lock") =
-            Some((bundle.source.clone(), bundle.bytecode.clone()));
+            Some((bundle.files.source.clone(), bundle.files.bytecode.clone()));
         Ok(())
     }
 
@@ -602,11 +628,17 @@ impl DevServer {
                 MAX_MESSAGE_SIZE >> 20
             );
         }
-        let bundle = Arc::new(Bundle {
-            version,
+        let mut files = Arc::new(BundleFiles {
             bytecode,
             source: source.into(),
             source_map: source_map.map(Into::into),
+        });
+        if self.shared.test.load(Ordering::Relaxed) {
+            files = BundleFiles::shared(files);
+        }
+        let bundle = Arc::new(Bundle {
+            version,
+            files,
             capabilities: app.capabilities,
             app_id: app.id,
             url_schemes: app.url_schemes,
@@ -709,7 +741,7 @@ async fn bundle_source(State(shared): State<Arc<Shared>>) -> Response {
     match latest {
         Some(Event::Bundle(bundle)) => (
             [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-            bundle.source.clone(),
+            bundle.files.source.clone(),
         )
             .into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
@@ -1602,7 +1634,7 @@ async fn send_event(
                 &ServerMessage::Bundle {
                     version: bundle.version,
                     format,
-                    source_map: bundle.source_map.is_some(),
+                    source_map: bundle.files.source_map.is_some(),
                     capabilities: bundle.capabilities.clone(),
                     app_id: bundle.app_id.clone(),
                     url_schemes: bundle.url_schemes.clone(),
@@ -1614,11 +1646,11 @@ async fn send_event(
             )
             .await?;
             let payload = match format {
-                BundleFormat::Bytecode => bundle.bytecode.clone(),
-                BundleFormat::Source => bundle.source.clone(),
+                BundleFormat::Bytecode => bundle.files.bytecode.clone(),
+                BundleFormat::Source => bundle.files.source.clone(),
             };
             socket.send(Message::Binary(payload)).await?;
-            if let Some(map) = &bundle.source_map {
+            if let Some(map) = &bundle.files.source_map {
                 socket.send(Message::Binary(map.clone())).await?;
             }
             Ok(())
@@ -1628,6 +1660,8 @@ async fn send_event(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use axum::http::{HeaderMap, HeaderValue, Method, Uri, header};
 
     fn wants_page(method: Method, path: &str, accept: &str) -> bool {
@@ -1648,6 +1682,42 @@ mod tests {
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         response.lines().next().unwrap_or_default().to_owned()
+    }
+
+    #[test]
+    fn test_sessions_of_one_build_keep_it_once() {
+        let publish = |test: bool, source: &str| {
+            let server =
+                super::DevServer::start("127.0.0.1:0".parse().unwrap(), "", None, |_| {}).unwrap();
+            if test {
+                server.test_session();
+            }
+            let map = Some("a map".to_owned());
+            let app = super::AppInfo::default();
+            server.publish(vec![1, 2], source.to_owned(), map, app, None, Vec::new());
+            server
+        };
+        let files = |server: &super::DevServer| match &*server.shared.latest.lock().unwrap() {
+            Some(super::Event::Bundle(bundle)) => bundle.files.clone(),
+            _ => panic!("no bundle"),
+        };
+        let source = "test_sessions_of_one_build_keep_it_once";
+        let first = publish(true, source);
+        let again = publish(true, source);
+        assert!(Arc::ptr_eq(&files(&first), &files(&again)));
+        // Another build, or a server that is not a test's, has its own.
+        let changed = publish(true, "changed");
+        assert_eq!(&files(&changed).source[..], b"changed");
+        assert!(!Arc::ptr_eq(
+            &files(&first),
+            &files(&publish(false, source))
+        ));
+        // They go with the last server that has them.
+        let kept = Arc::downgrade(&files(&first));
+        drop(first);
+        assert!(kept.upgrade().is_some());
+        drop(again);
+        assert!(kept.upgrade().is_none());
     }
 
     #[test]
