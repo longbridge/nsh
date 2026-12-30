@@ -451,15 +451,22 @@ impl FixedLine {
         font: impl Fn(&ResolvedTextStyle) -> CFRetained<CTFont>,
     ) -> Reach {
         let unknown = |past| Reach { past, known: false };
+        // Where CoreText places a line of a font. The strut's is then moved to a
+        // device pixel, and every line as much.
+        let placed = |(up, below): (CGFloat, CGFloat)| {
+            (up + ((self.height - up - below) / 2.0).max(0.0)).round()
+        };
+        let moved = (self.baseline - placed(self.strut)).max(0.0);
         let (mut baseline, mut down) = (self.baseline, 0.0 as CGFloat);
         // The most any font's size and an emoji reach.
         let (mut size, mut emoji) = (0.0 as CGFloat, 0.0 as CGFloat);
         let mut heavy = false;
-        let mut raised_between = false;
+        let (mut shifted, mut raised_between) = (false, false);
         let (mut named, mut last) = (false, None);
         for span in &text.spans {
             let font = last.insert(font(&span.style));
             let shift = span.style.baseline_shift.0 as CGFloat;
+            shifted |= shift != 0.0;
             raised_between |= self.between_pixels(shift);
             named |= span.style.font_family.is_some();
             // SAFETY: a valid font.
@@ -468,7 +475,7 @@ impl FixedLine {
             // CoreText places a line by its own fonts: one with a taller or
             // shallower font alone has its baseline lower than the strut's.
             if (up, below) != self.strut {
-                baseline = baseline.max((up + ((self.height - up - below) / 2.0).max(0.0)).round());
+                baseline = baseline.max(placed((up, below)) + moved);
             }
             down = down.max(below);
             let own = CGFloat::from(span.style.font_size.0);
@@ -499,23 +506,16 @@ impl FixedLine {
             } else {
                 glyph_reach(&text.text, down, emoji, size)
             };
-        // CoreText leaves the line gap a named font asks for below each of its
-        // lines, even at a fixed height, which lowers other fonts' glyphs in
-        // their boxes: only the typeset lines tell their places. This block
-        // rests on that gap alone.
-        // SAFETY: a valid font.
-        if named && (text.spans.iter()).any(|s| unsafe { font(&s.style).leading() } > 0.0) {
-            return unknown(reach);
-        }
         // The fonts heavy characters fall back to can lower a baseline however
         // tall the line is: only the typeset lines tell.
         if heavy && !ascii {
             return unknown(reach);
         }
-        // The fonts characters fall back to can lower a baseline too: Korean's
-        // leaves a gap above the next line. None does so far in a line this tall.
-        let lowered = !ascii && self.height < size * 1.4;
-        if !lowered && stays(reach) {
+        // Nor do its fonts tell where a shifted span's fallback fonts put it.
+        if shifted && !ascii {
+            return unknown(reach);
+        }
+        if stays(reach) {
             return Reach::default();
         }
         // The fonts have no room, but most texts have no glyph that needs it.

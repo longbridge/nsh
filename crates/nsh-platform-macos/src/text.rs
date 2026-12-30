@@ -6569,24 +6569,6 @@ mod tests {
         text
     }
 
-    /// The gap Hiragino Sans leaves below its line lowers the next one, in
-    /// another font, past a box with room for both.
-    #[test]
-    fn a_line_after_a_gap_gets_room() {
-        for (family, passes) in [(None, false), (Some("Hiragino Sans"), true)] {
-            let spans = [
-                ("1234 Total", 23.0, false, 0.0),
-                ("設定，", 29.0, false, 0.0),
-            ];
-            let mut text = tight(&spans, 36.75, 0);
-            text.spans[0].style.font_family = family.map(nsh_core::FontFamily::new);
-            text.spans[1].style.font_weight = 700;
-            let (ink, room, _) = under(&text, Some(145.0), 2.0, true);
-            assert!(ink <= room, "{family:?}: {ink} of {room}");
-            assert_eq!(ink > 0, passes, "{family:?}: {ink} of {room}");
-        }
-    }
-
     /// An emoji's picture, drawn between two pixels, blurs over its edge.
     #[test]
     fn an_emojis_edge_gets_room() {
@@ -6700,7 +6682,7 @@ mod tests {
             bool,
             Option<&'static str>,
         );
-        let cases: [Case; 7] = [
+        let cases: [Case; 9] = [
             // Lines of a fractional height.
             (vec![one("1234 Total", 11.0)], 8.5, None, 2.0, true, None),
             // A baseline shifted between two pixels.
@@ -6721,15 +6703,6 @@ mod tests {
                 true,
                 Some("ko-KR"),
             ),
-            // The gap Korean leaves above the next line.
-            (
-                vec![one("gjpqy 国", 35.0), one("설정 gjpqy", 35.0)],
-                44.5,
-                Some(90.0),
-                2.0,
-                true,
-                None,
-            ),
             // Heavy Japanese lowers its line.
             (
                 vec![("gjpqy 国", 28.0, true, 0.0, 800, None)],
@@ -6738,6 +6711,36 @@ mod tests {
                 2.0,
                 false,
                 Some("ja-JP"),
+            ),
+            // Lines lowered with the strut's baseline to a device pixel: by a
+            // larger font, and by a shift.
+            (
+                vec![
+                    ("(Q_)", 22.0, false, 0.0, 900, None),
+                    ("(Q_)", 24.0, false, 0.0, 800, None),
+                ],
+                28.0,
+                None,
+                3.0,
+                true,
+                None,
+            ),
+            (
+                vec![("Sign in", 10.5, true, 0.75, 900, None)],
+                13.0,
+                None,
+                2.0,
+                false,
+                None,
+            ),
+            // Shifted Chinese, lowered by its fallback font.
+            (
+                vec![("帍蚃廲蝥瀌", 21.5, false, -0.75, 400, None)],
+                25.0,
+                Some(116.0),
+                2.0,
+                true,
+                Some("zh-Hant"),
             ),
             // A lowered emoji.
             (

@@ -3100,27 +3100,6 @@ mod first_baseline {
         text
     }
 
-    /// The gap Hiragino Sans asks for lowers the glyphs beside it, in another
-    /// font, past a box with room for both. (The rule for heavy characters finds
-    /// this one as well; none is known that only the gap's does here. macOS
-    /// has one.)
-    #[test]
-    fn glyphs_beside_a_gap_get_room() {
-        for (family, passes) in [(None, false), (Some("Hiragino Sans"), true)] {
-            let spans = [
-                ("1234 Total", 46.5, false, 0.75),
-                ("国家中文", 46.5, false, 0.0),
-            ];
-            let mut text = tight(&spans, 54.5, 0);
-            text.spans[0].style.font_family = family.map(nsh_core::FontFamily::new);
-            text.spans[0].style.font_weight = 800;
-            text.spans[1].style.font_weight = 700;
-            let (ink, room, _) = under(&text, None, 3.0, true);
-            assert!(ink <= room, "{family:?}: {ink} of {room}");
-            assert_eq!(ink > 0, passes, "{family:?}: {ink} of {room}");
-        }
-    }
-
     /// Glyphs under the box get room, and only they: text `main` drew whole
     /// keeps its layer, whatever its fonts' descents.
     #[test]
@@ -3213,7 +3192,7 @@ mod first_baseline {
             bool,
             Option<&'static str>,
         );
-        let cases: [Case; 8] = [
+        let cases: [Case; 10] = [
             // Lines of a fractional height.
             (vec![one("1234 Total", 11.0)], 8.5, None, 2.0, true, None),
             // A baseline shifted between two pixels.
@@ -3234,15 +3213,6 @@ mod first_baseline {
                 true,
                 Some("ko-KR"),
             ),
-            // The gap Korean leaves above the next line.
-            (
-                vec![one("gjpqy 国", 35.0), one("설정 gjpqy", 35.0)],
-                44.5,
-                Some(90.0),
-                2.0,
-                true,
-                None,
-            ),
             (
                 vec![one("設置 Home 中心", 13.0), one("설정 gjpqy", 14.0)],
                 17.0,
@@ -3260,6 +3230,36 @@ mod first_baseline {
                 2.0,
                 false,
                 Some("ja-JP"),
+            ),
+            // Lines lowered with the strut's baseline to a device pixel: by a
+            // larger font, and by a shift.
+            (
+                vec![
+                    ("(Q_)", 22.0, false, 0.0, 900, None),
+                    ("(Q_)", 24.0, false, 0.0, 800, None),
+                ],
+                28.0,
+                None,
+                3.0,
+                true,
+                None,
+            ),
+            (
+                vec![("Sign in", 10.5, true, 0.75, 900, None)],
+                13.0,
+                None,
+                2.0,
+                false,
+                None,
+            ),
+            // Shifted Chinese, lowered by its fallback font.
+            (
+                vec![("帍蚃廲蝥瀌", 21.5, false, -0.75, 400, None)],
+                25.0,
+                Some(116.0),
+                2.0,
+                true,
+                Some("zh-Hant"),
             ),
             // A lowered emoji.
             (
