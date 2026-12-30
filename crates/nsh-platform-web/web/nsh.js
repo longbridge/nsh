@@ -6794,6 +6794,16 @@ class Player {
     return false;
   }
 
+  /** Whether view `el` or a view it is in has the `disabled` prop itself
+   * (`ViewProps::disabled`), as distinct from `accessibilityState.disabled`
+   * alone (`keysOff`), which only informs assistive technologies. */
+  inputDisabled(el) {
+    for (let v = el; v && v !== this.root; v = v.parentElement) {
+      if (v._props?.viewDisabled) return true;
+    }
+    return false;
+  }
+
   /** The keyboard's stops in view `el`'s subtree, after `el` became
    * disabled or enabled, or `el` itself too (`self`) after it moved in or
    * out of a disabled view (`keysOff`): each takes its place in Tab again,
@@ -11693,7 +11703,7 @@ class Player {
     });
     field.addEventListener("focus", () => {
       if (field._refocusing) return;
-      if (this.keysOff(el)) {
+      if (this.inputDisabled(el)) {
         field._refocusing = true;
         try {
           field.blur();
@@ -14288,10 +14298,6 @@ class Player {
         }
         if (field.readOnly) {
           console.warn("insertText: the input is read-only; nothing inserted");
-          break;
-        }
-        if (this.keysOff(el)) {
-          console.warn("insertText: the input is disabled; nothing inserted");
           break;
         }
         if (document.activeElement !== field) field.focus();
@@ -18392,7 +18398,7 @@ class Player {
       return;
     }
     const targetView = this.viewOf(e.target);
-    if (targetView?._field && this.keysOff(targetView)) {
+    if (targetView?._field && this.inputDisabled(targetView)) {
       e.preventDefault();
       const focus = document.activeElement;
       if (e.button === 0 && focus?.classList?.contains("nsh-field") && this.viewOf(focus)
@@ -18895,7 +18901,7 @@ class Player {
     }
     // A press anywhere on an input (its field or the padding around it).
     const field = target._field ?? null;
-    const focusField = field && !this.keysOff(target) ? field : null;
+    const focusField = field && !this.inputDisabled(target) ? field : null;
     const chain = this.ancestors(target);
     // Its positions are in the coordinates of the root view it went down on.
     const layer = this.windowLayer(e.target);

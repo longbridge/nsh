@@ -16405,8 +16405,9 @@ test("reduced transparency promotes >=40% solid backdrop fills on style updates 
   }
 });
 
-test("a disabled input or one inside a disabled view cannot be focused by pointer, focus event, or insertText", () => {
+test("a disabled input blocks pointer and direct focus, while accessibilityState.disabled alone does not", () => {
   const { player, sent } = fakePlayer();
+  player.wasm.nsh_states = () => -1;
   const focused = [];
   const blurred = [];
   const inserted = [];
@@ -16422,7 +16423,10 @@ test("a disabled input or one inside a disabled view cannot be focused by pointe
     selectionEnd: 4,
     classList: { contains: (c) => c === "nsh-field" },
     addEventListener: (type, listener) => (listeners[type] = listener),
-    focus: () => focused.push("field"),
+    focus: () => {
+      focused.push("field");
+      listeners.focus?.();
+    },
     blur: () => {
       blurred.push("field");
       listeners.blur?.();
@@ -16434,7 +16438,7 @@ test("a disabled input or one inside a disabled view cannot be focused by pointe
     dispatchEvent() {},
   };
   const parent = { _id: 1, _props: {}, parentElement: null };
-  const inputView = { _id: 2, _kind: "input", _props: { disabled: true }, _field: field, _events: new Set(["onFocus", "onBlur"]), parentElement: parent };
+  const inputView = { _id: 2, _kind: "input", _props: { disabled: true, viewDisabled: true }, _field: field, _events: new Set(["onFocus", "onBlur"]), parentElement: parent };
   player.wireInput(inputView, field);
   player.editable = (target) => target === field;
   player.view = () => inputView;
@@ -16455,9 +16459,9 @@ test("a disabled input or one inside a disabled view cannot be focused by pointe
     assert.deepEqual(focused, []);
     assert.deepEqual(blurred, ["other", "other"]);
 
-    // Same when disabled via an ancestor view.
+    // Same when disabled via an ancestor view's `disabled` prop.
     inputView._props = {};
-    parent._props = { disabled: true };
+    parent._props = { disabled: true, viewDisabled: true };
     for (const target of [field, inputView]) {
       let prevented = false;
       player.mouseDown({ target, button: 0, preventDefault: () => (prevented = true) });
@@ -16470,21 +16474,24 @@ test("a disabled input or one inside a disabled view cannot be focused by pointe
     assert.deepEqual(sent, []);
     assert.equal(blurred.filter((b) => b === "field").length, 1);
 
-    // insertText leaves a disabled input unchanged and does not focus it.
-    player.op_cmd([0, 2, "insertText", "x"]);
-    assert.equal(field.value, "keep");
-    assert.deepEqual(inserted, []);
-    assert.deepEqual(focused, []);
-
-    // Once enabled, clicking padding and insertText work normally.
-    parent._props = {};
-    let prevented = false;
-    player.mouseDown({ target: inputView, button: 0, preventDefault: () => (prevented = true) });
-    assert.equal(prevented, true);
-    assert.deepEqual(focused, ["field"]);
+    // insertText on a disabled input still inserts text while the focus guard suppresses onFocus/onBlur.
     player.op_cmd([0, 2, "insertText", "x"]);
     assert.equal(field.value, "keepx");
     assert.equal(inserted.length, 1);
+    assert.deepEqual(sent, []);
+
+    // Announced-only `accessibilityState={{ disabled: true }}` (without `viewDisabled`) keeps pointer focus working.
+    focused.length = 0;
+    parent._props = {};
+    inputView._props = { disabled: true };
+    let fieldPrevented = false;
+    player.mouseDown({ target: field, button: 0, preventDefault: () => (fieldPrevented = true) });
+    assert.equal(fieldPrevented, false);
+    let paddingPrevented = false;
+    player.mouseDown({ target: inputView, button: 0, preventDefault: () => (paddingPrevented = true) });
+    assert.equal(paddingPrevented, true);
+    assert.deepEqual(focused, ["field"]);
+    assert.deepEqual(sent.map(([name]) => name), ["onFocus"]);
   } finally {
     if (savedDocument === undefined) delete globalThis.document;
     else globalThis.document = savedDocument;
