@@ -14,8 +14,9 @@
 //! `percentBefore`, `currencyGroup`, `currencyDecimal`, `currencyMark` and `digits` with `numberingSystem`, which a language
 //! may leave out when they are what English writes: `+`, `NaN`, `E`, no
 //! mark and Latin digits; and in `dates` the `calendar` (Gregorian),
-//! `buddhistEra`, `short` and the names' `monthsNarrow` and `monthsAlone`,
-//! which only some languages have, as is `compactLongOne` in `numbers`.
+//! `buddhistEra`, `short`, `shortMinute` and the names' `monthsNarrow` and
+//! `monthsAlone`, which only some languages have, as is `compactLongOne`
+//! in `numbers`.
 //!
 //! `units` holds a language's unit patterns by display, unit and plural
 //! category, and `unitRegions` by region the ones that differ there;
@@ -260,6 +261,10 @@ pub(crate) struct Dates {
     pub(crate) hour12: bool,
     /// 24-hour times pad the hour (`09:05`).
     pub(crate) pad_hour24: bool,
+    /// Minutes and seconds without an hour keep the minute unpadded
+    /// (Persian `۴:۰۵`).
+    #[serde(default)]
+    pub(crate) short_minute: bool,
     pub(crate) am: String,
     pub(crate) pm: String,
     /// The day period before the time (`오후 3:04`).
