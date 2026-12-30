@@ -30,7 +30,9 @@ function App() {
       style={{ flex: 1, paddingTop: 64, backgroundColor: "#ffffff" }}
       onPress={() => hear("pressed")}
     >
-      <Text>{`depth:${nav.routes().length}`}</Text>
+      <View testID="bar" onWheel={() => nav.pop()}>
+        <Text>{`depth:${nav.routes().length}`}</Text>
+      </View>
       <Text>{`heard:${heard().join(",")}`}</Text>
       <NavStack state={nav} style={{ flex: 1 }}>
         {(route) =>

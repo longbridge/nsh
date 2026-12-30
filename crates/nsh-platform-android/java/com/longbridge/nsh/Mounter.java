@@ -5275,6 +5275,7 @@ final class Mounter {
         float x = e.getX() + rootAt[0], y = e.getY() + rootAt[1], d = density;
         float[] at = {e.getX(), e.getY()};
         TouchTracker.toLocal(root, v, at);
+        landPops();
         Native.wheel(handle, id, at[0] / d, at[1] / d, (x - pageAt[0]) / d, (y - pageAt[1]) / d, dx, dy,
                 modifiers(e.getMetaState()));
         return takes;
@@ -5387,7 +5388,7 @@ final class Mounter {
         }
     }
 
-    /** So do a key that goes down, Back and what a screen reader's user does, before the app hears of them. */
+    /** So do a key that goes down, Back, a wheel and what a screen reader's user does, before the app hears of them. */
     void landPops() {
         for (int i = stacks.size() - 1; i >= 0; i--) stacks.get(i).land();
     }

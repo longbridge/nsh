@@ -59,8 +59,8 @@ test("a touch where a shader draws the pages is for neither", async () => {
   expect(app.shows("text:depth:1")).toBe(true);
 });
 
-for (const by of ["Back", "a key"]) {
-  test(`${by} pressed while a page goes is for the page below`, async () => {
+for (const by of ["Back", "a key", "a wheel"]) {
+  test(`${by} while a page goes is for the page below`, async () => {
     const app = await open("./NavTransition.tsx");
     await app.press("text:Open asks");
     await app.press("text:Over");
@@ -68,7 +68,8 @@ for (const by of ["Back", "a key"]) {
     await app.back();
     // Half way, as above. The app pops the page below, not the one that goes once more.
     if (by === "Back") await app.back();
-    else await app.keyboard.press("F1");
+    else if (by === "a key") await app.keyboard.press("F1");
+    else await app.wheel("id:bar", { y: 64 });
     await app.waitFor("text:depth:1");
   });
 }

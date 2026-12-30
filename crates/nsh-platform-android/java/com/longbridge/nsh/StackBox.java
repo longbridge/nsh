@@ -1229,6 +1229,13 @@ final class StackBox extends FrameLayout implements Node {
             return leaves || super.dispatchGenericMotionEvent(e);
         }
 
+        /** Android drops text into a field itself: not into one of a page on its way out. */
+        @Override
+        public boolean dispatchDragEvent(android.view.DragEvent e) {
+            if (leaves && e.getAction() == android.view.DragEvent.ACTION_DROP) return false;
+            return super.dispatchDragEvent(e);
+        }
+
         @Override
         protected void onMeasure(int widthSpec, int heightSpec) {
             int w = MeasureSpec.getSize(widthSpec), h = MeasureSpec.getSize(heightSpec);
