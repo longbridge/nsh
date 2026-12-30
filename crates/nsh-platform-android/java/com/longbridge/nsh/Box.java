@@ -767,10 +767,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 return super.drawChild(canvas, child, drawingTime);
             }
             // Inside the clip, computed per frame as the frame moves.
-            android.graphics.Matrix scale = new android.graphics.Matrix();
-            scaleChild(child, scale);
+            SCALED.reset();
+            scaleChild(child, SCALED);
             canvas.save();
-            canvas.concat(scale);
+            canvas.concat(SCALED);
             boolean more = super.drawChild(canvas, child, drawingTime);
             canvas.restore();
             return more;
@@ -788,6 +788,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         canvas.restore();
         return more;
     }
+
+    /** How {@link #drawChild} draws the child it is at, where a shared element's move scales it; reused. */
+    private static final android.graphics.Matrix SCALED = new android.graphics.Matrix();
 
     /** {@code child} drawn as it is, for the picture {@link Backdrop#drawKept} keeps of it. */
     void drawChildAnew(Canvas canvas, View child) {

@@ -287,6 +287,8 @@ final class ScrollBox extends FrameLayout implements Node {
             // Layout may clamp against a mixture of old and new pixel
             // sizes. Report only after restoring the logical offset.
             if (rescaling) return;
+            // Backdrop needs API 31; checking first keeps older systems from loading it.
+            if (Build.VERSION.SDK_INT >= 31) Backdrop.scrolled();
             if (stickyCells.length > 0) pinSticky();
             if (dispatching && touching && !dragging) {
                 dragging = true;

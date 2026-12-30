@@ -372,12 +372,12 @@ final class WebBox extends WidgetBox {
         web.invalidate();
     }
 
-    /** Whether captures sample the page (tests). */
-    boolean captured() {
-        return layer != null;
+    /** The layer captures sample the page from, null while none does (tests). */
+    WebLayer captureLayer() {
+        return layer;
     }
 
-    /** A capture samples the page in this frame: its layer follows what shows. */
+    /** What shows of the page may have moved: the layer captures sample it from follows. */
     void placeCaptureLayer() {
         if (layer.follow(web)) web.invalidate();
     }

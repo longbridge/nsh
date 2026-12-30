@@ -398,8 +398,9 @@
   A WebView that a backdrop samples is drawn once, into a layer the window and the backdrops show (`WebLayer.java`): its
   functor paints for the place and size it is drawn at, so a page drawn into both would paint for one, then for the other,
   and never come to rest. The layer holds what the window shows of the page and half a window more on every side, as a
-  long page's whole would not fit the GPU's largest texture. It goes when no backdrop samples the page; ordinary WebViews
-  keep no extra layer.
+  long page's whole would not fit the GPU's largest texture. It follows the page in the pre-draw, and again after each step
+  of a scroll view, which comes later in the frame (`Backdrop.scrolled`). It goes when no backdrop samples the page;
+  ordinary WebViews keep no extra layer.
   Known limits: iOS has no CSS filters on views (only `opacity`, `brightness` ≤ 1 and `drop-shadow`; images take every color filter
   and `blur`, applied while decoding); iOS texts draw no gradients or inset shadows; Android has no backdrop blur, `blur` or
   `drop-shadow` before API 31; Linux and GPUI draw no backdrop filter, GPUI no `blur()` or `mixBlendMode`; iOS, macOS and Android draw one `drop-shadow()`,

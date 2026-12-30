@@ -20,7 +20,7 @@ import java.util.function.Consumer;
 final class WebLayer {
     private final RenderNode node = new RenderNode("nsh-web");
     /** The part of the web view the layer holds. */
-    private final Rect part = new Rect();
+    final Rect part = new Rect();
     private final RectF window = new RectF();
     private final Matrix intoWeb = new Matrix();
 

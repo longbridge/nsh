@@ -6,6 +6,7 @@ import android.app.Instrumentation;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -14,7 +15,6 @@ import android.view.Gravity;
 import android.view.View;
 import android.webkit.WebView;
 import android.widget.FrameLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -123,14 +123,14 @@ public final class WebBackdropRegression extends Instrumentation {
     }
 
     private void assertCaptured(boolean captured) throws Exception {
-        await(() -> host.box.captured() == captured);
+        await(() -> (host.box.captureLayer() != null) == captured);
         afterFrame();
     }
 
     /**
-     * A page longer than the GPU's largest texture, at its full length in a scroll view: wherever it is scrolled to it
-     * is painted, in the window and behind the blur, and the window comes to rest. So it does in what {@code around}
-     * puts it in.
+     * A page longer than the GPU's largest texture, at its full length in a scroll view: wherever it is scrolled to, in
+     * a jump or animated, it is painted, in the window and behind the blur, and the window comes to rest. So it does in
+     * what {@code around} puts it in.
      */
     private void longPage(Intent intent, Consumer<HostActivity> around) throws Exception {
         intent.putExtra("long", true);
@@ -139,21 +139,51 @@ public final class WebBackdropRegression extends Instrumentation {
         onMain(() -> around.accept(host));
         int most = Math.round(host.web.getHeight() * host.scale) - host.scroller.getHeight();
         for (int to : new int[] {0, most / 2, most / 2 + host.scroller.getHeight() / 3, most}) {
-            onMain(() -> host.scroller.scrollTo(0, to));
-            long deadline = SystemClock.uptimeMillis() + 5000;
-            while (!rowsPainted()) {
-                require(SystemClock.uptimeMillis() < deadline, "a long page is not painted at " + to);
-                Thread.sleep(50);
-            }
-            require(contrast() < 8, "the overlay must blur a long page at " + to);
-            require(behind() < 235, "a long page must show behind the overlay at " + to + ": " + behind());
-            Thread.sleep(500);
-            int before = host.frames.get();
-            Thread.sleep(2000);
-            int drawn = host.frames.get() - before;
-            // The scroll bar fades in the first of them.
-            require(drawn < 40, "a page at rest at " + to + " was drawn " + drawn + " times in 2 seconds");
+            onMain(() -> host.scroller.scrollToPx(0, to, false));
+            assertRows(to);
         }
+        glide(0);
+        assertRows(0);
+    }
+
+    /** The long page, scrolled to {@code at}, is painted there and comes to rest. */
+    private void assertRows(int at) throws Exception {
+        long deadline = SystemClock.uptimeMillis() + 5000;
+        while (!rowsPainted()) {
+            require(SystemClock.uptimeMillis() < deadline, "a long page is not painted at " + at);
+            Thread.sleep(50);
+        }
+        require(contrast() < 8, "the overlay must blur a long page at " + at);
+        require(behind() < 235, "a long page must show behind the overlay at " + at + ": " + behind());
+        Thread.sleep(500);
+        int before = host.frames.get();
+        Thread.sleep(2000);
+        int drawn = host.frames.get() - before;
+        // The scroll bar fades in the first of them.
+        require(drawn < 40, "a page at rest at " + at + " was drawn " + drawn + " times in 2 seconds");
+    }
+
+    /**
+     * Scrolls to {@code to} animated, several windows a frame here: every frame draws the page's layer around what it
+     * shows, though the scroll view steps after the pre-draw that places it.
+     */
+    private void glide(int to) throws Exception {
+        CountDownLatch there = new CountDownLatch(1);
+        AtomicInteger frames = new AtomicInteger(), missed = new AtomicInteger();
+        onMain(() -> {
+            host.scroller.scrollToPx(0, to, true);
+            host.root.postOnAnimation(new Runnable() {
+                @Override public void run() {
+                    // Nothing has moved yet since the last frame was drawn.
+                    frames.incrementAndGet();
+                    if (!host.layerHoldsWindow()) missed.incrementAndGet();
+                    if (host.scroller.hostScrollY() == to) there.countDown();
+                    else host.root.postOnAnimation(this);
+                }
+            });
+        });
+        require(there.await(5, TimeUnit.SECONDS), "the animated scroll must get to " + to);
+        require(missed.get() == 0, missed + " of " + frames + " frames showed the page past its layer");
     }
 
     /** Whether the rows in the window have the colors of those the page is scrolled to. */
@@ -272,7 +302,7 @@ public final class WebBackdropRegression extends Instrumentation {
         FrameLayout root, page;
         Box first, second;
         TextView counter;
-        ScrollView scroller;
+        ScrollBox scroller;
         final AtomicInteger frames = new AtomicInteger();
         float density, scale = 1;
 
@@ -287,11 +317,8 @@ public final class WebBackdropRegression extends Instrumentation {
             web = (WebView) box.getChildAt(0);
             boolean tall = getIntent().getBooleanExtra("long", false);
             if (tall) {
-                // A scroll view asks its child how high it is: the frame between them gives the page its length.
-                FrameLayout content = new FrameLayout(this);
-                content.addView(box, new FrameLayout.LayoutParams(-1, Math.round(ROWS * ROW * density)));
-                scroller = new ScrollView(this);
-                scroller.addView(content);
+                scroller = new ScrollBox(this, owner.mounter(), 2);
+                scroll(box, getResources().getDisplayMetrics().widthPixels, Math.round(ROWS * ROW * density));
                 page.addView(scroller, new FrameLayout.LayoutParams(-1, -1));
                 getWindow().addOnFrameMetricsAvailableListener((window, metrics, dropped) -> frames.incrementAndGet(),
                         new Handler(Looper.getMainLooper()));
@@ -320,6 +347,21 @@ public final class WebBackdropRegression extends Instrumentation {
             setContentView(root);
         }
 
+        /** Puts {@code view} in the scroll view, {@code width} by {@code height}. */
+        private void scroll(View view, int width, int height) {
+            Box.Frame frame = Box.frame(view);
+            frame.right = scroller.content.contentWidth = width;
+            frame.bottom = scroller.content.contentHeight = height;
+            scroller.content.addView(view, frame);
+        }
+
+        /** Whether the page's layer holds what the window shows of the page. */
+        boolean layerHoldsWindow() {
+            float top = scroller.hostScrollY() / scale, bottom = top + scroller.getHeight() / scale;
+            Rect part = box.captureLayer().part;
+            return part.top <= top && part.bottom >= Math.min(bottom, web.getHeight());
+        }
+
         /** {@code overflow: "hidden"} and an outer {@code boxShadow}: a box of its own goes around the web view. */
         void makeCard() {
             box.decor.boxShadows = new float[] {0, 4 * density, 12 * density, 0, 0};
@@ -328,14 +370,13 @@ public final class WebBackdropRegression extends Instrumentation {
             require(web.getParent() != box, "a box that clips and casts a shadow must wrap its web view");
         }
 
-        /** In a shared element that has moved to 3/4 of its size ({@code sharedResize="scale"}), as wide as the window. */
+        /** In a shared element that has moved to 3/4 of its size ({@code sharedResize="scale"}), the window's width. */
         void makeShared() {
             scale = 0.75f;
-            FrameLayout content = (FrameLayout) box.getParent();
             int shown = box.getWidth(), width = Math.round(shown / scale), height = box.getHeight();
-            content.removeView(box);
+            scroller.content.removeView(box);
             Box shared = new Box(this, owner.mounter(), 5);
-            content.addView(shared, new FrameLayout.LayoutParams(shown, Math.round(height * scale)));
+            scroll(shared, shown, Math.round(height * scale));
             shared.addView(box);
             Box.Frame frame = Box.frame(box);
             frame.right = width;
