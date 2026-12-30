@@ -806,6 +806,185 @@ fn shown_overlays_go_in_the_tab_order_after_what_comes_before_them() {
 }
 
 #[test]
+fn overlay_after_list_follows_last_active_cell_on_removal_and_scroll() {
+    use StyleValue::Number;
+    for horizontal in [false, true] {
+        let mut c = core();
+        let list_style = if horizontal {
+            [("width", Number(200.0)), ("height", Number(100.0))]
+        } else {
+            [("width", Number(200.0)), ("height", Number(150.0))]
+        };
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::List,
+                },
+                style_op(2, &list_style),
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Horizontal(horizontal),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::EstimatedItemSize(px(50.0)),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Count(3),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        add(&mut c, 40, Tag::Overlay, ROOT_ID, &[]);
+        add(&mut c, 42, Tag::View, 40, &[("height", Number(20.0))]);
+        c.commit();
+
+        let (mut next_id, mut cells) = (100u32, Vec::new());
+        let bind_cells = |c: &mut Core<FakeEngine>, next_id: &mut u32, cells: &mut Vec<u32>| {
+            let mut binds = Vec::new();
+            c.take_list_binds(&mut binds);
+            c.take_paced_list_binds(usize::MAX, &mut binds);
+            for bind in binds {
+                for (slot, index) in bind.binds {
+                    while cells.len() <= slot as usize {
+                        let cell_id = *next_id;
+                        *next_id += 1;
+                        let child_id = *next_id;
+                        *next_id += 1;
+                        let cell_style = if horizontal {
+                            [("width", Number(50.0)), ("height", Number(50.0))]
+                        } else {
+                            [("width", Number(100.0)), ("height", Number(50.0))]
+                        };
+                        apply(
+                            c,
+                            vec![
+                                Op::Create {
+                                    id: cell_id,
+                                    tag: Tag::Cell,
+                                },
+                                Op::SetProp {
+                                    id: cell_id,
+                                    prop: Prop::Slot(CellSlot::Item(cells.len() as u32)),
+                                },
+                                style_op(cell_id, &cell_style),
+                                Op::Insert {
+                                    parent: bind.list,
+                                    child: cell_id,
+                                    before: None,
+                                },
+                                Op::Create {
+                                    id: child_id,
+                                    tag: Tag::View,
+                                },
+                                style_op(child_id, &cell_style),
+                                Op::Insert {
+                                    parent: cell_id,
+                                    child: child_id,
+                                    before: None,
+                                },
+                            ],
+                        );
+                        cells.push(cell_id);
+                    }
+                    c.apply(Op::SetProp {
+                        id: cells[slot as usize],
+                        prop: Prop::CellIndex(index),
+                    })
+                    .unwrap();
+                }
+            }
+        };
+
+        bind_cells(&mut c, &mut next_id, &mut cells);
+        let batch = c.commit().unwrap();
+        let row2_child = cell_showing(&c, 2, 2) + 1;
+        assert_eq!(
+            tab_after_in(&batch, 40),
+            Some(Some(row2_child)),
+            "horizontal={horizontal}: starts after row 2's child"
+        );
+
+        // Removing the last row marks its cell spare: overlay 40 must follow row 1's child.
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 2,
+                prop: Prop::Count(2),
+            }],
+        );
+        let batch = c.commit().unwrap();
+        let row1_child = cell_showing(&c, 2, 1) + 1;
+        assert_eq!(
+            tab_after_in(&batch, 40),
+            Some(Some(row1_child)),
+            "horizontal={horizontal}: skips spare cell"
+        );
+
+        // Expanding to 40 rows and scrolling forward recycles cells out of creation order:
+        // overlay 40 must follow the active cell placed furthest along the list axis.
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 2,
+                prop: Prop::Count(40),
+            }],
+        );
+        c.commit();
+        bind_cells(&mut c, &mut next_id, &mut cells);
+        c.commit();
+
+        let scroll = if horizontal {
+            Point::new(px(900.0), px(0.0))
+        } else {
+            Point::new(px(0.0), px(900.0))
+        };
+        c.set_scroll_offset(2, scroll, 0);
+        c.commit();
+        bind_cells(&mut c, &mut next_id, &mut cells);
+        let batch = c.commit();
+
+        let list = c.nodes[c.key(2).unwrap() as usize].list.as_ref().unwrap();
+        let last_active_row = list
+            .slots
+            .iter()
+            .filter_map(|s| {
+                let idx = s.index?;
+                let cell = c.nodes.get(s.cell as usize)?;
+                (!cell.spare && !cell.left_behind).then_some((idx, cell.id))
+            })
+            .max_by_key(|&(idx, _)| idx)
+            .expect("active cell after scroll");
+        let last_active_child = last_active_row.1 + 1;
+        let current_tab_after = c.overlay(c.key(40).unwrap()).unwrap().tab_after;
+        assert_eq!(
+            current_tab_after,
+            Some(last_active_child),
+            "horizontal={horizontal}: follows furthest active cell after scroll (batch={:?})",
+            batch.as_ref().and_then(|b| tab_after_in(b, 40))
+        );
+
+        // Marking that furthest cell `left_behind` moves `tab_after` off it on commit.
+        let last_cell_key = c.key(last_active_row.1).unwrap();
+        c.set_left_behind(last_cell_key, true);
+        let batch = c.commit().unwrap();
+        let prev_active_child = cell_showing(&c, 2, last_active_row.0 - 1) + 1;
+        assert_eq!(
+            tab_after_in(&batch, 40),
+            Some(Some(prev_active_child)),
+            "horizontal={horizontal}: skips left_behind cell"
+        );
+    }
+}
+
+#[test]
 fn overlays_held_to_the_room_they_were_told_flip_at_their_natural_size() {
     use StyleValue::Number;
     let mut c = core();

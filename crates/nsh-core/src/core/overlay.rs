@@ -3725,11 +3725,45 @@ impl<M: TextEngine> Core<M> {
 
     /// The last native view in `key`'s subtree, depth first, overlays
     /// passed over. A view without one has none below it either (a culled
-    /// one, a span).
+    /// one, a span), and virtualized list cells that are `spare` or
+    /// `left_behind` show no active row.
     fn last_native_in(&self, key: Key) -> Option<NodeId> {
         let node = &self.nodes[key as usize];
-        if node.is_overlay() || !node.created {
+        if node.is_overlay() || !node.created || node.spare || node.left_behind {
             return None;
+        }
+        // A list recycles its cells, so their order in `node.children` is
+        // creation order rather than row order: pick the active cell placed
+        // furthest along the list's axis (then across it), matching
+        // `tree_order` in `commit.rs`.
+        if let Some(list) = &node.list {
+            let mut best: Option<((f32, f32), Key)> = None;
+            for &c in &node.children {
+                let child = &self.nodes[c as usize];
+                if child.is_overlay()
+                    || !child.created
+                    || child.spare
+                    || child.left_behind
+                    || child.frame.origin.x.0.is_nan()
+                    || child.frame.origin.y.0.is_nan()
+                {
+                    continue;
+                }
+                let at = child.frame.origin;
+                let pos = if list.horizontal {
+                    (at.x.0, at.y.0)
+                } else {
+                    (at.y.0, at.x.0)
+                };
+                if best
+                    .is_none_or(|(b, _)| pos.0.total_cmp(&b.0).then(pos.1.total_cmp(&b.1)).is_ge())
+                {
+                    best = Some((pos, c));
+                }
+            }
+            return best
+                .and_then(|(_, c)| self.last_native_in(c))
+                .or(Some(node.id));
         }
         node.children
             .iter()

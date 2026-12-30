@@ -324,6 +324,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.spare = spare;
+        self.tab_places_stale = true;
         self.selected_texts_changed(key);
         // A spare cell shows no row for views to follow (`follow.rs`).
         self.follow_changed |= !self.followers.is_empty();
@@ -348,6 +349,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.left_behind = left_behind;
+        self.tab_places_stale = true;
         if !node.created || node.spare {
             // Its new view gets them (`ensure_created`), or `set_spare`
             // sends them as it shows the cell again.
@@ -930,7 +932,11 @@ impl<M: TextEngine> Core<M> {
             } else {
                 rect(x, main_at, cell_cross, size.height)
             };
+            let moved = this.nodes[cell as usize].frame.origin != frame.origin;
             this.set_frame(cell, frame);
+            if moved {
+                this.tab_places_stale = true;
+            }
             this.set_left_behind(cell, false);
             this.set_spare(cell, false);
             if std::mem::take(&mut this.nodes[cell as usize].relaid) {
