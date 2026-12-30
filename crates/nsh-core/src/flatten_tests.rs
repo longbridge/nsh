@@ -266,6 +266,27 @@ fn a_menu_button_mounted_later_promotes_the_flat_box_around_it() {
 }
 
 #[test]
+fn a_flat_node_several_items_are_about_is_promoted_once() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    let events = || MountItem::Events {
+        id: 3,
+        events: EventMask::default(),
+    };
+    let mut items = vec![events(), events()];
+    items.extend([
+        create(6, ViewKind::Native),
+        component(6, MENU_BUTTON_COMPONENT),
+        insert(3, 6, None),
+    ]);
+    let out = show(&run(&mut f, items));
+    assert_eq!(out.iter().filter(|item| *item == "create 3").count(), 1);
+    // Nor does the next batch.
+    let out = show(&run(&mut f, vec![events()]));
+    assert_eq!(out, ["events 3"]);
+}
+
+#[test]
 fn direct_children_of_unknown_or_non_view_parents_stay_real() {
     let mut f = Flattener::new();
     run(
@@ -794,7 +815,6 @@ fn a_page_leaves_its_stack_before_what_is_in_it_is_deleted() {
             show(&run(&mut f, items)),
             ["remove 4", "delete 6", "delete 5", "delete 4"]
         );
-        assert_eq!(f.pages, [3]);
     }
 }
 
@@ -807,7 +827,6 @@ fn a_stack_deleted_with_its_pages_takes_none_out_first() {
         show(&run(&mut f, released.into())),
         ["delete 3", "delete 6", "delete 5", "delete 4", "delete 2"]
     );
-    assert!(f.pages.is_empty());
 }
 
 #[test]

@@ -110,7 +110,7 @@ impl Node {
     }
 }
 
-/// What a batch says of a node ([`Flattener::choose`]).
+/// What a batch says of a node ([`Flattener::plan`]).
 #[derive(Debug, Default)]
 struct Mention {
     /// Created in the batch, as this kind.
@@ -123,18 +123,31 @@ struct Mention {
     needs_view: bool,
 }
 
+/// What [`Flattener::plan`] reads in a batch.
+struct Plan {
+    /// The nodes it creates that can be flat.
+    flat: FxHashSet<NodeId>,
+    /// The flat nodes of before that need a view now, once each: an item other
+    /// than those a flat node takes is about them, or a `MenuButton`'s native
+    /// button goes into them (module docs).
+    promoted: Vec<NodeId>,
+    /// What it deletes that is not known yet: it creates that too.
+    passing: FxHashSet<NodeId>,
+    /// The pages it deletes.
+    pages: Vec<NodeId>,
+}
+
 /// Keeps the logical tree of one root's views and rewrites its batches so
 /// layout-only nodes get no native view (module docs).
 #[derive(Debug, Default)]
 pub struct Flattener {
     nodes: FxHashMap<NodeId, Node>,
-    /// The pages in it: few, so a batch that deletes something looks for them
-    /// here, not at the kind of everything it deletes.
-    pages: Vec<NodeId>,
     /// Whether the batch being rewritten animates the frames that follow.
     animates: bool,
     /// The views it moves on their own ([`moved_apart`]), once asked for.
     apart: Option<Vec<NodeId>>,
+    /// [`Plan::promoted`] of the batch before, kept for its allocation.
+    promoted: Vec<NodeId>,
 }
 
 impl Flattener {
@@ -170,33 +183,28 @@ impl Flattener {
 
     /// Rewrite `batch` in place for the platform.
     pub fn rewrite(&mut self, batch: &mut MountBatch) {
-        let (flat, around_buttons) = self.choose(&batch.items);
-        // What the batch both creates and deletes is not known yet.
-        let mut passing: FxHashSet<NodeId> = FxHashSet::default();
-        let mut deletes = false;
-        for item in &batch.items {
-            if let MountItem::Delete { id } = item {
-                deletes = true;
-                if let Some(node) = self.nodes.get_mut(id) {
-                    node.deleting = true;
-                } else {
-                    passing.insert(*id);
-                }
-            }
-        }
+        let Plan {
+            flat,
+            promoted,
+            passing,
+            pages,
+        } = self.plan(&batch.items);
         self.animates = false;
         self.apart = None;
         let items = std::mem::take(&mut batch.items);
-        // A page taken out is an item more.
-        let mut out = Vec::with_capacity(items.len() + usize::from(deletes));
+        // A page taken out may be an item more.
+        let mut out = Vec::with_capacity(items.len() + pages.len());
         // Before the batch's own items (module docs).
-        for id in items.iter().filter_map(promoted_by).chain(around_buttons) {
-            if self.is_flat(id) {
-                self.promote(id, &mut out);
-            }
+        for &id in &promoted {
+            self.promote(id, &mut out);
         }
-        if deletes {
-            self.take_out_pages(&mut out);
+        self.promoted = promoted;
+        for id in pages {
+            let stack = self.nodes.get(&id).and_then(|page| page.parent);
+            if stack.is_some_and(|id| self.nodes.get(&id).is_none_or(|stack| !stack.deleting)) {
+                self.detach(id);
+                out.push(MountItem::Remove { id });
+            }
         }
         let mut items = items.into_iter();
         while let Some(item) = items.next() {
@@ -205,31 +213,25 @@ impl Flattener {
         batch.items = out;
     }
 
-    /// Takes the pages the batch deletes out of the stacks it keeps (module
-    /// docs). Not inlined: that costs the loops of [`Self::rewrite`], which
-    /// see every item, about 1 %.
-    #[inline(never)]
-    fn take_out_pages(&mut self, out: &mut Vec<MountItem>) {
-        let mut pages = std::mem::take(&mut self.pages);
-        pages.retain(|&id| {
-            let Some(page) = self.nodes.get(&id).filter(|page| page.deleting) else {
-                return true;
-            };
-            let kept = |id| self.nodes.get(&id).is_none_or(|stack| !stack.deleting);
-            if page.parent.is_some_and(kept) {
-                self.detach(id);
-                out.push(MountItem::Remove { id });
-            }
-            false
-        });
-        self.pages = pages;
-    }
-
-    /// The nodes this batch creates that can be flat, and those it inserts
-    /// a `MenuButton`'s native button into, which cannot (module docs).
-    fn choose(&self, items: &[MountItem]) -> (FxHashSet<NodeId>, Vec<NodeId>) {
+    /// Reads the batch ahead: one look at every item, as every batch pays for
+    /// it. Marks the nodes it deletes.
+    fn plan(&mut self, items: &[MountItem]) -> Plan {
+        let mut promoted = std::mem::take(&mut self.promoted);
+        promoted.clear();
+        let mut passing: FxHashSet<NodeId> = FxHashSet::default();
+        let mut pages = Vec::new();
         let mut mentions: FxHashMap<NodeId, Mention> = FxHashMap::default();
         let mut buttons: FxHashSet<NodeId> = FxHashSet::default();
+        let nodes = &mut self.nodes;
+        let mut needs_view =
+            |nodes: &FxHashMap<NodeId, Node>, mentions: &mut FxHashMap<_, Mention>, id| {
+                let mention = mentions.entry(id).or_default();
+                if !std::mem::replace(&mut mention.needs_view, true)
+                    && nodes.get(&id).is_some_and(|node| node.flat)
+                {
+                    promoted.push(id);
+                }
+            };
         let mut animating_inserts = false;
         for item in items {
             match item {
@@ -250,7 +252,7 @@ impl Flattener {
                     let parent_kind = mentions
                         .get(parent)
                         .and_then(|m| m.created)
-                        .or_else(|| self.nodes.get(parent).map(|n| n.kind));
+                        .or_else(|| nodes.get(parent).map(|n| n.kind));
                     if parent_kind == Some(ViewKind::View)
                         && let Some(mention) = mentions.get_mut(child)
                     {
@@ -260,26 +262,33 @@ impl Flattener {
                 MountItem::LayoutAnimation(animation) => {
                     animating_inserts = animation.create.is_some();
                 }
+                MountItem::Delete { id } => {
+                    if let Some(node) = nodes.get_mut(id) {
+                        node.deleting = true;
+                        if node.kind == ViewKind::Screen {
+                            pages.push(*id);
+                        }
+                    } else {
+                        passing.insert(*id);
+                    }
+                }
                 MountItem::Remove { .. }
-                | MountItem::Delete { .. }
                 | MountItem::Frame { .. }
                 | MountItem::Overflow { .. }
                 | MountItem::TreeOrder(_) => {}
                 other => {
                     if let Some(id) = subject(other) {
-                        mentions.entry(id).or_default().needs_view = true;
+                        needs_view(nodes, &mut mentions, id);
                     }
                 }
             }
         }
-        let mut around_buttons = Vec::new();
         if !buttons.is_empty() {
             for item in items {
                 if let MountItem::Insert { parent, child, .. } = item
                     && buttons.contains(child)
                 {
-                    mentions.entry(*parent).or_default().needs_view = true;
-                    around_buttons.push(*parent);
+                    needs_view(nodes, &mut mentions, *parent);
                 }
             }
         }
@@ -288,7 +297,12 @@ impl Flattener {
             .filter(|(_, m)| m.fits && !m.needs_view)
             .map(|(id, _)| id)
             .collect();
-        (flat, around_buttons)
+        Plan {
+            flat,
+            promoted,
+            passing,
+            pages,
+        }
     }
 
     fn apply(
@@ -302,10 +316,6 @@ impl Flattener {
         match item {
             MountItem::Create { id, kind } => {
                 let is_flat = flat.contains(&id);
-                let deleting = passing.contains(&id);
-                if kind == ViewKind::Screen && !deleting {
-                    self.pages.push(id);
-                }
                 self.nodes.insert(
                     id,
                     Node {
@@ -316,7 +326,7 @@ impl Flattener {
                         frame: None,
                         last: None,
                         carried: NOT_CARRIED,
-                        deleting,
+                        deleting: passing.contains(&id),
                     },
                 );
                 if !is_flat {
@@ -679,21 +689,6 @@ fn rounds_to(a: Bounds<Points>, b: Bounds<Points>) -> bool {
         && near(a.top(), b.top())
         && near(a.right(), b.right())
         && near(a.bottom(), b.bottom())
-}
-
-/// The node an item promotes when that node is flat: the one it is about,
-/// unless the item is one a flat node takes (module docs).
-fn promoted_by(item: &MountItem) -> Option<NodeId> {
-    match item {
-        MountItem::Create { .. }
-        | MountItem::Insert { .. }
-        | MountItem::Remove { .. }
-        | MountItem::Delete { .. }
-        | MountItem::Frame { .. }
-        | MountItem::Overflow { .. }
-        | MountItem::TreeOrder(_) => None,
-        other => subject(other),
-    }
 }
 
 /// The view an item is about, for the items that name one.
