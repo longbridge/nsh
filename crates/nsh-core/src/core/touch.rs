@@ -358,6 +358,11 @@ impl<M: TextEngine> Core<M> {
         self.hold_pressed(Side::Rust, Some(id));
         let event = self.responder_event_now(about, touch);
         self.responder_event(target, |el| el.grant.as_ref(), event);
+        // As JS's grants (`nsh-js`): one as a finger goes down leaves the
+        // presses inside be.
+        if touch.phase == TouchPhase::Move {
+            self.commands.push((id, Command::EndPresses));
+        }
         self.block_native(Side::Rust, block.then_some(id));
     }
 
