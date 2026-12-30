@@ -28,8 +28,8 @@ use objc2::{
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSMutableAttributedString,
-    NSMutableDictionary, NSNumber, NSObject, NSRange, NSSet, NSString,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSComparisonResult, NSDictionary,
+    NSMutableAttributedString, NSMutableDictionary, NSNumber, NSObject, NSRange, NSSet, NSString,
 };
 use objc2_ui_kit::{
     NSFontAttributeName, NSForegroundColorAttributeName, NSKernAttributeName,
@@ -1876,9 +1876,32 @@ fn backspace_on_empty(view: &UIView) {
     }
 }
 
+/// What the hidden field of a custom view holds before the word typed last.
+/// UIKit goes on deleting while Backspace is held only if there is something
+/// to delete.
+const PADDING: &str = "                ";
+
+/// How the user's keyboard made `text` of `word`: the Backspaces that take
+/// away what is gone, and what it typed then. A keyboard changes a word without
+/// marking it, as it makes 한 of 하: that is a Backspace for each code point it
+/// replaces. If it only deletes, the user has pressed Backspace, once.
+fn edit<'a>(word: &str, text: &'a str) -> (usize, &'a str) {
+    let kept: usize = word
+        .chars()
+        .zip(text.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum();
+    let (gone, typed) = (word[kept..].chars().count(), &text[kept..]);
+    (if typed.is_empty() { gone.min(1) } else { gone }, typed)
+}
+
 pub(crate) struct CustomImeIvars {
     /// The text being composed as the app knows it, empty while none is.
     composed: RefCell<String>,
+    /// What the field holds that is no news to the app: [`PADDING`], and the
+    /// word typed last, as the keyboard may change it.
+    known: RefCell<String>,
     detaching: Cell<bool>,
 }
 
@@ -1904,27 +1927,37 @@ define_class!(
         }
 
         /// `UIControlEventEditingChanged`: the user edited the field, which
-        /// holds only what the app has not heard yet. UIKit has several
-        /// methods to edit a text field, which of them it calls depends on the
-        /// keyboard, and some are private: so none is overridden, and the text
-        /// they leave is read.
+        /// holds the word typed last and what the app has not heard yet. UIKit
+        /// has several methods to edit a text field, which of them it calls
+        /// depends on the keyboard, and some are private: so none is
+        /// overridden, and the text they leave is read.
         #[unsafe(method(nshTextChanged))]
         fn text_changed(&self) {
             let text = self.text().map(|t| t.to_string()).unwrap_or_default();
-            // Then all of it is marked. A part the user confirms, as a word of
-            // a Japanese sentence, comes in an edit of its own first, which
-            // leaves nothing marked.
+            let known = self.ivars().known.take();
+            let (gone, typed) = edit(&known, &text);
+            let kept = &text[..text.len() - typed.len()];
+            if let Some(owner) = self.owner() {
+                for _ in 0..gone {
+                    crate::keyboard::screen_key(&owner, crate::keyboard::BACKSPACE);
+                }
+            }
+            // All that is typed is marked then. A part the user confirms, as a
+            // word of a Japanese sentence, comes in an edit of its own first,
+            // which leaves nothing marked.
             if marked_text(self).is_some() {
-                self.compose(text);
+                self.ivars().known.replace(kept.to_owned());
+                self.compose(typed.to_owned());
                 return;
             }
-            if !text.is_empty() {
-                self.setText(None);
+            let was_composing = self.take_composition();
+            if was_composing || kept.len() < PADDING.len() || typed.ends_with(char::is_whitespace) {
+                self.start_word();
+            } else {
+                self.ivars().known.replace(text.clone());
             }
             // A Tab that finds no other stop is typed too, but is no text.
-            let text = text.replace(char::is_control, "");
-            let was_composing = self.take_composition();
-            self.commit(text, was_composing);
+            self.commit(typed.replace(char::is_control, ""), was_composing);
         }
 
         /// None: what it holds is not the app's text, and a paste is not
@@ -1950,6 +1983,9 @@ define_class!(
                 && !was
                 && let Some(owner) = self.owner()
             {
+                if let Some(target) = owner.keyboard_target() {
+                    target.keyboard().set_field(self);
+                }
                 owner.ime_field_focused();
             }
             accepted
@@ -1984,6 +2020,9 @@ define_class!(
                 let _: () =
                     unsafe { msg_send![super(self), pressesBegan: presses, withEvent: event] };
                 return;
+            }
+            if !crate::keyboard::types_on(presses, self.mtm()) {
+                self.end_word();
             }
             if let Some(owner) = self.owner()
                 && crate::keyboard::custom_ime_began(&owner, presses)
@@ -2029,6 +2068,7 @@ impl CustomImeField {
     pub(crate) fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(CustomImeIvars {
             composed: RefCell::default(),
+            known: RefCell::default(),
             detaching: Cell::new(false),
         });
         let frame = CGRect::new(CGPoint::ZERO, CGSize::new(1.0, 1.0));
@@ -2039,6 +2079,7 @@ impl CustomImeField {
         field.setAlpha(0.0);
         field.setIsAccessibilityElement(false, mtm);
         field.setAccessibilityElementsHidden(true, mtm);
+        field.start_word();
         // SAFETY: the field implements the action, and a control does not
         // retain its target.
         unsafe {
@@ -2087,6 +2128,33 @@ impl CustomImeField {
     fn owner(&self) -> Option<Retained<crate::native_view::NshView>> {
         self.superview()
             .and_then(|v| v.downcast::<crate::native_view::NshView>().ok())
+    }
+
+    /// The keyboard starts a new word and changes the last no more: the app may
+    /// have moved its caret, or changed its text.
+    pub(crate) fn end_word(&self) {
+        if !self.is_composing_state() && *self.ivars().known.borrow() != PADDING {
+            self.start_word();
+        }
+    }
+
+    fn start_word(&self) {
+        self.setText(Some(&NSString::from_str(PADDING)));
+        self.ivars().known.replace(PADDING.to_owned());
+    }
+
+    /// Keeps the caret at the end, where all is typed: arrow keys the app does
+    /// not take and the on-screen keyboard's trackpad would move it.
+    pub(crate) fn keep_caret(&self) {
+        if marked_text(self).is_some() {
+            return;
+        }
+        let end = self.endOfDocument();
+        if let Some(caret) = self.selectedTextRange()
+            && self.comparePosition_toPosition(&caret.start(), &end) != NSComparisonResult::Same
+        {
+            self.setSelectedTextRange(self.textRangeFromPosition_toPosition(&end, &end).as_deref());
+        }
     }
 
     /// `text` is being composed now: tells the app if it is new.
@@ -2143,9 +2211,10 @@ impl CustomImeField {
     /// Cancels an active composition exactly once and clears UIKit's marked
     /// text session.
     pub(crate) fn cancel_composition(&self) {
+        self.end_word();
         if self.take_composition() {
             // Before it is unmarked, which would commit it.
-            self.setText(None);
+            self.start_word();
             // SAFETY: UITextField implements UITextInput on the main thread.
             let _: () = unsafe { msg_send![self, unmarkText] };
             if let Some(owner) = self.owner() {
@@ -4019,6 +4088,23 @@ mod tests {
     #[test]
     fn a_missing_content_type_is_none() {
         assert!(ios17_content_type(c"UITextContentTypeThatDoesNotExist").is_none());
+    }
+
+    #[test]
+    fn a_keyboards_change_is_backspaces_and_text() {
+        for (word, text, change) in [
+            ("", "ㅎ", (0, "ㅎ")),
+            ("ㅎ", "하", (1, "하")),
+            ("안하", "안한", (1, "한")),
+            ("한", "한ㄱ", (0, "ㄱ")),
+            ("tieng", "tiếng", (3, "ếng")),
+            ("ghar", "घर ", (4, "घर ")),
+            ("ab", "a", (1, "")),
+            // One emoji of two characters.
+            ("a👍🏽", "a", (1, "")),
+        ] {
+            assert_eq!(edit(word, text), change, "{word:?} to {text:?}");
+        }
     }
 
     /// A sink gives no rect for its text, so the keyboard's autocorrection

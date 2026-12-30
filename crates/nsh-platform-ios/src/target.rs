@@ -864,6 +864,9 @@ impl EventTarget {
     /// down, a hardware key): told before it acts, so the focus it moves
     /// shows or not (`focus-visible:`).
     pub(crate) fn input_with(&self, modality: nsh_core::platform::InputModality) {
+        if modality == nsh_core::platform::InputModality::Pointer {
+            self.ivars().keyboard.end_word();
+        }
         self.ivars().control.set_input_modality(modality);
     }
 
