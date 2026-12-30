@@ -541,7 +541,7 @@ fn cached_commit(repo: &Path, rev: &str) -> Option<String> {
 
 /// The directory of nsh's own nshm `name` ([`rust_app::OWN_NSHM`]) in a
 /// repository of nsh that `origin` is: `crates/<name>`.
-fn own_crate(name: &str, origin: &Origin) -> Option<String> {
+pub(super) fn own_crate(name: &str, origin: &Origin) -> Option<String> {
     (matches!(origin, Origin::Git { .. }) && rust_app::OWN_NSHM.contains(&name))
         .then(|| format!("crates/{name}"))
 }
