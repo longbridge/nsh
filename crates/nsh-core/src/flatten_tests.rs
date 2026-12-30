@@ -602,14 +602,14 @@ fn shared_elements_that_start_together_keep_their_own_moves() {
         .iter()
         .position(|i| matches!(i, MountItem::FrameContent { .. }));
     let (before, after) = out.split_at(content.unwrap());
-    assert_eq!(moves(before)[2..], ["frame 4 21 102.5 10"]);
+    // Each start is placed once, with the other.
+    assert_eq!(
+        moves(before)[2..],
+        ["frame 4 21 102.5 10", "frame 5 23 104.5 10"]
+    );
     assert_eq!(
         moves(after),
-        [
-            "frame 4 21 102 10 animated",
-            "frame 5 23 104.5 10",
-            "frame 5 23 104 10 animated",
-        ]
+        ["frame 4 21 102 10 animated", "frame 5 23 104 10 animated"]
     );
 }
 

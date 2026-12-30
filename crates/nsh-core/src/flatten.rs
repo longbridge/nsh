@@ -44,7 +44,7 @@
 //! more is a change of the content, and stays at once, as does the start of a
 //! view's own move (a shared element is placed where its move starts, at once,
 //! then sent to where it ends). That start can be as near as rounding: it is
-//! sent once the end follows ([`Node::start_apart`]).
+//! sent once the end follows ([`Flattener::start_apart`]).
 //!
 //! The batch the core produced is the logical tree; only the platform sees
 //! the rewritten one. Design and measurements: longbridge/nsh-docs
@@ -143,44 +143,11 @@ impl Node {
         true
     }
 
-    /// What was taken for rounding was where a move of the view's own starts:
-    /// place it there at once, before that move.
-    fn start_apart(&mut self, id: NodeId, out: &mut Vec<MountItem>) {
-        if self.carried == NOT_CARRIED
-            || self.carried & ROUNDED == 0
-            || self.carried_frame(id, out).is_none()
-        {
-            return;
-        }
-        let Some(frame) = self.last else {
-            return;
-        };
-        self.carried = NOT_CARRIED;
-        let start = MountItem::Frame { id, frame };
-        let now = LayoutAnimation::default();
-        // The core sets the animation right after the starts, so usually
-        // nothing has moved with it yet and it is the last item.
-        if let [.., MountItem::LayoutAnimation(before), last] = &out[..]
-            && before.update.is_none()
-            && matches!(last, MountItem::LayoutAnimation(_))
-        {
-            let at = out.len() - 1;
-            out.push(start);
-            out.swap(at, at + 1);
-            return;
-        }
-        let animation = out.iter().rev().find_map(|item| match item {
-            MountItem::LayoutAnimation(animation) => Some(*animation),
-            _ => None,
-        });
-        match animation.filter(|a| a.update.is_some()) {
-            Some(animation) => out.extend([
-                MountItem::LayoutAnimation(now),
-                start,
-                MountItem::LayoutAnimation(animation),
-            ]),
-            None => out.push(start),
-        }
+    /// Whether it was rounded anew in the batch being rewritten to `out`.
+    fn rounded(&self, id: NodeId, out: &mut [MountItem]) -> bool {
+        self.carried != NOT_CARRIED
+            && self.carried & ROUNDED != 0
+            && self.carried_frame(id, out).is_some()
     }
 }
 
@@ -207,6 +174,10 @@ pub struct Flattener {
     /// Whether one of its flat nodes took a view along under a layout
     /// animation: until then no frame rounds a move anew.
     carries: bool,
+    /// The views whose own frame rounded a move anew since the layout
+    /// animation was last turned off: for a shared element, where the moves
+    /// that follow start ([`Flattener::start_apart`]).
+    rounded: Vec<NodeId>,
     /// Kept for [`Flattener::real_descendants`], so that moving a flat node
     /// allocates nothing.
     views: Vec<NodeId>,
@@ -259,6 +230,7 @@ impl Flattener {
         }
         self.animates = false;
         self.carries = false;
+        self.rounded.clear();
         let items = std::mem::take(&mut batch.items);
         let mut out = Vec::with_capacity(items.len());
         // Before the batch's own items (module docs).
@@ -433,12 +405,15 @@ impl Flattener {
             }
             MountItem::LayoutAnimation(animation) => {
                 self.animates = animation.update.is_some();
+                if !self.animates {
+                    self.rounded.clear();
+                }
                 out.push(item);
             }
             // It is about the frame that follows, not the start of the move.
             MountItem::FrameContent { id, .. } if self.carries => {
-                if let Some(node) = self.nodes.get_mut(&id) {
-                    node.start_apart(id, out);
+                if self.nodes.get(&id).is_some_and(|n| n.rounded(id, out)) {
+                    self.start_apart(id, out);
                 }
                 out.push(item);
             }
@@ -601,6 +576,7 @@ impl Flattener {
     }
 
     /// Send real `id`'s frame, if it has one ([`Flattener::place`]).
+    #[inline(always)]
     fn sync_frame(&mut self, id: NodeId, cause: Cause, out: &mut Vec<MountItem>) {
         let Some(node) = self.nodes.get(&id) else {
             return;
@@ -614,6 +590,9 @@ impl Flattener {
     /// coordinates. One that is there already is not sent again, unless the
     /// core sent it, and one that only rounds anew goes in place of the frame a
     /// flat node's move gave the view in this batch (module docs).
+    // This and `sync_frame` run for each view of a flat node that moves, where
+    // calling them costs up to a tenth more instructions.
+    #[inline(always)]
     fn place(
         &mut self,
         id: NodeId,
@@ -636,22 +615,74 @@ impl Flattener {
         if cause != Cause::Own && node.last == Some(placed) {
             return;
         }
+        if self.animates && cause == Cause::Along {
+            node.last = Some(placed);
+            node.carried = out.len() as u32;
+            self.carries = true;
+            out.push(MountItem::Frame { id, frame: placed });
+            return;
+        }
         if self.carries && node.carried != NOT_CARRIED && cause != Cause::Placed {
-            if self.animates {
-                if cause == Cause::Own {
-                    node.start_apart(id, out);
+            if !self.animates {
+                if node.round_anew(id, placed, out) {
+                    if cause == Cause::Own {
+                        self.rounded.push(id);
+                    }
+                    return;
                 }
-            } else if node.round_anew(id, placed, out) {
+            } else if node.rounded(id, out) {
+                self.start_apart(id, out);
+                if let Some(node) = self.nodes.get_mut(&id) {
+                    node.last = Some(placed);
+                }
+                out.push(MountItem::Frame { id, frame: placed });
                 return;
             }
         }
         node.last = Some(placed);
         node.carried = NOT_CARRIED;
-        if self.animates && cause == Cause::Along {
-            node.carried = out.len() as u32;
-            self.carries = true;
-        }
         out.push(MountItem::Frame { id, frame: placed });
+    }
+
+    /// What was taken for rounding was where a move of `id`'s own starts: place
+    /// it there at once, before that move. So were the views rounded with it,
+    /// as the core turns the animation off for the starts of one move alone.
+    #[cold]
+    fn start_apart(&mut self, id: NodeId, out: &mut Vec<MountItem>) {
+        if !self.rounded.contains(&id) {
+            self.rounded.clear();
+            self.rounded.push(id);
+        }
+        // The core sets the animation right after the starts, so usually
+        // nothing has moved with it yet and it is the last item.
+        let animation = match &out[..] {
+            [
+                ..,
+                MountItem::LayoutAnimation(before),
+                MountItem::LayoutAnimation(_),
+            ] if before.update.is_none() => out.pop(),
+            _ if self.animates => {
+                let animation = out.iter().rev().find_map(|item| match item {
+                    MountItem::LayoutAnimation(a) => Some(MountItem::LayoutAnimation(*a)),
+                    _ => None,
+                });
+                out.push(MountItem::LayoutAnimation(LayoutAnimation::default()));
+                animation
+            }
+            _ => None,
+        };
+        for id in self.rounded.drain(..) {
+            let Some(node) = self.nodes.get_mut(&id) else {
+                continue;
+            };
+            if node.rounded(id, out)
+                && let Some(frame) = node.last
+            {
+                node.carried = NOT_CARRIED;
+                out.push(MountItem::Frame { id, frame });
+            }
+        }
+        out.extend(animation);
     }
 
     /// The views that stand for `id`, in tree order: its own, or for a flat
@@ -701,9 +732,19 @@ impl Flattener {
     }
 }
 
-/// Where `id` is in `ids`, looked for from the end: eight at a time, as a list
-/// can have thousands of views in one parent.
+/// Where `id` is in `ids`, looked for from the end.
+#[inline(always)]
 fn last_position(ids: &[NodeId], id: NodeId) -> Option<usize> {
+    if ids.len() < 8 {
+        return ids.iter().rposition(|c| *c == id);
+    }
+    last_position_by_eights(ids, id)
+}
+
+/// [`last_position`] in a list that can have thousands of views: eight at a
+/// time.
+#[inline(never)]
+fn last_position_by_eights(ids: &[NodeId], id: NodeId) -> Option<usize> {
     let mut end = ids.len();
     while let Some(start) = end.checked_sub(8) {
         if ids[start..end]
