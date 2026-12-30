@@ -301,6 +301,8 @@ Things that were found the hard way. Read the section of the area you change bef
   glyphs can have less ascent or descent than its Latin ellipsis, even in one style. A measurement that skips
   truncating must bound both the rest of the source line and the marked token. A font containing U+2026 can
   supply the token's metrics without a new line; a missing glyph or a run delegate needs the actual token.
+  A line a frame set to a fixed `lineHeight` can be lower than its own fonts, so what is cut from it is
+  compared with its runs.
   When growth is computed, `truncated_line_growth` reuses `Prepared`'s framesetter for the set line and
   already-resolved run fonts in `line_slot` (unless an unused source font still elevates the line), avoiding
   fresh CoreText variation-fallback framesetters (~300 µs each on intermediate weights and weight 900).
@@ -409,11 +411,11 @@ Things that were found the hard way. Read the section of the area you change bef
   `lineHeight`. A text area as tall as its text (`onContentSizeChange`) held a line a point taller than its box, so an
   empty composer's placeholder scrolled and bounced under a quick swipe (8 points on the iOS 18.6 simulator), and a
   `lineHeight` left the lines packed at the top of the box. `Area` gives its text a paragraph style of the core's lines
-  (`AreaLines`: each as tall as the core's first, less the font's leading that TextKit adds below it, rounded up as the
-  text view rounds its content size up) and insets its text container by the core's space around the glyphs. A
-  negative inset lifts the glyphs but counts for nothing in the content size, and spacing between lines also goes
-  under an empty text view's line, so where the core steps later lines further apart than its first (a font with a
-  leading at a `lineHeight`) TextKit's lines stay a little closer instead.
+  (`AreaLines`: each as tall as the core's first, less the font's leading that TextKit adds below it) and insets its
+  text container by the core's space around the glyphs. A negative inset lifts the glyphs but counts for nothing in the
+  content size, and spacing between lines also goes under an empty text view's line, so where the core steps later
+  lines further apart than its first (a font with a leading, such as Hiragino Sans, without a `lineHeight`) TextKit's
+  lines stay closer instead.
 - **A TextKit 2 `UITextView` scrolls back to its first line whenever its text container takes a new width**, focused
   or not (verified on the iOS 26.5 simulator, and by `tests/text_area` on 18.6; a height change keeps the offset, and
   so does TextKit 1, which touching `layoutManager` would switch a text view to for good): a text area that narrows as
@@ -1902,7 +1904,9 @@ Things that were found the hard way. Read the section of the area you change bef
 - **AppKit's caret is as tall as a line fragment**, and a fragment with a minimum line height holds the extra space above
   the text (15 pt system font, 24 pt lines: `NSTextInsertionIndicator` 24 tall, text 18 tall at the fragment's bottom). A
   fragment of the font's height with `lineSpacing`, and half of it as the container's inset, gives a caret as tall as
-  the text and text in the middle of the same 24 pt lines (`LineBox`).
+  the text and text in the middle of the same 24 pt lines (`LineBox`). TextKit adds the font's line gap below each of
+  them too (7 pt for Hiragino Sans at 14 pt), so under a `lineHeight` such a font is laid out without its leading
+  (`usesFontLeading`). Fonts without a gap keep it: the system font at 16 pt stands a point higher with it off.
 
 ## Testing on simulators and emulators
 
