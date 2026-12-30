@@ -624,6 +624,9 @@ impl DisplayMap {
             &mut laid,
             &mut self.scratch,
         );
+        // Wrapped lines have more rows than lines: up to twice the room.
+        laid.rows.shrink_to_fit();
+        laid.widths.shrink_to_fit();
         self.rows = laid.rows;
         *self.widths.get_mut() = laid.widths;
         self.line_rows = laid.line_rows;
@@ -1983,7 +1986,8 @@ fn wrap<const ASCII: bool>(
             at_offset = at;
             at_start_x = x;
         }
-        let blank = label.is_none() && unit.chars().all(char::is_whitespace);
+        // Asked of a unit past the edge, and of each in an ASCII line.
+        let blank = || label.is_none() && unit.chars().all(char::is_whitespace);
         let advance = match label {
             Some(label) => label.width,
             None => faced.advance(start + at, unit, x),
@@ -1991,7 +1995,7 @@ fn wrap<const ASCII: bool>(
         // `at < text.len()` keeps end-of-line empty-range labels on the last
         // visual row: they never soft-wrap, so a long EOL label overflows the
         // wrap width and triggers horizontal scroll.
-        while !blank && at > row_start && at < text.len() && x + advance > available {
+        while at > row_start && at < text.len() && x + advance > available && !blank() {
             let found = if ascii {
                 break_at.filter(|&(offset, _)| offset > row_start)
             } else {
@@ -2020,7 +2024,7 @@ fn wrap<const ASCII: bool>(
         }
         x += advance;
         // The indentation is no place to break: a row of only it is no use.
-        if ascii && blank && at + unit.len() > lead {
+        if ascii && blank() && at + unit.len() > lead {
             break_at = Some((at + unit.len(), x));
         }
     }
