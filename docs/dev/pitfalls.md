@@ -150,7 +150,13 @@ Things that were found the hard way. Read the section of the area you change bef
   The boxes in a box are counted in its tree and the ones around it on the way down (`View::nest`), which is part of the cache's key.
   Both stop at a box of a fixed size, as a change in there does not clear the caches above it
   (`boxes_in_a_fixed_box_do_not_count_as_nested`), but not at `flex: 1`: that is a relayout boundary only in a parent of a definite
-  size.
+  size. Stretched flex-column wrappers (`alignItems: "normal"` or `"stretch"` without wrapping or auto side margins) do not hug their
+  content and do not increment `View::nest` (`stretched_normal_column_wrappers_do_not_exhaust_percentage_nesting`). A percentage-reading
+  item inside a flex container waits for a known parent width before taking the width-first pass only when its immediate flex parent is
+  guaranteed to resolve that width before finalizing its height (`width_settling_kept_when_flex_parent_will_not_resolve_width`), and
+  `View::keyed` ignores `known_dimensions_are_definite.height` during `ComputeSize` when no non-fixed descendant can observe a definite
+  height (`Widths::def_height`), keeping layout counts for wrapped nested boxes bounded
+  (`default_wrappers_around_nested_boxes_do_not_multiply_layouts`).
 - **`MountItem::Insert` positions by sibling (`before`), not by index**: platforms insert their own subviews into containers
   (`UIRefreshControl` at the bottom, scroll indicators), which would shift indices.
 - **Platforms clamp scroll offsets to the content**: UIKit clamps `contentOffset` when `contentSize` shrinks, Android's

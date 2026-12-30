@@ -3074,6 +3074,228 @@ fn nested_boxes_with_percentages_do_not_multiply_layouts() {
     }
 }
 
+/// Default stretched wrappers (including `width: "100%"` ones) around nested
+/// content-sized boxes do not count towards `WIDTHS_IN`, and still keep layout
+/// counts at or below `main`'s while boxes within the limit hold their heights.
+#[test]
+fn default_wrappers_around_nested_boxes_do_not_multiply_layouts() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let long = "a reply that is long enough to wrap to more than one line at every nested width";
+    let run = |rows: u32, boxes: u32| -> (u64, Vec<(f32, f32)>) {
+        let mut c = core();
+        let mut ops = vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("width", number(300.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ];
+        let mut next_id: NodeId = 3;
+        let mut first_row = Vec::new();
+        for r in 0..rows {
+            let mut parent = 2;
+            for w in 0..4 {
+                let id = next_id;
+                next_id += 1;
+                ops.push(Op::Create { id, tag: Tag::View });
+                if w % 2 == 1 {
+                    ops.push(style_op(id, &[("width", text("100%"))]));
+                }
+                ops.push(Op::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                });
+                parent = id;
+            }
+            for _ in 0..boxes {
+                let id = next_id;
+                let tid = next_id + 1;
+                let sid = next_id + 2;
+                next_id += 3;
+                ops.extend([
+                    Op::Create { id, tag: Tag::View },
+                    style_op(
+                        id,
+                        &[("alignSelf", text("flex-start")), ("maxWidth", text("82%"))],
+                    ),
+                    Op::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    Op::Create {
+                        id: tid,
+                        tag: Tag::Text,
+                    },
+                    Op::CreateText {
+                        id: sid,
+                        text: long.into(),
+                    },
+                    Op::Insert {
+                        parent: tid,
+                        child: sid,
+                        before: None,
+                    },
+                    Op::Insert {
+                        parent: id,
+                        child: tid,
+                        before: None,
+                    },
+                ]);
+                if r == 0 {
+                    first_row.push((id, tid));
+                }
+                parent = id;
+            }
+        }
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        let heights = first_row
+            .into_iter()
+            .map(|(b, t)| {
+                (
+                    frame_of(&batch, b).unwrap().size.height.0,
+                    frame_of(&batch, t).unwrap().size.height.0,
+                )
+            })
+            .collect();
+        (c.layout.computed, heights)
+    };
+    // Bounds match `main` before default wrappers stopped counting towards
+    // `WIDTHS_IN` (for 1..=4 boxes) and stay bounded past the limit.
+    for (boxes, rows, max_layouts) in [
+        (1, 200, 3_204),
+        (2, 200, 6_204),
+        (3, 100, 5_404),
+        (4, 50, 4_454),
+        (8, 1, 350),
+        (12, 1, 1_050),
+    ] {
+        let (layouts, heights) = run(rows, boxes);
+        assert!(
+            layouts <= max_layouts,
+            "{boxes} nested boxes x {rows} rows under 4 wrappers: {layouts} > {max_layouts}"
+        );
+        // Up to 4 boxes (3 percentage-reading containers <= WIDTHS_IN), each
+        // box must hold its own text plus its nested child without overflow.
+        if boxes <= 4 {
+            for i in 0..heights.len() {
+                let expected = heights[i].1 + heights.get(i + 1).map_or(0.0, |&(h, _)| h);
+                assert_eq!(
+                    heights[i].0, expected,
+                    "{boxes} boxes, level {i}: height {} != expected {expected}",
+                    heights[i].0
+                );
+            }
+        }
+    }
+}
+
+/// Normalizing `known_dimensions_are_definite.height` in `View::keyed` must
+/// still distinguish definite vs indefinite heights whenever a subtree can
+/// observe them (such as percentage-height children or wrapping columns).
+#[test]
+fn definite_height_cache_key_is_kept_when_descendant_reads_height() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    // Percentage-height child inside a content-sized column whose parent has
+    // definite height (from root): must match a fresh layout when resized.
+    let run_percent = |inner_heights: &[f32]| -> Bounds<Points> {
+        let mut c = core();
+        let mut ops = vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("alignSelf", text("flex-start"))]),
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("width", number(60.0)), ("height", text("50%"))]),
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ];
+        let mut frame = None;
+        for &h in inner_heights {
+            ops.push(style_op(
+                4,
+                &[("width", number(60.0)), ("height", number(h))],
+            ));
+            apply(&mut c, std::mem::take(&mut ops));
+            if let Some(batch) = c.commit() {
+                frame = frame_of(&batch, 3).or(frame);
+            }
+        }
+        frame.unwrap()
+    };
+    assert_eq!(run_percent(&[100.0, 200.0]), run_percent(&[200.0]));
+    assert_eq!(run_percent(&[200.0, 100.0]), run_percent(&[100.0]));
+    // In a content-sized column inside ROOT_ID, `3` has height: 50% of 200 -> 100.
+    assert_eq!(run_percent(&[200.0]).size.height.0, 100.0);
+
+    // Wrapping column: `collect_flex_lines` wraps only when its known height
+    // is definite, so `def_height` must stay true.
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(
+            2,
+            &[
+                ("flexWrap", text("wrap")),
+                ("height", number(100.0)),
+                ("alignSelf", text("flex-start")),
+            ],
+        ),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    for id in [3, 4] {
+        ops.extend([
+            Op::Create { id, tag: Tag::View },
+            style_op(id, &[("width", number(40.0)), ("height", number(60.0))]),
+            Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    // Two 60pt items wrap into two 40pt columns inside the 100pt-tall container.
+    assert_eq!(frame_of(&batch, 2).unwrap().size.width.0, 80.0);
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x.0, 40.0);
+}
+
 /// Only boxes whose size can reach a container count towards the ones nested
 /// in it: past a few it leaves the percentages out, and a change in a box of
 /// a fixed size does not lay the container out again to notice.
@@ -3121,6 +3343,174 @@ fn boxes_in_a_fixed_box_do_not_count_as_nested() {
     assert_eq!(height(2, false), 80.0);
     assert_eq!(height(4, false), 70.0, "the limit is reached");
     assert_eq!(height(4, true), 80.0);
+}
+
+/// Stretched flex-column wrappers using the default `alignItems: "normal"`
+/// stretch to their container's width rather than hugging content, so they
+/// must not inflate `View::nest` and disable percentage width resolution on
+/// content-sized descendants (such as a `maxWidth: "82%"` card wrapping a
+/// `maxWidth: "100%"` bubble with wrapping text and a wide horizontal scroll).
+#[test]
+fn stretched_normal_column_wrappers_do_not_exhaust_percentage_nesting() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let mut c = core();
+    let para = "word ".repeat(80);
+    let mut ops = vec![
+        // 2: fixed-width column (768pt), default `alignItems: normal`
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(2, &[("width", number(768.0))]),
+        // 3: default stretched wrapper (must NOT count as hugging)
+        Op::Create {
+            id: 3,
+            tag: Tag::View,
+        },
+        // 4: full-width stretched wrapper (`width: 100%`)
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        style_op(4, &[("width", text("100%"))]),
+        // 5: content-sized card (`alignSelf: flex-end`, `maxWidth: 82%`)
+        Op::Create {
+            id: 5,
+            tag: Tag::View,
+        },
+        style_op(
+            5,
+            &[
+                ("alignSelf", text("flex-end")),
+                ("alignItems", text("flex-end")),
+                ("maxWidth", text("82%")),
+            ],
+        ),
+        // 6: inner bubble clamped to card width (`maxWidth: 100%`)
+        Op::Create {
+            id: 6,
+            tag: Tag::View,
+        },
+        style_op(
+            6,
+            &[
+                ("maxWidth", text("100%")),
+                ("paddingLeft", number(16.0)),
+                ("paddingRight", number(16.0)),
+                ("paddingTop", number(8.0)),
+                ("paddingBottom", number(8.0)),
+            ],
+        ),
+        // 7: wrapping prose inside the bubble
+        Op::Create {
+            id: 7,
+            tag: Tag::Text,
+        },
+        Op::CreateText { id: 8, text: para },
+        // 9: horizontal scroll holding a wide `width: 100%, minWidth: 1050` child
+        // (such as a Markdown table in TextView)
+        Op::Create {
+            id: 9,
+            tag: Tag::Scroll,
+        },
+        Op::SetProp {
+            id: 9,
+            prop: Prop::Horizontal(true),
+        },
+        Op::Create {
+            id: 10,
+            tag: Tag::View,
+        },
+        style_op(
+            10,
+            &[
+                ("width", text("100%")),
+                ("minWidth", number(1050.0)),
+                ("height", number(40.0)),
+            ],
+        ),
+    ];
+    for (parent, child) in [
+        (7, 8),
+        (9, 10),
+        (6, 7),
+        (6, 9),
+        (5, 6),
+        (4, 5),
+        (3, 4),
+        (2, 3),
+        (ROOT_ID, 2),
+    ] {
+        ops.push(Op::Insert {
+            parent,
+            child,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    let card = frame_of(&batch, 5).unwrap();
+    let bubble = frame_of(&batch, 6).unwrap();
+    let prose = frame_of(&batch, 7).unwrap();
+    assert!(
+        (card.size.width.0 - 630.0).abs() <= 1.0,
+        "card width: {card:?}"
+    );
+    assert_eq!(card.size.width, bubble.size.width);
+    assert_eq!(
+        card.size.height, bubble.size.height,
+        "card ({card:?}) must hold bubble ({bubble:?}) without vertical overflow"
+    );
+    assert_eq!(
+        bubble.size.height.0,
+        prose.size.height.0 + 40.0 + 16.0,
+        "bubble ({bubble:?}) must hold wrapped prose ({prose:?}) + scroll + padding"
+    );
+}
+
+/// A column item with `marginLeft: "auto"` (or `marginRight: "auto"`) does
+/// not stretch even under the default `alignItems: "normal"`, so it still
+/// counts as hugging content for percentage resolution.
+#[test]
+fn auto_horizontal_margin_in_normal_column_still_hugs_for_percentages() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(2, &[("width", number(200.0))]),
+        // 3: default `alignItems: normal` on parent, `marginLeft: auto` -> hugs content (120pt)
+        Op::Create {
+            id: 3,
+            tag: Tag::View,
+        },
+        style_op(3, &[("marginLeft", text("auto"))]),
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        style_op(4, &[("width", number(120.0)), ("height", number(10.0))]),
+        Op::Create {
+            id: 5,
+            tag: Tag::View,
+        },
+        style_op(5, &[("marginTop", text("10%")), ("height", number(10.0))]),
+    ];
+    for (parent, child) in [(3, 4), (3, 5), (2, 3), (ROOT_ID, 2)] {
+        ops.push(Op::Insert {
+            parent,
+            child,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    let box3 = frame_of(&batch, 3).unwrap();
+    assert_eq!(box3.size.width.0, 120.0);
+    // 10 + 10% of 120 (12) + 10 = 32
+    assert_eq!(box3.size.height.0, 32.0);
 }
 
 #[test]
@@ -3885,4 +4275,357 @@ fn a_container_sized_by_its_items_holds_them_to_their_maximum() {
     ]);
     let heights = [3, 4].map(|id| frame_of(&batch, id).unwrap().size.height.0);
     assert_eq!(heights, [100.0, 100.0]);
+}
+
+/// Skipping a percentage-reading child's width-first pass while its flex
+/// parent's width is unknown is only valid when the parent will resolve that
+/// width before finalizing its height. When a deeper sibling pushes the parent
+/// past `WIDTHS_IN`, the parent will not settle its own width, so the child
+/// must still settle its width (both on initial layout and after an incremental
+/// sibling insertion that flips the parent past `WIDTHS_IN`).
+#[test]
+fn width_settling_kept_when_flex_parent_will_not_resolve_width() {
+    let (n, s) = (StyleValue::Number, StyleValue::Str);
+    let long = "a reply that is long enough to wrap to more than one line at every nested width";
+    let short = "short";
+
+    let base_ops = || {
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("width", n(300.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            // box: alignSelf flex-end, maxWidth 150
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("alignSelf", s("flex-end")), ("maxWidth", n(150.0))]),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            // view (maxWidth 82%, alignSelf center, marginLeft 5)
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(
+                4,
+                &[
+                    ("maxWidth", s("82%")),
+                    ("alignSelf", s("center")),
+                    ("marginLeft", n(5.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            // long text (width 50%, minWidth 90, alignSelf flex-start)
+            Op::Create {
+                id: 5,
+                tag: Tag::Text,
+            },
+            style_op(
+                5,
+                &[
+                    ("width", s("50%")),
+                    ("minWidth", n(90.0)),
+                    ("alignSelf", s("flex-start")),
+                ],
+            ),
+            Op::CreateText {
+                id: 6,
+                text: long.into(),
+            },
+            Op::Insert {
+                parent: 5,
+                child: 6,
+                before: None,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            // row (alignSelf flex-start)
+            Op::Create {
+                id: 7,
+                tag: Tag::View,
+            },
+            style_op(
+                7,
+                &[("flexDirection", s("row")), ("alignSelf", s("flex-start"))],
+            ),
+            Op::Insert {
+                parent: 3,
+                child: 7,
+                before: None,
+            },
+            // long text (alignSelf center)
+            Op::Create {
+                id: 8,
+                tag: Tag::Text,
+            },
+            style_op(8, &[("alignSelf", s("center"))]),
+            Op::CreateText {
+                id: 9,
+                text: long.into(),
+            },
+            Op::Insert {
+                parent: 8,
+                child: 9,
+                before: None,
+            },
+            Op::Insert {
+                parent: 7,
+                child: 8,
+                before: None,
+            },
+            // long text (maxWidth 82%, alignSelf flex-end)
+            Op::Create {
+                id: 10,
+                tag: Tag::Text,
+            },
+            style_op(10, &[("maxWidth", s("82%")), ("alignSelf", s("flex-end"))]),
+            Op::CreateText {
+                id: 11,
+                text: long.into(),
+            },
+            Op::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+            Op::Insert {
+                parent: 7,
+                child: 10,
+                before: None,
+            },
+        ]
+    };
+
+    let nested_row_ops = || {
+        vec![
+            // view (maxWidth 150) > view (minWidth 30%, alignItems flex-start, alignSelf center)
+            // > view > short text (minWidth 30%, alignSelf flex-start)
+            Op::Create {
+                id: 12,
+                tag: Tag::View,
+            },
+            style_op(12, &[("maxWidth", n(150.0))]),
+            Op::Insert {
+                parent: 7,
+                child: 12,
+                before: None,
+            },
+            Op::Create {
+                id: 13,
+                tag: Tag::View,
+            },
+            style_op(
+                13,
+                &[
+                    ("minWidth", s("30%")),
+                    ("alignItems", s("flex-start")),
+                    ("alignSelf", s("center")),
+                ],
+            ),
+            Op::Insert {
+                parent: 12,
+                child: 13,
+                before: None,
+            },
+            Op::Create {
+                id: 14,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 13,
+                child: 14,
+                before: None,
+            },
+            Op::Create {
+                id: 15,
+                tag: Tag::Text,
+            },
+            style_op(
+                15,
+                &[("minWidth", s("30%")), ("alignSelf", s("flex-start"))],
+            ),
+            Op::CreateText {
+                id: 16,
+                text: short.into(),
+            },
+            Op::Insert {
+                parent: 15,
+                child: 16,
+                before: None,
+            },
+            Op::Insert {
+                parent: 14,
+                child: 15,
+                before: None,
+            },
+        ]
+    };
+
+    // 1. Fresh layout: box (id=3) must hold view (128pt) + row (16pt) = 144pt.
+    let mut fresh = core();
+    let mut all_ops = base_ops();
+    all_ops.extend(nested_row_ops());
+    apply(&mut fresh, all_ops);
+    let batch = fresh.commit().unwrap();
+    let box_frame = frame_of(&batch, 3).unwrap();
+    let view_frame = frame_of(&batch, 4).unwrap();
+    let row_frame = frame_of(&batch, 7).unwrap();
+    assert_eq!(view_frame.size.height.0, 128.0);
+    assert_eq!(row_frame.size.height.0, 16.0);
+    assert_eq!(box_frame.size.height.0, 144.0);
+
+    // 2. Incremental sibling mutation: Commit 1 lays out box within WIDTHS_IN
+    //    (caching speculative parent_size.width = None measures on id=4), then
+    //    Commit 2 adds the deep nested branch into sibling row (id=7) without
+    //    touching id=4. The speculative entry must not poison Commit 2.
+    let mut inc = core();
+    apply(&mut inc, base_ops());
+    let b1 = inc.commit().unwrap();
+    let h1 = frame_of(&b1, 3).unwrap().size.height.0;
+    assert_eq!(h1, 144.0);
+    apply(&mut inc, nested_row_ops());
+    let b2 = inc.commit();
+    let h2 = b2
+        .as_ref()
+        .and_then(|b| frame_of(b, 3))
+        .map_or(h1, |f| f.size.height.0);
+    assert_eq!(h2, 144.0);
+}
+
+/// Updating a text leaf in a list of percentage-padded nested boxes shifts
+/// following rows by whole pixels plus `f32` accumulation drift. `frames_stand`
+/// compares origins and trailing edges on the `snapped` 1/64-pixel grid so
+/// unchanged rows are skipped while keeping frames consistent with a fresh
+/// layout.
+#[test]
+fn frames_stand_ignores_f32_drift_on_fractional_percentage_padding_rows() {
+    let (n, s) = (StyleValue::Number, StyleValue::Str);
+    let long = "a reply that is long enough to wrap to more than one line at every nested width";
+    for ratio in [2.0f32, 2.625] {
+        let build = |first_text: &str| {
+            let mut c = core();
+            at_ratio(&mut c, ratio);
+            let mut ops = vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                style_op(2, &[("width", n(300.0))]),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ];
+            let mut next_id: NodeId = 3;
+            let mut target_text_id = 0;
+            for r in 0..50u32 {
+                let mut parent = 2;
+                for w in 0..4 {
+                    let id = next_id;
+                    next_id += 1;
+                    ops.push(Op::Create { id, tag: Tag::View });
+                    if w % 2 == 1 {
+                        ops.push(style_op(id, &[("width", s("100%"))]));
+                    }
+                    ops.push(Op::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    });
+                    parent = id;
+                }
+                for b in 0..4u32 {
+                    let id = next_id;
+                    let tid = next_id + 1;
+                    let sid = next_id + 2;
+                    next_id += 3;
+                    ops.push(Op::Create { id, tag: Tag::View });
+                    ops.push(style_op(
+                        id,
+                        &[
+                            ("alignSelf", s("flex-start")),
+                            ("maxWidth", s("82%")),
+                            ("padding", s("3%")),
+                        ],
+                    ));
+                    ops.push(Op::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    });
+                    ops.push(Op::Create {
+                        id: tid,
+                        tag: Tag::Text,
+                    });
+                    let txt = if r == 0 && b == 3 { first_text } else { long };
+                    ops.push(Op::CreateText {
+                        id: sid,
+                        text: txt.into(),
+                    });
+                    ops.push(Op::Insert {
+                        parent: tid,
+                        child: sid,
+                        before: None,
+                    });
+                    ops.push(Op::Insert {
+                        parent: id,
+                        child: tid,
+                        before: None,
+                    });
+                    if r == 0 && b == 3 {
+                        target_text_id = sid;
+                    }
+                    parent = id;
+                }
+            }
+            apply(&mut c, ops);
+            let _ = c.commit();
+            (c, target_text_id, next_id)
+        };
+        let (mut inc, target_text_id, next_id) = build(long);
+        let before = inc.work_counts();
+        apply(
+            &mut inc,
+            vec![Op::SetText {
+                id: target_text_id,
+                text: "short".into(),
+            }],
+        );
+        let _ = inc.commit();
+        let delta = inc.work_counts().since(before);
+        let limit = if ratio == 2.0 { 65 } else { 90 };
+        assert!(
+            delta.layouts <= limit,
+            "ratio={ratio}: expected <= {limit} incremental layouts, got {}",
+            delta.layouts
+        );
+        let (fresh, _, _) = build("short");
+        for id in 2..next_id {
+            if let (Ok(k1), Ok(k2)) = (inc.key(id), fresh.key(id)) {
+                assert_eq!(
+                    inc.nodes[k1 as usize].frame, fresh.nodes[k2 as usize].frame,
+                    "ratio={ratio} id={id} frame mismatch after incremental text edit"
+                );
+            }
+        }
+    }
 }

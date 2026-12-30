@@ -408,6 +408,8 @@ impl<M: TextEngine> Core<M> {
     /// Whether the frames of `key`'s subtree, last emitted from where its
     /// containing block was then ([`Node::emitted`]), stand now that it is
     /// at `origin`: nothing in the subtree was laid out anew and its origin
+    /// (and trailing edge, on the [`snapped`] 1/64-pixel grid so `f32` sum
+    /// drift does not invalidate rows after a fractional height above)
     /// moved by whole device pixels (or not at all), its edges as they
     /// were, so every frame in it, relative to its parent, rounds as it
     /// did. Not when a view in it is placed in a containing block above it,
@@ -431,11 +433,54 @@ impl<M: TextEngine> Core<M> {
                     let d = (a - b) * ratio;
                     d == d.round()
                 };
-                r == ratio
-                    && at.back == origin.back
-                    && moved(origin.at.x, at.at.x, ratio.width)
+                if r != ratio || at.back != origin.back {
+                    return false;
+                }
+                if moved(origin.at.x, at.at.x, ratio.width)
                     && moved(origin.at.y, at.at.y, ratio.height)
+                {
+                    return true;
+                }
+                self.frames_stand_snapped(layout, origin, at, ratio)
             })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn frames_stand_snapped(
+        &self,
+        layout: LayoutId,
+        origin: Origin,
+        at: Origin,
+        ratio: taffy::Size<f32>,
+    ) -> bool {
+        let l = self.layout.unrounded_layout(layout);
+        let axis = |a: f32, b: f32, loc: f32, len: f32, ratio: f32| {
+            let d = (a - b) * ratio;
+            if d == d.round() {
+                return true;
+            }
+            let sd = snapped(a, ratio) - snapped(b, ratio);
+            if sd != sd.round() {
+                return false;
+            }
+            let (a0, a1) = edges(a + loc, len, ratio);
+            let (b0, b1) = edges(b + loc, len, ratio);
+            a0 - b0 == sd && a1 - b1 == sd
+        };
+        axis(
+            origin.at.x,
+            at.at.x,
+            l.location.x,
+            l.size.width,
+            ratio.width,
+        ) && axis(
+            origin.at.y,
+            at.at.y,
+            l.location.y,
+            l.size.height,
+            ratio.height,
+        )
     }
 
     /// In a terminal, mounts node `key` without the borders its layout

@@ -104,13 +104,14 @@ fn mode(input: &LayoutInput) -> u8 {
 }
 
 /// The items in a node that read the width of the box they are in
-/// (`View::widths_in`), in one byte of the node.
+/// (`View::widths_in`), and whether a `ComputeSize` layout of the node can
+/// depend on `known_dimensions_are_definite.height`, in one byte of the node.
 #[derive(Clone, Copy)]
 pub(super) struct Widths(NonZeroU8);
 
 impl Widths {
-    pub(super) fn new(own: bool, under: u8) -> Self {
-        Self(NonZeroU8::MIN | u8::from(own) << 1 | under << 2)
+    pub(super) fn new(own: bool, under: u8, def_height: bool) -> Self {
+        Self(NonZeroU8::MIN | u8::from(own) << 1 | u8::from(def_height) << 2 | under << 3)
     }
 
     /// Whether the node has such items itself.
@@ -118,9 +119,15 @@ impl Widths {
         self.0.get() & 2 != 0
     }
 
+    /// Whether a `ComputeSize` layout of the node can depend on
+    /// `known_dimensions_are_definite.height`.
+    pub(super) fn def_height(self) -> bool {
+        self.0.get() & 4 != 0
+    }
+
     /// How many boxes that have are inside each other in it, up to a limit.
     pub(super) fn under(self) -> u8 {
-        self.0.get() >> 2
+        self.0.get() >> 3
     }
 }
 
