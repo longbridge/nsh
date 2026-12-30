@@ -529,7 +529,9 @@ moves past a block as past no row, selections and copies leave it out, and the g
 anchored to their lines and carried through edits with the text, as decorations are, until the app sets new ones; a
 fold hides those of the lines it hides.
 
-The view makes the blocks of the rows it makes and no others. They lie in the scroll view, so a wheel or a finger over
+The view makes the blocks of the rows it makes and no others. `DisplayMap::blocks_in` starts at the first line in
+view in the anchor-sorted blocks and skips folded lines together. It checks the actual row on each side because a
+wrapped line can start above the view or end below it. Blocks lie in the scroll view, so a wheel or a finger over
 one scrolls the text, beside the rows' box rather than in it, so a press or a drag over one with content is its
 content's and never moves the caret. Blank blocks (no `renderBlock`) take no pointer: a press or a drag reaches the
 rows and lands on the row whose slot holds it, at the pointer's x (above a line, its first row; below, its last), as on
