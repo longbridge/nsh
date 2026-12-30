@@ -1277,16 +1277,16 @@ fn focusable_readonly_input_blocks_mutations_and_paste_without_activating() {
         key("Enter"),
         modified("Enter", false, false, true),
     ] {
-        assert_eq!(view.handle(input), Handled::Yes);
+        assert_eq!(view.handle(input.clone()), Handled::Ignored, "{input:?}");
     }
     assert_eq!(view.handle(modified("a", true, false, true)), Handled::Yes);
-    for input in [cmd("x"), modified("x", true, false, true)] {
-        assert_eq!(view.handle(input), Handled::Yes);
+    for input in [
+        cmd("x"),
+        modified("x", true, false, true),
+        modified("x", true, false, false),
+    ] {
+        assert_eq!(view.handle(input.clone()), Handled::Ignored, "{input:?}");
     }
-    assert_eq!(
-        view.handle(modified("x", true, false, false)),
-        Handled::Ignored
-    );
 
     terminal
         .draw(|frame| view.render(frame, frame.area()))
@@ -1543,10 +1543,10 @@ fn multiline_focusable_readonly_input_navigates_lines_and_blocks_enter() {
     assert_eq!(view.handle(modified("c", true, false, false)), Handled::Yes);
     assert_eq!(clipboard.text().as_deref(), Some("line one\n"));
 
-    assert_eq!(view.handle(key("Enter")), Handled::Yes);
+    assert_eq!(view.handle(key("Enter")), Handled::Ignored);
     assert_eq!(
         view.handle(modified("Enter", false, false, true)),
-        Handled::Yes
+        Handled::Ignored
     );
     terminal
         .draw(|frame| view.render(frame, frame.area()))
@@ -1683,4 +1683,41 @@ fn focusable_readonly_input_keeps_keys_under_capture_keys_all() {
     draw_until(&mut view, &mut terminal, &rx, "focus:yes");
     assert_eq!(view.handle(modified("g", true, false, false)), Handled::Yes);
     draw_until(&mut view, &mut terminal, &rx, "focus:no sel:0-11 raw:0");
+}
+
+#[test]
+fn paging_keys_scroll_around_a_focusable_readonly_input() {
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, Scroll, View, Text } from "nsh";
+        import { Input } from "nsh/base";
+        const focused = signal("no");
+        mount(() => <View style={{ flex: 1 }}>
+            <Text>{`focus:${focused()}`}</Text>
+            <Scroll style={{ height: 64 }}>
+                <Input value="readonly text" readonly focusable={true} autoFocus
+                    style={{ width: 160, height: 16 }}
+                    onFocus={() => focused.set("yes")} />
+                {Array.from({ length: 12 }, (_, i) => <Text style={{ height: 16 }}>{`row ${i}`}</Text>)}
+            </Scroll>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+
+    let (mut view, rx, _) = surface_with_clipboard();
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "focus:yes");
+    draw_until(&mut view, &mut terminal, &rx, "readonly text");
+
+    // Ctrl+V is Paste in an editable field; a read-only one has no use for
+    // it, so it pages, as Alt+V pages back.
+    assert_eq!(view.handle(modified("v", true, false, false)), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "row 5");
+    assert!(!super::dock::dump(&terminal).contains("readonly text"));
+    assert_eq!(view.handle(modified("v", false, true, false)), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "readonly text");
 }

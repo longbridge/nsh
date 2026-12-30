@@ -893,7 +893,7 @@ impl AppView {
                 self.handle_key(&key, modifiers, Some(Phase::Down { repeat: true }))
             }
             Input::Paste(text) => {
-                let Some(id) = self.focused_field() else {
+                let Some(id) = self.editing_field() else {
                     return Handled::Ignored;
                 };
                 let Some(engine) = &self.surface.engine else {
@@ -1304,6 +1304,10 @@ impl AppView {
             Handled::Yes
         } else if let Some(stroke) = stroke
             && let Some(action) = crate::key_scheme::terminal(stroke)
+            // Return and Space press controls, not the read-only field that
+            // left them unused.
+            && !(matches!(action, crate::key_scheme::Action::Activate)
+                && self.focused_field().is_some())
         {
             self.keyboard
                 .action(action, &mut self.tree, &self.geometry, &control)
@@ -1435,22 +1439,18 @@ impl AppView {
         Some(result)
     }
 
+    /// The focused field that takes the field keys: one being edited, or a
+    /// read-only one made `focusable` (caret moves, selection, copy, blur).
     fn focused_field(&self) -> Option<nsh_core::NodeId> {
         if !self.focused {
             return None;
         }
         let id = self.keyboard.focused?;
         let view = self.tree.get(id)?;
-        (view.kind == nsh_core::ViewKind::Input
-            && view.field.is_some()
-            && view
-                .input
-                .as_ref()
-                .is_some_and(|config| config.editable || view.props.focusable == Some(true))
-            && !view.props.accessibility.state.disabled)
-            .then_some(id)
+        view.takes_field_input().then_some(id)
     }
 
+    /// The focused field whose text can be edited.
     fn editing_field(&self) -> Option<nsh_core::NodeId> {
         self.focused_field().filter(|&id| {
             self.tree
@@ -1527,8 +1527,10 @@ impl AppView {
             crate::key_scheme::editing(stroke, config.multiline)
         };
         if let Some(action) = action {
+            // A read-only field has no use for an editing key, which keeps
+            // its meaning outside a field (Ctrl+V pages) or goes unused.
             if !config.editable && crate::text_input::mutates_field(action) {
-                return true;
+                return false;
             }
             let extend = match action {
                 crate::key_scheme::EditAction::Document(_) if stroke.modifiers.alt => false,
@@ -1548,14 +1550,13 @@ impl AppView {
                 self.keyboard.focus(None, &mut self.tree, control);
             }
             true
-        } else if !stroke.modifiers.ctrl
+        } else if config.editable
+            && !stroke.modifiers.ctrl
             && !stroke.modifiers.alt
             && !stroke.modifiers.cmd
             && matches!(stroke.key, nsh_core::keymap::Key::Char(_))
         {
-            if config.editable {
-                field.insert(config, key, true, id, control);
-            }
+            field.insert(config, key, true, id, control);
             true
         } else {
             false
@@ -1683,15 +1684,9 @@ impl AppView {
             hit.area.contains(position) && crate::keyboard::contains(&self.tree, scope, hit.node)
         });
         let id = hit.map(|hit| hit.node).filter(|&id| {
-            self.tree.get(id).is_some_and(|view| {
-                view.kind == nsh_core::ViewKind::Input
-                    && view.field.is_some()
-                    && view
-                        .input
-                        .as_ref()
-                        .is_some_and(|config| config.editable || view.props.focusable == Some(true))
-                    && !view.props.accessibility.state.disabled
-            })
+            self.tree
+                .get(id)
+                .is_some_and(crate::view::NshView::takes_field_input)
         });
         self.press_focus = None;
         if let Some(id) = id {
