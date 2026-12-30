@@ -252,6 +252,9 @@ mod prop_bit {
     /// the box around it ([`super::Cut::Own`]): that box, laid out anew, can
     /// leave them more room though the text comes out as it was.
     pub(super) const CUT_BY_SHARE: u8 = 8;
+    /// A text whose attachments were fitted to its width in this commit
+    /// ([`super::Core::was_fitted`]).
+    pub(super) const FITTED: u8 = 16;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each
@@ -1797,7 +1800,7 @@ struct TextContext<P> {
     /// or baseline in layout came from a deferred estimate or omission
     /// (`cull.rs`); `0` when not estimated. Measured for real once its view is
     /// made, and only anchors scroll views when estimated in an earlier commit.
-    estimated_at: u64,
+    estimated_at: u32,
     /// Last final layout sent to the platform and the content box it was
     /// made for (where in the view the text goes).
     laid_out: Option<LaidText>,
@@ -2048,7 +2051,7 @@ impl<P> TextContext<P> {
     #[inline]
     pub(super) fn mark_estimated(&mut self, commit_seq: u64) {
         if self.estimated_at == 0 {
-            self.estimated_at = commit_seq.max(1);
+            self.estimated_at = (commit_seq as u32).max(1);
         }
     }
 
@@ -2468,7 +2471,8 @@ pub struct Core<M: TextEngine> {
     attachments_resized: bool,
     /// The text blocks whose attachments were fitted to their width in
     /// this commit: once each, as a text sized by its content takes
-    /// another width from attachments sized by its width.
+    /// another width from attachments sized by its width. Each has
+    /// [`prop_bit::FITTED`].
     attachments_fitted: Vec<Key>,
     /// The `@container` views, with the content width their descendants'
     /// `@md:` classes were last resolved at (`Core::sync_containers`).

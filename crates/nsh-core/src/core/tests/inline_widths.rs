@@ -646,3 +646,52 @@ fn a_label_in_a_nested_text_sizes_both() {
         // 90 less the padding of the view around it.
     }
 }
+
+/// [`LongestLine`], counting how often a text without views in it is laid out.
+struct Counted(Rc<Cell<u32>>);
+
+impl TextEngine for Counted {
+    type Prepared = AttributedText;
+
+    fn prepare(&self, text: &AttributedText) -> AttributedText {
+        text.clone()
+    }
+
+    fn measure(&self, text: &AttributedText, max_width: Option<Points>) -> Size<Points> {
+        LongestLine.measure(text, max_width)
+    }
+
+    fn layout(&self, text: &AttributedText, size: Size<Points>) -> TextLayout {
+        self.0
+            .set(self.0.get() + u32::from(text.attachments.is_empty()));
+        LongestLine.layout(text, size)
+    }
+}
+
+/// A label that grows to more than one line is laid out at once in what its
+/// text leaves it, not on one line first.
+#[test]
+fn a_label_that_starts_to_wrap_is_laid_out_once() {
+    for (around, text, before) in [
+        // As wide as the window, whatever is in it.
+        ("", "", "Some words before "),
+        // Sized by its view, up to its own maximum.
+        ("items-start", "max-w-[200px]", ""),
+        ("items-start", "max-w-full", ""),
+    ] {
+        let laid = Rc::new(Cell::new(0));
+        let shown = |label| paragraph(Counted(laid.clone()), around, text, before, "px-2", label);
+        let (mut c, mut sent) = shown("hello");
+        for label in [LABELS[4], "hello", LABELS[4]] {
+            laid.set(0);
+            let op = Op::SetText {
+                id: LABEL_TEXT,
+                text: label.into(),
+            };
+            apply(&mut c, vec![op]);
+            sent.items.extend(settled(&mut c).items);
+            assert_eq!(laid.get(), 1, "{around:?} {text:?} {label:?}");
+            assert_eq!(frames(&sent), frames(&shown(label).1), "{text:?} {label:?}");
+        }
+    }
+}
