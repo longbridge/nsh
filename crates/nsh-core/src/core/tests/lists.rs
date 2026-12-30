@@ -1713,6 +1713,47 @@ fn bottom_aligned_follow_end_tracks_a_replacement_tail_across_one_frame() {
     assert_eq!((coalesced, platform.y), (4770.0, 4770.0));
 }
 
+/// The first row of a bottom-aligned list at its end, cut by the
+/// viewport's start, is replaced by one of the same size. By the estimate
+/// the rows are shorter than the viewport for a moment. The cell takes the
+/// row back and is measured in the same commit, so nothing scrolls.
+#[test]
+fn a_row_replaced_above_the_end_of_a_short_bottom_aligned_list_scrolls_nothing() {
+    let mut c = core();
+    estimated_list(&mut c);
+    apply(
+        &mut c,
+        vec![
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(7),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::ListAlignment(crate::ListAlignment::Bottom),
+            },
+        ],
+    );
+    let (mut next_id, mut cells) = (100, Vec::new());
+    let mut platform = ScrollingPlatform::default();
+    // 430 points of rows in a viewport of 400.
+    let height = |i| if i == 0 { 100.0 } else { 55.0 };
+    platform.settle(&mut c, &mut next_id, &mut cells, &height);
+    assert_eq!(platform.y, 30.0);
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::Splice(0, 1, 1),
+        }],
+    );
+    let mut y = platform.y;
+    while let Some(batch) = c.commit() {
+        y = scrolled(&batch, y);
+        assert_eq!(y, 30.0);
+    }
+}
+
 #[test]
 fn changing_follow_end_keeps_the_readers_place() {
     let follow = |threshold| Op::SetProp {
@@ -1837,36 +1878,6 @@ fn rows_arriving_as_the_viewport_grows_keep_the_list_at_its_end() {
     );
 }
 
-/// List 2's scroll view as a platform keeps it: the offset clamped to the
-/// content and the viewport whenever one of them changes (see "Platforms
-/// clamp scroll offsets to the content" in `docs/dev/pitfalls.md`).
-#[derive(Default)]
-struct ClampingScroll {
-    viewport: f32,
-    content: f32,
-    offset: f32,
-}
-
-impl ClampingScroll {
-    fn apply(&mut self, batch: &MountBatch) {
-        for item in &batch.items {
-            match item {
-                MountItem::Frame { id: 2, frame } => self.viewport = frame.size.height.0,
-                MountItem::ScrollContent { id: 2, size } => self.content = size.height.0,
-                MountItem::ScrollBy { id: 2, dy, .. } => self.offset += dy.0,
-                MountItem::Command {
-                    id: 2,
-                    command: Command::ScrollTo { y, .. },
-                } => self.offset = y.0,
-                _ => continue,
-            }
-            self.offset = self
-                .offset
-                .clamp(0.0, (self.content - self.viewport).max(0.0));
-        }
-    }
-}
-
 /// A phone turned with the keyboard up: the keyboard goes away first and
 /// the viewport grows, then the rows wrap at the landscape width and the
 /// keyboard comes back. The platform clamps the offset in the first step,
@@ -1891,6 +1902,7 @@ fn follow_end_survives_a_viewport_growth_reported_late() {
                 viewport: 400.0,
                 content: 5000.0,
                 offset: 4600.0,
+                ..ClampingScroll::of(2)
             };
             apply(
                 &mut c,
@@ -1948,6 +1960,7 @@ fn a_bottom_aligned_list_survives_a_viewport_growth_reported_late() {
                     viewport: 400.0,
                     content: 5000.0,
                     offset: 4600.0 - above,
+                    ..ClampingScroll::of(2)
                 };
                 c.apply(style_op(2, &[("height", StyleValue::Number(700.0))]))
                     .unwrap();
@@ -1973,6 +1986,160 @@ fn a_bottom_aligned_list_survives_a_viewport_growth_reported_late() {
                      padding {padding}, reported {reported:?}"
                 );
             }
+        }
+    }
+}
+
+/// A row arrives as the viewport grows by more than the row's estimate, and
+/// JS renders it for the next commit, which may shrink the viewport again.
+/// The platform clamps the offset whenever the viewport or the content
+/// changes, whether it reports that in between or not: the list rests at its
+/// end, not short of it by what was clamped.
+#[test]
+fn a_row_rendered_after_the_viewport_grew_leaves_the_list_at_its_end() {
+    for (row, viewport) in [
+        (10.0, 468.0),
+        (30.0, 468.0),
+        (50.0, 468.0),
+        (68.0, 468.0),
+        (200.0, 468.0),
+        (30.0, 300.0),
+    ] {
+        for reports in [false, true] {
+            let mut c = core();
+            estimated_list(&mut c);
+            apply(
+                &mut c,
+                vec![
+                    Op::SetProp {
+                        id: 2,
+                        prop: Prop::ListAlignment(crate::ListAlignment::Bottom),
+                    },
+                    Op::SetProp {
+                        id: 2,
+                        prop: Prop::FollowEnd(Some(px(40.0)), false),
+                    },
+                ],
+            );
+            let (mut next_id, mut cells) = (100, Vec::new());
+            let height = |index: u32| if index < 100 { 50.0 } else { row };
+            let mut render = |c: &mut Core<FakeEngine>| {
+                render_sized_binds(c, &mut next_id, &mut cells, &height, usize::MAX)
+            };
+            let mut platform = ClampingScroll::of(2);
+            let report = |c: &mut Core<FakeEngine>, platform: &ClampingScroll| {
+                c.set_scroll_offset(2, point(px(0.0), px(platform.offset)), platform.applied);
+            };
+            loop {
+                let batch = c.commit();
+                batch.iter().for_each(|b| platform.apply(b));
+                report(&mut c, &platform);
+                if render(&mut c) == 0 && batch.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(platform.offset, 4600.0, "opens at its end");
+
+            apply(
+                &mut c,
+                vec![
+                    style_op(2, &[("height", StyleValue::Number(468.0))]),
+                    Op::SetProp {
+                        id: 2,
+                        prop: Prop::Count(101),
+                    },
+                ],
+            );
+            platform.apply(&c.commit().expect("the viewport grew"));
+            assert_eq!(
+                (platform.offset, platform.content),
+                (4600.0, 5068.0),
+                "nothing is clamped while the row has no size"
+            );
+            if reports {
+                report(&mut c, &platform);
+            }
+            assert!(render(&mut c) > 0, "the new row");
+            apply(
+                &mut c,
+                vec![style_op(2, &[("height", StyleValue::Number(viewport))])],
+            );
+            platform.apply(&c.commit().expect("the new row has its size"));
+            assert_eq!(
+                (platform.offset, platform.content),
+                (5000.0 + row - viewport, 5000.0 + row),
+                "a row of {row}, then a viewport of {viewport}, reports {reports}"
+            );
+        }
+    }
+}
+
+/// The app scrolls past the end while the list waits for its new row: the
+/// content it is held with makes no room for that.
+#[test]
+fn a_scroll_past_the_end_of_a_list_that_waits_for_a_row_stays_in_its_content() {
+    let mut c = bottom_aligned_list(Some(px(40.0)), 4600.0);
+    apply(
+        &mut c,
+        vec![
+            style_op(2, &[("height", StyleValue::Number(468.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(101),
+            },
+            Op::Command {
+                id: 2,
+                command: Command::ScrollTo {
+                    x: px(0.0),
+                    y: px(10_000.0),
+                    animated: false,
+                },
+            },
+        ],
+    );
+    let mut platform = ClampingScroll {
+        viewport: 400.0,
+        content: 5000.0,
+        offset: 4600.0,
+        ..ClampingScroll::of(2)
+    };
+    platform.apply(&c.commit().expect("the viewport grew"));
+    assert_eq!((platform.offset, platform.content), (4600.0, 5068.0));
+}
+
+/// Most rows go away as the viewport grows, and the new last row was never
+/// measured: the platform clamps the list back to its rows, which show.
+#[test]
+fn rows_going_away_as_the_viewport_grows_leave_the_list_at_its_end() {
+    for follow_end in [None, Some(px(40.0))] {
+        for reports in [false, true] {
+            let mut c = bottom_aligned_list(follow_end, 4600.0);
+            let mut platform = ClampingScroll {
+                viewport: 400.0,
+                content: 5000.0,
+                offset: 4600.0,
+                ..ClampingScroll::of(2)
+            };
+            apply(
+                &mut c,
+                vec![
+                    style_op(2, &[("height", StyleValue::Number(468.0))]),
+                    Op::SetProp {
+                        id: 2,
+                        prop: Prop::Count(30),
+                    },
+                ],
+            );
+            platform.apply(&c.commit().expect("the viewport grew"));
+            if reports {
+                c.set_scroll_offset(2, point(px(0.0), px(platform.offset)), platform.applied);
+                c.commit().iter().for_each(|b| platform.apply(b));
+            }
+            assert_eq!(
+                (platform.offset, platform.content),
+                (1032.0, 1500.0),
+                "follow_end {follow_end:?}, reports {reports}"
+            );
         }
     }
 }
@@ -2122,7 +2289,7 @@ fn an_inverted_list_whose_viewport_and_header_grow_together_stays_at_its_end() {
                 },
             ],
         );
-        let mut native = ClampingScroll::default();
+        let mut native = ClampingScroll::of(2);
         let (mut next_id, mut cells) = (100, Vec::new());
         native.apply(&c.commit().expect("the list"));
         while render_binds(&mut c, &mut next_id, &mut cells, 50.0) > 0 {
@@ -3278,6 +3445,280 @@ fn a_right_to_left_scroll_view_is_read_from_the_right() {
     assert_eq!(read(&mut c, 2), Some(false));
     apply(&mut c, horizontal(true));
     assert_eq!(read(&mut c, 2), Some(true));
+}
+
+/// The platform hears of a view with a `direction`, and of no other: not of
+/// what takes its direction. It is the view's own, so nothing is said again
+/// when the app or the view around it turns.
+#[test]
+fn a_view_with_a_direction_says_it() {
+    const RTL: Option<bool> = Some(true);
+    const LTR: Option<bool> = Some(false);
+    fn told(c: &mut Core<FakeEngine>) -> Vec<(NodeId, Option<bool>)> {
+        let items = c.commit().map(|batch| batch.items).unwrap_or_default();
+        let mut told: Vec<_> = items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Directions(told) => Some(told),
+                _ => None,
+            })
+            .flatten()
+            .map(|&(id, rtl, _)| (id, rtl))
+            .collect();
+        told.sort_by_key(|(id, _)| *id);
+        told
+    }
+    let view = |id, parent| {
+        [
+            Op::Create { id, tag: Tag::View },
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]
+    };
+    let direct = |id, to: &'static str| {
+        let value = (!to.is_empty()).then_some(("direction", StyleValue::Str(to)));
+        style_op(id, value.as_slice())
+    };
+    let app = |rtl| Op::SetProp {
+        id: ROOT_ID,
+        prop: Prop::LayoutDirection(rtl),
+    };
+    let mut c = core();
+    // 2 (rtl) holds 3, which holds 4 (ltr); 5 (ltr) is beside it.
+    let mut ops: Vec<Op> = [view(2, ROOT_ID), view(3, 2), view(4, 3), view(5, ROOT_ID)]
+        .into_iter()
+        .flatten()
+        .collect();
+    ops.extend([direct(2, "rtl"), direct(4, "ltr"), direct(5, "ltr")]);
+    apply(&mut c, ops);
+    assert_eq!(told(&mut c), [(2, RTL), (4, LTR), (5, LTR)]);
+    apply(&mut c, vec![app(true)]);
+    assert_eq!(told(&mut c), []);
+    // Its own goes, the same as what it is in; then what it is in turns.
+    apply(&mut c, vec![direct(2, "")]);
+    assert_eq!(told(&mut c), [(2, None)]);
+    apply(&mut c, vec![app(false)]);
+    assert_eq!(told(&mut c), []);
+    apply(&mut c, vec![direct(3, "rtl")]);
+    assert_eq!(told(&mut c), [(3, RTL)]);
+    apply(&mut c, vec![direct(3, "ltr")]);
+    assert_eq!(told(&mut c), [(3, LTR)]);
+    apply(&mut c, vec![direct(3, "rtl")]);
+    assert_eq!(told(&mut c), [(3, RTL)]);
+    // Moved out of it.
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 5,
+            child: 4,
+            before: None,
+        }],
+    );
+    assert_eq!(told(&mut c), []);
+    // A dialog shows in the root view: it says the direction it takes from
+    // the view it is in, also in one inserted after it (9).
+    let dialog = |id, parent| {
+        [
+            Op::Create {
+                id,
+                tag: Tag::Modal,
+            },
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]
+    };
+    let [create, insert] = view(9, 5);
+    let mut ops = vec![create, direct(9, "rtl")];
+    ops.extend(
+        [
+            dialog(6, 5),
+            dialog(7, 3),
+            dialog(8, ROOT_ID),
+            dialog(10, 9),
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    ops.push(insert);
+    apply(&mut c, ops);
+    let props = told(&mut c);
+    assert_eq!(props, [(6, LTR), (7, RTL), (8, LTR), (9, RTL), (10, RTL)]);
+    // So does a view while it is `position: fixed`, and no longer.
+    let fix = |to: &'static str| style_op(12, &[("position", StyleValue::Str(to))]);
+    let mut ops: Vec<Op> = [view(11, ROOT_ID), view(12, 11)]
+        .into_iter()
+        .flatten()
+        .collect();
+    ops.extend([direct(11, "rtl"), fix("fixed")]);
+    apply(&mut c, ops);
+    let props = told(&mut c);
+    assert!(props.contains(&(12, RTL)), "{props:?}");
+    apply(&mut c, vec![fix("relative")]);
+    let props = told(&mut c);
+    assert!(props.contains(&(12, None)), "{props:?}");
+}
+
+/// What shows apart from the view it is in (a dialog, an overlay, a
+/// `position: fixed` view) says its direction once a view has a `direction`,
+/// in whatever order they came: it does not take that of what it shows in.
+#[test]
+fn a_dialog_says_its_direction() {
+    let made = |id, tag, parent| {
+        [
+            Op::Create { id, tag },
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]
+    };
+    let direct = |id, to: &'static str| style_op(id, &[("direction", StyleValue::Str(to))]);
+    let fixed = |id| style_op(id, &[("position", StyleValue::Str("fixed"))]);
+    let app = |rtl| Op::SetProp {
+        id: ROOT_ID,
+        prop: Prop::LayoutDirection(rtl),
+    };
+    // 2 holds 3, which holds the dialog, the overlay and the fixed view.
+    let inside = || {
+        let mut ops = Vec::new();
+        for (id, tag) in [(4, Tag::Modal), (5, Tag::Overlay), (6, Tag::View)] {
+            ops.extend(made(id, tag, 3));
+        }
+        ops.push(fixed(6));
+        ops
+    };
+    // The direction last, first, and from the inside out.
+    let order = |at| -> [Vec<Op>; 4] {
+        let [create_2, insert_2] = made(2, Tag::View, ROOT_ID);
+        let [create_3, insert_3] = made(3, Tag::View, 2);
+        let direct_2 = direct(2, "ltr");
+        match at {
+            0 => [
+                vec![create_2, insert_2],
+                vec![create_3, insert_3],
+                inside(),
+                vec![direct_2],
+            ],
+            1 => [
+                vec![create_2, insert_2, direct_2],
+                vec![create_3, insert_3],
+                inside(),
+                Vec::new(),
+            ],
+            _ => [
+                vec![create_2, create_3, direct_2],
+                inside(),
+                vec![insert_3],
+                vec![insert_2],
+            ],
+        }
+    };
+    let shown = [4, 5, 6];
+    for at in 0..3 {
+        for steps in [true, false] {
+            let mut c = core();
+            let mut said = std::collections::BTreeMap::new();
+            let mut hear = |c: &mut Core<FakeEngine>, ids: &[NodeId]| -> Vec<Option<bool>> {
+                for item in c.commit().map(|batch| batch.items).unwrap_or_default() {
+                    if let MountItem::Directions(told) = item {
+                        said.extend(told.into_iter().map(|(id, rtl, _)| (id, rtl)));
+                    }
+                }
+                ids.iter()
+                    .map(|id| said.get(id).copied().flatten())
+                    .collect()
+            };
+            for ops in order(at) {
+                apply(&mut c, ops);
+                if steps {
+                    hear(&mut c, &[]);
+                }
+            }
+            assert_eq!(hear(&mut c, &shown), [Some(false); 3], "{at}, {steps}");
+            apply(&mut c, vec![app(true)]);
+            assert_eq!(hear(&mut c, &shown), [Some(false); 3], "{at}, {steps}");
+            apply(&mut c, vec![direct(2, "rtl")]);
+            assert_eq!(hear(&mut c, &shown), [Some(true); 3], "{at}, {steps}");
+            apply(&mut c, vec![app(false), direct(2, "ltr")]);
+            assert_eq!(hear(&mut c, &shown), [Some(false); 3], "{at}, {steps}");
+            // In a dialog of the other direction, as the app or not.
+            apply(&mut c, vec![app(true)]);
+            hear(&mut c, &[]);
+            let mut ops = Vec::from(made(7, Tag::Modal, ROOT_ID));
+            ops.push(direct(7, "ltr"));
+            ops.extend(made(8, Tag::View, 7));
+            ops.extend(made(9, Tag::Overlay, 8));
+            ops.push(direct(8, "rtl"));
+            apply(&mut c, ops);
+            assert_eq!(hear(&mut c, &[7, 9]), [Some(false), Some(true)]);
+            // An overlay in a view made apart, then put into that dialog.
+            let [create, insert] = made(10, Tag::View, 8);
+            let mut ops = vec![create];
+            ops.extend(made(11, Tag::Overlay, 10));
+            apply(&mut c, ops);
+            hear(&mut c, &[]);
+            apply(&mut c, vec![insert]);
+            assert_eq!(hear(&mut c, &[11]), [Some(true)]);
+        }
+    }
+}
+
+/// A list that is not mirrored places its cells from the left also right to
+/// left, unlike what they hold: it says so.
+#[test]
+fn a_right_to_left_list_that_is_not_mirrored_says_so() {
+    let set = |prop| Op::SetProp { id: 3, prop };
+    let made = |tag| {
+        vec![
+            Op::Create { id: 3, tag },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+        ]
+    };
+    let app = |rtl| Op::SetProp {
+        id: ROOT_ID,
+        prop: Prop::LayoutDirection(rtl),
+    };
+    let last = |c: &mut Core<FakeEngine>| {
+        let items = c.commit().map(|batch| batch.items).unwrap_or_default();
+        items.into_iter().rev().find_map(|i| match i {
+            MountItem::Directions(told) => match told[..] {
+                [(3, rtl, from_left)] => Some((rtl, from_left)),
+                _ => None,
+            },
+            _ => None,
+        })
+    };
+    let says = Some((Some(true), true));
+    let nothing = Some((None, false));
+    let mut c = core();
+    let mut ops = made(Tag::List);
+    ops.push(set(Prop::Columns(3)));
+    apply(&mut c, ops);
+    assert_eq!(last(&mut c), None, "left to right");
+    apply(&mut c, vec![app(true)]);
+    assert_eq!(last(&mut c), says);
+    apply(&mut c, vec![set(Prop::Columns(1))]);
+    assert_eq!(last(&mut c), nothing, "one a row");
+    apply(&mut c, vec![set(Prop::Columns(2))]);
+    assert_eq!(last(&mut c), says);
+    // Horizontal, it is mirrored.
+    apply(&mut c, vec![set(Prop::Horizontal(true))]);
+    assert_eq!(last(&mut c), nothing);
+    apply(&mut c, vec![set(Prop::Horizontal(false))]);
+    assert_eq!(last(&mut c), says);
+    apply(&mut c, vec![app(false)]);
+    assert_eq!(last(&mut c), nothing);
 }
 
 /// A list in its parent's viewport is a plain view: its props tell the

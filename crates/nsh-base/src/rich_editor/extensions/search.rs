@@ -776,7 +776,11 @@ fn find_command(forward: bool, wrap: bool) -> BoxCommand {
 /// The match the selection is exactly on.
 fn selected_match(state: &EditorState, search: &SearchState) -> Option<SearchResult> {
     let selection = state.selection();
-    if selection.empty() {
+    if selection.empty()
+        || search
+            .range
+            .is_some_and(|(from, to)| selection.from() < from || selection.to() > to)
+    {
         return None;
     }
     search
@@ -1148,6 +1152,32 @@ mod tests {
         assert_eq!((text(&s), selected(&s)), ("dog dog dog".into(), (1, 4)));
         // The selection is the replacement now, no match.
         assert!(!run(&mut s, &*replace_current()));
+    }
+
+    #[test]
+    fn replacements_stay_inside_the_search_range() {
+        let mut s = state(&["cat cat cat"], SearchOptions::default());
+        let query = SearchQuery::new("cat").replace("dog");
+        set(&mut s, query.clone(), None);
+        assert!(run(&mut s, &*find_next()));
+        assert_eq!(selected(&s), (1, 4));
+
+        // Narrow the search without moving the selection.
+        set(&mut s, query.clone(), Some((5, 8)));
+        assert!(!run(&mut s, &*replace_current()));
+        assert!(run(&mut s, &*replace_next_no_wrap()));
+        assert_eq!((text(&s), selected(&s)), ("cat cat cat".into(), (5, 8)));
+
+        // A partial match at either edge is outside the range too.
+        for range in [(6, 8), (5, 7), (1, 4)] {
+            set(&mut s, query.clone(), Some(range));
+            assert!(!run(&mut s, &*replace_current()));
+            assert!(!run(&mut s, &*replace_next_no_wrap()));
+        }
+        assert!(run(&mut s, &*replace_next()));
+        assert_eq!((text(&s), selected(&s)), ("cat cat cat".into(), (1, 4)));
+        assert!(run(&mut s, &*replace_current()));
+        assert_eq!(text(&s), "dog cat cat");
     }
 
     #[test]

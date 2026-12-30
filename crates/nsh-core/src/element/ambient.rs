@@ -333,10 +333,19 @@ impl super::Runtime {
         }
     }
 
-    /// `host` goes: its insets are no longer read.
-    pub(crate) fn forget_host(&self, host: NodeId) {
+    /// `host` goes: its insets are no longer read, and `heard`, the nested
+    /// hosts it listened to, have no handler any more. One entry for them
+    /// all: every component released comes here.
+    pub(crate) fn forget_host(&self, host: NodeId, heard: impl Iterator<Item = NodeId>) {
         let _entered = self.enter();
-        with_data(|d| d.ambient.insets.remove(&host));
+        with_data(|d| {
+            if !d.ambient.insets.is_empty() {
+                d.ambient.insets.remove(&host);
+            }
+            for id in heard {
+                d.listened.remove(&id);
+            }
+        });
     }
 }
 
@@ -860,7 +869,8 @@ pub(crate) fn updater_host() -> Option<std::sync::Arc<dyn crate::runtime::Update
 
 /// The file the app's log lines are written to (TS: `process.logFile`): a
 /// packaged desktop app's rolling log, `logs/app.log` in the app's data
-/// directory, for a diagnostics report or an "Open logs folder" command
+/// directory (on Linux in its state directory, `~/.local/state/<app id>`),
+/// for a diagnostics report or an "Open logs folder" command
 /// (older files beside it are `app.1.log`, `app.2.log`, ...). `None` where
 /// the lines go to the platform's log only: development hosts, embedding
 /// apps, mobile, the web.
@@ -1052,7 +1062,8 @@ pub(crate) fn save_dialog(
 /// Opens the local file or folder at `path` (absolute) in its default app
 /// (GPUI's `open_with_system`), to await in a task or drop: `Ok` once it
 /// opened, the error when it did not (no app for it, a relative path, a
-/// platform that opens no local paths). [`open_url`] opens no `file:`
+/// platform that opens no local paths). iOS shows a file in Quick Look, over
+/// the app, and answers once it is there. [`open_url`] opens no `file:`
 /// URLs; this is their way.
 pub fn open_path(path: impl Into<PathBuf>) -> Answer<Result<(), String>> {
     file_request(
@@ -1943,6 +1954,16 @@ pub fn after_render(f: impl FnOnce() + 'static) {
     });
 }
 
+/// The number of the render round being made (the one in progress, else the
+/// next): the events of one turn see the same one. Tells what happened in
+/// this round from what an earlier one sent, without another round as
+/// [`after_render`] takes. A commit is one round, more when its views or JS
+/// ask for them.
+#[doc(hidden)]
+pub fn render_round() -> u64 {
+    executor().rounds.get()
+}
+
 /// Runs blocking `f` on the runtime's blocking threads (in a task: await
 /// its result; `tokio::task::spawn_blocking`), starting at once, whether
 /// called from a task, a render, an effect or a handler. `f` reads the
@@ -2442,7 +2463,7 @@ fn add_order_watch(
     let owner = Owner::current();
     let handler = Rc::new(move |order: &[usize], away: &[bool]| owner.run(|| handler(order, away)));
     let watches = executor().watches.clone();
-    let (id, dirty) = watches
+    let (id, watch) = watches
         .borrow_mut()
         .add_order(Rc::new(elements), handler, placement);
     let weak = Rc::downgrade(&watches);
@@ -2452,7 +2473,7 @@ fn add_order_watch(
             drop(removed);
         }
     });
-    super::OrderWatch::new(dirty)
+    watch
 }
 
 /// Watches where the element `target` names is while the current owner

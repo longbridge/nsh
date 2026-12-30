@@ -172,7 +172,7 @@ fn numbers(value: &AnyObject) -> Option<Vec<f64>> {
 }
 
 /// `value` as a Core Foundation object, to ask for its type.
-fn foundation(value: &AnyObject) -> &CFType {
+pub(crate) fn foundation(value: &AnyObject) -> &CFType {
     // SAFETY: every Objective-C object answers `CFGetTypeID`; Core
     // Animation's colors and paths are Core Foundation's own.
     unsafe { &*std::ptr::from_ref(value).cast() }

@@ -320,26 +320,19 @@ impl RustApp {
         if let Some(message) = linked_twice(workspace, triple) {
             bail!("{message}");
         }
-        let target = self.target_dir()?;
-        // A cargo that keeps its own target directory (a wrapper ignoring
-        // CARGO_TARGET_DIR) built it elsewhere: Cargo says where, or it is
-        // the generated workspace's own `target` (a cargo that always uses
-        // `./target`, whatever its metadata reports).
-        let root = if place(target.clone()).exists() {
-            target
-        } else {
-            cargo_target_directory(workspace)
-                .into_iter()
-                .chain([workspace.join("target")])
-                .find(|root| place(root.clone()).exists())
-                .with_context(|| {
-                    format!(
-                        "Cargo built {package} but {} is missing (another build \
-                         in the same target directory may have replaced it)",
-                        place(target).display()
-                    )
-                })?
-        };
+        let root = built_root(
+            self.target_dir()?,
+            workspace.join("target"),
+            |root| place(root.to_path_buf()).exists(),
+            |target| cargo_target_directory_with(workspace, Some(target)),
+        )
+        .map_err(|target| {
+            anyhow::anyhow!(
+                "Cargo built {package} but {} is missing (another build \
+                 in the same target directory may have replaced it)",
+                place(target).display()
+            )
+        })?;
         let path = place(root.clone());
         if let Some(once) = once {
             // A cross build runs build scripts and builds proc-macros for
@@ -403,6 +396,19 @@ impl RustApp {
         self.host(platform, false, platform.triple())
     }
 
+    /// Whether a development host or the headless runner, `what` of the build
+    /// step, builds with `--release` when `asked` to ([`release_hosts`]), and
+    /// what the step then says it builds. A shared workspace's `dev` profile
+    /// is optimized as `release` already (`write_workspace_manifest`): one
+    /// build serves both.
+    pub(super) fn development_build(&self, asked: bool, what: String) -> (bool, String) {
+        if asked {
+            (!self.shared, format!("{what} (release build)"))
+        } else {
+            (false, what)
+        }
+    }
+
     /// The development host (`runner` false) or release runner for
     /// `platform` with the app's crates, built for `triple`.
     pub(super) fn host(
@@ -462,14 +468,10 @@ impl RustApp {
             )?;
         }
         let package = self.bin(name);
-        let asked = RELEASE_HOSTS.load(std::sync::atomic::Ordering::Relaxed);
-        // A shared workspace's development host is optimized as a release
-        // one already (`write_workspace_manifest`): one build serves both.
-        let release = runner || asked && !self.shared;
-        let what = if asked && !runner {
-            format!("{what} (release build)")
+        let (release, what) = if runner {
+            (true, what)
         } else {
-            what
+            self.development_build(release_hosts(), what)
         };
         let what = format!("{what}{}", crate::runtime::other_triple(platform, triple));
         let profile = runner.then_some(RUNNER_PROFILE);
@@ -651,9 +653,10 @@ impl RustApp {
         abis: &[String],
     ) -> anyhow::Result<PathBuf> {
         let sdk = crate::android::Sdk::find()?;
+        let optimized = dev && self.development_build(release_hosts(), String::new()).0;
         let out = self
             .workspace
-            .join(android_runtime_dir(rust, dev, development));
+            .join(android_runtime_dir(rust, dev, development, optimized));
         fs::create_dir_all(&out)?;
         install(&prebuilt.join("classes.dex"), &out.join("classes.dex"))?;
         // Only what the APK takes: each ABI is a build of its own,
@@ -685,11 +688,21 @@ impl RustApp {
             };
             let package = self.bin(if rust { "rust-android" } else { "android" });
             let artifact = format!("lib{}.so", self.android_lib(rust));
+            let what = match self.packages() {
+                // A TSX app's own library (`runner_only`) has no crates.
+                p if p.is_empty() => format!("libnsh.so for {abi}"),
+                p => format!("libnsh.so of {p} for {abi}"),
+            };
+            let (release, what) = if dev {
+                self.development_build(release_hosts(), what)
+            } else {
+                (true, what)
+            };
             let build = Build {
                 workspace: &self.workspace,
                 package: &package,
                 triple: Some(triple),
-                release: !dev,
+                release,
                 // A release library is a runner like the desktop ones: fat
                 // LTO over one codegen unit. `release` alone has neither, and
                 // made an app's library far larger than its desktop runner.
@@ -699,11 +712,7 @@ impl RustApp {
                 profile: android_lib_profile(dev, development),
                 extra: features,
                 artifact: &artifact,
-                what: &match self.packages() {
-                    // A TSX app's own library (`runner_only`) has no crates.
-                    p if p.is_empty() => format!("libnsh.so for {abi}"),
-                    p => format!("libnsh.so of {p} for {abi}"),
-                },
+                what: &what,
             };
             let mut cargo = sdk.ndk_cargo(triple)?;
             // The runner profile strips, but `symbols/<abi>` below keeps the
@@ -1043,20 +1052,61 @@ pub(super) fn put_back(aside: &[(PathBuf, PathBuf)]) {
     }
 }
 
+/// The target directory a build asked to write to `asked` wrote to, of those
+/// that hold its artifact (`holds`); `asked` as the error when none does.
+///
+/// A cargo that keeps its own target directory (a wrapper ignoring
+/// `CARGO_TARGET_DIR`) builds elsewhere: where it says (`reported`), or in
+/// the generated workspace's `own` target. An artifact in `asked` can then
+/// be one another cargo left there, of an older nsh or an older app, so with
+/// one in both places Cargo says which is this build's. With one in `asked`
+/// alone, the usual case, Cargo is not asked.
+pub(super) fn built_root(
+    asked: PathBuf,
+    own: PathBuf,
+    holds: impl Fn(&Path) -> bool,
+    reported: impl Fn(&Path) -> Option<PathBuf>,
+) -> Result<PathBuf, PathBuf> {
+    let in_asked = holds(&asked);
+    if in_asked && (own == asked || !holds(&own)) {
+        return Ok(asked);
+    }
+    if let Some(root) = reported(&asked).filter(|root| holds(root)) {
+        return Ok(root);
+    }
+    if in_asked {
+        Ok(asked)
+    } else if holds(&own) {
+        Ok(own)
+    } else {
+        Err(asked)
+    }
+}
+
 /// The target directory Cargo reports for the workspace at `workspace`.
 pub(crate) fn cargo_target_directory(workspace: &Path) -> Option<PathBuf> {
-    cargo_metadata_dir(workspace, "target_directory")
+    cargo_target_directory_with(workspace, None)
+}
+
+/// [`cargo_target_directory`] of a build whose `CARGO_TARGET_DIR` is `asked`
+/// (`None`: this process's).
+fn cargo_target_directory_with(workspace: &Path, asked: Option<&Path>) -> Option<PathBuf> {
+    cargo_metadata_dir(workspace, "target_directory", asked)
 }
 
 /// The build directory Cargo reports for the workspace at `workspace`
 /// (`build_directory` in `cargo metadata`, used when `build.build-dir` or a
 /// custom Cargo wrapper stores intermediate units outside `target_directory`).
 pub(crate) fn cargo_build_directory(workspace: &Path) -> Option<PathBuf> {
-    cargo_metadata_dir(workspace, "build_directory")
+    cargo_metadata_dir(workspace, "build_directory", None)
 }
 
-fn cargo_metadata_dir(workspace: &Path, key: &str) -> Option<PathBuf> {
-    let out = cargo_command()
+fn cargo_metadata_dir(workspace: &Path, key: &str, target: Option<&Path>) -> Option<PathBuf> {
+    let mut cargo = cargo_command();
+    if let Some(target) = target {
+        cargo.env("CARGO_TARGET_DIR", target);
+    }
+    let out = cargo
         .args([
             "metadata",
             "--format-version",
@@ -1143,6 +1193,19 @@ impl BuiltOnce {
         package: &str,
         cmd: &Command,
         home: Option<&Path>,
+    ) -> Option<Self> {
+        let process_env: Vec<_> = env::vars_os().collect();
+        Self::of_in_env(workspace, package, cmd, home, &process_env)
+    }
+
+    /// [`Self::of_in`] with an explicit snapshot of the parent process
+    /// environment `process_env`.
+    pub(super) fn of_in_env(
+        workspace: &Path,
+        package: &str,
+        cmd: &Command,
+        home: Option<&Path>,
+        process_env: &[(std::ffi::OsString, std::ffi::OsString)],
     ) -> Option<Self> {
         use sha2::Digest as _;
         let installed =
@@ -1332,12 +1395,17 @@ impl BuiltOnce {
         let mut envs: Vec<_> = cmd.get_envs().collect();
         envs.sort();
         for (key, value) in envs {
-            hash.update(b"\0");
-            hash.update(key.as_encoded_bytes());
-            hash.update(b"=");
-            hash.update(value.map(portable).unwrap_or_default().as_bytes());
+            // `env_remove` yields `None`; skipping it matches a process where
+            // the variable was never set, while still suppressing the parent
+            // process's value below and in [`Self::var`].
+            if let Some(value) = value {
+                hash.update(b"\0");
+                hash.update(key.as_encoded_bytes());
+                hash.update(b"=");
+                hash.update(portable(value).as_bytes());
+            }
         }
-        for (key, value) in env::vars_os() {
+        for (key, value) in process_env {
             let key_text = key.to_string_lossy();
             let read = key_text.starts_with("CARGO_")
                 || key_text.starts_with("RUST")
@@ -1347,7 +1415,7 @@ impl BuiltOnce {
                 hash.update(b"\0");
                 hash.update(key.as_encoded_bytes());
                 hash.update(b"=");
-                hash.update(portable(&value).as_bytes());
+                hash.update(portable(value).as_bytes());
             }
         }
         let fingerprint = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -1374,9 +1442,18 @@ impl BuiltOnce {
     /// The value of `name` in Cargo's environment: the command's, else
     /// this process's.
     pub(super) fn var(&self, name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+        self.var_in(name, &|key| env::var_os(key))
+    }
+
+    /// [`Self::var`] with `process_env` in place of this process's environment.
+    pub(super) fn var_in(
+        &self,
+        name: &std::ffi::OsStr,
+        process_env: &dyn Fn(&std::ffi::OsStr) -> Option<std::ffi::OsString>,
+    ) -> Option<std::ffi::OsString> {
         match self.envs.iter().find(|(k, _)| k == name) {
             Some((_, value)) => value.clone(),
-            None => env::var_os(name),
+            None => process_env(name),
         }
     }
 
@@ -2500,9 +2577,19 @@ pub(super) const RUNNER_PROFILE: &str = "runner";
 /// The directory an Android runtime is written to: a Rust app's library
 /// (`rust`) has no development support, and a development session rebuilds
 /// it on every change, so it gets a directory of its own — `nsh run` and
-/// `nsh package` never invalidate each other's build.
-pub(super) fn android_runtime_dir(rust: bool, dev: bool, development: bool) -> &'static str {
+/// `nsh package` never invalidate each other's build. So does a development
+/// library built `optimized` (`--release`): an installed library is replaced
+/// only by a newer one ([`install_stripped`]), so in one directory a run
+/// without `--release` would keep the optimized one.
+pub(super) fn android_runtime_dir(
+    rust: bool,
+    dev: bool,
+    development: bool,
+    optimized: bool,
+) -> &'static str {
     match (rust, dev, development) {
+        (true, true, _) if optimized => "android-rust-dev-optimized",
+        (false, true, _) if optimized => "android-dev-optimized",
         // A debug build (`dev`) and a development session's plain-release one
         // never share a directory: alternating them would swap a debug library
         // and a release one in place, rebuilding both each time.

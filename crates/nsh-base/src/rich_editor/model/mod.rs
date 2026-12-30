@@ -75,18 +75,25 @@ pub fn utf16_len(text: &str) -> usize {
 /// end gives `text.len()`; one inside a surrogate pair rounds down to the
 /// start of its character, so the result is always a char boundary.
 pub fn utf16_to_byte(text: &str, offset: usize) -> usize {
+    utf16_position(text, offset).0
+}
+
+/// The byte offset and the UTF-16 offset it actually represents after
+/// rounding down inside a surrogate pair or clamping at the end.
+pub(crate) fn utf16_position(text: &str, offset: usize) -> (usize, usize) {
     if text.is_ascii() {
-        return offset.min(text.len());
+        let at = offset.min(text.len());
+        return (at, at);
     }
     let mut units = 0;
     for (byte, ch) in text.char_indices() {
         let next = units + ch.len_utf16();
         if next > offset {
-            return byte;
+            return (byte, units);
         }
         units = next;
     }
-    text.len()
+    (text.len(), units)
 }
 
 /// The part of `text` between the UTF-16 offsets `from` and `to`.
@@ -125,6 +132,10 @@ mod tests {
     fn utf16_offsets() {
         let s = "a😀中b";
         assert_eq!(utf16_len(s), 5);
+        assert_eq!(utf16_position(s, 2), (1, 1));
+        assert_eq!(utf16_position(s, 3), (5, 3));
+        assert_eq!(utf16_position(s, usize::MAX), (9, 5));
+        assert_eq!(utf16_position("abc", 4), (3, 3));
         assert_eq!(utf16_to_byte(s, 0), 0);
         assert_eq!(utf16_to_byte(s, 1), 1);
         assert_eq!(utf16_to_byte(s, 2), 1, "inside the pair rounds down");
