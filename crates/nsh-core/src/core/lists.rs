@@ -837,16 +837,19 @@ impl<M: TextEngine> Core<M> {
         let (window_start, window_end) = list.render_window();
         let (raw_bound_start, raw_bound_end) = list.bound_window();
         let (mut bound_start, mut bound_end) = (raw_bound_start, raw_bound_end);
-        for row in ready.iter_mut().flatten() {
-            let cell_main = main_of(row.size);
+        let position = |list: &ListState, index, cell_main| {
             // Only inverted rows need their tallest cell to locate the
-            // leading edge. Placement uses this same content coordinate.
+            // leading edge.
             let extent = if inverted {
-                list.row_extent(row.index).max(cell_main)
+                list.row_extent(index).max(cell_main)
             } else {
                 cell_main
             };
-            row.main_at = list.to_content(list.item_at(row.index), extent);
+            list.to_content(list.item_at(index), extent)
+        };
+        for row in ready.iter_mut().flatten() {
+            let cell_main = main_of(row.size);
+            row.main_at = position(list, row.index, cell_main);
             let cell_end = row.main_at + cell_main;
             if cell_end > raw_bound_start && row.main_at < raw_bound_end {
                 bound_start = bound_start.min(row.main_at);
@@ -863,42 +866,46 @@ impl<M: TextEngine> Core<M> {
                 .collect();
             self.note_cell_starts(cells);
         }
-        let list = self.nodes[key as usize].list.as_ref().expect("list");
-        let unbound: Vec<Key> = list
-            .slots
-            .iter()
-            .filter(|s| s.ready().is_none() && s.cell != u32::MAX)
-            .map(|s| s.cell)
-            .collect();
-        let changed = std::mem::take(
-            &mut self.nodes[key as usize]
-                .list
-                .as_mut()
-                .expect("list")
-                .items_changed,
-        );
-        for cell in unbound {
-            let frame = self.nodes[cell as usize].frame;
+        let list = self.nodes[key as usize].list.as_mut().expect("list");
+        let changed = std::mem::take(&mut list.items_changed);
+        for i in 0..list.slots.len() {
+            let list = self.nodes[key as usize].list.as_ref().expect("list");
+            let slot = list.slots[i];
+            let cell = slot.cell;
+            if cell == u32::MAX || slot.ready().is_some() {
+                continue;
+            }
+            let node = &self.nodes[cell as usize];
+            let mut frame = node.frame;
             if frame.size.width.0.is_nan() {
                 // Never placed: nowhere to move it from.
                 self.set_spare(cell, true);
                 continue;
             }
-            let (start, size) = if horizontal {
-                (frame.origin.x.0 - cells_inset.0, frame.size.width.0)
+            let (origin, size) = if horizontal {
+                (&mut frame.origin.x, frame.size.width.0)
             } else {
-                (frame.origin.y.0 - cells_inset.0, frame.size.height.0)
+                (&mut frame.origin.y, frame.size.height.0)
             };
+            let stale = changed || node.relaid || inverted_shifted;
+            if relayout
+                && node.left_behind
+                && !stale
+                && !node.spare
+                && slot.index.is_none()
+                && let Some(index) = slot.placed
+                && list.item_to_measure(&slot) == Some(index)
+            {
+                *origin = Points(position(list, index, size) + cells_inset.0);
+            }
+            let start = origin.0 - cells_inset.0;
             // Past the end of the content, a browser still scrolls to it.
             let past_end = start + size > content_len + 1.0;
             if !past_end && (start + size <= window_start || start >= window_end) {
-                if changed
-                    || self.nodes[cell as usize].relaid
-                    || inverted_shifted
-                    || (start + size > bound_start && start < bound_end)
-                {
+                if stale || (start + size > bound_start && start < bound_end) {
                     self.set_spare(cell, true);
                 } else {
+                    self.set_frame(cell, frame);
                     self.set_left_behind(cell, true);
                 }
                 continue;
