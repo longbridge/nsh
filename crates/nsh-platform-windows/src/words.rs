@@ -55,6 +55,9 @@ pub(crate) fn with_case_fold<R>(search: impl FnOnce(&dyn Fn(char) -> char) -> R)
         if c.is_ascii() {
             return c.to_ascii_lowercase();
         }
+        if caseless(c) {
+            return c;
+        }
         // SAFETY: a Unicode scalar and U_FOLD_CASE_DEFAULT.
         char::from_u32(unsafe { fold(c as i32, 0) } as u32).unwrap_or(c)
     };
@@ -63,6 +66,12 @@ pub(crate) fn with_case_fold<R>(search: impl FnOnce(&dyn Fn(char) -> char) -> R)
     } else {
         search(&convert)
     }
+}
+
+/// Chinese, Japanese and what comes after the last script with cases, emoji
+/// among it: most of a text that has them needs no call into ICU.
+fn caseless(c: char) -> bool {
+    matches!(c, '\u{2E80}'..'\u{A640}' | '\u{1F000}'..)
 }
 
 fn fallback_fold(c: char) -> char {
@@ -205,13 +214,23 @@ pub(crate) fn wait_for_dictionary() {
 
 #[cfg(test)]
 mod tests {
-    use super::{contains_spaceless, fallback_fold};
+    use super::{caseless, contains_spaceless, fallback_fold};
 
     #[test]
     fn fallback_keeps_single_scalar_mappings() {
         assert_eq!(fallback_fold('𐐀'), '𐐨');
         assert_eq!(fallback_fold('Σ'), fallback_fold('ς'));
         assert_ne!(fallback_fold('İ'), fallback_fold('i'));
+    }
+
+    #[test]
+    fn letters_taken_for_caseless_are() {
+        for c in ('\0'..=char::MAX).filter(|&c| caseless(c)) {
+            assert!(
+                c.to_lowercase().eq([c]) && c.to_uppercase().eq([c]),
+                "{c:?}"
+            );
+        }
     }
 
     #[test]
