@@ -688,7 +688,8 @@ On Android it defaults to `filesDir/nsh/<app id>`. See [Files and folders](./rus
 When no path is available, such as on the web, both Rust helpers return `None` and `process.dataDir` is `null`.
 Create the directory before writing to it.
 
-A packaged desktop app writes its log lines to `logs/app.log` there: `log_file()` in Rust, `process.logFile` in TSX
+A packaged desktop app writes its log lines to `logs/app.log` there, by default in
+`~/.local/state/<id>` instead on Linux: `log_file()` in Rust, `process.logFile` in TSX
 ([Log files and levels on the desktop](./dev-server-and-debugging.md#log-files-and-levels-on-the-desktop)).
 
 ```rust

@@ -6,7 +6,10 @@
   `ios` / `macos` `infoPlist` keys and `entitlements` (`crates/nsh-cli/src/apple.rs`: JSON as property list values,
   the keys NSH sets refused with what to set instead; `MinimumOSVersion` / `LSMinimumSystemVersion` are the runtime's
   minimum, `IOS_MINIMUM` / `MACOS_MINIMUM`, which an app may raise but not lower (checked when `nsh.json` is read;
-  `actool` compiles Icon Composer `.icon` directories (iOS and macOS), iOS PNG icons, the
+  `actool` compiles Icon Composer `.icon` directories (iOS and macOS), iOS PNG icons (`prepare_package_icon` rejects
+  transparent pixels for ITMS-90717 and strips unused alpha channels—preserving PNG color-space chunks—on fully opaque
+  PNGs/SVGs for `PackageTarget::Ios` device builds, leaving `PackageTarget::IosSimulator`, TSX/Rust `nsh run --target
+  ios` and `test_ios`'s `.icon`-only shared test host untouched), the
   `ios.launchScreen` color and image named in `UILaunchScreen` and the app's own `ios/Assets.xcassets`, whose icon sets
   are alternate icons (`--include-all-app-icons`), for the version
   declared, and the app's Rust builds for iOS and macOS compile for it unless the environment sets the deployment

@@ -301,15 +301,16 @@ exceptions and unhandled rejections. This works on macOS, iOS, Windows, Linux an
 
 #### Log files and levels on the desktop
 
-A packaged macOS, Windows or Linux app also writes its log lines to a file in its data directory, `logs/app.log`,
-beside the platform's log. An app can choose another directory for the files with `nsh.json` `logDir`
-([Project structure](./project-structure.md)); the table is the default:
+A packaged macOS, Windows or Linux app also writes its log lines to a file, `logs/app.log`, beside the platform's log.
+The file is in the app's data directory, and on Linux in its state directory, so a backup of the app's data takes no new
+logs with it. An app can choose another directory for the files with `nsh.json` `logDir`, and one that sets `dataDir` has them
+in `logs` there on every system ([Project structure](./project-structure.md)); the table is the default:
 
 | Platform | Log file |
 |---|---|
 | macOS | `~/Library/Application Support/<app id>/logs/app.log` |
 | Windows | `%APPDATA%\<app id>\logs\app.log` |
-| Linux | `$XDG_DATA_HOME/<app id>/logs/app.log` (`~/.local/share/<app id>/logs/app.log`) |
+| Linux | `$XDG_STATE_HOME/<app id>/logs/app.log` (`~/.local/state/<app id>/logs/app.log`) |
 
 Each line has the time in UTC, the level, the target and the message:
 `2026-11-12T08:30:05.123Z INFO  js: signed in`. At 5 MB the file becomes `app.1.log` and a new `app.log` starts; the
@@ -317,7 +318,10 @@ three files before it are kept (`app.1.log` to `app.3.log`). The app runs on as 
 
 `log_file()` in Rust and `process.logFile` in TSX give the file's path, so the app can attach it to a diagnostics
 report or offer to open its folder; it is `None` (`null`) where the lines go to the platform's log only (development
-hosts, embedding apps, mobile, the web).
+hosts, embedding apps, mobile, the web). A TSX app that reads the file with `fs`, or opens or
+reveals it, needs its directory in the `fs.read` [capability](../modules/standard-modules.md). `${dataDir}` does not
+cover the default on Linux; `${homeDir}/.local/state/<app id>/logs` does, except where `XDG_STATE_HOME` names another
+directory, as it does in a Flatpak.
 
 ```tsx tabs
 import process from "process";

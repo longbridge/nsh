@@ -47,6 +47,8 @@ adb = [SDK / "platform-tools" / "adb"]
 if os.environ.get("ANDROID_SERIAL"):
     adb += ["-s", os.environ["ANDROID_SERIAL"]]
 run(*adb, "install", "-r", "-t", OUT / "test.apk")
+# A new device explains full screen in a window of its own, which takes the focus from the dialog.
+run(*adb, "shell", "settings", "put", "secure", "immersive_mode_confirmations", "confirmed")
 try:
     result = run(*adb, "shell", "am", "instrument", "-w", "-r", "com.longbridge.nsh.barchecks/com.longbridge.nsh.DialogBarsRegression", capture_output=True, text=True)
 finally:

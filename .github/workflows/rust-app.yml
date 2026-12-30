@@ -43,6 +43,7 @@ on:
       - "tests/compat/rust/generic-maps/**"
       - "tests/compat/rust/tagged-enum/**"
       - "tests/web/by-name/**"
+      - "tests/web/media-hosts/**"
       - "tests/web/random/**"
       - "tests/web/set-shader/**"
       - "tests/web/tree/**"
@@ -272,6 +273,11 @@ jobs:
           ./target/debug/nsh package tests/web/web-view-hosts --target web -o target/web-view-hosts-web
           CHROME=google-chrome NSH_WEB_VIEW_HOSTS_SITE="target/web-view-hosts-web/Web View Hosts" \
             node --test crates/nsh-platform-web/web/web-view-hosts-browser.test.mjs
+      - name: Publish an app whose images and videos come from the hosts nsh.json lists
+        run: |
+          ./target/debug/nsh package tests/web/media-hosts --target web -o target/media-hosts-web
+          CHROME=google-chrome NSH_MEDIA_HOSTS_SITE="target/media-hosts-web/Media Hosts" \
+            node --test crates/nsh-platform-web/web/media-hosts-browser.test.mjs
       - name: Test the Rust app and check that it builds no JS engine, bundler or WebKitGTK
         run: |
           # `nsh` describes the app's crates with the generated `describe`

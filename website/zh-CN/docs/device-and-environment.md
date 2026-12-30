@@ -669,7 +669,7 @@ Android 上默认使用 `filesDir/nsh/<app id>`。
 
 没有可用路径时（例如在 Web 上），两个 Rust 函数均返回 `None`，`process.dataDir` 为 `null`。写入前请先创建目录。
 
-打包的桌面应用把日志写到其中的 `logs/app.log`：Rust 中是 `log_file()`，TSX 中是 `process.logFile`
+打包的桌面应用把日志写到其中的 `logs/app.log`，Linux 上默认改为写到 `~/.local/state/<id>` 下：Rust 中是 `log_file()`，TSX 中是 `process.logFile`
 （[桌面上的日志文件和级别](./dev-server-and-debugging.md#log-files-and-levels-on-the-desktop)）。
 
 ```rust
