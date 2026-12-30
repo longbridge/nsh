@@ -83,13 +83,17 @@ const STAGING_MAX_RETAINED: u64 = 64 * 1024;
 /// Maximum number of idle staging buffers kept in the pool.
 const STAGING_MAX_FREE: usize = 8;
 
-/// Reusable host-visible staging buffers for shader uniform uploads.
+/// Reusable host-visible staging buffers for shader uniform uploads on
+/// non-Metal backends.
 ///
-/// `wgpu::Queue::write_buffer` allocates a fresh `StagingBuffer` (`AGXBuffer` /
-/// `IOGPUResourceCreate` on Metal) on every call. Reusing `MAP_WRITE | COPY_SRC`
-/// buffers recycled via `CommandEncoder::map_buffer_on_submit` avoids steady-state
-/// allocations for up to [`STAGING_MAX_FREE`] concurrent in-flight uploads once
-/// warmed up, while still recycling the pool under larger bursts.
+/// `wgpu::Queue::write_buffer` allocates a fresh `StagingBuffer` on every call.
+/// Reusing `MAP_WRITE | COPY_SRC` buffers recycled via
+/// `CommandEncoder::map_buffer_on_submit` avoids steady-state allocations for
+/// up to [`STAGING_MAX_FREE`] concurrent in-flight uploads once warmed up,
+/// while still recycling the pool under larger bursts. Metal instead uses
+/// [`Submission::run`] with a single 16-byte write-combined anchor buffer on
+/// the submitter thread to keep AGX's suballocator warm without adding a
+/// second copy command buffer.
 pub(crate) struct StagingPool {
     device: wgpu::Device,
     free: Vec<wgpu::Buffer>,

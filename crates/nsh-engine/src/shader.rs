@@ -241,8 +241,6 @@ enum Submit {
     Commands(Submission),
     #[cfg(test)]
     Pause(mpsc::Receiver<()>),
-    #[cfg(test)]
-    StagingStats(mpsc::Sender<(usize, usize)>),
     /// Once the commands sent before are submitted.
     WhenDone(Box<dyn FnOnce() + Send>),
 }
@@ -744,20 +742,28 @@ impl Renderer {
                 let spawned = std::thread::Builder::new()
                     .name("nsh-shader-submit".into())
                     .spawn(move || {
-                        let mut staging = StagingPool::new(device.clone());
+                        // Keep one tiny write-combined buffer alive on Metal so
+                        // Apple's AGX driver keeps its userspace write-combined
+                        // buffer suballocator warm across ticks when
+                        // `queue.write_buffer`'s transient staging buffers drop
+                        // to zero. Using `Submission::run` directly avoids a
+                        // second copy command buffer and its extra IOAccelerator
+                        // peak footprint while speeding up Metal uploads.
+                        let _staging_anchor = device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("nsh metal staging anchor"),
+                            size: 16,
+                            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                            mapped_at_creation: false,
+                        });
                         // Ends once the renderer (the sender) is dropped.
                         while let Ok(work) = rx.recv() {
                             match work {
                                 Submit::Commands(submission) => {
-                                    submission.run_staged(&device, &queue, &mut staging);
+                                    submission.run(&queue);
                                 }
                                 #[cfg(test)]
                                 Submit::Pause(until) => {
                                     let _ = until.recv();
-                                }
-                                #[cfg(test)]
-                                Submit::StagingStats(reply) => {
-                                    let _ = reply.send(staging.stats());
                                 }
                                 Submit::WhenDone(f) => {
                                     crate::shader_surfaces::when_done(&queue, f);
@@ -2636,14 +2642,6 @@ mod tests {
     }
 
     fn staging_stats(renderer: &Renderer) -> (usize, usize) {
-        #[cfg(target_vendor = "apple")]
-        if let Some(thread) = renderer.submitter() {
-            let (tx, rx) = mpsc::channel();
-            assert!(thread.send(Submit::StagingStats(tx)).is_ok());
-            return rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("staging stats from submitter");
-        }
         renderer
             .staging
             .lock()
@@ -2652,13 +2650,14 @@ mod tests {
     }
 
     fn flush_and_stats(renderer: &Renderer) -> (usize, usize) {
-        // 1. FIFO barrier on `nsh-shader-submit` so every queued frame has been
-        //    submitted to wgpu before we wait for the GPU.
-        let _ = staging_stats(renderer);
-        // 2. Wait for all submitted GPU copies and `map_buffer_on_submit`
-        //    recycle callbacks to complete.
+        let (tx, rx) = mpsc::channel();
+        if renderer.when_done(move || {
+            let _ = tx.send(());
+        }) {
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("submitted frames finished");
+        }
         let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
-        // 3. Drain recycled buffers on the submitter thread and read settled stats.
         staging_stats(renderer)
     }
 
@@ -2671,6 +2670,8 @@ mod tests {
         let mut view = ShaderView::default();
         #[cfg(target_vendor = "apple")]
         let on_surfaces = crate::shader_surfaces::is_metal(&renderer.queue);
+        #[cfg(not(target_vendor = "apple"))]
+        let on_surfaces = false;
         #[cfg(target_vendor = "apple")]
         view.show_on_surfaces(on_surfaces);
         view.set_size(size(px(2.0), px(2.0)), 1.0);
@@ -2703,25 +2704,25 @@ mod tests {
             [p[2], p[1], p[0], p[3]]
         };
 
-        // Warm up the in-flight staging slots across 10 frames.
+        // Warm up the in-flight slots across 10 frames.
         for i in 0..10u64 {
             let _ = render_at(&mut view, i);
         }
         let (warm_allocs, warm_free) = flush_and_stats(&renderer);
-        assert!(
-            (1..=4).contains(&warm_allocs),
-            "expected bounded staging buffer warmup, got allocs={warm_allocs} free={warm_free}"
-        );
-        assert!(
-            warm_free >= 1,
-            "warmed staging buffers must return to the free pool, got allocs={warm_allocs} free={warm_free}"
-        );
+        if !on_surfaces {
+            assert!(
+                (1..=4).contains(&warm_allocs),
+                "expected bounded staging buffer warmup, got allocs={warm_allocs} free={warm_free}"
+            );
+            assert!(
+                warm_free >= 1,
+                "warmed staging buffers must return to the free pool, got allocs={warm_allocs} free={warm_free}"
+            );
+        }
 
-        // Steady state: 25 more frames (including animated uniform updates)
-        // must reuse the pooled staging buffers with zero new allocations.
-        // Note: an animated view submits the next frame on the same `render`
-        // call that collects the previous one, so the slot change at `i == 20`
-        // shows after the already-in-flight frame from `i == 19` drains.
+        // Steady state: 25 more frames (including animated uniform updates).
+        // Non-Metal backends reuse pooled staging buffers with zero new
+        // allocations; Metal uses `queue.write_buffer` with its anchor buffer.
         for i in 10..35u64 {
             if i == 20 {
                 view.set_slot(0, AnimationValue::Number(1.0));
@@ -2737,15 +2738,62 @@ mod tests {
             }
             let _ = flush_and_stats(&renderer);
         }
-        let (steady_allocs, steady_free) = flush_and_stats(&renderer);
-        assert_eq!(
-            steady_allocs, warm_allocs,
-            "steady-state frames allocated new staging buffers ({warm_allocs} -> {steady_allocs})"
-        );
-        assert!(
-            steady_free >= 1,
-            "finished staging buffers must return to the free pool"
-        );
+        if !on_surfaces {
+            let (steady_allocs, steady_free) = flush_and_stats(&renderer);
+            assert_eq!(
+                steady_allocs, warm_allocs,
+                "steady-state frames allocated new staging buffers ({warm_allocs} -> {steady_allocs})"
+            );
+            assert!(
+                steady_free >= 1,
+                "finished staging buffers must return to the free pool"
+            );
+        }
+    }
+
+    #[test]
+    fn staging_pool_reuses_buffers_after_warmup() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let builtins = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test builtins"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniforms = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test uniforms"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut pool = crate::frames::StagingPool::new(renderer.device.clone());
+        let submit_one = |pool: &mut crate::frames::StagingPool, val: u8| {
+            let writes = crate::frames::Writes {
+                builtins: Some((builtins.clone(), [val; 32])),
+                uniforms: Some((uniforms.clone(), Arc::from([val; 16]))),
+            };
+            let mut encoder = renderer
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            assert!(pool.encode_writes(&mut encoder, &writes));
+            renderer.queue.submit([encoder.finish()]);
+            let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+        };
+        for i in 0..5u8 {
+            submit_one(&mut pool, i);
+        }
+        let (warm_allocs, warm_free) = pool.stats();
+        assert_eq!(warm_allocs, 1);
+        assert_eq!(warm_free, 1);
+        for i in 5..25u8 {
+            submit_one(&mut pool, i);
+        }
+        let (steady_allocs, steady_free) = pool.stats();
+        assert_eq!(steady_allocs, warm_allocs);
+        assert_eq!(steady_free, 1);
     }
 
     #[test]
