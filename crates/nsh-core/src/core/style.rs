@@ -137,10 +137,6 @@ impl<M: TextEngine> Core<M> {
             pending,
             perspective,
         } = style;
-        // Only a native component takes an explicit `overflow: "visible"`.
-        if view.overflow_visible && self.nodes[key as usize].kind != Kind::Native {
-            view.overflow_visible = false;
-        }
         if animated
             .iter()
             .any(|(p, _)| matches!(p, AnimationProp::BackgroundColor))
@@ -151,6 +147,10 @@ impl<M: TextEngine> Core<M> {
         }
         let node = &mut self.nodes[key as usize];
         let input = node.kind == Kind::Input;
+        // Only a native component takes an explicit `overflow: "visible"`.
+        if view.overflow_visible && node.kind != Kind::Native {
+            view.overflow_visible = false;
+        }
         let directed = key != self.root && node.direction != direction;
         if directed {
             node.direction = direction;
@@ -272,7 +272,8 @@ impl<M: TextEngine> Core<M> {
         }
         let node = &mut self.nodes[key as usize];
         let fit_before = node.rare().image_fit;
-        if fit_before != image_fit {
+        let fit_changed = fit_before != image_fit;
+        if fit_changed {
             node.set_rare(image_fit, |r| &mut r.image_fit);
             if node.rare().image.is_some() {
                 self.mark(key, dirty::IMAGE);
@@ -390,14 +391,15 @@ impl<M: TextEngine> Core<M> {
         let passed_color = |node: &Node, text: &TextStyle| text.color.or(node.inherits.color);
         let color_passed =
             !text_same && passed_color(node, &node.text_style) != passed_color(node, text.get());
-        let animation_changed = node.rare().animated != animated;
-        let paint_changed = !opt_rc_eq(node.rare().paint.as_ref(), paint.as_ref());
+        let rare = node.rare();
+        let animation_changed = rare.animated != animated;
+        let paint_changed = !opt_rc_eq(rare.paint.as_ref(), paint.as_ref());
         let z_changed = node.z_index != z_index;
         // An attachment's place in its line is part of its block's text,
         // and so is a span's baseline shift.
-        let align_changed = node.rare().vertical_align != vertical_align && node.inline;
+        let align_changed = rare.vertical_align != vertical_align && node.inline;
         // ... and so is the content's of a render placed there.
-        let content_align_changed = node.rare().vertical_align != vertical_align && !node.inline;
+        let content_align_changed = rare.vertical_align != vertical_align && !node.inline;
         let accent_changed = !view_same && node.view_style.accent_color != new_view.accent_color;
         // The color transition the texts inside ease their inherited color
         // with ([`Inherited::color_transition`]).
@@ -498,7 +500,8 @@ impl<M: TextEngine> Core<M> {
                 flags |= dirty::CANVAS;
             }
         }
-        if position_changed && self.nodes[key as usize].rare().image.is_some() {
+        // One whose fit changed too is marked already.
+        if position_changed && !fit_changed && self.nodes[key as usize].rare().image.is_some() {
             flags |= dirty::IMAGE;
         }
         if accent_changed {

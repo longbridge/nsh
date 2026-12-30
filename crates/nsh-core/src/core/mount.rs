@@ -638,11 +638,12 @@ impl<M: TextEngine> Core<M> {
                 ));
             }
             if flags & dirty::IMAGE != 0
-                && let Some(image) = &node.rare().image
+                && let rare = node.rare()
+                && let Some(image) = &rare.image
             {
                 // The style's `objectFit`; an image covers its box by
                 // default.
-                let resize_mode = node.rare().image_fit.object_fit.unwrap_or_default();
+                let resize_mode = rare.image_fit.object_fit.unwrap_or_default();
                 // Bundled assets with variants: the one for the screen.
                 let ratio = self.components.environment.pixel_ratio;
                 self.mount.push(MountItem::Image {
@@ -658,7 +659,7 @@ impl<M: TextEngine> Core<M> {
                         blur_radius: image.options.blur_radius,
                         fade_ms: image.options.fade_ms,
                         position: node.view_style.object_position,
-                        rendering: node.rare().image_fit.rendering,
+                        rendering: rare.image_fit.rendering,
                         current_color: image.svg_current_color.then(|| self.resolved_paint(key).1),
                     },
                 });
