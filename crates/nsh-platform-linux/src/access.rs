@@ -202,6 +202,12 @@ struct Spec {
     checked: Option<Checked>,
     /// A heading's level, a tree item's depth (`accessibilityLevel`).
     level: Option<u32>,
+    /// Opens a popup (`aria-haspopup`).
+    has_popup: bool,
+    /// Orientation of a tab list, toolbar, slider or splitter (`aria-orientation`).
+    orientation: Option<gtk::Orientation>,
+    /// Whether this view is a modal dialog (`aria-modal`).
+    modal: bool,
     expanded: Option<bool>,
     busy: bool,
     /// The content does not pass the app's checks (AT-SPI's invalid entry).
@@ -677,7 +683,7 @@ fn update(view: &NshView) -> bool {
         if s.access.spec.as_deref() == Some(&spec) {
             return false;
         }
-        (spec, s.access.spec.take(), a.live_region)
+        (spec, s.access.spec.take(), live_of(a))
     };
     let old = old.as_deref();
     if spec.role != view.accessible_role() {
@@ -722,6 +728,9 @@ fn host_spec(spec: &Spec) -> Spec {
         selected: false,
         checked: None,
         level: None,
+        has_popup: false,
+        orientation: None,
+        modal: false,
         expanded: None,
         busy: false,
         invalid: false,
@@ -835,6 +844,38 @@ fn apply(view: &gtk::Accessible, old: Option<&Spec>, new: &Spec) {
             Some(l) => props.push(accessible::Property::Level(l.min(i32::MAX as u32) as i32)),
             None if old.is_some_and(|o| o.level.is_some()) => {
                 reset.push(gtk::AccessibleProperty::Level)
+            }
+            None => {}
+        }
+    }
+    for (on, was, prop, key) in [
+        (
+            new.has_popup,
+            old.map(|o| o.has_popup),
+            accessible::Property::HasPopup(true),
+            gtk::AccessibleProperty::HasPopup,
+        ),
+        (
+            new.modal,
+            old.map(|o| o.modal),
+            accessible::Property::Modal(true),
+            gtk::AccessibleProperty::Modal,
+        ),
+    ] {
+        if was == Some(on) {
+            continue;
+        }
+        if on {
+            props.push(prop);
+        } else if was.is_some() {
+            reset.push(key);
+        }
+    }
+    if old.is_none_or(|o| o.orientation != new.orientation) {
+        match new.orientation {
+            Some(o) => props.push(accessible::Property::Orientation(o)),
+            None if old.is_some_and(|o| o.orientation.is_some()) => {
+                reset.push(gtk::AccessibleProperty::Orientation)
             }
             None => {}
         }
@@ -969,8 +1010,12 @@ fn spec_for(
     let ranged = is_range(role);
     let value = a.value.as_ref();
     // Outside range roles, a value is only read as part of the
-    // description.
-    let value_text = value.and_then(|v| v.text.as_deref()).filter(|_| !ranged);
+    // description; an editor's document value (`text_selection.is_some()`)
+    // is excluded so the full document is not dumped into GTK's description.
+    let value_text = value
+        .filter(|v| v.text_selection.is_none())
+        .and_then(|v| v.text.as_deref())
+        .filter(|_| !ranged);
     let description = a
         .help_text(value_text)
         .map(|s| match crate::text::sanitize_nul(&s) {
@@ -997,6 +1042,12 @@ fn spec_for(
             _ => a.state.checked,
         },
         level: a.level,
+        has_popup: a.state.has_popup,
+        orientation: a.orientation.map(|axis| match axis {
+            nsh_core::geometry::Axis::Horizontal => gtk::Orientation::Horizontal,
+            nsh_core::geometry::Axis::Vertical => gtk::Orientation::Vertical,
+        }),
+        modal: matches!(role, Gtk::Dialog | Gtk::AlertDialog),
         expanded: a.state.expanded,
         busy: a.state.busy,
         invalid: a.state.invalid,
@@ -1082,6 +1133,15 @@ fn is_range(role: Gtk) -> bool {
     )
 }
 
+/// The live region setting of `a`: an alert defaults to assertive, as
+/// ARIA's `alert` implies.
+fn live_of(a: &Accessibility) -> LiveRegion {
+    match a.live_region {
+        LiveRegion::None if a.role == Role::Alert => LiveRegion::Assertive,
+        live => live,
+    }
+}
+
 /// How urgently a live region's change is announced.
 fn priority(live: LiveRegion) -> gtk::AccessibleAnnouncementPriority {
     match live {
@@ -1094,7 +1154,7 @@ fn priority(live: LiveRegion) -> gtk::AccessibleAnnouncementPriority {
 fn announce_live(view: &NshView) {
     let mut at = Some(view.clone());
     while let Some(v) = at {
-        let live = v.state().props.accessibility.live_region;
+        let live = live_of(&v.state().props.accessibility);
         if live != LiveRegion::None {
             if let Some(t) = &view.state().text {
                 view.announce(
@@ -3174,6 +3234,132 @@ mod tests {
             let v = view(&s, 2);
             announce(v.upcast_ref::<gtk::Accessible>(), "hello\0world");
             assert_eq!(reading(&v), "vol\u{fffd}ume");
+        });
+    }
+
+    #[test]
+    fn editor_document_value_is_excluded_from_description() {
+        let mut editor = Accessibility {
+            role: Role::Textbox,
+            description: Some("Source code".into()),
+            value: Some(AccessibilityValue {
+                text: Some("fn main() {}".into()),
+                text_selection: Some((0, 0)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let spec = spec_for(&editor, ViewKind::View, false, None, false);
+        assert_eq!(spec.description.as_deref(), Some("Source code"));
+
+        // Non-editor non-range values still contribute to the description.
+        editor.value.as_mut().unwrap().text_selection = None;
+        let spec = spec_for(&editor, ViewKind::View, false, None, false);
+        assert_eq!(
+            spec.description.as_deref(),
+            Some("fn main() {}. Source code")
+        );
+    }
+
+    #[test]
+    fn alert_role_defaults_to_assertive_live_region() {
+        let mut a = Accessibility {
+            role: Role::Alert,
+            ..Default::default()
+        };
+        assert_eq!(live_of(&a), LiveRegion::Assertive);
+        a.live_region = LiveRegion::Polite;
+        assert_eq!(live_of(&a), LiveRegion::Polite);
+        a.role = Role::Status;
+        a.live_region = LiveRegion::None;
+        assert_eq!(live_of(&a), LiveRegion::None);
+    }
+
+    #[test]
+    fn gtk_maps_has_popup_orientation_and_modal_properties() {
+        use gtk::glib::translate::{IntoGlib, from_glib_full};
+
+        use crate::gtk_test::{apply, run, surface, view};
+        run(|| {
+            let s = surface();
+            let mut props = nsh_core::ViewProps::default();
+            props.accessibility.role = Role::Dialog;
+            props.accessibility.state.has_popup = true;
+            props.accessibility.orientation = Some(nsh_core::geometry::Axis::Vertical);
+            apply(
+                &s,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: nsh_core::ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 2,
+                        props: Box::new(props),
+                    },
+                ],
+            );
+            let v = view(&s, 2);
+            let ptr = v.upcast_ref::<gtk::Accessible>().as_ptr();
+            // SAFETY: GTK checks the accessible property against a matching value type.
+            unsafe {
+                let check_bool = |prop: gtk::ffi::GtkAccessibleProperty, val: i32| {
+                    from_glib_full::<_, Option<gtk::glib::GString>>(
+                        gtk::ffi::gtk_test_accessible_check_property(ptr, prop, val),
+                    )
+                };
+                assert_eq!(
+                    check_bool(gtk::ffi::GTK_ACCESSIBLE_PROPERTY_HAS_POPUP, 1),
+                    None
+                );
+                assert_eq!(check_bool(gtk::ffi::GTK_ACCESSIBLE_PROPERTY_MODAL, 1), None);
+                assert_eq!(
+                    check_bool(
+                        gtk::ffi::GTK_ACCESSIBLE_PROPERTY_ORIENTATION,
+                        gtk::Orientation::Vertical.into_glib(),
+                    ),
+                    None
+                );
+            }
+
+            // Clearing has_popup and switching orientation updates and resets GTK properties.
+            let mut next = nsh_core::ViewProps::default();
+            next.accessibility.role = Role::Dialog;
+            next.accessibility.orientation = Some(nsh_core::geometry::Axis::Horizontal);
+            apply(
+                &s,
+                &[MountItem::ViewProps {
+                    id: 2,
+                    props: Box::new(next),
+                }],
+            );
+            // SAFETY: GTK checks the updated accessible properties on the live view.
+            unsafe {
+                let check_bool = |prop: gtk::ffi::GtkAccessibleProperty, val: i32| {
+                    from_glib_full::<_, Option<gtk::glib::GString>>(
+                        gtk::ffi::gtk_test_accessible_check_property(ptr, prop, val),
+                    )
+                };
+                assert_eq!(
+                    check_bool(
+                        gtk::ffi::GTK_ACCESSIBLE_PROPERTY_ORIENTATION,
+                        gtk::Orientation::Horizontal.into_glib(),
+                    ),
+                    None
+                );
+                assert_eq!(
+                    gtk::ffi::gtk_test_accessible_has_property(
+                        ptr,
+                        gtk::ffi::GTK_ACCESSIBLE_PROPERTY_HAS_POPUP,
+                    ),
+                    0
+                );
+            }
         });
     }
 }
