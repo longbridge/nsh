@@ -547,7 +547,9 @@ Inside the safe area, a device can reserve parts of the surface. On iPhone Duo, 
 - `"division"`: the display divides there (a fold). Keep content clear of it: move a centered column to one side, or leave a gap down the middle.
 - `"occlusion"`: something covers it (a camera). Keep what matters out of it.
 
-Each region's `bounds` include the margin that interactive content keeps from it. The system's own controls (alerts, menus, sheets, split views) move by themselves; the list is for the app's own layout. Make small adjustments rather than a new layout, so nothing jumps as the device folds. The list is empty where the platform reports none: before iOS 27.1, on other devices, and on the other platforms. Android's folding displays (Jetpack WindowManager's display features) are a likely next source.
+On iOS each region's `bounds` include the margin that interactive content keeps from it. On Android they are the fold as the host gives it, without a margin: on a display that folds without a gap it is a line one pixel wide, so keep the app's buttons a margin of their own away from it. The system's own controls (alerts, menus, sheets, split views) move by themselves; the list is for the app's own layout. Make small adjustments rather than a new layout, so nothing jumps as the device folds. The list is empty where the platform reports none: before iOS 27.1, on other devices, and on the other platforms.
+
+Android tells of a fold only in the Jetpack library WindowManager, so an app embedded in a native app gets it through its host: the host brings the library and passes a fold that divides the display to [`NshView.setWindowFold`](./android.md#a-folding-display), and the app reads a `"division"` where the fold crosses its view. An app NSH packages on its own has no such host and gets no fold on Android.
 
 ```tsx tabs
 import { View, reservedRegions } from "nsh";
