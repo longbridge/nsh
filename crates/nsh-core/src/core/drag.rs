@@ -658,7 +658,12 @@ impl<M: TextEngine> Core<M> {
     /// near: a `ScrollTo` from where it is headed. None away from the
     /// edges.
     pub(super) fn auto_scroll(&mut self) -> Option<(NodeId, Command)> {
-        use crate::scroll::{AUTOSCROLL_INNER_ZONE, edge_speed};
+        use crate::{
+            platform::{Idiom, Os},
+            scroll::{AUTOSCROLL_INNER_ZONE, edge_speed},
+        };
+        let environment = &self.components.environment;
+        let (os, terminal) = (environment.os, environment.idiom == Idiom::Terminal);
         let count = self.nodes.len();
         let drag = self.drag.active.as_deref()?;
         // Listed again only when nodes came or went.
@@ -686,7 +691,8 @@ impl<M: TextEngine> Core<M> {
             .filter_map(|&id| {
                 let key = self.key(id).ok()?;
                 let n = &self.nodes[key as usize];
-                if !valid(&n.frame) || n.list.as_ref().is_some_and(|l| l.inverted) {
+                // A list in its parent's viewport is scrolled by the view around it.
+                if !valid(&n.frame) || n.list.as_ref().is_some_and(|l| l.inverted || l.parent) {
                     return None;
                 }
                 let m = self.measure(id)?;
@@ -722,14 +728,28 @@ impl<M: TextEngine> Core<M> {
                 None => scroll.target.map_or(scroll.offset, |(_, to)| to),
             };
             let end = super::scroll_end_offset(n).unwrap_or((0.0, 0.0));
-            let (along, length, now, most) = if scroll.horizontal {
-                (at.x - page.x, viewport.width, offset.0, end.0)
-            } else {
-                (at.y - page.y, viewport.height, offset.1, end.1)
+            // The room before the content, which offsets before 0 show. The
+            // browser host keeps none, and Android's offsets count from
+            // before it.
+            let lead = match os {
+                Os::Web | Os::Android => Default::default(),
+                _ => scroll.behavior.content_inset,
             };
+            let (along, length, now, least, most) = if scroll.horizontal {
+                (at.x - page.x, viewport.width, offset.0, -lead.left.0, end.0)
+            } else {
+                (at.y - page.y, viewport.height, offset.1, -lead.top.0, end.1)
+            };
+            // A mirrored list's offset counts from its right. A terminal
+            // draws it from the left.
+            let mirrored = !terminal && n.list.as_ref().is_some_and(|l| l.horizontal && l.mirrored);
+            let along = if mirrored { length - along } else { along };
             let step = edge_speed(along, length, AUTOSCROLL_INNER_ZONE).0;
-            let to = (now + step).clamp(0.0, most.max(0.0));
-            if step == 0.0 || (to - now).abs() < 0.5 || !self.shows_at(key, at) {
+            let to = (now + step).clamp(least, most.max(least));
+            // Only the way of the edge: a view past the range the core knows
+            // (under a navigation bar on iOS) is not taken back into it.
+            let moves = (to - now) * step.signum() >= 0.5;
+            if step == 0.0 || !moves || !self.shows_at(key, at) {
                 continue;
             }
             let (x, y) = if scroll.horizontal {
