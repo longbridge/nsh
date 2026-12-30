@@ -519,8 +519,8 @@ pub(crate) struct Grant {
     name: String,
     /// The path as the call gave it (an error's `path`).
     path: String,
-    /// The app's data directory, whose [`UPDATES`] a write is kept out of.
-    data: Option<PathBuf>,
+    /// The [`UPDATES`] a write is kept out of; none for a read.
+    updates: Option<std::sync::Arc<Updates>>,
 }
 
 /// The directory in the app's data directory that NSH keeps installed updates
@@ -529,10 +529,16 @@ pub(crate) struct Grant {
 pub(crate) const UPDATES: &str = "updates";
 
 /// Whether `path`, absolute, is the [`UPDATES`] of the data directory `data`,
-/// or in it, or, when `moved`, a directory that holds it. Told by what the disk
-/// has there, not by the text; a link as the last component is itself.
+/// or in it, or, when `moved`, above it. Told by what the disk has there, not
+/// by the text; a link as the last component is itself.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn is_kept(data: &Path, path: &Path, moved: bool) -> bool {
+    Updates::of(data).hold(&unlinked(path), moved)
+}
+
+/// `path` with its links resolved but the last component, when that is one.
+#[cfg(not(target_arch = "wasm32"))]
+fn unlinked(path: &Path) -> PathBuf {
     let link = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
     let real = match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) if link => resolved(parent).map(|p| p.join(name)),
@@ -540,53 +546,82 @@ pub(crate) fn is_kept(data: &Path, path: &Path, moved: bool) -> bool {
     };
     // Nothing can be written through what the disk does not resolve: its text
     // is enough.
-    is_kept_real(data, &real.unwrap_or_else(|_| lexical(path)), moved)
+    real.unwrap_or_else(|_| lexical(path))
 }
 
-/// [`is_kept`] of a path whose links are resolved.
+/// The places of a data directory's [`UPDATES`]: itself, and where it leads
+/// when it is a link. Each by its components, as they are and [`folded`].
 #[cfg(not(target_arch = "wasm32"))]
-fn is_kept_real(data: &Path, real: &Path, moved: bool) -> bool {
-    /// As disks that ignore case compare names, and as Windows reads them.
-    fn folded(path: &Path) -> Vec<String> {
-        path.components()
-            .map(|part| {
-                let name = part.as_os_str().to_string_lossy().to_uppercase();
-                #[cfg(windows)]
-                if matches!(part, std::path::Component::Normal(_)) {
-                    let name = name.split(':').next().unwrap_or_default();
-                    return name.trim_end_matches(['.', ' ']).to_owned();
-                }
-                name
-            })
-            .collect()
-    }
-    if !data.is_absolute() {
-        return false;
-    }
-    // Only a directory holds others; one put where nothing is does when the
-    // data directory is still to be made.
-    let moved = moved
-        && match std::fs::symlink_metadata(real) {
-            Ok(meta) => meta.is_dir(),
-            Err(_) => std::fs::metadata(data).is_err(),
+struct Updates(Vec<Vec<(std::ffi::OsString, String)>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Updates {
+    fn of(data: &Path) -> Self {
+        if !data.is_absolute() {
+            return Self(Vec::new());
+        }
+        let updates = resolved(data)
+            .unwrap_or_else(|_| lexical(data))
+            .join(UPDATES);
+        let link = std::fs::symlink_metadata(&updates).is_ok_and(|meta| meta.is_symlink());
+        let target = link.then(|| resolved(&updates).ok()).flatten();
+        let parts = |path: PathBuf| {
+            path.components()
+                .map(|part| (part.as_os_str().to_owned(), folded(part)))
+                .collect()
         };
-    let path = folded(real);
-    let updates = data.join(UPDATES);
-    let linked = std::fs::symlink_metadata(&updates).is_ok_and(|meta| meta.is_symlink());
-    // Most writes end here. The data directory is resolved anew for the
-    // others: a link may have taken its place since.
-    if !moved && !linked && !path.contains(&UPDATES.to_uppercase()) {
-        return false;
+        Self([updates].into_iter().chain(target).map(parts).collect())
     }
-    let data = resolved(data).unwrap_or_else(|_| lexical(data));
-    let within = |kept: PathBuf| {
-        let kept = folded(&kept);
-        path.starts_with(&kept) || (moved && kept.starts_with(&path))
-    };
-    within(data.join(UPDATES)) || (linked && resolved(&updates).is_ok_and(within))
+
+    /// Those of the app of `sys`, found once while it runs, as its [`Roots`]
+    /// are: it cannot make a link, nor move one or anything else to where
+    /// they are or above.
+    fn kept(sys: &System) -> Option<std::sync::Arc<Self>> {
+        let data = sys.data_dir.as_ref()?;
+        let known = sys.locals.get::<KnownUpdates>();
+        let mut known = known.0.borrow_mut();
+        Some(known.get_or_insert_with(|| Self::of(data).into()).clone())
+    }
+
+    /// Whether `real`, with its links resolved, is there or below, or, when
+    /// `moved`, above.
+    fn hold(&self, real: &Path, moved: bool) -> bool {
+        self.0.iter().any(|kept| {
+            let mut parts = real.components();
+            for (name, fold) in kept {
+                match parts.next() {
+                    Some(part) if part.as_os_str() == name || folded(part) == *fold => {}
+                    Some(_) => return false,
+                    None => return moved,
+                }
+            }
+            true
+        })
+    }
 }
 
-/// Whether a disk may have an entry under `name` that [`is_kept_real`] does not
+/// [`Updates::kept`] of one VM.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct KnownUpdates(std::cell::RefCell<Option<std::sync::Arc<Updates>>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::element::Local for KnownUpdates {}
+
+/// `part` of a path as disks that ignore case compare names, and as Windows
+/// reads them.
+#[cfg(not(target_arch = "wasm32"))]
+fn folded(part: std::path::Component<'_>) -> String {
+    let name = part.as_os_str().to_string_lossy().to_uppercase();
+    #[cfg(windows)]
+    if matches!(part, std::path::Component::Normal(_)) {
+        let name = name.split(':').next().unwrap_or_default();
+        return name.trim_end_matches(['.', ' ']).to_owned();
+    }
+    name
+}
+
+/// Whether a disk may have an entry under `name` that [`Updates::hold`] does not
 /// see is the same: a short name of Windows, or one with characters that a disk
 /// ignores or writes in another way.
 #[cfg(not(target_arch = "wasm32"))]
@@ -603,7 +638,10 @@ struct Kept;
 #[cfg(not(target_arch = "wasm32"))]
 impl std::fmt::Display for Kept {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("installed updates are not the app's to change")
+        write!(
+            f,
+            "`{UPDATES}` in the data directory holds installed updates, which are not the app's to change"
+        )
     }
 }
 
@@ -904,7 +942,7 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
                     search: true,
                     name: name.display().to_string(),
                     path: path.to_owned(),
-                    data: sys.data_dir.clone(),
+                    updates: write.then(|| Updates::kept(sys)).flatten(),
                 });
             }
         }
@@ -935,7 +973,7 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
                     search: true,
                     name: name.display().to_string(),
                     path: path.to_owned(),
-                    data: sys.data_dir.clone(),
+                    updates: write.then(|| Updates::kept(sys)).flatten(),
                 });
             }
         }
@@ -974,7 +1012,7 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
                     search: false,
                     name,
                     path: path.to_owned(),
-                    data: sys.data_dir.clone(),
+                    updates: write.then(|| Updates::kept(sys)).flatten(),
                 });
             }
         }
@@ -1046,7 +1084,7 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
                 search: false,
                 name,
                 path: path.to_owned(),
-                data: sys.data_dir.clone(),
+                updates: write.then(|| Updates::kept(sys)).flatten(),
             });
         }
     }
@@ -1473,14 +1511,7 @@ impl Grant {
                     } else {
                         through_links_without_dangling(root, relative, follow)
                     }?;
-                    match (&self.data, real) {
-                        (Some(data), Some(real)) if self.write => {
-                            if is_kept_real(data, &real, moved) {
-                                return Err(std::io::Error::other(Kept));
-                            }
-                        }
-                        _ => self.refuse_kept(&root.join(&relative), moved)?,
-                    }
+                    self.refuse_kept(real, &root.join(&relative), moved)?;
                     return Ok((dir, relative));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1495,15 +1526,15 @@ impl Grant {
         let Some((root, relative)) = self.within.first().filter(|_| self.write) else {
             return Err(std::io::ErrorKind::NotFound.into());
         };
-        self.refuse_kept(&root.join(relative), moved)?;
+        self.refuse_kept(None, &root.join(relative), moved)?;
         std::fs::create_dir_all(root)?;
         Ok((confined::open_root(root)?, relative.clone()))
     }
 
-    /// Refuses a write to `path` that [`is_kept`] from the app.
-    fn refuse_kept(&self, path: &Path, moved: bool) -> std::io::Result<()> {
-        match &self.data {
-            Some(data) if self.write && is_kept(data, path, moved) => {
+    /// Refuses a write to `path`, `real` when that is known, in [`Updates`].
+    fn refuse_kept(&self, real: Option<PathBuf>, path: &Path, moved: bool) -> std::io::Result<()> {
+        match &self.updates {
+            Some(updates) if updates.hold(&real.unwrap_or_else(|| unlinked(path)), moved) => {
                 Err(std::io::Error::other(Kept))
             }
             _ => Ok(()),
@@ -2388,10 +2419,13 @@ pub(crate) mod tests {
         ));
         assert!(access("updates-2").is_ok());
 
-        // Wherever a link in its place, or in the data directory's, leads.
+        // Wherever a link in its place, or in the data directory's, leads: only
+        // others make one, which is seen at the next launch.
+        let relaunch = || sys.locals.get::<super::KnownUpdates>().0.take();
         let elsewhere = root.join("elsewhere");
         std::fs::rename(&updates, &elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &updates).unwrap();
+        relaunch();
         refused(run(Box::pin(
             of("updates/assets/a.txt", true).write(b"b".to_vec()),
         )));
@@ -2403,12 +2437,22 @@ pub(crate) mod tests {
         let moved = root.join("moved");
         std::fs::rename(&data, &moved).unwrap();
         std::os::unix::fs::symlink(&moved, &data).unwrap();
+        relaunch();
         for name in ["updates/assets/a.txt", "../moved/updates/assets/a.txt"] {
             refused(run(Box::pin(of(name, true).write(b"b".to_vec()))));
         }
         std::fs::remove_file(&data).unwrap();
         std::fs::rename(&moved, &data).unwrap();
+        relaunch();
         assert_eq!(std::fs::read(updates.join("assets/a.txt")).unwrap(), b"a");
+
+        // The app itself cannot put a link there while it runs: it makes none,
+        // and one it finds goes neither to its place nor above.
+        std::fs::create_dir_all(elsewhere.join("data/updates")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, data.join("found")).unwrap();
+        for to in ["updates", "Updates", "", "../data"] {
+            refused(run(Box::pin(of("found", true).rename(of(to, true)))));
+        }
 
         // Nor make the directory where there is none yet.
         std::fs::remove_dir_all(&updates).unwrap();
