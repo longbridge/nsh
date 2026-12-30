@@ -1572,6 +1572,14 @@ fn bump_slot_nodes(d: &Dom, add: usize) -> bool {
     true
 }
 
+/// Drops what recycling tracked of a view that goes.
+#[cold]
+#[inline(never)]
+fn forget_recycle_meta(d: &Dom, id: NodeId) {
+    d.recycle_meta.borrow_mut().remove(&id);
+    maybe_shrink_recycle_meta(d);
+}
+
 /// Shrinks `d.recycle_meta` when all tracked slots have disarmed or unmounted,
 /// or after heavy slot churn leaves excess hashbrown capacity.
 fn maybe_shrink_recycle_meta(d: &Dom) {
@@ -2994,223 +3002,240 @@ unsafe fn mark_descendants(root: *mut NodeData, flags: u8, id_range: Option<(Nod
     }
 }
 
+/// Moves a node that a render slot's pass freed into the `RecyclePool`:
+/// whether it did. Apart from [`node_finalize`], which runs for every view
+/// that goes and would set up the frame of all this each time.
+///
+/// # Safety
+///
+/// `p` is the live data of the node being finalized; it is freed when the
+/// answer is `true`.
+#[cold]
+#[inline(never)]
+unsafe fn harvest_node(rt: *mut qjs::JSRuntime, d: &Dom, p: *mut NodeData) -> bool {
+    // SAFETY: `p` is live and unfinalized.
+    let (id, flags, text, tag, places, context_menu, content, plain_vecs) = unsafe {
+        (
+            (*p).id,
+            (*p).recycle_flags,
+            (*p).text,
+            (*p).tag,
+            (*p).places,
+            (*p).context_menu,
+            (*p).content,
+            (*p).handlers.is_empty()
+                && (*p).touch.is_empty()
+                && (*p).platform_keys.is_empty()
+                && (*p).retained.is_empty()
+                && (*p).functions == 0,
+        )
+    };
+    // Case 1: intact recyclable static template root.
+    if flags & (FLAG_NO_RECYCLE | FLAG_HAS_META) == FLAG_HAS_META && plain_vecs {
+        let tpl = {
+            let mut meta = d.recycle_meta.borrow_mut();
+            match meta.get(&id) {
+                Some(RecycleMeta::Template(_)) => match meta.remove(&id) {
+                    Some(RecycleMeta::Template(t)) => Some(t),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        if let Some(template) = tpl {
+            // SAFETY: live linked subtree; mark descendants before
+            // freeing because QuickJS defers nested finalizers until
+            // after this finalizer returns.
+            let tpl_end = id + 2 * template.len() as NodeId;
+            unsafe {
+                if !(*p).parent_ptr.is_null() {
+                    unlink_node(p);
+                }
+                mark_descendants(
+                    p,
+                    FLAG_NO_RECYCLE | FLAG_SUPPRESS_RELEASE,
+                    Some((id, tpl_end)),
+                );
+                while !(*p).first_child.is_null() {
+                    let child = (*p).first_child;
+                    let child_obj = (*child).object;
+                    unlink_node(child);
+                    qjs::JS_FreeValueRT(rt, child_obj);
+                }
+            }
+            let data = unsafe { Box::from_raw(p) };
+            {
+                let mut nodes = d.nodes.borrow_mut();
+                let index = (data.id >> 1) as usize;
+                if nodes.get(index) == Some(&p) {
+                    nodes.remove(index);
+                }
+            }
+            {
+                let mut pool = d.recycle_pool.borrow_mut();
+                pool.harvested += 1;
+                pool.templates.push_back(RecycledTemplate {
+                    root_id: data.id,
+                    template,
+                });
+            }
+            unsafe { qjs::JS_FreeValueRT(rt, data.popped) };
+            return true;
+        }
+    }
+    // Case 2: recyclable raw text node.
+    if text && flags & (FLAG_TRACKS | FLAG_NO_RECYCLE) == FLAG_TRACKS {
+        let last_text = if flags & FLAG_HAS_META != 0 {
+            match d.recycle_meta.borrow_mut().remove(&id) {
+                Some(RecycleMeta::Text(t)) => Some(t),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        unsafe {
+            if !(*p).parent_ptr.is_null() {
+                unlink_node(p);
+            }
+        }
+        let data = unsafe { Box::from_raw(p) };
+        {
+            let mut nodes = d.nodes.borrow_mut();
+            let index = (data.id >> 1) as usize;
+            if nodes.get(index) == Some(&p) {
+                nodes.remove(index);
+            }
+        }
+        {
+            let mut pool = d.recycle_pool.borrow_mut();
+            pool.harvested += 1;
+            pool.texts.push_back(RecycledText {
+                id: data.id,
+                last_text,
+            });
+        }
+        unsafe { qjs::JS_FreeValueRT(rt, data.popped) };
+        return true;
+    }
+    // Case 3: recyclable plain stateless `View` or `Text` element.
+    if !text
+        && flags & (FLAG_TRACKS | FLAG_NO_RECYCLE) == FLAG_TRACKS
+        && !places
+        && !context_menu
+        && content == DETACHED
+        && plain_vecs
+        && matches!(tag, Some(Tag::View | Tag::Text))
+    {
+        let tag = tag.expect("checked above");
+        let tracked = if flags & FLAG_HAS_META != 0 {
+            match d.recycle_meta.borrow_mut().remove(&id) {
+                Some(RecycleMeta::Element(v)) => v,
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let mut inline_objs = [UNDEFINED; 8];
+        let mut inline_len = 0usize;
+        let mut spill_objs: Vec<JsValue> = Vec::new();
+        let data = {
+            let mut pool = d.recycle_pool.borrow_mut();
+            let kids_start = pool.old_kids_arena.len() as u32;
+            unsafe {
+                if !(*p).parent_ptr.is_null() {
+                    unlink_node(p);
+                }
+                while !(*p).first_child.is_null() {
+                    let child = (*p).first_child;
+                    let cid = (*child).id;
+                    let cobj = (*child).object;
+                    unlink_node(child);
+                    pool.old_kids_arena.push(cid);
+                    pool.core_parent.insert(cid, id);
+                    pool.unlinked.push((cid, id));
+                    if inline_len < inline_objs.len() {
+                        inline_objs[inline_len] = cobj;
+                        inline_len += 1;
+                    } else {
+                        spill_objs.push(cobj);
+                    }
+                }
+            }
+            let kids_end = pool.old_kids_arena.len() as u32;
+            let data = unsafe { Box::from_raw(p) };
+            let touched = kids_end > kids_start;
+            pool.core_children.insert(
+                data.id,
+                CoreParent {
+                    kids_start,
+                    kids_end,
+                    touched,
+                },
+            );
+            if touched {
+                pool.touched_parents.push(data.id);
+            }
+            pool.harvested += 1;
+            match tag {
+                Tag::View => pool.views.push_back(RecycledElement {
+                    id: data.id,
+                    tracked,
+                }),
+                Tag::Text => pool.text_elems.push_back(RecycledElement {
+                    id: data.id,
+                    tracked,
+                }),
+                _ => unreachable!(),
+            }
+            data
+        };
+        {
+            let mut nodes = d.nodes.borrow_mut();
+            let index = (data.id >> 1) as usize;
+            if nodes.get(index) == Some(&p) {
+                nodes.remove(index);
+            }
+        }
+        unsafe { qjs::JS_FreeValueRT(rt, data.popped) };
+        // QuickJS's `gc_zero_ref_count_list` prepends nested finalizers
+        // at the list head (LIFO); freeing children in reverse sibling
+        // order makes QuickJS finalize them in exact pre-order.
+        for &cobj in spill_objs
+            .iter()
+            .rev()
+            .chain(inline_objs[..inline_len].iter().rev())
+        {
+            // SAFETY: child ownership transferred from `p`; recursively
+            // harvests unreferenced plain children, leaves cached ones intact.
+            unsafe { qjs::JS_FreeValueRT(rt, cobj) };
+        }
+        return true;
+    }
+    // Case 4: non-recyclable node — mark descendants ineligible for
+    // harvesting (QuickJS defers nested finalizers) and fall through
+    // to the normal finalizer so views and Rust-kept functions clean
+    // up on one shared path.
+    // SAFETY: `p` and its intrusive child links are live.
+    unsafe { mark_descendants(p, FLAG_NO_RECYCLE, None) };
+    false
+}
+
 unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
     // SAFETY: the opaque of a node object is its boxed data.
     let p = unsafe { qjs::JS_GetOpaque(obj, qjs::JS_GetClassID(obj)) } as *mut NodeData;
     if p.is_null() {
         return;
     }
+    let state = crate::state::of_runtime(rt);
     // During `begin_recycle`, unreferenced stateless nodes are harvested into
     // `RecyclePool` instead of being released; externally referenced nodes
     // never reach `node_finalize` and stay completely intact.
-    if let Some(state) = crate::state::of_runtime(rt) {
-        // SAFETY: a projection of the live state's renderer.
+    if let Some(state) = state {
+        // SAFETY: a projection of the live state's renderer; `p` is live and
+        // unfinalized.
         let d = unsafe { &(*state).dom };
-        if d.harvesting.get() {
-            // SAFETY: `p` is live and unfinalized.
-            let (id, flags, text, tag, places, context_menu, content, plain_vecs) = unsafe {
-                (
-                    (*p).id,
-                    (*p).recycle_flags,
-                    (*p).text,
-                    (*p).tag,
-                    (*p).places,
-                    (*p).context_menu,
-                    (*p).content,
-                    (*p).handlers.is_empty()
-                        && (*p).touch.is_empty()
-                        && (*p).platform_keys.is_empty()
-                        && (*p).retained.is_empty()
-                        && (*p).functions == 0,
-                )
-            };
-            // Case 1: intact recyclable static template root.
-            if flags & (FLAG_NO_RECYCLE | FLAG_HAS_META) == FLAG_HAS_META && plain_vecs {
-                let tpl = {
-                    let mut meta = d.recycle_meta.borrow_mut();
-                    match meta.get(&id) {
-                        Some(RecycleMeta::Template(_)) => match meta.remove(&id) {
-                            Some(RecycleMeta::Template(t)) => Some(t),
-                            _ => None,
-                        },
-                        _ => None,
-                    }
-                };
-                if let Some(template) = tpl {
-                    // SAFETY: live linked subtree; mark descendants before
-                    // freeing because QuickJS defers nested finalizers until
-                    // after this finalizer returns.
-                    let tpl_end = id + 2 * template.len() as NodeId;
-                    unsafe {
-                        if !(*p).parent_ptr.is_null() {
-                            unlink_node(p);
-                        }
-                        mark_descendants(
-                            p,
-                            FLAG_NO_RECYCLE | FLAG_SUPPRESS_RELEASE,
-                            Some((id, tpl_end)),
-                        );
-                        while !(*p).first_child.is_null() {
-                            let child = (*p).first_child;
-                            let child_obj = (*child).object;
-                            unlink_node(child);
-                            qjs::JS_FreeValueRT(rt, child_obj);
-                        }
-                    }
-                    let data = unsafe { Box::from_raw(p) };
-                    {
-                        let mut nodes = d.nodes.borrow_mut();
-                        let index = (data.id >> 1) as usize;
-                        if nodes.get(index) == Some(&p) {
-                            nodes.remove(index);
-                        }
-                    }
-                    {
-                        let mut pool = d.recycle_pool.borrow_mut();
-                        pool.harvested += 1;
-                        pool.templates.push_back(RecycledTemplate {
-                            root_id: data.id,
-                            template,
-                        });
-                    }
-                    unsafe { qjs::JS_FreeValueRT(rt, data.popped) };
-                    return;
-                }
-            }
-            // Case 2: recyclable raw text node.
-            if text && flags & (FLAG_TRACKS | FLAG_NO_RECYCLE) == FLAG_TRACKS {
-                let last_text = if flags & FLAG_HAS_META != 0 {
-                    match d.recycle_meta.borrow_mut().remove(&id) {
-                        Some(RecycleMeta::Text(t)) => Some(t),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                unsafe {
-                    if !(*p).parent_ptr.is_null() {
-                        unlink_node(p);
-                    }
-                }
-                let data = unsafe { Box::from_raw(p) };
-                {
-                    let mut nodes = d.nodes.borrow_mut();
-                    let index = (data.id >> 1) as usize;
-                    if nodes.get(index) == Some(&p) {
-                        nodes.remove(index);
-                    }
-                }
-                {
-                    let mut pool = d.recycle_pool.borrow_mut();
-                    pool.harvested += 1;
-                    pool.texts.push_back(RecycledText {
-                        id: data.id,
-                        last_text,
-                    });
-                }
-                unsafe { qjs::JS_FreeValueRT(rt, data.popped) };
-                return;
-            }
-            // Case 3: recyclable plain stateless `View` or `Text` element.
-            if !text
-                && flags & (FLAG_TRACKS | FLAG_NO_RECYCLE) == FLAG_TRACKS
-                && !places
-                && !context_menu
-                && content == DETACHED
-                && plain_vecs
-                && matches!(tag, Some(Tag::View | Tag::Text))
-            {
-                let tag = tag.expect("checked above");
-                let tracked = if flags & FLAG_HAS_META != 0 {
-                    match d.recycle_meta.borrow_mut().remove(&id) {
-                        Some(RecycleMeta::Element(v)) => v,
-                        _ => Vec::new(),
-                    }
-                } else {
-                    Vec::new()
-                };
-                let mut inline_objs = [UNDEFINED; 8];
-                let mut inline_len = 0usize;
-                let mut spill_objs: Vec<JsValue> = Vec::new();
-                let data = {
-                    let mut pool = d.recycle_pool.borrow_mut();
-                    let kids_start = pool.old_kids_arena.len() as u32;
-                    unsafe {
-                        if !(*p).parent_ptr.is_null() {
-                            unlink_node(p);
-                        }
-                        while !(*p).first_child.is_null() {
-                            let child = (*p).first_child;
-                            let cid = (*child).id;
-                            let cobj = (*child).object;
-                            unlink_node(child);
-                            pool.old_kids_arena.push(cid);
-                            pool.core_parent.insert(cid, id);
-                            pool.unlinked.push((cid, id));
-                            if inline_len < inline_objs.len() {
-                                inline_objs[inline_len] = cobj;
-                                inline_len += 1;
-                            } else {
-                                spill_objs.push(cobj);
-                            }
-                        }
-                    }
-                    let kids_end = pool.old_kids_arena.len() as u32;
-                    let data = unsafe { Box::from_raw(p) };
-                    let touched = kids_end > kids_start;
-                    pool.core_children.insert(
-                        data.id,
-                        CoreParent {
-                            kids_start,
-                            kids_end,
-                            touched,
-                        },
-                    );
-                    if touched {
-                        pool.touched_parents.push(data.id);
-                    }
-                    pool.harvested += 1;
-                    match tag {
-                        Tag::View => pool.views.push_back(RecycledElement {
-                            id: data.id,
-                            tracked,
-                        }),
-                        Tag::Text => pool.text_elems.push_back(RecycledElement {
-                            id: data.id,
-                            tracked,
-                        }),
-                        _ => unreachable!(),
-                    }
-                    data
-                };
-                {
-                    let mut nodes = d.nodes.borrow_mut();
-                    let index = (data.id >> 1) as usize;
-                    if nodes.get(index) == Some(&p) {
-                        nodes.remove(index);
-                    }
-                }
-                unsafe { qjs::JS_FreeValueRT(rt, data.popped) };
-                // QuickJS's `gc_zero_ref_count_list` prepends nested finalizers
-                // at the list head (LIFO); freeing children in reverse sibling
-                // order makes QuickJS finalize them in exact pre-order.
-                for &cobj in spill_objs
-                    .iter()
-                    .rev()
-                    .chain(inline_objs[..inline_len].iter().rev())
-                {
-                    // SAFETY: child ownership transferred from `p`; recursively
-                    // harvests unreferenced plain children, leaves cached ones intact.
-                    unsafe { qjs::JS_FreeValueRT(rt, cobj) };
-                }
-                return;
-            }
-            // Case 4: non-recyclable node — mark descendants ineligible for
-            // harvesting (QuickJS defers nested finalizers) and fall through
-            // to the normal finalizer so views and Rust-kept functions clean
-            // up on one shared path.
-            // SAFETY: `p` and its intrusive child links are live.
-            unsafe { mark_descendants(p, FLAG_NO_RECYCLE, None) };
+        if d.harvesting.get() && unsafe { harvest_node(rt, d, p) } {
+            return;
         }
     }
     // Unlink from any live parent (possible during QuickJS cycle collection
@@ -3233,7 +3258,7 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
     }
     let data = unsafe { Box::from_raw(p) };
     let mut functions = None;
-    if let Some(state) = crate::state::of_runtime(rt) {
+    if let Some(state) = state {
         // Before anything else is freed: a callback going with it would
         // look for the head of its view's functions. With no state, the
         // context frees them.
@@ -3250,8 +3275,7 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
         }
         drop(nodes);
         if data.recycle_flags & FLAG_HAS_META != 0 {
-            d.recycle_meta.borrow_mut().remove(&data.id);
-            maybe_shrink_recycle_meta(d);
+            forget_recycle_meta(d, data.id);
         }
         if data.id != ROOT
             && !d.suppress_releases.get()
