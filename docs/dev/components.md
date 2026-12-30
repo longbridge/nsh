@@ -231,7 +231,9 @@ design and its reasons: `reactive-components.md`.
     arrives a placeholder is empty, so a list cell holding one is not measured (`Core::cells_awaiting_renders`): its
     row keeps its estimate (or its last size) and stays in the window, and is measured in the commit the holder
     comes in; measured empty, a list in a view sized by its content would shrink that view's viewport to nothing
-    and render no row. The roots go with their holder or with the component (`core/renders.rs`; `nsh-js`
+    and render no row. A function that throws is answered too: JS reports the error (or gives it to the error boundary
+    around the component) and inserts an empty holder, so the cell is measured with the rest of its content, and the
+    key's next value calls the function anew. The roots go with their holder or with the component (`core/renders.rs`; `nsh-js`
     `components.rs`). The decoded prop names its host, so a view may pass it on to a nested component's prop. Keys
     are unique among a component's renders of one prop.
   - `data: Prop<Rows>`: rows of data the component reads by key, `data: T[]` in TS with `#[props(generic)]` on the

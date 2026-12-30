@@ -172,13 +172,28 @@ export function createComponents(invoke, values, reactive, dom, wake) {
         if (typeof render !== "function") return;
         return reactive.root(dispose => {
           const signal = typeof func === "function" ? reactive.signal(value) : undefined;
-          const holder = dom.rt.element(isInline ? "text" : "view");
-          dom.rt.prop(holder, "componentRender", `${prop}\x1f${key}`);
-          try { dom.rt.insert(holder, reactive.untracked(() => signal ? render(propsOf(signal)) : spread ? render(...value) : render(value))); dom.rt.append(current.node, holder); }
-          catch (error) { dispose(); throw error; }
-          let entries = current.renders.get(prop);
-          if (!entries) current.renders.set(prop, entries = new Map());
-          entries.set(key, { holder, dispose, value: signal, inline: isInline });
+          const newHolder = () => {
+            const holder = dom.rt.element(isInline ? "text" : "view");
+            dom.rt.prop(holder, "componentRender", `${prop}\x1f${key}`);
+            return holder;
+          };
+          const place = (holder, value) => {
+            dom.rt.append(current.node, holder);
+            let entries = current.renders.get(prop);
+            if (!entries) current.renders.set(prop, entries = new Map());
+            entries.set(key, { holder, dispose, value, inline: isInline });
+          };
+          const holder = newHolder();
+          try { dom.rt.insert(holder, reactive.untracked(() => signal ? render(propsOf(signal)) : spread ? render(...value) : render(value))); place(holder, signal); }
+          catch (error) {
+            dispose();
+            // An empty holder: the core does not measure the list cell the
+            // content is for until one comes. With no signal kept, the next
+            // value is rendered anew. The function's error is the one to
+            // report.
+            try { place(newHolder()); } catch {}
+            throw error;
+          }
         });
       }));
     },

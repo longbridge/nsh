@@ -25,6 +25,7 @@
   "dates": {
     "hour12": false,
     "padHour24": false,
+    "shortMinute": true,
     "am": "ق.ظ.",
     "pm": "ب.ظ.",
     "periodFirst": false,

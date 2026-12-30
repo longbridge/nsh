@@ -1127,6 +1127,9 @@ fn props_json(p: &ViewProps) -> String {
     if let Some(o) = a.orientation {
         let _ = write!(s, ",\"orientation\":{}", json_str(enum_name(&o)));
     }
+    if p.disabled {
+        s.push_str(",\"viewDisabled\":true");
+    }
     if a.state.disabled {
         s.push_str(",\"disabled\":true");
     }
@@ -3536,5 +3539,23 @@ mod tests {
         encode(&mut out, &colored(3, (1, 2, 3)));
         page.apply(out);
         assert_eq!(page.defined, 2 * first, "the class is defined again");
+    }
+
+    #[test]
+    fn props_json_separates_view_disabled_from_accessibility_state_disabled() {
+        let mut announced = ViewProps::default();
+        announced.accessibility.state.disabled = true;
+        let announced_json = props_json(&announced);
+        assert!(announced_json.contains("\"disabled\":true"));
+        assert!(!announced_json.contains("\"viewDisabled\":true"));
+
+        let mut real = ViewProps {
+            disabled: true,
+            ..Default::default()
+        };
+        real.accessibility.state.disabled = true;
+        let real_json = props_json(&real);
+        assert!(real_json.contains("\"disabled\":true"));
+        assert!(real_json.contains("\"viewDisabled\":true"));
     }
 }
