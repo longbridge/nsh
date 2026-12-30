@@ -233,7 +233,7 @@ final class TouchTracker {
      * Sets {@code into} to what takes a point of {@code root} into {@code view}, through the scrolls and transforms
      * between them; false when the view is not under that root, or a transform flattens it.
      */
-    private static boolean into(View root, View view, Matrix into) {
+    static boolean into(View root, View view, Matrix into) {
         into.reset();
         return toRoot(root, view, into) && into.invert(into);
     }

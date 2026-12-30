@@ -970,6 +970,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         if (source instanceof WebBox) {
             WebBox web = (WebBox) source;
             if (sampledWebViews.add(web) && !webViews.contains(web)) web.retainCaptureLayer();
+            web.placeCaptureLayer();
         } else if (source instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) source;
             for (int i = 0; i < group.getChildCount(); i++) sampleWebViews(group.getChildAt(i));

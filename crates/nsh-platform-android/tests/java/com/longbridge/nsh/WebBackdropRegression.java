@@ -6,15 +6,19 @@ import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.View;
 import android.webkit.WebView;
 import android.widget.FrameLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
@@ -35,7 +39,7 @@ public final class WebBackdropRegression extends Instrumentation {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             host = (HostActivity) startActivitySync(intent);
             await(() -> host.web.getHeight() > 0 && host.web.getContentHeight() > 1000);
-            assertLayer(View.LAYER_TYPE_NONE);
+            assertCaptured(false);
             assertPainted();
             require(contrast() > 15, "solid control must show the stripes through its fill");
 
@@ -47,7 +51,7 @@ public final class WebBackdropRegression extends Instrumentation {
             host = (HostActivity) startActivitySync(intent);
             await(() -> host.web.getHeight() > 0 && host.web.getContentHeight() > 1000);
             assertPainted();
-            assertLayer(View.LAYER_TYPE_HARDWARE);
+            assertCaptured(true);
             for (int count = 0; count <= 2; count++) {
                 int value = count;
                 onMain(() -> { host.counter.setText("Counter " + value); host.first.invalidate(); });
@@ -59,22 +63,22 @@ public final class WebBackdropRegression extends Instrumentation {
             onMain(() -> host.second.decor.setBlur(host.second, 20 * host.density));
             afterFrame();
             onMain(() -> host.first.decor.setBlur(host.first, 0));
-            assertLayer(View.LAYER_TYPE_HARDWARE);
+            assertCaptured(true);
             assertPainted();
             onMain(() -> host.second.setVisibility(View.GONE));
-            assertLayer(View.LAYER_TYPE_NONE);
+            assertCaptured(false);
             onMain(() -> host.second.setVisibility(View.VISIBLE));
-            assertLayer(View.LAYER_TYPE_HARDWARE);
+            assertCaptured(true);
 
             // A page moved in front of the backdrop is no longer sampled.
             onMain(() -> { host.root.removeView(host.page); host.root.addView(host.page, 2); });
-            assertLayer(View.LAYER_TYPE_NONE);
+            assertCaptured(false);
             onMain(() -> { host.root.removeView(host.page); host.root.addView(host.page, 0); });
-            assertLayer(View.LAYER_TYPE_HARDWARE);
+            assertCaptured(true);
             onMain(() -> host.root.removeView(host.second));
-            assertLayer(View.LAYER_TYPE_NONE);
+            assertCaptured(false);
             onMain(() -> host.root.addView(host.second));
-            assertLayer(View.LAYER_TYPE_HARDWARE);
+            assertCaptured(true);
             assertPainted();
 
             // The layer belongs to the WebBox, so a replacement renderer inherits the active capture.
@@ -87,16 +91,23 @@ public final class WebBackdropRegression extends Instrumentation {
                 await(() -> host.box.getChildCount() == 0);
                 onMain(() -> { host.box.command(4, null); host.web = (WebView) host.box.getChildAt(0); });
                 await(() -> host.web.getContentHeight() > 1000);
-                assertLayer(View.LAYER_TYPE_HARDWARE);
+                assertCaptured(true);
                 assertPainted();
                 result.putString("renderer", "Replacement renderer painted under the active backdrop");
             } else {
                 result.putString("renderer", "No separate WebView renderer to terminate on this device");
             }
             onMain(() -> host.second.decor.setBlur(host.second, 0));
-            assertLayer(View.LAYER_TYPE_NONE);
+            assertCaptured(false);
             assertPainted();
-            result.putString("stream", "WebBackdropRegression: PASS (pixels, blur, shared layer lifetime)\n");
+            onMain(host::finish);
+            waitForIdleSync();
+            longPage(intent, false);
+            onMain(host::finish);
+            waitForIdleSync();
+            longPage(intent, true);
+            result.putString("stream",
+                    "WebBackdropRegression: PASS (pixels, blur, shared layer lifetime, long pages)\n");
         } catch (Throwable error) {
             result.putString("stream", "WebBackdropRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -106,9 +117,59 @@ public final class WebBackdropRegression extends Instrumentation {
         finish(status, result);
     }
 
-    private void assertLayer(int type) throws Exception {
-        await(() -> host.web.getLayerType() == type);
+    private void assertCaptured(boolean captured) throws Exception {
+        await(() -> host.box.captured() == captured);
         afterFrame();
+    }
+
+    /**
+     * A page longer than the GPU's largest texture, at its full length in a scroll view: wherever it is scrolled to it
+     * is painted, in the window and behind the blur, and the window comes to rest. As a {@code card}, its box clips and
+     * casts a shadow, which puts a box of its own around the web view.
+     */
+    private void longPage(Intent intent, boolean card) throws Exception {
+        intent.putExtra("long", true);
+        host = (HostActivity) startActivitySync(intent);
+        if (card) {
+            onMain(host::makeCard);
+            require(host.web.getParent() != host.box, "a box that clips and casts a shadow must wrap its web view");
+        }
+        await(() -> host.web.getContentHeight() >= ROWS * ROW && host.web.getHeight() >= ROWS * ROW * host.density - 1);
+        int most = host.web.getHeight() - host.scroller.getHeight();
+        for (int to : new int[] {0, most / 2, most / 2 + host.scroller.getHeight() / 3, most}) {
+            onMain(() -> host.scroller.scrollTo(0, to));
+            long deadline = SystemClock.uptimeMillis() + 5000;
+            while (!rowsPainted()) {
+                require(SystemClock.uptimeMillis() < deadline, "a long page is not painted at " + to);
+                Thread.sleep(50);
+            }
+            require(contrast() < 8, "the overlay must blur a long page at " + to);
+            require(behind() < 235, "a long page must show behind the overlay at " + to + ": " + behind());
+            Thread.sleep(500);
+            int before = host.frames.get();
+            Thread.sleep(2000);
+            int drawn = host.frames.get() - before;
+            // The scroll bar fades in the first of them.
+            require(drawn < 40, "a page at rest at " + to + " was drawn " + drawn + " times in 2 seconds");
+        }
+    }
+
+    /** Whether the rows in the window have the colors of those the page is scrolled to. */
+    private boolean rowsPainted() {
+        Bitmap image = getUiAutomation().takeScreenshot();
+        require(image != null, "OS screenshot unavailable");
+        try {
+            int[] at = new int[2];
+            onMain(() -> host.web.getLocationOnScreen(at));
+            float row = ROW * host.density;
+            int bottom = image.getHeight() - Math.round(48 * host.density);
+            for (int i = (int) ((bottom / 3 - at[1]) / row) + 1; ; i++) {
+                int middle = Math.round(at[1] + (i + 0.5f) * row);
+                if (middle >= bottom) return true;
+                int pixel = image.getPixel(image.getWidth() * 7 / 8, middle);
+                if (Math.abs(Color.green(pixel) - green(i)) > 5) return false;
+            }
+        } finally { image.recycle(); }
     }
 
     /** Check the actual window pixels: DOM, dimensions and native style all stay valid in the failure. */
@@ -138,8 +199,18 @@ public final class WebBackdropRegression extends Instrumentation {
         throw new AssertionError("lower WebView content is not painted: " + hits + "/" + samples);
     }
 
+    /** The overlay's mean red: the page's dark stripes show in it, a missing page leaves its fill over white. */
+    private double behind() {
+        return reds()[0];
+    }
+
     /** Stripe contrast inside the overlay; blurring keeps its fill but removes the sharp stripes. */
     private double contrast() {
+        return reds()[1];
+    }
+
+    /** The mean and standard deviation of the overlay's red where the page is striped. */
+    private double[] reds() {
         int[] at = new int[2];
         onMain(() -> host.first.getLocationOnScreen(at));
         Bitmap image = getUiAutomation().takeScreenshot();
@@ -152,7 +223,7 @@ public final class WebBackdropRegression extends Instrumentation {
                 int red = Color.red(image.getPixel(at[0] + x, y));
                 sum += red; squares += red * red; count++;
             }
-            return Math.sqrt(squares / count - Math.pow(sum / count, 2));
+            return new double[] {sum / count, Math.sqrt(squares / count - Math.pow(sum / count, 2))};
         } finally { image.recycle(); }
     }
 
@@ -184,7 +255,14 @@ public final class WebBackdropRegression extends Instrumentation {
         if (!condition) throw new AssertionError(message);
     }
 
-    /** A nested WebBox, two native siblings, and constant HTML taller than the viewport. */
+    /** The rows of the long page, and how high each is (CSS px, dp): 84,000 px on a Pixel. */
+    private static final int ROWS = 400, ROW = 80;
+
+    private static int green(int row) {
+        return 60 + row * 37 % 180;
+    }
+
+    /** A nested WebBox, two native siblings, and constant HTML taller than the viewport, or a long page. */
     public static final class HostActivity extends Activity {
         NshView owner;
         WebBox box;
@@ -192,6 +270,8 @@ public final class WebBackdropRegression extends Instrumentation {
         FrameLayout root, page;
         Box first, second;
         TextView counter;
+        ScrollView scroller;
+        final AtomicInteger frames = new AtomicInteger();
         float density;
 
         @Override public void onCreate(Bundle state) {
@@ -203,12 +283,25 @@ public final class WebBackdropRegression extends Instrumentation {
             root.addView(page, new FrameLayout.LayoutParams(-1, -1));
             box = (WebBox) WebBox.make(this, owner.mounter(), 4);
             web = (WebView) box.getChildAt(0);
-            page.addView(box, new FrameLayout.LayoutParams(-1, -1));
+            boolean tall = getIntent().getBooleanExtra("long", false);
+            if (tall) {
+                // A scroll view asks its child how high it is: the frame between them gives the page its length.
+                FrameLayout content = new FrameLayout(this);
+                content.addView(box, new FrameLayout.LayoutParams(-1, Math.round(ROWS * ROW * density)));
+                scroller = new ScrollView(this);
+                scroller.addView(content);
+                page.addView(scroller, new FrameLayout.LayoutParams(-1, -1));
+                getWindow().addOnFrameMetricsAvailableListener((window, metrics, dropped) -> frames.incrementAndGet(),
+                        new Handler(Looper.getMainLooper()));
+            } else {
+                page.addView(box, new FrameLayout.LayoutParams(-1, -1));
+            }
             String html = "<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'>"
                     + "<style>body{margin:0;background:white;font:24px/1.6 sans-serif}"
                     + "header{height:100px;background:repeating-linear-gradient(90deg,#142e44 0 12px,white 12px 24px)}"
                     + "section{box-sizing:border-box;height:180px;padding:24px;background:#c7e6fa}</style><header></header>";
             for (int i = 0; i < 20; i++) html += "<section>Persistent WebView paragraph " + i + ".</section>";
+            if (tall) html = longHtml();
             box.configure(new Object[]{2, html, "https://blur.test/"}, null, null, null, true, true, false, false, null, null, false);
             first = overlay(6, 36);
             second = overlay(8, 120);
@@ -223,6 +316,25 @@ public final class WebBackdropRegression extends Instrumentation {
                 Box.place(counter);
             });
             setContentView(root);
+        }
+
+        /** {@code overflow: "hidden"} and an outer {@code boxShadow}. */
+        void makeCard() {
+            box.decor.boxShadows = new float[] {0, 4 * density, 12 * density, 0, 0};
+            box.decor.boxShadowColors = new int[] {Color.argb(64, 0, 0, 0)};
+            box.setStyleClip(true);
+        }
+
+        /** Rows striped on the left half, each of a color of its own on the right. */
+        private static String longHtml() {
+            StringBuilder html = new StringBuilder("<!doctype html><meta name='viewport' content='width=device-width'>"
+                    + "<style>body{margin:0}div{height:" + ROW + "px;background:"
+                    + "repeating-linear-gradient(90deg,#142e44 0 12px,white 12px 24px)}i{display:block;height:100%;"
+                    + "margin-left:50%}</style>");
+            for (int i = 0; i < ROWS; i++) {
+                html.append("<div><i style='background:rgb(200,").append(green(i)).append(",250)'></i></div>");
+            }
+            return html.toString();
         }
 
         private Box overlay(int id, int top) {
