@@ -16,8 +16,8 @@ use std::{
 
 use nsh_base::{
     DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffHunk, DiffHunkBounds, DiffInline,
-    DiffLayout, DiffLineRange, DiffRevealOptions, DiffSide, DiffView, DiffViewApi, DiffViewEvent,
-    diff_view, input,
+    DiffLayout, DiffLineRange, DiffRevealOptions, DiffSide, DiffView, DiffViewApi, DiffViewClasses,
+    DiffViewEvent, diff_view, input,
 };
 use nsh_core::{
     Command, MountItem, ScrollAlignment, Size,
@@ -1694,8 +1694,8 @@ fn typed_part_styles_reach_line_numbers_the_later_winning() {
     assert_eq!(color("id:diff >> text:2 >> nth=1"), Color(0x0000_ffff));
 }
 
-/// A row keeps its box as the kind of its line changes: the typed styles of
-/// the kind it has then reach it, and those of the kind it had leave it.
+/// The kind of a row's line changes: the typed styles of the kind it has then
+/// reach it, and those of the kind it had leave it.
 #[test]
 fn typed_line_styles_follow_the_kind_of_a_rows_line() {
     use nsh_base::{DiffViewStyles, text_view::PartStyle};
@@ -1753,6 +1753,69 @@ fn typed_line_styles_follow_the_kind_of_a_rows_line() {
     app.press("id:change").unwrap();
     see(&mut app, "two");
     assert_eq!(blue(&app), 0);
+}
+
+#[test]
+fn rows_with_line_classes_share_their_styles_as_their_lines_change_kind() {
+    #[component]
+    fn Classed() -> impl IntoElement {
+        let step = signal(0usize);
+        let mut classes = DiffViewClasses::default();
+        classes.line_added = Some("bg-[#00ff00]".into());
+        classes.line_deleted = Some("bg-[#ff0000]".into());
+        let lines = |odd: &str, even: &str| {
+            let line = |i: usize| format!("{} {i}\n", if i % 2 == 1 { odd } else { even });
+            SharedString::from((0..12).map(line).collect::<String>())
+        };
+        view()
+            .w(px(700.0))
+            .child(
+                text("Change")
+                    .test_id("change")
+                    .on_press(move || step.update(|n| *n += 1)),
+            )
+            .child(
+                diff_view()
+                    .layout(DiffLayout::Unified)
+                    .old_value(lines("same", "same"))
+                    .new_value(move || match step.get() % 2 {
+                        0 => lines("same", "zero"),
+                        _ => lines("one", "same"),
+                    })
+                    .classes(classes)
+                    .h(px(600.0)),
+            )
+    }
+
+    let config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Classed>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "zero 0");
+    let green = |app: &Headless| {
+        let screen = app.screen();
+        screen
+            .layout_nodes()
+            .iter()
+            .filter(|n| {
+                screen
+                    .view_style(&format!("view:{}", n.id))
+                    .is_ok_and(|s| s.is_some_and(|s| s.background_color == Some(0x00ff_00ff)))
+            })
+            .count()
+    };
+    assert_eq!(green(&app), 6, "the added lines have the app's class");
+    // Both texts were shown before: the styles of every kind of row are known.
+    app.press("id:change").unwrap();
+    see(&mut app, "one 1");
+    app.press("id:change").unwrap();
+    see(&mut app, "zero 0");
+    let before = app.work_counts().unwrap().style_cache_misses;
+    app.press("id:change").unwrap();
+    see(&mut app, "one 1");
+    let resolved = app.work_counts().unwrap().style_cache_misses - before;
+    assert_eq!(resolved, 0, "styles made afresh for the rows");
 }
 
 #[test]

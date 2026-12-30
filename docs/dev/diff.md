@@ -287,6 +287,11 @@ line of another kind changes the box in place instead of making the row again. T
 styles may set its insets, which the look and the tint then follow, and the places of a row's numbers and text share
 their styles.
 
+Where the app styles a `line` part, the text's box does not stay: it is made again with each new cell (another line,
+its tokens, its wrapping), with only the selected line's tint in a `dynamic`. A background that changes on a view with
+the app's classes is lowered afresh for each row and merged with them, and the core's caches keep the merged lists up to
+their limits, so a box that stayed filled them patch by patch. Boxes made with the same styles share one list.
+
 ## Parts and their defaults
 
 | Part | Default |

@@ -6,6 +6,14 @@ use nsh_core::{element::Style, prelude::*};
 
 use crate::text_view::PartStyle;
 
+/// The parts of a row's box of code.
+const LINE_PARTS: [DiffViewPart; 4] = [
+    DiffViewPart::Line,
+    DiffViewPart::LineAdded,
+    DiffViewPart::LineDeleted,
+    DiffViewPart::Filler,
+];
+
 macro_rules! parts {
     ($( $(#[doc = $doc:literal])* $field:ident => $variant:ident ),* $(,)?) => {
         /// Tailwind classes of a `DiffView`'s parts
@@ -32,6 +40,11 @@ macro_rules! parts {
         }
 
         impl DiffViewClasses {
+            /// Whether any of the rows' parts has classes.
+            pub(crate) fn lines_set(&self) -> bool {
+                LINE_PARTS.iter().any(|p| self.get(*p).is_some())
+            }
+
             pub(crate) fn get(&self, part: DiffViewPart) -> Option<&SharedString> {
                 match part {
                     $( DiffViewPart::$variant => self.$field.as_ref(), )*
@@ -42,10 +55,14 @@ macro_rules! parts {
         impl DiffViewStyles {
             /// Whether any of the rows' parts has typed styles.
             pub(crate) fn lines_typed(&self) -> bool {
-                use DiffViewPart::*;
-                [Line, LineAdded, LineDeleted, Filler]
+                LINE_PARTS
                     .iter()
                     .any(|p| self.get(*p).is_some_and(Style::is_typed))
+            }
+
+            /// Whether any of the rows' parts has styles.
+            pub(crate) fn lines_set(&self) -> bool {
+                LINE_PARTS.iter().any(|p| self.get(*p).is_some())
             }
 
             pub(crate) fn get(&self, part: DiffViewPart) -> Option<&Style> {
