@@ -319,6 +319,10 @@ fn date_parts(
     if let Some(alone) = alone_month {
         field(&mut parts, "month", alone[c.month as usize - 1].clone());
     }
+    // A month with no day beside it takes its stand-alone name where the
+    // language has one (Russian `январь 2026`, `января` after a day).
+    // Chinese's is for a month alone, written above.
+    let standing = f.day.is_none() && !dates.cjk;
     for (i, (kind, sep)) in fields.iter().enumerate() {
         if alone_month.is_some() {
             break;
@@ -349,10 +353,14 @@ fn date_parts(
                     Some(Month::Text(_)) if dates.text.is_none() => {
                         numbers.in_digits(c.month.to_string())
                     }
-                    Some(Month::Text(Text::Long)) => names.months[c.month as usize - 1].to_owned(),
-                    Some(Month::Text(Text::Short)) => {
-                        names.months_short[c.month as usize - 1].to_owned()
-                    }
+                    Some(Month::Text(Text::Long)) => match &names.months_alone {
+                        Some(alone) if standing => alone[c.month as usize - 1].clone(),
+                        _ => names.months[c.month as usize - 1].to_owned(),
+                    },
+                    Some(Month::Text(Text::Short)) => match &names.months_short_alone {
+                        Some(alone) if standing => alone[c.month as usize - 1].clone(),
+                        _ => names.months_short[c.month as usize - 1].to_owned(),
+                    },
                     Some(Month::Text(Text::Narrow)) => match &names.months_narrow {
                         Some(narrow) => narrow[c.month as usize - 1].clone(),
                         None => narrow(&names.months_short[c.month as usize - 1]).to_uppercase(),
@@ -673,6 +681,69 @@ mod tests {
             assert_eq!(fmt(tag, long), long_date, "{tag}");
             assert_eq!(fmt(tag, short), short_date, "{tag}");
         }
+    }
+
+    /// CLDR's stand-alone month names: Russian and Polish write a month in
+    /// the genitive after a day only, so not alone and not with a year.
+    #[test]
+    fn months_without_a_day_are_not_in_the_genitive() {
+        // The 15th of each month of 2026, from the day of the year.
+        let months = [14, 45, 73, 104, 134, 165, 195, 226, 257, 287, 318, 348]
+            .map(|day| 1_767_225_600_000.0 + f64::from(day) * 86_400_000.0);
+        let write = |tag: &str, ms: f64, month: Text, year: bool, day: bool| -> String {
+            let f = Format {
+                month: Some(Month::Text(month)),
+                year: year.then_some(Num::Numeric),
+                day: day.then_some(Num::Numeric),
+                ..Format::default()
+            };
+            let locale = resolve(&[tag.to_owned()], "en-US");
+            format(ms, 0, Zone::Utc, None, None, &f, &locale)
+                .into_iter()
+                .map(|p| p.value)
+                .collect()
+        };
+        let cases = [
+            (
+                "ru-RU",
+                Text::Long,
+                "январь февраль март апрель май июнь июль август сентябрь октябрь ноябрь декабрь",
+            ),
+            (
+                "ru-RU",
+                Text::Short,
+                "янв. февр. март апр. май июнь июль авг. сент. окт. нояб. дек.",
+            ),
+            (
+                "pl-PL",
+                Text::Long,
+                "styczeń luty marzec kwiecień maj czerwiec lipiec sierpień wrzesień październik \
+                 listopad grudzień",
+            ),
+            (
+                "pl-PL",
+                Text::Short,
+                "sty lut mar kwi maj cze lip sie wrz paź lis gru",
+            ),
+        ];
+        for (tag, style, names) in cases {
+            for (ms, name) in months.into_iter().zip(names.split(' ')) {
+                assert_eq!(write(tag, ms, style, false, false), name, "{tag}");
+                assert_eq!(
+                    write(tag, ms, style, true, false),
+                    format!("{name} 2026"),
+                    "{tag}"
+                );
+            }
+        }
+        // After a day the genitive stays.
+        let may = months[4];
+        assert_eq!(write("ru-RU", may, Text::Long, false, true), "15 мая");
+        assert_eq!(write("ru-RU", may, Text::Short, true, true), "15 мая 2026");
+        assert_eq!(write("pl-PL", may, Text::Long, true, true), "15 maja 2026");
+        // Chinese keeps its number beside a year, its own name alone.
+        assert_eq!(write("zh-CN", may, Text::Long, true, false), "2026年5月");
+        assert_eq!(write("zh-CN", may, Text::Long, false, false), "五月");
     }
 
     /// Each row of #4645's dates as Node 26 (ICU 78.3, CLDR 48) writes it,

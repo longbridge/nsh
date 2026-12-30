@@ -14,8 +14,9 @@
 //! `percentBefore`, `currencyGroup`, `currencyDecimal`, `currencyMark` and `digits` with `numberingSystem`, which a language
 //! may leave out when they are what English writes: `+`, `NaN`, `E`, no
 //! mark and Latin digits; and in `dates` the `calendar` (Gregorian),
-//! `buddhistEra`, `short` and the names' `monthsNarrow` and `monthsAlone`,
-//! which only some languages have, as is `compactLongOne` in `numbers`.
+//! `buddhistEra`, `short` and the names' `monthsNarrow`, `monthsAlone` and
+//! `monthsShortAlone`, which only some languages have, as is
+//! `compactLongOne` in `numbers`.
 //!
 //! `units` holds a language's unit patterns by display, unit and plural
 //! category, and `unitRegions` by region the ones that differ there;
@@ -372,9 +373,14 @@ pub(crate) struct Names {
     #[serde(default)]
     pub(crate) months_narrow: Option<[String; 12]>,
     /// Long month names standing alone, where they differ from a date's
-    /// (Chinese `十月` beside `2026年10月16日`).
+    /// (Chinese `十月` beside `2026年10月16日`, Russian `январь` beside
+    /// `16 января`).
     #[serde(default)]
     pub(crate) months_alone: Option<[String; 12]>,
+    /// The short names standing alone, where they differ too (Russian
+    /// `март` beside `16 мар.`).
+    #[serde(default)]
+    pub(crate) months_short_alone: Option<[String; 12]>,
 }
 
 /// The patterns `Intl.ListFormat` joins a list with (CLDR's
