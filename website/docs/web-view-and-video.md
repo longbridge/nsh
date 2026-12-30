@@ -320,12 +320,14 @@ web_view("https://example.com")
 
 `javaScriptEnabled={false}` (`.java_script_enabled(false)`) stops a page's own scripts. Whether the app's still run is up to the platform's web engine: on iOS, macOS and Linux `injectedJavaScript` and `injectJavaScript` do, on Android and the web no script does.
 
-To stop a page's own scripts and keep the app's on Android too, leave `javaScriptEnabled` on and forbid the page's in its HTML, with a Content-Security-Policy ahead of everything it is to hold for:
+To stop a page's own scripts and keep the app's on Android and the web too, leave `javaScriptEnabled` on and forbid the page's in its HTML, with a Content-Security-Policy ahead of everything it is to hold for. Run the app's from `injectedJavaScriptBeforeContentLoaded`:
 
 ```tsx tabs
 <WebView
   html={`<!doctype html><meta http-equiv="Content-Security-Policy" content="script-src 'none'">${body}`}
-  injectedJavaScript={`window.nsh.postMessage(String(document.documentElement.scrollHeight));`}
+  injectedJavaScriptBeforeContentLoaded={`addEventListener("load", () => {
+    window.nsh.postMessage(String(document.documentElement.scrollHeight));
+  });`}
   onMessage={(e) => height.set(Number(e.data))}
 />
 ```
@@ -335,11 +337,15 @@ let html = format!(
     r#"<!doctype html><meta http-equiv="Content-Security-Policy" content="script-src 'none'">{body}"#
 );
 web_view_html(html, None)
-    .injected_java_script("window.nsh.postMessage(String(document.documentElement.scrollHeight));")
+    .injected_java_script_before_content(
+        r#"addEventListener("load", () => {
+            window.nsh.postMessage(String(document.documentElement.scrollHeight));
+        });"#,
+    )
     .on_message(move |data: &str| height.set(data.parse().unwrap_or(0.0)))
 ```
 
-Frames of other sites keep their own scripts; `frame-src 'none'` in the policy leaves such frames out. On the web the policy stops the app's scripts too.
+Frames of other sites keep their own scripts; `frame-src 'none'` in the policy leaves such frames out. On the web the policy stops `injectedJavaScript` and `injectJavaScript` too, as they come after it.
 
 ### Resources the app serves
 

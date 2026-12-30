@@ -314,12 +314,14 @@ web_view("https://example.com")
 
 `javaScriptEnabled={false}`（`.java_script_enabled(false)`）停用页面自己的脚本。应用的脚本是否还运行，由各平台的网页引擎决定：在 iOS、macOS 和 Linux 上，`injectedJavaScript` 和 `injectJavaScript` 照常运行；在 Android 和 Web 上，任何脚本都不运行。
 
-如果要停用页面自己的脚本，在 Android 上也保留应用的脚本，就让 `javaScriptEnabled` 保持开启，在 HTML 的最前面写一条 Content-Security-Policy，禁止其后的脚本：
+如果要停用页面自己的脚本，在 Android 和 Web 上也保留应用的脚本，就让 `javaScriptEnabled` 保持开启，在 HTML 的最前面写一条 Content-Security-Policy，禁止其后的脚本。应用的脚本放在 `injectedJavaScriptBeforeContentLoaded` 里：
 
 ```tsx tabs
 <WebView
   html={`<!doctype html><meta http-equiv="Content-Security-Policy" content="script-src 'none'">${body}`}
-  injectedJavaScript={`window.nsh.postMessage(String(document.documentElement.scrollHeight));`}
+  injectedJavaScriptBeforeContentLoaded={`addEventListener("load", () => {
+    window.nsh.postMessage(String(document.documentElement.scrollHeight));
+  });`}
   onMessage={(e) => height.set(Number(e.data))}
 />
 ```
@@ -329,11 +331,15 @@ let html = format!(
     r#"<!doctype html><meta http-equiv="Content-Security-Policy" content="script-src 'none'">{body}"#
 );
 web_view_html(html, None)
-    .injected_java_script("window.nsh.postMessage(String(document.documentElement.scrollHeight));")
+    .injected_java_script_before_content(
+        r#"addEventListener("load", () => {
+            window.nsh.postMessage(String(document.documentElement.scrollHeight));
+        });"#,
+    )
     .on_message(move |data: &str| height.set(data.parse().unwrap_or(0.0)))
 ```
 
-其他网站的 frame 仍会运行自己的脚本；在策略里加上 `frame-src 'none'`，就不加载这些 frame。在 Web 上，这条策略也会挡住应用的脚本。
+其他网站的 frame 仍会运行自己的脚本；在策略里加上 `frame-src 'none'`，就不加载这些 frame。在 Web 上，`injectedJavaScript` 和 `injectJavaScript` 排在这条策略之后，也会被挡住。
 
 ### 应用提供的资源
 
