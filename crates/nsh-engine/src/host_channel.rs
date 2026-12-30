@@ -36,7 +36,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use crossbeam_channel::{Receiver, SendError, Sender};
+use crossbeam_channel::SendError;
 #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
 use nsh_core::host_channel::HostBridge;
 use nsh_core::{
@@ -45,7 +45,10 @@ use nsh_core::{
     host_channel::{HostError, HostInbox, HostRequest, ModuleFake, check_name},
 };
 
-use crate::Message;
+use crate::{
+    Message,
+    mailbox::{Receiver, Sender},
+};
 
 /// A handler of the app's calls and posts of one name.
 type Handler = Arc<dyn Fn(HostCall) + Send + Sync>;
@@ -1164,7 +1167,7 @@ mod tests {
     #[test]
     fn recovered_events_keep_the_queue_limit_and_order() {
         let channel = HostChannel::new();
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = crate::mailbox::unbounded();
         let attachment = channel.attach(tx, rx);
         let limit = nsh_core::host_channel::MAX_QUEUED_EVENTS;
         for id in 0..limit + 2 {
@@ -1190,7 +1193,7 @@ mod tests {
     #[test]
     fn a_caller_s_events_reach_it_alone() {
         let channel = HostChannel::new();
-        let (old_tx, old_rx) = crossbeam_channel::unbounded();
+        let (old_tx, old_rx) = crate::mailbox::unbounded();
         let old = channel.attach(old_tx.clone(), old_rx.clone());
         let sender = call_from(&channel, &old_tx).sender();
         assert!(!sender.is_closed());
@@ -1202,7 +1205,7 @@ mod tests {
         assert!(sender.send("", json!(1)).is_err());
 
         // A reload: another engine takes the view before the old one drops.
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = crate::mailbox::unbounded();
         let current = channel.attach(tx.clone(), rx.clone());
         assert!(sender.is_closed());
         assert_eq!(sender.send("progress", json!(2)), Ok(false));
@@ -1218,7 +1221,7 @@ mod tests {
     #[test]
     fn a_caller_s_events_are_not_kept_for_the_next_app() {
         let channel = HostChannel::new();
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = crate::mailbox::unbounded();
         let attachment = channel.attach(tx.clone(), rx);
         let sender = call_from(&channel, &tx).sender();
         assert_eq!(sender.send("progress", json!(1)), Ok(true));
@@ -1235,7 +1238,7 @@ mod tests {
     #[test]
     fn a_call_made_while_detached_has_a_closed_sender() {
         let channel = HostChannel::new();
-        let (tx, _rx) = crossbeam_channel::unbounded();
+        let (tx, _rx) = crate::mailbox::unbounded();
         let sender = call_from(&channel, &tx).sender();
         assert!(sender.is_closed());
         assert_eq!(sender.send("progress", json!(1)), Ok(false));
@@ -1265,7 +1268,7 @@ mod tests {
     #[test]
     fn closed_resolves_when_the_caller_detaches() {
         let channel = HostChannel::new();
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = crate::mailbox::unbounded();
         let attachment = channel.attach(tx.clone(), rx);
         let sender = call_from(&channel, &tx).sender();
         // A future dropped while it waits leaves no waker behind.
@@ -1334,9 +1337,9 @@ mod tests {
     #[test]
     fn an_old_attachment_does_not_detach_its_replacement() {
         let channel = HostChannel::new();
-        let (old_tx, old_rx) = crossbeam_channel::unbounded();
+        let (old_tx, old_rx) = crate::mailbox::unbounded();
         let old = channel.attach(old_tx, old_rx);
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = crate::mailbox::unbounded();
         let current = channel.attach(tx, rx.clone());
         drop(old);
         channel.send("open", json!(1)).unwrap();

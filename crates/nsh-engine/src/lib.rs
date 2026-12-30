@@ -35,6 +35,8 @@ mod host_profile;
 mod local_storage;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod logging;
+#[cfg(target_vendor = "apple")]
+mod mailbox;
 #[cfg(feature = "net")]
 pub mod net;
 pub mod perf;
@@ -89,11 +91,13 @@ use std::{
 };
 
 pub use app_directory::app_dir_name;
-use crossbeam_channel::{Receiver, Sender};
+#[cfg(not(target_vendor = "apple"))]
+use crossbeam_channel as mailbox;
 pub use host_profile::HOST_PARTS;
 #[cfg(feature = "js-core")]
 pub use host_profile::host_profile;
 pub use local_storage::local_storage_prefix;
+use mailbox::{Receiver, Sender};
 use nsh_core::{
     ApplyError, Core, EdgeInsets, EventKind, EventPayload, ListBind, MountBatch, NodeId, Op,
     PayloadValue, TextEngine,
@@ -3279,7 +3283,7 @@ impl Engine {
         let resources = LaunchResources::open(&config);
         let image_cache = resources.image_cache.clone();
         let media_files = resources.media_files.clone();
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = mailbox::unbounded();
         let modality = Arc::default();
         let downloads = nsh_core::webview::downloads::DownloadCleanup::new();
         let culls = Arc::<std::sync::atomic::AtomicBool>::default();
@@ -3604,7 +3608,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
         sink: S,
         setup: impl FnOnce(&EngineControl),
     ) -> Option<Self> {
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = mailbox::unbounded();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let downloads = nsh_core::webview::downloads::DownloadCleanup::new();
         let control = EngineControl {
@@ -8768,7 +8772,7 @@ mod download_cleanup_tests {
         let cleanup = nsh_core::webview::DownloadCleanup::new();
         cleanup.register_staging(7, "d1", dir.clone(), leaf.clone());
 
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = mailbox::unbounded();
         let control = EngineControl {
             tx,
             modality: Arc::default(),
