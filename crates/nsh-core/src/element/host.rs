@@ -729,21 +729,22 @@ impl ShaderView {
         self.bind_prop(value, |v| Prop::TransitionValue(Some(v)))
     }
 
-    /// How long a transition runs (300 ms by default).
-    pub fn duration(self, duration: std::time::Duration) -> Self {
-        self.set(Prop::TransitionDuration(Some(
-            duration.as_secs_f32() * 1000.0,
-        )))
+    /// How long a transition runs (300 ms by default; a bound one updates when it changes).
+    pub fn duration(self, duration: impl IntoReactive<std::time::Duration>) -> Self {
+        self.bind_prop(duration, |d| {
+            Prop::TransitionDuration(Some(d.as_secs_f32() * 1000.0))
+        })
     }
 
     /// What a transition without a program runs: a cross-fade (the
-    /// default) or nothing.
-    pub fn fallback(self, fallback: crate::TransitionFallback) -> Self {
-        self.set(Prop::TransitionFallback(fallback))
+    /// default) or nothing (a bound one updates when it changes).
+    pub fn fallback(self, fallback: impl IntoReactive<crate::TransitionFallback>) -> Self {
+        self.bind_prop(fallback, Prop::TransitionFallback)
     }
 }
 
 crate::static_reactive!(crate::shader::TransitionKey: crate::shader::TransitionKey);
+crate::static_reactive!(crate::TransitionFallback: crate::TransitionFallback);
 
 /// A web view loading `url` (a bound one loads again when it changes).
 pub fn web_view(url: impl IntoReactive<String>) -> WebView {
@@ -1831,7 +1832,7 @@ pub enum Orientation {
 }
 
 impl Orientation {
-    fn bits(self) -> u8 {
+    pub(crate) fn bits(self) -> u8 {
         use crate::ModalConfig as M;
         match self {
             Orientation::Portrait => M::PORTRAIT,

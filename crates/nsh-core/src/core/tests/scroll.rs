@@ -2833,7 +2833,7 @@ fn a_resize_does_not_anchor_virtual_spacers_or_offscreen_rows() {
 /// scroll view keeps it in place through the drag and the commit after it.
 #[test]
 fn a_scroll_view_keeps_what_it_shows_through_a_resize() {
-    let mut c = Core::new(
+    let mut c = Core::any(
         WordsEngine {
             greedy: true,
             ..WordsEngine::default()
@@ -2993,7 +2993,7 @@ fn inserting_culled_text_in_overscan_above_viewport_does_not_scroll() {
 
     // Part 1: recreating a Text inside an `items-baseline` row above the
     // viewport (in OVERSCAN) when real baseline differs from the `"x"` sample.
-    let mut c = Core::new(FallbackBaselineEngine, size_pt(320.0, 200.0));
+    let mut c = Core::any(FallbackBaselineEngine, size_pt(320.0, 200.0));
     apply(
         &mut c,
         vec![
@@ -3106,7 +3106,7 @@ fn inserting_culled_text_in_overscan_above_viewport_does_not_scroll() {
     // Part 2: inserting a wrapping Text in OVERSCAN above the viewport whose
     // real wrapped height differs from `estimate_text` matches culling off.
     let run_wrap = |culling: bool| -> f32 {
-        let mut c = Core::new(
+        let mut c = Core::any(
             WordsEngine {
                 greedy: true,
                 ..WordsEngine::default()
@@ -3196,7 +3196,7 @@ fn inserting_culled_text_in_overscan_above_viewport_does_not_scroll() {
 /// from its committed estimate still anchors visible content via `ScrollBy`.
 #[test]
 fn scrolling_to_previously_committed_culled_text_still_anchors() {
-    let mut c = Core::new(
+    let mut c = Core::any(
         WordsEngine {
             greedy: true,
             ..WordsEngine::default()
@@ -3291,7 +3291,7 @@ fn scrolling_to_previously_committed_culled_text_still_anchors() {
 #[test]
 fn resize_with_new_culled_text_in_overscan_anchors_only_for_resize() {
     let run = |culling: bool| -> f32 {
-        let mut c = Core::new(
+        let mut c = Core::any(
             WordsEngine {
                 greedy: true,
                 ..WordsEngine::default()
@@ -3416,7 +3416,7 @@ fn resize_with_new_culled_text_in_overscan_anchors_only_for_resize() {
 /// does not double-scroll.
 #[test]
 fn edge_pinned_scroll_keeps_offset_in_sync_when_round_two_reconciles_anchor() {
-    let mut c = Core::new(
+    let mut c = Core::any(
         WordsEngine {
             greedy: true,
             ..WordsEngine::default()
@@ -5087,6 +5087,82 @@ fn a_first_zoom_scale_follows_the_zoom_limits_of_a_page_in_a_pager() {
         })
         .collect();
     assert_eq!(order, ["behavior", "zoom"]);
+}
+
+/// A view made after layout (what is in a scroll view waits for its frame:
+/// `cull.rs`, `pace.rs`) gets what it was made with before a command for it,
+/// as a view made in time does. It came in the next round: Android lost the
+/// place a horizontal scroll view was scrolled to and selected nothing in an
+/// input whose text it did not know. The axis comes before the insets, which
+/// iOS took for a vertical view's.
+#[test]
+fn a_command_follows_what_a_view_made_late_was_made_with() {
+    let node = |id, parent, tag, w, h| {
+        [
+            Op::Create { id, tag },
+            style_op(
+                id,
+                &[
+                    ("width", StyleValue::Number(w)),
+                    ("height", StyleValue::Number(h)),
+                ],
+            ),
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]
+    };
+    let mut c = core();
+    let mut ops = Vec::from(node(2, ROOT_ID, Tag::Scroll, 390.0, 600.0));
+    ops.extend(node(4, 2, Tag::Scroll, 100.0, 50.0));
+    ops.extend(node(6, 4, Tag::View, 300.0, 50.0));
+    ops.extend(node(8, 2, Tag::Input, 100.0, 30.0));
+    ops.extend([
+        Op::SetProp {
+            id: 4,
+            prop: Prop::Horizontal(true),
+        },
+        Op::SetProp {
+            id: 4,
+            prop: Prop::Scroll(crate::ops::ScrollProp::ContentInset(EdgeInsets {
+                left: px(40.0),
+                ..Default::default()
+            })),
+        },
+        Op::Command {
+            id: 4,
+            command: Command::ScrollTo {
+                x: px(200.0),
+                y: px(0.0),
+                animated: false,
+            },
+        },
+        Op::SetProp {
+            id: 8,
+            prop: Prop::DefaultValue("draft".into()),
+        },
+        Op::Command {
+            id: 8,
+            command: Command::SetSelection { start: 0, end: 5 },
+        },
+    ]);
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    let order: Vec<_> = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::ScrollConfig { id: 4, .. } => Some("axis"),
+            MountItem::ScrollBehavior { id: 4, .. } => Some("inset"),
+            MountItem::InputValue { id: 8, .. } => Some("text"),
+            MountItem::Command { id: 4, .. } => Some("scroll"),
+            MountItem::Command { id: 8, .. } => Some("select"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["axis", "inset", "text", "scroll", "select"]);
 }
 
 /// `ElementRef::scroll_by` moves a scroll view through the core's own

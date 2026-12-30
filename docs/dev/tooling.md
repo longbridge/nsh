@@ -985,15 +985,22 @@ hides it and can still move it, a gesture at a time: one already at the end a ge
 a view with snap points (`Scene::scroll_snaps`), a point already in sight can be pressed right up to the edge,
 since scrolling to center it can turn the page; a view under
 what draws over a scroll view's edges, `Native::scroll_insets` (on iOS a system bar over it, a transparent header or a
-tab bar, and what its content inset keeps clear, the keyboard's room), is hidden as one outside it is, the gestures land clear of those edges, and
+tab bar, and what its content inset keeps clear, the keyboard's room, except at the sides of one that pages or snaps, where the inset is room for its
+stops), is hidden as one outside it is, the gestures land clear of those edges, and
 one left under them fails the step as covered rather than being pressed there; on a touch screen the finger lands clear of the views inside that take a drag themselves,
 `Scene::drag_takers`: responders and pans, whose app would answer, a moment later, whether the scroll view keeps
 the gesture; it lands at the scroll view's middle, and after a gesture that moved nothing (what is there scrolls by
 itself, a text area, or the gesture was undone) a quarter of the way from the edge the finger moves away from, where
-it has the most room, then a quarter of the way from the other; between gestures it waits only for the view to stop
-moving, `Agent::stopped`, and once it is in view for the app to settle, so a page that is never quiet, a ticking
-timer, costs one settling per step rather than one per gesture), asks the platform where it is (`Native::bounds`, where
-the view is drawn: its transforms included, a thumb centered with `translate(-50%)` pressed on its middle, as the
+it has the most room, then a quarter of the way from the other; on a page or a view with snap points that next drag
+by a finger also goes past half a page, short of which the page goes back, and a view it does not show fails the step;
+so does the wheel's where a page goes back the same way, `Native::wheel_goes_back` (Windows' touchpad scrolls);
+between gestures it waits only for the view to stop moving, `Agent::stopped`, on a page or a view with snap points
+also for the wheel's scroll to come to rest, `Native::scroll_ending` (Windows, Linux and GPUI turn the page only after
+a pause), and once it is in view for the app to settle, so a page that is never quiet, a ticking
+timer, costs one settling per step rather than one per gesture; a view that rests outside a scroll view around it
+after that fails the step, as a press there would reach something else), asks the platform where it is
+(`Native::bounds`, where the view is drawn: its transforms included, a thumb centered with `translate(-50%)`
+pressed on its middle, as the
 platform's hit testing finds it; macOS maps through the views' layer transforms, which AppKit's conversions leave out; a span of a text (`Scene::span`) is pressed on its
 characters' first line, `Native::text_bounds`, the rectangles each platform highlights a selection with, and the
 platform's own hit testing gives the press to the span; a press of a view inside the one that takes it, a cell's
@@ -1372,9 +1379,13 @@ program that describes them, builds the hosts and runners with them, and does ev
   dev-dependencies: `RustApp::watched`): a change to their `.rs` files, `Cargo.toml` or `assets/` ends the session
   with `rust_app::Restart` (the hosts it started are stopped with it), and the command starts again in the same
   process (`main.rs` `run`): the app is described again, the hosts are built again and start anew; JS and TSX edits
-  stay hot. A Rust change saved within the watcher's debounce after a TSX one (a checkout, a formatter) restarts too,
-  without building the TSX first: the new session builds it against the sets described anew
-  (`dev::rust_changed_until`). After a restart a failing build reports the error and waits for the next change
+  stay hot. The watch loops act once the changes pause (`debounce::Changes`): 200 ms without one for TSX, assets and
+  configuration, 500 ms for Rust code, whose build is slow and may restart the app, and at most 2 s when they
+  never pause. Events queued while a build blocks the loop are read together, so they make one more build. A
+  session that restarts the app does not watch while it builds: it compares the crates' contents from before the build
+  (`RustApp::before_build`) with those once it watches again, and builds once more when they were edited. A TSX
+  change that waits together with a Rust one is not built first: the session that starts with the new Rust code builds it
+  against the sets described anew, or the running one does when that Rust code fails to build. After a restart a failing build reports the error and waits for the next change
   (`RustApp::wait_after`).
   While a host that asks before reloading is connected (`HostInfo::reload_prompt`, `DevServer::prompting_clients`),
   a Rust change does not end the session: `DevSession::rust_changed` builds what the next one runs
@@ -1473,8 +1484,12 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
   clone per repository (`.git/<host>/<path>`), versions from semver tags, installed with `git archive`. Each version
   goes to its own directory (`<crate>/<version>`, `<host>/<path>/<commit>`), written to a sibling and renamed, never
   changed once there. The directory of a Git nshm is its whole commit, so the one a build reads is the one `nsh.lock`
-  pins without a second record to compare. `repo_dir` gives two repositories two directories: `<host>/<path>` for an
-  `https` address whose host and path are plain names, `<name>+<hash of the address>` for any other. A clone whose `origin` is another repository (`is_clone_of`) is made again.
+  pins without a second record to compare; that of nsh's own nshm is only its crate and the workspace's `Cargo.toml`,
+  which Cargo cannot load without nsh's other crates, so its manifest is read as text. `repo_dir` gives two
+  repositories two directories: `<host>/<path>` for an `https` address whose host and path are plain names,
+  `<name>+<hash of the address>` for any other. A clone whose `origin` is another repository (`is_clone_of`) is made
+  again. Every Git command of the CLI starts from `git::command`, without the variables Git sets in a hook: they name
+  the user's repository and come before the directory.
 - `resolve.rs`: a depth-first search over the app's dependencies and each chosen nshm's, one version per package,
   trying the locked version first (unless the command upgrades that package), then the others newest first, and
   backtracking out of dead ends. A locked Git nshm installs by its commit, whatever named it then; the lock's `dir` counts
@@ -1564,7 +1579,10 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   `.rmeta` extern hashes), source/dep-info file SHA-256s (normalizing `OUT_DIR`-included generated files), and
   `# env-dep:` variables, restoring blobs via `fs::copy` (APFS copy-on-write on macOS). New projects and sibling
   workspaces (`.nsh/rust` vs `.nsh/rust-describe`) reuse `nsh-core`, `nsh-base`, `nsh-platform-*`, and all 250+
-  dependencies without recompiling them while preserving `<app>/target`.
+  dependencies without recompiling them while preserving `<app>/target`. Every version of NSH and every edit of a
+  library crate adds outputs. After a build, `rustc_cache::trim` checks their size, unless none was stored since the
+  last time (then the file `trimmed` is in the cache): above 10 GB (sccache's default) it deletes the entries used
+  longest ago (a hit sets its entry's modification time), down to three quarters of that.
 
 `nsh check` does not `cargo check` nshm (only `nsh.json`'s crates outside `~/.nsh/nshms`). Not yet: a registry of TSX nshm, prebuilt
 binaries, cleaning old versions, per-target support checks and an OTA check of the shell's linked modules.
@@ -1706,10 +1724,10 @@ How users get it (`website/docs/installation.md`):
   user's `PATH`. The CLI resolves its own symlink (`runtime::cli_exe`) to find `bin/../runtime`: macOS reports
   `current_exe` as it was run.
 - `install.sh --nightly` installs the `nightly` release the same way (`NSH_VERSION=nightly` does too).
-- `nsh upgrade [stable|nightly]` (`crates/nsh-cli/src/self_update.rs`) replaces the installed
+- `nsh upgrade [--stable|--nightly]` (`crates/nsh-cli/src/self_update.rs`) replaces the installed
   distribution in place: the directory holding `bin/nsh` with a `runtime/` beside it, never a checkout's build or
   what Homebrew, Scoop or mise installed (it names their command). It stays on the channel stamped at build time
-  unless one is named (as `rustup update nightly`); the stable channel reads the latest tag from the redirect of `releases/latest`, the
+  unless one is named (`nsh upgrade nightly` is the same as `--nightly`); the stable channel reads the latest tag from the redirect of `releases/latest`, the
   nightly one compares `nsh-release.json`'s commit with its own (neither is an API call, so no rate limit). The
   archive is checked against its `.sha256` and swapped by `nsh_updater::install::Installation::directory`, the
   machinery packaged apps update with (on Windows, entry by entry, descending into `bin` past the running exe).
@@ -1717,6 +1735,11 @@ How users get it (`website/docs/installation.md`):
   (`self_update::download_config`). DNS and connection setup each have 30 s. Response headers
   and individual reads each have 60 s. The total limit is 30 minutes per GET, with a separate
   budget for each manual redirect in the release client.
+  The channel not in use waits whole, components included, in `channels/<channel>` of the distribution's directory.
+  A switch installs into that directory only when its build is older than the channel's, then exchanges the two by
+  renames (`self_update::exchange`), entry by entry with `bin` last, undone if one fails. The first installation of a
+  channel gets the components in use; after that each channel keeps its own. Upgrades and the install scripts keep `channels`; an nsh
+  from before it (0.12.0 and earlier) removes it when it upgrades itself.
 - `install.sh --source` clones the latest `main` into `~/.nsh/source`, builds the release CLI with
   Cargo's existing configuration and links to that executable. Re-running fetches `main`; dirty checkouts
   are preserved and rejected. The checkout stays available for on-demand native runtime builds.

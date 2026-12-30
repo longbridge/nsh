@@ -143,14 +143,22 @@
   or for flush-left text any width from its widest line to the one measured, and tall enough) takes those lines
   instead of typesetting them again (`Measured::fits`), so a measure and the layout after it, `first_baseline`'s
   too, break the lines once. A text cut by `numberOfLines` is measured by CoreText alone and typeset again.
+- A fixed `lineHeight` is the distance from one line to the next on macOS and iOS, as in a browser. CoreText would add
+  the font's line gap below every line (8 points for 16-point Hiragino Sans), so the paragraph style limits the space
+  there (`MaximumLineSpacing`), and `core_text::LineExtent` leaves the gap out of the lines' boxes. The line heights the
+  style asks for are a hair smaller than `lineHeight` (`core_text::LINE_HEIGHT_SLACK`): a line that is exactly as tall
+  by itself otherwise keeps its font's metrics, and CoreText drops it from the end of a box as tall as the lines. That
+  hair is the space between the lines, or it would add up to room at the end of the box, where CoreText would break one
+  more line for nothing. Lines that an inline element can make taller keep `lineHeight` as it is, and their box is as
+  tall as they come out.
 - Under a fixed `lineHeight` CoreText places a baseline a whole number of points below its line's top. Laying a text out
   on macOS and iOS then moves all its lines together to the device pixel a browser has them on
   (`core_text::strut_baseline`, CSS's half-leading as Blink rounds it: the ascent and descent to device pixels, the half
-  above them down to one, the font's line gap left out, which CoreText adds below the line), so 12/16 text of the system
-  font stands at 12.5 on a 2x screen, not at 13. The lines' boxes stay, and with them the carets and selections. An
-  attachment that would stick out of its line, or that grows it, keeps the whole text where CoreText placed it. The
-  engine reads the screen's scale from the `DeviceScale` it shares with its surface, which sets it before it tells the
-  core of a new pixel ratio; the core then prepares every text again (`Core::pixel_ratio_changed`).
+  above them down to one, the font's line gap left out), so 12/16 text of the system font stands at 12.5 on a 2x screen,
+  not at 13. The lines' boxes stay, and with them the carets and selections. An attachment that would stick out of its
+  line, or that grows it, keeps the whole text where CoreText placed it. The engine reads the screen's scale from the
+  `DeviceScale` it shares with its surface, which sets it before it tells the core of a new pixel ratio; the core then
+  prepares every text again (`Core::pixel_ratio_changed`).
 - A text its line limit cuts shows all of itself in a hint while the pointer rests on it (`core/cut_text.rs`), as
   AppKit's expansion tooltips do, with no API: whether a text is cut is the framework's to know, not the app's to work
   out. A text that can be cut hears `MouseEnter` / `MouseLeave` (one bit of its mounted events, no `Touch`); the pointer
@@ -422,8 +430,12 @@
   (a cyclic percentage) fits them once per commit (`attachments_fitted`) and keeps the width it then takes as theirs,
   so later layouts at that width do not fit them again and widen it again. Then it becomes an object replacement
   character (U+FFFC, `AttributedText::attachments`) that the engine sizes to it (CTRunDelegate; Android a `ReplacementSpan`), so
-  it wraps with the text. Its style key `verticalAlign` (`VerticalAlign`, CSS `vertical-align` of a replaced inline
-  box, `align-*` classes; kept in the node's `Rare`, a change rebuilds the block) places it in its line:
+  it wraps with the text. The placeholder is the view's margin box: `layout_attachment` keeps the margins
+  (`LayoutTree::inline_margin`: percentages of the text's width, `auto` none, on whole device pixels) as the
+  `margin` of the attachment's layout, and what the view may take of the text's width, the placeholder's size, its
+  baseline and where `place_attachments` puts the view all read them there. Its style key `verticalAlign`
+  (`VerticalAlign`, CSS `vertical-align` of a replaced inline box, `align-*` classes; kept in the node's
+  `Rare`, a change rebuilds the block) places it in its line:
   `AttachmentAlignments` keeps alignment separately from the legacy `TextAttachment` and
   `AttributedText` structs; `TextEngine::prepare_aligned` accepts it, with a default that calls `prepare` for existing
   engines. On the baseline, a view that holds text stands on the line by the baseline of the first line of

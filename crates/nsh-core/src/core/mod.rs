@@ -95,7 +95,7 @@ pub use self::apply::{PropRuns, TakenOps};
 #[doc(hidden)]
 pub use self::components::set_part_requester;
 use self::{
-    layout_tree::LayoutTree,
+    layout_tree::{InlineMargin, LayoutTree},
     list::{ExtraKind, Follow, ListState, PendingScroll, PinTarget},
     phases::{Phase, PhaseClock},
 };
@@ -1755,6 +1755,9 @@ struct TextContext<P> {
     /// The widths known to break its lines as the last measurement did
     /// ([`TextEngine::breaks_lines_greedily`]).
     same_lines: Option<SameLines>,
+    /// The width it takes with no width to break its lines at, once measured
+    /// so (up to a pixel more when another text measured it); zero until then.
+    whole: f32,
     /// Measuring ahead found a line taking another word: a long text finds
     /// one nearly every time, and would be typeset twice per width.
     no_ahead: bool,
@@ -1913,6 +1916,10 @@ fn wrap_over(node: &Node, inherited: Wrap) -> Wrap {
 /// The final text can have fitted font sizes, so retain it with its layout.
 struct LaidText {
     content: Bounds<Points>,
+    /// The width its lines were typeset in ([`typeset_width`]), up to a pixel
+    /// less or more than that of `content`; infinite when no width would show
+    /// more of it.
+    width: Points,
     layout: TextLayout,
     text: Arc<AttributedText>,
     /// `(layout_hash, box_size)` when the layout is shareable: put back in
@@ -1936,6 +1943,7 @@ impl<P> TextContext<P> {
             text,
             prepared: None,
             same_lines: None,
+            whole: 0.0,
             no_ahead: false,
             near_screen: 0,
             held: false,
@@ -1971,6 +1979,7 @@ impl<P> TextContext<P> {
             cache: self.cache,
             baseline: self.baseline,
             same_lines: self.same_lines,
+            whole: self.whole,
             no_ahead: self.no_ahead,
             near_screen: self.near_screen,
             held: false,
@@ -1992,6 +2001,18 @@ impl<P> TextContext<P> {
         if self.estimated_at == 0 {
             self.estimated_at = commit_seq.max(1);
         }
+    }
+
+    /// Whether its last layout was typeset in less than its whole width and
+    /// a content box `width` wide, not rounded to device pixels, has room for
+    /// it: cut or wrapped by a fraction of a pixel, it can have the frame of
+    /// the whole text already.
+    #[inline]
+    fn whole_again(&self, width: impl FnOnce() -> f32) -> bool {
+        // What insets leave of a width in `f32`.
+        const SLACK: f32 = 1.0e-3;
+        matches!(&self.laid_out, Some(l) if l.width.0 + SLACK < self.whole)
+            && width() + SLACK >= self.whole
     }
 
     /// Remount metadata in the same box, keeping any fitted font sizes.
@@ -2214,13 +2235,16 @@ impl ApplyError {
 /// which only grows at its end until the round is over.
 #[derive(Default)]
 struct Retags {
-    /// The views whose `Create` is among the items looked at.
-    made: rustc_hash::FxHashSet<NodeId>,
+    /// The views whose `Create` is among the items looked at, and where.
+    made: rustc_hash::FxHashMap<NodeId, u32>,
     /// The items looked at.
     seen: usize,
-    /// The views that took another kind, with the number of items then:
-    /// their `Create` and `Insert` before that go.
-    retagged: rustc_hash::FxHashMap<NodeId, usize>,
+    /// The views that took another kind and left their place, or wait to be
+    /// made again, with the number of items then: their `Create` and
+    /// `Insert` before that go.
+    unmade: rustc_hash::FxHashMap<NodeId, usize>,
+    /// Where the `Create`s that go are.
+    gone: Vec<u32>,
     /// Last `(parent, pos)` looked up during in-place retags: sequential
     /// sibling retags find their index in O(1) without allocating a map.
     last_pos: Option<(Key, usize)>,
@@ -2481,9 +2505,9 @@ pub struct Core<M: TextEngine> {
     /// `url_scheme` that serves a URL of the app's own scheme, so they are
     /// checked when their props go out ([`Self::settle_web_urls`]).
     web_unchecked: rustc_hash::FxHashSet<(Key, NodeId)>,
-    /// Shader transitions this commit starts ([`MountItem::ShaderTransition`]),
-    /// put first in its batch.
-    transition_starts: Vec<MountItem>,
+    /// Shader transitions whose `value` was set since the last commit, which
+    /// starts them ([`Core::start_transitions`]).
+    transition_values: Vec<NodeId>,
     /// The shader views whose layers read pictures (`sample_content`, ...).
     pictured: rustc_hash::FxHashSet<NodeId>,
     /// The parents views left this commit, while any shader reads
@@ -2613,6 +2637,12 @@ pub struct Core<M: TextEngine> {
     resized: Vec<Key>,
     /// Nodes that lost a child while `scoped_layout` waits.
     restructured: Vec<Key>,
+    /// Nodes this commit inserted from outside the tree with a view made
+    /// before: a scoped layout animation may be asked for after them.
+    put_back: Vec<NodeId>,
+    /// Those nodes while a commit places its frames, empty between commits
+    /// (`layout_scope.rs`).
+    put_back_keys: layout_scope::Keys,
     /// The nodes whose padding or margin uses `env()` (`Node::env`).
     env_styled: rustc_hash::FxHashSet<NodeId>,
     /// The nodes whose corners follow their parent's (`Node::parent_corners`).
@@ -2632,6 +2662,9 @@ pub struct Core<M: TextEngine> {
     /// The pages with a `supportedOrientations` (their
     /// [`crate::ModalConfig::PORTRAIT`] bits), in the order they got it.
     orientation_pages: Vec<(Key, u8)>,
+    /// The app's own setting ([`crate::mobile::set_supported_orientations`]),
+    /// under every page's (0: none).
+    app_orientations: u8,
     /// What [`Command::Orientations`] last said (0: the app's own).
     orientations_shown: u8,
     /// Nodes whose classes say `pointer-events-none`: without any, moving

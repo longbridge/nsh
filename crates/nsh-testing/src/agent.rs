@@ -121,6 +121,10 @@ const LONG_PRESS: Duration = Duration::from_millis(500);
 /// (the gallery's home at 640x480 needs about 30) takes many.
 const SCROLLS_INTO_VIEW: usize = 100;
 
+/// More than the start of a drag takes, in points, before a platform
+/// scrolls with the finger.
+const DRAG_START: f32 = 32.0;
+
 /// How far from its window's origin, in points, a view in an overlay shown
 /// beyond its window counts as on screen: farther than any display reaches,
 /// so only its scroll views hide it (the core keeps the overlay on the
@@ -1655,7 +1659,12 @@ impl Scene for RemoteScene {
         self.query(SceneQuery::ScrollAncestors { id })
     }
     fn scroll_snaps(&self, id: NodeId) -> Result<bool, String> {
-        self.query(SceneQuery::ScrollSnaps { id })
+        match self.query(SceneQuery::ScrollSnaps { id }) {
+            // A page of an older runtime does not know the question: its
+            // scroll views are scrolled as they were before it.
+            Err(error) if error.contains("unknown variant `scroll_snaps`") => Ok(false),
+            answer => answer,
+        }
     }
     fn drag_takers(&self, id: NodeId) -> Result<Vec<NodeId>, String> {
         self.query(SceneQuery::DragTakers { id })
@@ -1937,6 +1946,21 @@ pub trait Native: Send + Sync {
     /// The platform has a mouse ([`Native::hover`]): the desktops and the
     /// web; not the phones.
     fn mouse(&self) -> bool {
+        false
+    }
+    /// A wheel's scroll that ends short of half a page sees the scroll view
+    /// go back to the nearest page or snap point, as a finger's does, rather
+    /// than on to the next one in its direction.
+    fn wheel_goes_back(&self) -> bool {
+        false
+    }
+    /// Scroll view `id` has not come to rest after [`Native::scroll`],
+    /// though it may stand still: the platform waits to see whether more
+    /// comes before a scroll view with pages or snap points goes to one of
+    /// them, or it is on its way there. `false` where [`Native::animating`]
+    /// tells, or the scroll ends at once.
+    fn scroll_ending(&self, id: NodeId) -> bool {
+        let _ = id;
         false
     }
     /// A mouse can be plugged in here although fingers scroll and drag
@@ -3173,10 +3197,34 @@ impl Agent {
         // before the step acts, once: between the gestures only the view's
         // own movement is waited for ([`Agent::stopped`]).
         self.settled()?;
-        Ok(self
+        let at = self
             .native
             .bounds(id)
-            .map_or(at, |b| local.map_or(b.center(), |p| b.origin + p)))
+            .map_or(at, |b| local.map_or(b.center(), |p| b.origin + p));
+        // Where it rests now, a scroll view may still hide it, or hide it
+        // again (a page that went back): a press there would reach what is
+        // beside the scroll view, and the step would pass.
+        for (scroller, horizontal) in self.scene.scroll_ancestors(id)? {
+            let Some(b) = self.native.bounds(scroller) else {
+                continue;
+            };
+            let (start, length, along) = if horizontal {
+                (b.origin.x.0, b.size.width.0, at.x.0)
+            } else {
+                (b.origin.y.0, b.size.height.0, at.y.0)
+            };
+            // One collapsed to nothing shows nothing wherever it is.
+            if length >= 1.0 && !(start - 1.0..=start + length + 1.0).contains(&along) {
+                return Err(format!(
+                    "`{selector}` did not come into view: scrolling left its middle at {along:.0} \
+                     {}, outside the scroll view around it ({start:.0} to {:.0}); {}",
+                    if horizontal { "across" } else { "down" },
+                    start + length,
+                    self.on_screen()
+                ));
+            }
+        }
+        Ok(at)
     }
 
     /// [`Agent::scroll_into_view`]'s gestures: the view's middle, and
@@ -3252,6 +3300,9 @@ impl Agent {
         // The gestures that moved nothing: each moves the finger elsewhere
         // ([`anchor`]).
         let mut misses = 0;
+        // The scroll view the last drag past half a page went in, and
+        // whether towards its end.
+        let mut turned = None;
         for _ in 0..SCROLLS_INTO_VIEW {
             let bounds = self.native.bounds(id).ok_or_else(not_on_screen)?;
             let at = local.map_or(bounds.center(), |p| bounds.origin + p);
@@ -3336,6 +3387,12 @@ impl Agent {
                 at.y.0 > scroller.center().y.0
             };
             let Some(along) = anchor(misses, to_start) else {
+                if turned.is_some() && self.native.bounds(scroll).is_some_and(|b| !b.contains(&at))
+                {
+                    // Not even the longer drags showed it: a press there
+                    // would reach what is beside the scroll view.
+                    break;
+                }
                 // No gesture moves it any more (its scroll view's end): it
                 // is pressed where it is when it shows.
                 return arrived(at, before.is_some());
@@ -3362,7 +3419,49 @@ impl Agent {
             // end) less a tenth, a tenth at least.
             let toward = if distance > 0.0 { along } else { 1.0 - along };
             let room = extent * (toward - 0.1).max(0.1);
-            let mut step = distance.clamp(-room, room);
+            let mut far = distance.abs().min(room);
+            // A finger that lifts before half a page sees the page go back,
+            // and so does the wheel of some platforms.
+            // After a drag that moved nothing, the next one goes past the
+            // half, by a quarter more at most: out of a short scroll view
+            // where it has to, but not out of the window. Snap points are
+            // taken to lie as far apart as pages; where they lie closer, it
+            // is no longer than brings the view to the middle, or to the
+            // far quarter of what little shows.
+            let to_end = distance > 0.0;
+            if turned == Some((scroll, !to_end)) {
+                // It took the view past what shows: the view lies between
+                // two stops, and more drags would take it to and fro.
+                break;
+            }
+            let wheel = self.native.mouse();
+            if misses > 0
+                && (!wheel || self.native.wheel_goes_back())
+                && self.scene.scroll_snaps(scroll)?
+            {
+                turned = Some((scroll, to_end));
+                let page = self.native.bounds(scroll).map_or(extent, |b| length(&b));
+                let half = page * 0.5;
+                let past = DRAG_START.min(half);
+                let along = |p: Point<Points>| if horizontal { p.x.0 } else { p.y.0 };
+                let away = (along(at) - along(scroller.center())).abs();
+                let start = along(window.origin);
+                let edge = if to_end {
+                    along(middle) - start
+                } else {
+                    start + length(&window) - along(middle)
+                };
+                let turn = away.clamp(half + past, half + past.max(page * 0.25));
+                // The pointer stays where it is as its wheel turns.
+                let reach = if wheel {
+                    f32::INFINITY
+                } else {
+                    edge - length(&window) * 0.1
+                };
+                let most = reach.min(away + extent * 0.25);
+                far = far.max(turn.min(most));
+            }
+            let mut step = far.copysign(distance);
             // Do not cross the content's edge within this gesture either:
             // its remainder can pull a sheet down or start a refresh.
             if let Some((start, end)) = self.native.scroll_room(scroll, horizontal) {
@@ -3375,7 +3474,8 @@ impl Agent {
             };
             self.clear_quiet();
             self.play(|| self.native.scroll(middle, delta))?;
-            self.stopped(id)?;
+            let ends = self.native.scroll_ending(scroll) && self.scene.scroll_snaps(scroll)?;
+            self.stopped(id, ends.then_some(scroll))?;
             before = Some(at);
         }
         Err(format!(
@@ -3943,8 +4043,10 @@ impl Agent {
     /// bounds the same over a few polls ([`SETTLE`] at most). What else the
     /// app does meanwhile (a ticking timer, an animation of its own) does
     /// not hold the next gesture back, as it holds a step's end
-    /// ([`Agent::settled`]).
-    fn stopped(&self, id: NodeId) -> Result<(), String> {
+    /// ([`Agent::settled`]). `ends`: only once that scroll view has come to
+    /// rest too ([`Native::scroll_ending`]), on the page it turns or goes
+    /// back to (on a clock the test holds it does not by itself).
+    fn stopped(&self, id: NodeId, ends: Option<NodeId>) -> Result<(), String> {
         const STILL: usize = 3;
         let start = Instant::now();
         let mut last = self.native.bounds(id);
@@ -3952,7 +4054,10 @@ impl Agent {
         while still < STILL && start.elapsed() < SETTLE {
             std::thread::sleep(POLL);
             let now = self.native.bounds(id);
-            if now == last {
+            if !self.scene.clock_held() && ends.is_some_and(|id| self.native.scroll_ending(id)) {
+                still = 0;
+                last = now;
+            } else if now == last {
                 still += 1;
             } else {
                 still = 0;
@@ -4315,14 +4420,58 @@ mod tests {
         pressed: Arc<Mutex<Vec<f32>>>,
         /// Where each press landed, across the window.
         pressed_x: Arc<Mutex<Vec<f32>>>,
+        /// How far apart it stops, when it does: a finger that lifts leaves
+        /// it at the nearest stop.
+        stops: Option<f32>,
+        /// A mouse's wheel scrolls it.
+        mouse: bool,
+        /// Its wheel's scroll ends only this much later, and the scroll view
+        /// goes to a stop then: the nearest one if it `goes_back`, else the
+        /// next one the wheel's way.
+        ends_after: Option<Duration>,
+        goes_back: bool,
+        /// Another scroll comes as soon as one ends.
+        endless: bool,
+        /// Where it goes once the last scroll ends.
+        rest: Mutex<Option<(Instant, f32)>>,
+        /// How far a finger goes before the content moves with it.
+        taken: f32,
+        /// The scroll view is this tall instead, in the middle of the window.
+        short: Option<f32>,
+        /// Such a scroll view starts here instead, down the window.
+        start: Option<f32>,
     }
 
     impl Page {
         const LENGTH: f32 = 560.0;
         const CONTENT: f32 = 3000.0;
 
+        /// How far it is scrolled now.
+        fn offset(&self) -> f32 {
+            let mut offset = self.offset.lock().unwrap();
+            if let Some((_, to)) = self
+                .rest
+                .lock()
+                .unwrap()
+                .take_if(|(since, _)| self.ends_after.is_some_and(|t| since.elapsed() >= t))
+            {
+                *offset = to;
+            }
+            *offset
+        }
+
         fn length(&self) -> f32 {
-            if self.collapsed { 0.5 } else { Page::LENGTH }
+            match self.short {
+                Some(short) => short,
+                None if self.collapsed => 0.5,
+                None => Page::LENGTH,
+            }
+        }
+
+        /// Where the scroll view starts, down the window.
+        fn top(&self) -> f32 {
+            let middle = self.short.map_or(0.0, |short| (640.0 - short) / 2.0);
+            self.start.unwrap_or(middle)
         }
 
         /// How far it scrolls at most.
@@ -4339,8 +4488,8 @@ mod tests {
         }
         fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
             let y = match id {
-                2 => 0.0,
-                4 => self.insets.0 + self.target - *self.offset.lock().unwrap(),
+                2 => self.top(),
+                4 => self.top() + self.insets.0 + self.target - self.offset(),
                 _ => return None,
             };
             let height = if id == 2 { self.length() } else { 40.0 };
@@ -4350,7 +4499,7 @@ mod tests {
             ))
         }
         fn scroll_room(&self, _: NodeId, _: bool) -> Option<(Points, Points)> {
-            let offset = *self.offset.lock().unwrap();
+            let offset = self.offset();
             Some((px(offset), px(self.end() - offset)))
         }
         fn scroll_insets(&self, _: NodeId, _: bool) -> (Points, Points) {
@@ -4362,6 +4511,16 @@ mod tests {
         fn viewport(&self) -> Size<Points> {
             size(px(320.0), px(640.0))
         }
+        fn mouse(&self) -> bool {
+            self.mouse
+        }
+        fn wheel_goes_back(&self) -> bool {
+            self.goes_back
+        }
+        fn scroll_ending(&self, _: NodeId) -> bool {
+            self.offset();
+            self.endless || self.rest.lock().unwrap().is_some()
+        }
         fn press(&self, at: Point<Points>) {
             self.pressed.lock().unwrap().push(at.y.0);
             self.pressed_x.lock().unwrap().push(at.x.0);
@@ -4371,8 +4530,34 @@ mod tests {
             let mut landed = self.landed.lock().unwrap();
             landed.push(at.y.0);
             if !self.undone.contains(&landed.len()) {
+                let from = self.offset();
                 let mut offset = self.offset.lock().unwrap();
-                *offset = (*offset + delta.y.0).clamp(0.0, self.end());
+                let moved = (delta.y.0.abs() - self.taken).max(0.0);
+                let mut to = from + moved.copysign(delta.y.0);
+                if self.ends_after.is_some() {
+                    let stops = self.stops.expect("where it goes to");
+                    let rest = if self.goes_back {
+                        (to / stops).round()
+                    } else if delta.y.0 > 0.0 {
+                        (to / stops).ceil()
+                    } else {
+                        (to / stops).floor()
+                    };
+                    let rest = (rest * stops).clamp(0.0, self.end());
+                    *self.rest.lock().unwrap() = Some((Instant::now(), rest));
+                } else if let Some(stops) = self.stops {
+                    to = (to / stops).round() * stops;
+                    // The finger stays clear of the window's edges, what a
+                    // wheel turns by within the scroll view.
+                    let lifted = at.y.0 - delta.y.0;
+                    let inside = if self.mouse {
+                        self.top()..=self.top() + self.length()
+                    } else {
+                        56.0..=584.0
+                    };
+                    assert!(inside.contains(&lifted), "{lifted}");
+                }
+                *offset = to.clamp(0.0, self.end());
             }
         }
         fn drag(&self, _: Point<Points>, _: Point<Points>, _: DragOptions) -> Result<(), String> {
@@ -4641,6 +4826,293 @@ mod tests {
             assert!(scrolled);
             assert!((60.0..Page::LENGTH).contains(&at.y.0), "{at:?}");
         }
+    }
+
+    /// Presses view 4 in a scroll view that stops at pages, or `stops`
+    /// apart: where the press landed, if it did, and how many drags came
+    /// before it.
+    fn press_snapping(stops: Option<f32>, page: Page) -> (Option<f32>, usize) {
+        use nsh_core::{MountItem, ScrollBehavior};
+
+        let model = page_model();
+        model.apply(&MountBatch {
+            items: vec![MountItem::ScrollBehavior {
+                id: 2,
+                behavior: Box::new(ScrollBehavior {
+                    paging: stops.is_none(),
+                    snap_interval: px(stops.unwrap_or_default()),
+                    ..Default::default()
+                }),
+            }],
+        });
+        let page = Page {
+            stops: stops.or(Some(page.length())),
+            ..page
+        };
+        let (pressed, landed) = (page.pressed.clone(), page.landed.clone());
+        let outcome = Agent::new(model, Box::new(page)).take(TestStep::Press {
+            selector: "view:4".into(),
+        });
+        let pressed = pressed.lock().unwrap().first().copied();
+        match outcome {
+            StepOutcome::Done { .. } => assert!(pressed.is_some()),
+            StepOutcome::Failed { message } => {
+                assert!(
+                    message.starts_with("`view:4` did not come into view"),
+                    "{message}"
+                );
+                assert_eq!(pressed, None);
+            }
+        }
+        (pressed, landed.lock().unwrap().len())
+    }
+
+    #[test]
+    fn a_finger_turns_the_page_to_a_view_near_its_edge() {
+        // What the start of a drag takes: nothing, as on iOS, and more.
+        for taken in [0.0, 10.0, 24.0] {
+            let press = |target: f32, offset: f32| {
+                let page = Page {
+                    offset: Mutex::new(offset),
+                    target,
+                    taken,
+                    ..Page::default()
+                };
+                press_snapping(None, page)
+            };
+            // At the top of the next page and at the bottom of the one
+            // before: the first drag ends before half the page, which goes
+            // back.
+            assert_eq!(press(560.0, 0.0), (Some(20.0), 2), "{taken}");
+            assert_eq!(press(1080.0, 1120.0), (Some(540.0), 2), "{taken}");
+            // Two pages on and back, a page a drag.
+            assert_eq!(press(1120.0, 0.0), (Some(20.0), 3), "{taken}");
+            assert_eq!(press(520.0, 1120.0), (Some(540.0), 3), "{taken}");
+        }
+        // Short pages: the finger leaves them to go half of one, and turns
+        // one at a time.
+        for (short, target, offset, taken, drags) in [
+            (40.0, 40.0, 0.0, 10.0, 2),
+            (40.0, 40.0, 80.0, 10.0, 2),
+            (20.0, 50.0, 0.0, 0.0, 4),
+        ] {
+            let page = Page {
+                offset: Mutex::new(offset),
+                target,
+                taken,
+                short: Some(short),
+                ..Page::default()
+            };
+            let pressed = (Some(320.0), drags);
+            assert_eq!(press_snapping(None, page), pressed, "{target} {offset}");
+        }
+    }
+
+    #[test]
+    fn a_wheel_turns_a_page_from_inside_it() {
+        // One undone makes the next no longer than the scroll view.
+        let page = Page {
+            target: 40.0,
+            undone: vec![1],
+            mouse: true,
+            short: Some(40.0),
+            ..Page::default()
+        };
+        assert_eq!(press_snapping(None, page), (Some(320.0), 2));
+    }
+
+    #[test]
+    fn a_wheel_that_goes_back_turns_the_page_to_a_view_near_its_edge() {
+        // Pages as tall as the fixture's of the gallery are wide and tall,
+        // and short ones.
+        for length in [390.0, 210.0, 40.0] {
+            let press = |target: f32, offset: f32| {
+                let page = Page {
+                    offset: Mutex::new(offset),
+                    target,
+                    mouse: true,
+                    goes_back: true,
+                    ends_after: Some(Duration::from_millis(150)),
+                    short: Some(length),
+                    ..Page::default()
+                };
+                press_snapping(None, page)
+            };
+            // The view is 40 points tall: its middle at the start of a page,
+            // and at the end of one.
+            let top = (640.0 - length) / 2.0;
+            let (first, last) = (Some(top + 20.0), Some(top + length - 20.0));
+            // The next page and the one before: the first scroll goes back.
+            assert_eq!(press(length, 0.0), (first, 2), "{length}");
+            let before = length * 2.0 - 40.0;
+            assert_eq!(press(before, length * 2.0), (last, 2), "{length}");
+            // Two pages on and back, a page a scroll.
+            assert_eq!(press(length * 2.0, 0.0), (first, 3), "{length}");
+            assert_eq!(press(length - 40.0, length * 2.0), (last, 3), "{length}");
+        }
+        // At the window's top and bottom, where a finger that stays clear of
+        // the window's edge has no room for half a page: the wheel does.
+        for (start, target, offset, pressed) in
+            [(0.0, 210.0, 0.0, 20.0), (430.0, 380.0, 420.0, 620.0)]
+        {
+            let page = Page {
+                offset: Mutex::new(offset),
+                target,
+                mouse: true,
+                goes_back: true,
+                ends_after: Some(Duration::from_millis(150)),
+                short: Some(210.0),
+                start: Some(start),
+                ..Page::default()
+            };
+            assert_eq!(press_snapping(None, page), (Some(pressed), 2), "{start}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_turns_after_a_pause_is_pressed_once_it_has() {
+        // Longer than the agent waits for the app to be quiet, as the pause
+        // and the turn take together.
+        let page = |target: f32, offset: f32| Page {
+            offset: Mutex::new(offset),
+            target,
+            mouse: true,
+            ends_after: Some(Duration::from_millis(400)),
+            short: Some(390.0),
+            ..Page::default()
+        };
+        let (first, last) = (Some(145.0), Some(495.0));
+        for (page, pressed) in [(page(390.0, 0.0), first), (page(740.0, 780.0), last)] {
+            let start = Instant::now();
+            assert_eq!(press_snapping(None, page), (pressed, 1));
+            // No longer than the page takes: not all the time it may take.
+            assert!(start.elapsed() < SETTLE, "{:?}", start.elapsed());
+        }
+    }
+
+    #[test]
+    fn a_scroll_is_not_waited_for_while_the_clock_is_held() {
+        // Its page turns only once the test moves the clock.
+        let model = page_model();
+        model.clock_held.store(true, Ordering::Release);
+        let page = Page {
+            target: 390.0,
+            mouse: true,
+            ends_after: Some(Duration::from_millis(1)),
+            endless: true,
+            short: Some(390.0),
+            ..Page::default()
+        };
+        let agent = Agent::new(model, Box::new(page));
+        let start = Instant::now();
+        agent.stopped(4, Some(2)).unwrap();
+        assert!(start.elapsed() < SETTLE, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_scroll_view_that_never_rests_does_not_hold_the_step() {
+        let page = Page {
+            target: 390.0,
+            mouse: true,
+            ends_after: Some(Duration::from_millis(1)),
+            endless: true,
+            short: Some(390.0),
+            ..Page::default()
+        };
+        let start = Instant::now();
+        assert_eq!(press_snapping(None, page), (Some(145.0), 1));
+        assert!(start.elapsed() < SETTLE * 2, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_view_scrolling_leaves_outside_its_scroll_view_fails_the_press() {
+        // A wheel that moves nothing, with pages and without: the view stays
+        // in the window, below the scroll view.
+        let page = |undone| Page {
+            target: 170.0,
+            mouse: true,
+            short: Some(160.0),
+            undone,
+            ..Page::default()
+        };
+        assert_eq!(press_snapping(None, page(vec![1, 2, 3])), (None, 3));
+        let press = |page: Page| {
+            let pressed = page.pressed.clone();
+            let outcome = Agent::new(page_model(), Box::new(page)).take(TestStep::Press {
+                selector: "view:4".into(),
+            });
+            let pressed = pressed.lock().unwrap().first().copied();
+            (outcome, pressed)
+        };
+        let (outcome, pressed) = press(page(vec![1, 2, 3]));
+        let StepOutcome::Failed { message } = outcome else {
+            panic!("pressed at {pressed:?}");
+        };
+        let left = "`view:4` did not come into view: scrolling left its middle at 430 down, \
+                    outside the scroll view around it (240 to 400); ";
+        assert!(message.starts_with(left), "{message}");
+        assert_eq!(pressed, None);
+        // One that moves shows it, and one that shows is pressed.
+        assert!(matches!(press(page(Vec::new())), (_, Some(y)) if (240.0..=400.0).contains(&y)));
+    }
+
+    #[test]
+    fn a_finger_goes_no_further_than_stops_closer_than_pages_need() {
+        // The first drag undone, a longer one goes one stop back, not two,
+        // which would take the view under the bar at the bottom.
+        let page = Page {
+            offset: Mutex::new(1008.0),
+            target: 967.0,
+            undone: vec![1],
+            insets: (0.0, 83.0),
+            ..Page::default()
+        };
+        assert_eq!(press_snapping(Some(252.0), page), (Some(231.0), 2));
+        // Where little shows between a header and the keyboard.
+        let page = Page {
+            offset: Mutex::new(2244.0),
+            target: 1789.0,
+            undone: vec![1],
+            taken: 10.0,
+            insets: (60.0, 300.0),
+            ..Page::default()
+        };
+        assert_eq!(press_snapping(Some(187.0), page).0, Some(186.0));
+    }
+
+    #[test]
+    fn a_view_no_drag_shows_between_two_stops_fails_the_press_soon() {
+        // One stop leaves it below and the next one above; no drag reaches
+        // half the way to the next one.
+        for (stops, drags) in [(620.0, 2), (900.0, 3)] {
+            let page = Page {
+                target: 570.0,
+                ..Page::default()
+            };
+            assert_eq!(press_snapping(Some(stops), page), (None, drags), "{stops}");
+        }
+    }
+
+    #[test]
+    fn only_a_page_that_does_not_know_about_snap_points_has_none() {
+        // As an older runtime answers: its protocol has no such question.
+        let older = |question: &'static str| {
+            RemoteScene::new(move |step| {
+                let step = serde_json::to_string(&step).unwrap();
+                assert!(step.contains(question));
+                let error = serde_json::from_str::<TestStep>(&step.replace(question, "newer"));
+                let error = error.unwrap_err().to_string().replace("newer", question);
+                Err(format!("not a step: {error}"))
+            })
+        };
+        assert_eq!(older("scroll_snaps").scroll_snaps(2), Ok(false));
+        // Another question it does not know fails the step, and so does what
+        // else goes wrong with this one.
+        assert!(older("drag_takers").drag_takers(2).is_err());
+        let gone = RemoteScene::new(|_| Err("the page is gone".into()));
+        assert_eq!(gone.scroll_snaps(2), Err("the page is gone".into()));
+        let odd = RemoteScene::new(|_| Ok(serde_json::json!("yes")));
+        assert!(odd.scroll_snaps(2).is_err());
     }
 
     #[test]

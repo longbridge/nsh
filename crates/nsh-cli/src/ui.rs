@@ -19,6 +19,7 @@
 //! mount items, the signing commands' lines).
 
 use std::{
+    borrow::Cow,
     fmt::Display,
     io::{BufRead as _, BufReader, IsTerminal as _, Write as _},
     path::Path,
@@ -331,6 +332,21 @@ pub(crate) fn path(path: &Path) -> String {
     }
 }
 
+/// `path` as one word of a command line a message suggests: quoted when a
+/// shell would split or expand it, in double quotes on Windows, which its
+/// command prompt and PowerShell both read.
+pub(crate) fn word(path: &str) -> Cow<'_, str> {
+    let plain =
+        |c: char| c.is_alphanumeric() || "._-/".contains(c) || cfg!(windows) && "\\:".contains(c);
+    if path.chars().all(plain) {
+        path.into()
+    } else if cfg!(windows) {
+        format!("\"{path}\"").into()
+    } else {
+        crate::run::shell_quote(path).into()
+    }
+}
+
 /// A size: `500 B`, `3.2 KB`, `1.4 MB`.
 pub(crate) fn bytes(n: usize) -> String {
     const K: f64 = 1024.0;
@@ -581,12 +597,16 @@ pub(crate) fn done(message: impl Display) {
 }
 
 /// `message` with its first letter capitalized, as a line starts
-/// ("downloading nsh" → "Downloading nsh"); a line starting with a path,
-/// a code span or a number stays as it is.
+/// ("downloading nsh" → "Downloading nsh"); a line starting with a path or an
+/// app's id (a first word with a `.` or `/`), a code span or a number stays
+/// as it is.
 fn sentence(message: &str) -> String {
+    let word = message.split(' ').next().unwrap_or_default();
     let mut chars = message.chars();
     match chars.next() {
-        Some(first) if first.is_lowercase() => first.to_uppercase().chain(chars).collect(),
+        Some(first) if first.is_lowercase() && !word.contains(['.', '/']) => {
+            first.to_uppercase().chain(chars).collect()
+        }
         _ => message.to_owned(),
     }
 }
@@ -1124,6 +1144,13 @@ mod sentence_tests {
         );
         assert_eq!(super::sentence("Built app"), "Built app");
         assert_eq!(super::sentence("`nsh` added"), "`nsh` added");
+        for line in [
+            "cart.test.tsx › adds",
+            "native/src/lib.rs › adds",
+            "com.example.app 1.0 is on Flathub",
+        ] {
+            assert_eq!(super::sentence(line), line);
+        }
         assert_eq!(super::sentence(""), "");
     }
 }

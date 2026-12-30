@@ -21,13 +21,14 @@ use windows::{
 };
 
 use super::{
-    Target, Var, bounds_to_uia_rect, dialog_input_provider, none, not_available, not_supported,
-    simple, surface_of, target,
+    Target, Var, dialog_input_provider, none, not_available, not_supported, simple, surface_of,
+    target,
 };
 use crate::text_input::{AccessibleText, AccessibleUtf16};
 
 mod geometry;
 mod lines;
+mod search;
 
 /// What backs a UIA Text pattern: a mounted `Input` view or an active drawn
 /// alert dialog's text field.
@@ -219,25 +220,22 @@ impl ITextProvider_Impl for Text_Impl {
 
     fn GetVisibleRanges(&self) -> Result<*mut SAFEARRAY> {
         let r = resolve(self.key, self.source)?;
-        match &r {
-            Resolved::View(t) => {
-                // The keyboard sink's own text does not represent the editor's rows.
-                if crate::access::is_editor_sink(&t.view.state()) {
-                    return ranges(&[self.DocumentRange()?]);
-                }
-                let (w, _) = content(&r);
-                let visible = geometry::visible(t, &w);
-                if visible.is_empty() {
-                    return ranges(&[range(self.key, self.source, 0, 0)]);
-                }
-                let providers: Vec<_> = visible
-                    .into_iter()
-                    .map(|span| range(self.key, self.source, span.start, span.end))
-                    .collect();
-                ranges(&providers)
-            }
-            Resolved::Dialog(_, _) => ranges(&[self.DocumentRange()?]),
+        // The keyboard sink's own text does not represent the editor's rows.
+        if let Resolved::View(t) = &r
+            && crate::access::is_editor_sink(&t.view.state())
+        {
+            return ranges(&[self.DocumentRange()?]);
         }
+        let (w, _) = content(&r);
+        let visible = geometry::visible(&r, &w);
+        if visible.is_empty() {
+            return ranges(&[range(self.key, self.source, 0, 0)]);
+        }
+        let providers: Vec<_> = visible
+            .into_iter()
+            .map(|span| range(self.key, self.source, span.start, span.end))
+            .collect();
+        ranges(&providers)
     }
 
     fn RangeFromChild(&self, _child: Ref<IRawElementProviderSimple>) -> Result<ITextRangeProvider> {
@@ -250,10 +248,7 @@ impl ITextProvider_Impl for Text_Impl {
         }
         let r = resolve(self.key, self.source)?;
         let (w, (caret, _)) = content(&r);
-        let at = match &r {
-            Resolved::View(t) => geometry::at_point(t, &w, point).unwrap_or(caret),
-            Resolved::Dialog(_, _) => caret,
-        };
+        let at = geometry::at_point(&r, &w, point).unwrap_or(caret);
         Ok(range(self.key, self.source, at, at))
     }
 
@@ -381,41 +376,12 @@ impl ITextRangeProvider_Impl for Range_Impl {
     ) -> Result<ITextRangeProvider> {
         let (_, w) = self.text()?;
         let (s, e) = (self.start.get() as usize, self.end.get() as usize);
-        let raw_needle: &[u16] = text;
-        if raw_needle.is_empty() || raw_needle.len() > e.saturating_sub(s) {
-            return none();
-        }
-        let fold = |c: u16| {
-            char::from_u32(c.into())
-                .map(|c| c.to_lowercase().next().unwrap_or(c) as u32 as u16)
-                .unwrap_or(c)
-        };
-        let found = if ignore_case.as_bool() {
-            let hay: Vec<u16> = w[s..e].iter().copied().map(fold).collect();
-            let needle: Vec<u16> = raw_needle.iter().copied().map(fold).collect();
-            let mut at =
-                (0..=hay.len() - needle.len()).filter(|&i| hay[i..i + needle.len()] == needle[..]);
-            if backward.as_bool() {
-                at.next_back()
-            } else {
-                at.next()
-            }
-        } else {
-            let hay = &w[s..e];
-            let mut at = (0..=hay.len() - raw_needle.len())
-                .filter(|&i| hay[i..i + raw_needle.len()] == *raw_needle);
-            if backward.as_bool() {
-                at.next_back()
-            } else {
-                at.next()
-            }
-        };
-        match found {
-            Some(i) => Ok(range(
+        match search::find(&w[s..e], text, backward.as_bool(), ignore_case.as_bool()) {
+            Some(found) => Ok(range(
                 self.key,
                 self.source,
-                (s + i) as u32,
-                (s + i + raw_needle.len()) as u32,
+                (s + found.start) as u32,
+                (s + found.end) as u32,
             )),
             None => none(),
         }
@@ -440,18 +406,7 @@ impl ITextRangeProvider_Impl for Range_Impl {
 
     fn GetBoundingRectangles(&self) -> Result<*mut SAFEARRAY> {
         let (r, w) = self.text()?;
-        let values = match &r {
-            Resolved::View(t) => geometry::rectangles(t, &w, self.start.get()..self.end.get()),
-            Resolved::Dialog(surface, d) => d
-                .input
-                .as_ref()
-                .and_then(|i| i.rect)
-                .map(|rect| {
-                    let uia = bounds_to_uia_rect(surface, d.window, rect);
-                    vec![uia.left, uia.top, uia.width, uia.height]
-                })
-                .unwrap_or_default(),
-        };
+        let values = geometry::rectangles(&r, &w, self.start.get()..self.end.get());
         array(VT_R8, values.len(), |array| {
             for (i, value) in values.iter().enumerate() {
                 // SAFETY: one f64 per VT_R8 element, copied by SafeArrayPutElement.
@@ -593,9 +548,7 @@ impl ITextRangeProvider_Impl for Range_Impl {
 
     fn ScrollIntoView(&self, top: BOOL) -> Result<()> {
         let (r, w) = self.text()?;
-        if let Resolved::View(t) = &r {
-            geometry::scroll_into_view(t, &w, self.start.get()..self.end.get(), top.as_bool());
-        }
+        geometry::scroll_into_view(&r, &w, self.start.get()..self.end.get(), top.as_bool());
         Ok(())
     }
 
@@ -699,6 +652,61 @@ mod tests {
         }
         crate::text_input::value(&surface.view(id).unwrap(), text, 0);
         (surface, id)
+    }
+
+    #[test]
+    fn find_text_matches_unicode_and_returns_original_utf16_ranges() {
+        let text = "😀 ΟΣ 𐐀ab  ος  𐐨AB";
+        let (surface, id) = mounted_input(text);
+        let span = |s, e| range(surface.key(), Source::View(id), s, e);
+        let document = span(0, w(text).len() as u32);
+        // SAFETY: all ranges belong to this mounted field on the calling thread.
+        unsafe {
+            for (query, first, last) in [("ος", 3, 12), ("𐐨ab", 6, 16)] {
+                for (backward, start) in [(false, first), (true, last)] {
+                    let end = start + w(query).len() as u32;
+                    let found = document
+                        .FindText(&BSTR::from(query), backward, true)
+                        .unwrap();
+                    assert!(found.Compare(&span(start, end)).unwrap().as_bool());
+                    assert_eq!(
+                        &found.GetText(-1).unwrap()[..],
+                        &w(text)[start as usize..end as usize]
+                    );
+                }
+            }
+            let exact = document.FindText(&BSTR::from("ος"), false, false).unwrap();
+            assert!(exact.Compare(&span(12, 14)).unwrap().as_bool());
+            assert_eq!(document.GetText(-1).unwrap().to_string(), text);
+        }
+    }
+
+    #[test]
+    fn find_text_respects_subranges_overlaps_and_edits() {
+        let (surface, id) = mounted_input("XaaAaX");
+        let span = |s, e| range(surface.key(), Source::View(id), s, e);
+        let saved = span(1, 5);
+        // SAFETY: the field stays mounted across the edit.
+        unsafe {
+            let query = BSTR::from("aaa");
+            for (backward, start) in [(false, 1), (true, 2)] {
+                let found = saved.FindText(&query, backward, true).unwrap();
+                assert!(found.Compare(&span(start, start + 3)).unwrap().as_bool());
+            }
+            for query in ["", "x", "aaaaa"] {
+                assert!(saved.FindText(&BSTR::from(query), false, true).is_err());
+            }
+            crate::text_input::value(&surface.view(id).unwrap(), "X𐐀", 0);
+            let found = saved.FindText(&BSTR::from("𐐨"), true, true).unwrap();
+            assert!(found.Compare(&span(1, 3)).unwrap().as_bool());
+            for unit in [0xd801, 0xdc00] {
+                assert!(
+                    saved
+                        .FindText(&BSTR::from_wide(&[unit]), false, true)
+                        .is_err()
+                );
+            }
+        }
     }
 
     #[test]

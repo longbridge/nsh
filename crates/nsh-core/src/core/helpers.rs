@@ -598,6 +598,7 @@ pub(super) fn shown_by(item: &MountItem) -> Shown {
                 | C::SendInput { .. }
                 | C::SetJsResponder { .. }
                 | C::ClearJsResponder
+                | C::EndPresses
                 | C::Announce { .. }
                 | C::ImageInfo { .. }
                 | C::AccessibilityFocus
@@ -640,6 +641,16 @@ pub(super) struct TextAttachments<'a> {
     /// How those not met yet stand in their line, in the order they are met
     /// ([`Core::attachments_of`]).
     pub(super) in_line: std::slice::Iter<'a, InLine>,
+}
+
+/// What laying out an attachment ([`Core::layout_attachment`]) found.
+pub(super) struct LaidOut {
+    /// There are percentages of the text's width, of its own or of the view
+    /// it shows: it can then keep its size in another width and still move
+    /// its content, as with a padding that is one.
+    pub(super) shares: bool,
+    /// The margins its style sets are others than its last layout had.
+    pub(super) margins_changed: bool,
 }
 
 /// How an attachment stands in its line ([`Core::attachments_in_line`]).

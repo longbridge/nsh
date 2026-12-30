@@ -296,7 +296,7 @@ Android 默认由系统决定屏幕方向。需要固定或限制整个应用的
 
 在宽度至少 600 dp 的屏幕上，Android 16 会对目标 API 36（默认值）的应用忽略它，平板或展开的折叠屏会以任意方向显示应用：页面要按两种方向布局。
 
-不写该键时不会生成此属性，保持 Android 默认行为。`nsh run --target android` 也会对开发宿主应用相同的设置。页面级的 [`supportedOrientations`](../elements/nav-stack.md#navpage-属性) 在页面显示期间仍会临时覆盖它，页面退出后恢复为应用声明的方向。
+不写该键时不会生成此属性，保持 Android 默认行为。`nsh run --target android` 也会对开发宿主应用相同的设置。页面级的 [`supportedOrientations`](../elements/nav-stack.md#navpage-属性) 在页面显示期间仍会临时覆盖它，页面退出后恢复为应用声明的方向；应用运行时也可以用 [`setSupportedOrientations`](../modules/nsh-mobile.md#setsupportedorientations) 覆盖它。
 
 ### 明文 HTTP
 
@@ -1219,7 +1219,7 @@ NSH 在 iOS 上不读取用户默认设置（温度单位取自区域设置）�
 在 `nsh.json` 中（`"icon": "icon.png"`）或通过 `--icon` 提供一张正方形 PNG（最好是 1024×1024）或 SVG。
 打包时，NSH 保持 SVG 的宽高比，将它居中绘制到 1024×1024 的 PNG 上，再生成各平台的图标资源：
 
-- **iOS：** 由 Xcode 的 `actool` 编译进应用的资源目录（`Assets.car`），iOS 所需的各种尺寸都由它生成。
+- **iOS：** 由 Xcode 的 `actool` 编译进应用的资源目录（`Assets.car`），iOS 所需的各种尺寸都由它生成。App Store Connect 要求图标完全不透明且不含 Alpha 通道（ITMS-90717）：面向真机的 `nsh package --target ios` 打包会自动剥离全不透明 PNG/SVG 中未使用的 Alpha 通道（保留色彩空间 chunk），并在图标包含透明像素时直接报错；模拟器打包（`--target ios-simulator`）以及 TSX/Rust 应用的 `nsh run --target ios` 不受限制，继续按原样编译 `ios/Assets.xcassets`。
 - **Android：** 缩放到 192×192，用作启动器图标（`mipmap-xxxhdpi`）；也可以用自适应图标，见下文。
 - **macOS：** 由 `sips` 转换为 `AppIcon.icns`。`nsh run --target macos` 和 `nsh test --target macos` 会在程序坞和应用切换器里显示这张 PNG。
 - **Linux：** 复制为 `<id>.png`，`.desktop` 文件以它作为 `Icon`。

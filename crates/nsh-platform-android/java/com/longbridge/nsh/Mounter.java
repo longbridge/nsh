@@ -15,7 +15,6 @@ import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.animation.AccelerateDecelerateInterpolator;
 import android.view.animation.AccelerateInterpolator;
-import android.view.animation.AnimationUtils;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.LinearInterpolator;
 import android.view.animation.PathInterpolator;
@@ -1138,40 +1137,37 @@ final class Mounter {
 
     // --- The keyboard's motion --------------------------------------------------
 
-    /** How the software keyboard last moved: what curve 5 follows (`LayoutCurve::Keyboard`). */
-    private TimeInterpolator keyboardInterpolator = new AccelerateDecelerateInterpolator();
-    private long keyboardDuration = 250;
-    /** When it started to move ({@link AnimationUtils#currentAnimationTimeMillis}). */
-    private long keyboardStart = Long.MIN_VALUE;
+    /** What curve 5 follows (`LayoutCurve::Keyboard`). */
+    final KeyboardMotion keyboardMotion = new KeyboardMotion();
+    /** The app's view while {@link #keyboardMotion} is told to it, and the height its insets had since, 0 as it goes. */
+    View keyboardMotionIn;
+    int keyboardComing;
+    /** Whether {@link #keyboardHeight} kept to that height: the insets count again once the motion ended. */
+    boolean keyboardDoubted;
 
-    /** The keyboard starts to move, along {@code interpolator} for {@code duration} ms. */
-    void keyboardMotion(TimeInterpolator interpolator, long duration) {
-        keyboardInterpolator = interpolator != null ? interpolator : new AccelerateDecelerateInterpolator();
-        keyboardDuration = duration;
-        keyboardStart = AnimationUtils.currentAnimationTimeMillis();
+    /** The motion that {@code in} was told of ended, or nothing tells it of the end: it leaves its window. */
+    void keyboardMotionEnds(View in) {
+        if (in != keyboardMotionIn) return;
+        keyboardMotionIn = null;
+        keyboardMotion.end();
+        if (!keyboardDoubted) return;
+        keyboardDoubted = false;
+        in.requestApplyInsets();
     }
 
     /** What moves {@code from} to {@code to} on {@code t}'s curve, from rest. */
     private AnimatorTween tween(Transition t, float[] from, float[] to) {
         Spring spring = t.spring();
-        TimeInterpolator curve = spring != null ? null : t.curve == 5 ? keyboardInterpolator : t.interpolator();
+        TimeInterpolator curve = spring != null ? null : t.curve != 5 ? t.interpolator()
+                // After a delay it is no longer where the keyboard is: it goes by the time.
+                : t.delay > 0 ? keyboardMotion.curve.timed : keyboardMotion.curve;
         return new AnimatorTween(curve, spring, from, to, null, null);
     }
 
-    /**
-     * Starts {@code a}; on the keyboard's curve, as if it had started when
-     * the keyboard did, so that it keeps pace with the keyboard however late
-     * the batch came (the engine thread answers the insets a frame or more
-     * after the system dispatched them).
-     */
+    /** Starts {@code a}; on the keyboard's curve, along with the keyboard. */
     private void start(ValueAnimator a, Transition t) {
         a.start();
-        if (t.curve == 5) keyboardAligned(a);
-    }
-
-    private void keyboardAligned(ValueAnimator a) {
-        long elapsed = AnimationUtils.currentAnimationTimeMillis() - keyboardStart - a.getStartDelay();
-        if (elapsed > 0 && elapsed < a.getDuration()) a.setCurrentPlayTime(elapsed);
+        if (t.curve == 5) keyboardMotion.follow(a);
     }
 
     private static Transition transition(ByteBuffer b) {
@@ -4368,7 +4364,7 @@ final class Mounter {
     }
 
     /** Whether {@code inner} is {@code outer} or inside it. */
-    private static boolean within(View inner, View outer) {
+    static boolean within(View inner, View outer) {
         for (Object at = inner; at instanceof View; at = ((View) at).getParent()) {
             if (at == outer) return true;
         }
@@ -4564,6 +4560,11 @@ final class Mounter {
                 break;
             }
             case 15: clearJsResponder(); break;
+            case 77:
+                if (v == null) break;
+                endPresses(v);
+                for (TouchTracker t : touchTrackers) t.endFeedback(v);
+                break;
             case 16: {
                 int start = b.getInt(), end = b.getInt();
                 if (v instanceof InputBox && !staleValues.contains(id)) ((InputBox) v).select(start, end);
@@ -4678,13 +4679,14 @@ final class Mounter {
             case 28: {
                 int request = b.getInt();
                 String path = (String) objects[b.getInt()];
-                boolean opened = SystemUi.openPath(context, path);
-                if (opened) {
-                    eventMap(1, Native.FILE_REQUEST, new String[] {"id"}, new Object[] {(double) request});
-                } else {
-                    eventMap(1, Native.FILE_REQUEST, new String[] {"id", "error"},
-                            new Object[] {(double) request, "no app opened the file"});
-                }
+                SystemUi.openPath(context, path, opened -> {
+                    if (opened) {
+                        eventMap(1, Native.FILE_REQUEST, new String[] {"id"}, new Object[] {(double) request});
+                    } else {
+                        eventMap(1, Native.FILE_REQUEST, new String[] {"id", "error"},
+                                new Object[] {(double) request, "no app opened the file"});
+                    }
+                });
                 break;
             }
             case 30: {
@@ -4939,6 +4941,16 @@ final class Mounter {
     /** How far the keyboard reaches up the window of {@code in}, for the layout, by {@code insets}. */
     int keyboardHeight(View in, android.view.WindowInsets insets) {
         int reported = SafeInsets.keyboard(in, insets);
+        // The system may take the height of a keyboard back that is still on its way up, just before it starts that
+        // motion over: the layout would turn around halfway, and be there when the keyboard starts from below again.
+        if (in == keyboardMotionIn && keyboardMotion.moving()) {
+            if (reported > 0) {
+                keyboardComing = reported;
+            } else if (keyboardComing > 0) {
+                keyboardDoubted = true;
+                reported = keyboardComing;
+            }
+        }
         return keyboardDrag == null ? reported : keyboardDrag.layoutHeight(in, reported);
     }
 
@@ -5061,13 +5073,13 @@ final class Mounter {
         if (scroll != null) {
             // With the keyboard: along its curve, from when it started.
             ValueAnimator a = ValueAnimator.ofFloat(0, 1);
-            a.setDuration(keyboardDuration);
-            a.setInterpolator(keyboardInterpolator);
+            a.setDuration(keyboardMotion.duration);
+            a.setInterpolator(keyboardMotion.curve);
             // Where the layout puts the scroll view: it may still be
             // moving there with the keyboard.
             if (scroll.reveal(focused, margin, laidOutHeight(scroll) - scroll.getHeight(), a)) {
                 a.start();
-                keyboardAligned(a);
+                keyboardMotion.follow(a);
             }
         } else {
             Rect r = new Rect(0, -margin, focused.getWidth(), focused.getHeight() + margin);
@@ -6116,6 +6128,21 @@ final class Mounter {
     /** Scroll views an activated pan gate blocks. */
     private final java.util.ArrayList<ScrollBox> gatedScrolls = new java.util.ArrayList<>();
     private View activeGate;
+
+    /**
+     * A responder took the touches on {@code v} as they moved ({@code EndPresses}): the presses on it and inside it
+     * end without a press, as on the desktops.
+     */
+    private static void endPresses(View v) {
+        Pressable press = v instanceof TextBox ? ((TextBox) v).press
+                : v instanceof ImageBox ? ((ImageBox) v).press
+                : v instanceof InputBox ? ((InputBox) v).press : null;
+        if (press != null) press.cancel();
+        if (v instanceof Box) ((Box) v).cancelPress();
+        if (!(v instanceof ViewGroup)) return;
+        ViewGroup g = (ViewGroup) v;
+        for (int i = g.getChildCount() - 1; i >= 0; i--) endPresses(g.getChildAt(i));
+    }
 
     private void clearJsResponder() {
         for (ScrollBox s : blockedScrolls) s.jsBlocked = false;

@@ -12,7 +12,7 @@ mod fetch;
 mod fixtures;
 mod gesture;
 mod handles;
-mod keymap;
+pub(crate) mod keymap;
 mod modules;
 mod protocol;
 mod reactive;
@@ -156,6 +156,7 @@ impl Runtime {
             600..=606 => canvas::call(&self.bindings, op, args),
             500..=507 => self.animation.call(&self.bindings, op, args),
             450..=451 => keymap::call(&self.bindings, op, args),
+            452..=456 => keymap::call_actions(&self.bindings, op, args),
             310..=312 => self.rows.call(op, args),
             300..=309 => self.dom.call(op, args),
             100..=115 => self.reactive.call(op, args),
@@ -525,6 +526,7 @@ pub(crate) extern "C" fn nsh_browser_initialize() {
     {
         crate::nsh_feature_audio();
         crate::nsh_feature_media_session();
+        crate::nsh_feature_keymap();
         REACTIVE.with(|slot| {
             slot.borrow()
                 .as_ref()

@@ -929,8 +929,9 @@ pub(super) enum Part {
     Fill(&'static str),
     /// Where this view places what fills its slot (no node of its own).
     Filled(&'static str),
-    /// The tooltip this view gives a nested component's root (no node of
-    /// its own: its child is the element, which that root's node shows).
+    /// The tooltip this view gives a nested component's root or a slot's
+    /// element (no node of its own: its child is the element, which that
+    /// root's node, or the slot's target, shows).
     Tooltip,
 }
 
@@ -1169,6 +1170,13 @@ fn is_plain(el: &ElNode) -> bool {
         && el.responder.is_none()
         && el.children.is_empty()
         && el.text.is_none()
+}
+
+/// The `tooltip` prop that shows a given tooltip's element
+/// ([`Part::Tooltip`]).
+fn given_tooltip_prop(tooltip: &Expanded) -> Option<Prop> {
+    let e = tooltip.children.first().filter(|e| e.id != 0)?;
+    Some(Prop::Tooltip(crate::overlay::TooltipContent::Node(e.id)))
 }
 
 /// What a component's task waits for from the animation graph.
@@ -1586,8 +1594,13 @@ pub(super) struct Components {
     /// must not take it away (as `Fill::placement_version` for fills).
     pub(super) slot_placements: FxHashMap<NodeId, u32>,
     pub(super) slot_placement_generation: u32,
-    /// The app's elements a slot's props go to -> their slot node.
-    pub(super) adopted: FxHashMap<NodeId, NodeId>,
+    /// The slot nodes whose props wait for the next commit
+    /// ([`Core::settle_slots`]), and whether one runs: nothing waits then.
+    pub(super) slots_waiting: Vec<NodeId>,
+    pub(super) committing: bool,
+    /// The app's elements slots' props go to -> the slot nodes, and what
+    /// they combine with.
+    pub(super) adopted: FxHashMap<NodeId, super::slots::Adopted>,
     /// The nodes views wrap a slot's fill in (the place gives it more than
     /// itself): slot nodes as JS's are, their props going to the fill's one
     /// element ([`Core::reconcile_wrapper`]).
@@ -1892,6 +1905,8 @@ impl Default for Components {
             slot_names: FxHashMap::default(),
             slot_hosts: FxHashMap::default(),
             slot_targets: FxHashMap::default(),
+            slots_waiting: Vec::new(),
+            committing: false,
             slot_placements: FxHashMap::default(),
             slot_placement_generation: 0,
             adopted: FxHashMap::default(),
@@ -2887,17 +2902,26 @@ impl<M: TextEngine> Core<M> {
 
     /// Ops from JS on a component's host take its place; others pass
     /// (`Some`).
-    pub(super) fn intercept(&mut self, op: Op) -> Result<Option<Op>, ApplyError> {
+    pub(super) fn intercept(&mut self, mut op: Op) -> Result<Option<Op>, ApplyError> {
         // The app's elements that take a slot's props: their props combine
         // with the component's ([`super::slots`]).
         // A component's host among them takes them from its view: JS's
         // ops on it are its component's.
-        if !self.components.adopted.is_empty()
-            && let Op::SetProp { id, .. } | Op::Listen { id, .. } | Op::Release { id } = &op
-            && self.components.adopted.contains_key(id)
-            && !self.is_host(*id)
-        {
-            return Ok(self.js_slot_op(op));
+        if !self.components.adopted.is_empty() {
+            match &mut op {
+                Op::SetProp { id, .. } | Op::Release { id }
+                    if self.components.adopted.contains_key(id) && !self.is_host(*id) =>
+                {
+                    return Ok(self.js_slot_op(op));
+                }
+                Op::Listen { id, event, enabled } => {
+                    if let Some(any) = self.js_listens_beside_slots(*id, *event, *enabled) {
+                        *enabled = any;
+                        return Ok(Some(op));
+                    }
+                }
+                _ => {}
+            }
         }
         match op {
             // The app's style on a host goes after the root's own.
@@ -2963,8 +2987,12 @@ impl<M: TextEngine> Core<M> {
             Op::Remove { parent, child }
                 if self.is_host(parent) && self.components.slot_names.contains_key(&child) =>
             {
-                self.unslot(child);
+                let outer = self.outer_holder(child);
+                if !self.is_passed_to(parent, child) {
+                    self.unslot(child);
+                }
                 self.detach_id(child);
+                self.left_holder(outer);
                 Ok(None)
             }
             // A component's list gets a cell: the component wraps its rows.
@@ -2992,7 +3020,7 @@ impl<M: TextEngine> Core<M> {
                 }
                 let empty = |core: &Self| {
                     core.key(parent)
-                        .map_or(true, |k| core.nodes[k as usize].children.is_empty())
+                        .map_or(true, |k| core.slot_content(k).next().is_none())
                 };
                 let before = empty(self);
                 self.apply_op(op)?;
@@ -3008,7 +3036,12 @@ impl<M: TextEngine> Core<M> {
                 Ok(None)
             }
             Op::Release { id } if self.components.slot_names.contains_key(&id) => {
+                let outer = self.outer_holder(id);
                 self.unslot(id);
+                if outer.is_some() {
+                    self.detach_id(id);
+                    self.left_holder(outer);
+                }
                 self.components.slot_names.remove(&id);
                 self.components.lists.remove(&id);
                 self.forget_list_count(id);
@@ -3433,6 +3466,10 @@ impl<M: TextEngine> Core<M> {
     /// Runs a call JS made into Rust, in order with the ops before it: its
     /// result settles promise `call` (in the events, in order with them).
     pub(super) fn run_rust(&mut self, op: RustOp) {
+        // It may use the ref of a slot's element.
+        if !self.components.slots_waiting.is_empty() {
+            self.settle_slots();
+        }
         let posts = self.components.posts.clone();
         posts.in_op(|| self.run_rust_op(op));
     }
@@ -3585,6 +3622,14 @@ impl<M: TextEngine> Core<M> {
             }
             self.components.record_released_node(host, id);
             self.components.mark(host);
+        }
+    }
+
+    /// A slot's node left `outer`, the holder of the slot it was passed on
+    /// to, if it was in one: that slot's props follow what is left.
+    fn left_holder(&mut self, outer: Option<NodeId>) {
+        if let Some(outer) = outer {
+            self.retarget_slot(outer, None);
         }
     }
 
@@ -4129,9 +4174,11 @@ impl<M: TextEngine> Core<M> {
             self.detach_id(child);
         }
         for &(_, node) in &inst.slots {
+            let outer = self.outer_holder(node);
             self.components.slot_placements.remove(&node);
             self.drop_slot_target(node);
             self.detach_id(node);
+            self.left_holder(outer);
         }
         self.spare_left_children(host, inst);
         self.release_regions(std::mem::take(&mut inst.regions), false);
@@ -4496,7 +4543,7 @@ impl<M: TextEngine> Core<M> {
                             *s == name
                                 && self
                                     .key(*node)
-                                    .is_ok_and(|k| !self.nodes[k as usize].children.is_empty())
+                                    .is_ok_and(|k| self.slot_content(k).next().is_some())
                         }) || inst
                             .fills
                             .iter()
@@ -6141,7 +6188,10 @@ impl<M: TextEngine> Core<M> {
                 el.kind = ElKind::Plain;
                 let mut filled = ElNode::new(Tag::View);
                 filled.kind = ElKind::Filled(name);
+                // Then the tooltip the view gives it, if any.
+                let tooltip = el.children.pop_if(|c| matches!(c.kind, ElKind::Tooltip));
                 el.children = vec![filled];
+                el.children.extend(tooltip);
                 el.key.get_or_insert_with(|| format!("slot:{name}").into());
                 wrapper = true;
             }
@@ -6528,6 +6578,9 @@ impl<M: TextEngine> Core<M> {
     /// component's children with no native removal (deleting a view
     /// detaches it, as a plain element's does).
     pub(super) fn forget_nested(&mut self, nested: NodeId, child: NodeId) {
+        if self.is_passed_to(nested, child) {
+            return;
+        }
         if self.components.slot_names.remove(&child).is_some() {
             self.unslot(child);
             return;
@@ -6550,6 +6603,14 @@ impl<M: TextEngine> Core<M> {
         {
             self.forget_nested(deeper, child);
         }
+    }
+
+    /// Whether slot node `child` is another component's than `nested`'s, whose
+    /// view passes it on to it. Emptied, it leaves that one's view and stays
+    /// a slot of its own component, which hears when the app fills it again.
+    fn is_passed_to(&self, nested: NodeId, child: NodeId) -> bool {
+        let host = self.components.slot_hosts.get(&child);
+        host.is_some_and(|host| *host != nested)
     }
 
     /// The content `out` of the nested component hosted by `nested`, in
@@ -7130,13 +7191,24 @@ impl<M: TextEngine> Core<M> {
     /// ([`super::slots`]).
     fn reconcile_slot(
         &mut self,
-        prev: Option<Expanded>,
+        mut prev: Option<Expanded>,
         node: NodeId,
         mut el: ElNode,
         host: NodeId,
         inst: &mut Instance,
     ) -> Expanded {
         let bound = super::views::Bound::take(&mut el);
+        // The tooltip it gives: an element of this view, which the slot's
+        // target shows as it shows JS's.
+        let mut old_children = prev
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.children))
+            .unwrap_or_default();
+        let tooltip =
+            self.reconcile_given_tooltip(node, &mut old_children, &mut el.children, host, inst);
+        if let Some(prop) = tooltip.as_ref().and_then(given_tooltip_prop) {
+            crate::element::host::set_in(&mut el.attrs.props, prop);
+        }
         // What its bindings applied since it was placed is what the node
         // has (an `Expanded` keeps what was applied with it).
         let applied = inst.bound.remove(&node);
@@ -7174,7 +7246,7 @@ impl<M: TextEngine> Core<M> {
             list: None,
             part: Part::Slot,
             filled_placement: 0,
-            children: Vec::new(),
+            children: tooltip.into_iter().collect(),
         }
     }
 
@@ -7206,8 +7278,14 @@ impl<M: TextEngine> Core<M> {
         host: NodeId,
         inst: &mut Instance,
     ) -> Expanded {
+        // Its tooltip, last, is `reconcile_slot`'s, as a slot's is.
         let (id, old_children) = match &mut prev {
-            Some(p) => (p.id, std::mem::take(&mut p.children)),
+            Some(p) => {
+                let tooltip = p.children.pop_if(|e| e.part == Part::Tooltip);
+                let content = std::mem::take(&mut p.children);
+                p.children.extend(tooltip);
+                (p.id, content)
+            }
             None => {
                 let id = self.components.alloc();
                 let _ = self.apply_op(Op::Create { id, tag: el.tag });
@@ -7217,8 +7295,10 @@ impl<M: TextEngine> Core<M> {
         };
         self.components.fill_holders.insert(id);
         // The fill first: its one element is where the rest goes.
+        let tooltip = el.children.pop_if(|c| matches!(c.kind, ElKind::Tooltip));
         let children = std::mem::take(&mut el.children);
-        let children = self.reconcile_children(id, old_children, children, host, inst);
+        el.children.extend(tooltip);
+        let mut children = self.reconcile_children(id, old_children, children, host, inst);
         let (tag, key) = (el.tag, el.key.clone());
         let mut e = self.reconcile_slot(prev, id, el, host, inst);
         if let Ok(k) = self.key(id) {
@@ -7227,6 +7307,8 @@ impl<M: TextEngine> Core<M> {
         e.tag = tag;
         e.key = key;
         e.part = Part::Node;
+        // (Only its tooltip, if any.)
+        children.append(&mut e.children);
         e.children = children;
         e
     }
@@ -7369,11 +7451,7 @@ impl<M: TextEngine> Core<M> {
             let mut old_children = old_children;
             let tooltip =
                 self.reconcile_given_tooltip(id, &mut old_children, &mut el.children, host, inst);
-            let tooltip_prop = tooltip
-                .as_ref()
-                .and_then(|t| t.children.first())
-                .filter(|e| e.id != 0)
-                .map(|e| Prop::Tooltip(crate::overlay::TooltipContent::Node(e.id)));
+            let tooltip_prop = tooltip.as_ref().and_then(given_tooltip_prop);
             // The rest goes on its root, after the root's own.
             if self.is_host(id) {
                 let given = match nested_attrs {
@@ -7504,10 +7582,11 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The tooltip view `host` gives the root of the nested component on
-    /// `nested` ([`ElKind::Tooltip`], taken out of its element's `content`),
-    /// matched with the one it gave before (taken out of `old`, the
-    /// element's children as applied): its element is a node of this view,
-    /// out of the tree until the root's node shows it.
+    /// `nested`, or slot node `nested` it places ([`ElKind::Tooltip`],
+    /// taken out of its element's `content`), matched with the one it gave
+    /// before (taken out of `old`, the element's children as applied): its
+    /// element is a node of this view, out of the tree until the root's
+    /// node, or the slot's target, shows it.
     fn reconcile_given_tooltip(
         &mut self,
         nested: NodeId,
@@ -8240,9 +8319,15 @@ impl<M: TextEngine> Core<M> {
                     && self.components.slot_placements.get(&e.id).copied()
                         != Some(e.filled_placement);
                 if !stale {
+                    let outer = self.outer_holder(e.id);
                     self.components.slot_placements.remove(&e.id);
                     self.drop_slot_target(e.id);
                     self.leave_released(e.id, deleted);
+                    self.left_holder(outer);
+                }
+                // The tooltip it gave is this view's own element.
+                for c in e.children {
+                    self.release_expanded_in(c, deleted);
                 }
                 return;
             }
@@ -8432,11 +8517,13 @@ impl<M: TextEngine> Core<M> {
             }
         }
         for (_, node) in inst.slots {
+            let outer = self.outer_holder(node);
             self.components.slot_placements.remove(&node);
             self.drop_slot_target(node);
             self.components.slot_hosts.remove(&node);
             if !in_content(node) {
                 self.leave_released(node, deleted);
+                self.left_holder(outer);
             }
         }
         if let Some(root) = inst.root {
@@ -8834,9 +8921,14 @@ impl<M: TextEngine> Core<M> {
         }
         if self.is_host(id) {
             // The component whose view makes the host's node handles them,
-            // after the one whose slot's props it takes.
+            // after those whose slots' props it takes.
             let base = self.base_of(id);
-            if let Some(slot) = self.adopted_host(base) {
+            let (slot, passed_on) = self.slot_hearing(base);
+            let within = passed_on.then(|| self.slots_within(base));
+            if let Some(slot) = slot {
+                self.handle(slot, base, kind, payload);
+            }
+            for slot in within.into_iter().flatten() {
                 self.handle(slot, base, kind, payload);
             }
             let own = self.handle(base, base, kind, payload);
@@ -8858,19 +8950,23 @@ impl<M: TextEngine> Core<M> {
         // A slot's node: the component it is a slot of handles its events,
         // then whoever made it: the component whose view has it, or JS (the
         // app's list of an `Items` prop has the app's handlers). So does the
-        // app's element that takes the slot's props, then JS.
-        let slot_of = self
-            .components
-            .slot_hosts
-            .get(&id)
-            .copied()
-            .or_else(|| self.adopted_host(id));
+        // app's element that takes the slot's props (those of every slot it
+        // was passed through, the outermost first), then JS.
+        let (slot_of, passed_on) = match self.components.slot_hosts.get(&id) {
+            Some(&host) => (Some(host), false),
+            None => self.slot_hearing(id),
+        };
+        let within = passed_on.then(|| self.slots_within(id));
         let owner = self.components.owners.get(&id).copied();
         if let Some(host) = slot_of {
             self.handle(host, id, kind, payload);
         }
+        for &host in within.iter().flatten() {
+            self.handle(host, id, kind, payload);
+        }
         if let Some(host) = owner
             && Some(host) != slot_of
+            && !within.is_some_and(|within| within.contains(&host))
         {
             self.handle(host, id, kind, payload);
         }
@@ -8900,6 +8996,9 @@ impl<M: TextEngine> Core<M> {
         let Some(list) = self.nodes[key as usize].list.as_mut() else {
             return false;
         };
+        if kind == EventKind::ScrollEnd {
+            list.scroll_ended();
+        }
         if !list.watches_scroll_ownership() {
             return false;
         }
@@ -10074,6 +10173,7 @@ impl<M: TextEngine> Core<M> {
             Action::MediaSession(request) => self.media_session_action(request),
             Action::LoginItem(enabled, answer) => self.login_item_action(enabled, answer),
             Action::SnapToWindowMargin(margin) => self.set_snap_to_window_margin(margin),
+            Action::Orientations(bits) => self.app_orientations = bits,
             Action::ChooseMenuItem(item) => {
                 // As the platform's menu bar reports a choice: a view's
                 // handler runs here, JS's in JS.

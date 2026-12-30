@@ -55,6 +55,8 @@ NSH_TOOLTIP_PANEL_REUSE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test nat
 NSH_USER_PRESSES_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
 # An overlay opening leaves the keyboard focus where it is (tests/native/overlay_open_focus.rs):
 NSH_OVERLAY_OPEN_FOCUS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# Tab goes through the links in a text, whose texts stay layers (tests/native/link_tab_stops.rs):
+NSH_LINK_TAB_STOPS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Popup focus, nested state reports, shared host windows and loss before gain (needs an active desktop):
 NSH_POPUP_FOCUS_BLUR_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Settled LayoutAnimation, transform transition and AnimatedValue hover repick checks:
@@ -73,6 +75,8 @@ NSH_TRAY_OWNER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --
 NSH_TRAY_MENU_UPDATE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Inputs draw their text and placeholders in the inherited fontSmoothing (tests/native/input_smoothing.rs):
 NSH_INPUT_SMOOTHING_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# Compare NSH and TextKit draw times for the same paragraph in a multiline input.
+NSH_INPUT_SMOOTHING_CHECK_ONLY=1 NSH_INPUT_DRAW_BENCH=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Single-line fields override spelling on the shared field editor only for an explicit spellCheck or a password, restoring the AppKit state NSH saved at the first override once for an unset field (tests/native/input_spelling.rs):
 NSH_INPUT_SPELLING_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # What an app answers when the system or a script asks it to quit; shows no window (tests/native/quit_answer.rs):
@@ -87,6 +91,12 @@ The `initial_disabled` case reads `AXEnabled` as an accessibility client. Only t
 attribute from `false`. With the screen locked, a hit test and every entry of `AXWindows` can all return
 the application itself. The test then reports the unavailable client read and checks the button's label
 and disabled-to-enabled transition through AppKit.
+
+A unit test that uses AppKit's views (a detached surface has them) or pasteboards starts with
+`let _appkit = crate::test_appkit::lock();`. It takes its main thread marker from `crate::test_appkit::marker()` and
+its pasteboards from `crate::test_appkit::pasteboard()`. AppKit shares state between them that only the main thread
+may use, and libtest runs each test on a thread of its own, so these tests run one at a time. Making a view or taking
+a pasteboard without the lock panics.
 
 Features: `js` (default; JS apps; without it the crate only runs Rust apps and links no QuickJS) and `dev` (the dev
 server client, log forwarding, the error overlay: `dev.rs`). The runtime needs macOS 14 (`NSView`'s display links).
@@ -598,6 +608,10 @@ Single-line fields center the native font's line in the input's content box. The
 the same natural line height as the field editor, including when `text-base` supplies a larger `lineHeight` for
 layout. Multiline text views use the configured paragraph line height.
 
+Multiline inputs use TextKit's paragraph drawing by default. For long plain-text paragraphs, NSH can limit
+drawing to lines near the clip when there is a single caret, no selection or active composition, and both
+spell checking and autocorrection are off.
+
 Inputs draw their text, the text being edited and their placeholders in the inherited `fontSmoothing`, as `Text`
 does: under `antialiased`, without the font smoothing AppKit's text drawing otherwise applies. A masked input's dots
 keep AppKit's smoothing while it is edited: AppKit edits it with a secure field editor of its own.
@@ -793,6 +807,7 @@ those transforms in `bounds`. A view's bounds are its `NSView`'s frame in
 window coordinates, turned into points from the content's top left; a press is a mouse move, down and up posted to the
 application's queue (`synth.rs`), so it takes the path real ones take (and becomes `NSApp.currentEvent`).
 The exception is a press into a web view while the app is inactive (see below).
+The FPS panel lets the agent's presses through to the app. Manual clicks still toggle it.
 A scroll is a trackpad gesture (began, changed
 events 16 ms apart of at most 20 points, ended), handed to the window, and the root's `hitTest:` sees it as the
 current event (it keeps it from pages with `scrollable={false}`); typing posts key events through the application,
@@ -1121,6 +1136,26 @@ Nothing is set as views mount. At other times they keep AppKit's answer, by
 which Auto Layout places what a native component pins to them. Where AppKit
 moves the focus by itself (from a host's own control into an `AppView`), it
 still sorts by its own answer.
+
+The links in a text are stops as well (`links.rs`, `TextLink::focus_stop`),
+after the text itself and in text order. A link has no view: its text view is
+the first responder for it and knows which one it is (`NshView::focused_link`).
+The keys, the accessibility focus and what gives the focus back go by that. A
+text that is only a layer is not in AppKit's loop and cannot be a first
+responder. As Tab goes along the loop, it looks for links in the leaves of each
+view it comes to (`links::among_leaves`), in the order AppKit has for views at
+their places. The text whose link gets the focus stays a layer among its
+siblings, and its view, which draws nothing, goes into the hierarchy of the
+view it is drawn in for as long as it has the focus (`links::host`). So neither
+Tab nor a later batch costs more for the texts beside it. `links::host` also
+follows a text that a batch moves, or that becomes a view of its own. Only a
+table cell beside child views becomes a view as Tab comes to it
+(`links::settle`): its order with those is AppKit's, and the loop is read
+again. Tab moves within a text before it goes on along the loop: a view in the
+text comes after its links, as in the TUI. The ring is a layer in the one that
+shows the text (`links::sync_ring`), around the characters as high as their
+fonts, on every line the link is on, and inside the text's box where the text
+clips.
 
 A modal remembers the input or Tab stop that had the focus when it was
 presented (`ModalNav::focus_before`, held weakly) and gives it back when it
