@@ -1493,8 +1493,7 @@ define_class!(
         fn did_add_subview(&self, subview: &NSView) {
             let ivars = self.ivars();
             if ivars.is_live() {
-                note_added(&ivars.foreign, subview);
-                let weight = tracking_weight(subview);
+                let weight = note_added_weight(&ivars.foreign, subview);
                 if weight != 0 {
                     ivars.tracking.set(
                         ivars
@@ -1513,15 +1512,23 @@ define_class!(
         fn will_remove_subview(&self, subview: &NSView) {
             let ivars = self.ivars();
             if ivars.is_live() {
-                let weight = tracking_weight(subview);
-                if weight != 0 {
-                    ivars.tracking.set(
-                        ivars
-                            .tracking
-                            .get()
-                            .with_descendants_delta(-i64::from(weight)),
+                if ivars.tracking.get().descendants() != 0 {
+                    let weight = tracking_weight(subview);
+                    if weight != 0 {
+                        ivars.tracking.set(
+                            ivars
+                                .tracking
+                                .get()
+                                .with_descendants_delta(-i64::from(weight)),
+                        );
+                        propagate_tracking_delta(superview(self), -i64::from(weight));
+                    }
+                } else {
+                    debug_assert_eq!(
+                        tracking_weight(subview),
+                        0,
+                        "NshView removed a subview with nonzero tracking weight while descendants == 0"
                     );
-                    propagate_tracking_delta(superview(self), -i64::from(weight));
                 }
             }
             // SAFETY: NSView's own notification, on the main thread.
@@ -3317,8 +3324,7 @@ define_class!(
         // As [`ViewObj`]'s: what comes into its subviews.
         #[unsafe(method(didAddSubview:))]
         fn did_add_subview(&self, subview: &NSView) {
-            note_added(&self.ivars().foreign, subview);
-            let weight = tracking_weight(subview);
+            let weight = note_added_weight(&self.ivars().foreign, subview);
             if weight != 0 {
                 let cell = &self.ivars().tracking;
                 cell.set(cell.get().with_descendants_delta(i64::from(weight)));
@@ -3330,11 +3336,19 @@ define_class!(
 
         #[unsafe(method(willRemoveSubview:))]
         fn will_remove_subview(&self, subview: &NSView) {
-            let weight = tracking_weight(subview);
-            if weight != 0 {
-                let cell = &self.ivars().tracking;
-                cell.set(cell.get().with_descendants_delta(-i64::from(weight)));
-                propagate_tracking_delta(superview(self), -i64::from(weight));
+            let cell = &self.ivars().tracking;
+            if cell.get().descendants() != 0 {
+                let weight = tracking_weight(subview);
+                if weight != 0 {
+                    cell.set(cell.get().with_descendants_delta(-i64::from(weight)));
+                    propagate_tracking_delta(superview(self), -i64::from(weight));
+                }
+            } else {
+                debug_assert_eq!(
+                    tracking_weight(subview),
+                    0,
+                    "NshContainer removed a subview with nonzero tracking weight while descendants == 0"
+                );
             }
             // SAFETY: NSView's own notification, on the main thread.
             unsafe { msg_send![super(self), willRemoveSubview: subview] }
@@ -3549,11 +3563,25 @@ fn stays_ours(view: &NSView) -> bool {
 }
 
 /// AppKit added `subview` to a view of ours holding subviews whose
-/// tracking mark is `foreign` ([`first_foreign`]). Called for every add, so
-/// it only reads `subview`'s class: nothing reentrant.
-fn note_added(foreign: &Cell<bool>, subview: &NSView) {
-    if !stays_ours(subview) {
+/// tracking mark is `foreign` ([`first_foreign`]). Checks `subview`'s class
+/// once to update `foreign` (matching [`stays_ours`]) and return its
+/// [`tracking_weight`]: nothing reentrant.
+fn note_added_weight(foreign: &Cell<bool>, subview: &NSView) -> u32 {
+    if let Some(v) = subview.downcast_ref::<ViewObj>() {
+        if v.ivars().is_live() {
+            v.ivars().tracking.get().total()
+        } else {
+            0
+        }
+    } else if let Some(c) = subview.downcast_ref::<Container>() {
+        u32::from(c.ivars().glass_content).saturating_add(c.ivars().tracking.get().total())
+    } else {
         foreign.set(true);
+        if crate::scroll::is_overlay(subview) {
+            0
+        } else {
+            1
+        }
     }
 }
 
