@@ -748,9 +748,9 @@ fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::Grab => Cursor::Hand,
         C::Grabbing => Cursor::Move,
         C::NotAllowed => Cursor::NotAllowed,
-        // Nor zoom cursors: the hand says a press does something, where a
-        // crosshair would say to pick a point.
-        C::ZoomIn | C::ZoomOut => Cursor::Hand,
+        // Nor zoom cursors, on any platform: the arrow, as for the others
+        // GPUI has nothing like (`cursor_style`).
+        C::ZoomIn | C::ZoomOut => Cursor::Arrow,
         C::ColResize => Cursor::ResizeColumn,
         C::RowResize => Cursor::ResizeRow,
         C::EwResize => Cursor::ResizeEw,
@@ -4537,8 +4537,8 @@ mod tests {
         assert_eq!(css_cursor(C::NwseResize), Some(Cursor::ResizeNwse));
         assert_eq!(css_cursor(C::NeswResize), Some(Cursor::ResizeNesw));
         assert_eq!(css_cursor(C::VerticalText), Some(Cursor::VerticalText));
-        assert_eq!(css_cursor(C::ZoomIn), Some(Cursor::Hand));
-        assert_eq!(css_cursor(C::ZoomOut), Some(Cursor::Hand));
+        assert_eq!(css_cursor(C::ZoomIn), Some(Cursor::Arrow));
+        assert_eq!(css_cursor(C::ZoomOut), Some(Cursor::Arrow));
         // Dividers keep their barred cursors; edges get plain arrows (#4535).
         assert_eq!(css_cursor(C::ColResize), Some(Cursor::ResizeColumn));
         assert_eq!(css_cursor(C::RowResize), Some(Cursor::ResizeRow));
