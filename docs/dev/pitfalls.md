@@ -288,6 +288,10 @@ Things that were found the hard way. Read the section of the area you change bef
   has a `PressRecognizer` to report its pressed state, but yields the click to the nearest ancestor with press
   handlers. `handled_deeper` counts handlers and pressable text spans; a style-only recognizer ends as failed
   after reporting its state, so it does not compete with the ancestor's recognizer.
+- **iOS, a tap quicker than a scroll view's wait** (130 ms, `SCROLL_PRESS_DELAY`) reports its press down and up together
+  as the finger lifts, so its pressed look would be gone before a frame shows it. `PressRecognizer` keeps the look for the
+  rest of `TAP_FEEDBACK` (`release_states_after`, as macOS does for a trackpad's tap); the events are not held, and a
+  finger that left the view, scrolled or only hid the keyboard ends it at once (`tests/press_feedback`).
 
 - **UIFont and CTFont are toll-free bridged**: the text engine gets system fonts with `UIFont::systemFontOfSize_weight` and uses them as
   CTFonts (verified by rendering). CoreText attributes must use CT keys (colors are CGColors), not UIKit's NSForegroundColor.
@@ -938,6 +942,12 @@ Things that were found the hard way. Read the section of the area you change bef
   gallery's Styles page) walked the window 31 times a frame, 37 ms of a Pixel 10 Pro's RenderThread while scrolling
   and 808 ms in the first frame. A view that draws nothing but its blurred backdrop (`Backdrop.onlyBlurs`) is left
   out of the backdrops behind it, which then blur what lies behind the whole stack: about 3 ms a frame.
+  Blurred views that draw something of their own are recorded, so each one more doubled the walk again, and hwui
+  lists the images (cached shadows, icons) it meets at every visit: 24 of them took half a gigabyte as a page faded
+  in (#8715). With more than 17 in windows, `Backdrop.bound` counts the visits; past 16, and three more
+  for each it draws, a backdrop draws those behind it without their blur, except the one that covers most of it, from
+  pictures kept of them (`Backdrop.drawPlain`). A scroll view behind it keeps the blurs in it up to 1024 visits: only
+  a new picture of it every frame would leave them out, which takes the UI thread longer.
   A press ripple drawn into the picture first would start its press or release animation there, in software,
   where Android 12+ skips it, and then draw on the RenderThread with animations that never started: a view drawn
   before any backdrop showed no ripple (#4281). NSH's ripples (`Ripple`) draw nothing into a backdrop's picture,
@@ -1133,6 +1143,10 @@ Things that were found the hard way. Read the section of the area you change bef
   layouts of Gboard delete with `deleteSurroundingText`, and the input runs empty: with `setText`, the held Delete
   stopped at each 128 bytes and at the start of each textblock. Others send `KEYCODE_DEL`, which the engine takes, and
   the input still holds the text deleted: with `setText`, it stopped after one character.
+- **Android, handwriting gestures**: `Layout.getRangeForRect` (Android 14 and later) throws
+  `ArrayIndexOutOfBoundsException` for an area by the space that ends a right-to-left line after a left-to-right word.
+  `TextView` calls it for a stylus gesture (select, delete), inside the input method's call, so it would end the app:
+  `ClipEditText`'s input connection fails such a gesture instead (`tests/input-composition/run.py`).
 - **Android, multiline input `lineHeight`**: `EditText` does not take `lineHeight` on its own, and bare
   `setLineSpacing` / `setLineHeight` put all extra space below each line (no top half-leading, no space on the last
   line, and no shrinking below the font's height). Conversely, a single `LineHeightSpan` across the whole `Editable`
@@ -1197,6 +1211,16 @@ Things that were found the hard way. Read the section of the area you change bef
   seen on Android 16) moves it by hand, and its `WindowInsetsAnimation` reports `getDurationMillis()` as -1. `KeyboardAnimation` takes the
   keyboard's curve and duration from timed moves only: -1 kept as the duration makes `ValueAnimator.setDuration` throw
   when the next input is focused in a scroll view (`Mounter.revealFocused`).
+- **Android, what follows the keyboard is put where it is, frame by frame** (`KeyboardMotion`, Android 11+). The curve and
+  duration a `WindowInsetsAnimation` reports are not enough: `onPrepare` comes a frame or more before the keyboard moves,
+  its first frames may both show the start, and some systems move it differently from what they report (a vivo phone with
+  Android 17 says 285 ms and takes about 430). A dialog's window (`ModalHost`) has no `WindowInsetsAnimation.Callback`:
+  once a window has one, even an empty one, the system moves its keyboard on the main thread (19 to 51% more main thread
+  time per motion of a sheet's). So a sheet goes by the curve, and may be apart from its keyboard for a moment. A keyboard
+  shown again may move twice: the system reports its height as 0 halfway up, cancels the motion and starts it over.
+  `Mounter.keyboardHeight` keeps to the height until that motion ended, and what followed the first waits for the second. A
+  view that leaves its window hears no `onEnd`: `Mounter.keyboardMotionEnds` stands in for it. `tests/page-keyboard/run.py`
+  compares every frame on a device or emulator with a docked keyboard.
 - **Android, `keyboardDismissMode="interactive"`** (`KeyboardDrag.java`, Android 11+): `ScrollBox` takes the keyboard with
   `controlWindowInsetsAnimation` when the finger comes to its top edge, sets its height to the finger's on each move and
   finishes it on release. The system hands it over asynchronously, so the finger may have lifted before `onReady`, and takes

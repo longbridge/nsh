@@ -252,7 +252,15 @@ define_class!(
 
         #[unsafe(method(supportedInterfaceOrientations))]
         fn supported_interface_orientations(&self) -> UIInterfaceOrientationMask {
-            if let Some(mask) = crate::system::page_orientations() {
+            // UIKit's documentation says it raises an exception when the app
+            // declares none of the orientations returned (iOS 27.0 ignores
+            // them): such a setting changes nothing.
+            if let Some(mask) = crate::system::page_orientations()
+                && mask.intersects(
+                    UIApplication::sharedApplication(self.mtm())
+                        .supportedInterfaceOrientationsForWindow(None),
+                )
+            {
                 return mask;
             }
             // SAFETY: calling the superclass implementation.
@@ -376,8 +384,11 @@ fn connect(mtm: MainThreadMarker, scene: &UIWindowScene) {
     let Some((source, options)) = LAUNCH.lock().expect("launch lock").take() else {
         return log::error!("no app to launch");
     };
-    if let Some(restrictions) = scene.sizeRestrictions() {
-        // Only Mac Catalyst has resizable windows.
+    // The phone-sized window of Mac Catalyst: iPadOS has size restrictions
+    // too, and its windows keep the system's.
+    if cfg!(target_abi = "macabi")
+        && let Some(restrictions) = scene.sizeRestrictions()
+    {
         restrictions.setMinimumSize(CATALYST_WINDOW);
         restrictions.setMaximumSize(CATALYST_WINDOW);
     }
