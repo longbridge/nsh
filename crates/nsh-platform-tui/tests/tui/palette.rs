@@ -2755,6 +2755,13 @@ fn Highlights() -> impl IntoElement {
                 .child(text("C").bg(rgb(0xfef9c3)).text_color(rgb(0xbe123c)))
                 .child(text("D").bg(rgb(0xfef9c3)).text_color(rgb(0x18181b))),
         )
+        // Darker than the text's own fill: reversed there, but not on a
+        // highlight in it.
+        .child(
+            text("")
+                .bg(rgb(0x3f3f46))
+                .child(text("E").bg(rgb(0xfde047)).text_color(rgb(0x450a0a))),
+        )
         .child(text("ready"))
 }
 
@@ -2775,4 +2782,6 @@ fn a_run_keeps_its_own_accent_on_a_highlight() {
     let bg = |x| buffer[(x, 0)].bg;
     assert_ne!(bg(1), Color::Reset);
     assert_eq!([bg(2), bg(3)], [bg(1); 2]);
+    assert_eq!(buffer[(0, 1)].symbol(), "E");
+    assert_eq!(buffer[(0, 1)].fg, Color::Red);
 }

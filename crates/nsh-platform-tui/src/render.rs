@@ -2292,11 +2292,12 @@ fn text(
                 bg = match palette::surface(background, ground) {
                     Surface::None => None,
                     Surface::Accent(rgb) => {
-                        let own = view.animated.color.or(glyph.color());
-                        let hued = own.is_some_and(|color| {
-                            matches!(palette::tone(color, ground), Tone::Accent(_))
-                        });
-                        if !hued && let Tone::Accent(accent) = palette::tone(background, ground) {
+                        let accent = |color| match palette::tone(color, ground) {
+                            Tone::Accent(accent) => Some(accent),
+                            _ => None,
+                        };
+                        let own = view.animated.color.or(glyph.color()).and_then(accent);
+                        if let Some(accent) = own.or_else(|| accent(background)) {
                             fg = accent;
                         }
                         Some(ramp.tint(rgb, ground.level))

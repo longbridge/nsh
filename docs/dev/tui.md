@@ -583,8 +583,8 @@ pictures keep their colors at the terminal's `ColorDepth` (true color, the neare
 ramp entry, or the nearest of the 16 standard colors). A view's opacity changes no color.
 
 **Text** keeps its weight (bold from 600), italic, underline and strike-through; its color is the meaning of the
-run's color. A run with its own accent background (a highlight) is reversed in that accent; other run backgrounds
-draw nothing.
+run's color. A run with its own accent background (a highlight) is a band in that accent, its text too unless its
+color is an accent of its own; other run backgrounds draw nothing.
 
 **State** comes from the view's interaction states and accessibility state, not from the app's state styles.
 With surfaces (`render::mark_surface`) states are bands and bold; a band replaces only the Cells on the view's
