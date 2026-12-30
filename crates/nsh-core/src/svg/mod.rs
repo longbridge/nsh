@@ -49,19 +49,23 @@ pub(crate) mod drawings;
 mod fonts;
 mod layers;
 mod limits;
+mod matching;
 mod nesting;
 mod references;
+mod root;
 mod sniff;
 #[cfg(test)]
 mod tests;
 
 pub use self::drawing::drawing;
 use self::{
+    limits::CssRead,
     nesting::Nesting,
     references::{
         Cut, Element, Expanded, Link, References, Resource, ResourceKind, Target, attribute,
         func_iris,
     },
+    root::root_alone,
     sniff::sniff_text,
 };
 
@@ -237,13 +241,21 @@ const LEVEL_STACK: usize = 8 << 10;
 #[cfg(not(target_arch = "wasm32"))]
 const MIN_DEEP_STACK: usize = 8 << 20;
 
-/// Runs `f` on the SVG in `bytes` (its XML document and text), turning a panic
-/// into [`Error::Panicked`]. A stack overflow is no panic and ends the
-/// process, so a document that nests deeply gets a thread with a stack for it;
-/// the others are spared the cost of one.
+/// Runs `f` on the SVG in `bytes` (its [`Checked`] document and its text),
+/// turning a panic into [`Error::Panicked`]. A stack overflow is no panic and
+/// ends the process, so a document that nests deeply gets a thread with a stack
+/// for it; the others are spared the cost of one.
 fn guarded<T: Send>(
     bytes: &[u8],
-    f: impl FnOnce(roxmltree::Document<'_>, &str) -> Result<T, Error> + Send,
+    f: impl FnOnce(Checked<'_>, &str) -> Result<T, Error> + Send,
+) -> Result<T, Error> {
+    guarded_nesting(bytes, |checked, text, _| f(checked, text))
+}
+
+/// [`guarded`], with how deep the document nests.
+fn guarded_nesting<T: Send>(
+    bytes: &[u8],
+    f: impl FnOnce(Checked<'_>, &str, Nesting) -> Result<T, Error> + Send,
 ) -> Result<T, Error> {
     // Nothing `f` touches outlives it, so a half-done parse or drawing is
     // never seen again.
@@ -252,8 +264,8 @@ fn guarded<T: Send>(
     }
     caught(|| {
         let text = &*text_of(bytes)?;
-        let doc = xml(text)?;
-        let nesting = Nesting::of(&doc)
+        let checked = checked(text)?;
+        let nesting = Nesting::of(&checked.doc)
             .filter(|nesting| nesting.levels <= MAX_LEVELS)
             .ok_or(Error::TooManyNodes)?;
         #[cfg(not(target_arch = "wasm32"))]
@@ -262,7 +274,7 @@ fn guarded<T: Send>(
                 std::thread::Builder::new()
                     .name("nsh-svg".into())
                     .stack_size(MIN_DEEP_STACK + nesting.levels as usize * LEVEL_STACK)
-                    .spawn_scoped(scope, || caught(|| f(doc, text)))
+                    .spawn_scoped(scope, || caught(|| f(checked, text, nesting)))
                     .map_err(|error| {
                         log::warn!("svg: no thread to draw a deeply nested document: {error}");
                         Error::TooManyNodes
@@ -271,7 +283,7 @@ fn guarded<T: Send>(
                     .unwrap_or(Err(Error::Panicked))
             });
         }
-        f(doc, text)
+        f(checked, text, nesting)
     })
 }
 
@@ -386,10 +398,10 @@ fn resolvers<'a>() -> usvg::Resolvers<'a> {
     }
 }
 
-/// Parses the SVG `doc`, whose text is `text`, loading the system fonts only
-/// when the document actually lays out text.
-fn parse(doc: roxmltree::Document<'_>, text: &str) -> Result<usvg::Tree, Error> {
-    let has_text = check_text(&doc)?;
+/// Parses the SVG `checked`, whose text is `text`, loading the system fonts
+/// only when the document actually lays out text.
+fn parse(checked: Checked<'_>, text: &str) -> Result<usvg::Tree, Error> {
+    let has_text = check_text(&checked.doc, checked.css.as_ref())?;
     let fonts = fonts::DocumentFonts::new(&FONTS);
     let mut resolvers = resolvers();
     // Loading the system fonts maps every font file; a document with no text
@@ -397,15 +409,17 @@ fn parse(doc: roxmltree::Document<'_>, text: &str) -> Result<usvg::Tree, Error> 
     if has_text {
         resolvers.font = &fonts;
     }
-    parse_tree(doc, text, &usvg::Options::default(), &resolvers)
+    parse_tree(checked, text, &usvg::Options::default(), &resolvers)
 }
 
 /// Parses an SVG for a canvas drawing, which drops text, without loading the
-/// system fonts. `text` is one that [`guarded`] checked, but for an attribute.
-pub(crate) fn parse_drawing(text: &str) -> Result<usvg::Tree, Error> {
+/// system fonts. `text` is one that [`guarded`] checked, but for an attribute,
+/// and `css` what that read.
+fn parse_drawing(text: &str, css: Option<CssRead>) -> Result<usvg::Tree, Error> {
     let doc = xml_checked(text)?;
-    check_text(&doc)?;
-    parse_tree(doc, text, &usvg::Options::default(), &resolvers())
+    check_text(&doc, css.as_ref())?;
+    let checked = Checked { doc, css };
+    parse_tree(checked, text, &usvg::Options::default(), &resolvers())
 }
 
 /// The document's text, decompressed and validated: a `.svgz` is inflated.
@@ -430,19 +444,21 @@ fn parse_with(
     resolvers: &usvg::Resolvers<'_>,
 ) -> Result<usvg::Tree, Error> {
     let text = &*text_of(bytes)?;
-    let doc = xml(text)?;
-    check_text(&doc)?;
-    parse_tree(doc, text, options, resolvers)
+    let checked = checked(text)?;
+    check_text(&checked.doc, checked.css.as_ref())?;
+    parse_tree(checked, text, options, resolvers)
 }
 
 /// Converts a checked document, completing a one-sided root first.
 fn parse_tree(
-    doc: roxmltree::Document<'_>,
+    Checked { doc, css }: Checked<'_>,
     text: &str,
     options: &usvg::Options,
     resolvers: &usvg::Resolvers<'_>,
 ) -> Result<usvg::Tree, Error> {
     let Some(side) = OneSide::of(&doc, text) else {
+        // It would only take memory beside what usvg makes of the same.
+        drop(css);
         return convert(&doc, options, resolvers);
     };
     // A root with only a width or only a height takes the other from the
@@ -456,7 +472,7 @@ fn parse_tree(
     };
     let completed = side.completed(text, given);
     let doc = xml_checked(&completed)?;
-    check_text(&doc)?;
+    check_text(&doc, css.as_ref())?;
     convert(&doc, options, resolvers)
 }
 
@@ -482,9 +498,14 @@ fn parse_tree(
 /// What an element refers to is read from its attributes a few times at most
 /// ([`References`]), not at each visit, and every step of the walk counts
 /// against [`MAX_STEPS`], so its time is bounded whatever the document says.
-fn check_text(doc: &roxmltree::Document<'_>) -> Result<bool, Error> {
+///
+/// `css` is what [`checked`] read of the stylesheets, if anything.
+fn check_text(doc: &roxmltree::Document<'_>, css: Option<&CssRead>) -> Result<bool, Error> {
+    let mut sheets = matching::Sheets::default();
+    let mut references = References::of(doc, &mut sheets);
+    matching::check(doc, &sheets, css, |id| references.first(id))?;
     let mut scan = TextScan {
-        references: References::of(doc),
+        references,
         visiting: Vec::new(),
         cut: usize::MAX,
         counted: 0,
@@ -495,7 +516,7 @@ fn check_text(doc: &roxmltree::Document<'_>) -> Result<bool, Error> {
     for child in doc.root().children() {
         total.add(scan.expand(child, false, false, 0)?)?;
     }
-    scan.stylesheet_references(doc, &mut total)?;
+    scan.stylesheet_references(&sheets.styles, &mut total)?;
     Ok(total.has_text)
 }
 
@@ -938,22 +959,19 @@ impl<'a, 'input> TextScan<'a, 'input> {
         })
     }
 
-    /// Text in a resource named by a `<style>` element can be laid out for
-    /// every element the rule matches; charge it as if it matched every
-    /// element, and a marker once per vertex of every shape.
+    /// Text in a resource named by one of the `<style>` elements `styles` can
+    /// be laid out for every element the rule matches; charge it as if it
+    /// matched every element, and a marker once per vertex of every shape.
     fn stylesheet_references(
         &mut self,
-        doc: &'a roxmltree::Document<'input>,
+        styles: &[roxmltree::Node<'_, '_>],
         total: &mut Expansion,
     ) -> Result<(), Error> {
-        if self.references.resources.is_empty() || !self.references.has_styles {
+        if self.references.resources.is_empty() {
             return Ok(());
         }
         let mut mentioned: HashSet<&str> = HashSet::new();
-        for style in doc
-            .descendants()
-            .filter(|node| node.is_element() && node.tag_name().name() == "style")
-        {
+        for style in styles {
             let Some(text) = style.text() else {
                 continue;
             };
@@ -1029,43 +1047,56 @@ impl<'a, 'input> TextScan<'a, 'input> {
 /// value as an IRI: spaces around it are ignored and the id runs to the first
 /// space.
 fn href<'a>(node: roxmltree::Node<'a, '_>, tag: &str) -> Option<&'a str> {
-    let value = |namespace| {
-        node.attributes()
-            .find(|attribute| attribute.name() == "href" && attribute.namespace() == namespace)
-            .map(|attribute| attribute.value())
-    };
-    let value = if tag == "tref" {
-        value(Some(XLINK_NS)).or_else(|| node.attribute("href"))
-    } else {
-        value(None).or_else(|| value(Some(XLINK_NS)))
-    }?;
-    iri(value)
+    let mut links = node.attributes().filter(|it| it.name() == "href");
+    if tag == "tref" {
+        let link = links.find(|it| it.namespace() == Some(XLINK_NS));
+        return iri(link.map_or_else(|| node.attribute("href"), |it| Some(it.value()))?);
+    }
+    let mut link = None;
+    for it in links {
+        match it.namespace() {
+            None => return iri(it.value()),
+            Some(XLINK_NS) if link.is_none() => link = Some(it.value()),
+            Some(_) => {}
+        }
+    }
+    iri(link?)
 }
 
 fn iri(value: &str) -> Option<&str> {
-    let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let value = value.strip_prefix('#')?;
-    let end = value.find(' ').unwrap_or(value.len());
-    let id = &value[..end];
-    if id.is_empty() || value[end..].chars().any(|c| !c.is_ascii_whitespace()) {
-        return None;
-    }
-    Some(id)
+    let value = value.trim_ascii_start().strip_prefix('#')?;
+    let end = value.bytes().position(|byte| byte == b' ');
+    let (id, rest) = value.split_at(end.unwrap_or(value.len()));
+    (!id.is_empty() && rest.trim_ascii_start().is_empty()).then_some(id)
+}
+
+/// A document that the XML and CSS parsers can read in time.
+struct Checked<'a> {
+    doc: roxmltree::Document<'a>,
+    /// What was read of its stylesheets to tell, if that was needed.
+    css: Option<CssRead>,
 }
 
 /// Parses the document's XML. What simplecss would take for its styles is
 /// checked here, as [`Nesting`] reads them before usvg does.
-fn xml(text: &str) -> Result<roxmltree::Document<'_>, Error> {
+fn checked(text: &str) -> Result<Checked<'_>, Error> {
     if limits::is_short(text) {
-        return xml_checked(text);
+        let doc = xml_checked(text)?;
+        return Ok(Checked { doc, css: None });
     }
     limits::check_xml(text)?;
     let doc = xml_checked(text)?;
-    limits::check_css(&doc)?;
-    Ok(doc)
+    let css = limits::check_css(&doc)?;
+    Ok(Checked { doc, css })
 }
 
-/// Parses XML whose text [`xml`] checked, before an attribute was added to it.
+#[cfg(test)]
+fn xml(text: &str) -> Result<roxmltree::Document<'_>, Error> {
+    checked(text).map(|checked| checked.doc)
+}
+
+/// Parses XML whose text [`checked`] checked, before an attribute was added to
+/// it.
 fn xml_checked(text: &str) -> Result<roxmltree::Document<'_>, Error> {
     let options = roxmltree::ParsingOptions {
         allow_dtd: true,
@@ -1213,7 +1244,19 @@ fn points(size: usvg::Size) -> Size<Points> {
 /// the `viewBox`'s aspect ratio), else the `viewBox`'s size. An SVG with
 /// neither a size nor a `viewBox` reaches as far as what it draws.
 pub fn size(bytes: &[u8]) -> Result<Size<Points>, Error> {
-    guarded(bytes, |doc, text| Ok(points(parse(doc, text)?.size())))
+    guarded_nesting(bytes, |checked, text, nesting| {
+        let Some(root) = root_alone(&checked.doc, text, nesting) else {
+            return Ok(points(parse(checked, text)?.size()));
+        };
+        // What is too much to draw has no size either.
+        check_text(&checked.doc, checked.css.as_ref())?;
+        // Not held beside the next one, which has no stylesheet.
+        drop(checked);
+        let doc = xml_checked(&root)?;
+        let checked = Checked { doc, css: None };
+        let tree = parse_tree(checked, &root, &usvg::Options::default(), &resolvers())?;
+        Ok(points(tree.size()))
+    })
 }
 
 /// The size `onLoad` and `Image.getSize` report for an SVG of `size`

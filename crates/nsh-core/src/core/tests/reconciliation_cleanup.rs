@@ -27,6 +27,11 @@ thread_local! {
     static LIFETIMES: RefCell<Vec<Weak<()>>> = const { RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// What each [`Pulse`] that went read of its listeners in its cleanup.
+    static HEARD_AT_CLEANUP: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+}
+
 #[derive(Event)]
 enum PulseEvent {
     Fired,
@@ -34,6 +39,9 @@ enum PulseEvent {
 
 #[component]
 fn Pulse(cx: Scope<PulseEvent>) -> impl IntoElement {
+    crate::element::cleanup(move || {
+        HEARD_AT_CLEANUP.with(|heard| heard.borrow_mut().push(cx.has_listeners()));
+    });
     text("pulse").on_press(move || cx.emit(PulseEvent::Fired))
 }
 
@@ -409,7 +417,8 @@ fn cleanup_keeps_slots_and_adopted_bindings_and_retires_replaced_targets() {
     c.commit().unwrap();
     let old = named(&c, "slotted-input");
     let adopted_host = c
-        .adopted_host(old)
+        .adopted_hosts(old, old)
+        .0
         .expect("slot's handlers target its app element");
     let shown = SLOT_SHOWN.with(Cell::get).unwrap();
     for value in [true, false, true, false] {
@@ -419,7 +428,7 @@ fn cleanup_keeps_slots_and_adopted_bindings_and_retires_replaced_targets() {
         }
         c.commit();
         assert_eq!(named(&c, "slotted-input"), old);
-        assert_eq!(c.adopted_host(old), Some(adopted_host));
+        assert_eq!(c.adopted_hosts(old, old).0, Some(adopted_host));
         assert!(c.component_event(old, EventKind::Press, &EventPayload::None));
     }
     assert_eq!(
@@ -447,7 +456,7 @@ fn cleanup_keeps_slots_and_adopted_bindings_and_retires_replaced_targets() {
     let new = named(&c, "slotted-input");
     assert_ne!(old, new);
     assert!(c.key(old).is_err());
-    assert_eq!(c.adopted_host(new), Some(adopted_host));
+    assert_eq!(c.adopted_hosts(new, new).0, Some(adopted_host));
     assert!(!c.component_event(old, EventKind::Press, &EventPayload::None));
     assert!(c.component_event(new, EventKind::Press, &EventPayload::None));
     assert_eq!(
@@ -469,7 +478,7 @@ fn cleanup_keeps_slots_and_adopted_bindings_and_retires_replaced_targets() {
             c.key(new).is_ok(),
             "unplacing a slot does not delete the app's input"
         );
-        assert_eq!(c.adopted_host(new), None);
+        assert_eq!(c.adopted_hosts(new, new).0, None);
         let hits = HITS.with(Cell::get);
         c.component_event(new, EventKind::Press, &EventPayload::None);
         assert_eq!(
@@ -483,7 +492,7 @@ fn cleanup_keeps_slots_and_adopted_bindings_and_retires_replaced_targets() {
         }
         c.commit();
         assert_eq!(named(&c, "slotted-input"), new);
-        assert_eq!(c.adopted_host(new), Some(adopted_host));
+        assert_eq!(c.adopted_hosts(new, new).0, Some(adopted_host));
         assert!(c.component_event(new, EventKind::Press, &EventPayload::None));
         assert_eq!(HITS.with(Cell::get), hits + 1);
     }
@@ -930,6 +939,221 @@ fn nested_component_event_listeners_preserve_order_and_track_has_listeners() {
     assert_eq!(ORDER.with(|o| o.borrow().clone()), vec![10, 20]);
 }
 
+/// What a [`Listening`] shows its listened components in.
+#[derive(Clone, Copy, Debug)]
+enum Shown {
+    View,
+    When,
+    Each,
+    Dynamic,
+    List,
+    Modal,
+    Window,
+    /// The listened component is the view's root.
+    Root,
+    /// Passed on to another component as its content.
+    Content,
+}
+
+thread_local! {
+    static SHOWN: Cell<Shown> = const { Cell::new(Shown::View) };
+}
+
+fn heard_pulse() -> AnyElement {
+    pulse().0.on_event(|_: &PulseEvent| {}).into_element()
+}
+
+#[component]
+fn Listening() -> impl IntoElement {
+    let yes = signal(true);
+    match SHOWN.with(Cell::get) {
+        Shown::View => view().child(heard_pulse()).into_element(),
+        Shown::When => view().child(when(yes, heard_pulse)).into_element(),
+        Shown::Each => view()
+            .child(each(|| vec![1, 2, 3], |row| *row, |_, _| heard_pulse()))
+            .into_element(),
+        Shown::Dynamic => view()
+            .child(dynamic(move || yes.get().then(heard_pulse)))
+            .into_element(),
+        Shown::List => list(3_usize, |_| view().h(px(20.0)).child(heard_pulse()))
+            .h(px(200.0))
+            .into_element(),
+        Shown::Modal => modal().child(heard_pulse()).into_element(),
+        Shown::Window => crate::element::desktop::window()
+            .id("nested")
+            .content(heard_pulse)
+            .into_element(),
+        Shown::Root => heard_pulse(),
+        Shown::Content => passing().child(heard_pulse()).into_element(),
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct PassingProps {
+    children: Children,
+}
+
+#[component]
+fn Passing(props: PassingProps) -> impl IntoElement {
+    view().child(props.children)
+}
+
+/// The hosts the core's views listen to, in order.
+fn heard_hosts(c: &Core<FakeEngine>) -> Vec<NodeId> {
+    let mut hosts: Vec<_> = c
+        .components
+        .instances
+        .values()
+        .flat_map(|inst| inst.event_handlers.nodes())
+        .collect();
+    hosts.sort_unstable();
+    hosts
+}
+
+fn desktop_core() -> Core<FakeEngine> {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c
+}
+
+/// A component that goes takes along the records of the nested components it
+/// listened to, whatever it showed them in (#8712).
+#[test]
+fn a_released_view_leaves_no_listened_records() {
+    thread_local! {
+        static OPEN: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+        static IN_WINDOW: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[component]
+    fn Opens() -> impl IntoElement {
+        let open = signal(false);
+        OPEN.with(|saved| saved.set(Some(open)));
+        if IN_WINDOW.with(Cell::get) {
+            view().child(
+                crate::element::desktop::window()
+                    .id("probe")
+                    .open(open)
+                    .content(listening),
+            )
+        } else {
+            view().child(when(open, listening))
+        }
+    }
+
+    for in_window in [true, false] {
+        for shown in [
+            Shown::View,
+            Shown::When,
+            Shown::Each,
+            Shown::Dynamic,
+            Shown::List,
+            Shown::Modal,
+            Shown::Window,
+            Shown::Root,
+            Shown::Content,
+        ] {
+            IN_WINDOW.with(|saved| saved.set(in_window));
+            SHOWN.with(|saved| saved.set(shown));
+            let mut c = desktop_core();
+            c.mount_root(&Root::of::<Opens>());
+            while c.commit().is_some() {}
+            let set = |c: &mut Core<FakeEngine>, open| {
+                {
+                    let _entered = c.components.runtime.enter();
+                    OPEN.with(Cell::get).unwrap().set(open);
+                }
+                while c.commit().is_some() {}
+            };
+            for cycle in 0..3 {
+                set(&mut c, true);
+                let listened = c.components.runtime.listened();
+                assert!(!listened.is_empty(), "{shown:?} in_window={in_window}");
+                assert_eq!(listened, heard_hosts(&c), "{shown:?}");
+                HEARD_AT_CLEANUP.with(|heard| heard.borrow_mut().clear());
+                set(&mut c, false);
+                // Its listeners go after its cleanup, as when it goes alone.
+                let heard = HEARD_AT_CLEANUP.with(|heard| heard.borrow().clone());
+                assert!(!heard.is_empty(), "{shown:?} in_window={in_window}");
+                assert!(
+                    heard.iter().all(|&heard| heard),
+                    "{shown:?} in_window={in_window}: {heard:?}"
+                );
+                let left = c.components.runtime.listened();
+                assert!(
+                    left.is_empty(),
+                    "{shown:?} in_window={in_window} cycle={cycle}: {left:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The record of a component JS made and listens to is JS's: it stays when
+/// the view it was placed in goes.
+#[test]
+fn a_released_view_keeps_the_records_of_what_js_placed_in_it() {
+    #[component]
+    fn Around(props: PassingProps) -> impl IntoElement {
+        view().child(heard_pulse()).child(props.children)
+    }
+
+    const AROUND: NodeId = 2;
+    const INSIDE: NodeId = 4;
+    let mut c = core();
+    let mut registry = crate::element::Registry::new();
+    registry.register::<Around>();
+    registry.register::<Pulse>();
+    c.set_components(registry);
+    let host = |id, name: &str| Op::SetProp {
+        id,
+        prop: crate::Prop::Component(name.into()),
+    };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: AROUND,
+                tag: Tag::View,
+            },
+            host(AROUND, std::any::type_name::<Around>()),
+            Op::Create {
+                id: INSIDE,
+                tag: Tag::View,
+            },
+            host(INSIDE, std::any::type_name::<Pulse>()),
+            Op::SetListened {
+                host: INSIDE,
+                listened: true,
+            },
+            insert(AROUND, INSIDE),
+            insert(ROOT_ID, AROUND),
+        ],
+    );
+    while c.commit().is_some() {}
+    assert_eq!(c.components.runtime.listened().len(), 2);
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: ROOT_ID,
+                child: AROUND,
+            },
+            Op::Release { id: AROUND },
+        ],
+    );
+    while c.commit().is_some() {}
+    assert_eq!(c.components.runtime.listened(), [INSIDE]);
+}
+
 #[test]
 fn slot_responders_follow_retarget_and_clear_on_unplace() {
     thread_local! {
@@ -978,7 +1202,10 @@ fn slot_responders_follow_retarget_and_clear_on_unplace() {
 
     // Single child: slot responder adopts `slot-only`.
     let only = named(&c, "slot-only");
-    let host = c.adopted_host(only).expect("single slot child is adopted");
+    let host = c
+        .adopted_hosts(only, only)
+        .0
+        .expect("single slot child is adopted");
     assert!(c.responder_el(host, only).is_some());
     assert_eq!(c.components.instances[&host].responders.len(), 1);
 
@@ -1211,39 +1438,265 @@ fn Groups() -> impl IntoElement {
         .child(when(shown, late_group))
 }
 
-/// Members leave their group by its signal as it goes, when a `when` stops
-/// showing it and when the app ends: its children, those in a `when` beside
-/// them, and those made before the signal.
+/// The numbers members left since the last call, in order of size.
+fn left() -> Vec<usize> {
+    let mut left = LEFT.with(|log| std::mem::take(&mut *log.borrow_mut()));
+    left.sort_unstable();
+    left
+}
+
+/// Commits, and returns the views that hear a press.
+fn commit_pressables(c: &mut Core<FakeEngine>) -> Vec<NodeId> {
+    let batch = c.commit().unwrap();
+    let pressable = |item: &MountItem| match item {
+        MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+        _ => None,
+    };
+    batch.items.iter().filter_map(pressable).collect()
+}
+
+/// Members leave their group by its signal as it goes: its children, those in
+/// a `when` among them or beside them, and those made before the signal.
 #[test]
-// The cleanup of the member in the `when` among the children still panics.
-// Once https://github.com/longbridge/nsh/pull/8751 fixes that, this test
-// fails until `should_panic` is removed.
-#[should_panic(expected = "left: [0, 1, 1, 2]")]
 fn members_of_a_group_that_goes_update_its_signal() {
-    let gone = || LEFT.with(|log| std::mem::take(&mut *log.borrow_mut()));
     let mut c = core();
     c.mount_root(&Root::of::<Groups>());
-    let batch = c.commit().unwrap();
-    let host = batch
-        .items
-        .iter()
-        .find_map(|item| match item {
-            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
-            _ => None,
-        })
-        .unwrap();
+    let host = commit_pressables(&mut c)[0];
     // Three members in the one group, two in the other.
-    let mut toggle = || {
+    for _ in 0..2 {
         c.component_event(host, EventKind::Press, &EventPayload::None);
         let _ = c.commit();
+        assert_eq!(left(), [0, 0, 1, 1, 2]);
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert!(left().is_empty());
+    }
+}
+
+/// Provides nothing.
+#[component]
+fn Plain(props: GroupProps) -> impl IntoElement {
+    view().child(props.children)
+}
+
+#[component]
+fn NestedGroups() -> impl IntoElement {
+    let shown = signal(true);
+    view()
+        .on_press(move || shown.update(|shown| *shown = !*shown))
+        .child(when(shown, || {
+            group()
+                .child(when(|| true, || group().child(member())))
+                .child(when(|| true, || plain().child(member())))
+        }))
+}
+
+/// A component that goes with the group around it, before the `when` that
+/// made it, takes its own members along.
+#[test]
+fn members_of_groups_in_a_group_that_goes_update_their_signal() {
+    let mut c = core();
+    c.mount_root(&Root::of::<NestedGroups>());
+    let host = commit_pressables(&mut c)[0];
+    // Two members in either group.
+    for _ in 0..2 {
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert_eq!(left(), [0, 0, 1, 1]);
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert!(left().is_empty());
+    }
+}
+
+/// Shows its members only while it is open.
+#[component]
+fn Folder(props: GroupProps) -> impl IntoElement {
+    let all = signal(Vec::new());
+    provide_context(Members(all));
+    let open = signal(true);
+    view()
+        .on_press(move || open.update(|open| *open = !*open))
+        .child(when(open, move || props.children))
+}
+
+#[component]
+fn FolderHost() -> impl IntoElement {
+    let shown = signal(true);
+    view()
+        .on_press(move || shown.update(|shown| *shown = !*shown))
+        .child(when(shown, || folder().child(when(|| true, member))))
+}
+
+/// What a group holds goes with the group, not with the region of it that
+/// shows them.
+#[test]
+fn members_stay_while_their_group_hides_them() {
+    let mut c = core();
+    c.mount_root(&Root::of::<FolderHost>());
+    let pressables = commit_pressables(&mut c);
+    let [host, folder] = pressables[..] else {
+        panic!("{pressables:?}");
     };
-    toggle();
-    let mut left = gone();
-    left.sort_unstable();
-    assert_eq!(left, [0, 0, 1, 1, 2]);
-    toggle();
-    drop(c);
-    let mut left = gone();
-    left.sort_unstable();
-    assert_eq!(left, [0, 0, 1, 1, 2]);
+    for _ in 0..2 {
+        c.component_event(folder, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert!(left().is_empty());
+    }
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let _ = c.commit();
+    assert_eq!(left(), [0]);
+}
+
+/// A group in the view of another component.
+#[component]
+fn WrappedGroup(props: GroupProps) -> impl IntoElement {
+    view().child(group().child(props.children))
+}
+
+#[component]
+fn WrappedHost() -> impl IntoElement {
+    let shown = signal(true);
+    view()
+        .on_press(move || shown.update(|shown| *shown = !*shown))
+        .child(when(shown, || {
+            wrapped_group().child(member()).child(when(
+                || true,
+                || wrapped_group().child(when(|| true, member)),
+            ))
+        }))
+}
+
+/// What a component gives a group in its view goes before the group, too.
+#[test]
+fn members_of_a_wrapped_group_that_goes_update_its_signal() {
+    let mut c = core();
+    c.mount_root(&Root::of::<WrappedHost>());
+    let host = commit_pressables(&mut c)[0];
+    // Two members in either group.
+    for _ in 0..2 {
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert_eq!(left(), [0, 0, 1, 1]);
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert!(left().is_empty());
+    }
+}
+
+/// Has groups in its view, one of them in another component's.
+#[component]
+fn Panel() -> impl IntoElement {
+    view()
+        .child(group().child(when(|| true, member)))
+        .child(wrapped_group().child(when(|| true, member)))
+}
+
+#[component]
+fn PanelHost() -> impl IntoElement {
+    let shown = signal(true);
+    view()
+        .on_press(move || shown.update(|shown| *shown = !*shown))
+        .child(plain().child(when(shown, panel)))
+}
+
+/// The same when the component whose view has the groups is itself placed in
+/// a component another run made: it goes with its run, not with its place.
+#[test]
+fn members_in_a_component_placed_in_another_update_their_signal() {
+    let mut c = core();
+    c.mount_root(&Root::of::<PanelHost>());
+    let host = commit_pressables(&mut c)[0];
+    // Two members in either group.
+    for _ in 0..2 {
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert_eq!(left(), [0, 0, 1, 1]);
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert!(left().is_empty());
+    }
+}
+
+/// Logs 9 when it goes, and uses no group.
+#[component]
+fn Guest() -> impl IntoElement {
+    cleanup(|| LEFT.with(|log| log.borrow_mut().push(9)));
+    text("guest")
+}
+
+/// Has its children in a group only while it is open.
+#[component]
+fn Drawer(props: GroupProps) -> impl IntoElement {
+    let open = signal(true);
+    view()
+        .on_press(move || open.update(|open| *open = !*open))
+        .child(when(open, move || group().child(props.children)))
+}
+
+#[component]
+fn DrawerHost() -> impl IntoElement {
+    let shown = signal(true);
+    view()
+        .on_press(move || shown.update(|shown| *shown = !*shown))
+        .child(when(shown, || {
+            drawer().child(guest()).child(when(|| true, guest))
+        }))
+}
+
+/// A group made around children it is given goes without them: they show in
+/// the next one.
+#[test]
+fn children_outlive_a_group_made_around_them() {
+    let mut c = core();
+    c.mount_root(&Root::of::<DrawerHost>());
+    let pressables = commit_pressables(&mut c);
+    let [host, drawer] = pressables[..] else {
+        panic!("{pressables:?}");
+    };
+    for _ in 0..2 {
+        // The group's own member goes with it.
+        c.component_event(drawer, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert_eq!(left(), [0]);
+        c.component_event(drawer, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert!(left().is_empty());
+    }
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let _ = c.commit();
+    assert_eq!(left(), [0, 9, 9]);
+}
+
+#[component]
+fn DrawerOfMembersHost() -> impl IntoElement {
+    let shown = signal(true);
+    view()
+        .on_press(move || shown.update(|shown| *shown = !*shown))
+        .child(when(shown, || {
+            folder().child(drawer().child(when(|| true, inner_member)))
+        }))
+}
+
+/// A member of the group [`Drawer`] makes around it.
+#[component]
+fn InnerMember() -> impl IntoElement {
+    member()
+}
+
+/// Such a group and what it was made around go together, when all of it does.
+#[test]
+fn members_in_a_group_made_around_them_update_its_signal() {
+    let mut c = core();
+    c.mount_root(&Root::of::<DrawerOfMembersHost>());
+    let host = commit_pressables(&mut c)[0];
+    // One member in the drawer's group, beside the group's own.
+    for _ in 0..2 {
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert_eq!(left(), [0, 1]);
+        c.component_event(host, EventKind::Press, &EventPayload::None);
+        let _ = c.commit();
+        assert!(left().is_empty());
+    }
 }

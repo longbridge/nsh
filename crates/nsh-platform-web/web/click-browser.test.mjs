@@ -131,6 +131,52 @@ test('a click with no pointer presses the view it lands on; the click of a press
 </script>`), 'passed');
 });
 
+for (const [name, splits, expected] of [
+  ['keeps the runs of its text', false, '10 onMouseEnter,the selection stays,10 onPress'],
+  ['splits the run it is in', true, '10 onMouseEnter,10 onPress'],
+]) {
+  test(`a press with no move before it presses a link whose hover style ${name}`, { skip: !chromium }, async () => {
+    assert.equal(await clicked((module) => `<!doctype html><style>body { margin:0; } #app { width:300px; height:200px; }
+  .plain, .link, .hovered { font:16px/20px monospace; } .hovered { text-decoration:underline; }</style>
+<div id="app"></div>
+<script type="module">
+  import { Player } from '${module}';
+  const { dataset } = document.body;
+  const p = new Player(document.querySelector('#app'), { history: false });
+  p.size = [300, 200];
+  p.wasm = new Proxy({}, { get: () => () => -1 });
+  p.call = (f) => f(p.wasm);
+  p.installInput();
+  p.op_c(['c', 2, 'text']);
+  p.root.append(p.view(2));
+  p.op_f(['f', 2, 0, 0, 300, 20]);
+  const draw = (runs) => p.op_t(['t', 2, 0, 0, 300, 20, runs, ['plain', 'link', 'hovered'], true, null, null, null,
+    [[10, ['onPress', 'onMouseEnter', 'onMouseLeave'], 1]]]);
+  const runs = (style) => [[0, 0, 'before ', 0, 0], [67, 0, 'link', style, 7, [[0, 4, 0]]], [106, 0, ' after', 0, 11]];
+  // A link with no style of its own is in the run of the words around it.
+  draw(${splits} ? [[0, 0, 'before link after', 0, 0, [[7, 11, 0]]]] : runs(1));
+  const words = document.querySelector('.nsh-run').firstChild, link = document.querySelector('.nsh-link');
+  const heard = [];
+  p.event = (id, kind) => {
+    heard.push(id + ' ' + kind);
+    if (kind !== 'onMouseEnter') return;
+    // The core draws the text again before the event returns.
+    getSelection().setBaseAndExtent(words, 1, words, 4);
+    draw(runs(2));
+    if (!${splits}) heard.push('the selection ' + (getSelection().anchorNode === words ? 'stays' : 'is lost'));
+  };
+  // The browser sends the press to the link it found, in the page or not by then.
+  link.addEventListener('pointerdown', () => addEventListener('pointerup', () => { dataset.result = heard.join(); }));
+  const { x, y, width, height } = link.getBoundingClientRect();
+  // Again until it lands: the browser drops what comes before the page's first frame.
+  for (let tries = 0; !dataset.result; tries++) {
+    if (tries % 25 === 0) dataset.click = [x + width / 2, y + height / 2];
+    await new Promise((r) => setTimeout(r, 20));
+  }
+</script>`), expected);
+  });
+}
+
 test('a page of a web view may take the whole screen and write the clipboard, not read it', { skip: !chromium }, async () => {
   assert.equal(await result((module) => `<!doctype html><style>body { margin:0; }</style>
 <div id="app"></div>
@@ -216,32 +262,52 @@ test('Enter answers an alert over the host of a sandboxed iframe, and the field 
   p.views.set(1, p.root);
   p.apply([['c', 2, 'input'], ['in', 2, { multiline: false, editable: true }, null], ['i', 1, 2, null], ['f', 2, 0, 0, 200, 30]]);
   const field = p.view(2)._field;
+  let left = 0;
+  field.addEventListener('blur', () => { left++; });
+  let errors = 0;
+  addEventListener('error', () => { errors++; });
   let tries = 0;
   await until('the field has the focus', () => {
     if (document.activeElement === field) return true;
     if (tries++ % 25 === 0) parent.postMessage({ click: '100,15' }, '*');
   });
+  // As an app with an animation: it lays out whatever the host is at.
+  let odd = 0;
+  setInterval(() => { p.root.style.paddingTop = (odd ^= 1) + 'px'; document.body.offsetWidth; }, 2);
   // Not cancelable: a click of the ones above may still come.
   p.dialog(7, 'Title', 'Message', ['Cancel', 'OK'], ['cancel', 'default'], false, false);
   await until('the host lifts the frame', () => p.frameScale);
   // What the host does to the focus arrives after its answer.
   await pause();
+  await until('the alert has the focus', () => document.activeElement.textContent === 'OK');
   let pressed = false;
   addEventListener('keydown', () => { pressed = true; }, true);
   parent.postMessage({ enter: true }, '*');
   await until('Enter reaches the app', () => pressed);
   await pause();
-  parent.postMessage({ result: heard.join() + (document.activeElement === field ? ', field' : ', ' + document.activeElement.tagName) }, '*');
+  await until('the field has the focus again', () => document.activeElement === field);
+  // As the browser does when the user goes to another window.
+  dispatchEvent(new FocusEvent('blur'));
+  // To the alert: the app does not hear what the host does to the focus.
+  parent.postMessage({ result: heard.join() + ', left ' + left + ', errors ' + errors }, '*');
 </script>`;
     return `<!doctype html><body style="margin:0"><iframe sandbox="allow-scripts" style="width:300px;height:200px;border:0"></iframe>
 <script type="module">
   import { hostPlayerFrame } from '${module}';
   const frame = document.querySelector('iframe');
+  // The app sees the frame as it is before it is lifted and after it is put back, however short that is.
+  const settle = () => {
+    frame.offsetWidth;
+    for (const end = performance.now() + 100; performance.now() < end;);
+  };
+  const { showPopover, hidePopover } = frame;
+  frame.showPopover = () => { settle(); showPopover.call(frame); };
+  frame.hidePopover = () => { hidePopover.call(frame); settle(); };
   hostPlayerFrame(frame);
   addEventListener('message', (e) => {
     if (e.source === frame.contentWindow && !e.data.type) Object.assign(document.body.dataset, e.data);
   });
   frame.srcdoc = ${JSON.stringify(app).replaceAll('</script', '<\\/script')};
 </script>`;
-  }), '1, field');
+  }), '1, left 1, errors 0');
 });

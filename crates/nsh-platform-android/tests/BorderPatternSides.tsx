@@ -56,7 +56,7 @@ function PartB() {
 function App() {
   const b = signal(false);
   return (
-    <View testID="root" style={{ position: "absolute", left: 0, top: 0, width: 390, height: 844, backgroundColor: "#ffffff" }}>
+    <View testID="root" style={{ position: "absolute", left: 0, top: 0, right: 0, height: 844, backgroundColor: "#ffffff" }}>
       {b() ? <PartB /> : <PartA />}
       <View testID="toggle" onPress={() => b.set(!b())} style={{ position: "absolute", left: 14, top: 390, width: 100, height: 30, backgroundColor: "#2255cc", borderRadius: 4, alignItems: "center", justifyContent: "center" }}>
         <Text style={{ fontSize: 11, color: "#ffffff" }}>{"toggle border"}</Text>

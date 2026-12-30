@@ -4,7 +4,8 @@
 //!
 //! - **The editing rules** are `gpui-base`'s (`SegmentEditor`): one segment
 //!   is selected; Up / Down step it and wrap within it (no carry into the
-//!   next unit); Left / Right and Tab / Shift+Tab move between segments (Tab
+//!   next unit; on a 12-hour clock stepping the hour across 12 crosses AM /
+//!   PM); Left / Right and Tab / Shift+Tab move between segments (Tab
 //!   leaves the field from the last one); digits are typed with a two-digit
 //!   buffer that moves to the next segment once no further digit could fit;
 //!   `a` / `p` set AM / PM; Backspace and Delete reset the segment.
@@ -323,6 +324,10 @@ impl SegmentEditor {
 
     /// Steps the selected segment by `delta`, wrapping within it; a step
     /// past a bound lands on it.
+    ///
+    /// On a 12-hour clock the displayed hour wraps through 12 into the
+    /// other half of the day, so the hour of the day is stepped: 11 AM
+    /// steps to 12 PM, and 11 PM to 12 AM.
     pub(crate) fn step(&mut self, delta: i32) -> bool {
         self.pending_digit = None;
         // At a bound, a step out of the range does nothing: the segment
@@ -332,11 +337,16 @@ impl SegmentEditor {
         {
             return false;
         }
-        let (min, max) = self.bounds(self.segment);
-        let span = (max - min + 1) as i32;
-        let value = (self.value(self.segment) as i32 - min as i32 + delta).rem_euclid(span);
         let before = self.time;
-        self.replace_segment(value as u32 + min);
+        if self.segment == TimeSegment::Hour && self.hour_cycle == HourCycle::H12 {
+            let hour = (self.time.hour() as i32 + delta).rem_euclid(24) as u32;
+            self.time = self.time.with_hour(hour).unwrap_or(self.time);
+        } else {
+            let (min, max) = self.bounds(self.segment);
+            let span = (max - min + 1) as i32;
+            let value = (self.value(self.segment) as i32 - min as i32 + delta).rem_euclid(span);
+            self.replace_segment(value as u32 + min);
+        }
         self.hold();
         self.time != before
     }
@@ -993,6 +1003,82 @@ mod tests {
         e.select_segment(TimeSegment::Hour);
         e.clear_segment();
         assert_eq!(e.time, t(12, 15, 0), "12 PM: the hour resets, PM stays");
+    }
+
+    #[test]
+    fn twelve_hour_stepping_crosses_the_period_at_twelve() {
+        let mut e = SegmentEditor::new(t(11, 30, 0), TimePrecision::Minute, HourCycle::H12);
+        assert!(e.step(1));
+        assert_eq!(e.time, t(12, 30, 0), "11 AM steps up to 12 PM");
+        assert!(e.step(1));
+        assert_eq!(e.time, t(13, 30, 0), "12 PM steps up to 1 PM");
+        assert!(e.step(-1));
+        assert_eq!(e.time, t(12, 30, 0));
+        assert!(e.step(-1));
+        assert_eq!(e.time, t(11, 30, 0), "12 PM steps down to 11 AM");
+
+        e.set_time(t(23, 30, 0));
+        assert!(e.step(1));
+        assert_eq!(e.time, t(0, 30, 0), "11 PM steps up to 12 AM");
+        assert!(e.step(-1));
+        assert_eq!(e.time, t(23, 30, 0), "12 AM steps down to 11 PM");
+
+        // Every hour of the day steps by +/-1 hour mod 24 on a 12-hour clock.
+        for hour in 0..24 {
+            let mut up = SegmentEditor::new(t(hour, 45, 10), TimePrecision::Second, HourCycle::H12);
+            assert!(up.step(1));
+            assert_eq!(up.time, t((hour + 1) % 24, 45, 10));
+
+            let mut down =
+                SegmentEditor::new(t(hour, 45, 10), TimePrecision::Second, HourCycle::H12);
+            assert!(down.step(-1));
+            assert_eq!(down.time, t((hour + 23) % 24, 45, 10));
+        }
+
+        // Minutes and seconds still wrap without carrying into the hour, and
+        // Period still toggles on its own.
+        e.set_time(t(11, 59, 0));
+        e.select_segment(TimeSegment::Minute);
+        assert!(e.step(1));
+        assert_eq!(e.time, t(11, 0, 0));
+
+        e.set_time(t(12, 0, 0));
+        e.select_segment(TimeSegment::Period);
+        assert!(e.step(1));
+        assert_eq!(e.time, t(0, 0, 0));
+        assert!(e.step(1));
+        assert_eq!(e.time, t(12, 0, 0));
+    }
+
+    #[test]
+    fn twelve_hour_stepping_respects_bounds_across_twelve() {
+        let mut e = SegmentEditor::new(t(11, 30, 0), TimePrecision::Minute, HourCycle::H12);
+        e.set_bounds(Some(t(9, 0, 0)), Some(t(17, 45, 0)));
+        assert!(e.step(1));
+        assert_eq!(
+            e.time,
+            t(12, 30, 0),
+            "11:30 AM steps to 12:30 PM instead of clamping to min"
+        );
+        assert!(e.step(-1));
+        assert_eq!(
+            e.time,
+            t(11, 30, 0),
+            "12:30 PM steps to 11:30 AM instead of clamping to max"
+        );
+
+        // Stepping across 12 past max lands on max and stops there.
+        e.set_bounds(Some(t(9, 0, 0)), Some(t(12, 15, 0)));
+        assert!(e.step(1));
+        assert_eq!(e.time, t(12, 15, 0));
+        assert!(!e.step(1));
+
+        // Stepping down across 12 past min lands on min and stops there.
+        e.set_time(t(12, 30, 0));
+        e.set_bounds(Some(t(11, 45, 0)), Some(t(17, 0, 0)));
+        assert!(e.step(-1));
+        assert_eq!(e.time, t(11, 45, 0));
+        assert!(!e.step(-1));
     }
 
     #[test]

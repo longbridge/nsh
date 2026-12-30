@@ -279,9 +279,17 @@ pub(crate) struct Hit {
     pub(crate) highlights: Vec<Range<usize>>,
 }
 
-/// Whether two chars are the same in any case.
+/// Whether two chars are the same in any case, the Turkish dotted and
+/// dotless i all one letter, as in the other lists' search.
 fn same_char(a: char, b: char) -> bool {
-    a == b || a.eq_ignore_ascii_case(&b) || a.to_lowercase().eq(b.to_lowercase())
+    // One char stands for each: only `İ` lowers to more, and it is taken
+    // first.
+    let lower = |c: char| match c {
+        'ı' | 'İ' => 'i',
+        c if c.is_ascii() => c.to_ascii_lowercase(),
+        c => c.to_lowercase().next().unwrap_or(c),
+    };
+    a == b || lower(a) == lower(b)
 }
 
 /// How `query` matches `text` as a subsequence, in any case: the most
@@ -464,11 +472,6 @@ struct Menu {
     incomplete: bool,
     /// A provisional list stays visible during a newer request.
     request_text: Rc<Buffer>,
-    /// Where the caret was when the request that produced this menu was sent.
-    request_pos: EditorPosition,
-    /// UTF-16 length of `request_pos.line` when that request was sent, used to
-    /// carry an explicit `item.range.end` across characters typed since.
-    request_line_utf16: u32,
     /// The items the query matches, best first.
     hits: Vec<Hit>,
     /// Which hit is selected.
@@ -496,10 +499,6 @@ struct Session {
     requested_from: usize,
     /// The trigger carried forward on incomplete answers.
     character: Option<String>,
-    /// Where the caret was when request `id` was issued.
-    requested_caret: EditorPosition,
-    /// UTF-16 length of `requested_caret.line` when request `id` was issued.
-    requested_line_utf16: u32,
     menu: Option<Menu>,
 }
 
@@ -509,8 +508,16 @@ struct SnippetSession {
     /// The placeholders by tab stop: each stop has the ranges of every
     /// placeholder with its number, selected together.
     stops: Vec<Vec<Range<usize>>>,
+    /// The choice options of each tab stop (empty for non-choice stops).
+    choices: Vec<Vec<SharedString>>,
     /// Which stop the selections are on.
     at: usize,
+    /// Which option is highlighted in the choice picker (`None` when the
+    /// current stop text does not match any option).
+    choice_selected: Option<usize>,
+    /// Whether the user explicitly moved or hovered onto a choice option on
+    /// this stop (so `Tab` commits it rather than just advancing).
+    choice_touched: bool,
     /// The last stop is the text's end, put there without a `$0`: it is a
     /// place to put the caret, not a placeholder an edit may land in.
     implicit_final: bool,
@@ -538,12 +545,23 @@ impl SnippetSession {
     /// Applies `changes` in order: returns `false` if any change falls outside
     /// the placeholders (ending the walk), otherwise updates every stop's
     /// ranges.
-    fn apply(&mut self, changes: &[Change]) -> bool {
+    fn apply(&mut self, changes: &[Change], from_history: bool) -> bool {
         // An implicit final stop is a caret position after the last placeholder,
-        // never an editable placeholder: typing once the walk reaches it ends
-        // the session immediately, even when the last placeholder touches it.
+        // never an editable placeholder: normal edits once the walk reaches it
+        // end the session immediately, while history undo/redo inside earlier
+        // placeholders (such as undoing a choice pick after advancing to the
+        // end) still updates stop ranges.
         if self.implicit_final && self.at >= self.placeholder_stop_count() {
-            return false;
+            if !from_history {
+                return false;
+            }
+            let final_at = self.stops.last().and_then(|s| s.first()).map(|r| r.start);
+            if changes
+                .iter()
+                .any(|c| final_at.is_some_and(|at| c.range == (at..at)) || !self.contains_change(c))
+            {
+                return false;
+            }
         }
         // Forward edits and redo advance monotonically (`c[1].start >=
         // c[0].start + c[0].new_len` via `Buffer::edit`'s floor); undo replays
@@ -721,6 +739,8 @@ pub(crate) struct Completion {
     ghost: Signal<bool>,
     /// A snippet's placeholders are being walked.
     snippet: Signal<bool>,
+    /// The active snippet stop's choice list shows.
+    choice_open: Signal<bool>,
     /// The list's scroll offset.
     list_y: Signal<Points>,
     /// What the list is placed against: the query's start on the caret's
@@ -737,6 +757,7 @@ impl Completion {
             open: signal(false),
             ghost: signal(false),
             snippet: signal(false),
+            choice_open: signal(false),
             list_y: signal(px(0.0)),
             anchor: element_ref(),
             list: element_ref(),
@@ -810,6 +831,60 @@ impl Ed {
         });
         let ed = self.clone();
         effect(move || {
+            if !ed.completion.choice_open.get() || ed.completion.open.get() {
+                return;
+            }
+            let bind = |keys: &str, repeat: bool, f: Rc<dyn Fn(&Ed)>| {
+                let e = ed.clone();
+                on_key_with(
+                    keys,
+                    KeyOptions {
+                        when: When::Always,
+                        repeat,
+                        for_focus: true,
+                        ..Default::default()
+                    },
+                    move |_| f(&e),
+                );
+            };
+            bind("up", true, Rc::new(|e| e.move_choice(-1, true)));
+            bind("down", true, Rc::new(|e| e.move_choice(1, true)));
+            bind("ctrl+p", true, Rc::new(|e| e.move_choice(-1, true)));
+            bind("ctrl+n", true, Rc::new(|e| e.move_choice(1, true)));
+            let page = PAGE_ROWS as isize;
+            bind(
+                "pageup",
+                true,
+                Rc::new(move |e| e.move_choice(-page, false)),
+            );
+            bind(
+                "pagedown",
+                true,
+                Rc::new(move |e| e.move_choice(page, false)),
+            );
+            bind("enter", false, Rc::new(|e| e.pick_snippet_choice(None)));
+            bind(
+                "tab",
+                false,
+                Rc::new(|e| {
+                    let pick = e
+                        .completion
+                        .inner
+                        .borrow()
+                        .snippet
+                        .as_ref()
+                        .is_some_and(|s| s.choice_touched && s.choice_selected.is_some());
+                    if pick {
+                        e.pick_snippet_choice(None);
+                    } else {
+                        e.snippet_tab(false);
+                    }
+                }),
+            );
+            bind("escape", false, Rc::new(|e| e.hide_choice_menu()));
+        });
+        let ed = self.clone();
+        effect(move || {
             if !ed.completion.ghost.get() || ed.completion.open.get() {
                 return;
             }
@@ -826,7 +901,10 @@ impl Ed {
         effect(move || {
             ed.scroll_y.get();
             ed.viewport.get();
-            if !ed.completion.open.get_untracked() && !ed.completion.ghost.get_untracked() {
+            if !ed.completion.open.get_untracked()
+                && !ed.completion.ghost.get_untracked()
+                && !ed.completion.choice_open.get_untracked()
+            {
                 return;
             }
             let hidden = {
@@ -843,6 +921,7 @@ impl Ed {
             if hidden {
                 ed.hide_completions();
                 ed.hide_inline_completion();
+                ed.hide_choice_menu();
             }
         });
     }
@@ -1011,6 +1090,7 @@ impl Ed {
 
     /// The carets moved without an edit.
     pub(crate) fn completion_moved(&self) {
+        self.hide_choice_menu();
         if !self.completion_on() {
             return;
         }
@@ -1035,7 +1115,7 @@ impl Ed {
 
     /// The text changed under a snippet: its placeholders move with the
     /// edits, and an edit outside them ends the walk.
-    pub(crate) fn snippet_edited(&self, changes: &[Change]) {
+    pub(crate) fn snippet_edited(&self, changes: &[Change], from_history: bool) {
         if changes.is_empty() {
             return;
         }
@@ -1043,7 +1123,8 @@ impl Ed {
             self.end_snippet();
             return;
         }
-        let ended = {
+        let (ended, close_choices) = {
+            let st = self.st.borrow();
             let mut inner = self.completion.inner.borrow_mut();
             if inner.inserting {
                 return;
@@ -1051,15 +1132,29 @@ impl Ed {
             let Some(snippet) = inner.snippet.as_mut() else {
                 return;
             };
-            if snippet.apply(changes) {
-                None
+            if snippet.apply(changes, from_history) {
+                if from_history {
+                    let selected: Vec<Range<usize>> =
+                        st.selections.all().iter().map(Selection::range).collect();
+                    let count = snippet.placeholder_stop_count();
+                    if selected.iter().any(|r| !r.is_empty())
+                        && (snippet.at >= count || snippet.stops[snippet.at] != selected)
+                        && let Some(at) = (0..count).find(|&k| snippet.stops[k] == selected)
+                    {
+                        snippet.at = at;
+                    }
+                }
+                (false, true)
             } else {
                 inner.snippet = None;
-                Some(())
+                (true, true)
             }
         };
-        if ended.is_some() {
+        if ended {
             self.completion.snippet.set(false);
+        }
+        if close_choices {
+            self.hide_choice_menu();
         }
     }
 
@@ -1093,10 +1188,6 @@ impl Ed {
             let id = inner.last_id;
             let caret = st.primary_head();
             let version = st.buffer.version();
-            let requested_caret = st.position(caret);
-            let requested_line_utf16 = st
-                .position(st.buffer.line_end(st.buffer.line_of(caret)))
-                .column;
             match &mut inner.session {
                 Some(s) if again => {
                     s.id = id;
@@ -1104,8 +1195,6 @@ impl Ed {
                     character.clone_from(&s.character);
                     s.requested_text = Rc::new(st.buffer.snapshot());
                     s.requested_from = s.changes.len();
-                    s.requested_caret = requested_caret;
-                    s.requested_line_utf16 = requested_line_utf16;
                 }
                 _ => {
                     inner.session = Some(Session {
@@ -1117,8 +1206,6 @@ impl Ed {
                         changes: Vec::new(),
                         requested_from: 0,
                         character: character.clone(),
-                        requested_caret,
-                        requested_line_utf16,
                         menu: None,
                     });
                 }
@@ -1126,7 +1213,7 @@ impl Ed {
             EditorCompletionRequest {
                 id,
                 offset: utf16_offset(&st.buffer, caret),
-                position: requested_caret,
+                position: st.position(caret),
                 query: st.buffer.slice(query_start..caret),
                 query_start: utf16_offset(&st.buffer, query_start),
                 trigger,
@@ -1151,6 +1238,7 @@ impl Ed {
         };
         self.hide_completions();
         self.hide_inline_completion();
+        self.hide_choice_menu();
         self.focus();
         self.request_completions(start, EditorCompletionTrigger::Invoked, None, false);
     }
@@ -1175,17 +1263,13 @@ impl Ed {
                 Some(s) if s.id == id => {
                     let fresh = s.version == st.buffer.version() && holds(&st, s.query_start);
                     let edited = s.requested_text.version() != st.buffer.version();
-                    let again = (s.query_start, s.trigger);
-                    let req = (s.requested_caret, s.requested_line_utf16);
-                    Some((fresh, edited, again, req))
+                    Some((fresh, edited, s.query_start, s.trigger))
                 }
                 // Another request since, or a session that ended.
                 _ => None,
             }
         };
-        let Some((fresh, edited, (query_start, trigger), (request_pos, request_line_utf16))) =
-            state
-        else {
+        let Some((fresh, edited, query_start, trigger)) = state else {
             return;
         };
         if !fresh || !self.focused.get_untracked() {
@@ -1208,8 +1292,6 @@ impl Ed {
                 request_text: s.requested_text.clone(),
                 items,
                 incomplete,
-                request_pos,
-                request_line_utf16,
                 hits: Vec::new(),
                 selected: 0,
                 kinds: false,
@@ -1252,6 +1334,9 @@ impl Ed {
             self.completion
                 .list
                 .scroll_to(Point::new(px(0.0), px(0.0)), false);
+        }
+        if shown {
+            self.hide_choice_menu();
         }
         if self.completion.open.get_untracked() != shown {
             self.completion.open.set(shown);
@@ -1352,28 +1437,18 @@ impl Ed {
             }
             let caret = st.primary_head();
             let range = match item.range {
-                Some(r) if !extra.is_empty() => {
-                    let original = checked_range(&menu.request_text, r)?;
+                Some(r) => {
+                    // Other carets can type on the same line. Carry the range
+                    // through the edits since this menu's request.
+                    let original = if extra.is_empty() {
+                        let a = menu.request_text.offset_of(r.start);
+                        let b = menu.request_text.offset_of(r.end);
+                        a.min(b)..a.max(b)
+                    } else {
+                        checked_range(&menu.request_text, r)?
+                    };
                     map_offset(&s.changes, original.start, Bias::Left)
                         ..map_offset(&s.changes, original.end, Bias::Right)
-                }
-                Some(mut r) => {
-                    // An explicit replacement range was built for the text at
-                    // request time: carry its end across edits typed in the
-                    // query while the list stayed open or the request was in
-                    // flight.
-                    if r.end.line == menu.request_pos.line
-                        && r.end.column >= menu.request_pos.column
-                        && (r.end.line as usize) < st.buffer.line_count()
-                    {
-                        let cur_line_utf16 =
-                            st.position(st.buffer.line_end(r.end.line as usize)).column;
-                        let delta = cur_line_utf16 as i64 - menu.request_line_utf16 as i64;
-                        r.end.column =
-                            (r.end.column as i64 + delta).max(r.start.column as i64) as u32;
-                    }
-                    let (a, b) = (st.offset_of(r.start), st.offset_of(r.end));
-                    a.min(b)..a.max(b)
                 }
                 None => s.query_start..caret,
             };
@@ -1410,6 +1485,206 @@ impl Ed {
             }));
     }
 
+    /// Closes the active snippet stop's choice list while keeping the snippet
+    /// walk active.
+    pub(crate) fn hide_choice_menu(&self) {
+        if self.completion.choice_open.get_untracked() {
+            self.completion.choice_open.set(false);
+            self.completion.rev.update(|r| *r += 1);
+        }
+    }
+
+    /// Opens the choice list when the active snippet stop has multiple
+    /// choices and the editor can show them.
+    fn open_snippet_choices(&self) {
+        if self.read_only() || !self.focused.get_untracked() || self.completion.open.get_untracked()
+        {
+            self.hide_choice_menu();
+            return;
+        }
+        let selected = {
+            let st = self.st.borrow();
+            let mut inner = self.completion.inner.borrow_mut();
+            let Some(snippet) = inner.snippet.as_mut() else {
+                drop(inner);
+                drop(st);
+                self.hide_choice_menu();
+                return;
+            };
+            let Some(choices) = snippet.choices.get(snippet.at).filter(|c| c.len() > 1) else {
+                drop(inner);
+                drop(st);
+                self.hide_choice_menu();
+                return;
+            };
+            let Some(stop) = snippet.stops.get(snippet.at) else {
+                drop(inner);
+                drop(st);
+                self.hide_choice_menu();
+                return;
+            };
+            let idx = stop
+                .first()
+                .filter(|r| r.end <= st.buffer.len())
+                .map(|r| st.buffer.slice(r.clone()))
+                .and_then(|text| choices.iter().position(|c| c.as_ref() == text))
+                .filter(|&idx| {
+                    stop.iter().all(|r| {
+                        r.is_empty()
+                            || (r.end <= st.buffer.len()
+                                && st.buffer.slice(r.clone()) == choices[idx].as_ref())
+                    })
+                });
+            snippet.choice_selected = idx;
+            snippet.choice_touched = false;
+            idx
+        };
+        if self.completion.list_y.get_untracked() != px(0.0) {
+            self.completion.list_y.set(px(0.0));
+            self.completion
+                .list
+                .scroll_to(Point::new(px(0.0), px(0.0)), false);
+        }
+        if let Some(i) = selected {
+            self.reveal_completion(i);
+        }
+        if !self.completion.choice_open.get_untracked() {
+            self.completion.choice_open.set(true);
+        }
+        self.completion.rev.update(|r| *r += 1);
+    }
+
+    /// Moves the highlight in the snippet choice list by `by`, wrapping with
+    /// `wrap`.
+    fn move_choice(&self, by: isize, wrap: bool) {
+        let selected = {
+            let mut inner = self.completion.inner.borrow_mut();
+            let Some(snippet) = inner.snippet.as_mut() else {
+                return;
+            };
+            let Some(choices) = snippet.choices.get(snippet.at) else {
+                return;
+            };
+            let count = choices.len() as isize;
+            if count == 0 {
+                return;
+            }
+            let next = match snippet.choice_selected {
+                None => {
+                    if by >= 0 || !wrap {
+                        0
+                    } else {
+                        (count - 1) as usize
+                    }
+                }
+                Some(cur) => {
+                    let at = cur as isize + by;
+                    (if wrap {
+                        at.rem_euclid(count)
+                    } else {
+                        at.clamp(0, count - 1)
+                    }) as usize
+                }
+            };
+            snippet.choice_selected = Some(next);
+            snippet.choice_touched = true;
+            next
+        };
+        self.completion.rev.update(|r| *r += 1);
+        self.reveal_completion(selected);
+    }
+
+    /// Highlights snippet choice `index` (the pointer is over it).
+    fn mark_choice(&self, index: usize) {
+        let changed = {
+            let mut inner = self.completion.inner.borrow_mut();
+            let Some(snippet) = inner.snippet.as_mut() else {
+                return;
+            };
+            match snippet.choices.get(snippet.at) {
+                Some(choices)
+                    if index < choices.len()
+                        && (snippet.choice_selected != Some(index) || !snippet.choice_touched) =>
+                {
+                    let visual = snippet.choice_selected != Some(index);
+                    snippet.choice_selected = Some(index);
+                    snippet.choice_touched = true;
+                    visual
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.completion.rev.update(|r| *r += 1);
+        }
+    }
+
+    /// Replaces every range of the active snippet stop with choice `index`
+    /// (the highlighted one with `None`) as one undo step and advances to the
+    /// next stop, without going through `accept_completion`.
+    fn pick_snippet_choice(&self, index: Option<usize>) {
+        if self.read_only() {
+            self.end_snippet();
+            return;
+        }
+        let target = {
+            let inner = self.completion.inner.borrow();
+            let Some(snippet) = inner.snippet.as_ref() else {
+                return;
+            };
+            index.or(snippet.choice_selected)
+        };
+        let Some(choice_idx) = target else {
+            self.hide_choice_menu();
+            self.snippet_tab(false);
+            return;
+        };
+        let plan = {
+            let st = self.st.borrow();
+            let inner = self.completion.inner.borrow();
+            let Some(snippet) = inner.snippet.as_ref() else {
+                return;
+            };
+            let Some(choices) = snippet.choices.get(snippet.at) else {
+                return;
+            };
+            let Some(chosen) = choices.get(choice_idx) else {
+                return;
+            };
+            let Some(stop) = snippet.stops.get(snippet.at) else {
+                return;
+            };
+            if stop.is_empty() {
+                return;
+            }
+            let normalized = super::buffer::normalize(chosen).into_owned();
+            let mut ranges = stop.clone();
+            crate::sort::sort_by_key(&mut ranges, |r| (r.start, r.end));
+            ranges.dedup();
+            let mut edits = Vec::new();
+            let mut last_end = 0;
+            for range in ranges {
+                if range.start < last_end || range.end > st.buffer.len() {
+                    continue;
+                }
+                last_end = range.end;
+                if st.buffer.slice(range.clone()) != normalized {
+                    edits.push((range, normalized.clone()));
+                }
+            }
+            edits
+        };
+        self.hide_choice_menu();
+        if !plan.is_empty() {
+            // Leave `inner.inserting` false so `snippet_edited` shifts all stop
+            // ranges (and later undo restores them cleanly).
+            self.replace_in_one_step(plan);
+        }
+        self.empty_sink();
+        self.focus();
+        self.snippet_tab(false);
+    }
+
     /// Starts walking the placeholders of `parsed`, inserted at `at`: the
     /// first stop is selected.
     fn start_snippet(&self, at: usize, parsed: &snippet::Parsed) {
@@ -1417,26 +1692,33 @@ impl Ed {
             self.end_snippet();
             return;
         }
-        let stops: Vec<Vec<Range<usize>>> = parsed
-            .stops()
+        let (stops, choices): (Vec<_>, Vec<_>) = parsed
+            .stops_with_choices()
             .into_iter()
-            .map(|stop| {
-                stop.into_iter()
+            .map(|(stop, choices)| {
+                let ranges = stop
+                    .into_iter()
                     .map(|range| at + range.start..at + range.end)
-                    .collect()
+                    .collect();
+                let choices = choices.into_iter().map(SharedString::from).collect();
+                (ranges, choices)
             })
-            .collect();
+            .unzip();
         let Some(first) = stops.first().cloned() else {
             return;
         };
         let implicit_final = !parsed.has_final();
         self.completion.inner.borrow_mut().snippet = Some(SnippetSession {
             stops,
+            choices,
             at: 0,
+            choice_selected: None,
+            choice_touched: false,
             implicit_final,
         });
         self.completion.snippet.set(true);
         self.select_snippet(first);
+        self.open_snippet_choices();
     }
 
     /// Tab in a snippet: the next placeholder, or with `back` the one
@@ -1467,6 +1749,7 @@ impl Ed {
             snippet.stops[snippet.at].clone()
         };
         self.select_snippet(ranges);
+        self.open_snippet_choices();
     }
 
     /// The placeholders of `ranges` selected, so typing replaces every one
@@ -1492,6 +1775,7 @@ impl Ed {
         if had {
             self.completion.snippet.set(false);
         }
+        self.hide_choice_menu();
     }
 
     /// Runs `edit`, out of the typing hooks' way.
@@ -1852,9 +2136,11 @@ pub(crate) fn marks(ed: Ed) -> impl IntoElement {
     let at = {
         let ed = ed.clone();
         computed(move || {
-            // Only while the list shows: the anchor stays put as the caret
+            let open = ed.completion.open.get();
+            let choice_open = ed.completion.choice_open.get();
+            // Only while a list shows: the anchor stays put as the caret
             // moves otherwise, so typing sends nothing for it.
-            if !ed.completion.open.get() {
+            if !open && !choice_open {
                 return (Point::default(), px(0.0));
             }
             ed.completion.rev.get();
@@ -1862,13 +2148,15 @@ pub(crate) fn marks(ed: Ed) -> impl IntoElement {
             ed.sel_rev.get();
             let st = ed.st.borrow();
             let (caret, height) = st.caret_box(st.primary_head());
-            let start = ed
-                .completion
-                .inner
-                .borrow()
-                .session
-                .as_ref()
-                .map(|s| s.query_start);
+            let inner = ed.completion.inner.borrow();
+            let start = if open {
+                inner.session.as_ref().map(|s| s.query_start)
+            } else {
+                inner
+                    .snippet
+                    .as_ref()
+                    .and_then(|s| s.stops.get(s.at)?.first().map(|r| r.start))
+            };
             let x = match start {
                 Some(start) => st.caret_point(start).x,
                 None => caret.x,
@@ -1948,8 +2236,9 @@ fn ghost(ed: Ed) -> impl IntoElement {
 /// is no room below), with the selected item's documentation beside it.
 pub(crate) fn menu(ed: Ed) -> impl IntoElement {
     let open = ed.completion.open;
+    let choice_open = ed.completion.choice_open;
     when(
-        move || open.get(),
+        move || open.get() || choice_open.get(),
         move || {
             let close = ed.clone();
             overlay()
@@ -1957,7 +2246,13 @@ pub(crate) fn menu(ed: Ed) -> impl IntoElement {
                 .placement(Placement::Bottom)
                 .align(Align::Start)
                 .offset(px(2.0))
-                .on_press_outside(move |_: &Point<Points>| close.hide_completions())
+                .on_press_outside(move |_: &Point<Points>| {
+                    if close.completion.open.get_untracked() {
+                        close.hide_completions();
+                    } else {
+                        close.hide_choice_menu();
+                    }
+                })
                 .child(
                     view()
                         .flex_row()
@@ -2003,6 +2298,28 @@ fn list(ed: Ed) -> impl IntoElement {
                 }
             };
             let row = st.line_height();
+            let open = ed.completion.open.get();
+            if !open {
+                let Some(choices) = inner.snippet.as_ref().and_then(|s| s.choices.get(s.at)) else {
+                    return ListSize {
+                        row,
+                        ..Default::default()
+                    };
+                };
+                let label = choices
+                    .iter()
+                    .take(1000)
+                    .map(|c| c.chars().count())
+                    .max()
+                    .unwrap_or(0);
+                let width = zero * label as f32 + px(ROW_PADDING * 2.0 + 2.0);
+                return ListSize {
+                    width: width.max(px(160.0)).min(px(480.0)),
+                    count: choices.len(),
+                    row,
+                    kind: px(0.0),
+                };
+            }
             let Some(menu) = inner.session.as_ref().and_then(|s| s.menu.as_ref()) else {
                 return ListSize {
                     row,
@@ -2070,33 +2387,53 @@ fn list(ed: Ed) -> impl IntoElement {
 /// The rows of the list in view, and a few more.
 fn rows(ed: Ed, size: ListSize) -> Vec<AnyElement> {
     ed.completion.rev.get();
+    let open = ed.completion.open.get();
     let y = ed.completion.list_y.get();
     let h = size.row;
     let first = ((y.0 / h.0.max(1.0)).floor().max(0.0) as usize).saturating_sub(2);
     let inner = ed.completion.inner.borrow();
-    let Some(menu) = inner.session.as_ref().and_then(|s| s.menu.as_ref()) else {
+    if open {
+        let Some(menu) = inner.session.as_ref().and_then(|s| s.menu.as_ref()) else {
+            return Vec::new();
+        };
+        let last = (first + VISIBLE_ROWS + 4).min(menu.hits.len());
+        return (first.min(last)..last)
+            .map(|i| {
+                let hit = &menu.hits[i];
+                let item = &menu.items[hit.index];
+                row(&ed, i, size, item, hit, i == menu.selected)
+            })
+            .collect();
+    }
+    let Some(snippet) = inner.snippet.as_ref() else {
         return Vec::new();
     };
-    let last = (first + VISIBLE_ROWS + 4).min(menu.hits.len());
+    let Some(choices) = snippet.choices.get(snippet.at) else {
+        return Vec::new();
+    };
+    let last = (first + VISIBLE_ROWS + 4).min(choices.len());
     (first.min(last)..last)
         .map(|i| {
-            let hit = &menu.hits[i];
-            let item = &menu.items[hit.index];
-            row(&ed, i, size, item, hit, i == menu.selected)
+            choice_row(
+                &ed,
+                i,
+                size,
+                &choices[i],
+                snippet.choice_selected == Some(i),
+            )
         })
         .collect()
 }
 
-/// Row `i` of the list.
-fn row(
+/// Shared row box for completion items and snippet choices.
+fn finish_row(
     ed: &Ed,
     i: usize,
-    size: ListSize,
-    item: &EditorCompletionItem,
-    hit: &Hit,
+    h: Points,
     selected: bool,
+    is_choice: bool,
+    content: impl FnOnce(View) -> View,
 ) -> AnyElement {
-    let h = size.row;
     let props = ed.props;
     let desktop = is_desktop();
     let (hover, down, tap) = (ed.clone(), ed.clone(), ed.clone());
@@ -2111,15 +2448,29 @@ fn row(
         .gap(px(ROW_GAP))
         .px(px(ROW_PADDING))
         .focusable(false)
-        .on_mouse_enter(move |_: &MouseEvent| hover.mark_completion(i))
+        .on_mouse_enter(move |_: &MouseEvent| {
+            if is_choice {
+                hover.mark_choice(i);
+            } else {
+                hover.mark_completion(i);
+            }
+        })
         .on(EventKind::PressDown, move |_: &EventPayload| {
             if desktop {
-                down.accept_completion(Some(i));
+                if is_choice {
+                    down.pick_snippet_choice(Some(i));
+                } else {
+                    down.accept_completion(Some(i));
+                }
             }
         })
         .on_press(move || {
             if !desktop {
-                tap.accept_completion(Some(i));
+                if is_choice {
+                    tap.pick_snippet_choice(Some(i));
+                } else {
+                    tap.accept_completion(Some(i));
+                }
             }
         });
     if selected {
@@ -2127,50 +2478,7 @@ fn row(
             .bg(move || theme().accent)
             .text_color(move || theme().accent_foreground);
     }
-    if size.kind.0 > 0.0 {
-        let kind = item.kind.map_or("", EditorCompletionKind::short);
-        el = el.child(parts(
-            text(kind)
-                .flex_none()
-                .w(Length::from(size.kind))
-                .number_of_lines(1)
-                .text_color(move || theme().muted_foreground),
-            props,
-            &[EditorPart::CompletionKind],
-        ));
-    }
-    let label = text("").flex_none().number_of_lines(1).children(
-        runs(&item.label, &hit.highlights)
-            .into_iter()
-            .map(|(run, matched)| {
-                let span = text(run.to_owned());
-                if matched {
-                    parts(
-                        span.font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme().primary),
-                        props,
-                        &[EditorPart::CompletionMatch],
-                    )
-                    .into_element()
-                } else {
-                    span.into_element()
-                }
-            })
-            .collect::<Vec<_>>(),
-    );
-    el = el.child(label);
-    if let Some(detail) = &item.detail {
-        el = el.child(parts(
-            text(detail.to_string())
-                .flex_1()
-                .min_w(px(0.0))
-                .text_right()
-                .number_of_lines(1)
-                .text_color(move || theme().muted_foreground),
-            props,
-            &[EditorPart::CompletionDetail],
-        ));
-    }
+    el = content(el);
     if selected {
         parts(
             el,
@@ -2186,11 +2494,87 @@ fn row(
     }
 }
 
+/// Row `i` of a snippet stop's choice list.
+fn choice_row(
+    ed: &Ed,
+    i: usize,
+    size: ListSize,
+    label: &SharedString,
+    selected: bool,
+) -> AnyElement {
+    let label = label.to_string();
+    finish_row(ed, i, size.row, selected, true, |el| {
+        el.child(text(label).flex_none().number_of_lines(1))
+    })
+}
+
+/// Row `i` of the list.
+fn row(
+    ed: &Ed,
+    i: usize,
+    size: ListSize,
+    item: &EditorCompletionItem,
+    hit: &Hit,
+    selected: bool,
+) -> AnyElement {
+    let props = ed.props;
+    finish_row(ed, i, size.row, selected, false, |mut el| {
+        if size.kind.0 > 0.0 {
+            let kind = item.kind.map_or("", EditorCompletionKind::short);
+            el = el.child(parts(
+                text(kind)
+                    .flex_none()
+                    .w(Length::from(size.kind))
+                    .number_of_lines(1)
+                    .text_color(move || theme().muted_foreground),
+                props,
+                &[EditorPart::CompletionKind],
+            ));
+        }
+        let label = text("").flex_none().number_of_lines(1).children(
+            runs(&item.label, &hit.highlights)
+                .into_iter()
+                .map(|(run, matched)| {
+                    let span = text(run.to_owned());
+                    if matched {
+                        parts(
+                            span.font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().primary),
+                            props,
+                            &[EditorPart::CompletionMatch],
+                        )
+                        .into_element()
+                    } else {
+                        span.into_element()
+                    }
+                })
+                .collect::<Vec<_>>(),
+        );
+        el = el.child(label);
+        if let Some(detail) = &item.detail {
+            el = el.child(parts(
+                text(detail.to_string())
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_right()
+                    .number_of_lines(1)
+                    .text_color(move || theme().muted_foreground),
+                props,
+                &[EditorPart::CompletionDetail],
+            ));
+        }
+        el
+    })
+}
+
 /// The selected item's documentation, beside the list.
 fn documentation(ed: Ed) -> impl IntoElement {
     let props = ed.props;
     dynamic(move || {
         ed.completion.rev.get();
+        if !ed.completion.open.get() {
+            return None;
+        }
         let doc = {
             let inner = ed.completion.inner.borrow();
             let menu = inner.session.as_ref().and_then(|s| s.menu.as_ref())?;
@@ -2245,6 +2629,18 @@ mod tests {
         assert_eq!(f.ranges, vec![4..6]);
         // Multi-byte chars: byte ranges.
         assert_eq!(fuzzy("你好世界", "好世").unwrap().ranges, vec![3..9]);
+    }
+
+    #[test]
+    fn the_turkish_i_letters_match_as_case_pairs() {
+        let items = [item("İstanbul"), item("Isparta"), item("ılık")];
+        // As in the other lists' search; those in the query's letters first.
+        assert_eq!(labels(&items, "is"), ["Isparta", "İstanbul"]);
+        assert_eq!(labels(&items, "İs"), ["İstanbul", "Isparta"]);
+        assert_eq!(labels(&items, "ı"), ["ılık", "Isparta", "İstanbul"]);
+        assert_eq!(labels(&[item("IŞIK")], "ışık"), ["IŞIK"]);
+        // The label's own bytes are highlighted.
+        assert_eq!(filter(&items[..1], "is")[0].highlights, vec![0..3]);
     }
 
     #[test]
@@ -2373,21 +2769,28 @@ mod tests {
             let parsed = snippet::Parsed::parse(source);
             let at = prefix.len();
             let st = state(&format!("{prefix}{}", parsed.text));
-            let stops: Vec<Vec<Range<usize>>> = parsed
-                .stops()
+            let (stops, choices): (Vec<Vec<Range<usize>>>, Vec<Vec<SharedString>>) = parsed
+                .stops_with_choices()
                 .into_iter()
-                .map(|stop| {
-                    stop.into_iter()
+                .map(|(stop, choices)| {
+                    let ranges: Vec<Range<usize>> = stop
+                        .into_iter()
                         .map(|range| at + range.start..at + range.end)
-                        .collect()
+                        .collect();
+                    let choices: Vec<SharedString> =
+                        choices.into_iter().map(SharedString::from).collect();
+                    (ranges, choices)
                 })
-                .collect();
+                .unzip();
             let first = stops[0].clone();
             let mut walk = SnippetWalk {
                 st,
                 session: Some(SnippetSession {
                     stops,
+                    choices,
                     at: 0,
+                    choice_selected: None,
+                    choice_touched: false,
                     implicit_final: !parsed.has_final(),
                 }),
             };
@@ -2403,14 +2806,14 @@ mod tests {
             self.st.selections = Selections::new(all, 0);
         }
 
-        fn apply_outcome(&mut self, outcome: Outcome) {
+        fn apply_outcome(&mut self, outcome: Outcome, from_history: bool) {
             if let Outcome::Edited(changes) = outcome {
                 self.st.changed(&changes);
                 if !changes.is_empty()
                     && self
                         .session
                         .as_mut()
-                        .is_some_and(|session| !session.apply(&changes))
+                        .is_some_and(|session| !session.apply(&changes, from_history))
                 {
                     self.session = None;
                 }
@@ -2422,13 +2825,17 @@ mod tests {
                 let mut buf = [0u8; 4];
                 let s = c.encode_utf8(&mut buf);
                 let outcome = self.st.editing(1, |e| e.insert(s));
-                self.apply_outcome(outcome);
+                self.apply_outcome(outcome, false);
             }
         }
 
         fn run(&mut self, command: super::super::commands::Command) {
+            let from_history = matches!(
+                command,
+                super::super::commands::Command::Undo | super::super::commands::Command::Redo
+            );
             let outcome = self.st.editing(1, |e| e.run(command));
-            self.apply_outcome(outcome);
+            self.apply_outcome(outcome, from_history);
         }
 
         fn tab(&mut self, back: bool) {

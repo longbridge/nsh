@@ -409,8 +409,8 @@ final class ModalHost {
             to.setSystemBarsAppearance(from.getSystemBarsAppearance() & mask, mask);
         } else {
             int mask = LegacySystemBars.LIGHT_BARS;
-            int own = LegacySystemBars.lightBars(activity.getWindow().getDecorView(), mask);
-            LegacySystemBars.setLightBars(window.getDecorView(), own, mask);
+            int own = LegacySystemBars.flags(activity.getWindow().getDecorView(), mask);
+            LegacySystemBars.setFlags(window.getDecorView(), own, mask);
         }
     }
 
@@ -624,6 +624,7 @@ final class ModalHost {
             BackPanel panel = panels.get(i);
             panel.pivot();
             panel.follow(translationY, scale, alpha);
+            mounter.transformed(panel.view);
         }
     }
 
@@ -688,7 +689,10 @@ final class ModalHost {
     private void resetBackTransform() {
         cancelBackSettle();
         backPreview.reset();
-        for (int i = 0; i < backHeld.size(); i++) backHeld.get(i).follow(0, 1, 1);
+        for (int i = 0; i < backHeld.size(); i++) {
+            backHeld.get(i).follow(0, 1, 1);
+            mounter.transformed(backHeld.get(i).view);
+        }
         backHeld.clear();
         mounter.backPreviews.remove(this);
     }

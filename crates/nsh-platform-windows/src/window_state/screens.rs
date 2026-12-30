@@ -295,6 +295,25 @@ impl Screens {
         self.0.iter().find(|s| s.display.primary).or(self.0.first())
     }
 
+    /// Resolves a host [`WindowDisplay`](crate::WindowDisplay) to a monitor,
+    /// falling back to the primary monitor when the index is out of range or
+    /// no distinct secondary monitor is connected.
+    pub(crate) fn resolve(&self, which: crate::WindowDisplay) -> Option<&Screen> {
+        match which {
+            crate::WindowDisplay::Index(index) => self.0.get(index).or_else(|| self.primary()),
+            crate::WindowDisplay::Secondary => {
+                let primary_index = self.0.iter().position(|s| s.display.primary).unwrap_or(0);
+                let primary = self.0.get(primary_index)?;
+                self.0
+                    .iter()
+                    .enumerate()
+                    .find(|&(i, s)| i != primary_index && !rects_overlap(s.native, primary.native))
+                    .map(|(_, s)| s)
+                    .or(Some(primary))
+            }
+        }
+    }
+
     /// The monitor with most of `rect` (pixels), else the nearest.
     pub(crate) fn native_screen(&self, rect: RECT) -> Option<&Screen> {
         self.best(
@@ -343,6 +362,12 @@ impl Screens {
             aa.total_cmp(&ba).then(ad.total_cmp(&bd)).then(ap.cmp(&bp))
         })
     }
+}
+
+/// Whether two monitor rectangles in native pixels overlap (a mirrored or
+/// cloned display covers the same desktop area as the primary monitor).
+fn rects_overlap(a: RECT, b: RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
 
 /// The side of a monitor another touches.
@@ -571,5 +596,134 @@ mod tests {
         );
         assert_eq!(screens.primary().unwrap().display.id, DisplayId(1));
         assert_eq!(screens.by_id(DisplayId(2)).unwrap().scale, 2.0);
+    }
+
+    #[test]
+    fn resolve_single_display() {
+        use crate::WindowDisplay;
+
+        assert_eq!(Screens(Vec::new()).resolve(WindowDisplay::Index(0)), None);
+        assert_eq!(Screens(Vec::new()).resolve(WindowDisplay::Secondary), None);
+
+        let screens = Screens::layout(vec![screen(1, rect(0, 0, 1920, 1080), 1.0, true)]);
+        assert_eq!(
+            screens.resolve(WindowDisplay::Index(0)).unwrap().display.id,
+            DisplayId(1)
+        );
+        assert_eq!(
+            screens
+                .resolve(WindowDisplay::Secondary)
+                .unwrap()
+                .display
+                .id,
+            DisplayId(1)
+        );
+        assert_eq!(
+            screens.resolve(WindowDisplay::Index(1)).unwrap().display.id,
+            DisplayId(1)
+        );
+        assert_eq!(
+            screens.resolve(WindowDisplay::Index(9)).unwrap().display.id,
+            DisplayId(1)
+        );
+    }
+
+    #[test]
+    fn resolve_multi_display() {
+        use crate::WindowDisplay;
+
+        let screens = Screens::layout(vec![
+            screen(2, rect(1920, 0, 4800, 1620), 1.5, false),
+            screen(3, rect(4800, 0, 8640, 2160), 2.0, false),
+            screen(1, rect(0, 0, 1920, 1080), 1.0, true),
+        ]);
+        assert!(screens.0[0].display.primary);
+        assert_eq!(
+            screens.resolve(WindowDisplay::Index(0)).unwrap().display.id,
+            DisplayId(1)
+        );
+        assert_eq!(
+            screens.resolve(WindowDisplay::Index(1)).unwrap().display.id,
+            DisplayId(2)
+        );
+        assert_eq!(
+            screens.resolve(WindowDisplay::Index(2)).unwrap().display.id,
+            DisplayId(3)
+        );
+        assert_eq!(
+            screens
+                .resolve(WindowDisplay::Secondary)
+                .unwrap()
+                .display
+                .id,
+            DisplayId(2)
+        );
+        assert_eq!(
+            screens.resolve(WindowDisplay::Index(3)).unwrap().display.id,
+            DisplayId(1)
+        );
+        assert_eq!(
+            screens
+                .resolve(WindowDisplay::Index(99))
+                .unwrap()
+                .display
+                .id,
+            DisplayId(1)
+        );
+    }
+
+    #[test]
+    fn resolve_secondary_skips_mirrored_and_overlapping_monitors() {
+        use crate::WindowDisplay;
+
+        // An exact mirror of the primary monitor falls back to primary.
+        let mirrored = Screens::layout(vec![
+            screen(1, rect(0, 0, 1920, 1080), 1.0, true),
+            screen(2, rect(0, 0, 1920, 1080), 1.0, false),
+        ]);
+        assert_eq!(
+            mirrored
+                .resolve(WindowDisplay::Secondary)
+                .unwrap()
+                .display
+                .id,
+            DisplayId(1)
+        );
+
+        // An overlapping monitor is skipped in favor of the first disjoint secondary.
+        let overlapping = Screens::layout(vec![
+            screen(1, rect(0, 0, 1920, 1080), 1.0, true),
+            screen(2, rect(960, 0, 2880, 1080), 1.0, false),
+            screen(3, rect(1920, 0, 3840, 1080), 1.5, false),
+        ]);
+        assert_eq!(
+            overlapping
+                .resolve(WindowDisplay::Secondary)
+                .unwrap()
+                .display
+                .id,
+            DisplayId(3)
+        );
+
+        // Touching edges on any side are distinct monitors, not overlaps.
+        for neighbor in [
+            rect(1920, 0, 3840, 1080),
+            rect(-1920, 0, 0, 1080),
+            rect(0, -1080, 1920, 0),
+            rect(0, 1080, 1920, 2160),
+        ] {
+            let screens = Screens::layout(vec![
+                screen(1, rect(0, 0, 1920, 1080), 1.0, true),
+                screen(2, neighbor, 1.5, false),
+            ]);
+            assert_eq!(
+                screens
+                    .resolve(WindowDisplay::Secondary)
+                    .unwrap()
+                    .display
+                    .id,
+                DisplayId(2)
+            );
+        }
     }
 }

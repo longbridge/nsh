@@ -90,7 +90,7 @@ fn a_cached_text_in_a_scroll_view_gives_its_baseline_once_made() {
     // `items-baseline` row (4) of a scroll view (2), seeded or not (the
     // label's text and style measured once outside it, or nothing).
     let tops = |seed: bool| {
-        let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+        let mut c = Core::any(BaselineEngine, size_pt(320.0, 480.0));
         let insert = |parent, child| Op::Insert {
             parent,
             child,
@@ -559,7 +559,7 @@ fn text_a_scroll_makes_as_it_was_estimated_lays_nothing_out_again() {
 /// sample baseline lay nothing out again as scrolling materializes them.
 #[test]
 fn baseline_rows_a_scroll_makes_as_estimated_lay_nothing_out_again() {
-    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let mut c = Core::any(BaselineEngine, size_pt(320.0, 480.0));
     let mut ops = vec![
         Op::Create {
             id: 2,
@@ -660,7 +660,7 @@ fn baseline_rows_a_scroll_makes_as_estimated_lay_nothing_out_again() {
 /// once materialized.
 #[test]
 fn deferred_baseline_does_not_reprepare_samples_past_line_cache_cap() {
-    let mut c = Core::new(BaselineEngine, size_pt(320.0, 200.0));
+    let mut c = Core::any(BaselineEngine, size_pt(320.0, 200.0));
     let mut ops = vec![
         Op::Create {
             id: 2,
@@ -1230,7 +1230,7 @@ fn only_the_same_lines_at_the_left_keep_their_layout() {
 /// catches up when the burst ends; text near the screen follows every width.
 #[test]
 fn far_text_catches_up_when_a_resize_ends() {
-    let mut c = Core::new(
+    let mut c = Core::any(
         WordsEngine {
             greedy: true,
             ..WordsEngine::default()
@@ -1334,7 +1334,7 @@ fn only_greedy_lines_without_a_limit_share_measurements() {
 
 #[test]
 fn a_deferred_cached_text_in_a_baseline_row_computes_its_first_baseline() {
-    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let mut c = Core::any(BaselineEngine, size_pt(320.0, 480.0));
     let insert = |parent, child| Op::Insert {
         parent,
         child,
@@ -1446,7 +1446,7 @@ fn a_deferred_cached_text_in_a_baseline_row_computes_its_first_baseline() {
 
 #[test]
 fn baseline_caches_invalidate_across_style_changes_moves_and_fixed_wrappers() {
-    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let mut c = Core::any(BaselineEngine, size_pt(320.0, 480.0));
     let insert = |parent, child| Op::Insert {
         parent,
         child,
@@ -1705,7 +1705,7 @@ fn baseline_caches_invalidate_across_style_changes_moves_and_fixed_wrappers() {
 #[test]
 fn resizing_a_nested_text_in_a_baseline_row_relays_out_only_that_row() {
     let run_with_rows = |count: usize| -> (u64, u64) {
-        let mut c = Core::new(BaselineEngine, size_pt(1200.0, 800.0));
+        let mut c = Core::any(BaselineEngine, size_pt(1200.0, 800.0));
         let mut ops = Vec::new();
         let mut id: NodeId = 2;
         let mut target_nested = 0;
@@ -1855,7 +1855,7 @@ fn incremental_baseline_layout_equals_layout_from_scratch() {
             },
         );
         let mut next_id: NodeId = 2;
-        let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+        let mut c = Core::any(BaselineEngine, size_pt(320.0, 480.0));
         let mut frames: HashMap<NodeId, Bounds<Points>> = HashMap::new();
 
         let pick_style = |next: &mut dyn FnMut() -> u64, is_text: bool| {
@@ -2031,7 +2031,7 @@ fn incremental_baseline_layout_equals_layout_from_scratch() {
             }
 
             // Build fresh from scratch and compare every live node's frame.
-            let mut fresh = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+            let mut fresh = Core::any(BaselineEngine, size_pt(320.0, 480.0));
             fn build_rec(nodes: &HashMap<NodeId, Entry>, id: NodeId, out: &mut Vec<Op>) {
                 for &child in &nodes[&id].children {
                     let e = &nodes[&child];
@@ -2802,7 +2802,7 @@ fn locale_change_rebuilds_and_remeasures_existing_text_and_inputs() {
     let zh_hk = Locale::parse("zh-HK").unwrap();
 
     let spy = LocaleSpyEngine::default();
-    let mut c = Core::new(spy.clone(), Size::new(Points(400.0), Points(300.0)));
+    let mut c = Core::any(spy.clone(), Size::new(Points(400.0), Points(300.0)));
     c.set_environment(Environment {
         locale: en,
         ..Default::default()
@@ -3032,7 +3032,7 @@ fn stacked_labels_with_a_fractional_line_height_end_where_views_do() {
     // column of labels ended 0.25 point (1x) to 0.33 point (1.5x) a label
     // lower (#4717). Both columns now snap once, at their edges.
     for ratio in [1.0, 1.25, 1.5, 2.0, 2.625] {
-        let mut c = Core::new(FractionalLineEngine, size_pt(320.0, 480.0));
+        let mut c = Core::any(FractionalLineEngine, size_pt(320.0, 480.0));
         at_ratio(&mut c, ratio);
         let mut ops = vec![];
         let column = |ops: &mut Vec<Op>, id: NodeId| {
@@ -3094,7 +3094,7 @@ fn stacked_labels_with_a_fractional_line_height_end_where_views_do() {
 #[test]
 fn text_prepared_is_released_after_commit_and_reprepares_on_change() {
     let engine = CountingPreparedEngine::default();
-    let mut c = Core::new(engine.clone(), Size::new(Points(400.0), Points(300.0)));
+    let mut c = Core::any(engine.clone(), Size::new(Points(400.0), Points(300.0)));
 
     let mut ops = Vec::new();
     let mut next_id = 2u32;
@@ -3468,7 +3468,7 @@ fn bench_text_prepared_retention() {
     let rows = 3_000u32;
     let cols = 5u32;
     let engine = CountingPreparedEngine::default();
-    let mut c = Core::new(engine.clone(), Size::new(Points(1200.0), Points(800.0)));
+    let mut c = Core::any(engine.clone(), Size::new(Points(1200.0), Points(800.0)));
 
     let mut ops = Vec::with_capacity((rows * (1 + cols * 2)) as usize * 2);
     let mut next_id = 2u32;
@@ -3544,7 +3544,7 @@ fn bench_text_prepared_retention() {
 #[test]
 fn equal_texts_in_a_commit_share_one_typesetting() {
     let engine = CountingEngine::default();
-    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    let mut c = Core::any(engine.clone(), size_pt(320.0, 480.0));
     list_of_labels(&mut c, 1000, &|_| "Same label".into());
     // Every row says the same: one preparation for all of them.
     assert_eq!(engine.prepares(), 1);
@@ -3553,7 +3553,7 @@ fn equal_texts_in_a_commit_share_one_typesetting() {
     assert_eq!(c.measure_cache.shared.len(), 0);
 
     let engine = CountingEngine::default();
-    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    let mut c = Core::any(engine.clone(), size_pt(320.0, 480.0));
     list_of_labels(&mut c, 1000, &|i| format!("Row {i}"));
     let rows = c.nodes.iter().filter(|(_, n)| n.kind == Kind::Text).count();
     assert!(rows > 16, "a screen of rows: {rows}");
@@ -3601,10 +3601,36 @@ fn cells_shown_again_prepare_nothing() {
     assert_eq!(*c.text_engine.batched.borrow(), [12, 12]);
 }
 
+/// Once the engine stops, a batch of texts left takes one empty text's
+/// typesetting and layout: the platform is not called for each.
+#[test]
+fn texts_left_once_stopped_share_an_empty_one() {
+    let mut c = Core::new(
+        FakeEngine {
+            batches: true,
+            ..FakeEngine::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    c.set_stop_flag(stop.clone());
+    let labels: Vec<String> = (0..12).map(|i| format!("label {i}")).collect();
+    rows_of(&mut c, 100, &labels);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    c.commit();
+    assert!(c.text_engine.batched.borrow().is_empty());
+    let calls = (c.text_engine.prepares.get() + c.text_engine.layouts.get()) as usize;
+    assert!(
+        calls < labels.len(),
+        "{calls} calls for {} texts",
+        labels.len()
+    );
+}
+
 /// Texts changed together (a list's rows taking other items) are prepared
 /// in one batch before their new sizes are looked at, and are laid out as
-/// an engine preparing each on its own lays them out. A text whose size is
-/// known (rows moved by one) is not in a batch.
+/// an engine preparing each on its own lays them out. Texts whose sizes are
+/// known (rows moved by one) go in one batch for their final layouts.
 #[test]
 fn changed_texts_prepared_in_one_batch() {
     let run = |batches: bool| {
@@ -3679,8 +3705,7 @@ fn changed_texts_prepared_in_one_batch() {
     assert_eq!(seen, expected);
     assert_eq!(prepares, one_by_one, "each text prepared once");
     assert_eq!(none, [0usize; 0]);
-    // None for the texts that moved: their sizes are known.
-    assert_eq!(batched, [10, 10]);
+    assert_eq!(batched, [10, 10, 10]);
 }
 
 /// An engine that prepares in batches gets a page's new texts in one batch

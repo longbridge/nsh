@@ -492,7 +492,7 @@ impl Decoder {
 fn decode(cx: *mut JsContext, list: JsValue) -> Result<(Arc<[MenuItem]>, Functions), JsValue> {
     let mut decoder = Decoder {
         cx,
-        mac: os(cx) == Os::MacOs,
+        mac: nsh_core::keymap::apple_keys(os(cx), false),
         functions: Vec::new(),
         depth: 0,
         budget: dom::MAX_ARRAY_ITEMS,
@@ -580,7 +580,8 @@ unsafe extern "C" fn set_application_menu(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    if !os(cx).is_desktop() {
+    // iOS shows it on an iPad.
+    if !os(cx).is_desktop() && os(cx) != Os::Ios {
         return UNDEFINED;
     }
     let list = arg(argc, argv, 0);
@@ -1812,7 +1813,7 @@ export type MenuItem =
        * the keystroke itself: keys that type, move the caret or delete,
        * and the editing shortcuts, as `nsh/keymap`'s bindings) or
        * `"notEditing"` (never). A key the item leaves goes to the field.
-       * On the GPUI backend. */
+       * On the GPUI backend and iPad. */
       when?: "always" | "auto" | "notEditing";
       /** It cannot be chosen: shown dimmed (default false). */
       disabled?: boolean;
@@ -1863,7 +1864,9 @@ export interface MenuModule {
    * its window roles act on the window whose bar or shortcut chose them. On
    * Linux it belongs to the hidden app host and is not shown in this
    * version (its shortcuts still work, and the app draws its own controls
-   * for the rest). Call it
+   * for the rest). On an iPad it is the app's main menu: the menu bar
+   * (iPadOS 26 and later), or the shortcuts listed while Command is held on
+   * a hardware keyboard. Call it
    * again to change it (in an `effect`, it follows the signals it reads);
    * `null` restores the platform's default menu. */
   setApplicationMenu(items: readonly (MenuItem | null | undefined | false)[] | null): void;
@@ -1902,7 +1905,7 @@ export interface TrayClickEvent {
   /** The icon's frame on the screen, in points, in the coordinates of
    * `displays()` and `setBounds` (from the primary display's top left,
    * `y` growing down): where to place a popup window beside it. `null`
-   * when the system does not say where the icon is (always on Linux). */
+   * when the system does not say where the icon is (Linux on Wayland). */
   bounds: Bounds | null;
 }
 

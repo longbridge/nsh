@@ -13,11 +13,11 @@ supplies padding, colors, borders and state feedback through `classes` and `styl
 |---|---|
 | `mod.rs` | The component: `DataTableProps`, `DataTableEvent`, `DataTableApi` (the ref's methods); the values: `DataTableAlign`, `DataTableSortDirection` (`PropEnum`s), `nsh_base::data_table::ColumnFixed` (`None` / `Left` / `Right`, following GPUI Kit's side naming), `DataTableColumn`, `DataTableColumnGroup`, `DataTableSort`, `DataTableSelection`, `DataTableRange`, `DataTableCell`, ... (`JsObject`s) |
 | `parts.rs` | The parts the app styles: one `parts!` list makes `DataTableClasses`, `DataTableStyles` and `DataTablePart` |
-| `data.rs` | `DataTableRows`: the rows from JS (arrays, or objects by the columns' keys) or from Rust a typed column at a time (`new`, `texts`, `numbers`, `bools`, as the core's `Rows::from_columns`), each field as a `Cell` |
+| `data.rs` | `DataTableRows`: the rows from JS (arrays, or objects by the columns' keys) or from Rust a typed column at a time (`new`, `texts`, `numbers`, `bools`, as the core's `Rows::from_columns`), each field as a `Cell`. A column has a place for every row; past 64 columns or so, one with few cells keeps them by row (`Filling`) |
 | `axis.rs` | `Axis`: one axis's real extent against the extent the scroll views get (see "Huge tables") |
 | `columns.rs` | `Columns`: the columns' order (a hidden column keeps its place), widths and prefix sums, the fixed ones, finding the column at an x, resizing, moving |
 | `selection.rs` | `Selection`, `Selectable` (gpui-component's `rowSelectable`, `columnSelectable`, `cellSelectable`), and `Nav`: what a key moves the selection to |
-| `controller.rs` | `Dt` and `State`: props and the ref's work, revisions bindings subscribe to, presses, keys, resizing, moving, fitting, copying |
+| `controller.rs` | `Dt`, the shared handle most closures keep, of the `Table` and its `State`: props and the ref's work, revisions bindings subscribe to, presses, keys, resizing, moving, fitting, copying |
 | `view.rs` | The view, in layers (below) |
 
 ## Choosing cell content
@@ -29,6 +29,12 @@ custom or native path; tables with no renderer anywhere skip it. Native cells ge
 (`Renderer`'s `JsValue`, nsh-core's `Kind::JsData`): JS calls it again for each value, as a prop's function. A
 `columns` value decoded again holds new renderers, so its custom cells render again.
 `tests/base/data_table.rs` and `tests/compat/cases/base/base-data-table-render.tsx` cover it.
+
+For `renderCell`, a row hash covers fields the app may read even if no column shows them. A sparse table
+indexes its field names and dense columns on the first hash. Later hashes visit those columns and only the
+loose cells in the requested row. Each value is hashed with its field name or array position. The field hashes
+are added in any order, so swapping the first occurrences of two names in other rows leaves this row alone.
+Replacing a column through a Rust builder invalidates the index.
 
 ## Layers
 
@@ -83,6 +89,9 @@ using the same edge ramp as tab drags, measured between the fixed columns. The p
 from its position at grant, not the moving title. Both the drop line and the drop use `Dt::move_target`
 with the current scroll offset. Releasing the drag, cancelling it or changing `columns` clears `column_drag`
 and stops the timer.
+
+A resize goes on while `columns` keeps its keys, so an app can give back each width `onColumnResize` reports.
+A changed key sequence ends it, since `resizing` holds a definition index.
 
 Rows come from `RowWindow::following` (`window.rs`): the rows and columns in view and a few past each edge. The rows'
 and the scrolling columns' origins move by whole device pixels (`region`, `on_pixel`, `view.rs`). The rows and the
@@ -180,7 +189,12 @@ of 120 rows, formatting only the rows a new page brings.
 
 A range copy reads the supplied rows directly in display column order and writes empty fields for unloaded values.
 A rectangle uses the same 100,000-row limit as a column copy. It copies every selected column in each of the
-first 100,000 rows of the range.
+first 100,000 rows of the range. Multi-cell ranges up to 10,000 cells and 1 MiB of HTML (outside a terminal) write an
+HTML `<table style="white-space: pre-wrap;">` alongside TSV (`set_clipboard_item`) in one pass over `data` (empty
+cells as `<td></td>`, normal single-line cells as `<td>...</td>`, whitespace-only cells in `<p>`, and multiline cells
+in `<p><span>...<br style="mso-data-placement:same-cell">...</span></p>` so leading/trailing spaces, trailing breaks,
+and Excel multiline cells survive clipboard parsing). Ranges past either limit, single cells, 1×1 ranges, rows,
+columns, and terminals write plain text only; GPUI drops the HTML flavor and keeps plain text.
 
 ## Live data
 

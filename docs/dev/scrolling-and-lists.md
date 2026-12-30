@@ -205,7 +205,10 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   the start (item 0's side: the top, the bottom of an inverted list), for a list opened at an old item that loads
   what comes before it (a chat's newer messages). It fires when the viewport comes within
   `loadMoreAtStartThreshold` viewports of the start, once per approach: again only after the viewport left that
-  zone, or when the count changed while it stayed there (a page that did not fill the zone). Never where the list
+  zone, or when a page arrived while it stayed there (one that did not fill the zone): the count changed, or a keyed
+  change brought a new first row and left the count (an app that drops as many rows at the end:
+  `ListDiff::first_row_is_new`, asked only for a list with the listener that is long enough to leave the zone; keys
+  are searched only for a page's shape, the old first rows moved down together and as many gone at the end). Never where the list
   opens: only once the user scrolled it (an offset report that is not a pending scroll's, beyond a point of
   rounding) or a scroll command moved it (`initialScrollIndex`, `scrollToIndex`, ...; `ListState::pin`), so a list
   opening at its newest item asks for nothing, and one opening at item 2 with `initialScrollIndex` does. The page
