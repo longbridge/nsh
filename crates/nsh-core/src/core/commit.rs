@@ -6,7 +6,12 @@ impl<M: TextEngine> Core<M> {
     /// Finishes a turn: rebuilds text, runs layout, updates lists and
     /// returns the mount items, or `None` when nothing changed.
     pub fn commit(&mut self) -> Option<MountBatch> {
+        self.components.committing = true;
+        if !self.components.slots_waiting.is_empty() {
+            self.settle_slots();
+        }
         let batch = self.commit_items();
+        self.components.committing = false;
         // The hosts the children left have rendered: an entry left (a host
         // that made no element for the child) must not spare a later one.
         self.components.left_each.clear();
@@ -146,11 +151,8 @@ impl<M: TextEngine> Core<M> {
         }
         self.split_scoped_frames();
         self.mark_shader_inputs();
-        if !self.transition_starts.is_empty() {
-            // Before the changes they are about: the platform pictures what
-            // showed before them.
-            let starts = std::mem::take(&mut self.transition_starts);
-            self.mount.splice(0..0, starts);
+        if !self.transition_values.is_empty() {
+            self.start_transitions();
         }
         if std::mem::take(&mut self.tab_places_stale)
             && !self.overlay_state.shown_overlays.is_empty()
@@ -597,9 +599,14 @@ impl<M: TextEngine> Core<M> {
             let node = &self.nodes[key as usize];
             if id != crate::ROOT_ID
                 && let Some(backend) = &self.window_backend
-                && let Command::Desktop(desktop) = &command
+                && let Command::Desktop(desktop) = &mut command
                 && desktop.is_window_command()
             {
+                // It does not leave with the batch, which is converted as a
+                // whole ([`Core::scale_mount`]).
+                if self.ui_scale != 1.0 {
+                    super::ui_scale::desktop_command(desktop, self.ui_scale);
+                }
                 backend.command(id, desktop);
                 continue;
             }

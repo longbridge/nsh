@@ -1106,6 +1106,15 @@ pub(crate) struct Mounter {
     mtm: MainThreadMarker,
 }
 
+/// Ends the press `recognizer` follows, if it is one, without a press.
+fn end_press(recognizer: &UIGestureRecognizer) {
+    if recognizer.downcast_ref::<PressRecognizer>().is_some() && recognizer.isEnabled() {
+        // Turning a recognizer off cancels its gesture.
+        recognizer.setEnabled(false);
+        recognizer.setEnabled(true);
+    }
+}
+
 impl Mounter {
     pub(crate) fn new(
         mtm: MainThreadMarker,
@@ -3206,6 +3215,7 @@ impl Mounter {
                 crate::input::close_edit_menu(input.editor_view())
             }
             (Command::ClearJsResponder, _) => self.clear_js_responder(),
+            (Command::EndPresses, _) => self.end_presses(id),
             (Command::Announce(text), _) => crate::system::announce(&text),
             (Command::Haptic(haptic), _) => self.target.haptics().play(haptic, self.mtm),
             (Command::Orientations(bits), _) if id == nsh_core::ROOT_ID => {
@@ -3962,12 +3972,7 @@ impl Mounter {
         let mut current = s.native.view().superview();
         while let Some(v) = current {
             for recognizer in v.gestureRecognizers().iter().flat_map(|r| r.iter()) {
-                if recognizer.downcast_ref::<PressRecognizer>().is_some() && recognizer.isEnabled()
-                {
-                    // Turning a recognizer off cancels its gesture.
-                    recognizer.setEnabled(false);
-                    recognizer.setEnabled(true);
-                }
+                end_press(&recognizer);
             }
             let scroll = v
                 .downcast_ref::<UIScrollView>()
@@ -3993,6 +3998,23 @@ impl Mounter {
                 }
             }
             current = v.superview();
+        }
+    }
+
+    /// A responder took the touches on `id` as they moved: the presses on
+    /// it and inside it end without a press.
+    fn end_presses(&self, id: NodeId) {
+        let Some(s) = self.slot(id) else { return };
+        let view = s.native.view();
+        for (_, tracker) in &self.touch_trackers {
+            for recognizer in tracker.recognizers() {
+                if recognizer
+                    .view()
+                    .is_some_and(|on| on.isDescendantOfView(view))
+                {
+                    end_press(&recognizer);
+                }
+            }
         }
     }
 
