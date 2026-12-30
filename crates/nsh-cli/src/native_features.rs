@@ -318,7 +318,7 @@ const PART_FEATURES: &[&str] = &[
 
 /// Degrading optional features that also have Link Kit gates of their own
 /// (`nsh_feature_*`) without being load-failing `HOST_PARTS`.
-const FEATURE_GATES: &[&str] = &["shader", "websocket"];
+const FEATURE_GATES: &[&str] = &["shader", "websocket", "updater"];
 
 /// Official `nsh-extra` modules that have Link Kit gates (`nsh_part_extra_*`).
 const EXTRA_LINK_MODULES: &[&str] = &["camera", "location", "photos", "push", "share", "speech"];
@@ -380,9 +380,10 @@ pub(crate) fn part_gates(
         {
             continue;
         }
-        if choice.feature == "websocket" {
-            if !gates.iter().any(|g| g == "nsh_feature_websocket") {
-                gates.push("nsh_feature_websocket".to_owned());
+        if BY_MODULE.iter().any(|(f, _)| *f == choice.feature) {
+            let gate = format!("nsh_feature_{}", choice.feature);
+            if !gates.contains(&gate) {
+                gates.push(gate);
             }
             continue;
         }
@@ -797,6 +798,24 @@ mod tests {
             explicit_ws.iter().any(|g| g == "nsh_feature_websocket"),
             "{explicit_ws:?}"
         );
+
+        // The updater: imported (its prompt's part too), or kept by name.
+        let updater = "nsh_feature_updater".to_owned();
+        let with_updater =
+            bundle("import { promptForUpdate } from 'nsh/updater'; use(promptForUpdate);");
+        for (uses, keep, linked) in [
+            (&plain, vec![], false),
+            (&with_updater, vec![], true),
+            (&plain, vec!["updater".to_owned()], true),
+        ] {
+            let gates = part_gates(
+                Some(uses),
+                &keep,
+                RustCodeUse::default(),
+                PackageTarget::Macos,
+            );
+            assert_eq!(gates.contains(&updater), linked, "{gates:?}");
+        }
 
         assert_eq!(
             extra_gates(&["speech".into(), "location".into(), "speech".into()]),

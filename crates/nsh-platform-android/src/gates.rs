@@ -1,8 +1,8 @@
 //! The gates of the parts an app may leave out (`link-gates`, #1644).
 //!
 //! The prebuilt release library reaches each part of `nsh/base` but the core,
-//! the standard modules `zlib` and `crypto`, shaders and the WebSocket client
-//! only through an external symbol the linker resolves: this crate's
+//! the standard modules `zlib` and `crypto`, shaders, the WebSocket
+//! client and the updater only through an external symbol the linker resolves: this crate's
 //! [`build.rs`](../build.rs) points every gate at its part, and `nsh package`
 //! links the same objects again with the gates of what an app does not use
 //! pointed at an empty function. The linker then drops that code, as if the
@@ -26,6 +26,8 @@ mod feature_gates {
         fn nsh_feature_shader();
         #[cfg(feature = "websocket")]
         fn nsh_feature_websocket();
+        #[cfg(feature = "updater")]
+        fn nsh_feature_updater();
     }
 
     #[cfg(feature = "shader")]
@@ -41,6 +43,12 @@ mod feature_gates {
         nsh_js::standard_gates::enable_websocket();
     }
 
+    #[cfg(feature = "updater")]
+    #[unsafe(no_mangle)]
+    fn nsh_have_feature_updater() {
+        nsh_core::runtime::install_native_updater();
+    }
+
     pub(crate) fn install() {
         // SAFETY: the linker resolves each gate to `nsh_have_feature_*` or
         // `nsh_feature_none`, both `fn()`.
@@ -51,6 +59,10 @@ mod feature_gates {
         #[cfg(feature = "websocket")]
         unsafe {
             nsh_feature_websocket();
+        }
+        #[cfg(feature = "updater")]
+        unsafe {
+            nsh_feature_updater();
         }
     }
 }

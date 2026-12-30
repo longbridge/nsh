@@ -31,10 +31,12 @@ The prebuilt runners have everything, and on macOS (arm64), iOS (arm64 device & 
 (x86_64) `xtask dist` builds a link kit (`runner_link.rs`, `link-gates`) that relinks the prebuilt runner with only the
 `nsh/base` parts, `nsh-extra` modules (`nsh_part_extra_*`), standard JS modules (`zlib`, `crypto` via `nsh_std_zlib` /
 `nsh_std_crypto`), and optional engine features (`shader` via `nsh_feature_shader`, `websocket` via
-`nsh_feature_websocket`) the app imports (or explicitly keeps in `nsh.json` `"features"`) in under a second (passing
+`nsh_feature_websocket`, `updater` via `nsh_feature_updater`) the app imports (or explicitly keeps in `nsh.json` `"features"`) in under a second (passing
 `-dead_strip_dylibs` on Apple targets to drop unused system frameworks). TSX apps whose only Rust crate is NSH's own
 `nsh-extra` also package through this sub-second Link Kit when the installed runner's kit contains the requested
-`nsh_part_extra_*` gates. `nsh-ios-app` gates them via Mach-O aliases in
+`nsh_part_extra_*` gates. The Apple runners are compiled without LLVM's global merging (`NO_MERGED_GLOBALS` in
+`crates/xtask/src/dist.rs`): it puts the variables of unrelated code in one symbol, which `-dead_strip` keeps or drops
+whole. `nsh-ios-app` gates them via Mach-O aliases in
 `crates/nsh-ios-app/build.rs`, and `nsh package --target ios` / `ios-simulator` relinks via `runner_link::Os::Ios`
 (reusing `macos-linker`) whenever an iOS link kit (`nsh-ios-app.link/`) sits beside the prebuilt runner. Android's release `libnsh.so` has a kit per ABI
 (`runtime/android/release/link/<abi>/`, the component `android-link-kit`): its gates are `src/gates.rs` and `build.rs`

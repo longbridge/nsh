@@ -140,6 +140,10 @@ webview-no-downloads = []
 # App self-updates (`nsh/updater`, on nsh-updater). Without it a check finds
 # nothing and downloads, installs and package restarts reject.
 updater = ["dep:nsh-updater"]
+# Route the native updater through `runtime::install_native_updater` so Link
+# Kits can dead-strip it, nsh-updater's archive code (zip, tar) with it, when
+# `nsh_feature_updater` is aliased to a no-op.
+updater-gate = []
 
 # Native socket/file implementations. Browser WebSockets and files use
 # the host services; their shared checks do not need these dependencies.

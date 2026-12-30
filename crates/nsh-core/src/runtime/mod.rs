@@ -56,6 +56,14 @@ pub use updater::{
 #[doc(hidden)]
 pub use websocket::install_native_websocket;
 
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "updater",
+    feature = "updater-gate"
+))]
+#[doc(hidden)]
+pub use updater::install_native_updater;
+
 /// Whether this build has `nsh/updater` (the `updater` feature), so
 /// [`UpdaterHost::host_profile`] exists. `nsh-engine` checks it at compile
 /// time: a platform that turns on `nsh-core/updater` without

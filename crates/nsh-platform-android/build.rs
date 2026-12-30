@@ -64,10 +64,17 @@ fn link_gates() {
     }
     for (module, needs) in [("zlib", "ZLIB"), ("crypto", "CRYPTO")] {
         if feature(needs) {
-            gate(&format!("nsh_std_{module}"), &format!("nsh_have_std_{module}"));
+            gate(
+                &format!("nsh_std_{module}"),
+                &format!("nsh_have_std_{module}"),
+            );
         }
     }
-    for (name, needs) in [("shader", "SHADER"), ("websocket", "WEBSOCKET")] {
+    for (name, needs) in [
+        ("shader", "SHADER"),
+        ("websocket", "WEBSOCKET"),
+        ("updater", "UPDATER"),
+    ] {
         if feature(needs) {
             gate(
                 &format!("nsh_feature_{name}"),

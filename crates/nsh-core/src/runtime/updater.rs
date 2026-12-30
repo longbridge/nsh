@@ -444,7 +444,7 @@ impl Updater {
         options: Option<UpdateCheckOptions>,
         sys: System,
     ) -> Later<Option<AppUpdate>> {
-        Later::new(native::check(sys, options.unwrap_or_default()))
+        Later::new(ops::check(sys, options.unwrap_or_default()))
     }
 
     /// Downloads the update the last `checkForUpdate` found and checks it
@@ -468,7 +468,7 @@ impl Updater {
             Box::new(move |progress| callback.post(progress)) as Box<dyn Fn(UpdateProgress)>
         });
         let signal = options.and_then(|options| options.signal);
-        Later::new(native::download(sys, on_progress, signal))
+        Later::new(ops::download(sys, on_progress, signal))
     }
 
     /// Replaces the installed app with the downloaded update and restarts
@@ -483,7 +483,7 @@ impl Updater {
     /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` if there is no installable
     /// update. A failed replacement leaves the app as it was.
     pub(crate) fn install_and_restart(sys: System) -> Later<()> {
-        Later::new(native::install(sys, None))
+        Later::new(ops::install(sys, None))
     }
 
     /// Replaces the installed app with the downloaded update when the app
@@ -501,7 +501,7 @@ impl Updater {
     /// fails as the app quits (the app was moved meanwhile, say), the app
     /// stays as it was and quits all the same, the failure logged.
     pub(crate) fn install_on_quit(sys: System) -> Later<()> {
-        Later::new(native::install_on_quit(sys, None))
+        Later::new(ops::install_on_quit(sys, None))
     }
 
     /// Checks for a newer version as `checkForUpdate` does and asks the
@@ -552,7 +552,7 @@ impl Updater {
         sys: System,
     ) -> Later<Option<PackageUpdate>> {
         let options = options.unwrap_or_default();
-        Later::new(native::check_package(sys, options.locale, options.url))
+        Later::new(ops::check_package(sys, options.locale, options.url))
     }
 
     /// Downloads the package the last `checkForPackage` found, checks it
@@ -572,7 +572,7 @@ impl Updater {
         #[args(progress)] on_progress: Option<Callback<UpdateProgress>>,
         sys: System,
     ) -> Later<()> {
-        Later::new(native::download_package(sys, on_progress))
+        Later::new(ops::download_package(sys, on_progress))
     }
 
     /// Restarts the app into the downloaded package: this run ends as when
@@ -587,7 +587,7 @@ impl Updater {
     /// app's next start. With the updater enabled, rejects with
     /// `ERR_NSH_UPDATE_NOT_DOWNLOADED` if there is no downloaded package.
     pub(crate) fn restart_to_package(sys: System) -> Later<()> {
-        Later::new(native::restart_to_package(sys))
+        Later::new(ops::restart_to_package(sys))
     }
 
     /// The signed package this run's code came from: its version and build;
@@ -616,12 +616,7 @@ impl Updater {
         sys: System,
     ) -> Later<Option<ExtensionUpdate>> {
         let options = options.unwrap_or_default();
-        Later::new(native::check_extension(
-            sys,
-            id,
-            options.locale,
-            options.url,
-        ))
+        Later::new(ops::check_extension(sys, id, options.locale, options.url))
     }
 
     /// Downloads the build `checkForExtension` found (`available`, its
@@ -640,7 +635,7 @@ impl Updater {
         #[args(progress)] on_progress: Option<Callback<UpdateProgress>>,
         sys: System,
     ) -> Later<()> {
-        Later::new(native::download_extension(sys, available, on_progress))
+        Later::new(ops::download_extension(sys, available, on_progress))
     }
 
     /// The extension packages installed for the app, by id, as this run's
@@ -712,6 +707,121 @@ fn unavailable() -> JsError {
     )
     .with_code(codes::UNAVAILABLE)
 }
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "updater",
+    feature = "updater-gate"
+))]
+use gate as ops;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "updater",
+    not(feature = "updater-gate")
+))]
+use native as ops;
+#[cfg(any(target_arch = "wasm32", not(feature = "updater")))]
+use off as ops;
+
+/// [`native`] behind the Link Kit gate `nsh_feature_updater`: nothing but
+/// [`install_native_updater`] names it, so the runner of an app that does not
+/// import `nsh/updater` links [`off`] alone.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "updater",
+    feature = "updater-gate"
+))]
+mod gate {
+    use std::{future::Future, pin::Pin, sync::OnceLock};
+
+    pub(super) use super::native::Pending;
+    use super::*;
+
+    type Work<T> = Pin<Box<dyn Future<Output = T>>>;
+
+    macro_rules! gated {
+        ($(async fn $name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {
+            struct Ops {
+                found: fn(&System) -> Option<Rc<Pending>>,
+                updating: fn(&System) -> bool,
+                $($name: fn($($ty),*) -> Work<$out>,)*
+            }
+
+            static OPS: OnceLock<Ops> = OnceLock::new();
+
+            /// Turns the updater on, before the app runs.
+            #[doc(hidden)]
+            pub fn install_native_updater() {
+                // Opaque, or the optimizer calls `native` directly.
+                let _ = OPS.set(std::hint::black_box(Ops {
+                    found: native::found,
+                    updating: native::updating,
+                    $($name: |$($arg),*| Box::pin(native::$name($($arg),*)),)*
+                }));
+            }
+
+            $(pub(super) async fn $name($($arg: $ty),*) -> $out {
+                match OPS.get() {
+                    Some(ops) => (ops.$name)($($arg),*).await,
+                    None => off::$name($($arg),*).await,
+                }
+            })*
+        };
+    }
+
+    gated! {
+        async fn check(sys: System, options: UpdateCheckOptions) -> Result<Option<AppUpdate>, JsError>;
+        async fn shipped(sys: System) -> (Option<String>, Option<String>);
+        async fn download(
+            sys: System,
+            on_progress: Option<Box<dyn Fn(UpdateProgress)>>,
+            signal: Option<AbortSignal>
+        ) -> Result<(), JsError>;
+        async fn download_held(
+            sys: System,
+            update: Rc<Pending>,
+            on_progress: Option<Box<dyn Fn(UpdateProgress)>>
+        ) -> Result<(), JsError>;
+        async fn install(sys: System, update: Option<Rc<Pending>>) -> Result<(), JsError>;
+        async fn install_on_quit(sys: System, update: Option<Rc<Pending>>) -> Result<(), JsError>;
+        async fn check_package(
+            sys: System,
+            locale: Option<String>,
+            url: Option<String>
+        ) -> Result<Option<PackageUpdate>, JsError>;
+        async fn download_package(
+            sys: System,
+            on_progress: Option<Callback<UpdateProgress>>
+        ) -> Result<(), JsError>;
+        async fn restart_to_package(sys: System) -> Result<(), JsError>;
+        async fn check_extension(
+            sys: System,
+            id: String,
+            locale: Option<String>,
+            url: Option<String>
+        ) -> Result<Option<ExtensionUpdate>, JsError>;
+        async fn download_extension(
+            sys: System,
+            wanted: ExtensionUpdate,
+            on_progress: Option<Callback<UpdateProgress>>
+        ) -> Result<(), JsError>;
+    }
+
+    pub(super) fn found(sys: &System) -> Option<Rc<Pending>> {
+        OPS.get().and_then(|ops| (ops.found)(sys))
+    }
+
+    pub(super) fn updating(sys: &System) -> bool {
+        OPS.get().is_some_and(|ops| (ops.updating)(sys))
+    }
+}
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "updater",
+    feature = "updater-gate"
+))]
+#[doc(hidden)]
+pub use gate::install_native_updater;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "updater"))]
 mod native {
@@ -1042,7 +1152,7 @@ mod native {
 
     /// The app's display name and version as it was packaged
     /// (`nsh-updater.json`), when it has them.
-    pub(super) async fn shipped(sys: &System) -> (Option<String>, Option<String>) {
+    pub(super) async fn shipped(sys: System) -> (Option<String>, Option<String>) {
         let Some(host) = sys.updater.clone() else {
             return (None, None);
         };
@@ -6155,10 +6265,15 @@ mod native {
     }
 }
 
-/// Nothing updates on the web (a deploy updates its apps), nor in a build
-/// without the `updater` feature.
-#[cfg(any(target_arch = "wasm32", not(feature = "updater")))]
-mod native {
+/// Nothing updates on the web (a deploy updates its apps), in a build
+/// without the `updater` feature, nor in a runner linked without it
+/// ([`gate`]).
+#[cfg(any(
+    target_arch = "wasm32",
+    not(feature = "updater"),
+    feature = "updater-gate"
+))]
+mod off {
     use std::rc::Rc;
 
     use super::*;
@@ -6187,7 +6302,10 @@ mod native {
     }
 
     /// No check finds an update to install.
+    #[cfg(any(target_arch = "wasm32", not(feature = "updater")))]
     pub(super) enum Pending {}
+    #[cfg(all(not(target_arch = "wasm32"), feature = "updater"))]
+    use super::native::Pending;
 
     pub(super) fn found(_: &System) -> Option<Rc<Pending>> {
         None
@@ -6209,7 +6327,7 @@ mod native {
         Ok(None)
     }
 
-    pub(super) async fn shipped(_: &System) -> (Option<String>, Option<String>) {
+    pub(super) async fn shipped(_: System) -> (Option<String>, Option<String>) {
         (None, None)
     }
 

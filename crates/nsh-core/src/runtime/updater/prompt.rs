@@ -13,7 +13,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{AppUpdate, UpdateProgress, native};
+use super::{AppUpdate, UpdateProgress, ops};
 use crate::{
     element::{JsError, JsObject, Local, System},
     ops::{AlertDialogRequest, DialogButton, DialogButtonStyle},
@@ -121,7 +121,7 @@ pub struct UpdatePrompt {
     pub automatic: bool,
     /// The update itself, when the app can install it: what the prompt
     /// downloads and installs, also once a later check found another.
-    pub(super) update: Option<Rc<native::Pending>>,
+    pub(super) update: Option<Rc<ops::Pending>>,
     sys: System,
     url: String,
 }
@@ -152,24 +152,24 @@ impl UpdatePrompt {
         let progress = Box::new(move |p: UpdateProgress| {
             on_progress(p.received as u64, p.total.map(|t| t as u64))
         });
-        self.updating(move |sys, update| native::download_held(sys, update, Some(progress)))
+        self.updating(move |sys, update| ops::download_held(sys, update, Some(progress)))
     }
 
     /// Installs the downloaded update and restarts the app into it.
     pub fn install_and_restart(&self) -> impl Future<Output = Result<(), String>> + 'static {
-        self.updating(|sys, update| native::install(sys, Some(update)))
+        self.updating(|sys, update| ops::install(sys, Some(update)))
     }
 
     /// Installs the downloaded update as the app quits.
     pub fn install_on_quit(&self) -> impl Future<Output = Result<(), String>> + 'static {
-        self.updating(|sys, update| native::install_on_quit(sys, Some(update)))
+        self.updating(|sys, update| ops::install_on_quit(sys, Some(update)))
     }
 
     /// Runs `work` on the prompt's update, the prompt known meanwhile as the
     /// one that updates ([`Prompts::updating`]).
     fn updating<F: Future<Output = Result<(), JsError>>>(
         &self,
-        work: impl FnOnce(System, Rc<native::Pending>) -> F + 'static,
+        work: impl FnOnce(System, Rc<ops::Pending>) -> F + 'static,
     ) -> impl Future<Output = Result<(), String>> + 'static {
         let prompt = self.clone();
         async move {
@@ -336,7 +336,7 @@ pub(super) async fn run(sys: System, prompts: Rc<Prompts>, options: UpdatePrompt
     let Some(checking) = Check::begin(prompts.clone(), options.channel.clone(), quiet) else {
         return;
     };
-    let (name, current) = native::shipped(&sys).await;
+    let (name, current) = ops::shipped(sys.clone()).await;
     let app_name = name.unwrap_or_else(executable_name);
     let current_version = current.unwrap_or_default();
     let check = super::UpdateCheckOptions {
@@ -344,7 +344,7 @@ pub(super) async fn run(sys: System, prompts: Rc<Prompts>, options: UpdatePrompt
         locale: options.locale,
         url: None,
     };
-    let checked = native::check(sys.clone(), check).await;
+    let checked = ops::check(sys.clone(), check).await;
     let superseded = checking.1.superseded.get();
     drop(checking);
     if superseded {
@@ -366,7 +366,7 @@ pub(super) async fn run(sys: System, prompts: Rc<Prompts>, options: UpdatePrompt
         }
         // Refused, as an update already downloads or installs: the user
         // sees it where the prompt shows it.
-        Err(_) if !quiet && native::updating(&sys) => {
+        Err(_) if !quiet && ops::updating(&sys) => {
             let updating = prompts.updating.borrow().clone();
             if !updating.is_some_and(|prompt| present(&prompt)) {
                 alert(
@@ -391,7 +391,7 @@ pub(super) async fn run(sys: System, prompts: Rc<Prompts>, options: UpdatePrompt
         }
     };
     // Before anything waits: the next check replaces it.
-    let found = native::found(&sys);
+    let found = ops::found(&sys);
     let AppUpdate {
         version,
         notes,
@@ -406,8 +406,8 @@ pub(super) async fn run(sys: System, prompts: Rc<Prompts>, options: UpdatePrompt
         Next::InstallOnQuit => {
             let installed = async {
                 let update = found.ok_or_else(super::unavailable)?;
-                native::download_held(sys.clone(), update.clone(), None).await?;
-                native::install_on_quit(sys, Some(update)).await
+                ops::download_held(sys.clone(), update.clone(), None).await?;
+                ops::install_on_quit(sys, Some(update)).await
             };
             match installed.await {
                 Ok(()) => log::info!("updater: version {version} installs as the app quits"),

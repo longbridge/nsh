@@ -497,6 +497,8 @@ fn ios_runtimes(root: &Path, release: &Path, out: &Path) -> anyhow::Result<()> {
                 "--",
                 "-C",
                 "save-temps",
+                "-C",
+                NO_MERGED_GLOBALS,
                 "--print",
                 &print,
             ],
@@ -637,6 +639,13 @@ fn windows_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result
     Ok(())
 }
 
+/// Keeps LLVM from placing the variables of unrelated code in one symbol
+/// (`__MergedGlobals`), which it does for Mach-O. `-dead_strip` keeps a symbol
+/// whole, so one variable in use kept what the others point at: the lazily
+/// compiled patterns of formulas and shader keywords, and with them the regex
+/// engines, stayed in runners linked without either.
+const NO_MERGED_GLOBALS: &str = "llvm-args=-enable-global-merge=false";
+
 /// The macOS release runner. On Apple silicon it is linked from the one
 /// object of a fat LTO build, and its link kit made next to it (#1644): `nsh
 /// package` links it again with only the parts an app imports, with the
@@ -681,6 +690,8 @@ fn macos_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result<(
             "--",
             "-C",
             "save-temps",
+            "-C",
+            NO_MERGED_GLOBALS,
             "--print",
             &print,
         ],
