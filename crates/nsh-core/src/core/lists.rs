@@ -226,7 +226,11 @@ impl<M: TextEngine> Core<M> {
 
     /// Measures rendered cells, keeps the visible content anchored, picks
     /// the items to render and positions the cells of every list.
-    pub(super) fn update_lists(&mut self, relayout: bool) {
+    pub(super) fn update_lists(
+        &mut self,
+        relayout: bool,
+        item_type: &mut impl FnMut(NodeId, u32) -> u32,
+    ) {
         // A cell measured before JS's render of its content arrives would
         // record the size of its empty placeholders.
         let mut awaiting = std::mem::take(&mut self.awaiting_renders);
@@ -242,7 +246,7 @@ impl<M: TextEngine> Core<M> {
             {
                 continue;
             }
-            self.update_list(key, relayout, None);
+            self.update_list(key, relayout, None, item_type);
         }
         if !self.parent_lists.is_empty() {
             if self.outer_moved {
@@ -257,7 +261,7 @@ impl<M: TextEngine> Core<M> {
                 let Some(outer) = self.outer_input(key) else {
                     continue;
                 };
-                self.update_list(key, relayout, Some(outer));
+                self.update_list(key, relayout, Some(outer), item_type);
             }
         }
         if !self.sticky_nodes.is_empty()
@@ -377,6 +381,7 @@ impl<M: TextEngine> Core<M> {
         key: Key,
         relayout: bool,
         outer: Option<parent_viewport::OuterInput>,
+        item_type: &mut impl FnMut(NodeId, u32) -> u32,
     ) {
         let moved = match &outer {
             Some(o) => self.nodes[key as usize]
@@ -718,7 +723,7 @@ impl<M: TextEngine> Core<M> {
         list.paced = paced;
         list.cost_first = !paced;
         let mut binds = Vec::new();
-        let edges = list.update_window(&mut binds);
+        let edges = list.update_window_typed(&mut binds, |index| item_type(id, index));
         if edges.end {
             self.events.push(crate::element::JsEvent::Event(
                 id,
