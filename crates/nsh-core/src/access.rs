@@ -417,6 +417,7 @@ const WSL_SERVER: &str = "wsl$";
 /// under [`WSL_SERVER`]. `None` for any other path. It reads the registry
 /// for a path of that form only, and never the disk, which could start the
 /// distribution on the engine thread.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn wsl_path(path: &Path) -> Option<(PathBuf, PathBuf)> {
     #[cfg(windows)]
     {

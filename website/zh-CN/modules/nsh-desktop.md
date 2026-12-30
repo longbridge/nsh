@@ -733,7 +733,7 @@ if (path) {
 
 `openPath(path)` 用默认应用打开本地文件或文件夹，`revealPath(path)` 在文件管理器（Finder、文件资源管理器、桌面的文件管理器）中选中显示它，`moveToTrash(path)` 把它移到废纸篓（Windows 上为回收站）。它们从 `nsh/desktop` 导入；Rust 代码对应 `nsh_core::prelude` 的 `open_path`、`reveal_path` 和 `move_to_trash`。
 
-`openPath` 和 `revealPath` 接受 `capabilities.fs.read` 授权的绝对路径，或用户选择、保存、粘贴、拖入的路径，否则以 `ERR_ACCESS_DENIED` 拒绝。`openUrl` 不打开 `file:` URL，请用 `openPath`。用 `openPath` 打开程序、脚本或应用包会运行它，和在文件管理器中双击一样，因此 `fs.read` 只授权给应用确实要从中打开文件的文件夹。`moveToTrash` 会移除该项，因此需要 `capabilities.fs.write` 覆盖该绝对路径（或在 `FileDialog.saveFile` 中选定的路径）。系统告知去向时（macOS）返回新路径，否则返回 `null`；符号链接移动的是链接本身，而不是它指向的内容。三者在 iOS、Android 和 Web 上都以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝。
+`openPath` 和 `revealPath` 接受 `capabilities.fs.read` 授权的绝对路径，或用户选择、保存、粘贴、拖入的路径，否则以 `ERR_ACCESS_DENIED` 拒绝。`openUrl` 不打开 `file:` URL，请用 `openPath`。用 `openPath` 打开程序、脚本或应用包会运行它，和在文件管理器中双击一样，因此 `fs.read` 只授权给应用确实要从中打开文件的文件夹。`moveToTrash` 会移除该项，因此需要 `capabilities.fs.write` 覆盖该绝对路径（或在 `FileDialog.saveFile` 中选定的路径）。系统告知去向时（macOS）返回新路径，否则返回 `null`；符号链接移动的是链接本身，而不是它指向的内容。与 `fs/promises` 不同，根目录 `"/"` 在这里不包含 WSL 发行版：三者都以 `ERR_ACCESS_DENIED` 拒绝这类路径。三者在 iOS、Android 和 Web 上都以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝。
 
 ### 单实例
 

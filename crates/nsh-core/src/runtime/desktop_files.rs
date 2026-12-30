@@ -32,16 +32,18 @@ fn desktop_only(sys: &System, what: &str) -> Result<(), JsError> {
 /// Checks `path` is absolute and granted for reading, as written and as
 /// resolved through its links: the system opens what a link points to, so
 /// a link inside a granted folder leads nowhere outside it. Gives the
-/// resolved path, the one the system is asked to open.
+/// resolved path, the one the system is asked to open. It resolves the path
+/// as written, on the engine thread, so it takes none in a WSL distribution
+/// that only `"/"` grants.
 fn readable(sys: &System, path: &str) -> Result<String, JsError> {
     if !Path::new(path).is_absolute() {
         return Err(JsError::Type(format!("`{path}` is not an absolute path")));
     }
-    super::fs::grant(sys, path, false)?;
+    super::fs::grant_with(sys, path, false, false)?;
     let real = crate::access::canonicalize(Path::new(path))
         .map_err(|error| JsError::from(error).with("path", path))?;
     let real = real.display().to_string();
-    super::fs::grant(sys, &real, false)?;
+    super::fs::grant_with(sys, &real, false, false)?;
     Ok(real)
 }
 
@@ -49,20 +51,20 @@ fn readable(sys: &System, path: &str) -> Result<String, JsError> {
 /// its folder resolved through links. The last name stays as written: the
 /// trash takes a link itself, not what it points to, and a link inside a
 /// granted folder is the app's to remove. Gives the path the system is
-/// asked to trash.
+/// asked to trash. No path in a WSL distribution, as for [`readable`].
 fn removable(sys: &System, path: &str) -> Result<String, JsError> {
     let given = Path::new(path);
     if !given.is_absolute() {
         return Err(JsError::Type(format!("`{path}` is not an absolute path")));
     }
-    super::fs::grant(sys, path, true)?;
+    super::fs::grant_with(sys, path, true, false)?;
     let (Some(folder), Some(name)) = (given.parent(), given.file_name()) else {
         return Err(JsError::Type(format!("`{path}` has no name to trash")));
     };
     let folder = crate::access::canonicalize(folder)
         .map_err(|error| JsError::from(error).with("path", path))?;
     let real = folder.join(name).display().to_string();
-    super::fs::grant(sys, &real, true)?;
+    super::fs::grant_with(sys, &real, true, false)?;
     Ok(real)
 }
 

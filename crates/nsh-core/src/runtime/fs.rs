@@ -779,8 +779,15 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
 }
 
 /// [`grant`]; `wsl`: also a path in a WSL distribution that `"/"` grants,
-/// for work off the engine thread only (opening one may start it).
-fn grant_with(sys: &System, path: &str, write: bool, wsl: bool) -> Result<Grant, JsError> {
+/// for work off the engine thread only (opening one may start it), and in
+/// the grant's own root and path only: the path as the call wrote it can
+/// name a host ([`crate::access::wsl_path`]).
+pub(super) fn grant_with(
+    sys: &System,
+    path: &str,
+    write: bool,
+    wsl: bool,
+) -> Result<Grant, JsError> {
     #[cfg(target_arch = "wasm32")]
     let _ = wsl;
     let access = &sys.access;
