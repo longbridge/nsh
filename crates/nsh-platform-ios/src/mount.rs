@@ -1347,7 +1347,9 @@ impl Mounter {
             }
             animation_changed |= self.apply_item(item, &initial_inputs, previews.as_ref());
         }
-        self.take_auto_focus();
+        if !self.auto_focus.is_empty() {
+            self.take_auto_focus();
+        }
         if !self.dirty_sticky.is_empty() {
             let mut dirty = std::mem::take(&mut self.dirty_sticky);
             for id in dirty.drain() {
@@ -2947,6 +2949,8 @@ impl Mounter {
     /// that moment, and the frames around a new input may come after its
     /// configuration: in the middle of the batch a list would scroll away
     /// from the field (#9182).
+    #[cold]
+    #[inline(never)]
     fn take_auto_focus(&mut self) {
         for id in std::mem::take(&mut self.auto_focus) {
             if let Some(Slot {
@@ -2963,7 +2967,9 @@ impl Mounter {
         // What the app asks for in the batch comes after `autoFocus`, and
         // wins: a `focus()` or a selection elsewhere, a scroll to a place.
         // The core sends commands after the frames.
-        self.take_auto_focus();
+        if !self.auto_focus.is_empty() {
+            self.take_auto_focus();
+        }
         if let Command::Native { name, args } = &command {
             if let Some(Slot {
                 native: Native::Component(host),
