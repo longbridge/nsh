@@ -1154,22 +1154,23 @@ mod tests {
     }
 
     /// Core Animation asks the overflow layer's delegate for the animation
-    /// of each change: there is none, where a layer on its own has one.
+    /// of each change, and `NSNull` is none; `nil` would leave it the default.
     #[test]
     fn the_overflow_layer_changes_at_once() {
-        // SAFETY: the view and layers are made, used and dropped on this
+        // SAFETY: the view and layer are made, used and dropped on this
         // thread alone, in no window.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let view = TextView::new(mtm);
         let drawer = OverflowDrawer::new(&view, mtm);
         let layer = CALayer::new();
         for key in ["bounds", "contents", "position"] {
-            let key = NSString::from_str(key);
-            layer.setDelegate(None);
-            assert!(layer.actionForKey(&key).is_some(), "{key} animates alone");
-            layer.setDelegate(Some(ProtocolObject::from_ref(&*drawer)));
-            assert!(layer.actionForKey(&key).is_none(), "{key} animates");
+            let name = NSString::from_str(key);
+            // SAFETY: the method's real signature. Asked directly: off the
+            // main thread a layer has no action, whatever its delegate says.
+            let action: Option<Retained<AnyObject>> =
+                unsafe { msg_send![&*drawer, actionForLayer: &*layer, forKey: &*name] };
+            let action = action.expect("not the default animation");
+            assert_eq!(action.class().name(), c"NSNull", "{key}");
         }
-        layer.setDelegate(None);
     }
 }
