@@ -16461,3 +16461,98 @@ test("reduced transparency promotes >=40% solid backdrop fills on style updates 
     for (const name of Object.keys(rules)) CLASSES.rules.delete(name);
   }
 });
+
+test("a disabled input blocks pointer and direct focus, while accessibilityState.disabled alone does not", () => {
+  const { player, sent } = fakePlayer();
+  player.wasm.nsh_states = () => -1;
+  const focused = [];
+  const blurred = [];
+  const inserted = [];
+  const listeners = {};
+  const otherField = {
+    classList: { contains: (c) => c === "nsh-field" },
+    blur: () => blurred.push("other"),
+  };
+  const field = {
+    tagName: "INPUT",
+    value: "keep",
+    selectionStart: 4,
+    selectionEnd: 4,
+    classList: { contains: (c) => c === "nsh-field" },
+    addEventListener: (type, listener) => (listeners[type] = listener),
+    focus: () => {
+      focused.push("field");
+      listeners.focus?.();
+    },
+    blur: () => {
+      blurred.push("field");
+      listeners.blur?.();
+    },
+    setRangeText(...args) {
+      inserted.push(args);
+      this.value = this.value.slice(0, args[1]) + args[0] + this.value.slice(args[2]);
+    },
+    dispatchEvent() {},
+  };
+  const parent = { _id: 1, _props: {}, parentElement: null };
+  const inputView = { _id: 2, _kind: "input", _props: { disabled: true, viewDisabled: true }, _field: field, _events: new Set(["onFocus", "onBlur"]), parentElement: parent };
+  player.wireInput(inputView, field);
+  player.editable = (target) => target === field;
+  player.view = () => inputView;
+  player.viewOf = (target) => (target === field || target === inputView ? inputView : target === otherField ? { _kind: "input" } : null);
+  player.ancestors = (v) => (v === inputView ? [inputView, parent] : [v]);
+
+  const savedDocument = globalThis.document;
+  const savedWindow = globalThis.window;
+  globalThis.window = { focus() {} };
+  globalThis.document = { activeElement: otherField, hasFocus: () => true, execCommand: () => false };
+  try {
+    // Clicking the field or its padding while disabled prevents browser focus and blurs another active field.
+    for (const target of [field, inputView]) {
+      let prevented = false;
+      player.mouseDown({ target, button: 0, preventDefault: () => (prevented = true) });
+      assert.equal(prevented, true);
+    }
+    assert.deepEqual(focused, []);
+    assert.deepEqual(blurred, ["other", "other"]);
+
+    // Same when disabled via an ancestor view's `disabled` prop.
+    inputView._props = {};
+    parent._props = { disabled: true, viewDisabled: true };
+    for (const target of [field, inputView]) {
+      let prevented = false;
+      player.mouseDown({ target, button: 0, preventDefault: () => (prevented = true) });
+      assert.equal(prevented, true);
+    }
+    assert.deepEqual(focused, []);
+
+    // A focus event that still reaches a disabled field immediately blurs without firing onFocus or onBlur.
+    listeners.focus();
+    assert.deepEqual(sent, []);
+    assert.equal(blurred.filter((b) => b === "field").length, 1);
+
+    // insertText on a disabled input still inserts text while the focus guard suppresses onFocus/onBlur.
+    player.op_cmd([0, 2, "insertText", "x"]);
+    assert.equal(field.value, "keepx");
+    assert.equal(inserted.length, 1);
+    assert.deepEqual(sent, []);
+
+    // Announced-only `accessibilityState={{ disabled: true }}` (without `viewDisabled`) keeps pointer focus working.
+    focused.length = 0;
+    parent._props = {};
+    inputView._props = { disabled: true };
+    let fieldPrevented = false;
+    player.mouseDown({ target: field, button: 0, preventDefault: () => (fieldPrevented = true) });
+    assert.equal(fieldPrevented, false);
+    let paddingPrevented = false;
+    player.mouseDown({ target: inputView, button: 0, preventDefault: () => (paddingPrevented = true) });
+    assert.equal(paddingPrevented, true);
+    assert.deepEqual(focused, ["field"]);
+    assert.deepEqual(sent.map(([name]) => name), ["onFocus"]);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+  }
+});

@@ -755,8 +755,9 @@ pub(crate) enum ElKind {
     /// children, placed as they are where the nested view places the slot.
     Fill(&'static str),
     /// What a view gives a nested component as its root's tooltip
-    /// ([`ComponentElement::tooltip`]): its one child, an element of that
-    /// view, which the root's node shows as a `tooltip` prop's.
+    /// ([`ComponentElement::tooltip`]), or a slot as its element's: its one
+    /// child, an element of that view, which the root's node (the slot's
+    /// target) shows as a `tooltip` prop's.
     Tooltip,
     /// Where the nested view places what a view filled slot `name` with
     /// (no node of its own).
@@ -2069,9 +2070,9 @@ fn give_host(node: &mut ElNode, set: impl FnOnce(GivenHost) -> GivenHost) {
     *node = set(GivenHost(taken)).0;
 }
 
-/// Gives component element `node` `tooltip` for its root (in place of one
-/// given before): the element as [`Interactive::tooltip`] makes it for a
-/// view, out of the component's content.
+/// Gives component element `node` `tooltip` for its root, or a slot's for
+/// the element in it (in place of one given before): the element as
+/// [`Interactive::tooltip`] makes it for a view, out of the content.
 fn give_tooltip(node: &mut ElNode, tooltip: impl IntoTooltip) {
     let mut given = ElNode::new(Tag::View);
     given.kind = ElKind::Tooltip;
@@ -3276,7 +3277,14 @@ impl View {
         self
     }
 }
-impl Interactive for SlotElement {}
+impl Interactive for SlotElement {
+    /// Goes to the app's element in the slot, as what else the slot's
+    /// element is given does: the slot's children stay the app's.
+    fn tooltip(mut self, tooltip: impl IntoTooltip) -> Self {
+        give_tooltip(self.node(), tooltip);
+        self
+    }
+}
 impl Interactive for Text {}
 impl Interactive for Image {}
 
