@@ -5445,6 +5445,12 @@ fn LinksToHold() -> impl IntoElement {
             Box::new(move || md.set("Nothing to hold.".into())),
         ))
         .child(button(
+            "a note",
+            Box::new(move || {
+                md.set("Read [the docs](https://nsh.dev)[^1].\n\n[^1]: A note.".into())
+            }),
+        ))
+        .child(button(
             "own items",
             Box::new(move || {
                 own.set(Some(vec![
@@ -5578,6 +5584,47 @@ fn link_menus_on_ios_come_with_the_link_the_system_holds() {
     app.app.press("unmount").unwrap();
     app.app.settle();
     assert!(app.menus().is_empty());
+}
+
+#[test]
+fn link_menus_left_without_items_close_and_stay_closed() {
+    crate::menu::capture_log();
+    // Beside footnotes the menu has a region of its own.
+    for (os, note) in [
+        (Os::Ios, false),
+        (Os::Ios, true),
+        (Os::Android, false),
+        (Os::Android, true),
+    ] {
+        let case = format!("{os:?}, a footnote: {note}");
+        let mut app = phone::<LinksToHold>(os);
+        app.app.wait_for("the docs").unwrap();
+        if note {
+            app.app.press("a note").unwrap();
+            app.app.wait_for("A note.").unwrap();
+        }
+        let hold = |app: &mut PhoneApp| match os {
+            Os::Ios => app.hold(app.span("the docs").node, 40.0),
+            _ => app.app.long_press("the docs").unwrap(),
+        };
+        let press = |app: &mut PhoneApp, label: &str| {
+            app.app.press(label).unwrap();
+            app.app.settle();
+        };
+        hold(&mut app);
+        assert!(app.link_menu().is_some(), "{case}");
+        press(&mut app, "no items");
+        assert!(app.menus().is_empty(), "{case}: closes without items");
+        press(&mut app, "own items");
+        assert!(app.menus().is_empty(), "{case}: only a hold opens it");
+        // The next hold opens it, and its close ends that hold too.
+        hold(&mut app);
+        let menu = app.link_menu().expect("a new hold opens it");
+        app.tell(menu, "close", nsh_core::JsonValue::Null);
+        assert!(app.menus().is_empty(), "{case}");
+    }
+    let written = crate::menu::logged_with(&["written in an effect", "link_menus.rs"]);
+    assert!(written.is_empty(), "{written:?}");
 }
 
 #[test]
