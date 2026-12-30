@@ -12,8 +12,7 @@ use svgtypes::{FontShorthand, Length, LengthUnit, PathParser, PathSegment, ViewB
 
 use super::{Error, MAX_DEPTH, nesting::Copies};
 
-#[cfg(target_arch = "aarch64")]
-mod neon;
+mod lots;
 
 /// The largest radius of an arc, in points: an ellipse of it takes 300 curves,
 /// one of a common size four. In 28 000 SVGs of icons, flags, logos and diagrams
@@ -39,7 +38,10 @@ const MANY_LONG: usize = 4 << 10;
 /// at, as long as there are no more than so many, and one for so many bytes.
 const LONG: usize = 8 << 10;
 const FEW: usize = 2;
-const APART: usize = 256;
+const APART: usize = 1024;
+
+/// In data of more bytes than this, its letters are searched for one after the other.
+const SEARCHED: usize = 512;
 
 /// The bytes that [`scan`] ends with a whole lot of.
 const LOT: usize = 64;
@@ -257,14 +259,18 @@ fn is_brief_without_arc(data: &[u8]) -> bool {
 fn look_at(bytes: &[u8]) -> bool {
     let mut padded = [0; PADDED];
     let data = Data::new(bytes, &mut padded);
-    let has_exponent = if bytes.len() > LONG {
+    let has_exponent = if bytes.len() > SEARCHED {
+        // Where there is one, it is found before the end.
+        let Some(first) = find::<0x20>(bytes, b'a') else {
+            return false;
+        };
         // An outline of a map is long, and may have an arc in it.
-        let first = find::<0x20>(bytes, b'a');
-        if first.is_none_or(|first| has_few_small_arcs(bytes, first)) {
+        if bytes.len() > LONG && has_few_small_arcs(bytes, first) {
             return false;
         }
         find::<0x20>(bytes, b'e').is_some()
     } else {
+        // One look for both takes less for short data.
         let (has_arc, has_exponent) = letters(data);
         if !has_arc {
             return false;
@@ -275,7 +281,12 @@ fn look_at(bytes: &[u8]) -> bool {
         // The same as below for short data, of which most is told by one look.
         return has_eight_digits_or_zero(data)
             && has_five_digits(data)
-            && !has_small_arcs(data, None);
+            && look_closer(data, false, None);
+    }
+    // Some programs write a plus in all of them, which the looks below take for one that
+    // may be large.
+    if data.padded.is_some() && has_plus(bytes) {
+        return look_closer(data, true, Some(f64::INFINITY));
     }
     let has_power = has_exponent && has_power(data);
     if !has_power && !has_five_digits(data) {
@@ -293,7 +304,36 @@ fn look_at(bytes: &[u8]) -> bool {
     if is_plain {
         return bytes.len() > MANY_LONG && adds_up(data) && !has_small_arcs(data, Some(1e7));
     }
-    !has_small_arcs(data, has_power.then_some(f64::INFINITY))
+    look_closer(data, has_exponent, has_power.then_some(f64::INFINITY))
+}
+
+with_avx2!(
+    may_have_large_arc_most,
+    may_have_large_arc(data: Data<'_>, has_exponent: bool, longest: Option<f64>) -> bool
+);
+
+/// A function of its own, for the rest to be small: little data gets here.
+#[inline(never)]
+fn look_closer(data: Data<'_>, has_exponent: bool, longest: Option<f64>) -> bool {
+    may_have_large_arc_most(data, has_exponent, longest)
+}
+
+/// [`may_be_large`] for data with a number of more than four digits, one between 0 and
+/// 0.1 or an exponent. `longest` is as for [`has_small_arcs`].
+///
+/// Without a number of 2e8 or more and a radius between 0 and 1, none grows to more than
+/// 6e16, of which half an ellipse takes 440 curves. Moves that add up lead farther, so
+/// data with many of them is looked at again.
+#[inline(always)]
+fn may_have_large_arc(data: Data<'_>, has_exponent: bool, longest: Option<f64>) -> bool {
+    let is_wide = match has_exponent {
+        true => lots::has_wide_numbers(data, true),
+        false => lots::has_wide_numbers(data, false),
+    };
+    if is_wide {
+        return !has_small_arcs(data, longest);
+    }
+    data.bytes.len() > MANY_LONG && adds_up(data) && !has_small_arcs(data, Some(2e8))
 }
 
 /// Whether there is an arc, and with one whether there is an exponent. Most data
@@ -309,6 +349,13 @@ fn letters(data: Data<'_>) -> (bool, bool) {
     let has_exponent = found & 0x04 != 0;
     let has_arc = found != 0 && (!has_exponent || find::<0x20>(data.bytes, b'a').is_some());
     (has_arc, has_exponent)
+}
+
+/// Whether the first exponent in short data has a plus.
+#[inline(never)]
+fn has_plus(data: &[u8]) -> bool {
+    let first = find_near(data, b'e', 0x20);
+    first.and_then(|first| data.get(first + 1)) == Some(&b'+')
 }
 
 /// Whether there is an exponent that is not negative.
@@ -375,7 +422,7 @@ fn has_distance(data: Data<'_>) -> bool {
 #[inline(always)]
 fn has_five_digits(data: Data<'_>) -> bool {
     #[cfg(target_arch = "aarch64")]
-    return neon::has_five_digits(data);
+    return lots::has_five_digits(data);
     #[cfg(not(target_arch = "aarch64"))]
     has_five_digits_anywhere(data)
 }
@@ -404,7 +451,7 @@ fn has_digits<const PLACES: usize, const LONG: usize, const SHORT: usize>(data: 
 #[inline(always)]
 fn has_eight_digits_or_zero(data: Data<'_>) -> bool {
     #[cfg(target_arch = "aarch64")]
-    return neon::has_eight_digits_or_zero(data);
+    return lots::has_eight_digits_or_zero(data);
     #[cfg(not(target_arch = "aarch64"))]
     has_eight_digits_or_zero_anywhere(data)
 }
@@ -430,7 +477,7 @@ fn has_eight_digits_or_zero_anywhere(data: Data<'_>) -> bool {
 #[inline(always)]
 fn has_five_digits_or_other_power(data: Data<'_>) -> bool {
     #[cfg(target_arch = "aarch64")]
-    return neon::has_five_digits_or_other_power(data);
+    return lots::has_five_digits_or_other_power(data);
     #[cfg(not(target_arch = "aarch64"))]
     has_five_digits_or_other_power_anywhere(data)
 }
@@ -602,66 +649,102 @@ fn has_few_small_arcs(data: &[u8], first: usize) -> bool {
     true
 }
 
-/// How far the place is that the command before the one at `at` leads to, if it is
-/// one with both coordinates of it, and short.
-fn place_before(data: &[u8], at: usize) -> Option<f64> {
-    /// The bytes of six long numbers.
-    const COMMAND: usize = 128;
+/// How far the place is that the commands before the one at `at` lead to, if one of
+/// the last few leads to a place and none is an arc or goes back to the start.
+fn place_before(data: &[u8], mut at: usize) -> Option<f64> {
+    /// The bytes of six long numbers, and as many more.
+    const COMMANDS: usize = 192;
 
     let is_command = |byte: &u8| byte.is_ascii_alphabetic() && byte | 0x20 != b'e';
-    let start = at.saturating_sub(COMMAND);
-    let letter = start + data[start..at].iter().rposition(is_command)?;
-    if !matches!(data[letter], b'M' | b'L' | b'C' | b'S' | b'Q' | b'T') {
-        return None;
+    let start = at.saturating_sub(COMMANDS);
+    // How far the commands after it lead at most.
+    let mut after = 0.0;
+    loop {
+        let letter = start + data[start..at].iter().rposition(is_command)?;
+        let numbers = &data[letter + 1..at];
+        let (mut x, mut y, mut sum, mut next) = (None, None, 0.0, 0);
+        while skip_spaces(numbers, &mut next).is_some() {
+            let number = read_number(numbers, &mut next)?;
+            (x, y) = (y, Some(number));
+            sum += number;
+        }
+        match data[letter] {
+            b'M' | b'L' | b'C' | b'S' | b'Q' | b'T' => return Some(x? + y? + after),
+            // A side of the place stays as it is.
+            b'H' | b'V' | b'h' | b'v' | b'm' | b'l' | b'c' | b's' | b'q' | b't' => after += sum,
+            _ => return None,
+        }
+        at = letter;
     }
-    let numbers = &data[letter + 1..at];
-    let (mut x, mut y, mut next) = (None, None, 0);
-    while skip_spaces(numbers, &mut next).is_some() {
-        (x, y) = (y, Some(read_number(numbers, &mut next)?));
-    }
-    Some(x? + y?)
 }
 
 /// Whether an arc of the radii, that ends up to `length` from where it starts, has
 /// none over [`MAX_RADIUS`].
 #[inline(always)]
-fn is_small_arc([rx, ry, ..]: [f64; 4], length: f64) -> bool {
-    // With radii of 0 it may not be a number, which is not small.
-    rx.max(ry) * (length / rx.min(ry)).max(1.0) <= MAX_RADIUS
+fn is_small_arc(arc: [f64; 4], length: f64) -> bool {
+    largest_radius(arc, length) <= MAX_RADIUS
+}
+
+/// The most that a radius of such an arc is.
+#[inline(always)]
+fn largest_radius([rx, ry, ..]: [f64; 4], length: f64) -> f64 {
+    let (least, most) = (rx.min(ry), rx.max(ry));
+    // It is a line.
+    if least == 0.0 {
+        return 0.0;
+    }
+    most * (length / least).max(1.0)
 }
 
 /// Whether the arcs in `data`, whose numbers are up to `longest`, have no radius
-/// over [`MAX_RADIUS`] for certain. This reads nothing but the arcs. Without
-/// `longest`, no number has an exponent that is not negative.
+/// over [`MAX_RADIUS`] for certain. This reads nothing but the arcs, and the command
+/// before one where that tells more. Without `longest`, no number has an exponent that
+/// is not negative.
 #[inline(always)]
 fn has_small_arcs(data: Data<'_>, longest: Option<f64>) -> bool {
     let bytes = data.bytes;
-    // Farther than all numbers lead together, for an arc that ends at a place
-    // and not at a distance.
-    let mut reach = longest.map(|longest| longest * bytes.len() as f64);
+    // How far the last arc ends, if that is known, and how far usvg may be from it, as
+    // in `has_large_arc`.
+    let (mut place, mut drift) = (None, 0.0);
+    // Farther than all numbers lead together.
+    let mut reach = None;
     let mut at = 0;
     while let Some(found) = find::<0x20>(&bytes[at..], b'a') {
-        let is_relative = bytes[at + found] == b'a';
-        at += found + 1;
+        let letter = at + found;
+        let is_relative = bytes[letter] == b'a';
+        if found > 0 {
+            place = match is_relative {
+                true => None,
+                false => place_before(bytes, letter),
+            };
+        }
+        at = letter + 1;
         // One may follow another without a letter.
         while skip_spaces(bytes, &mut at).is_some_and(|byte| !byte.is_ascii_alphabetic()) {
             let Some(arc) = read_arc(bytes, &mut at) else {
                 return false;
             };
-            let length = match (is_relative, reach) {
-                (true, _) => arc[2] + arc[3],
-                (false, Some(reach)) => reach,
-                (false, None) => {
-                    let longest = match has_eight_digits(data) {
-                        true => f64::INFINITY,
-                        false => 1e7,
-                    };
-                    *reach.insert(longest * bytes.len() as f64)
-                }
+            let end = arc[2] + arc[3];
+            let length = match (is_relative, place) {
+                (true, _) => end,
+                (false, Some(place)) => place + end + drift,
+                (false, None) => *reach.get_or_insert_with(|| {
+                    let is_long = || has_eight_digits(data);
+                    let longest =
+                        longest.unwrap_or_else(|| if is_long() { f64::INFINITY } else { 1e7 });
+                    longest * bytes.len() as f64
+                }),
             };
-            if !is_small_arc(arc, length) {
+            let radius = largest_radius(arc, length);
+            // It may not be a number, which is not small.
+            if radius.is_nan() || radius > MAX_RADIUS {
                 return false;
             }
+            drift += 1e-12 * (length + radius);
+            place = match is_relative {
+                true => place.map(|place| place + end),
+                false => Some(end),
+            };
         }
     }
     true
@@ -1517,6 +1600,148 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What may be a number of 2e8 or more, or one between 0 and 1, is found wherever it
+    /// is. The others are not, so that no arc has to be read.
+    #[test]
+    fn svg_wide_numbers_of_a_path_are_found() {
+        for (number, is_found) in [
+            ("0", false),
+            ("12345678", false),
+            ("12345678.123456789", false),
+            ("99999999-1.05", false),
+            ("100.05", false),
+            // Two flags, and a number.
+            ("0112345678", false),
+            ("0012345678.5", false),
+            ("011234567 12345678", false),
+            ("1.2e+06", false),
+            ("1e+1", false),
+            ("9.99999e7", false),
+            ("1E06-1e0", false),
+            ("123456 1.23457e+07", false),
+            ("123456789", true),
+            ("1112345678", true),
+            ("0212345678", true),
+            ("01123456789", true),
+            ("12345678901234567890", true),
+            (".5", true),
+            ("0.5", true),
+            ("000.5", true),
+            ("1.5.5", true),
+            ("1.23456789.5", true),
+            ("1e5.5", true),
+            ("1e+05.5", true),
+            ("1e-5", true),
+            ("1e8", true),
+            ("1e+08", true),
+            ("1e10", true),
+            ("1e010", true),
+            ("12e5", true),
+            ("12.345678e+05", true),
+        ] {
+            for length in (0..150).chain([190, 191, 192, 255, 256, 257, 320]) {
+                for after in [0, 1, 7, 8, 56, 57, 63, 64, 65] {
+                    let data = format!("{}M{number}{}", "l".repeat(length), " ".repeat(after));
+                    let has_exponent = number.contains(['e', 'E']);
+                    let found = look(&data, |data| lots::has_wide_numbers(data, true));
+                    assert_eq!(found, is_found, "{data}");
+                    if !has_exponent {
+                        let found = look(&data, |data| lots::has_wide_numbers(data, false));
+                        assert_eq!(found, is_found, "{data}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The numbers that usvg reads are not wide where none is found, however they are put
+    /// together, and where the arcs are read and all are small, they take few curves.
+    #[test]
+    fn svg_arcs_told_small_are_small() {
+        const NUMBERS: &[&str] = &[
+            "0",
+            "1",
+            "00",
+            "01",
+            "10",
+            "7",
+            "50",
+            "5.05",
+            "0.5",
+            ".5",
+            ".05",
+            "1e1",
+            "1e+07",
+            "1e8",
+            "1.5e+06",
+            "12e6",
+            "1e-3",
+            "1e05",
+            "1e008",
+            "9999999",
+            "99999999",
+            "123456789",
+            "1234567890123",
+            "99999999.5",
+            "1e13",
+            "1e+12",
+            ".00001",
+        ];
+        // xorshift
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut any = |count: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) as usize % count
+        };
+        let (mut narrow, mut small) = (0, 0);
+        for _ in 0..200_000 {
+            // Few of them, so that some data has none that is wide.
+            let numbers = [0; 3].map(|_| NUMBERS[any(NUMBERS.len())]);
+            let mut data = format!("M1 1{}", "h1".repeat(any(40)));
+            for _ in 0..1 + any(3) {
+                let (letter, count) = [
+                    ("A", 7),
+                    ("a", 7),
+                    ("A", 14),
+                    ("L", 2),
+                    ("H", 1),
+                    ("l", 2),
+                    ("z", 0),
+                ][any(7)];
+                data += letter;
+                for at in 0..count {
+                    let is_flag = matches!(at % 7, 3 | 4) && count >= 7;
+                    data += match is_flag {
+                        true => ["0", "1"][any(2)],
+                        false => numbers[any(3)],
+                    };
+                    data += ["", " ", ",", "-"][any(if is_flag { 2 } else { 4 })];
+                }
+            }
+            let segments = || PathParser::from(data.as_str()).map_while(Result::ok);
+            if !look(&data, |data| lots::has_wide_numbers(data, true)) {
+                narrow += 1;
+                for segment in segments() {
+                    if let PathSegment::EllipticalArc { rx, ry, x, y, .. } = segment {
+                        let is_radius = |r: f64| r == 0.0 || (1.0..2e8).contains(&r.abs());
+                        assert!(is_radius(rx) && is_radius(ry), "{data}");
+                        assert!(x.abs().max(y.abs()) < 2e8, "{data}");
+                    }
+                }
+            }
+            if look(&data, |data| has_small_arcs(data, Some(f64::INFINITY))) {
+                small += 1;
+                // As usvg makes them. An ellipse of the largest radius has 300.
+                let curves = svgtypes::SimplifyingPathParser::from(data.as_str());
+                let curves = curves.map_while(Result::ok).count();
+                assert!(curves <= 310 * segments().count(), "{data}: {curves}");
+            }
+        }
+        assert!(narrow > 2_000 && small > 2_000, "{narrow} {small}");
     }
 
     #[test]
