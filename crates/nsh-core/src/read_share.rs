@@ -78,6 +78,7 @@ impl ReadShare {
             read: 0,
             loose: 0,
             clock: None,
+            stopped: false,
         }
     }
 
@@ -96,9 +97,10 @@ impl ReadShare {
 
     /// Tells the stream that the app gets a message of `bytes`, whose handler
     /// runs in this poll. Its time is not the socket's, and a clock around it
-    /// is felt in ordinary messages; so the stream leaves out all that passed
-    /// between two looks if there was a message. Not once more than [`LOOSE`]
-    /// is in none: a flood of pieces would hide behind a few short messages.
+    /// is felt in ordinary messages; so the stream stops its clock where it
+    /// would look at it, if there was a message since the last time. Not once
+    /// more than [`LOOSE`] is in none: a flood of pieces would hide behind a
+    /// few short messages.
     pub fn handed(&self, bytes: usize) {
         // With the least a frame has around them, so an empty one counts too.
         let handed = self.spent.handed.load(Relaxed) + bytes + 2;
@@ -120,6 +122,11 @@ pub struct SharedStream<S> {
     loose: usize,
     /// Runs from when this poll had read [`UNTIMED`].
     clock: Option<Clock>,
+    /// The clock stands still since it was last looked at. It goes on at the
+    /// next look, so what is read from the stop to there, in no message,
+    /// costs nothing either: once a stop, however many looks it lasted, and
+    /// at most one stretch past [`LOOSE`], above which nothing stops it.
+    stopped: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -139,9 +146,15 @@ impl<S> SharedStream<S> {
         handed > 0
     }
 
-    /// Looks at the clock, which shows `now`. Whether the share is used up.
-    fn over(&mut self, mut clock: Clock, now: Instant) -> bool {
+    /// Whether the share is used up. Looks at the clock, which shows `now`,
+    /// or stops it: a look is felt in ordinary messages too.
+    fn over(&mut self, mut clock: Clock, now: impl FnOnce() -> Instant) -> bool {
         if self.settle() && self.loose <= LOOSE {
+            self.stopped = true;
+            return false;
+        }
+        let now = now();
+        if std::mem::replace(&mut self.stopped, false) {
             clock.since += now - clock.looked;
         }
         clock.looked = now;
@@ -162,11 +175,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for SharedStream<S> {
             self.read = 0;
             self.loose = 0;
             self.clock = None;
+            self.stopped = false;
         }
         if self.read >= UNTIMED
             && let Some(clock) = self.clock
         {
-            if self.over(clock, Instant::now()) {
+            if self.over(clock, Instant::now) {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
@@ -364,35 +378,56 @@ mod tests {
     }
 
     fn over(stream: &mut SharedStream<Ready>, now: Instant) -> bool {
-        stream.over(stream.clock.unwrap(), now)
+        stream.over(stream.clock.unwrap(), || now)
+    }
+
+    /// [`over`] after a message, where the clock is stopped, not looked at.
+    fn stops(stream: &mut SharedStream<Ready>) {
+        let clock = stream.clock.unwrap();
+        assert!(!stream.over(clock, || panic!("a look at the clock")));
     }
 
     #[test]
-    fn the_time_of_a_handler_is_not_the_sockets() {
+    fn a_message_stops_the_clock() {
         // An empty message has a handler too.
-        for (handed, used_up) in [(None, true), (Some(0), false), (Some(UNTIMED), false)] {
+        for bytes in [0, UNTIMED] {
             let (share, mut stream, start) = started();
-            if let Some(bytes) = handed {
-                share.handed(bytes);
+            share.handed(bytes);
+            stops(&mut stream);
+            // It goes on at the next look, and is not stopped any more.
+            assert!(!over(&mut stream, start + 90 * MINUTE), "{bytes}");
+            assert!(!over(&mut stream, start + 149 * MINUTE), "{bytes}");
+            assert!(over(&mut stream, start + 150 * MINUTE), "{bytes}");
+        }
+        let (_, mut stream, start) = started();
+        assert!(over(&mut stream, start + 60 * MINUTE));
+    }
+
+    #[test]
+    fn a_stop_leaves_out_the_time_since_the_last_look_only() {
+        // However many looks it lasts.
+        for messages in 1..4 {
+            let (share, mut stream, start) = started();
+            // 45 minutes are the socket's, and 75 the handlers'.
+            assert!(!over(&mut stream, start + 45 * MINUTE));
+            for _ in 0..messages {
+                share.handed(UNTIMED);
+                stops(&mut stream);
             }
-            assert_eq!(
-                over(&mut stream, start + 60 * MINUTE),
-                used_up,
-                "{handed:?}"
-            );
+            assert!(!over(&mut stream, start + 120 * MINUTE));
+            assert!(!over(&mut stream, start + 134 * MINUTE));
+            assert!(over(&mut stream, start + 135 * MINUTE));
         }
     }
 
     #[test]
-    fn a_handler_leaves_out_the_time_since_the_last_look_only() {
-        let (share, mut stream, start) = started();
-        // 45 minutes are the socket's, and 75 the handler's.
-        assert!(!over(&mut stream, start + 45 * MINUTE));
-        share.handed(UNTIMED);
-        assert!(!over(&mut stream, start + 120 * MINUTE));
-        // The handler was taken into account once.
-        assert!(!over(&mut stream, start + 134 * MINUTE));
-        assert!(over(&mut stream, start + 135 * MINUTE));
+    fn a_stop_does_not_outlast_its_poll() {
+        let (share, mut stream, _) = started();
+        share.handed(0);
+        stops(&mut stream);
+        polls(share.run(async { read(&mut stream) }));
+        let start = stream.clock.unwrap().looked;
+        assert!(over(&mut stream, start + 60 * MINUTE));
     }
 
     #[test]
@@ -419,6 +454,7 @@ mod tests {
             assert!(!over(&mut stream, start + 30 * MINUTE));
             if whole {
                 share.handed(READS * UNTIMED);
+                stops(&mut stream);
             }
             assert_eq!(over(&mut stream, start + 90 * MINUTE), used_up, "{whole}");
         }
@@ -438,13 +474,30 @@ mod tests {
                 used_up
             })
         };
-        let most = (LOOSE / UNTIMED) as u32;
+        // The last stop hides one look more.
+        let most = (LOOSE / UNTIMED) as u32 + 1;
         assert_eq!(used_up(0, 0), Some(most + 1));
         // A message that began in an earlier poll is larger than what this one
         // read. It hides that much, and nothing that comes later.
         assert_eq!(used_up(8 * 1024 * 1024, 0), Some(most + 2));
         // What is all messages goes on.
         assert_eq!(used_up(0, UNTIMED - 4), None);
+    }
+
+    #[test]
+    fn stops_do_not_add_up() {
+        // The clock goes on and is stopped again in turns: a short message in
+        // every other 32 KiB. Each of them takes two hours. They hide no more
+        // of the flood than a message in every one does.
+        let (share, mut stream, start) = started();
+        let looks = (1..100).find(|&looks| {
+            read(&mut stream);
+            if looks % 2 == 1 {
+                share.handed(0);
+            }
+            over(&mut stream, start + looks * 120 * MINUTE)
+        });
+        assert_eq!(looks, Some((LOOSE / UNTIMED) as u32 + 1));
     }
 
     /// Ends the poll; the next one goes on.
