@@ -533,6 +533,19 @@ pub(crate) const UPDATES: &str = "updates";
 /// has there, not by the text; a link as the last component is itself.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn is_kept(data: &Path, path: &Path, moved: bool) -> bool {
+    let link = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
+    let real = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if link => resolved(parent).map(|p| p.join(name)),
+        _ => resolved(path),
+    };
+    // Nothing can be written through what the disk does not resolve: its text
+    // is enough.
+    is_kept_real(data, &real.unwrap_or_else(|_| lexical(path)), moved)
+}
+
+/// [`is_kept`] of a path whose links are resolved.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_kept_real(data: &Path, real: &Path, moved: bool) -> bool {
     /// As disks that ignore case compare names, and as Windows reads them.
     fn folded(path: &Path) -> Vec<String> {
         path.components()
@@ -550,22 +563,14 @@ pub(crate) fn is_kept(data: &Path, path: &Path, moved: bool) -> bool {
     if !data.is_absolute() {
         return false;
     }
-    // Nothing can be written through what the disk does not resolve: its text
-    // is enough.
-    let there = std::fs::symlink_metadata(path).ok();
-    let link = there.as_ref().is_some_and(|meta| meta.is_symlink());
     // Only a directory holds others; one put where nothing is does when the
     // data directory is still to be made.
     let moved = moved
-        && match &there {
-            Some(meta) => meta.is_dir(),
-            None => std::fs::metadata(data).is_err(),
+        && match std::fs::symlink_metadata(real) {
+            Ok(meta) => meta.is_dir(),
+            Err(_) => std::fs::metadata(data).is_err(),
         };
-    let real = match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) if link => resolved(parent).map(|p| p.join(name)),
-        _ => resolved(path),
-    };
-    let path = folded(&real.unwrap_or_else(|_| lexical(path)));
+    let path = folded(real);
     let updates = data.join(UPDATES);
     let linked = std::fs::symlink_metadata(&updates).is_ok_and(|meta| meta.is_symlink());
     // Most writes end here. The data directory is resolved anew for the
@@ -579,6 +584,15 @@ pub(crate) fn is_kept(data: &Path, path: &Path, moved: bool) -> bool {
         path.starts_with(&kept) || (moved && kept.starts_with(&path))
     };
     within(data.join(UPDATES)) || (linked && resolved(&updates).is_ok_and(within))
+}
+
+/// Whether a disk may have an entry under `name` that [`is_kept_real`] does not
+/// see is the same: a short name of Windows, or one with characters that a disk
+/// ignores or writes in another way.
+#[cfg(not(target_arch = "wasm32"))]
+fn has_other_names(name: &std::ffi::OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    cfg!(windows) || !name.is_ascii() || name.contains(&b'~')
 }
 
 /// The error of a write into [`UPDATES`], until [`Grant::error`] names it.
@@ -1209,9 +1223,14 @@ pub(super) async fn blocking<T: Send + 'static>(
 
 /// `relative` in canonical `root` with the symlinks on the way resolved
 /// (the last component too when `follow`), when they lead to a place still
-/// in `root`; else `relative` as it is.
+/// in `root`; else `relative` as it is. With it, the absolute path that was
+/// resolved; `None` when that is to be asked of the disk again.
 #[cfg(not(target_arch = "wasm32"))]
-fn through_links(root: &Path, relative: &Path, follow: bool) -> std::io::Result<PathBuf> {
+fn through_links(
+    root: &Path,
+    relative: &Path,
+    follow: bool,
+) -> std::io::Result<(PathBuf, Option<PathBuf>)> {
     through_links_at(root, relative, follow, true, 0)
 }
 
@@ -1222,7 +1241,7 @@ fn through_links_without_dangling(
     root: &Path,
     relative: &Path,
     follow: bool,
-) -> std::io::Result<PathBuf> {
+) -> std::io::Result<(PathBuf, Option<PathBuf>)> {
     through_links_at(root, relative, follow, false, 0)
 }
 
@@ -1239,7 +1258,7 @@ fn through_links_at(
     follow: bool,
     follow_dangling: bool,
     hops: usize,
-) -> std::io::Result<PathBuf> {
+) -> std::io::Result<(PathBuf, Option<PathBuf>)> {
     if follow
         && follow_dangling
         && hops < MAX_LINK_HOPS
@@ -1253,20 +1272,21 @@ fn through_links_at(
         Some(name) if !follow => (relative.parent().unwrap_or(Path::new("")), Some(name)),
         _ => (relative, None),
     };
-    let Ok(real) = resolved(&root.join(dirs)) else {
-        return Ok(relative.to_path_buf());
+    let Ok(mut real) = resolved(&root.join(dirs)) else {
+        return Ok((relative.to_path_buf(), None));
     };
     let Some(mut rest) = inside(&real, root) else {
-        return Ok(relative.to_path_buf());
+        return Ok((relative.to_path_buf(), None));
     };
     if let Some(last) = last {
         rest.push(last);
+        real.push(last);
     }
     if rest.as_os_str().is_empty() {
-        Ok(PathBuf::from("."))
-    } else {
-        Ok(rest)
+        rest.push(".");
     }
+    let real = (!last.is_some_and(has_other_names)).then_some(real);
+    Ok((rest, real))
 }
 
 /// Where `relative` in `root` leads when its last component is a symlink
@@ -1448,12 +1468,19 @@ impl Grant {
             };
             match opened {
                 Ok(dir) => {
-                    let relative = if follow_dangling {
+                    let (relative, real) = if follow_dangling {
                         through_links(root, relative, follow)
                     } else {
                         through_links_without_dangling(root, relative, follow)
                     }?;
-                    self.refuse_kept(&root.join(&relative), moved)?;
+                    match (&self.data, real) {
+                        (Some(data), Some(real)) if self.write => {
+                            if is_kept_real(data, &real, moved) {
+                                return Err(std::io::Error::other(Kept));
+                            }
+                        }
+                        _ => self.refuse_kept(&root.join(&relative), moved)?,
+                    }
                     return Ok((dir, relative));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -2343,6 +2370,13 @@ pub(crate) mod tests {
         }))
         .unwrap();
 
+        // A name the disk may spell in another way is asked of it again.
+        for (name, other) in [("a.txt", false), ("UPDATE~1", true), ("updat\u{e9}s", true)] {
+            assert_eq!(super::has_other_names(name.as_ref()), other, "{name}");
+            let (_, real) = super::through_links(&data, name.as_ref(), false).unwrap();
+            assert_eq!(real.is_none(), other, "{name}");
+        }
+
         // As the directory's `cwd`, a program would write there.
         let access = |name: &str| {
             sys.access
@@ -2846,7 +2880,9 @@ pub(crate) mod tests {
         symlink(&outside, root.join("away")).unwrap();
         let dir = super::confined::open_root(&root).unwrap();
         let read = |path: &str, follow: bool| {
-            let relative = super::through_links(&root, Path::new(path), follow).unwrap();
+            let relative = super::through_links(&root, Path::new(path), follow)
+                .unwrap()
+                .0;
             let mut text = String::new();
             super::confined::open_file(&dir, &relative, false)?.read_to_string(&mut text)?;
             std::io::Result::Ok(text)
@@ -2858,16 +2894,22 @@ pub(crate) mod tests {
         assert!(read("away/a.txt", true).is_err());
         // An operation on the link itself keeps its last component.
         assert_eq!(
-            super::through_links(&root, Path::new("dir/file"), false).unwrap(),
+            super::through_links(&root, Path::new("dir/file"), false)
+                .unwrap()
+                .0,
             Path::new("real/file")
         );
         assert_eq!(
-            super::through_links(&root, Path::new("file"), false).unwrap(),
+            super::through_links(&root, Path::new("file"), false)
+                .unwrap()
+                .0,
             Path::new("file")
         );
         // A path that does not exist yet (a write) resolves its ancestors.
         assert_eq!(
-            super::through_links(&root, Path::new("dir/new.txt"), true).unwrap(),
+            super::through_links(&root, Path::new("dir/new.txt"), true)
+                .unwrap()
+                .0,
             Path::new("real/new.txt")
         );
         std::fs::remove_dir_all(&base).unwrap();
